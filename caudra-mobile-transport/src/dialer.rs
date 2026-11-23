@@ -1,22 +1,28 @@
 //! Where a socket's QUIC connection comes from: the TLS it trusts, the
-//! transport it is bounded by, the endpoint every connection sends from,
-//! the connections sockets share, and the runtime they run on.
+//! transport it is bounded by, the endpoint every connection sends from
+//! and punches holes from, the candidates past the relay a punch got
+//! through to or the app pinned a host to, the connections sockets share,
+//! and the runtime they run on.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, LazyLock};
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+#[cfg(debug_assertions)]
+use caudra_h3::nat::{Nat, NatSocket};
 use caudra_h3::{
-    ANSWER_WITHIN, H3_ALPN, IDLE_TIMEOUT, MAX_FIELD_SECTION, Session, Unanswered, client_endpoint,
-    client_socket, client_transport, connect,
+    ANSWER_WITHIN, H3_ALPN, IDLE_TIMEOUT, MAX_FIELD_SECTION, PunchSocket, Puncher, Session,
+    Unanswered, client_socket, client_transport, connect, punch_endpoint,
 };
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Endpoint};
+use quinn::{AsyncUdpSocket, ClientConfig, Endpoint, Runtime as _, TokioRuntime};
 use rustls::crypto::ring::default_provider;
 use rustls::{ClientConfig as TlsConfig, RootCertStore};
 use tokio::net::lookup_host;
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::time;
 
 use crate::SocketError;
 #[cfg(test)]
@@ -40,6 +46,18 @@ const CLOSING_WITHIN: Duration = Duration::from_secs(5);
 /// How long a connection outlives the last socket it carried, for the
 /// next socket to the same host to take.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long a connection to the candidates a punch preferred may take
+/// before the socket dials through the relay instead. A punch just opened
+/// the path, so a handshake there is quick or never comes.
+const DIRECT_WITHIN: Duration = Duration::from_secs(1);
+
+/// Where a host's connections go past the relay: first to `candidates`,
+/// or with `only`, nowhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Preferred {
+    candidates: Vec<SocketAddr>,
+    only: bool,
+}
 
 static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
@@ -69,6 +87,9 @@ pub struct Timing {
     pub closing_within: Duration,
     /// A connection without sockets.
     pub linger: Duration,
+    /// A connection to the candidates a punch preferred, before the socket
+    /// dials through the relay instead.
+    pub direct_within: Duration,
 }
 
 impl Default for Timing {
@@ -78,6 +99,7 @@ impl Default for Timing {
             answer_within: ANSWER_WITHIN,
             closing_within: CLOSING_WITHIN,
             linger: LINGER,
+            direct_within: DIRECT_WITHIN,
         }
     }
 }
@@ -85,12 +107,17 @@ impl Default for Timing {
 /// Opens QUIC connections from one endpoint that verify the server's
 /// certificate against a set of roots, never send early data, which a
 /// replay could repeat, and carry every socket to their host until they
-/// fail, drain, or linger unused.
+/// fail, drain, or linger unused. A host's connections go first to the
+/// candidates a punch preferred for it, or only to those the app pinned it
+/// to, under the host's name, until the network changes.
 #[derive(Clone)]
 pub struct Dialer {
     client: ClientConfig,
     runtime: Handle,
     endpoint: Endpoint,
+    /// What punches from the endpoint's socket, anew for each socket.
+    puncher: Arc<Mutex<Puncher>>,
+    preferred: Arc<Mutex<HashMap<Origin, Preferred>>>,
     pool: Arc<Pool>,
     timing: Timing,
     #[cfg(debug_assertions)]
@@ -119,19 +146,28 @@ impl Dialer {
         transport.keep_alive_interval(Some(KEEP_ALIVE));
         let mut client = ClientConfig::new(Arc::new(crypto));
         client.transport_config(Arc::new(transport));
-        let endpoint = {
+        let (endpoint, puncher) = {
             let _entered = runtime.enter();
-            client_endpoint().map_err(SocketError::unavailable)?
+            punch_endpoint().map_err(SocketError::unavailable)?
         };
         Ok(Self {
             client,
             runtime,
             endpoint,
+            puncher: Arc::new(Mutex::new(puncher)),
+            preferred: Arc::default(),
             pool: Arc::default(),
             timing: Timing::default(),
             #[cfg(debug_assertions)]
             reaching: None,
         })
+    }
+
+    /// The dialer, sending from behind `nat`.
+    #[cfg(debug_assertions)]
+    pub fn behind(self, nat: Nat) -> Result<Self, SocketError> {
+        self.move_to(|| Ok(NatSocket::bind(nat)?))?;
+        Ok(self)
     }
 
     /// The dialer, reaching `addresses` whatever name a socket dials.
@@ -151,29 +187,88 @@ impl Dialer {
 
     /// Moves every connection to a new UDP socket, as the device's network
     /// changed: QUIC migrates each to the new path, and its sockets carry
-    /// on over it, while later sockets dial connections of their own. A
-    /// connection still in its handshake cannot move, so the sockets
-    /// waiting on it dial anew from the new socket, within their opening
-    /// time. Without a new socket, everything stays as it was.
+    /// on over it, while later sockets dial connections of their own,
+    /// through the relay, as the holes punched on the old network lead
+    /// nowhere from this one. A connection still in its handshake cannot
+    /// move, so the sockets waiting on it dial anew from the new socket,
+    /// within their opening time. Without a new socket, everything stays as
+    /// it was.
     pub fn network_changed(&self) -> Result<(), SocketError> {
-        self.move_to(client_socket)
+        self.move_to(|| TokioRuntime.wrap_udp_socket(client_socket()?))
     }
 
     /// [`Self::network_changed`], to the UDP socket `socket` gives.
     #[cfg(debug_assertions)]
     pub fn network_changed_to(
         &self,
-        socket: impl FnOnce() -> io::Result<UdpSocket>,
+        socket: impl FnOnce() -> io::Result<Arc<dyn AsyncUdpSocket>>,
     ) -> Result<(), SocketError> {
         self.move_to(socket)
     }
 
-    fn move_to(&self, socket: impl FnOnce() -> io::Result<UdpSocket>) -> Result<(), SocketError> {
-        let socket = socket().map_err(SocketError::unavailable)?;
+    fn move_to(
+        &self,
+        socket: impl FnOnce() -> io::Result<Arc<dyn AsyncUdpSocket>>,
+    ) -> Result<(), SocketError> {
         let _entered = self.runtime.enter();
+        let (socket, puncher) = PunchSocket::wrap(socket().map_err(SocketError::unavailable)?);
         self.pool
-            .moved(|| self.endpoint.rebind(socket))
+            .moved(|| {
+                self.endpoint.rebind_abstract(socket)?;
+                *self.puncher.lock().unwrap_or_else(PoisonError::into_inner) = puncher;
+                self.preferred().clear();
+                Ok(())
+            })
             .map_err(SocketError::unavailable)
+    }
+
+    /// What punches from the endpoint's socket now.
+    pub(crate) fn puncher(&self) -> Puncher {
+        self.puncher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn preferred(&self) -> MutexGuard<'_, HashMap<Origin, Preferred>> {
+        self.preferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Dials later sockets to `host` at `port` at `candidates` first, past
+    /// the relay, under the host's name, until the network changes or a
+    /// dial there fails; none dials them through the relay again. The
+    /// session the host's sockets share takes no later socket, which dials
+    /// anew, and carries its own until they close.
+    pub fn prefer(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
+        self.choose(host, port, candidates, false);
+    }
+
+    /// Dials later sockets to `host` at `port` only at `candidates`,
+    /// addresses on the device's tailnet or local network, under the host's
+    /// name, until the network changes: a dial there that fails leaves the
+    /// socket unanswered, never dialled through the relay. None dials them
+    /// through the relay again.
+    pub fn pin(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
+        self.choose(host, port, candidates, true);
+    }
+
+    /// Sets where later sockets to `host` at `port` dial, in place of what
+    /// [`Self::prefer`] or [`Self::pin`] set before. Setting the same
+    /// candidates the same way again keeps the session they share.
+    fn choose(&self, host: &str, port: u16, candidates: Vec<SocketAddr>, only: bool) {
+        let origin = Origin::new(host, port);
+        let unchanged = if candidates.is_empty() {
+            self.preferred().remove(&origin);
+            false
+        } else {
+            let chosen = Preferred { candidates, only };
+            self.preferred().insert(origin.clone(), chosen.clone()) == Some(chosen)
+        };
+        if !unchanged {
+            self.pool.renew(&origin);
+        }
     }
 
     pub(crate) fn runtime(&self) -> &Handle {
@@ -247,13 +342,61 @@ impl Dialer {
         })
     }
 
-    async fn session(&self, host: &str, port: u16) -> Result<Session, Failure> {
+    /// A session to `host` at `port`, and whether it runs past the relay.
+    async fn session(&self, host: &str, port: u16) -> Result<(Session, bool), Failure> {
+        let origin = Origin::new(host, port);
+        let preferred = self.preferred().get(&origin).cloned();
+        if let Some(preferred) = preferred {
+            if preferred.only {
+                let connection = connect(
+                    &self.endpoint,
+                    self.client.clone(),
+                    &preferred.candidates,
+                    host,
+                )
+                .await?;
+                return Ok((Session::new(connection, MAX_FIELD_SECTION).await?, true));
+            }
+            if let Some(session) = self.direct_session(host, &origin, preferred).await {
+                return Ok((session, true));
+            }
+        }
         let addresses = self
             .resolve(host, port)
             .await
             .map_err(Failure::unresolved)?;
         let connection = connect(&self.endpoint, self.client.clone(), &addresses, host).await?;
-        Ok(Session::new(connection, MAX_FIELD_SECTION).await?)
+        Ok((Session::new(connection, MAX_FIELD_SECTION).await?, false))
+    }
+
+    /// A session to `host` at the candidates a punch `preferred` for it at
+    /// `origin`, if it starts within the direct time. Candidates it failed
+    /// at are no longer preferred.
+    async fn direct_session(
+        &self,
+        host: &str,
+        origin: &Origin,
+        preferred: Preferred,
+    ) -> Option<Session> {
+        let dialed = time::timeout(self.timing.direct_within, async {
+            let connection = connect(
+                &self.endpoint,
+                self.client.clone(),
+                &preferred.candidates,
+                host,
+            )
+            .await?;
+            Session::new(connection, MAX_FIELD_SECTION).await
+        })
+        .await;
+        if let Ok(Ok(session)) = dialed {
+            return Some(session);
+        }
+        let mut kept = self.preferred();
+        if kept.get(origin) == Some(&preferred) {
+            kept.remove(origin);
+        }
+        None
     }
 
     /// The session sockets to `host` at `port` share.

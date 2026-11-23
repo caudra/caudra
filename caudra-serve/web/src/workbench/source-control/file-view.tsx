@@ -35,6 +35,11 @@ export function useFileView(key: string): [boolean, (tree: boolean) => void] {
   return [tree, setTree]
 }
 
+/** The icon of the view `viewLabel(tree)` switches to. */
+export function ViewIcon({ tree }: { tree: boolean }) {
+  return tree ? <ListIcon /> : <ListTreeIcon />
+}
+
 export function FileViewAction({ tree, setTree }: { tree: boolean; setTree: (tree: boolean) => void }) {
-  return <Action label={viewLabel(tree)} onClick={() => setTree(!tree)}>{tree ? <ListIcon /> : <ListTreeIcon />}</Action>
+  return <Action label={viewLabel(tree)} onClick={() => setTree(!tree)}><ViewIcon tree={tree} /></Action>
 }

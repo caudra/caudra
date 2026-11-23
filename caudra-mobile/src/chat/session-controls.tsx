@@ -1,6 +1,5 @@
-import type { LucideIcon } from "lucide-react-native"
 import { useContext, useState } from "react"
-import { Pressable, Text, TextInput, View } from "react-native"
+import { Text, TextInput, View } from "react-native"
 
 import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE, WORKFLOW_FEATURE } from "@/acp/controls"
 import { brief } from "@/chat/budget"
@@ -20,8 +19,9 @@ import { BottomSheet, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { RetryWait } from "~/chat/activity"
 import type { ChatSheet } from "~/chat/sheets"
 import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
-import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
+import { ListRow } from "~/ui/list-row"
+import { ChatActions } from "~/workbench/chat-actions"
 
 export const PROMPTS_LABEL = "Prompts"
 /** How many of the latest prompts the sheet lists. */
@@ -40,17 +40,6 @@ function prompts(session: ChatSession, features: readonly string[]): MessageItem
     .slice(0, LISTED_PROMPTS)
 }
 
-/** A row that opens another sheet, marked with a forward chevron, or that acts at once when not `opens`. */
-function SheetRow({ icon, label, onPress, testID, opens = true }: { icon: LucideIcon; label: string; onPress: () => void; testID: string; opens?: boolean }) {
-  return (
-    <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} className="min-h-11 flex-row items-center gap-3 rounded-md px-1 active:bg-accent">
-      <Icon icon={icon} size="sm" className="text-muted-foreground" />
-      <Text numberOfLines={2} className="min-w-0 flex-1 text-sm text-foreground">{label}</Text>
-      {opens && <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />}
-    </Pressable>
-  )
-}
-
 /** The session's name, editable, from the listing `listed` it had when it opened. */
 function Rename({ listed }: { listed: ListedSession }) {
   const store = useContext(StoreContext)!
@@ -65,9 +54,9 @@ function Rename({ listed }: { listed: ListedSession }) {
     })
   return (
     <View className="gap-2">
-      <Text className="text-sm font-medium text-foreground">{RENAME_SESSION}</Text>
       <View className="flex-row items-center gap-2">
         <TextInput
+          autoFocus
           testID="rename-input"
           placeholderTextColorClassName="accent-muted-foreground"
           accessibilityLabel={SESSION_TITLE_LABEL}
@@ -84,10 +73,11 @@ function Rename({ listed }: { listed: ListedSession }) {
   )
 }
 
-/** The session's own controls on a phone: its name, its notifications, its
- * todo list, its background work, full screen, its latest prompts to edit,
- * retry, fork or revert to, and the undo of a revert. Each but the
- * notifications and full screen shows only where the session offers it. */
+/** The session's own controls on a phone: its changes, receipt and shell, its
+ * name, its notifications, its todo list, its background work, full screen,
+ * its latest prompts to edit, retry, fork or revert to, and the undo of a
+ * revert. Each but the notifications and full screen shows only where the
+ * session offers it. */
 export function SessionControlsSheet({
   sessionId,
   open,
@@ -107,6 +97,7 @@ export function SessionControlsSheet({
   const listing = useApp((state) => state.known[sessionId])
   const silence = useSilence(sessionId)
   const { said, pending, run } = useControl()
+  const [renaming, setRenaming] = useState(false)
   if (session === undefined) return null
   const has = (feature: string) => features.includes(feature)
   const todos = todosOf(session, null)
@@ -119,16 +110,19 @@ export function SessionControlsSheet({
         {undo && <SheetButton testID="undo-revert" icon={icons.retry} label={UNDO_REVERT_LABEL} disabled={!ready || pending} onPress={() => void run(() => store.getState().unrevert(sessionId))} />}
         <SaidLine said={said} />
       </>}>
-      {listing !== undefined && <Rename key={listing.id} listed={listing} />}
+      <ChatActions sessionId={sessionId} onClose={onClose} />
+      {listing !== undefined && <>
+        <ListRow testID="open-rename" icon={icons.rename} title={RENAME_SESSION} onPress={() => setRenaming(!renaming)} />
+        {renaming && <Rename key={listing.id} listed={listing} />}
+      </>}
       <RetryWait sessionId={sessionId} />
-      <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
-      {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
-      {hasTasks && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
-      <SheetRow
+      <ListRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} title={SESSION_NOTIFICATIONS} meta={silence ?? undefined} chevron onPress={() => open({ kind: "notifications" })} />
+      {todos.length > 0 && <ListRow testID="open-todos" icon={icons.todos} title={panelTitle(todos, null)} chevron onPress={() => open({ kind: "todos" })} />}
+      {hasTasks && <ListRow testID="open-background" icon={icons.background} title={TASKS_LABEL} chevron onPress={() => open({ kind: "background" })} />}
+      <ListRow
         testID="chat-full-screen"
         icon={icons.fullScreen}
-        label={FULL_SCREEN}
-        opens={false}
+        title={FULL_SCREEN}
         onPress={() => {
           onClose()
           onFullScreen()
@@ -138,7 +132,7 @@ export function SessionControlsSheet({
         <View testID="controls-prompts" className="gap-1">
           <Text className="text-sm font-medium text-foreground">{PROMPTS_LABEL}</Text>
           {listed.map((item) => (
-            <SheetRow key={item.key} testID={`open-prompt-${item.key}`} icon={icons.edit} label={brief(item.text)} onPress={() => open({ kind: "prompt", key: item.key })} />
+            <ListRow key={item.key} testID={`open-prompt-${item.key}`} icon={icons.edit} title={brief(item.text)} chevron onPress={() => open({ kind: "prompt", key: item.key })} />
           ))}
         </View>
       )}

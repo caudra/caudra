@@ -1,5 +1,22 @@
 import { cn } from "cn"
-import { LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
+  Columns2Icon,
+  CopyIcon,
+  ExternalLinkIcon,
+  GitForkIcon,
+  LinkIcon,
+  LoaderCircleIcon,
+  MessageSquarePlusIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
+  SquareTerminalIcon,
+  Trash2Icon,
+} from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { lazy, Suspense, useContext, useState } from "react"
 
@@ -28,7 +45,7 @@ export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
 const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
-  "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
+  "flex min-h-11 items-center gap-2 rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 [&_svg]:size-4 [&_svg]:shrink-0"
 
 /** The items of a session row's actions menu, which the row's menu root opens. */
 export default function SessionMenu({
@@ -84,10 +101,12 @@ export default function SessionMenu({
               if (isMobile) setOpenMobile(false)
             }}
           >
+            <MessageSquarePlusIcon aria-hidden />
             {OPEN_IN_CHAT_TAB}
           </DropdownMenu.Item>
           {!isMobile && (
             <DropdownMenu.Item className={MENU_ITEM} onSelect={() => open(session, { split: "right", beside: pane })}>
+              <Columns2Icon aria-hidden />
               {OPEN_BESIDE}
             </DropdownMenu.Item>
           )}
@@ -97,18 +116,18 @@ export default function SessionMenu({
               {subagents.map((subagent) => (
                 <DropdownMenu.Item
                   key={subagent.id}
-                  className={cn(MENU_ITEM, "gap-2")}
+                  className={MENU_ITEM}
                   onSelect={() => reveal({ kind: "subagent", id: subagent.id })}
                   data-testid="menu-subagent"
                 >
-                  <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin" />
+                  <LoaderCircleIcon aria-hidden className="animate-spin" />
                   <span className="truncate">{subagent.name}</span>
                 </DropdownMenu.Item>
               ))}
               {more > 0 && <DropdownMenu.Label className="px-3 py-1 pl-9 text-xs text-muted-foreground">{moreSubagents(more)}</DropdownMenu.Label>}
               {shells > 0 && (
-                <DropdownMenu.Item className={cn(MENU_ITEM, "gap-2")} onSelect={() => reveal({ kind: "shell", shell: newestShell(status) })} data-testid="menu-shells">
-                  <SquareTerminalIcon aria-hidden className="size-4 shrink-0" />
+                <DropdownMenu.Item className={MENU_ITEM} onSelect={() => reveal({ kind: "shell", shell: newestShell(status) })} data-testid="menu-shells">
+                  <SquareTerminalIcon aria-hidden />
                   {shellsLabel(shells)}
                 </DropdownMenu.Item>
               )}
@@ -126,19 +145,23 @@ export default function SessionMenu({
               ).catch(actionFailed)
             }
           >
+            {session.pinned ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />}
             {session.pinned ? "Unpin" : "Pin"}
           </DropdownMenu.Item>
           {session.pinned && (
             <>
               <DropdownMenu.Item className={MENU_ITEM} disabled={blocked || first} onSelect={() => move(-1)}>
+                <ArrowUpIcon aria-hidden />
                 Move pin up
               </DropdownMenu.Item>
               <DropdownMenu.Item className={MENU_ITEM} disabled={blocked || last} onSelect={() => move(1)}>
+                <ArrowDownIcon aria-hidden />
                 Move pin down
               </DropdownMenu.Item>
             </>
           )}
           <DropdownMenu.Item className={MENU_ITEM} disabled={blocked} onSelect={() => setRenaming(true)}>
+            <PencilIcon aria-hidden />
             Rename
           </DropdownMenu.Item>
           <DropdownMenu.Item
@@ -152,19 +175,22 @@ export default function SessionMenu({
               ).catch(actionFailed)
             }
           >
+            {session.archivedAt == null ? <ArchiveIcon aria-hidden /> : <ArchiveRestoreIcon aria-hidden />}
             {session.archivedAt == null ? ARCHIVE : "Unarchive"}
           </DropdownMenu.Item>
           <DropdownMenu.Item
-            className={cn(MENU_ITEM, "gap-3 text-destructive")}
+            className={cn(MENU_ITEM, "text-destructive")}
             disabled={blocked || held}
             onSelect={() => setDeleting(together)}
             data-testid="delete-session"
           >
+            <Trash2Icon aria-hidden />
             {deleteItemLabel(together.length)}
             {held && <span className="ml-auto text-xs text-muted-foreground">{HELD_IN_TERMINAL}</span>}
           </DropdownMenu.Item>
           {tree && (
             <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
+              <LinkIcon aria-hidden />
               Link to card…
             </DropdownMenu.Item>
           )}
@@ -180,6 +206,7 @@ export default function SessionMenu({
                   .catch(actionFailed)
               }}
             >
+              <GitForkIcon aria-hidden />
               Fork
             </DropdownMenu.Item>
           )}
@@ -190,10 +217,12 @@ export default function SessionMenu({
               copy(new URL(href, location.origin).href, "Session link")
             }
           >
+            <CopyIcon aria-hidden />
             Copy link
           </DropdownMenu.Item>
           <DropdownMenu.Item asChild className={MENU_ITEM}>
             <a href={href} target="_blank" rel="noopener noreferrer">
+              <ExternalLinkIcon aria-hidden />
               {OPEN_IN_BROWSER_TAB}
             </a>
           </DropdownMenu.Item>

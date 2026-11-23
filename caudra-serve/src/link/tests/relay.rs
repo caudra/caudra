@@ -42,6 +42,7 @@ use crate::link::api::local::own_uid;
 use crate::link::channels::open_native;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
+use crate::route::tests::loopback;
 use crate::test_server::private_dir;
 
 const HUB_ADDRESS: &str = "127.0.0.1:1";
@@ -141,7 +142,7 @@ impl Process {
         state: Option<TempDir>,
         policy: Policy,
     ) -> Self {
-        tokio::spawn(Arc::clone(hub).serve(hub_session));
+        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
         let options = LinkOptions {
             addresses: Vec::new(),

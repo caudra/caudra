@@ -2,12 +2,15 @@ import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { BatchEntry, CodeCall, ToolOutput } from "@/acp/structured"
+import { EMPTY_THREAD } from "@/btw/reducer"
+import { btwTranscript } from "@/btw/transcript"
 import { ParentContext } from "#web/chat/children/source"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
+import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
-import type { ChatEvent, ChatSession, Decision, Subagent } from "@/chat/types"
+import type { ChatEvent, ChatSession, Decision, Subagent, Transcript } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
 
 const SESSION = "parent"
@@ -18,6 +21,7 @@ const NESTED_CHIP = "may write"
 const CHILD: Subagent = { id: "trace-the-callers", label: "Trace the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${SESSION}/trace-the-callers` }
 const HOSTED_SHELL: CodeCall = { server: "caudra", tool: "shell", title: "cargo test", input: {}, status: "running", hosted: { tool: "shell", effect: "mutating" } }
 const HOSTED_TASK: CodeCall = { server: "caudra", tool: "task", title: CHILD.label, input: {}, status: "running", hosted: { tool: "task", effect: "orchestrator" } }
+const ASIDE = "aside-1"
 const SNIPPET: BatchEntry = {
   tool: "code", effect: "mutating", summary: "Run the tests", status: "Running",
   output: { Code: { code: "await shell('cargo test')", outcome: { status: "running" }, calls: [HOSTED_TASK, HOSTED_SHELL] } },
@@ -40,7 +44,7 @@ function running(): ChatSession {
   return { ...reduced, subagents: [CHILD], delegations: { [`${BATCH}:0:0`]: CHILD.id } }
 }
 
-function rendered(session: ChatSession, decisions?: readonly Decision[]): HTMLElement {
+function rendered(session: ChatSession, decisions?: readonly Decision[], transcript: Transcript = session, key = toolKey(BATCH)): HTMLElement {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -55,8 +59,8 @@ function rendered(session: ChatSession, decisions?: readonly Decision[]): HTMLEl
     <StoreContext value={store}>
       <ParentContext value={{ sessionId: SESSION, subscribe: () => () => undefined, get: () => session }}>
         <ServicesContext value={{ sessionId: SESSION }}>
-          <TranscriptContext value={fixedTranscript(session)}>
-            <CallDecisionContext value={{ id: BATCH, decisions }}>
+          <TranscriptContext value={fixedTranscript(transcript)}>
+            <CallDecisionContext value={{ key, id: BATCH, decisions }}>
               <OutputBody output={OUTPUT} scope="nested-runner" />
             </CallDecisionContext>
           </TranscriptContext>
@@ -73,6 +77,17 @@ const rowOf = (host: HTMLElement, target: string) =>
 test("a shell a batch's snippet runs shows what it printed, never what the batch's own call of the same index did", () => {
   const host = rendered(running())
 
+  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".tool-tail")!.textContent).toBe(SNIPPET_SHELL_TAIL)
+  expect(rowOf(host, SIBLING.summary).querySelector(".tool-tail")!.textContent).toBe(SIBLING_TAIL)
+})
+
+test("a batch in a side answer shows what its calls print, under keys the side thread leads with its exchange's", () => {
+  const answer = running()
+  const thread = btwTranscript({ ...EMPTY_THREAD, exchanges: [{ key: ASIDE, question: "What ran?", asideId: ASIDE, answer, outcome: "pending" }] })
+  const key = Object.keys(thread.entities).find((entity) => entity.endsWith(toolKey(BATCH)))!
+  const host = rendered(answer, undefined, thread, key)
+
+  expect(key).not.toBe(toolKey(BATCH))
   expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".tool-tail")!.textContent).toBe(SNIPPET_SHELL_TAIL)
   expect(rowOf(host, SIBLING.summary).querySelector(".tool-tail")!.textContent).toBe(SIBLING_TAIL)
 })

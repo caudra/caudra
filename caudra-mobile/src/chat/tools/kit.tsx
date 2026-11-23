@@ -10,7 +10,7 @@ import { useOpen } from "@/chat/tools/pins"
 import { useLiveTail } from "@/chat/transcript"
 import { useClippedText } from "@/headless/clipped"
 import { useFoldKey } from "~/chat/services"
-import { CLOSED_MARK, Fold, OPEN_MARK } from "~/chat/tools/line"
+import { Fold, FoldMark } from "~/chat/tools/line"
 import { CodeBlock } from "~/markdown/code-block"
 import { MONO } from "~/markdown/fonts"
 import { LinkText, useFileOpener } from "~/markdown/markdown"
@@ -64,7 +64,7 @@ export function TextBlock({ text }: { text: string }) {
         </Text>
       </ScrollView>
       {more !== null && (
-        <Pressable testID="tool-show-more" onPress={showMore} className="min-h-8 justify-center">
+        <Pressable testID="tool-show-more" accessibilityRole="button" onPress={showMore} className="min-h-11 justify-center self-start">
           <Text className="text-xs text-primary">{more}</Text>
         </Pressable>
       )}
@@ -123,7 +123,7 @@ export function Entries<T>({ entries, children }: { entries: readonly T[]; child
 export function Details({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   const [open, setOpen] = useOpen(useFoldKey(`${useContext(BodyFold)}/${id}`), false)
   return (
-    <Fold line={<Text className="min-w-0 flex-1 text-sm text-foreground">{title}</Text>} open={open} toggle={() => setOpen(!open)}>
+    <Fold line={<Text className="min-w-0 flex-1 text-sm text-foreground">{title}</Text>} open={open} toggle={() => setOpen(!open)} marked>
       <View className="ml-5 gap-1">{children}</View>
     </Fold>
   )
@@ -153,8 +153,8 @@ function JsonNode({ row, onToggle }: { row: TreeRow; onToggle: () => void }) {
   const long = typeof value === "string" && value.length > SUMMARY_CHARS
   return (
     <View testID="json-row" style={indent(row.path.length)}>
-      <Pressable disabled={open === undefined} accessibilityRole={open === undefined ? undefined : "button"} accessibilityState={open === undefined ? undefined : { expanded: open }} onPress={onToggle} className="min-h-6 flex-row items-start gap-1">
-        <Text className={`w-3 ${MUTED}`}>{open === undefined ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
+      <Pressable disabled={open === undefined} accessibilityRole={open === undefined ? undefined : "button"} accessibilityState={open === undefined ? undefined : { expanded: open }} onPress={onToggle} className={`${open === undefined ? "min-h-6" : "min-h-11"} flex-row items-start gap-1`}>
+        <FoldMark open={open} />
         <Text selectable style={MONO} className="min-w-0 flex-1 text-xs text-foreground">
           {key !== undefined && keyLabel(key) + KEY_SEPARATOR}
           {isContainer(value) ? brackets(row) : leafText(value)}

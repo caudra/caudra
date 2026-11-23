@@ -18,6 +18,7 @@ h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-
 h3-quinn = { workspace = true }
 http = { workspace = true }
 quinn = { workspace = true }
+ring = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }

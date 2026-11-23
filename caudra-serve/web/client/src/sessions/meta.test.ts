@@ -52,6 +52,7 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/task-list-result.json": taskListResultSchema,
   "acp/task-list.json": taskListSchema,
   "acp/task-transcript-end.json": taskTranscriptSchema,
+  "acp/task-transcript-invocation.json": taskTranscriptSchema,
   "acp/task-transcript-result.json": taskTranscriptResultSchema,
   "acp/task-transcript-saved.json": taskTranscriptSavedSchema,
   "acp/task-transcript.json": taskTranscriptSchema,

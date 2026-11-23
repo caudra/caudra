@@ -6,7 +6,7 @@ import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { NO_TURNS, NO_USAGE, type Turn, type Turns } from "@/chat/turns"
 import type { ChatEvent, ChatItem, ChatSession, Transcript } from "@/chat/types"
-import { TRANSCRIPT_PAGE_MESSAGES, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
+import { TRANSCRIPT_PAGE_MESSAGES, type TaskRun, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
 
 import { positionalIds } from "./vendor/ids"
@@ -34,6 +34,8 @@ export interface PageRead {
   have: readonly string[]
   /** It reads before the first held page, not on to the end. */
   earlier?: true
+  /** The past run it reads, where the conversation shows one rather than the task's newest. */
+  run?: TaskRun
 }
 
 export interface HeldPage {
@@ -62,6 +64,8 @@ export interface History {
   earlier: boolean
   /** A save or an end calls for the tail again. */
   stale: boolean
+  /** The last read failed: none is made again until a save, the end or the reader asks. */
+  failed: boolean
 }
 
 /** Whether a live item no held page shows is older than the snapshot's end, or newer than all of it. */
@@ -85,6 +89,8 @@ export interface ChildConversation {
   parentToolCallId: string | null
   /** The conversation is drawn on saved pages: this page saw only part of it live. */
   paged: boolean
+  /** The past run it shows, read from its saved pages alone, or null where it follows the task. */
+  run: TaskRun | null
   live: ChatSession
   /** Live ids in the order their first frame came. */
   arrivals: readonly string[]
@@ -114,6 +120,7 @@ const EMPTY_HISTORY: History = {
   next: null,
   earlier: false,
   stale: false,
+  failed: false,
 }
 
 function liveSession(id: string): ChatSession {
@@ -123,13 +130,15 @@ function liveSession(id: string): ChatSession {
 const NO_SAVED: ChildConversation["saved"] = { transcript: liveSession(""), ids: {} }
 
 /** A child's conversation before any frame of it. A child whose calls the
- * parent is told is read from saved pages only, as one saved without ids. */
-export function newConversation(subagentId: string, sessionId: string | null, parentToolCallId: string | null, paged: boolean): ChildConversation {
+ * parent is told is read from saved pages only, as one saved without ids,
+ * and so is a past `run`. */
+export function newConversation(subagentId: string, sessionId: string | null, parentToolCallId: string | null, paged: boolean, run: TaskRun | null = null): ChildConversation {
   return {
     subagentId,
     sessionId,
     parentToolCallId,
     paged: paged || sessionId === null,
+    run,
     live: liveSession(sessionId ?? subagentId),
     arrivals: [],
     verdicts: {},
@@ -325,18 +334,18 @@ export function applySave(conversation: ChildConversation, save: TranscriptSaved
   }
   const continued = history.invocationId !== null && save.invocationId !== history.invocationId
   const told = continued ? save.messages : Math.max(history.told, save.messages)
-  return { ...conversation, history: { ...history, invocationId: save.invocationId, told, stale: history.stale || !history.stableIds } }
+  return { ...conversation, history: { ...history, invocationId: save.invocationId, told, stale: history.stale || !history.stableIds, failed: false } }
 }
 
 /** The child ended: the next read of its tail tells whether its saved
  * transcript is whole, and which live items it never saved. A child seen
  * whole live reads it too, once. */
 export function applyEnd(conversation: ChildConversation): ChildConversation {
-  return conversation.history.finished ? conversation : { ...conversation, history: { ...conversation.history, stale: true } }
+  return conversation.history.finished ? conversation : { ...conversation, history: { ...conversation.history, stale: true, failed: false } }
 }
 
 export function applyEarlier(conversation: ChildConversation): ChildConversation {
-  return { ...conversation, history: { ...conversation.history, earlier: true } }
+  return { ...conversation, history: { ...conversation.history, earlier: true, failed: false } }
 }
 
 function pageStart(page: TranscriptPage, read: PageRead): number {
@@ -345,8 +354,10 @@ function pageStart(page: TranscriptPage, read: PageRead): number {
   return page.prevCursor == null ? 0 : page.prevCursor + TRANSCRIPT_PAGE_MESSAGES
 }
 
-/** A page `read` answered. */
+/** A page `read` answered. A page of another run than the past one the
+ * conversation shows answers no read it made, and changes nothing. */
 export function applyPage(conversation: ChildConversation, read: PageRead, page: TranscriptPage): ChildConversation {
+  if (conversation.run !== null && page.invocationId !== conversation.run.invocationId) return conversation
   const { history } = conversation
   const held = history.snapshotId ?? null
   if (page.snapshotChanged || (held !== null && page.snapshotId !== undefined && page.snapshotId !== held)) {
@@ -380,6 +391,7 @@ export function applyPage(conversation: ChildConversation, read: PageRead, page:
       next: onward,
       earlier: read.earlier === undefined && history.earlier,
       stale: false,
+      failed: false,
     },
     saved: savedOf(pages),
   })
@@ -390,9 +402,9 @@ export function pageTranscript(page: TranscriptPage, start: number): Transcript 
   return applyPage(newConversation(page.taskId, null, null, true), { position: start, have: [] }, page).shown
 }
 
-/** A read that failed: the conversation keeps what it holds, and reads again at the next save. */
+/** A read that failed: the conversation keeps what it holds, and reads again at the next save, at its end, or when asked. */
 export function applyReadFailed(conversation: ChildConversation): ChildConversation {
-  return { ...conversation, history: { ...conversation.history, reading: null, next: null, earlier: false, stale: false } }
+  return { ...conversation, history: { ...conversation.history, reading: null, next: null, earlier: false, stale: false, failed: true } }
 }
 
 /** The live ids, and the messages that own live calls, that no held page
@@ -411,8 +423,13 @@ export function unplaced(conversation: ChildConversation): string[] {
 
 /** The read the conversation needs next, or null while it needs none or one is out. */
 export function nextRead(conversation: ChildConversation): PageRead | null {
+  const read = pageNeeded(conversation)
+  return read === null || conversation.run === null ? read : { ...read, run: conversation.run }
+}
+
+function pageNeeded(conversation: ChildConversation): PageRead | null {
   const { history } = conversation
-  if (history.reading !== null || (!conversation.paged && !history.stale)) return null
+  if (history.reading !== null || history.failed || (!conversation.paged && !history.stale)) return null
   const have = history.stableIds ? unplaced(conversation) : []
   if (history.snapshotId === undefined) return { position: "end", have }
   const snapshot = history.snapshotId === null ? {} : { snapshotId: history.snapshotId }

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual"
 import { cn } from "cn"
-import { FileIcon, FolderGit2Icon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
+import { CopyIcon, FileDiffIcon, FileIcon, FolderGit2Icon, FolderOpenIcon, GitMergeIcon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
 
 import type { WorktreeRef } from "@/center/model"
 import { FileTypeIcon } from "#web/components/file-icon"
@@ -189,15 +189,15 @@ function ChangeItem({ line, tree, index, style, tabbable, busy, onKeyDown, onFoc
   const changeable = linePaths(line).length > 0
   const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
   const menu = <ContextMenuContent className="w-48">
-    {file && conflicted && <ContextMenuItem onSelect={openMerge}>{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
-    {file && <ContextMenuItem onSelect={openChanges}>Open Changes</ContextMenuItem>}
-    {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
-    {nested && <ContextMenuItem onSelect={openFile}>Reveal in Files</ContextMenuItem>}
+    {file && conflicted && <ContextMenuItem onSelect={openMerge}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
+    {file && <ContextMenuItem onSelect={openChanges}><FileDiffIcon />Open Changes</ContextMenuItem>}
+    {file && <ContextMenuItem disabled={missing} onSelect={openFile}><FileIcon />Open File</ContextMenuItem>}
+    {nested && <ContextMenuItem onSelect={openFile}><FolderOpenIcon />Reveal in Files</ContextMenuItem>}
     {file && <ContextMenuSeparator />}
-    {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
-    {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
+    {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? <MinusIcon /> : <PlusIcon />}{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
+    {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}><Undo2Icon />Discard Changes…</ContextMenuItem>}
     {(changeable || nested) && <ContextMenuSeparator />}
-    <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
+    <ContextMenuItem onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
   </ContextMenuContent>
   return <LazyContextMenu content={menu}>
     <div className={cn(ROW, LINE)} style={style}>

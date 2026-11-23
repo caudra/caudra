@@ -1,11 +1,12 @@
-import { beforeEach, expect, jest, test } from "@jest/globals"
+import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globals"
 
 import { CONNECTION_NOTES, NoAnswer, OtherServer } from "@/connection/diagnosis"
 import { SILENT } from "@/lib/notifier"
 import { DEVICE_TOKEN, type TokenStorage } from "@/store/shell"
-import { createConnection, type ConnectionDeps } from "~/servers/connection"
+import { createConnection, type AddressChange, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
 import type { ServerRecord } from "~/servers/registry"
 import { CHALLENGE_PATH, expectedProof, PAIRING, type Pairing, type Sha256 } from "~/servers/trust"
+import { UPGRADE_FIRST_MS, UPGRADE_MAX_MS, UPGRADE_RETRY_MS } from "~/servers/upgrade"
 
 /** The vector `caudra-serve/src/device_proof.rs` checks its proof against. */
 const VECTOR: Pairing = { server: "gYja-j5OURPp6xatEzXR4Q", device: "AAAAAAAAAAAAAAAAAAAAAA", key: "LaWmasF9pRmqPesYucuPqsdaDdHujKyWS43CiPTscb8" }
@@ -17,7 +18,13 @@ const OK = 200
 const WIFI = "WIFI"
 const CELLULAR = "CELLULAR"
 const PHONE_IP = "192.168.1.30"
+const RELAY = "https://quiet-otter.d.caudra.net"
+/** A server the phone last reached through the relay, which it also lists on the home network. */
+const RELAYED: ServerRecord = { id: "server", name: "home", addresses: [{ kind: "direct", url: HOME_LAN }, { kind: "connect", url: RELAY }], lastWorking: RELAY }
+const UNREACHABLE = "Network request failed"
 /** How the native client fails to reach an address: its message names the address, which the app never shows. */
+/** The timer the platform runs, kept before a test fakes them. */
+const realSetTimeout = globalThis.setTimeout
 const REFUSED_AT_ADDRESS = "fetch failed: java.net.ConnectException: Failed to connect to /192.168.1.20:22837"
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
@@ -44,6 +51,13 @@ jest.mock("expo-network", () => ({
   getIpAddressAsync: async () => PHONE_IP,
 }))
 
+/** The proof the paired server answers the challenge `init` carries with. */
+function proofFor(init: RequestInit): Promise<string> {
+  const { nonce } = JSON.parse(String(init.body)) as { nonce: string }
+  const bytes = Uint8Array.from(atob(nonce.replaceAll("-", "+").replaceAll("_", "/") + "="), (char) => char.charCodeAt(0))
+  return expectedProof(sha256, VECTOR, new Headers(init.headers).get("Origin")!, bytes)
+}
+
 /** The paired server at `HOME_LAN`: it proves `VECTOR`, lists no devices, answers each challenge only once the test lets it, and nothing else. */
 function homeServer() {
   const sent: Sent[] = []
@@ -54,9 +68,7 @@ function homeServer() {
     const { pathname } = new URL(url)
     if (pathname === DEVICES_PATH) return Response.json([], { status: OK })
     if (pathname !== CHALLENGE_PATH) return new Promise<Response>(() => undefined)
-    const { nonce } = JSON.parse(String(init.body)) as { nonce: string }
-    const bytes = Uint8Array.from(atob(nonce.replaceAll("-", "+").replaceAll("_", "/") + "="), (char) => char.charCodeAt(0))
-    const proof = await expectedProof(sha256, VECTOR, new Headers(init.headers).get("Origin")!, bytes)
+    const proof = await proofFor(init)
     if (answered > 0) answered -= 1
     else await new Promise<void>((resolve) => held.push(resolve))
     return Response.json({ proof })
@@ -76,18 +88,42 @@ function memoryStorage(entries: Record<string, string>): TokenStorage {
   return { getItem: (key) => items.get(key) ?? null, setItem: (key, value) => void items.set(key, value), removeItem: (key) => void items.delete(key) }
 }
 
-function connect(pairingSignal?: AbortSignal) {
+/**
+ * The paired server, reached at `RELAY` and, once the phone comes home, at `HOME_LAN`: both prove `VECTOR` at once and
+ * list no devices, and nothing else answers.
+ */
+function relayedServer() {
+  const sent: Sent[] = []
+  let home = false
+  mockFetch.mockImplementation(async (url, init) => {
+    sent.push({ url, init })
+    const { origin, pathname } = new URL(url)
+    if (origin === HOME_LAN && !home) throw new TypeError(UNREACHABLE)
+    if (pathname === DEVICES_PATH) return Response.json([], { status: OK })
+    if (pathname !== CHALLENGE_PATH) return new Promise<Response>(() => undefined)
+    return Response.json({ proof: await proofFor(init) })
+  })
+  return {
+    comeHome: () => {
+      home = true
+    },
+    challengesAt: (at: string) => sent.filter(({ url }) => url === new URL(CHALLENGE_PATH, at).href).length,
+    tokensSentTo: () => sent.filter(({ init }) => new Headers(init.headers).has("Authorization")).map(({ url }) => new URL(url).origin),
+  }
+}
+
+function connect(pairingSignal?: AbortSignal, server = SERVER, changed: ConnectionDeps["changed"] = () => undefined) {
   const storage = memoryStorage({ [DEVICE_TOKEN]: TOKEN, [PAIRING]: JSON.stringify(VECTOR) })
   const quiet = { read: () => null, write: () => undefined }
   const deps: ConnectionDeps = {
     storage,
     notify: SILENT,
-    changed: () => undefined,
+    changed,
     files: { outbox: quiet, snapshot: quiet, wipe: () => undefined },
     followTurn: async () => undefined,
     ...(pairingSignal && { pairingSignal }),
   }
-  return createConnection(SERVER, deps)
+  return createConnection(server, deps)
 }
 
 /** Lets every settled promise run its callbacks. */
@@ -100,8 +136,93 @@ async function until(ready: () => boolean) {
   for (let turn = 0; turn < 50 && !ready(); turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
+/** Runs due fake timers, and lets the platform's digests finish in real time, until `ready` holds, a bounded number of turns. */
+async function untilFaked(ready: () => boolean) {
+  for (let turn = 0; turn < 200 && !ready(); turn += 1) {
+    await new Promise((resolve) => realSetTimeout(resolve, 1))
+    await jest.advanceTimersByTimeAsync(0)
+  }
+}
+
+/** A connection to `RELAYED`, woken, which `use` gets once it settled on the relay, and which sleeps again after. */
+async function onRelay(use: (relayed: { server: ReturnType<typeof relayedServer>; changes: AddressChange[]; connection: ServerConnection }) => Promise<void>) {
+  const server = relayedServer()
+  const changes: AddressChange[] = []
+  const connection = connect(undefined, RELAYED, (change) => void changes.push(change))
+  try {
+    void connection.wake()
+    await untilFaked(() => connection.route.getState() !== null)
+    expect(connection.route.getState()).toEqual({ url: RELAY, kind: "connect", reach: "checking" })
+    await use({ server, changes, connection })
+  } finally {
+    connection.suspend()
+  }
+}
+
+/** Waits `ms`, then lets the look it starts end. */
+async function after(ms: number, settled: () => boolean) {
+  await jest.advanceTimersByTimeAsync(ms)
+  await untilFaked(settled)
+}
+
 beforeEach(() => {
   mockFetch.mockReset()
+})
+
+describe("on the relay", () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] })
+  })
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  test("the app keeps looking for the home address and moves requests there once it proves the paired server", () =>
+    onRelay(async ({ server, changes, connection }) => {
+      await after(UPGRADE_FIRST_MS, () => connection.route.getState()?.reach === "relay-only")
+      expect(connection.route.getState()?.reach).toBe("relay-only")
+
+      server.comeHome()
+      await after(UPGRADE_RETRY_MS, () => connection.route.getState()?.url === HOME_LAN)
+
+      expect(connection.route.getState()).toEqual({ url: HOME_LAN, kind: "direct", reach: "closest" })
+      expect(changes).toContainEqual({ lastWorking: HOME_LAN })
+      await connection.request(DEVICES_PATH)
+      expect(server.tokensSentTo().at(-1)).toBe(HOME_LAN)
+    }))
+
+  test("in the background the app stops looking", () =>
+    onRelay(async ({ server, connection }) => {
+      connection.suspend()
+      const looked = server.challengesAt(HOME_LAN)
+
+      server.comeHome()
+      await after(UPGRADE_MAX_MS, () => false)
+
+      expect(server.challengesAt(HOME_LAN)).toBe(looked)
+    }))
+
+  test.each<[string, (connection: ServerConnection) => void]>([
+    ["a network change", () => {
+      for (const listener of mockNetwork) listener({ type: CELLULAR, isConnected: true })
+    }],
+    ["a return to the foreground", (connection) => {
+      connection.suspend()
+      void connection.wake()
+    }],
+  ])("after %s the app looks again soon, not after the longer wait", (_case, restart) =>
+    onRelay(async ({ server, connection }) => {
+      await after(UPGRADE_FIRST_MS, () => connection.route.getState()?.reach === "relay-only")
+      restart(connection)
+      await untilFaked(() => connection.route.getState()?.reach === "checking")
+      const looked = server.challengesAt(HOME_LAN)
+
+      server.comeHome()
+      await after(UPGRADE_FIRST_MS, () => connection.route.getState()?.url === HOME_LAN)
+
+      expect(server.challengesAt(HOME_LAN)).toBeGreaterThan(looked)
+      expect(connection.route.getState()?.url).toBe(HOME_LAN)
+    }))
 })
 
 test("a request proves the address first, and the image access appears only once it has", async () => {

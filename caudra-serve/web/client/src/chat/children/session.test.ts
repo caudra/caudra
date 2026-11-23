@@ -3,11 +3,11 @@ import { readFileSync } from "node:fs"
 
 import type { SubagentReport } from "@/acp/meta"
 import { emptySession, guidanceQueuedText, itemsOf, reduce } from "@/chat/reducer"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 
-import { childReads, delegatedAt, reduceChildren } from "./session"
+import { childPath, childReads, childShown, delegatedAt, reduceChildren } from "./session"
 import { cardKind } from "./vendor/links"
 
 const PARENT = "parent"
@@ -192,5 +192,62 @@ describe("a child's prefill", () => {
     ["a reload after a frame in the same batch starts without it", [frame, { type: "reset" }], false],
   ])("%s", (_name, events, kept) => {
     expect(Object.hasOwn(after(events).childPrefill, CHILD)).toBe(kept)
+  })
+})
+
+describe("the path to a child", () => {
+  const NESTED = "read-the-tests"
+  const DEEPEST = "grep-the-tests"
+  const row = (id: string, parentSessionId?: string, childSessionId?: string): Subagent => ({
+    id,
+    label: id,
+    state: "working",
+    tokens: null,
+    activity: null,
+    error: null,
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    ...(childSessionId === undefined ? {} : { childSessionId }),
+  })
+  const listing = (...subagents: Subagent[]): ChatSession => ({ ...emptySession(PARENT, null), subagents })
+  const ids = (session: ChatSession, subagentId: string) => childPath(session, subagentId).map((step) => step.id)
+
+  test.each<[string, Subagent[], string, string[]]>([
+    ["a child the root started is a path of itself", [row(CHILD)], CHILD, [CHILD]],
+    ["a child the root names as its parent is a path of itself", [row(CHILD, PARENT)], CHILD, [CHILD]],
+    ["a nested child follows each parent's session to the root", [row(CHILD), row(NESTED, `${PARENT}/${CHILD}`), row(DEEPEST, `${PARENT}/${NESTED}`)], DEEPEST, [CHILD, NESTED, DEEPEST]],
+    ["a parent's session found by the session its row names", [row(CHILD, undefined, "elsewhere"), row(NESTED, "elsewhere")], NESTED, [CHILD, NESTED]],
+    ["a parent the root does not list ends the path", [row(NESTED, `${PARENT}/${CHILD}`)], NESTED, [NESTED]],
+    ["parents that loop end the path", [row(CHILD, `${PARENT}/${NESTED}`), row(NESTED, `${PARENT}/${CHILD}`)], NESTED, [CHILD, NESTED]],
+    ["a child the root does not list has no path", [row(CHILD)], OTHER, []],
+  ])("%s", (_name, subagents, subagentId, path) => {
+    expect(ids(listing(...subagents), subagentId)).toEqual(path)
+  })
+})
+
+describe("what a child's view shows", () => {
+  const opened = (tier: ChatSession["childTier"]) =>
+    childReads(after([{ type: "child-opened", subagentId: CHILD }], { ...emptySession(PARENT, null), readiness: "ready", childTier: tier })).session
+  const answered = (session: ChatSession, page: Partial<TranscriptPage> = {}) => {
+    const event = wholePage(session.childConversations[CHILD].history.reading)
+    return after([event.type === "child-page" ? { ...event, page: { ...event.page, ...page } } : event], session)
+  }
+  const failed = (session: ChatSession) => after([{ type: "child-page-failed", subagentId: CHILD }], session)
+
+  test("a saved conversation loads, then shows its rows, or why it shows none", () => {
+    const loading = opened("sessions")
+
+    expect(childShown(loading, CHILD, true)).toBe("loading")
+    expect(childShown(answered(loading), CHILD, true)).toBe("rows")
+    expect(childShown(answered(loading, { updates: [], total: 0, end: 0, snapshotId: null }), CHILD, true)).toBe("empty")
+    expect(childShown(failed(loading), CHILD, true)).toBe("failed")
+    expect(childShown(loading, CHILD, false)).toBe("needs-update")
+    expect(childShown(loading, OTHER, true)).toBe("unavailable")
+  })
+
+  test("a Vendor child shows the calls its parent was told of, and is unavailable without them", () => {
+    const unread = failed(opened("vendor"))
+
+    expect(childShown(unread, CHILD, true)).toBe("unavailable")
+    expect(childShown({ ...unread, children: { [CHILD]: ["tool:read"] } }, CHILD, true)).toBe("calls")
   })
 })

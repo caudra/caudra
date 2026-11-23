@@ -81,7 +81,7 @@ export function ToolBody({ item }: { item: ToolItem }) {
   const { call } = item
   const { structured, toolName } = call
   const shown = useMemo(() => shownOf(structured, toolEntry(structured?.card?.family, toolName).drafts), [structured, toolName])
-  const runner = useMemo(() => rowRunner(item.id), [item.id])
+  const runner = useMemo(() => rowRunner(item), [item])
   const command = shownCommand(call)
   const sent = useMemo(() => (shown === null ? call.content.filter(drawn) : []), [shown, call.content])
   const raw = shown === null && sent.length === 0 && !isOpen(call.execution) && call.rawOutput != null && call.rawOutput !== ""

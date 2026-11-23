@@ -33,6 +33,7 @@ use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
 use crate::auth::Auth;
 use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
+use crate::route::Route;
 use crate::websocket::{self, Upgrade};
 
 /// What starts every header only the hub sets on a request for a node, and
@@ -59,13 +60,16 @@ const NODE_FAILED: &str = "The node did not answer this request\n";
 #[derive(Clone)]
 pub(crate) struct HubLink {
     pub(crate) link: Link,
+    /// How the link reaches the hub.
+    pub(crate) route: Route,
     closed_with: Arc<OnceLock<CloseCode>>,
 }
 
 impl HubLink {
-    pub(crate) fn new(link: Link) -> Self {
+    pub(crate) fn new(link: Link, route: Route) -> Self {
         Self {
             link,
+            route,
             closed_with: Arc::default(),
         }
     }

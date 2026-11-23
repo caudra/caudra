@@ -14,7 +14,9 @@ import {
 } from "@/acp/controls"
 import { Composer } from "#web/composer/composer"
 import { BTW_ASK } from "@/acp/btw"
-import { textAttachment } from "@/composer/draft"
+import { NEWER_SERVER, PDF_FEATURE } from "@/acp/composer"
+import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
+import { ATTACH_IMAGES, ATTACH_ITEMS, ATTACH_LABEL, textAttachment } from "@/composer/draft"
 import { EDIT_GONE, EDIT_SEND } from "@/composer/lanes"
 import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
@@ -165,6 +167,40 @@ test("a second press on Send for an edit whose prompt moved on leaves the draft 
 
   expect(agent.requests(PROMPT)).toHaveLength(1)
   expect(store.getState().drafts[SESSION]?.text).toBe(STASHED)
+})
+
+async function attachMenu(container: HTMLElement) {
+  const trigger = container.querySelector<HTMLElement>(`[aria-label="${ATTACH_LABEL}"]`)!
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+}
+
+test.each([
+  ["an older server", [], [ATTACH_ITEMS.images, `${ATTACH_ITEMS.pdf}${NEWER_SERVER}`], [false, true]],
+  ["a server with PDFs and MCP resources", [PDF_FEATURE, MCP_RESOURCES_FEATURE], Object.values(ATTACH_ITEMS), [false, false, false]],
+])("Attach on %s offers what the server reads", async (_, features, labels, disabled) => {
+  const [container] = await composer(features)
+
+  const items = await attachMenu(container)
+
+  expect(items.map((item) => item.textContent)).toEqual(labels)
+  expect(items.map((item) => item.hasAttribute("data-disabled"))).toEqual(disabled)
+})
+
+test("picking Images opens the file chooser and gives the message box the focus back", async () => {
+  const [container] = await composer([])
+  const chooser = container.querySelector<HTMLInputElement>(`input[aria-label="${ATTACH_IMAGES}"]`)!
+  let chosen = 0
+  chooser.addEventListener("click", (event) => {
+    event.preventDefault()
+    chosen++
+  })
+
+  const [images] = await attachMenu(container)
+  await act(async () => images!.click())
+  await until(() => document.activeElement === container.querySelector("textarea"))
+
+  expect(chosen).toBe(1)
 })
 
 test("a listed session that changes leaves the composer as it was while no mention is typed", async () => {

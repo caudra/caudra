@@ -25,7 +25,8 @@ use http::header::SEC_WEBSOCKET_VERSION;
 use http::request::Builder;
 use http::{HeaderMap, Method, Request};
 use quinn::{
-    ClientConfig, ConnectError, Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime,
+    ClientConfig, ConnectError, Connection, ConnectionError, Endpoint, EndpointConfig, Runtime,
+    TokioRuntime,
 };
 use socket2::{Domain, Protocol as IpProtocol, Socket, Type};
 use thiserror::Error;
@@ -39,6 +40,7 @@ use url::Url;
 use crate::H3_NO_ERROR;
 use crate::acked::AckedBidi;
 use crate::frames::{Bounded, ClientConnection, ClientOpener, STREAM_OPENED};
+use crate::punch::{Puncher, punching_endpoint};
 
 /// What a socket holds between its stream and its user.
 pub const SOCKET_BUFFER: usize = 64 * 1024;
@@ -154,6 +156,16 @@ pub fn client_endpoint() -> Result<Endpoint, Unanswered> {
         Arc::new(TokioRuntime),
     )
     .map_err(Unanswered::Endpoint)
+}
+
+/// [`client_endpoint`], taking no greased QUIC bit, and what punches holes
+/// from its socket. Must be called within a Tokio runtime.
+pub fn punch_endpoint() -> Result<(Endpoint, Puncher), Unanswered> {
+    let socket = client_socket().map_err(Unanswered::Endpoint)?;
+    TokioRuntime
+        .wrap_udp_socket(socket)
+        .and_then(|socket| punching_endpoint(socket, None))
+        .map_err(Unanswered::Endpoint)
 }
 
 /// A QUIC connection from `endpoint` with `config` to `host` at one of

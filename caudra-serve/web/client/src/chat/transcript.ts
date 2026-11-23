@@ -2,6 +2,8 @@ import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from
 
 import type { EditRequest, ChangeView } from "@/acp/changes"
 import type { OutputPage } from "@/acp/structured"
+import { EMPTY_THREAD, type BtwThread } from "@/btw/reducer"
+import { btwTranscript, type BtwTranscript } from "@/btw/transcript"
 import { isOpen } from "@/chat/calls"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
@@ -22,6 +24,8 @@ export interface ChatServices {
   sessionId?: string
   rootSessionId?: string
   childConversation?: boolean
+  /** The rows are a side thread's, which the session's history never holds. */
+  sideThread?: boolean
   outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild?: (id: string, kind: "subagent" | "task") => Promise<void>
   /** One edit's change as the server diffs it, or null where it cannot. */
@@ -61,14 +65,19 @@ export function useWatchedTranscript(inline?: string): TranscriptSource {
   }, [store, inline])
 }
 
-/** The answer to the side question `key` of the session `sessionId`, which
- * each row reads piece by piece as it grows. */
-export function useAsideTranscript(sessionId: string, key: string): TranscriptSource {
+/** The side thread of the session `sessionId` as one conversation, the same
+ * transcript until the thread changes. */
+export function useBtwTranscript(sessionId: string): TranscriptSource {
   const store = useContext(StoreContext)!
   return useMemo(() => {
-    const answer = () => store.getState().btwThreads[sessionId]?.exchanges.find((exchange) => exchange.key === key)?.answer
-    return { subscribe: store.subscribe, get: () => answer() ?? EMPTY_TRANSCRIPT }
-  }, [store, sessionId, key])
+    let shown: { thread: BtwThread; transcript: BtwTranscript } | null = null
+    const get = () => {
+      const thread = store.getState().btwThreads[sessionId] ?? EMPTY_THREAD
+      if (shown?.thread !== thread) shown = { thread, transcript: btwTranscript(thread, shown?.transcript ?? null) }
+      return shown.transcript
+    }
+    return { subscribe: store.subscribe, get }
+  }, [store, sessionId])
 }
 
 /** What `pick` reads of `source`, the same value until `same` says it changed. */

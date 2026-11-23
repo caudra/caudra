@@ -1,10 +1,11 @@
+import { CopyIcon, LinkIcon, MousePointerIcon, TextQuoteIcon } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { copy } from "#web/lib/clipboard"
 import type { FrameMenu } from "./dom-messages"
 import type { DomTarget } from "@/browser/schema"
 
 export const MENU_ITEM =
-  "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 sm:min-h-8"
+  "flex min-h-11 items-center gap-2 rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 sm:min-h-8 [&_svg]:size-4 [&_svg]:shrink-0"
 
 /** The DOM view's context menu, opened where the user right-clicked in the frame. */
 export function DomMenu({
@@ -20,10 +21,10 @@ export function DomMenu({
 }) {
   const { target, selection, link, text } = menu
   const items = [
-    quote && target && { label: "Add element to chat", run: () => grab(target) },
-    quote && selection && { label: "Add selection to chat", run: () => quote(selection) },
-    link && { label: "Copy link address", run: () => copy(link, "Link") },
-    text && { label: "Copy text", run: () => copy(text, "Text", true) }
+    quote && target && { label: "Add element to chat", icon: MousePointerIcon, run: () => grab(target) },
+    quote && selection && { label: "Add selection to chat", icon: TextQuoteIcon, run: () => quote(selection) },
+    link && { label: "Copy link address", icon: LinkIcon, run: () => copy(link, "Link") },
+    text && { label: "Copy text", icon: CopyIcon, run: () => copy(text, "Text", true) }
   ].filter((item) => !!item)
   if (!items.length) return null
   return (
@@ -38,6 +39,7 @@ export function DomMenu({
         >
           {items.map((item) => (
             <DropdownMenu.Item key={item.label} className={MENU_ITEM} onSelect={item.run}>
+              <item.icon aria-hidden />
               {item.label}
             </DropdownMenu.Item>
           ))}

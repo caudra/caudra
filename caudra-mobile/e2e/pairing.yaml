@@ -2,13 +2,21 @@ appId: ${APP_ID}
 ---
 - extendedWaitUntil:
     visible:
-      id: (pairing-link|add-server)
+      id: (pairing-link|server-switcher)
     timeout: 120000
 - runFlow:
     when:
       visible:
-        id: add-server
+        id: server-switcher
     commands:
+      - tapOn:
+          id: server-switcher
+      # The menu slides in; a tap during the slide lands where the row was a moment ago.
+      - extendedWaitUntil:
+          visible:
+            id: add-server
+          timeout: 10000
+      - waitForAnimationToEnd
       - tapOn:
           id: add-server
 - extendedWaitUntil:

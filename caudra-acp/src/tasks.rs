@@ -117,6 +117,9 @@ struct TaskList {
 struct TranscriptRequest {
     session_id: SessionId,
     task_id: String,
+    /// The run of the task to read; its newest when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invocation_id: Option<String>,
     /// The first message the page shows; the start when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<usize>,
@@ -171,7 +174,7 @@ impl PageSpan {
     }
 }
 
-/// A page of the transcript the task's latest invocation last saved, as
+/// A page of the transcript the requested invocation last saved, as
 /// `session/load` shows a conversation, of the `total` messages it saved.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -404,10 +407,15 @@ impl Server {
         let session = state.owner.session().id();
         smol::spawn(async move {
             let result = async {
-                let card = background
-                    .status_async(&request.task_id)
-                    .await
-                    .map_err(|_| unknown_task(&request.task_id))?;
+                let card = match &request.invocation_id {
+                    Some(invocation) => {
+                        background
+                            .status_invocation_async(&request.task_id, invocation)
+                            .await
+                    }
+                    None => background.status_async(&request.task_id).await,
+                }
+                .map_err(|_| unknown_task(&request.task_id))?;
                 if sessions {
                     let finished = !card.active();
                     let messages = background
@@ -666,12 +674,15 @@ mod tests {
     use super::*;
     use crate::child_work::UNKNOWN_TASK;
     use crate::test_support::{
-        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture,
+        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID, TestServer, web_fixture,
     };
     use caudra_storage::id::MessageId;
 
     const TASK: &str = "task-7";
     const INVOCATION: &str = "invocation-7";
+    const NEWER_INVOCATION: &str = "invocation-8";
+    const FOREIGN_INVOCATION: &str = "invocation-9";
+    const OTHER_TASK: &str = "task-8";
     const PARENT_INVOCATION: &str = "invocation-3";
     const GUIDANCE: &str = "Also cover the error path.";
     const REPORT: &str = "Found the flaky test.";
@@ -701,25 +712,146 @@ mod tests {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
+        let background = running_tasks(&test, &sid, &temp);
+        test.session_mut().child_tier = ChildTier::Sessions;
+        background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, dropped));
+        test.server.handle_message(request(
+            TASK_TRANSCRIPT,
+            json!({ "sessionId": sid, "taskId": TASK }),
+        ));
+        let response = test.awaited_message();
+        assert_eq!(response["result"]["dropped"], dropped);
+        assert_eq!(response["result"]["total"], 0);
+        assert_eq!(response["result"]["snapshotId"], Value::Null);
+        assert_eq!(response["result"]["finished"], true);
+        smol::block_on(background.shutdown()).unwrap();
+    }
+
+    /// A read naming an invocation shows that run of the task, even once a
+    /// newer one started; a read naming none shows the newest.
+    #[test_case(Some(INVOCATION), INVOCATION, true; "the_named_older_run")]
+    #[test_case(Some(NEWER_INVOCATION), NEWER_INVOCATION, false; "the_named_newer_run")]
+    #[test_case(None, NEWER_INVOCATION, false; "the_newest_run")]
+    fn a_read_shows_the_invocation_it_names(named: Option<&str>, shown: &str, dropped: bool) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let temp = TempDir::new().unwrap();
+        let background = running_tasks(&test, &sid, &temp);
+        test.session_mut().child_tier = ChildTier::Sessions;
+        background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, true));
+        background.insert_record_for_test(settled_run(
+            &background,
+            TASK,
+            NEWER_INVOCATION,
+            1,
+            false,
+        ));
+        let mut params = json!({ "sessionId": sid, "taskId": TASK });
+        if let Some(named) = named {
+            params[INVOCATION_ID_FIELD] = json!(named);
+        }
+
+        test.server.handle_message(request(TASK_TRANSCRIPT, params));
+
+        let page = test.awaited_message()["result"].take();
+        assert_eq!(page[INVOCATION_ID_FIELD], shown);
+        assert_eq!(page["dropped"], dropped);
+        smol::block_on(background.shutdown()).unwrap();
+    }
+
+    /// An invocation is read only through the session and task that ran it.
+    #[test_case(OTHER_TASK, INVOCATION; "another_task")]
+    #[test_case(TASK, FOREIGN_INVOCATION; "another_session")]
+    fn an_invocation_outside_the_task_is_unknown(task: &str, invocation: &str) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let foreign = test.add_session();
+        let temp = TempDir::new().unwrap();
+        let background = running_tasks(&test, &sid, &temp);
+        let foreign_background = running_tasks(&test, &foreign, &temp);
+        background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, false));
+        background.insert_record_for_test(settled_run(
+            &background,
+            OTHER_TASK,
+            NEWER_INVOCATION,
+            1,
+            false,
+        ));
+        foreign_background.insert_record_for_test(settled_run(
+            &foreign_background,
+            TASK,
+            FOREIGN_INVOCATION,
+            0,
+            false,
+        ));
+
+        test.server.handle_message(request(
+            TASK_TRANSCRIPT,
+            json!({ "sessionId": sid, "taskId": task, INVOCATION_ID_FIELD: invocation }),
+        ));
+
+        let refused = test.awaited_message();
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(UNKNOWN_TASK), "{refused}");
+        smol::block_on(background.shutdown()).unwrap();
+        smol::block_on(foreign_background.shutdown()).unwrap();
+    }
+
+    /// A connection reads no invocation of a session it is not attached to.
+    #[test]
+    fn a_session_the_connection_is_not_attached_to_is_refused() {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let temp = TempDir::new().unwrap();
+        let background = running_tasks(&test, &sid, &temp);
+        background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, false));
+        let (stranger, frames) = test.connect();
+
+        test.server.server.handle_message(
+            stranger,
+            request(
+                TASK_TRANSCRIPT,
+                json!({ "sessionId": sid, "taskId": TASK, INVOCATION_ID_FIELD: INVOCATION }),
+            ),
+        );
+
+        let refused = frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+        assert!(refused["error"].is_object(), "{refused}");
+        assert!(refused.get("result").is_none(), "{refused}");
+        smol::block_on(background.shutdown()).unwrap();
+    }
+
+    /// Gives session `sid` a task runtime, as a session that ran tasks has.
+    fn running_tasks(test: &TestServer, sid: &SessionId, temp: &TempDir) -> BackgroundTasks {
         let storage = StateDir::from_path(temp.path().into());
+        let owner = &test.active(sid).owner;
         let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
-        stored.id = test.session().owner.session().id();
+        stored.id = owner.session().id();
         stored.save(&storage).unwrap();
         let background = smol::block_on(BackgroundTasks::spawn(storage, stored.id)).unwrap();
-        let resources = test.session().owner.handle().resources.clone();
+        let resources = owner.handle().resources.clone();
         resources.replace(Arc::new(SessionReadResources {
             background: Some(background.clone()),
             ..(*resources.load()).clone()
         }));
-        test.session_mut().child_tier = ChildTier::Sessions;
-        background.insert_record_for_test(TaskRecord {
+        background
+    }
+
+    fn settled_run(
+        background: &BackgroundTasks,
+        task_id: &str,
+        invocation_id: &str,
+        sequence: u64,
+        dropped: bool,
+    ) -> TaskRecord {
+        TaskRecord {
             payload: JobPayload::Agent,
             owner: JobOwner::Main,
             created_at: 0,
             updated_at: 0,
-            sequence: 0,
-            task_id: TASK.into(),
-            invocation_id: INVOCATION.into(),
+            sequence,
+            task_id: task_id.into(),
+            invocation_id: invocation_id.into(),
             root_call_id: CALL.into(),
             generation: background.generation(),
             state: SUCCEEDED.into(),
@@ -731,17 +863,7 @@ mod tests {
             output_ref: None,
             spec: Value::Null,
             events: Vec::new(),
-        });
-        test.server.handle_message(request(
-            TASK_TRANSCRIPT,
-            json!({ "sessionId": sid, "taskId": TASK }),
-        ));
-        let response = test.awaited_message();
-        assert_eq!(response["result"]["dropped"], dropped);
-        assert_eq!(response["result"]["total"], 0);
-        assert_eq!(response["result"]["snapshotId"], Value::Null);
-        assert_eq!(response["result"]["finished"], true);
-        smol::block_on(background.shutdown()).unwrap();
+        }
     }
 
     #[test_case(MAX_RECONCILE_IDS, MAX_RECONCILE_ID_BYTES, true; "at_both_limits")]
@@ -823,6 +945,7 @@ mod tests {
         let request = TranscriptRequest {
             session_id: SessionId::from(stored.id.to_string()),
             task_id: TASK.into(),
+            invocation_id: None,
             cursor: None,
             from: None,
         };
@@ -877,6 +1000,7 @@ mod tests {
         let request = TranscriptRequest {
             session_id: SessionId::from(FIXTURE_SESSION_ID),
             task_id: TASK.into(),
+            invocation_id: None,
             cursor: stale.then_some(usize::MAX),
             from: (!stale).then_some(ReadFrom::End),
         };
@@ -942,6 +1066,7 @@ mod tests {
         let request = TranscriptRequest {
             session_id: SessionId::from(stored.id.to_string()),
             task_id: TASK.into(),
+            invocation_id: None,
             cursor: None,
             from: None,
         };
@@ -1156,6 +1281,7 @@ mod tests {
         TranscriptRequest {
             session_id: SessionId::from(FIXTURE_SESSION_ID),
             task_id: TASK.into(),
+            invocation_id: None,
             cursor,
             from,
         }
@@ -1434,6 +1560,13 @@ mod tests {
         );
         let from_end = read(None, Some(ReadFrom::End));
         web_fixture("task-transcript-end", &json!(from_end));
+        web_fixture(
+            "task-transcript-invocation",
+            &json!(TranscriptRequest {
+                invocation_id: Some(INVOCATION.into()),
+                ..read(None, Some(ReadFrom::End))
+            }),
+        );
         let registry = ToolRegistry::new();
         let storage = TempDir::new().unwrap();
         let (updates, span) = transcript_page(

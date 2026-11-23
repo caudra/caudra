@@ -351,6 +351,40 @@ pub fn connect_forget(
         })
 }
 
+/// What `[connect] direct` does while the tunnel is online, then a line for
+/// each public kind of address it lacks and why.
+fn direct_lines(status: &ConnectStatus) -> String {
+    if !status.direct {
+        return "Direct: off.".to_owned();
+    }
+    let mut lines = if status.direct_candidates.is_empty() {
+        "Direct: on, with no address found.".to_owned()
+    } else {
+        let addresses: Vec<String> = status
+            .direct_candidates
+            .iter()
+            .map(|candidate| format!("{} ({})", candidate.address, candidate.via.label()))
+            .collect();
+        format!("Direct: on at {}.", addresses.join(", "))
+    };
+    for missing in &status.direct_missing {
+        lines.push('\n');
+        lines.push_str(missing.label());
+    }
+    lines
+}
+
+/// How many linked nodes and devices reach the server directly and through
+/// the relay, when the status counted them.
+fn peers_line(status: &ConnectStatus) -> Option<String> {
+    status.peers.as_ref().map(|peers| {
+        format!(
+            "Connected now: {} direct, {} through the relay.",
+            peers.direct, peers.relayed
+        )
+    })
+}
+
 fn status_lines(status: &ConnectStatus) -> String {
     if let Some(suspension) = &status.suspended {
         return suspension.to_string();
@@ -405,6 +439,10 @@ fn status_lines(status: &ConnectStatus) -> String {
             transport.label(),
             http3.label()
         ));
+        lines.push_str(&format!("\n{}", direct_lines(status)));
+        if let Some(peers) = peers_line(status) {
+            lines.push_str(&format!("\n{peers}"));
+        }
     }
     if status.host.is_some() {
         match status
@@ -540,14 +578,19 @@ mod tests {
         label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
+    use crate::connect::direct::{
+        DirectCandidate, DirectMissing, NO_IPV6, RELAY_UNREPORTED, TUNNEL_NOT_QUIC,
+    };
     use crate::connect::quic::{Http3State, TunnelTransport};
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
     use crate::connect::transparency::ForeignCertificate;
     use crate::connect::{
-        ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
+        PeerPaths, ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
     };
+    use crate::route::DirectVia;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const PEERS_COUNTED: &str = "Connected now: 1 direct, 2 through the relay.";
     const RELAY: &str = "https://relay.caudra.net/";
     const VALID_UNTIL: u64 = 1_806_537_600_000;
     const CERTIFICATE_LINE: &str = "Its certificate is valid until 2027-04-01T00:00:00Z.";
@@ -617,6 +660,7 @@ mod tests {
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let error = connect_location_change(None, state.path(), config, None).unwrap_err();
         assert!(error.to_string().contains(SUSPENSION_LABEL));
@@ -653,6 +697,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         assert_eq!(
             connect_forget(None, state.path(), config).unwrap(),
@@ -677,6 +722,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let host = kept.map(|id| {
             let location = HOSTED_LOCATIONS.iter().find(|location| location.id == id);
@@ -719,6 +765,7 @@ mod tests {
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let result = connect_location_change(None, state.path(), config, Some(&choice));
         if refused {
@@ -754,6 +801,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let preview = connect_location_change(None, state.path(), config, Some(&choice)).unwrap();
         assert_eq!(preview.device_id, Some(key.device_id()));
@@ -799,6 +847,10 @@ mod tests {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
+            direct: false,
+            direct_candidates: Vec::new(),
+            direct_missing: Vec::new(),
+            peers: None,
         }
     }
 
@@ -816,6 +868,106 @@ mod tests {
         };
 
         assert!(status_lines(&online).lines().any(|line| line == said));
+    }
+
+    #[test_case(false, &[], &[], &["Direct: off."] ; "off")]
+    #[test_case(true, &[], &[], &["Direct: on, with no address found."] ; "no_address")]
+    #[test_case(
+        true,
+        &[("[2001:db8::22]:41641", DirectVia::Ipv6), ("203.0.113.7:51234", DirectVia::Public)],
+        &[],
+        &["Direct: on at [2001:db8::22]:41641 (IPv6), 203.0.113.7:51234 (public address)."]
+        ; "addresses"
+    )]
+    #[test_case(
+        true,
+        &[],
+        &[DirectMissing::TunnelNotQuic],
+        &["Direct: on, with no address found.", TUNNEL_NOT_QUIC]
+        ; "tunnel_not_quic"
+    )]
+    #[test_case(
+        true,
+        &[],
+        &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6],
+        &["Direct: on, with no address found.", RELAY_UNREPORTED, NO_IPV6]
+        ; "relay_unreported_and_no_ipv6"
+    )]
+    #[test_case(
+        true,
+        &[("[2001:db8::22]:41641", DirectVia::Ipv6)],
+        &[DirectMissing::RelayUnreported],
+        &["Direct: on at [2001:db8::22]:41641 (IPv6).", RELAY_UNREPORTED]
+        ; "relay_unreported"
+    )]
+    #[test_case(
+        true,
+        &[("203.0.113.7:51234", DirectVia::Public)],
+        &[DirectMissing::NoIpv6],
+        &["Direct: on at 203.0.113.7:51234 (public address).", NO_IPV6]
+        ; "no_ipv6"
+    )]
+    #[test_case(
+        true,
+        &[("100.64.0.2:41641", DirectVia::Tailscale), ("192.168.1.20:41641", DirectVia::Lan)],
+        &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6],
+        &["Direct: on at 100.64.0.2:41641 (Tailscale), 192.168.1.20:41641 (LAN).", RELAY_UNREPORTED, NO_IPV6]
+        ; "nearby_only"
+    )]
+    fn an_online_tunnel_says_where_clients_reach_it_directly_and_why_not(
+        direct: bool,
+        candidates: &[(&str, DirectVia)],
+        missing: &[DirectMissing],
+        said: &[&str],
+    ) {
+        let online = ConnectStatus {
+            tunnel_transport: Some(TunnelTransport::Quic),
+            http3: Some(Http3State::On),
+            direct,
+            direct_candidates: candidates
+                .iter()
+                .map(|(address, via)| DirectCandidate {
+                    address: address.parse().unwrap(),
+                    via: *via,
+                })
+                .collect(),
+            direct_missing: missing.to_vec(),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        let lines = status_lines(&online);
+        let direct_lines: Vec<&str> = lines
+            .lines()
+            .skip_while(|line| !line.starts_with("Direct:"))
+            .take(said.len() + 1)
+            .collect();
+        assert_eq!(direct_lines[..said.len()], *said);
+        let reasons = [TUNNEL_NOT_QUIC, RELAY_UNREPORTED, NO_IPV6];
+        assert!(
+            direct_lines
+                .get(said.len())
+                .is_none_or(|next| !reasons.contains(next))
+        );
+    }
+
+    #[test]
+    fn an_online_tunnel_counts_its_peers_when_the_status_did() {
+        let online = ConnectStatus {
+            tunnel_transport: Some(TunnelTransport::Quic),
+            http3: Some(Http3State::On),
+            direct: true,
+            peers: Some(PeerPaths {
+                direct: 1,
+                relayed: 2,
+            }),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        assert!(
+            status_lines(&online)
+                .lines()
+                .any(|line| line == PEERS_COUNTED)
+        );
     }
 
     #[test_case(ConnectState::Online, "caudra connect is online." ; "online")]

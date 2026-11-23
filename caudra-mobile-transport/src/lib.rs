@@ -14,11 +14,13 @@
 
 mod dialer;
 mod pool;
+mod punch;
 mod socket;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -26,6 +28,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 
 pub use self::dialer::{Dialer, Timing, public_roots};
+pub use self::punch::PunchError;
 use self::socket::{Backlog, Command, Opening, closing_frame, run};
 
 uniffi::setup_scaffolding!();
@@ -36,15 +39,20 @@ uniffi::setup_scaffolding!();
 pub const MAX_BUFFERED: u64 = 4 * 1024 * 1024;
 /// The most messages a socket holds of those, however small.
 pub const MAX_QUEUED_MESSAGES: u64 = 4096;
+/// What [`SocketError::Url`] names for a candidate that is no socket
+/// address.
+const CANDIDATE_PART: &str = "candidate";
 
 /// What a socket tells its listener, in order: `Opened`, `Unanswered`, or
 /// `Closed` first, as the crate's documentation says, then messages, then
 /// `Closed` once, unless it was `Unanswered`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SocketEvent {
-    /// The server took the opening, with the subprotocol it chose, if any.
+    /// The server took the opening, with the subprotocol it chose, if any,
+    /// over a connection `direct` past the relay or through it.
     Opened {
         protocol: String,
+        direct: bool,
     },
     /// The opening never went out, as `unreached` says, so a platform
     /// WebSocket may carry the socket instead.
@@ -123,11 +131,86 @@ impl SocketError {
     }
 }
 
+/// How a punch round ended.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum Punched {
+    /// A punch of the server's came from `address`, a candidate a direct
+    /// connection reaches.
+    Through { address: String },
+    /// The round ended without one.
+    Missed,
+    /// The round never ran, as `reason` says.
+    Failed { reason: String },
+}
+
+/// Hears how a punch round ended, once, on one of the library's runtime
+/// threads, so the platform must hand it off and return at once.
+#[uniffi::export(callback_interface)]
+pub trait PunchListener: Send + Sync {
+    fn on_punched(&self, punched: Punched);
+}
+
 /// Tells the app's sockets that the device's network changed, so their
-/// connections move to a new UDP socket on the network now in use.
+/// connections move to a new UDP socket on the network now in use, and
+/// later sockets dial through the relay again.
 #[uniffi::export]
 pub fn network_changed() -> Result<(), SocketError> {
     Dialer::public()?.network_changed()
+}
+
+/// Asks the server at `url`, an `https:` URL on a connect host, for a punch
+/// round over the QUIC connection the app's sockets to that host share,
+/// with `headers`, and punches toward the candidates it offers. `listener`
+/// hears how the round ended.
+#[uniffi::export]
+pub fn punch(
+    url: String,
+    headers: HashMap<String, String>,
+    listener: Box<dyn PunchListener>,
+) -> Result<(), SocketError> {
+    let dialer = Dialer::public()?;
+    dialer.runtime().clone().spawn(async move {
+        let punched = match dialer.punch(&url, &headers).await {
+            Ok(Some(address)) => Punched::Through {
+                address: address.to_string(),
+            },
+            Ok(None) => Punched::Missed,
+            Err(error) => Punched::Failed {
+                reason: error.to_string(),
+            },
+        };
+        listener.on_punched(punched);
+    });
+    Ok(())
+}
+
+/// Opens later sockets to `host` at `port` at `candidates`, addresses a
+/// punch got through to, before the addresses the name resolves to, until
+/// the network changes. No candidates opens them through the relay again.
+#[uniffi::export]
+pub fn prefer(host: String, port: u16, candidates: Vec<String>) -> Result<(), SocketError> {
+    Dialer::public()?.prefer(&host, port, parsed_candidates(&candidates)?);
+    Ok(())
+}
+
+/// Opens later sockets to `host` at `port` only at `candidates`, addresses
+/// on the device's tailnet or local network, until the network changes. An
+/// opening that fails there is unanswered, never sent through the relay. No
+/// candidates opens them through the relay again.
+#[uniffi::export]
+pub fn pin(host: String, port: u16, candidates: Vec<String>) -> Result<(), SocketError> {
+    Dialer::public()?.pin(&host, port, parsed_candidates(&candidates)?);
+    Ok(())
+}
+
+fn parsed_candidates(candidates: &[String]) -> Result<Vec<SocketAddr>, SocketError> {
+    candidates
+        .iter()
+        .map(|candidate| candidate.parse::<SocketAddr>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| SocketError::Url {
+            part: CANDIDATE_PART.to_owned(),
+        })
 }
 
 /// [`MAX_BUFFERED`], for the platform.

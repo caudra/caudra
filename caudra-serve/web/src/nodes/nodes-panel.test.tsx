@@ -8,13 +8,15 @@ import {
   LINKING_UNAVAILABLE,
   linkCommand,
   NODES_PATH,
+  NO_LINKING,
   nodePath,
   TUI_GRANT,
   type Invitation,
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, versionSkew } from "#web/nodes/nodes-panel"
+import type { Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { EXPIRED, PairDialog, SHELL_HISTORY } from "#web/nodes/pair-dialog"
@@ -31,6 +33,8 @@ const SECOND_MS = 1000
 const NO_CONTENT = 204
 const NOT_FOUND = 404
 const NODE_CARD = '[data-testid="node-card"]'
+const RELAY_QUIC: Route = { path: "relay", transport: "quic", protocol: "h3", since: SEEN }
+const LAN_TCP: Route = { path: "lan", transport: "tcp", protocol: "http/1.1", since: SEEN }
 const CLOSED_POLICY: NodePolicy = { revision: 0, paused: true, allow_new_sessions: false, roots: [], services: [], max_permission_mode: "ask" }
 
 const REMOTE: LinkedNode = {
@@ -205,6 +209,30 @@ test("each node's card sums it up, and its details show its processes and polici
   )
 })
 
+test("a linked node's card shows each way its processes link, and each process its connection", async () => {
+  const [tui, headless] = REMOTE.instances
+  const node = { ...REMOTE, instances: [{ ...tui!, route: RELAY_QUIC }, { ...headless!, route: LAN_TCP }, { ...headless!, instance: "i-other", route: LAN_TCP }] }
+  const store = hubStore(fakeHub([node]).fetch)
+  const container = mount(store, <NodeList />)
+  await act(() => store.getState().refreshNodes())
+
+  const card = cardOf(container, node)
+  expect([...card.querySelectorAll('[data-testid="node-route"]')].map((pill) => pill.textContent)).toEqual(["Relay · QUIC", "LAN · TCP"])
+  const details = await openDetails(card)
+  expect([...details.querySelectorAll('[data-testid="instance-route"]')].map((pill) => pill.textContent)).toEqual(["Relay · QUIC", "LAN · TCP", "LAN · TCP"])
+  expect(details.querySelector('[data-testid="node-connection"]')?.textContent).toBe(connectionText(RELAY_QUIC))
+  expect(connectionText(RELAY_QUIC)).toStartWith("Relay · QUIC · HTTP/3, since ")
+})
+
+test("a route the page does not know leaves its node listed without one", async () => {
+  const node = { ...REMOTE, instances: [{ ...REMOTE.instances[0]!, route: { ...RELAY_QUIC, path: "carrier pigeon" } as unknown as Route }] }
+  const store = hubStore(fakeHub([node]).fetch)
+  const container = mount(store, <NodeList />)
+  await act(() => store.getState().refreshNodes())
+
+  expect(cardOf(container, node).querySelector('[data-testid="node-route"]')).toBeNull()
+})
+
 test.each([
   ["a paired node", REMOTE, [undefined, "rename-node", "revoke-node"]],
   ["this machine", LOCAL, [undefined]],
@@ -321,7 +349,7 @@ test("a hub that links nothing shows its reason, which names the fix", async () 
   await act(() => store.getState().refreshNodes())
 
   const shown = container.querySelector('[data-testid="nodes-unavailable"]')
-  expect(shown?.textContent).toBe(`${UNAVAILABLE}${REASON}`)
+  expect(shown?.textContent).toBe(`${NO_LINKING}${REASON}`)
   expect(container.querySelector(NODE_CARD)).toBeNull()
 })
 

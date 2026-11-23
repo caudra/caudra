@@ -76,6 +76,7 @@ jest.mock("@/dispatch/handoff", () => {
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))
 const mockLeave = jest.fn()
 jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
 beforeEach(() => {
   jest.clearAllMocks()
@@ -367,8 +368,9 @@ test("a card offers only its own project's checkouts", async () => {
 
   await screen.findByTestId("handoff-draft")
   expect(screen.queryByTestId(`place-${REMOTE_OTHER.id}`)).toBeNull()
+  await fireEvent.press(screen.getByTestId("pick-worktree"))
   expect(screen.queryByTestId(`worktree-${OTHER_MAIN.id}`)).toBeNull()
-  expect(screen.getByTestId(`worktree-${REMOTE_MAIN.id}`)).toBeSelected()
+  expect(screen.getByTestId(`worktree-${REMOTE_MAIN.id}`)).toBeChecked()
   await fireEvent.press(screen.getByTestId(`worktree-${REMOTE_FEATURE.id}`))
   await fireEvent.press(screen.getByTestId("start-session"))
 

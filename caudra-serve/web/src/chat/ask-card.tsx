@@ -5,7 +5,7 @@ import { AskFooter, type AskSeat } from "#web/chat/ask-actions"
 import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
 import { choiceKey } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
-import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
+import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import { QuestionCard } from "#web/chat/question-card"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
@@ -123,7 +123,7 @@ function Options({
           )
         }
       />
-      {brief(option.title)}
+      {optionLabel(option)}
     </label>
   ))
 }
@@ -173,7 +173,7 @@ function FieldRow({ field, error, children }: { field: Field; error: string | un
   const Wrapper = field.control.kind === "choice" || field.control.kind === "choices" ? "fieldset" : "label"
   const title = (
     <span className="font-medium">
-      {brief(field.title)}
+      {fieldLabel(field)}
       {field.required && <span aria-hidden> *</span>}
     </span>
   )

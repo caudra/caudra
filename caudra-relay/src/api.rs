@@ -637,7 +637,8 @@ pub(crate) async fn serve_tunnel(
 ) {
     let started = Instant::now();
     let mut device = None;
-    let end = tunnel_session(&shared, challenged, handshake, &mut device).await;
+    let observed = peer.filter(|_| matches!(kind, TunnelKind::Quic));
+    let end = tunnel_session(&shared, challenged, handshake, observed, &mut device).await;
     info!(
         peer = peer.map(|peer| peer.ip().to_string()),
         device,
@@ -654,11 +655,12 @@ async fn tunnel_session(
     shared: &Shared,
     challenged: impl Future<Output = Result<PendingDevice, TunnelEnd>>,
     handshake: Handshake,
+    observed: Option<SocketAddr>,
     device_log: &mut Option<String>,
 ) -> TunnelEnd {
     let admitted = timeout(
         TUNNEL_AUTH_DEADLINE,
-        authenticate(shared, challenged, device_log),
+        authenticate(shared, challenged, observed, device_log),
     )
     .await;
     drop(handshake);
@@ -711,6 +713,7 @@ async fn tunnel_session(
 async fn authenticate(
     shared: &Shared,
     challenged: impl Future<Output = Result<PendingDevice, TunnelEnd>>,
+    observed: Option<SocketAddr>,
     device_log: &mut Option<String>,
 ) -> Result<(String, Binding, Option<Arc<QuicRouteClaim>>, RelayTunnel), TunnelEnd> {
     let pending = challenged.await?;
@@ -749,6 +752,7 @@ async fn authenticate(
         shared.config.device_host(&binding.name),
     );
     ready.route = quic_route.as_ref().map(|claim| claim.route().clone());
+    ready.observed = observed;
     match pending.admit(&binding.public_key, ready).await {
         Ok(tunnel) => Ok((id, binding, quic_route, tunnel)),
         Err(_) => Err(TunnelEnd::Unauthorized),
@@ -782,7 +786,7 @@ mod tests {
         let handshake = Handshake::acquire(&shared, None).unwrap();
         let started = Instant::now();
 
-        let end = tunnel_session(&shared, pending(), handshake, &mut None).await;
+        let end = tunnel_session(&shared, pending(), handshake, None, &mut None).await;
 
         assert!(matches!(end, TunnelEnd::Timeout));
         assert_eq!(started.elapsed(), TUNNEL_AUTH_DEADLINE);

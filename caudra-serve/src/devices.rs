@@ -5,7 +5,7 @@
 //! is kept, never the token.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::fs::{self, OpenOptions};
 use std::future;
@@ -37,11 +37,13 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
+use crate::device_routes::DeviceRoutes;
 use crate::device_sessions::forget_signed_out;
 #[cfg(unix)]
 use crate::instance::{MODE_BITS, OTHERS_ACCESS, open_private_directory};
 use crate::lifetime::Lifetime;
 use crate::push::Registration;
+use crate::route::Route;
 use crate::routes::AppState;
 use crate::{ServeError, print_warning};
 
@@ -203,6 +205,11 @@ pub(crate) struct DeviceView {
     /// The host of the push service the device's app subscribed through,
     /// such as `ntfy.sh`.
     push: Option<String>,
+    /// The ways the device holds a socket or an event stream open now, one
+    /// for each, best first. Empty while it holds none.
+    routes: Vec<Route>,
+    /// The route of its latest request since the server started.
+    last_route: Option<Route>,
 }
 
 /// What a restart does to a device whose sign-out the file does not hold.
@@ -217,7 +224,13 @@ pub(crate) enum NotSaved {
 }
 
 impl DeviceView {
-    fn of(record: &DeviceRecord, current: bool, unsaved_sign_out: Option<NotSaved>) -> Self {
+    fn of(
+        record: &DeviceRecord,
+        current: bool,
+        unsaved_sign_out: Option<NotSaved>,
+        routes: &DeviceRoutes,
+    ) -> Self {
+        let (routes, last_route) = routes.of(&record.id);
         Self {
             id: record.id.clone(),
             label: record.label.clone(),
@@ -227,6 +240,8 @@ impl DeviceView {
             current,
             unsaved_sign_out,
             push: record.push.as_ref().and_then(Registration::service),
+            routes,
+            last_route,
         }
     }
 }
@@ -363,7 +378,8 @@ pub(crate) struct Devices {
     /// Wakes [`Devices::expire_when_due`] when a device signs in.
     signed_in: Notify,
     /// Moves each time the list changes.
-    clock: watch::Sender<u64>,
+    clock: Arc<watch::Sender<u64>>,
+    routes: DeviceRoutes,
     #[cfg(test)]
     pub(crate) probe: WriteProbe,
 }
@@ -396,8 +412,10 @@ impl Devices {
             })
             .filter(|record| now < record.expires_at)
             .collect();
-        live.sort_by_key(|record| Reverse(record.last_seen));
-        for record in live.into_iter().take(MAX_DEVICES) {
+        live.sort_by_key(|record| Reverse((record.last_seen, record.created_at)));
+        live.truncate(MAX_DEVICES);
+        drop_shared_endpoints(&mut live);
+        for record in live {
             let device = Device {
                 record,
                 signed_out: stop.child_token(),
@@ -405,13 +423,15 @@ impl Devices {
             held.devices
                 .insert(device.record.token_sha256.clone(), device);
         }
+        let clock = Arc::new(watch::Sender::new(0));
         Ok(Self {
             path,
             stop,
             held: Mutex::new(held),
             saving: Mutex::new(()),
             signed_in: Notify::new(),
-            clock: watch::Sender::new(0),
+            routes: DeviceRoutes::new(Arc::clone(&clock)),
+            clock,
             #[cfg(test)]
             probe: WriteProbe::default(),
         })
@@ -424,6 +444,11 @@ impl Devices {
 
     fn changed(&self) {
         self.clock.send_modify(|clock| *clock += 1);
+    }
+
+    /// The routes each device reaches the hub over.
+    pub(crate) fn routes(&self) -> &DeviceRoutes {
+        &self.routes
     }
 
     #[cfg(test)]
@@ -607,7 +632,10 @@ impl Devices {
 
     /// Keeps `registration` as the push subscription of device `id`, or
     /// drops it with `None`, and writes the file. False when no device by
-    /// that id is signed in.
+    /// that id is signed in. A push endpoint reaches one app, so another
+    /// device that holds the same endpoint, as an app paired twice with this
+    /// server does, loses its subscription: the newest registration takes
+    /// over, and the phone gets each push once.
     pub(crate) fn set_push(
         &self,
         id: &DeviceId,
@@ -617,14 +645,27 @@ impl Devices {
         let _saving = self.saving();
         {
             let mut held = self.held();
-            let Some(device) = held
-                .devices
-                .values_mut()
-                .find(|device| device.record.id == *id && now < device.record.expires_at)
-            else {
+            if !held.signed_in(id, now) {
                 return Ok(false);
-            };
-            device.record.push = registration;
+            }
+            for device in held.devices.values_mut() {
+                let record = &mut device.record;
+                if record.id == *id {
+                    record.push.clone_from(&registration);
+                } else if let Some(taken) = &registration
+                    && record
+                        .push
+                        .take_if(|push| push.endpoint == taken.endpoint)
+                        .is_some()
+                {
+                    tracing::info!(
+                        device = %id,
+                        previous = %record.id,
+                        kind = ?taken.kind,
+                        "a device took over the push endpoint another device held"
+                    );
+                }
+            }
         }
         self.changed();
         self.save_in_turn()?;
@@ -738,12 +779,12 @@ impl Devices {
             .filter(|device| now < device.record.expires_at)
             .map(|device| {
                 let record = &device.record;
-                DeviceView::of(record, current == Some(&record.id), None)
+                DeviceView::of(record, current == Some(&record.id), None, &self.routes)
             });
         let unsaved = held
             .unsaved_sign_outs
             .values()
-            .map(|record| DeviceView::of(record, false, Some(held.not_saved)));
+            .map(|record| DeviceView::of(record, false, Some(held.not_saved), &self.routes));
         let mut listed: Vec<DeviceView> = signed_in.chain(unsaved).collect();
         listed.sort_by_key(|view| {
             (
@@ -924,6 +965,25 @@ fn expires(created_at: Timestamp, last_seen: Timestamp) -> Timestamp {
     after(last_seen, DEVICE_LIFETIME).min(after(created_at, DEVICE_MAX_AGE))
 }
 
+/// Leaves each push endpoint with the first of `records` that holds it, the
+/// device used most recently, as a file written before
+/// [`Devices::set_push`] let one endpoint go to one device may list it twice.
+fn drop_shared_endpoints(records: &mut [DeviceRecord]) {
+    let mut held = HashSet::new();
+    for record in records {
+        if record
+            .push
+            .take_if(|push| !held.insert(push.endpoint.clone()))
+            .is_some()
+        {
+            tracing::info!(
+                device = %record.id,
+                "dropped a push subscription a device used more recently holds too"
+            );
+        }
+    }
+}
+
 /// Opens the file without following a link, and checks the file it opened.
 /// `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
 fn read_devices(path: &Path) -> Result<DevicesFile, ServeError> {
@@ -1097,6 +1157,7 @@ mod tests {
     use crate::acp_socket::TICKET_PATH;
     use crate::auth::fingerprint;
     use crate::instance::SERVE_DIRECTORY;
+    use crate::push::PushKind;
     use crate::routes::INFO_PATH;
     use crate::test_server::TestServer;
     use crate::{DRAIN_BUDGET, Limits, SERVE_LIMITS, WORKER_THREADS};
@@ -1142,6 +1203,10 @@ mod tests {
     const APP_IPHONE: &str = "Caudra/0.3.0 (iOS; iPhone)";
     const APP_IPAD: &str = "Caudra/0.3.0 (iOS; iPad)";
     const APP_MARKUP_MODEL: &str = "Caudra/0.3.0 (Android; <b>Evil</b>)";
+    const SHARED_ENDPOINT: &str = "https://push.example.net/v1/shared";
+    const OTHER_ENDPOINT: &str = "https://push.example.net/v1/other";
+    const P256DH: &str = "a subscriber's public key";
+    const AUTH: &str = "a subscriber's auth secret";
 
     /// Where a test outside a runtime runs the writes
     /// [`Devices::admit_saving_later`] hands off.
@@ -2081,5 +2146,74 @@ mod tests {
         }
 
         assert_eq!(device_label(&headers), label);
+    }
+
+    fn registration(endpoint: &str) -> Registration {
+        Registration {
+            endpoint: endpoint.to_owned(),
+            p256dh: P256DH.to_owned(),
+            auth: AUTH.to_owned(),
+            kind: PushKind::Apns,
+            browser: false,
+            live: None,
+        }
+    }
+
+    fn subscribed(devices: &Devices, at: Timestamp) -> Vec<DeviceId> {
+        devices
+            .push_registrations(at)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test_case(SHARED_ENDPOINT, false ; "a_shared_endpoint_goes_to_the_newest_registration")]
+    #[test_case(OTHER_ENDPOINT, true ; "another_endpoint_stays")]
+    fn one_push_endpoint_belongs_to_one_device(second_endpoint: &str, first_kept: bool) {
+        let dir = TempDir::new().unwrap();
+        let (devices, first) = signed_in(&dir);
+        let second = devices
+            .add(fingerprint(OTHER_TOKEN), LABEL.to_owned(), now())
+            .unwrap();
+
+        assert!(
+            devices
+                .set_push(&first, Some(registration(SHARED_ENDPOINT)), now())
+                .unwrap()
+        );
+        assert!(
+            devices
+                .set_push(&second, Some(registration(second_endpoint)), now())
+                .unwrap()
+        );
+
+        let kept = subscribed(&devices, now());
+        assert_eq!(kept.contains(&first), first_kept);
+        assert!(kept.contains(&second));
+        let reloaded = subscribed(&load(&dir, now()), now());
+        assert_eq!(reloaded.len(), kept.len());
+    }
+
+    /// A file written before one endpoint went to one device keeps the
+    /// endpoint with the device used last.
+    #[test]
+    fn a_shared_endpoint_in_an_older_file_stays_with_the_device_used_last() {
+        let dir = TempDir::new().unwrap();
+        let (devices, _) = signed_in(&dir);
+        let second = devices
+            .add(fingerprint(OTHER_TOKEN), LABEL.to_owned(), now())
+            .unwrap();
+        for device in devices.held().devices.values_mut() {
+            device.record.push = Some(registration(SHARED_ENDPOINT));
+            if device.record.id == second {
+                device.record.last_seen = after(LAST_SEEN_STEP);
+            }
+        }
+        devices.save_in_turn().unwrap();
+        assert_eq!(subscribed(&devices, now()).len(), 2);
+
+        let reloaded = subscribed(&load(&dir, now()), now());
+
+        assert_eq!(reloaded, [second]);
     }
 }

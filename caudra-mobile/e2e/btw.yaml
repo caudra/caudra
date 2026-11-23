@@ -20,6 +20,8 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible: ${BTW_ANSWER}
     timeout: 30000
+- assertVisible:
+    id: btw-exchange
 - back
 - assertNotVisible:
     id: btw-sheet

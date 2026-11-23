@@ -8,7 +8,9 @@ import { createPortal } from "react-dom"
 import { ChatPane } from "#web/chat/chat-pane"
 import { setDensity, type Density } from "#web/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
-import { MessageList } from "#web/chat/message-list"
+import { FIND_LANE, MessageList, type EarlierPage } from "#web/chat/message-list"
+import { EARLIER_FAILED, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
+import { CLOSE_FIND } from "@/chat/navigation"
 import { ASSISTANT_LABEL, compileReview } from "@/chat/review"
 import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { TODO_TOOL } from "@/chat/todos/model"
@@ -748,5 +750,91 @@ describe("following the transcript's end", () => {
     expect(opened).toMatchObject({ initialScrollAtEnd: false, initialScrollIndex: { index: 2, viewOffset: -30 } })
     expect(follows(elsewhere)).toBe("following")
     expect(shownList.props).toMatchObject({ initialScrollAtEnd: true, initialScrollIndex: undefined })
+  })
+
+  test("rows read before the first one never count as new, and rows after it still do", () => {
+    const earlierTurn = [prompt("u0"), reply("a0", "Before.")]
+    const base = { ...emptySession(SESSION, DIR), readiness: "ready" as const }
+    const live = liveTranscript(reduce(base, [prompt("u1"), reply("a1", "Looking.")]))
+    const id = `earlier-${session}`
+    const shown = (earlier: EarlierPage) => <MessageList transcript={live.source} sessionId={id} earlier={earlier} />
+    const read = () => undefined
+    const container = mount(shown({ reading: false, failed: false, read }))
+    wheelUp(container)
+
+    act(() => mounted.at(-1)!.render(shown({ reading: true, failed: false, read })))
+    act(() => live.set(reduce(base, [...earlierTurn, prompt("u1"), reply("a1", "Looking.")])))
+    act(() => mounted.at(-1)!.render(shown({ reading: false, failed: false, read })))
+    const afterEarlier = jump(container)?.textContent
+    act(() => live.set(reduce(live.source.get() as ChatSession, [call("c1")])))
+
+    expect(container.querySelector('[data-row-key="user:u0"]') !== null).toBe(true)
+    expect(afterEarlier).toBe(JUMP)
+    expect(jump(container)?.textContent).toBe(`${JUMP} · 1 new`)
+  })
+
+  test("the earlier page reads at the top or from its button, which says it reads and offers to try again after a failure", () => {
+    let reads = 0
+    const read = () => void reads++
+    const source = liveTranscript(working()).source
+    const shown = (reading: boolean, failed: boolean) => <MessageList transcript={source} sessionId={`trigger-${session}`} earlier={{ reading, failed, read }} />
+    const container = mount(shown(false, false))
+    const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="load-earlier"]')!
+    const atStart = shownList.props.onStartReached
+
+    act(() => trigger().click())
+    act(() => mounted.at(-1)!.render(shown(true, false)))
+    const whileReading = { text: trigger().textContent, atStart: shownList.props.onStartReached }
+    act(() => trigger().click())
+    act(() => mounted.at(-1)!.render(shown(false, true)))
+    const failure = container.querySelector('[role="alert"]')?.textContent
+    const failedAtStart = shownList.props.onStartReached
+    act(() => trigger().click())
+
+    expect(atStart).toBe(read)
+    expect(whileReading).toEqual({ text: LOADING_EARLIER, atStart: undefined })
+    expect(failure).toBe(EARLIER_FAILED)
+    expect(failedAtStart).toBeUndefined()
+    expect(trigger().textContent).toBe(TRY_AGAIN)
+    expect(reads).toBe(2)
+  })
+
+  test("a list kept under its own scope leaves where the reader left the session's list alone", () => {
+    const id = `scoped-${session}`
+    const transcript = liveTranscript(working()).source
+    wheelUp(mount(<MessageList transcript={transcript} sessionId={id} scope={`${id}:side`} />))
+    act(() => mounted.pop()!.unmount())
+
+    expect(follows(mount(view(transcript, id)))).toBe("following")
+    expect(follows(mount(<MessageList transcript={transcript} sessionId={id} scope={`${id}:side`} />))).toBe("released")
+  })
+})
+
+describe("finding in a conversation", () => {
+  const mac = /Mac/.test(navigator.platform)
+  const shown = (element: HTMLElement) => {
+    element.getClientRects = () => [new DOMRect(0, 0, 10, 10)] as unknown as DOMRectList
+  }
+  const finds = (container: HTMLElement) => container.querySelector('[role="search"]') !== null
+  const pressFind = (target: EventTarget) => act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: !mac, metaKey: mac, bubbles: true })))
+
+  test("opens only in the list whose lane holds focus, else in the list outside any lane", () => {
+    const transcript = liveTranscript(working()).source
+    const main = mount(<MessageList transcript={transcript} sessionId="find-main" />)
+    const side = mount(
+      <section {...{ [FIND_LANE]: true }}>
+        <button type="button">Close</button>
+        <MessageList transcript={transcript} sessionId="find-side" />
+      </section>
+    )
+    for (const timeline of document.querySelectorAll<HTMLElement>(TIMELINE)) shown(timeline)
+
+    pressFind(side.querySelector("button")!)
+    const fromSide = [finds(main), finds(side)]
+    act(() => void [...document.querySelectorAll<HTMLButtonElement>(`button[aria-label="${CLOSE_FIND}"]`)].forEach((button) => button.click()))
+    pressFind(document.body)
+
+    expect(fromSide).toEqual([false, true])
+    expect([finds(main), finds(side)]).toEqual([true, false])
   })
 })

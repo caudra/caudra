@@ -31,6 +31,7 @@ export const GUIDANCE_SENT = "Guidance queued for the next step."
 export const SEND_GUIDANCE = "Send guidance"
 export const REPLACE = "Replace…"
 export const REPLACE_CURRENT = "Replace current turn"
+export const REPLACE_TIP = "Asks first, then stops the subagent's current turn and starts a new one with this"
 export const GUIDANCE_TAKEN = "The subagent took your guidance."
 export const GUIDE_PLACEHOLDER = "What should this subagent do next?"
 export const GUIDE_HINT = "Send guidance queues your message for the next step. Replace stops the current turn and starts a new one with your message."
@@ -47,10 +48,22 @@ export const ACTIVE_STATES = new Set(["queued", "running"])
 const WORKFLOW_SELECTION = "workflow:"
 const INVOCATION_PREFIX = "inv"
 const RUN_PREFIX = "run"
+const RUN_SEPARATOR = "@"
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
   completed: "completed",
   failed: "failed",
   stopped: "cancelled"
+}
+
+/** One run of a task, which a read names to show that run however many followed it. */
+export interface TaskRun {
+  taskId: string
+  invocationId: string
+}
+
+/** The key a past run's conversation is kept under, apart from the live child's. */
+export function runKey(run: TaskRun): string {
+  return `${run.taskId}${RUN_SEPARATOR}${run.invocationId}`
 }
 
 export interface TaskNode {
@@ -135,16 +148,6 @@ export function selectsWorkflow(workflow: Pick<Workflow, "run_id">, selection: s
 
 export function taskAgent(task: Pick<Task, "task_id" | "invocation_id">, agents: readonly Subagent[]): Subagent | undefined {
   return agents.find((agent) => agent.id === task.task_id || agent.id === task.invocation_id)
-}
-
-/** What guidance needs to know of the task it steers. */
-export type GuideTarget = Pick<Task, "task_id" | "kind" | "state">
-
-export function guidanceReason(task: GuideTarget): string | null {
-  if (task.kind !== "agent") return "Only subagents accept guidance."
-  if (task.state === "cancelling") return "This subagent is stopping."
-  if (!ACTIVE_STATES.has(task.state)) return "This subagent has finished."
-  return null
 }
 
 export function isTerminal(task: Task): boolean {

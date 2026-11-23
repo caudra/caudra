@@ -22,11 +22,14 @@ name = "uniffi-bindgen"
 required-features = ["bindgen"]
 
 [dependencies]
+base64 = { workspace = true }
 caudra-h3 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 http = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-tungstenite = { workspace = true }

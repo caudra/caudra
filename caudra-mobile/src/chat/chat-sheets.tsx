@@ -2,6 +2,7 @@ import { ROW_LABELS } from "@/chat/row-actions"
 import { todosOf } from "@/chat/todos/model"
 import { TranscriptContext, useSessionTranscript } from "@/chat/transcript"
 import { chatOpenFor, useApp } from "@/store"
+import { ActivitySheet } from "~/chat/activity-sheet"
 import { BackgroundSheet } from "~/chat/background-sheet"
 import { ChildSheet } from "~/chat/child-sheet"
 import { RowSheet } from "~/chat/row-sheet"
@@ -32,8 +33,10 @@ export function ChatSheets({
       return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} onFullScreen={onFullScreen} />
     case "notifications":
       return <SessionNotificationsSheet sessionId={sessionId} onClose={close} />
+    case "activity":
+      return <ActivitySheet sessionId={sessionId} open={open} onClose={close} />
     case "background":
-      return <BackgroundSheet sessionId={sessionId} open={open} onClose={close} />
+      return <BackgroundSheet sessionId={sessionId} at={sheet.at} open={open} onClose={close} />
     case "todos":
       return <TodoSheet items={todosOf(session, null)} task={null} onClose={close} />
     case "child":

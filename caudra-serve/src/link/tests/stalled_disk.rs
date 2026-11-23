@@ -31,6 +31,7 @@ use crate::link::linked::HubLink;
 use crate::link::registry::node_id;
 use crate::link::{Carries, LINK_PATH, LinkHub, NodeKind, Selection, Trust, hello, now_ms};
 use crate::node::NodeLookup;
+use crate::route::tests::loopback;
 use crate::test_server::private_dir;
 
 const SELF_NAMED: &str = "gpu-01";
@@ -216,7 +217,7 @@ impl NodeCall {
         match self {
             Self::Pair => assert!(accepted.is_ok(), "{:?}", accepted.err()),
             Self::Link => {
-                tokio::spawn(Arc::clone(&hub).serve(accepted.unwrap()));
+                tokio::spawn(Arc::clone(&hub).serve(accepted.unwrap(), loopback(), None));
                 while !hub.linked().contains_key(&node) {
                     hub.changed().await;
                 }
@@ -338,7 +339,7 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
         link_epoch: Counter(FIRST_EPOCH),
         authorize: Arc::new(|_| Ok(())),
     };
-    HubLink::new(Link::start(session, options).unwrap().0)
+    HubLink::new(Link::start(session, options).unwrap().0, loopback())
 }
 
 /// A revoke that lands after the hub admitted a node's link, and saved the

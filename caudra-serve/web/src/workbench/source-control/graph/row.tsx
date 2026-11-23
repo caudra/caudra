@@ -1,6 +1,9 @@
 import { useState, type MouseEvent, type ReactElement, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
-import { CheckIcon, CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon, UnlinkIcon } from "lucide-react"
+import {
+  CheckIcon, CherryIcon, CloudDownloadIcon, CloudIcon, CopyIcon, FileClockIcon, FileDiffIcon, FileIcon, GitBranchIcon, GitBranchPlusIcon,
+  GitCommitHorizontalIcon, GitCommitVerticalIcon, GitGraphIcon, TagIcon, Trash2Icon, UnlinkIcon,
+} from "lucide-react"
 
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
@@ -165,12 +168,12 @@ const DELETE_LABEL = { head: "Delete Branch…", branch: "Delete Branch…", rem
 function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
   const { checkout, remove, fetch } = actions
   return <>
-    <DropdownMenuItem onSelect={actions.copyName}>Copy Name</DropdownMenuItem>
-    <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}>{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
-    <DropdownMenuItem onSelect={actions.branchFrom}>Create Branch From…</DropdownMenuItem>
-    {fetch && <DropdownMenuItem onSelect={fetch.run}>Fetch {fetch.remote}</DropdownMenuItem>}
+    <DropdownMenuItem onSelect={actions.copyName}><CopyIcon />Copy Name</DropdownMenuItem>
+    <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}><GitBranchIcon />{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
+    <DropdownMenuItem onSelect={actions.branchFrom}><GitBranchPlusIcon />Create Branch From…</DropdownMenuItem>
+    {fetch && <DropdownMenuItem onSelect={fetch.run}><CloudDownloadIcon />Fetch {fetch.remote}</DropdownMenuItem>}
     <DropdownMenuSeparator />
-    <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}>{DELETE_LABEL[reference.kind]}</DropdownMenuItem>
+    <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}><Trash2Icon />{DELETE_LABEL[reference.kind]}</DropdownMenuItem>
   </>
 }
 
@@ -254,23 +257,23 @@ export function ShallowNotice({ actions, busy }: { actions: RemoteActions; busy:
 export function CommitMenuItems({ id, actions }: { id: string; actions: CommitActions }) {
   return <>
     <ContextMenuLabel className="font-mono text-xs text-muted-foreground">{id.slice(0, SHORT_HASH)}</ContextMenuLabel>
-    <ContextMenuItem onSelect={() => actions.view()}>Open Changes</ContextMenuItem>
-    {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}>Show in Graph</ContextMenuItem>}
+    <ContextMenuItem onSelect={() => actions.view()}><FileDiffIcon />Open Changes</ContextMenuItem>
+    {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}><GitGraphIcon />Show in Graph</ContextMenuItem>}
     <OpenOnHostItem client={actions.client} id={id} />
     <ContextMenuSeparator />
-    <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
-    <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.copyId}><CopyIcon />Copy Commit ID</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.copyMessage}><CopyIcon />Copy Message</ContextMenuItem>
     {actions.tags.length > 1
       ? <ContextMenuSub>
-        <ContextMenuSubTrigger>Copy Tag</ContextMenuSubTrigger>
+        <ContextMenuSubTrigger><TagIcon />Copy Tag</ContextMenuSubTrigger>
         <ContextMenuSubContent className="max-w-80">{actions.tags.map(tag => <ContextMenuItem key={tag} onSelect={() => copy(tag, "Tag")}><span className="truncate">{tag}</span></ContextMenuItem>)}</ContextMenuSubContent>
       </ContextMenuSub>
-      : <ContextMenuItem disabled={!actions.tags.length} onSelect={() => copy(actions.tags[0]!, "Tag")}>Copy Tag</ContextMenuItem>}
+      : <ContextMenuItem disabled={!actions.tags.length} onSelect={() => copy(actions.tags[0]!, "Tag")}><TagIcon />Copy Tag</ContextMenuItem>}
     <ContextMenuSeparator />
-    <ContextMenuItem onSelect={actions.checkout}>Checkout (Detached)…</ContextMenuItem>
-    <ContextMenuItem onSelect={actions.branch}>Create Branch…</ContextMenuItem>
-    <ContextMenuItem onSelect={actions.tag}>Create Tag…</ContextMenuItem>
-    <ContextMenuItem onSelect={actions.cherryPick}>Cherry Pick…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.checkout}><GitCommitVerticalIcon />Checkout (Detached)…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.branch}><GitBranchPlusIcon />Create Branch…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.tag}><TagIcon />Create Tag…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.cherryPick}><CherryIcon />Cherry Pick…</ContextMenuItem>
   </>
 }
 
@@ -310,11 +313,11 @@ export function OpenFileAction({ path, commands }: { path: string; commands: Fil
 /** A commit's file, whose change opens on click and whose commands open on right-click. */
 export function CommitFileMenu({ file, commands, children }: { file: { path: string; from?: string; status: Status }; commands: FileCommands; children: ReactElement }) {
   return <LazyContextMenu content={<ContextMenuContent className="w-52">
-    <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}>Open Changes</ContextMenuItem>
-    <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}>Open File</ContextMenuItem>
-    <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}>Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
+    <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}><FileDiffIcon />Open Changes</ContextMenuItem>
+    <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}><FileIcon />Open File</ContextMenuItem>
+    <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}><FileClockIcon />Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
     <ContextMenuSeparator />
-    <ContextMenuItem onSelect={() => copy(file.path, "Path")}>Copy Path</ContextMenuItem>
+    <ContextMenuItem onSelect={() => copy(file.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
   </ContextMenuContent>}>{children}</LazyContextMenu>
 }
 

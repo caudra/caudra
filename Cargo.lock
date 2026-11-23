@@ -1419,6 +1419,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "quinn",
+ "ring",
  "socket2",
  "test-case",
  "thiserror 2.0.21",
@@ -1604,6 +1605,7 @@ dependencies = [
 name = "caudra-mobile-transport"
 version = "0.2.0-preview.17"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "caudra-h3",
  "futures-util",
@@ -1613,6 +1615,8 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "test-case",
  "thiserror 2.0.21",
  "tokio",

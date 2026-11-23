@@ -1,4 +1,4 @@
-import { BrainIcon, ChevronRightIcon } from "lucide-react"
+import { BrainIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import { CITE_THINKING } from "#web/chat/cite-source"
@@ -25,7 +25,7 @@ import "#web/chat/tools/tools.css"
 const THINKING_CHARS = 4096
 export const LIVE_REASONING = "Live reasoning"
 
-/** A quiet line in the tool rows' columns: chevron, the live dot where a
+/** A quiet line in the tool rows' columns: the live dot where a
  * call's state sits, an icon, then the title and its time where a call's
  * verb starts. It opens to the reasoning, drawn as Markdown as a reply is,
  * and while live to its newest blocks; a settled thought that is only
@@ -48,7 +48,6 @@ export function Thinking({ item }: { item: MessageItem }) {
   const time = live ? <Clock since={since} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
   const line = (
     <>
-      {foldable ? <ChevronRightIcon className="tool-chevron" aria-hidden /> : <span className="tool-chevron" />}
       <span className="thought-state" data-streaming={live || undefined}>
         {live && <span className="thought-activity" aria-hidden />}
       </span>

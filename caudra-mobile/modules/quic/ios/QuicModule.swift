@@ -31,7 +31,7 @@ private func label(_ unreached: Unreached) -> String {
 
 private func body(_ event: SocketEvent) -> [String: Any] {
   switch event {
-  case let .opened(chosen): ["type": "opened", "protocol": chosen]
+  case let .opened(chosen, direct): ["type": "opened", "protocol": chosen, "direct": direct]
   case let .unanswered(unreached, reason): ["type": "unanswered", "unreached": label(unreached), "reason": reason]
   case let .text(text): ["type": "text", "text": text]
   case let .binary(data): ["type": "binary", "data": data]

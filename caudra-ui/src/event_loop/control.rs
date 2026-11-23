@@ -8068,6 +8068,10 @@ mod tests {
                             json!({"path": FEATURE_TITLE, "before": MARKER, "after": REMOTE_PROMPT}),
                         ),
                         "mcp/resources" => ("_caudra/mcp/resources", json!({})),
+                        "tokens/estimate" => (
+                            "_caudra/tokens/estimate",
+                            json!({"items": [[{"type": "text", "text": REMOTE_PROMPT}]]}),
+                        ),
                         "goal" => (
                             "_caudra/goal/control",
                             json!({"request": {"action": "setContinuationLimit", "limit": 3}}),

@@ -137,9 +137,38 @@ A node dials a connect address over QUIC, as a WebSocket over HTTP/3, and over T
 
 A hub tells remote nodes its direct addresses except loopback, its Tailscale addresses, and its connect address while connect is on. It sends the list each time a node links, and again when the list changes, such as when you turn connect on or off. The node keeps the list in `link/hubs.json` and replaces it each time.
 
-To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere. Since the address that worked comes first, it keeps using the relay until that fails.
+To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere.
+
+While a node is linked through the relay, it tries the hub's direct and Tailscale addresses again in the background: 5 seconds after the link opens, then after 30 seconds, waiting twice as long after each try that fails, at most 10 minutes. A new list of addresses from the hub starts the waits over. It skips addresses that a proxy would carry. When one address completes the Noise handshake, the node opens a link there, and the hub closes the link through the relay once the new one works. The node's sessions stay online during the move. Sockets that a page opened to the node through the old link close, and the page opens them again over the new one. The address becomes the one that worked last.
+
+When the hub has [direct connections](#direct-connections) on, a node linked over TCP to one of the hub's LAN or Tailscale IP addresses also tries QUIC at the hub's direct port on that same IP, on the same schedule. It dials under the connect address's name and moves the link the same way when QUIC works. When QUIC fails, the link stays on TCP. A node that dialed a host name, such as `studio.local`, stays on TCP.
+
+The `/link` modal in a TUI shows the network each hub's link crosses: **LAN**, **Direct**, **Tailscale**, **Relay**, or **This machine**, such as `connected over Relay · QUIC`. **Nodes** in the web UI shows the same for each node, as [Nodes](/docs/serve/#linked-processes-experimental) describes.
 
 `url` in `link/hubs.json` records the address that worked last. The node dials it only while `addresses` lists it, so editing `url` by hand no longer moves a node to another address. A node paired before this version has only the address it paired at, until it links once.
+
+## Direct connections
+
+A node away from the server's networks can link to the server over the internet without the relay. This is off by default, because it tells the server's public IP address to every node and device paired with it. Turn it on in the global `caudra.toml` and restart `caudra serve`:
+
+```toml
+[connect]
+direct = true
+```
+
+The server then takes QUIC connections from clients on the UDP socket that carries its tunnel. The relay tells the server the public address and port it saw that socket arrive from. The server offers that address and each global IPv6 address of its network interfaces, at the same port. It offers no public address while the tunnel runs over a WebSocket or through a proxy, because then it has no UDP socket that the internet reaches. The server also offers its Tailscale and local network addresses at that port, so that clients already on those networks can use QUIC there. Hole punching never uses these.
+
+The server sends its addresses to each linked node over the link, and only to a node whose version understands them. A node keeps them in memory and never writes them to `link/hubs.json`. While it is linked through the relay, it tries them over QUIC in its background check, after the direct and Tailscale addresses, as [Address fallback](#address-fallback) describes. It skips them when a proxy would carry the connect address. The node dials under the connect address's name, and the Noise handshake proves the server's key, as it does through the relay. A link that moves shows as **Direct** in `/link` and **Nodes**.
+
+A direct connection gets the same checks as one through the relay. The server closes a connection whose TLS server name lacks the current secret label, refuses a request for another host, and counts failed [sign-ins](#sign-ins-from-the-internet) against the address the connection came from. It asks a client it has not heard from before to prove its address, and takes at most 8 direct connections from one address at once. Turning connect off, forgetting the device, a suspension, and a revocation close the socket and every direct connection on it.
+
+Most home routers and firewalls drop QUIC that the server did not start. When no offered address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends then send small signed packets at each other's public address for up to 3 seconds, from the sockets that carry their QUIC, so each router sees outgoing traffic and lets the other end's packets in. The node then dials again. The server counts a connection from an address whose punch it verified in the last 60 seconds as hole-punched. A node asks at most 3 times per link, a device at most 3 times a minute, and the server runs one round at a time for each.
+
+Punching fails when both routers give each new destination a different public port, as many mobile networks and some corporate firewalls do, and when UDP to the relay is blocked. The node then stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port needs no punching.
+
+Signed-in devices also get the addresses from `GET /api/addresses`, in a `direct` list beside the host name to dial them under. Browsers never use them. The Android app dials them for chat and terminal sockets, as [Addresses](/docs/mobile/#addresses) describes.
+
+`caudra connect status` shows whether direct connections are on and at which addresses, and how many linked nodes and devices reach the server directly or through the relay. When it offers no public address or no IPv6 address, it says why: the tunnel runs over a WebSocket, the relay did not report the server's public address, or the machine has no global IPv6 address. A relay that reports no address needs an update. **Details** on the caudra connect card in **Devices** shows the same under **Direct connections**. **Devices** and **Nodes** show a direct connection as `Direct · IPv6`, `Direct · Public address`, or `Direct · Hole-punched`. A QUIC connection over Tailscale or the local network shows as **Tailscale** or **LAN**, with QUIC as its transport.
 
 ## What the relay sees
 
@@ -263,7 +292,7 @@ A browser that speaks HTTP/2 uses one connection to a server for its pages, requ
 
 The server compresses the web UI and large API responses, so the bandwidth limit goes further.
 
-All traffic passes through the relay. Peer-to-peer connections that skip it are not available yet.
+Traffic between a linked node and the server skips these limits once it takes a [direct connection](#direct-connections). Browser traffic always passes through the relay.
 
 ## Run your own relay
 

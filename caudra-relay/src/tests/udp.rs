@@ -391,6 +391,24 @@ async fn client_quic_reaches_a_device_on_either_tunnel(kind: TunnelKind) {
     within(echo(&connection)).await;
 }
 
+#[test_case(TunnelKind::WebSocket, None ; "websocket")]
+#[test_case(TunnelKind::Quic, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)) ; "quic")]
+#[tokio::test]
+async fn ready_names_the_address_a_quic_tunnel_arrived_from(
+    kind: TunnelKind,
+    observed: Option<IpAddr>,
+) {
+    let relay = TestRelay::start().await.unwrap();
+    let registered = register(&relay).await;
+    issue(&registered, None).await;
+
+    let tunnel = kind.open(&relay, &registered.key).await;
+
+    let seen = tunnel.ready().observed;
+    assert_eq!(seen.map(|address| address.ip()), observed);
+    assert!(seen.is_none_or(|address| address.port() != 0));
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Refused {
     WrongLabel,

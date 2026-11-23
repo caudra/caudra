@@ -87,6 +87,8 @@ pub struct LinkedHub {
     pub label: String,
     pub phase: HubPhase,
     pub clients: usize,
+    /// The network a connected link crosses, such as the relay.
+    pub path: Option<&'static str>,
     /// What carries a connected link over the network, such as QUIC.
     pub transport: Option<&'static str>,
 }
@@ -94,10 +96,11 @@ pub struct LinkedHub {
 impl LinkedHub {
     fn state(&self) -> String {
         let phase = escape_terminal_controls(self.phase.label());
-        match self.transport {
-            Some(transport) => format!("{phase}{OVER}{transport}"),
-            None => phase,
+        let over: Vec<&str> = self.path.into_iter().chain(self.transport).collect();
+        if over.is_empty() {
+            return phase;
         }
+        format!("{phase}{OVER}{}", over.join(HUB_SEPARATOR))
     }
 }
 
@@ -510,7 +513,8 @@ pub(crate) mod tests {
     const ROOT: &str = "/home/u/project";
     const OTHER_ROOT: &str = "/srv/shared";
     const FAILED: &str = "certificate expired";
-    const CONNECTED: &str = "connected over QUIC";
+    const CONNECTED: &str = "connected over Relay · QUIC";
+    const PATH: &str = "Relay";
     const TRANSPORT: &str = "QUIC";
     const SERVICE_LIST: &str = "workbench, terminal";
     const CAP: &str = "auto";
@@ -523,12 +527,14 @@ pub(crate) mod tests {
                     label: HUB.to_owned(),
                     phase: HubPhase::Connected,
                     clients: 1,
+                    path: Some(PATH),
                     transport: Some(TRANSPORT),
                 },
                 LinkedHub {
                     label: OTHER_HUB.to_owned(),
                     phase: HubPhase::Failed(FAILED.to_owned()),
                     clients: 0,
+                    path: None,
                     transport: None,
                 },
             ],
@@ -606,6 +612,7 @@ pub(crate) mod tests {
                 label: HUB.to_owned(),
                 phase: HubPhase::Connected,
                 clients,
+                path: None,
                 transport: None,
             }],
             clients_seen: false,

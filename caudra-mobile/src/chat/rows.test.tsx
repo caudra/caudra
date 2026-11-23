@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { fireEvent, render, screen } from "@testing-library/react-native"
+import { fireEvent, render, screen, within } from "@testing-library/react-native"
 import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
@@ -8,7 +8,7 @@ import { PROVENANCE_LABELS } from "@/chat/tools/model"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { conversationLabel } from "@/chat/children/words"
+import { CHILD_DETAILS, CHILD_STATES, conversationLabel } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { EMPTY_TRANSCRIPT, reduce } from "@/chat/reducer"
 import type { TimelineRow } from "@/chat/timeline"
@@ -33,6 +33,8 @@ const GRANDCHILD: Subagent = { ...CHILD, id: "grandchild-1", label: "Read the le
 const CHILD_SESSION = `${SESSION}/${CHILD.id}`
 const ROOT: RowScope = { sessionId: SESSION, callSessionId: SESSION, nested: false }
 const IN_CHILD: RowScope = { sessionId: SESSION, callSessionId: CHILD_SESSION, nested: true }
+const CHILD_DOING = "Reading the lexer"
+const CHILD_FAILURE = "The lexer crashed."
 const LIVE_CALL = "fixture-4-0"
 const LIVE_CHILD = "tsk_find-the-callers"
 const LIVE_DELEGATION: ChatEvent = {
@@ -120,11 +122,23 @@ test("a delegating call opens the conversation of the child it started", async (
   expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
 })
 
-test("a delegating call says what its child used and how long it ran", async () => {
+test("a delegating call's card says how its child stands, and what it used and how long it ran under Details", async () => {
   const done: Subagent = { ...CHILD, state: "completed", tokens: 12_400, durationMs: 42_000 }
   await renderRow(row("tool", DELEGATION.key), ROOT, undefined, done)
-  expect(screen.getByText(childUsage(done, undefined)[0]!)).toBeOnTheScreen()
-  expect(screen.getByText(formatElapsed(done.durationMs!))).toBeOnTheScreen()
+  const card = within(screen.getByTestId("delegated"))
+  expect(card.getByTestId("child-standing")).toHaveTextContent(CHILD_STATES.completed)
+  expect(card.queryByText(formatElapsed(done.durationMs!))).toBeNull()
+  await fireEvent.press(card.getByRole("button", { name: CHILD_DETAILS }))
+  expect(card.getByText(childUsage(done, undefined)[0]!)).toBeOnTheScreen()
+  expect(card.getByText(formatElapsed(done.durationMs!))).toBeOnTheScreen()
+})
+
+test.each<[string, Subagent, string, string]>([
+  ["what its running child does", { ...CHILD, activity: CHILD_DOING }, "child-doing", CHILD_DOING],
+  ["how its child failed", { ...CHILD, state: "failed", error: CHILD_FAILURE }, "child-failure", CHILD_FAILURE],
+])("a delegating call's card shows %s without opening Details", async (_shows, child, testID, text) => {
+  await renderRow(row("tool", DELEGATION.key), ROOT, undefined, child)
+  expect(screen.getByTestId(testID)).toHaveTextContent(text)
 })
 
 test("a delegating call in a child's conversation opens the child that call started, never the root's", async () => {

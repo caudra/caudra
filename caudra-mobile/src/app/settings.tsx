@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react"
-import { Linking, Platform, Pressable, Share, Switch, Text, View } from "react-native"
+import { useEffect, useMemo, useState } from "react"
+import { Linking, Platform, Share, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
@@ -8,19 +8,29 @@ import { errorMessage } from "@/lib/error-message"
 import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
-import { ARCHIVED_ROUTE, DEVICES_ROUTE } from "~/navigation/routes"
+import { ARCHIVED_ROUTE, DEVICES_ROUTE, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
 import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
+import { MERGE, SAME_SERVER, sameServerGroups } from "~/servers/merge"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
+import { RouteLabel } from "~/servers/route-label"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { SetupChecklist, useReached } from "~/servers/setup-checklist"
+import { BottomSheet, SheetTitle } from "~/asks/controls"
+import { ActionMenu } from "~/ui/action-menu"
+import { Button } from "~/ui/button"
+import { EmptyState } from "~/ui/empty-state"
 import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
 import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { ListRow } from "~/ui/list-row"
+import { Notice } from "~/ui/notice"
 import { SectionScroll } from "~/ui/section-scroll"
+import { Switch } from "~/ui/switch"
 import { applePush, push } from "../../modules/push"
 
 const TITLE = "Settings"
@@ -34,11 +44,10 @@ const NO_SERVICE = "No push service selected"
 const BUILT_IN_SERVICE = " (built-in FCM)"
 const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open Android notification settings" })
 const SEND_TEST = "Send test notification"
-const DELIVERY_DETAIL = "Once the push service accepts the test, your phone should show the alert shortly."
 const NOT_SUPPORTED = "Push is not available on this platform yet."
 const LIVE_PROGRESS = "Live progress"
 const FOLLOW_TURNS = "Show progress of messages sent from this phone"
-const FOLLOW_TURNS_DETAIL = "An ongoing notification shows the session's todos until its turn ends. Follow in a chat shows it for any session."
+const FOLLOW_TURNS_DETAIL = "An ongoing notification shows the todos until the turn ends. Follow in a chat shows it for any session."
 const COUNTS_ONLY = "Counts only"
 const COUNTS_ONLY_DETAIL = "The card says how many todos are done, not what they are."
 const OPEN_PROMOTION = "Open live update settings"
@@ -61,12 +70,15 @@ const STATUS: Record<PushStatus, string> = {
 }
 /** Whether this platform has a push module: UnifiedPush on Android, APNs on iOS. */
 const SUPPORTED = !!(push ?? applePush)
-const LAST_ACCEPTED = "Last accepted:"
-const DELIVERY_WINDOW = "Test history starts over when the server restarts."
+const LAST_ACCEPTED = "Last accepted"
 const EXPORT_DIAGNOSTICS = "Export diagnostics"
-const EXPORT_DETAIL = "Builds a report of versions, connection, and push state for you to share. It leaves out prompts, titles, server names, addresses, paths, and tokens. The app uploads nothing itself."
+const EXPORT_DETAIL = "A report of versions, connection and push state to share. It leaves out prompts, titles, server names, addresses, paths and tokens, and the app uploads nothing itself."
 const DIAGNOSTICS_TITLE = "Caudra diagnostics"
 const DEVICES = "Devices"
+const USAGE = "Usage"
+const TERMINALS = "Terminals"
+const NOTIFICATION_POLICY = "Quiet hours and finished turns"
+const MORE_FOR = "More for"
 const FULL_SCREEN_TERMINALS = "Open terminals in full screen"
 const FULL_SCREEN_CHATS = "Open chats in full screen"
 const FULL_SCREEN_SETS = "Full screen and Exit full screen in a terminal or chat change these too."
@@ -75,6 +87,15 @@ const FULL_SCREEN_DETAIL = Platform.select({
   default: FULL_SCREEN_SETS,
 })
 const ARCHIVED_SESSIONS = "Archived sessions"
+
+const DEVICES_ID = "settings-devices"
+/** The active server's other screens, which Settings opens. */
+const PLACES = [
+  { testID: "settings-usage", title: USAGE, icon: icons.usage, route: USAGE_ROUTE },
+  { testID: "settings-terminals", title: TERMINALS, icon: icons.terminal, route: TERMINALS_ROUTE },
+  { testID: "settings-archived", title: ARCHIVED_SESSIONS, icon: icons.archive, route: ARCHIVED_ROUTE },
+  { testID: DEVICES_ID, title: DEVICES, icon: icons.devices, route: DEVICES_ROUTE },
+] as const
 
 function serviceText(name: string, embedded: boolean): string {
   return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
@@ -91,6 +112,8 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   const [busy, setBusy] = useState(false)
   const [last, setLast] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [menu, setMenu] = useState(false)
+  const [policy, setPolicy] = useState(false)
 
   useEffect(() => {
     if (!SUPPORTED || busy || !reached) return
@@ -120,42 +143,64 @@ function ServerSettings({ server }: { server: ServerRecord }) {
     }
   }
 
+  const notice = !SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]
+  const actions = [
+    ...(SUPPORTED && connection ? [{ testID: `settings-policy-${server.id}`, icon: icons.quietHours, title: NOTIFICATION_POLICY, onPress: () => setPolicy(true) }] : []),
+    { testID: `settings-sign-out-${server.id}`, icon: icons.signOut, title: SIGN_OUT, onPress: () => confirmSignOut(server.name, () => signOut(server.id)) },
+  ]
   return (
-    <View className="gap-3 rounded-lg border border-border p-4">
+    <View className="gap-3 rounded-lg border border-border py-3 pl-4 pr-1">
       <View className="flex-row items-center gap-2">
         <Icon icon={icons.server} className="text-foreground" />
-        <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+        <Text className="min-w-0 flex-1 text-lg font-semibold text-foreground">{server.name}</Text>
+        {active?.id === server.id && connection && <RouteLabel connection={connection} />}
+        <IconButton testID={`settings-server-more-${server.id}`} icon={icons.more} label={`${MORE_FOR} ${server.name}`} onPress={() => setMenu(true)} />
       </View>
-      <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
-      <Text className="text-muted-foreground">{last ? `${LAST_ACCEPTED} ${new Date(last).toLocaleString()}. ${DELIVERY_WINDOW}` : DELIVERY_WINDOW}</Text>
-      <View className="flex-row items-center justify-between gap-4">
-        <Text className="text-foreground">{NOTIFICATIONS}</Text>
-        <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${server.name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
+      <View className="gap-3 pr-3">
+        <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
+        <View className="flex-row items-center justify-between gap-4">
+          <View className="min-w-0 flex-1">
+            <Text className="text-foreground">{NOTIFICATIONS}</Text>
+            <Text className="text-sm text-muted-foreground">{notice}</Text>
+          </View>
+          <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${server.name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
+        </View>
+        {SUPPORTED && state.enabled && state.status !== "on" && (
+          <View className="flex-row"><Button testID={`push-retry-${server.id}`} icon={icons.refresh} label={TRY_AGAIN} disabled={busy} onPress={() => void enable(true)} /></View>
+        )}
+        {SUPPORTED && <View className="flex-row flex-wrap items-center gap-3">
+          <Button testID={`push-test-${server.id}`} icon={icons.sendTest} label={SEND_TEST} busy={busy} disabled={!allowed || !state.enabled} onPress={() => void sendTest()} />
+          {last && <Text className="min-w-0 flex-1 text-sm text-muted-foreground">{`${LAST_ACCEPTED} ${new Date(last).toLocaleString()}`}</Text>}
+        </View>}
+        {error && <Notice tone="danger" text={error} />}
       </View>
-      <Text className="text-muted-foreground">{!SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]}</Text>
-      {SUPPORTED && state.enabled && state.status !== "on" && (
-        <Pressable testID={`push-retry-${server.id}`} accessibilityRole="button" disabled={busy} onPress={() => void enable(true)} className="flex-row items-center gap-1.5">
-          <Icon icon={icons.refresh} size="sm" className="text-primary" />
-          <Text className="text-primary">{TRY_AGAIN}</Text>
-        </Pressable>
-      )}
-      {SUPPORTED && <>
-        <Pressable accessibilityRole="button" testID={`push-test-${server.id}`} disabled={!allowed || busy || !state.enabled} onPress={() => void sendTest()} className="flex-row items-center justify-center gap-1.5 rounded-md bg-primary p-3 disabled:opacity-50">
-          <Icon icon={icons.sendTest} size="sm" className="text-primary-foreground" />
-          <Text className="text-center text-primary-foreground">{SEND_TEST}</Text>
-        </Pressable>
-        <Text className="text-muted-foreground">{DELIVERY_DETAIL}</Text>
-        {error && <Text className="text-destructive">{error}</Text>}
-      </>}
-      {SUPPORTED && connection && <NotificationPolicySettings store={connection.store} />}
-      {active?.id === server.id && <Pressable testID={`settings-devices-${server.id}`} accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push(DEVICES_ROUTE)}>
-        <Icon icon={icons.devices} size="sm" className="text-foreground" />
-        <Text className="text-foreground">{DEVICES}</Text>
-      </Pressable>}
-      <Pressable testID={`settings-sign-out-${server.id}`} onPress={() => confirmSignOut(server.name, () => signOut(server.id))}>
-        <Text className="text-destructive">{SIGN_OUT}</Text>
-      </Pressable>
+      {menu && <ActionMenu title={server.name} visible testID={`settings-server-menu-${server.id}`} actions={actions} onClose={() => setMenu(false)} />}
+      {policy && connection && <BottomSheet testID={`settings-policy-sheet-${server.id}`} visible onClose={() => setPolicy(false)} header={<SheetTitle>{NOTIFICATION_POLICY}</SheetTitle>}>
+        <NotificationPolicySettings store={connection.store} />
+      </BottomSheet>}
     </View>
+  )
+}
+
+/** Entries that reach one server, and the action that keeps one of them. */
+function SameServerNotice({ group }: { group: readonly ServerRecord[] }) {
+  const { merge } = useServers()
+  const [busy, setBusy] = useState(false)
+  const first = group[0]!.id
+
+  async function press() {
+    setBusy(true)
+    try {
+      await merge(group.map(({ id }) => id))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Notice testID={`same-server-${first}`} text={`${SAME_SERVER}: ${group.map(({ name }) => name).join(", ")}`} action={
+      <Button testID={`same-server-merge-${first}`} label={MERGE} busy={busy} onPress={() => void press()} />
+    } />
   )
 }
 
@@ -176,9 +221,9 @@ function LiveProgressSettings() {
       </View>
       <Text className="text-muted-foreground">{COUNTS_ONLY_DETAIL}</Text>
       <Text testID="live-promotion" className="text-muted-foreground">{PROMOTION[promotion]}</Text>
-      {promotion === "blocked" && <Pressable testID="live-promotion-settings" onPress={() => push?.openPromotionSettings()}>
-        <Text className="text-primary">{OPEN_PROMOTION}</Text>
-      </Pressable>}
+      {promotion === "blocked" && <View className="flex-row">
+        <Button testID="live-promotion-settings" tone="ghost" icon={icons.external} label={OPEN_PROMOTION} onPress={() => push?.openPromotionSettings()} />
+      </View>}
     </View>
   )
 }
@@ -222,12 +267,11 @@ function ExportDiagnostics() {
 
   return (
     <View className="gap-2">
-      <Pressable testID="export-diagnostics" accessibilityRole="button" disabled={busy} onPress={() => void share()} className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4 disabled:opacity-50">
-        <Icon icon={icons.diagnostics} size="sm" className="text-foreground" />
-        <Text className="text-foreground">{EXPORT_DIAGNOSTICS}</Text>
-      </Pressable>
-      <Text className="text-muted-foreground">{EXPORT_DETAIL}</Text>
-      {error && <Text className="text-destructive">{error}</Text>}
+      <View className="flex-row">
+        <Button testID="export-diagnostics" icon={icons.diagnostics} label={EXPORT_DIAGNOSTICS} busy={busy} onPress={() => void share()} />
+      </View>
+      <Text className="text-sm text-muted-foreground">{EXPORT_DETAIL}</Text>
+      {error && <Notice tone="danger" text={error} />}
     </View>
   )
 }
@@ -238,6 +282,7 @@ export default function SettingsScreen() {
   const { allowed, service } = useStore(manager.device)
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
+  const sameServers = useMemo(() => sameServerGroups(servers, registry.storageFor), [servers, registry])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -261,40 +306,33 @@ export default function SettingsScreen() {
           {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}
           {push && <>
             <Text className="text-muted-foreground">{service ? serviceText(service.name, service.embedded) : NO_SERVICE}</Text>
-            <Pressable testID="push-change-service" disabled={busy} onPress={() => void changeService()} className="rounded-md border border-border p-3">
-              <Text className="text-center text-foreground">{CHANGE_SERVICE}</Text>
-            </Pressable>
+            <View className="flex-row">
+              <Button testID="push-change-service" icon={icons.notifications} label={CHANGE_SERVICE} busy={busy} onPress={() => void changeService()} />
+            </View>
           </>}
           {SUPPORTED && <>
-            {!allowed && <Pressable testID="push-open-settings" accessibilityRole="button" onPress={() => void Linking.openSettings()} className="flex-row items-center gap-1.5">
-              <Icon icon={icons.external} size="sm" className="text-primary" />
-              <Text className="text-primary">{OPEN_SETTINGS}</Text>
-            </Pressable>}
-            {error && <Text className="text-destructive">{error}</Text>}
+            {!allowed && <View className="flex-row">
+              <Button testID="push-open-settings" icon={icons.external} label={OPEN_SETTINGS} onPress={() => void Linking.openSettings()} />
+            </View>}
+            {error && <Notice tone="danger" text={error} />}
           </>}
         </> },
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
         { key: "full-screen", title: FULL_SCREEN, icon: icons.fullScreen, body: <FullScreenSettings /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
+          {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}
           {servers.map((server) => <ServerSettings key={server.id} server={server} />)}
-          {servers.length === 0 && <Text className="text-muted-foreground">{NO_SERVERS}</Text>}
+          {servers.length === 0 && <EmptyState icon={icons.server} text={NO_SERVERS} />}
         </> },
       ]} after={<View className="gap-3">
         <ExportDiagnostics />
         <Text className="text-muted-foreground">{APP_NAME} {Constants.expoConfig?.version ?? ""}</Text>
       </View>}>
-        {activeId && <Pressable accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
-          <Icon icon={icons.usage} size="sm" className="text-foreground" />
-          <Text className="text-foreground">Usage</Text>
-        </Pressable>}
-        {activeId && <Pressable testID="settings-archived" accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push(ARCHIVED_ROUTE)}>
-          <Icon icon={icons.archive} size="sm" className="text-foreground" />
-          <Text className="text-foreground">{ARCHIVED_SESSIONS}</Text>
-        </Pressable>}
-        {activeId && <Pressable accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push("/terminals")}>
-          <Icon icon={icons.terminal} size="sm" className="text-foreground" />
-          <Text className="text-foreground">Terminals</Text>
-        </Pressable>}
+        {activeId && <View>
+          {PLACES.map(({ testID, title, icon, route }) => (
+            <ListRow key={route} testID={testID === DEVICES_ID ? `${DEVICES_ID}-${activeId}` : testID} icon={icon} title={title} chevron onPress={() => router.push(route)} />
+          ))}
+        </View>}
       </SectionScroll>
     </>
   )

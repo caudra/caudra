@@ -1,6 +1,5 @@
-/* A thought's line is a tool row's line (tools.css), so its chevron sits
- * under theirs, its dot where their state does, and its title where their
- * verb starts. */
+/* A thought's line is a tool row's line (tools.css), so its dot sits where
+ * their state does, and its title where their verb starts. */
 .thought {
   min-width: 0;
   font-size: 0.75rem;
@@ -36,10 +35,10 @@ button.thought-line:hover {
 .thought-time {
   flex: none;
 }
-/* Under the title, past the chevron, the dot and the icon; a narrow lane
- * indents it as little as a tool's body. */
+/* Under the title, past the dot and the icon; a narrow lane indents it as
+ * little as a tool's body. */
 .thought-body {
-  padding: 0.125rem var(--row-inset) 0.5rem calc(var(--row-inset) + 3 * (var(--row-column) + var(--row-gap)));
+  padding: 0.125rem var(--row-inset) 0.5rem calc(var(--row-inset) + 2 * (var(--row-column) + var(--row-gap)));
 }
 @container (max-width: 30rem) {
   .thought-body {

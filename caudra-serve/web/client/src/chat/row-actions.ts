@@ -86,11 +86,12 @@ export function rowAnchor(item: RowItem): RevertAnchor | null {
   return part === undefined ? { messageId, role: role as "user" | "agent" } : null
 }
 
-/** The actions a row's menu offers, in its order, from what the session lists. */
-export function rowActions(item: RowItem, options: { features: readonly string[]; ready: boolean; canFork: boolean; last: boolean; nested: boolean; pending: boolean }): RowAction[] {
-  const { features, ready, canFork, last, nested, pending } = options
-  if (nested) return []
+/** The actions a row's menu offers, in its order, from what the session lists. A side thread's rows only cite. */
+export function rowActions(item: RowItem, options: { features: readonly string[]; ready: boolean; canFork: boolean; last: boolean; nested: boolean; pending: boolean; side?: boolean }): RowAction[] {
+  const { features, ready, canFork, last, nested, pending, side = false } = options
   const actions: RowAction[] = item.type === "message" && item.role !== "thought" && item.text !== "" ? ["cite"] : []
+  if (side) return actions
+  if (nested) return []
   if (ready && pending && features.includes(REVERT_AT_FEATURE) && features.includes(UNREVERT_FEATURE)) actions.push("undo")
   if (rowAnchor(item) === null) return actions
   const prompt = item.type === "message" && item.role === "user"

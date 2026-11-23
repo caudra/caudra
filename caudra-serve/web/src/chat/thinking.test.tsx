@@ -148,7 +148,6 @@ test("a settled thought that is only its title draws a plain header, not a fold 
   expect(card.header()).toBe(thoughtHeader(TITLE, false))
   expect(card.host.querySelector(".thought-line")?.tagName).toBe("DIV")
   expect(card.host.querySelector(".thought-line")?.hasAttribute("aria-expanded")).toBe(false)
-  expect(card.host.querySelector("svg.tool-chevron")).toBeNull()
 })
 
 test("each reasoning part the server sends as its own thought shows its own title", () => {

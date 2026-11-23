@@ -4,6 +4,7 @@ import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { CONNECT_INTERFACE, pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
+import { routeSchema } from "@/lib/route"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const NODES_PATH = "/api/nodes"
@@ -12,6 +13,7 @@ export const INVITATIONS_PATH = "/api/nodes/invitations"
 export const TUI_GRANT = "tui"
 /** What the server answers while it links no process, with why in its body. */
 export const LINKING_UNAVAILABLE = 503
+export const NO_LINKING = "This server links no processes now."
 
 const millis = z.number().int().nonnegative()
 
@@ -32,6 +34,9 @@ export const instanceSchema = z.object({
   app_version: z.string(),
   linked_at: millis,
   policy: policySchema,
+  /** How the instance's link reaches the hub: absent from a hub too old to
+   * say, or in a shape this page does not know. */
+  route: routeSchema.optional().catch(undefined),
 })
 
 export const nodeSchema = z.object({
@@ -62,6 +67,8 @@ export type LinkedNode = z.infer<typeof nodeSchema>
 export type NodeInstance = LinkedNode["instances"][number]
 export type NodePolicy = z.infer<typeof policySchema>
 export type Invitation = z.infer<typeof invitationSchema>
+
+export const PROCESS_KINDS: Record<NodeInstance["process_kind"], string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 
 export function invitationChoices(invitation: Invitation) {
   return invitation.urls.map((url, index) => {

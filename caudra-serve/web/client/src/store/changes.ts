@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { TurnChanges } from "@/acp/changes"
+import { errorMessage } from "@/lib/error-message"
 import type { AppState } from "@/store"
 
 /** What a session's turns changed, as far as it has been read. */
@@ -12,8 +13,8 @@ export interface SessionChanges {
 
 export interface ChangesState {
   turnChanges: Record<string, SessionChanges>
-  /** Reads every page of the session's changed files, once. */
-  loadChanges: (sessionId: string) => Promise<void>
+  /** Reads every page of the session's changed files, once. Resolves to why a page failed, else null. */
+  loadChanges: (sessionId: string) => Promise<string | null>
   /** Reads one turn's changed files again, as after it ends. */
   refreshTurnChanges: (sessionId: string, messageId: string) => Promise<void>
 }
@@ -39,7 +40,7 @@ export function createChangesSlice(): StateCreator<AppState, [], [], ChangesStat
     return {
       turnChanges: {},
       loadChanges: async (sessionId) => {
-        if (loading.has(sessionId) || get().turnChanges[sessionId]?.complete) return
+        if (loading.has(sessionId) || get().turnChanges[sessionId]?.complete) return null
         loading.add(sessionId)
         try {
           let cursor: string | undefined
@@ -51,8 +52,9 @@ export function createChangesSlice(): StateCreator<AppState, [], [], ChangesStat
             cursor = page.nextCursor
             merge(sessionId, page.turns, cursor === undefined)
           } while (cursor !== undefined)
-        } catch {
-          /* The next turn that scrolls into view asks again. */
+          return null
+        } catch (error) {
+          return errorMessage(error)
         } finally {
           loading.delete(sessionId)
         }

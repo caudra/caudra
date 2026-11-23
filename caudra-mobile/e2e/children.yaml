@@ -22,7 +22,17 @@ appId: ${APP_ID}
         containsDescendants:
           - "Delegating ${CHILD_B_LABEL}"
     timeout: 10000
-- tapOn: "Conversation of ${CHILD_B_LABEL}"
+- assertVisible: "Open conversation"
+# The activity chip counts both children, and its sheet opens the one tapped.
+- tapOn:
+    id: activity-chip
+- extendedWaitUntil:
+    visible: "Running subagents"
+    timeout: 10000
+- tapOn:
+    id: activity-agent
+    containsDescendants:
+      - ${CHILD_B_LABEL}
 - extendedWaitUntil:
     visible: ${CHILD_B_WAIT}
     timeout: 30000
@@ -35,6 +45,18 @@ appId: ${APP_ID}
 # The sheet's facts name the child's model.
 - assertVisible: "scripted/scripted"
 - assertNotVisible: ${CHILD_B_STARTED}
+# Stop waits in the header's actions menu.
+- assertNotVisible:
+    id: child-stop
+- tapOn:
+    id: child-menu
+- assertVisible:
+    id: child-stop
+- back
+- assertNotVisible:
+    id: child-stop
+- assertVisible:
+    id: guide-input
 - tapOn:
     id: guide-input
 - setClipboard: ${CHILD_GUIDE}

@@ -17,6 +17,7 @@ mod mail;
 mod mail_client;
 mod moves;
 mod policy;
+mod probe;
 mod quic;
 mod registry;
 mod relay;
@@ -27,7 +28,9 @@ mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::iter;
 use std::mem;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process;
 #[cfg(test)]
@@ -38,8 +41,9 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Counter, Hello, Holder, Inventory, InventorySession, Message, Policy,
-    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
+    ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE,
+    Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -58,16 +62,18 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task;
+use tokio::task::{self, JoinSet};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
+use crate::connect::{DirectCandidate, PUNCH_IN, Punches, offered_candidates, told_candidates};
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
 use crate::node::{Node, NodeLookup};
+use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
@@ -81,7 +87,9 @@ pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_tui, invite_node,
     node_lines, revoke_node,
 };
-pub use controls::{LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus};
+pub use controls::{
+    LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus,
+};
 pub use dial::LinkStore;
 use directory::announced_name;
 pub use headless::{
@@ -130,6 +138,26 @@ const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra ser
 pub(crate) enum NodeKind {
     Remote,
     Local,
+}
+
+/// The punch rounds of one link: the one running, and how many it ran.
+#[derive(Default)]
+struct Punching {
+    tasks: JoinSet<()>,
+    rounds: u32,
+}
+
+/// Whether a hub may punch toward `address`, a local address a node named
+/// rather than one the relay saw: never port 0 or an unspecified,
+/// loopback, multicast or broadcast address.
+fn punchable(address: SocketAddr) -> bool {
+    let ip = address.ip();
+    let broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    address.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !broadcast
 }
 
 /// The invitations not yet redeemed and the nodes paired, which the
@@ -286,6 +314,12 @@ pub(crate) struct LinkHub {
     pairing: Arc<Pairing>,
     hello: Hello,
     addresses: watch::Sender<Vec<HubAddress>>,
+    /// Where the server's direct endpoint takes connections, which connect
+    /// publishes, and remote nodes are told of.
+    direct: watch::Sender<Vec<DirectCandidate>>,
+    /// What punches from the direct endpoint's socket toward remote nodes
+    /// that ask.
+    punches: Arc<Punches>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
     /// Each node that linked, unlinked, or was revoked since the server
@@ -337,6 +371,8 @@ impl LinkHub {
             pairing,
             hello: hello(&public, random_id()?, ProcessKind::Server),
             addresses: watch::channel(Vec::new()).0,
+            direct: watch::Sender::new(Vec::new()),
+            punches: Arc::default(),
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
             presences: Mutex::default(),
@@ -441,6 +477,17 @@ impl LinkHub {
         Ok(())
     }
 
+    /// Where connect publishes the direct endpoint's candidates, for the
+    /// hub to tell remote nodes.
+    pub(crate) fn direct_candidates(&self) -> &watch::Sender<Vec<DirectCandidate>> {
+        &self.direct
+    }
+
+    /// What punches from the direct endpoint's socket, which connect keeps.
+    pub(crate) fn punches(&self) -> &Arc<Punches> {
+        &self.punches
+    }
+
     /// The connect address linked nodes are told of, if any.
     #[cfg(test)]
     pub(crate) fn connect_address(&self) -> Option<String> {
@@ -482,8 +529,16 @@ impl LinkHub {
     }
 
     /// Serves the link `session` opened until it ends or the server stops.
-    /// The sessions it announced stay, offline, once it goes.
-    pub(crate) async fn serve(self: Arc<Self>, session: Session) {
+    /// The sessions it announced stay, offline, once it goes. `route` is how
+    /// the link reaches the hub, and `seen` the address it arrives from when
+    /// it runs over QUIC through the relay, which a punch toward the node
+    /// aims at.
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        session: Session,
+        route: Route,
+        seen: Option<SocketAddr>,
+    ) {
         let peer = session.peer_identity().clone();
         let id = node_id(&peer);
         let kind = if peer == *self.acceptor.identity() {
@@ -507,7 +562,7 @@ impl LinkHub {
             }
         };
         let driven = tokio::spawn(driver);
-        let link = HubLink::new(link);
+        let link = HubLink::new(link, route);
         let instance = match link.link.ready().await {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
@@ -525,8 +580,13 @@ impl LinkHub {
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
                     .await
                 {
+                    let seen = seen.filter(|_| {
+                        carries == Carries::Channels
+                            && kind == NodeKind::Remote
+                            && negotiated.peer.features.contains(PUNCH_FEATURE)
+                    });
                     tokio::select! {
-                        () = self.listen(&id, &instance, &link) => {}
+                        () = self.listen(&id, &instance, &link, seen) => {}
                         () = self.open_channels(&id, kind, &instance, &link, carries == Carries::Mail), if carries != Carries::Control => {}
                         () = async {
                             loop {
@@ -538,6 +598,7 @@ impl LinkHub {
                                 }
                             }
                         }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
+                        () = self.offer_direct(&link), if carries == Carries::Channels && kind == NodeKind::Remote && negotiated.peer.features.contains(DIRECT_FEATURE) => {}
                     }
                 }
                 Some(instance)
@@ -560,6 +621,94 @@ impl LinkHub {
             self.note_link_ended(&id).await;
         }
         tracing::info!(node = %id, ?code, "a node's link ended");
+    }
+
+    /// Tells the node at the other end of `link` where the server's direct
+    /// endpoint takes connections, under the connect host a dial there names,
+    /// each time that changes, and no candidates once they are withdrawn.
+    /// Ends once the link refused a message.
+    async fn offer_direct(&self, link: &HubLink) {
+        let (mut addresses, mut direct) = (self.addresses.subscribe(), self.direct.subscribe());
+        let mut told = (String::new(), Vec::new());
+        loop {
+            let offer = direct_offer(&addresses.borrow_and_update(), &direct.borrow_and_update())
+                .unwrap_or_else(|| (told.0.clone(), Vec::new()));
+            if offer != told {
+                let (server_name, candidates) = offer.clone();
+                let message = Message::DirectCandidates {
+                    server_name,
+                    candidates,
+                };
+                if let Err(error) = link.link.control().send(message) {
+                    link.close(error.close_code());
+                    return;
+                }
+                told = offer;
+            }
+            let changed = tokio::select! {
+                changed = addresses.changed() => changed,
+                changed = direct.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Offers the node at the other end of `link` punch round `round` and
+    /// punches toward `seen` and the first of `local` from the direct
+    /// endpoint's socket, counting each address a punch of the node's
+    /// verifies from as punched. Refuses nothing aloud: a round that cannot
+    /// run, while another runs, without the direct endpoint, or under a
+    /// round number another link took, is never answered, which the node
+    /// takes as a failed punch.
+    fn punch_toward(
+        &self,
+        id: &str,
+        link: &HubLink,
+        seen: SocketAddr,
+        round: Counter,
+        local: Vec<SocketAddr>,
+        punching: &mut Punching,
+    ) -> caudra_link::Result<()> {
+        while punching.tasks.try_join_next().is_some() {}
+        if punching.rounds >= MAX_PUNCH_ROUNDS {
+            tracing::debug!(node = %id, rounds = punching.rounds, "a node asked for more punch rounds than a link gets");
+            return Ok(());
+        }
+        let candidates = offered_candidates(&self.direct.borrow());
+        if candidates.is_empty() || !punching.tasks.is_empty() {
+            tracing::debug!(node = %id, "no punch round for a node now");
+            return Ok(());
+        }
+        let canonical =
+            |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+        let local = local
+            .into_iter()
+            .map(canonical)
+            .filter(|address| punchable(*address))
+            .take(MAX_DIRECT_CANDIDATES);
+        let mut targets = Vec::new();
+        for address in iter::once(canonical(seen)).chain(local) {
+            if !targets.contains(&address) {
+                targets.push(address);
+            }
+        }
+        let key = PunchKey::generate()?;
+        let Some(punched) = self.punches.listen(round.0, &key, targets, id.to_owned()) else {
+            tracing::debug!(node = %id, "no direct endpoint, or a punch round's number is taken");
+            return Ok(());
+        };
+        punching.rounds += 1;
+        link.link.control().send(Message::PunchOffer {
+            round,
+            key,
+            seen: Some(seen),
+            candidates,
+            in_ms: Counter(PUNCH_IN.as_millis().try_into().unwrap_or(u64::MAX)),
+        })?;
+        punching.tasks.spawn(punched);
+        Ok(())
     }
 
     /// [`Self::note_seen`] for a link that ended now, off the runtime's
@@ -702,6 +851,20 @@ impl LinkHub {
             paired_view(record, node)
         }));
         Ok(views)
+    }
+
+    /// The best path of each remote node online now, across the processes
+    /// it linked, read from memory alone.
+    pub(crate) fn remote_paths(&self) -> Vec<RoutePath> {
+        self.linked()
+            .values()
+            .filter(|node| node.kind == NodeKind::Remote)
+            .filter_map(|node| {
+                node.serving()
+                    .map(|attached| attached.link.route.path)
+                    .min()
+            })
+            .collect()
     }
 
     /// What each session a node announced does, offline once the process
@@ -919,10 +1082,18 @@ impl LinkHub {
     }
 
     /// Hears what node `id`'s process `instance` announces until its link
-    /// ends or the server stops.
-    async fn listen(self: &Arc<Self>, id: &str, instance: &Locator, link: &HubLink) {
+    /// ends or the server stops, and punches toward the node at `seen` and
+    /// the addresses it names when it asks, one round at a time.
+    async fn listen(
+        self: &Arc<Self>,
+        id: &str,
+        instance: &Locator,
+        link: &HubLink,
+        seen: Option<SocketAddr>,
+    ) {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
+        let mut punching = Punching::default();
         loop {
             let message = tokio::select! {
                 message = control.recv() => message,
@@ -985,6 +1156,13 @@ impl LinkHub {
                     link.close(CloseCode::LinkDisabled);
                     return;
                 }
+                Ok(Message::PunchRequest { round, local }) => match seen {
+                    Some(seen) => self.punch_toward(id, link, seen, round, local, &mut punching),
+                    None => {
+                        tracing::debug!(node = %id, "ignored a punch request off relayed QUIC");
+                        Ok(())
+                    }
+                },
                 Ok(message @ Message::Result { .. }) => message.move_outcome().map(|outcome| {
                     if let Some(outcome) = outcome
                         && let Message::Result { op_id, .. } = message
@@ -1166,6 +1344,22 @@ fn advertised_addresses(addresses: &[HubAddress], kind: NodeKind) -> Vec<HubAddr
         .collect()
 }
 
+/// The connect host among `addresses` and the first of `candidates` a node
+/// may dial, `None` while there is no host or no such candidate.
+fn direct_offer(
+    addresses: &[HubAddress],
+    candidates: &[DirectCandidate],
+) -> Option<(String, Vec<OfferedCandidate>)> {
+    let server_name = addresses
+        .iter()
+        .find(|address| address.kind == AddressKind::Connect)
+        .and_then(|address| Url::parse(&address.url).ok())?
+        .host_str()?
+        .to_owned();
+    let told = told_candidates(candidates);
+    (!told.is_empty()).then_some((server_name, told))
+}
+
 /// A paired node as listed, and as it is linked now if it is.
 fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
     let label = record.label().to_owned();
@@ -1220,6 +1414,7 @@ fn instance_views(linked: Option<&Linked>) -> Vec<InstanceView> {
                 app_version: attached.app_version.clone(),
                 linked_at: attached.linked_at,
                 policy: attached.policy.clone(),
+                route: Some(attached.link.route.clone()),
             })
             .collect()
     })
@@ -1238,6 +1433,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         features: BTreeSet::from([
             ChannelKind::Native.as_str().to_owned(),
             ADDRESSES_FEATURE.to_owned(),
+            DIRECT_FEATURE.to_owned(),
+            PUNCH_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

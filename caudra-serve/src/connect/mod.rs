@@ -6,9 +6,11 @@
 pub(crate) mod api;
 mod certificate;
 mod command;
+mod direct;
 #[cfg(test)]
 mod http3_tests;
 mod limits;
+mod punch;
 mod quic;
 #[cfg(test)]
 pub(crate) mod relay_tests;
@@ -40,6 +42,8 @@ use caudra_connect::api::{DEFAULT_DEVICE_ZONE, ErrorCode, SuspensionReason};
 use caudra_connect::label::{Label, LabelError, LabelHash};
 use caudra_connect::location::{HOSTED_LOCATIONS, Location, NoLocation, fastest, probe};
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
+#[cfg(debug_assertions)]
+use caudra_h3::nat::Nat;
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -59,8 +63,15 @@ use tokio_util::sync::CancellationToken;
 use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
+use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
+pub(crate) use direct::{
+    DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates, told_candidates,
+};
 use limits::SignInLimits;
+use punch::PunchRounds;
+#[cfg(test)]
+pub(crate) use punch::{DIRECT_PUNCH_PATH, PunchOffer, TOO_MANY_PUNCHES};
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
 use quic::{Http3State, TunnelTransport};
@@ -388,6 +399,47 @@ pub(crate) struct ConnectStatus {
     /// online, or why not.
     #[serde(default)]
     pub http3: Option<Http3State>,
+    /// Whether `[connect] direct` is on.
+    #[serde(default)]
+    pub direct: bool,
+    /// Where clients reach the server past the relay while the tunnel is
+    /// online over QUIC.
+    #[serde(default)]
+    pub direct_candidates: Vec<DirectCandidate>,
+    /// Why no public address of a kind is among `direct_candidates`, while
+    /// direct is on and the tunnel online.
+    #[serde(default)]
+    pub direct_missing: Vec<DirectMissing>,
+    /// How the linked nodes and signed-in devices reach the server now, only
+    /// in the answer to `GET /api/connect` while direct is on and the tunnel
+    /// online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<PeerPaths>,
+}
+
+/// How many peers reach the server past the relay and through it, each
+/// counted once by its best route.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerPaths {
+    pub direct: usize,
+    pub relayed: usize,
+}
+
+impl PeerPaths {
+    /// Counts the best `paths` of each peer, skipping those that cross
+    /// neither the relay nor the internet past it.
+    pub(crate) fn counted(paths: impl IntoIterator<Item = RoutePath>) -> Self {
+        paths
+            .into_iter()
+            .fold(Self::default(), |mut counted, path| {
+                match path {
+                    RoutePath::Direct => counted.direct += 1,
+                    RoutePath::Relay => counted.relayed += 1,
+                    RoutePath::Local | RoutePath::Lan | RoutePath::Tailscale => {}
+                }
+                counted
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -526,6 +578,9 @@ pub struct RelayNetwork {
     /// must stay up to count as working, in place of a half minute.
     #[cfg(debug_assertions)]
     pub quic_retry_first: Option<Duration>,
+    /// The NAT the direct endpoint's socket sits behind.
+    #[cfg(debug_assertions)]
+    pub direct_nat: Option<Nat>,
     /// The Certificate Transparency search the device watches its names in,
     /// or `None` to watch none.
     pub transparency: Option<Url>,
@@ -557,6 +612,7 @@ impl RelayNetwork {
                 relay_udp_address: address(RELAY_UDP_ADDRESS_VAR),
                 tcp_only: false,
                 quic_retry_first: None,
+                direct_nat: None,
             }
         }
         #[cfg(not(debug_assertions))]
@@ -822,6 +878,14 @@ pub(crate) struct Connect {
     writes: Arc<Mutex<()>>,
     retirement_wake: Notify,
     sign_ins: SignInLimits,
+    /// Where clients reach the direct endpoint while it serves.
+    direct: watch::Sender<Vec<DirectCandidate>>,
+    /// Why the direct endpoint names no address of a public kind.
+    direct_missing: watch::Sender<Vec<DirectMissing>>,
+    /// What punches from the direct endpoint's socket, which linked nodes
+    /// and signed-in devices ask for.
+    punches: Arc<Punches>,
+    punch_rounds: PunchRounds,
 }
 
 struct RunningConnect {
@@ -892,6 +956,10 @@ impl Connect {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
+            direct: config.as_ref().is_some_and(|config| config.direct),
+            direct_candidates: Vec::new(),
+            direct_missing: Vec::new(),
+            peers: None,
         };
         if let Some(config) = &config {
             if let Err(error) = certificate::record_keys(&store, now()) {
@@ -958,6 +1026,13 @@ impl Connect {
             }
             status.certificate_valid_until = certificates.valid_until().map(milliseconds);
         }
+        let direct = links.as_ref().map_or_else(
+            || watch::Sender::new(Vec::new()),
+            |links| links.direct_candidates().clone(),
+        );
+        let punches = links
+            .as_ref()
+            .map_or_else(Arc::default, |links| Arc::clone(links.punches()));
         Self {
             choice: Mutex::new(
                 config
@@ -982,6 +1057,10 @@ impl Connect {
             writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
+            direct,
+            direct_missing: watch::Sender::new(Vec::new()),
+            punches,
+            punch_rounds: PunchRounds::default(),
         }
     }
 
@@ -1018,7 +1097,16 @@ impl Connect {
         if !status.is_active() {
             status.rotation_pending = None;
         }
-        if status.state != ConnectState::Online {
+        if status.state == ConnectState::Online {
+            status.direct_candidates = self.direct.borrow().clone();
+            status.direct_missing = if !status.direct {
+                Vec::new()
+            } else if status.tunnel_transport == Some(TunnelTransport::WebSocket) {
+                vec![DirectMissing::TunnelNotQuic]
+            } else {
+                self.direct_missing.borrow().clone()
+            };
+        } else {
             status.tunnel_transport = None;
             status.http3 = None;
         }
@@ -2520,8 +2608,9 @@ mod tests {
         PendingRegistration, RECHECK_AT_MOST, REGISTRATION_BANNED, REGISTRATION_CLOSED,
         RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, ROTATE_AGAIN, ROTATE_CONTROL_WAIT,
         ROTATION_LIMIT, ROTATION_REFUSED, ROTATION_WAITING, RelayNetwork, RunningConnect, Serving,
-        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
-        paused,
+        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits,
+        direct::DirectMissing,
+        milliseconds, now, paused,
         quic::{Http3State, TunnelTransport},
         store::{
             CONNECT_DIRECTORY, DEVICE_FILE, LABEL_FILE, NEXT_LABEL_FILE, SAVE_FAILED, Store,
@@ -3129,6 +3218,7 @@ mod tests {
                     relay: RelayChoice::Own(relay.clone()),
                     device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
                     http3: true,
+                    direct: false,
                 }),
                 RelayNetwork::default(),
                 state,
@@ -3627,6 +3717,7 @@ mod tests {
                 ),
                 device_zone: DEFAULT_DEVICE_ZONE.into(),
                 http3: true,
+                direct: false,
             }),
             RelayNetwork::default(),
             state.path(),
@@ -4578,6 +4669,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4620,6 +4712,7 @@ mod tests {
                         relay: RelayChoice::Hosted(choice.clone()),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4675,6 +4768,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4887,6 +4981,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Eu),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4938,6 +5033,7 @@ mod tests {
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4973,6 +5069,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let seed = Connect::new(
             Some(config.clone()),
@@ -5129,6 +5226,7 @@ mod tests {
             relay: RelayChoice::Own(Url::parse(RELAY).unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
             http3: true,
+            direct: false,
         };
         let connect = Connect::new(
             Some(config),
@@ -5385,6 +5483,26 @@ mod tests {
         assert_eq!(status.tunnel_error, None);
         assert_eq!(status.certificate_error, None);
         assert_eq!(status.state, ConnectState::Online);
+    }
+
+    #[test_case(false, TunnelTransport::WebSocket, &[] ; "direct_off")]
+    #[test_case(true, TunnelTransport::WebSocket, &[DirectMissing::TunnelNotQuic] ; "websocket_tunnel")]
+    #[test_case(true, TunnelTransport::Quic, &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6] ; "quic_tunnel")]
+    fn status_says_why_direct_lacks_a_public_address(
+        direct: bool,
+        transport: TunnelTransport,
+        said: &[DirectMissing],
+    ) {
+        let (_directory, connect) = connect(ConnectState::Online);
+        connect.status.send_modify(|status| {
+            status.direct = direct;
+            status.tunnel_online(transport, Http3State::On);
+        });
+        connect
+            .direct_missing
+            .send_replace(vec![DirectMissing::RelayUnreported, DirectMissing::NoIpv6]);
+
+        assert_eq!(connect.status().direct_missing, said);
     }
 
     #[test_case(Some(VALID_UNTIL), None ; "certificate_changes")]

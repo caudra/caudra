@@ -44,10 +44,11 @@ struct Held {
     shared: bool,
 }
 
-/// A session, and who holds it.
+/// A session, whether it runs past the relay, and who holds it.
 pub(crate) struct Pooled {
     origin: Origin,
     session: Session,
+    direct: bool,
     held: watch::Sender<Held>,
 }
 
@@ -77,6 +78,12 @@ impl Lease {
 
     pub(crate) fn session(&self) -> &Session {
         &self.0.session
+    }
+
+    /// Whether the session runs past the relay, to a candidate a punch
+    /// preferred.
+    pub(crate) fn direct(&self) -> bool {
+        self.0.direct
     }
 }
 
@@ -129,6 +136,17 @@ enum Entry {
         /// The sockets waiting on it, counted under the pool's lock.
         waiters: usize,
     },
+}
+
+impl Entry {
+    /// Keeps later sockets off the session, or calls off the dial, which
+    /// then gives way to a new one.
+    fn renew(self) {
+        match self {
+            Self::Open(pooled) => pooled.unshare(),
+            Self::Dialing { forgotten, .. } => forgotten.cancel(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -206,14 +224,15 @@ impl Pool {
         waiting(id, shared, forgotten)
     }
 
-    /// The session dial `id` to `origin` started, shared with later sockets
-    /// unless the dial was forgotten first. It closes once it went `linger`
-    /// without a hold while shared, or at once without one once not.
+    /// The session dial `id` to `origin` started, `direct` past the relay,
+    /// shared with later sockets unless the dial was forgotten first. It
+    /// closes once it went `linger` without a hold while shared, or at once
+    /// without one once not.
     pub(crate) fn open(
         self: &Arc<Self>,
         origin: Origin,
         id: u64,
-        session: Session,
+        (session, direct): (Session, bool),
         linger: Duration,
     ) -> Arc<Pooled> {
         let mut entries = self.entries();
@@ -221,6 +240,7 @@ impl Pool {
         let pooled = Arc::new(Pooled {
             origin: origin.clone(),
             session,
+            direct,
             held: watch::Sender::new(Held { users: 0, shared }),
         });
         if shared {
@@ -277,12 +297,17 @@ impl Pool {
         let mut entries = self.entries();
         rebind()?;
         for (_, entry) in entries.origins.drain() {
-            match entry {
-                Entry::Open(pooled) => pooled.unshare(),
-                Entry::Dialing { forgotten, .. } => forgotten.cancel(),
-            }
+            entry.renew();
         }
         Ok(())
+    }
+
+    /// Keeps later sockets to `origin` off its session, and calls off the
+    /// dial under way to it, so the next socket there dials anew.
+    pub(crate) fn renew(&self, origin: &Origin) {
+        if let Some(entry) = self.entries().origins.remove(origin) {
+            entry.renew();
+        }
     }
 
     /// Whether `pooled` has no holds, and takes no more if so. Holds are

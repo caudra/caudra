@@ -32,7 +32,7 @@ export const FEATURES = [
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
   "task/transcript/tail", "btw", "btw/shared", "session/changes", "mcp/resources", "session/new/model", "diff",
   "changeRequestCompose", "prompt/planChoice", "task/background", "goal/state",
-  "session/observe",
+  "session/observe", "tokens/estimate",
 ] as const
 export type Feature = (typeof FEATURES)[number]
 
@@ -243,11 +243,12 @@ export const taskListResultSchema = z.strictObject({
 })
 /** `cursor` is the first message the page shows; the start when both it
  * and `from` are absent. `from: "end"` reads the page holding the newest
- * message instead, and never comes with a cursor. A child session's request
+ * message instead, and never comes with a cursor. `invocationId` reads that
+ * run of the task, the newest when absent. A child session's request
  * also names the snapshot its held pages belong to, and the ids it holds
  * live and found on no page. */
 export const taskTranscriptSchema = z.strictObject({
-  sessionId: z.string(), taskId: z.string(), cursor: count.optional(), from: z.literal("end").optional(),
+  sessionId: z.string(), taskId: z.string(), invocationId: z.string().optional(), cursor: count.optional(), from: z.literal("end").optional(),
   snapshotId: z.string().optional(), have: z.array(z.string()).max(MAX_HAVE_IDS).optional(),
 }).refine((request) => request.cursor === undefined || request.from === undefined, "name a cursor or read from the end, not both")
 /** A page of a task's transcript as `session/update`s, as a load replays a

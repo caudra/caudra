@@ -106,7 +106,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
     case "OpenedChild": {
       const { [msg.sessionId]: _shown, ...others } = ctx.m.openChildren
       ctx.m.openChildren = msg.subagentId === null ? others : { ...others, [msg.sessionId]: msg.subagentId }
-      if (msg.subagentId !== null) deliverSession(ctx, msg.sessionId, { type: "child-opened", subagentId: msg.subagentId })
+      if (msg.subagentId !== null) deliverSession(ctx, msg.sessionId, { type: "child-opened", subagentId: msg.subagentId, ...(msg.run && { run: msg.run }) })
       return true
     }
     case "AskedEarlier":

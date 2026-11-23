@@ -8,8 +8,6 @@ import { CallDecisionContext } from "#web/chat/tools/decisions"
 /** Each call of a batch as a row of its own, nested under the batch, or the card of the child it started. */
 export function BatchBody({ value, depth, scope, runner }: BodyProps<OutputOf<"Batch">>) {
   const item = useContext(CallDecisionContext)
-  const id = item?.id
-  const decisions = item?.decisions
-  const calls = useMemo(() => batchCalls(value.entries, runner ?? rowRunner(id), decisions), [value.entries, decisions, runner, id])
+  const calls = useMemo(() => batchCalls(value.entries, runner ?? rowRunner(item), item?.decisions), [value.entries, runner, item])
   return <NestedCalls calls={calls} depth={depth} scope={scope} />
 }

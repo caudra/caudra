@@ -38,7 +38,7 @@ export async function checkMachineChip(page: Page, check: (chip: Locator) => Pro
 
 /** Clicks the bare conversation beside `panel` and expects the click to close it. */
 export async function clickOutside(page: Page, panel: Locator) {
-  const list = page.getByTestId("message-list").filter({ visible: true })
+  const list = page.getByRole("log", { name: "Conversation", exact: true }).filter({ visible: true })
   const box = (await list.boundingBox())!
   const covered = (await panel.boundingBox())!
   const y = box.y + EDGE_INSET

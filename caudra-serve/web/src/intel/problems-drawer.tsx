@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { CircleAlertIcon, CircleCheckIcon, CopyIcon, FileSearchIcon, InfoIcon, LightbulbIcon, SearchIcon, TriangleAlertIcon } from "lucide-react"
+import { CircleAlertIcon, CircleCheckIcon, CopyIcon, FileSearchIcon, InfoIcon, LightbulbIcon, LocateFixedIcon, SearchIcon, TriangleAlertIcon } from "lucide-react"
 import { activeTab, worktreeKey, type WorktreeRef } from "@/center/model"
 import { Button } from "#web/components/ui/button"
 import { ContextMenuItem, ContextMenuSeparator } from "#web/components/ui/context-menu"
@@ -63,14 +63,14 @@ export default function ProblemsDrawer({ worktree, revealed }: { worktree: Workt
   const copyTarget = ({ path, item }: ResultTarget<Item>) => item ? copyProblems([item.problem], "Problem") : copyFile(path)
   const shownLabel = filtered.length < all.length ? "Copy shown problems" : "Copy all problems"
   const menu = ({ path, item }: ResultTarget<Item>) => <>
-    {item && <><ContextMenuItem onSelect={item.reveal}>Go to problem</ContextMenuItem><ContextMenuSeparator /></>}
-    {item && <ContextMenuItem onSelect={() => copyProblems([item.problem], "Problem")}>Copy problem</ContextMenuItem>}
-    <ContextMenuItem onSelect={() => copyFile(path)}>Copy problems in {path.slice(path.lastIndexOf("/") + 1)}</ContextMenuItem>
-    <ContextMenuItem onSelect={copyShown}>{shownLabel}</ContextMenuItem>
+    {item && <><ContextMenuItem onSelect={item.reveal}><LocateFixedIcon />Go to problem</ContextMenuItem><ContextMenuSeparator /></>}
+    {item && <ContextMenuItem onSelect={() => copyProblems([item.problem], "Problem")}><CopyIcon />Copy problem</ContextMenuItem>}
+    <ContextMenuItem onSelect={() => copyFile(path)}><CopyIcon />Copy problems in {path.slice(path.lastIndexOf("/") + 1)}</ContextMenuItem>
+    <ContextMenuItem onSelect={copyShown}><CopyIcon />{shownLabel}</ContextMenuItem>
     <ContextMenuSeparator />
-    {item && <ContextMenuItem onSelect={() => copy(item.problem.diagnostic.message, "Message")}>Copy message</ContextMenuItem>}
-    {item && <ContextMenuItem onSelect={() => copy(problemLocation(item.problem), "Location")}>Copy location</ContextMenuItem>}
-    <ContextMenuItem onSelect={() => copy(path, "Path")}>Copy path</ContextMenuItem>
+    {item && <ContextMenuItem onSelect={() => copy(item.problem.diagnostic.message, "Message")}><CopyIcon />Copy message</ContextMenuItem>}
+    {item && <ContextMenuItem onSelect={() => copy(problemLocation(item.problem), "Location")}><CopyIcon />Copy location</ContextMenuItem>}
+    <ContextMenuItem onSelect={() => copy(path, "Path")}><CopyIcon />Copy path</ContextMenuItem>
   </>
   const items = useMemo(() => filtered.map((problem, index) => {
     const { path, diagnostic } = problem

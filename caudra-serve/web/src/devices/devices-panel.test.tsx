@@ -25,6 +25,7 @@ import {
 } from "#web/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
 import { CONNECT_INTERFACE, PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
+import { lastRouteLabel, routeDetail, type Route } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
 
 const TOKEN = "this-browser"
@@ -39,6 +40,12 @@ const THIS: Device = {
   push: null,
 }
 const PHONE: Device = { ...THIS, id: "phone", label: "Caudra app on Android", current: false, push: "ntfy.sh" }
+const SINCE = Date.UTC(2026, 9, 25, 10)
+const LAN_TCP: Route = { path: "lan", transport: "tcp", protocol: "http/1.1", since: SINCE }
+const RELAY_QUIC: Route = { path: "relay", transport: "quic", protocol: "h3", since: SINCE }
+const DEVICE_ROUTES = '[data-testid="device-routes"]'
+const DEVICE_LAST_ROUTE = '[data-testid="device-last-route"]'
+const DEVICE_CONNECTIONS = '[data-testid="device-connections"]'
 const REFUSED = "Only the command line may do this"
 const UNTIL_RESTART = "Signed out until the server restarts: Caudra couldn't save this."
 const LIST_REMOVED = "Signed out, but the server could not save that."
@@ -255,6 +262,35 @@ test.each([
 
   expect(document.querySelector(`${DEVICE_DETAILS} ${DEVICE_EXPIRES}`)?.textContent).toBe(formatTime(device.expires_at))
   expect(document.querySelector(`${DEVICE_DETAILS} [data-testid="device-notifications"]`)?.textContent).toBe(notifications)
+})
+
+test("an online browser shows its routes in the hub's order, an offline one how it last came", async () => {
+  const online = { ...THIS, routes: [LAN_TCP, RELAY_QUIC], last_route: RELAY_QUIC }
+  const offline = { ...PHONE, routes: [], last_route: RELAY_QUIC }
+  const unknown = { ...PHONE, id: "old", routes: [], last_route: null }
+  const { store } = signedInStore(fakeServer([online, offline, unknown]).fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshDevices())
+
+  const rows = [...container.querySelectorAll(DEVICE_ROW)]
+  expect(rows.map((row) => row.querySelector(DEVICE_ROUTES)?.textContent ?? null)).toEqual(["LAN · TCP, Relay · QUIC", null, null])
+  expect(rows.map((row) => row.querySelector(DEVICE_LAST_ROUTE)?.textContent ?? null)).toEqual([null, lastRouteLabel(RELAY_QUIC), null])
+  expect(lastRouteLabel(RELAY_QUIC)).toBe("Last via Relay")
+})
+
+test.each([
+  ["each open route", { ...THIS, routes: [LAN_TCP, RELAY_QUIC], last_route: LAN_TCP }, [routeDetail(LAN_TCP), routeDetail(RELAY_QUIC)]],
+  ["the last route", { ...THIS, routes: [], last_route: RELAY_QUIC }, [routeDetail(RELAY_QUIC)]],
+  ["no route", THIS, []],
+])("a browser's details list %s with its protocol", async (_, device, shown) => {
+  const { store } = signedInStore(fakeServer([device]).fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshDevices())
+
+  const row = container.querySelector(`${DEVICE_ROW}[data-device-id="${device.id}"]`)!
+  await click([...row.querySelectorAll("button")].find((button) => button.textContent === device.label)!)
+
+  expect([...document.querySelectorAll(`${DEVICE_DETAILS} ${DEVICE_CONNECTIONS} li`)].map((item) => item.textContent)).toEqual(shown)
 })
 
 test("signing out from a browser's details signs it out and closes them", async () => {

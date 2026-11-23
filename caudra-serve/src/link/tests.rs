@@ -15,7 +15,8 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
+    ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage, Policy,
+    ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::todos::{TodoState, TodoSummary};
@@ -66,12 +67,14 @@ use super::moves::{Moves, Releases};
 use super::registry::node_id;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
+    punchable,
 };
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
 use crate::auth::{Auth, Secret};
 use crate::browser::status_path;
+use crate::connect::DirectCandidate;
 use crate::devices::{DEVICES_PATH, Devices};
 use crate::events::{
     Activity, BROWSER_EVENT, EVENTS_PATH, NODE_EVENT, NODES_EVENT, PROJECTS_EVENT, SESSIONS_EVENT,
@@ -84,6 +87,7 @@ use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
 use crate::roots::Roots;
+use crate::route::tests::loopback;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::sessions::tests::Message as StoredMessage;
 use crate::take_over::TakeOvers;
@@ -102,6 +106,11 @@ const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
 const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
 const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
 const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
+const NO_DIRECT_OFFER: &str = "the hub did not tell its changed direct candidates";
+/// The host of [`CONNECT_ADDRESS`], which a direct dial names.
+const CONNECT_HOST: &str = "hub.example";
+const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
+const PUBLIC_VIA: &str = "public";
 const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
@@ -144,6 +153,8 @@ const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
 const INSTANCES_FIELD: &str = "instances";
+const ROUTE_FIELD: &str = "route";
+const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
@@ -1653,6 +1664,7 @@ fn an_instance_is_first_listed_online_with_its_hello_policy() {
         assert_eq!(policy[PAUSED_FIELD], false);
         assert_eq!(policy["roots"], json!([node.root()]));
         assert_eq!(policy["allow_new_sessions"], true);
+        assert_eq!(instances[0][ROUTE_FIELD][PATH_FIELD], "local");
     }
     node.lose(open);
 }
@@ -1733,7 +1745,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     )
     .unwrap();
     let driven = tokio::spawn(driver);
-    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
     let initial = link.ready().await.unwrap();
     hub.changed().await;
     time::pause();
@@ -1768,6 +1780,86 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
         );
     } else {
         assert!(changed.is_err());
+    }
+    link.close(CloseCode::Normal);
+    driven.abort();
+    serving.abort();
+}
+
+#[test_case(true; "feature_advertised")]
+#[test_case(false; "old_node")]
+#[tokio::test]
+async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports: bool) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(state.path()));
+    let node_state = private_dir();
+    let identity = NodeIdentity::generate().unwrap();
+    let pins = HubTrust::open(node_state.path()).unwrap();
+    let invited = hub
+        .invite(&[Url::parse(DIRECT_ADDRESS).unwrap()])
+        .await
+        .unwrap();
+    let invitation = Invitation::parse(&invited.urls[0]).unwrap();
+    hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
+        .unwrap();
+    let (node_frames, hub_frames) = memory_pair();
+    let (node_session, hub_session) = futures_util::try_join!(
+        Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
+        hub.accept(hub_frames),
+    )
+    .unwrap();
+    let mut greeting = hello(
+        identity.public(),
+        random_id().unwrap(),
+        ProcessKind::Headless,
+    );
+    if !supports {
+        greeting.features.remove(DIRECT_FEATURE);
+    }
+    let (link, driver) = Link::start(
+        node_session,
+        LinkOptions {
+            hello: greeting,
+            addresses: Vec::new(),
+            link_epoch: Counter(FIRST_EPOCH),
+            authorize: Arc::new(|_| Ok(())),
+        },
+    )
+    .unwrap();
+    let driven = tokio::spawn(driver);
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
+    link.ready().await.unwrap();
+    hub.changed().await;
+    time::pause();
+    let published: DirectCandidate =
+        serde_json::from_value(json!({ "address": PUBLIC_CANDIDATE, "via": PUBLIC_VIA })).unwrap();
+    let mut control = link.control();
+
+    hub.direct_candidates()
+        .send_replace(vec![published.clone()]);
+
+    let offered = time::timeout(WAIT, control.recv()).await;
+    if supports {
+        assert_eq!(
+            offered.expect(NO_DIRECT_OFFER).unwrap(),
+            ControlMessage::DirectCandidates {
+                server_name: CONNECT_HOST.to_owned(),
+                candidates: published.offered().into_iter().collect(),
+            }
+        );
+        hub.direct_candidates().send_replace(Vec::new());
+        assert_eq!(
+            time::timeout(WAIT, control.recv())
+                .await
+                .expect(NO_DIRECT_OFFER)
+                .unwrap(),
+            ControlMessage::DirectCandidates {
+                server_name: CONNECT_HOST.to_owned(),
+                candidates: Vec::new(),
+            }
+        );
+    } else {
+        assert!(offered.is_err());
     }
     link.close(CloseCode::Normal);
     driven.abort();
@@ -2449,4 +2541,19 @@ mod over_the_socket {
             );
         }
     }
+}
+
+#[test_case("203.0.113.7:41641", true ; "public_ipv4")]
+#[test_case("192.168.1.20:41641", true ; "lan_ipv4")]
+#[test_case("[2001:db8::7]:41641", true ; "global_ipv6")]
+#[test_case("203.0.113.7:0", false ; "port_zero")]
+#[test_case("0.0.0.0:41641", false ; "unspecified")]
+#[test_case("127.0.0.1:41641", false ; "loopback")]
+#[test_case("[::1]:41641", false ; "ipv6_loopback")]
+#[test_case("255.255.255.255:41641", false ; "broadcast")]
+#[test_case("224.0.0.251:5353", false ; "multicast")]
+#[test_case("[ff02::1]:41641", false ; "ipv6_multicast")]
+fn a_hub_punches_only_toward_addresses_a_node_can_answer_from(address: &str, expected: bool) {
+    let address: SocketAddr = address.parse().expect("a socket address");
+    assert_eq!(punchable(address), expected);
 }

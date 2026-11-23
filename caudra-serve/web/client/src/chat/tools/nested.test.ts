@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { BatchEntry, CodeCall } from "@/acp/structured"
+import { toolKey } from "@/chat/draft"
 import { ABANDONED_FINISHED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
 import type { Decision, Execution } from "@/chat/types"
 
@@ -22,12 +23,12 @@ test.each<[BatchEntry["status"], boolean | undefined, Execution]>([
   ["Error", undefined, "failed"],
   ["Error", true, "unknown"],
 ])("a batch entry %s (revised %p) draws %s", (status, revised, execution) => {
-  expect(batchCalls([{ ...READ, status, revised }], rowRunner(BATCH))[0].execution).toBe(execution)
+  expect(batchCalls([{ ...READ, status, revised }], rowRunner({ key: toolKey(BATCH), id: BATCH }))[0].execution).toBe(execution)
 })
 
 test("each batch entry runs under the batch's row and its own child id, with the decisions about it alone", () => {
   const about = (subject: string) => ({ subject }) as Decision
-  const calls = batchCalls([SHELL, READ], rowRunner(BATCH), [about(`${BATCH}:1`), about("turn")])
+  const calls = batchCalls([SHELL, READ], rowRunner({ key: toolKey(BATCH), id: BATCH }), [about(`${BATCH}:1`), about("turn")])
   expect(calls.map((call) => call.ranBy)).toEqual([
     { key: `tool:${BATCH}`, id: `${BATCH}:0` },
     { key: `tool:${BATCH}`, id: `${BATCH}:1` },
@@ -49,12 +50,12 @@ test.each<[BatchEntry["status"], string]>([
   ["Success", ABANDONED_FINISHED],
   ["Error", PROVENANCE_LABELS.abandoned],
 ])("an abandoned %s entry reads %s, never as failed", (status, said) => {
-  const [call] = batchCalls([{ ...READ, status, provenance: "abandoned" }], rowRunner(BATCH))
+  const [call] = batchCalls([{ ...READ, status, provenance: "abandoned" }], rowRunner({ key: toolKey(BATCH), id: BATCH }))
   expect(nestedHeader(call, null)).toMatchObject({ abandoned: true, state: said, tone: null })
 })
 
 test("a failed child reads failed and shows open", () => {
-  const [failed] = batchCalls([{ ...READ, status: "Error" }], rowRunner(BATCH))
+  const [failed] = batchCalls([{ ...READ, status: "Error" }], rowRunner({ key: toolKey(BATCH), id: BATCH }))
   expect(nestedHeader(failed, null)).toMatchObject({ tone: "failed", qualifier: STATE_LABELS.failed, target: READ.summary })
   expect(nestedOpened(failed, null)).toBe(true)
 })
@@ -66,7 +67,7 @@ test("a nested output parses where it reads as one, and is null otherwise", () =
 })
 
 test("a child holding a todo list shows open", () => {
-  const [call] = batchCalls([READ], rowRunner(BATCH))
+  const [call] = batchCalls([READ], rowRunner({ key: toolKey(BATCH), id: BATCH }))
   expect(nestedOpened(call, { TodoList: [] })).toBe(true)
   expect(nestedOpened(call, PLAIN)).toBe(false)
 })
@@ -77,7 +78,7 @@ test.each<[CodeCall, Partial<ReturnType<typeof snippetCalls>[number]>]>([
   [{ ...HOST, status: "refused", failure: "not allowed" }, { execution: "failed", qualifier: "Refused", error: "not allowed" }],
   [{ ...HOST, output: { blocks: [] } }, { output: { Mcp: { blocks: [] } } }],
 ])("a host call reads as a nested call", (call, expected) => {
-  const [nested] = snippetCalls([call], rowRunner(SNIPPET))
+  const [nested] = snippetCalls([call], rowRunner({ key: toolKey(SNIPPET), id: SNIPPET }))
   expect(nested).toMatchObject({ ...expected, ranBy: { key: `tool:${SNIPPET}`, id: `${SNIPPET}:0` } })
 })
 

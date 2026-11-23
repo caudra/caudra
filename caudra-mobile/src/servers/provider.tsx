@@ -6,9 +6,12 @@ import { useStore } from "zustand"
 import { randomId } from "@/lib/random-id"
 import { pairingFailureNote } from "~/servers/recovery"
 import { StoreContext } from "@/store"
+import { OUTBOX_UNSAVED } from "@/store/chat-runtime"
 import { DEVICE_TOKEN } from "@/store/shell"
+import { SETTINGS_ROUTE } from "~/navigation/routes"
 import { pairedKind } from "~/servers/address"
 import { createConnection, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
+import { carryFiles, carryHeld, carryItems, deviceOf, hubOf, keptOf, MERGED, mergedRecord, NOT_SIGNED_OUT, PAIRED_AGAIN, retire } from "~/servers/merge"
 import { nativeNotifier } from "~/servers/notifier"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { Registry, ServerRecord } from "~/servers/registry"
@@ -31,6 +34,8 @@ export interface Servers {
   pair: (link: string, signal?: AbortSignal) => Promise<void>
   /** Signs the server shown out, as far as it can be reached, and forgets it. */
   signOut: (id?: string) => Promise<void>
+  /** Folds entries `ids`, which reach one hub, into the one that worked last, signing the others' devices out of the hub. */
+  merge: (ids: readonly string[]) => Promise<void>
 }
 
 const ServersContext = createContext<Servers | null>(null)
@@ -135,17 +140,79 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     } finally {
       setPairing((current) => current === connection ? null : current)
     }
-    for (const previous of registry.state.getState().servers.filter((known) => known.name === server.name)) forget(previous.id)
-    connections.set(server.id, connection)
-    registry.save(server)
+    const hub = hubOf(registry.storageFor(server.id))
+    const { servers: known } = registry.state.getState()
+    const same = hub === null ? [] : known.filter((entry) => hubOf(registry.storageFor(entry.id)) === hub)
+    for (const previous of known.filter((entry) => entry.name === server.name && !same.includes(entry))) forget(previous.id)
+    if (same.length === 0) {
+      connections.set(server.id, connection)
+      registry.save(server)
+      registry.activate(server.id)
+      return
+    }
+    const signedOut = await retireAll(same, connection)
+    for (const old of same) {
+      carryItems(registry.items(old.id), registry.storageFor(server.id))
+      carryFiles(serverFiles(old.id), serverFiles(server.id))
+    }
+    connection.suspend()
+    if (same.some(({ id }) => id === registry.state.getState().activeId) && router.canDismiss()) router.dismissAll()
+    fold(server, same)
     registry.activate(server.id)
+    nativeNotifier.message(signedOut ? PAIRED_AGAIN : `${PAIRED_AGAIN} ${NOT_SIGNED_OUT}`)
   }
 
-  function forget(id: string) {
+  /** Signs each of `dropped` out of the hub that `staying` reaches too; true once the hub confirmed every sign-out. */
+  async function retireAll(dropped: readonly ServerRecord[], staying: ServerConnection): Promise<boolean> {
+    const signedOut = await Promise.all(dropped.map((old) => {
+      const leaving = connectionFor(old.id)
+      return leaving === null ? true : retire({ request: leaving.request, signOut: leaving.signOut, device: deviceOf(registry.storageFor(old.id)) }, staying.request, SIGN_OUT_WAIT_MS)
+    }))
+    return signedOut.every(Boolean)
+  }
+
+  /** Replaces `dropped` with `kept`, holding the addresses of all of them, in one change of the list. */
+  function fold(kept: ServerRecord, dropped: readonly ServerRecord[]) {
+    const ids = dropped.map(({ id }) => id).filter((id) => id !== kept.id)
+    for (const id of ids) release(id)
+    registry.replace(ids, mergedRecord(kept, dropped))
+  }
+
+  async function merge(ids: readonly string[]) {
+    const { servers, activeId: shown } = registry.state.getState()
+    const group = servers.filter(({ id }) => ids.includes(id))
+    if (group.length < 2) return
+    const kept = keptOf(group, registry.storageFor, shown)
+    const dropped = group.filter(({ id }) => id !== kept.id)
+    const staying = connectionFor(kept.id)
+    if (staying === null) return
+    for (const { id } of dropped) {
+      const leaving = connectionFor(id)
+      if (leaving !== null && !carryHeld(leaving.store.getState(), staying.store)) {
+        nativeNotifier.error(OUTBOX_UNSAVED)
+        return
+      }
+    }
+    const notified = dropped.some(({ id }) => notifications.registration(id).state.getState().enabled === true)
+    const signedOut = await retireAll(dropped, staying)
+    if (dropped.some(({ id }) => id === registry.state.getState().activeId) && router.canDismiss()) {
+      router.dismissAll()
+      router.push(SETTINGS_ROUTE)
+    }
+    fold(kept, dropped)
+    if (notified && notifications.registration(kept.id).state.getState().enabled !== true) void notifications.enable(kept.id, true)
+    nativeNotifier.message(signedOut ? MERGED : `${MERGED} ${NOT_SIGNED_OUT}`)
+  }
+
+  function release(id: string) {
     notifications.forget(id)
     connections.get(id)?.suspend()
     connections.delete(id)
     serverFiles(id).wipe()
+  }
+
+  function forget(id: string) {
+    release(id)
     registry.remove(id)
   }
 
@@ -162,7 +229,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
   }
 
   return (
-    <ServersContext.Provider value={{ registry, active, pairing, connectionFor, show, pair, signOut }}>
+    <ServersContext.Provider value={{ registry, active, pairing, connectionFor, show, pair, signOut, merge }}>
       <PushProvider manager={notifications} registry={registry} show={show} shown={active?.store}>
         <StoreContext.Provider value={active?.store ?? null}>{children}</StoreContext.Provider>
       </PushProvider>

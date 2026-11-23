@@ -674,7 +674,7 @@ describe("a call's body", () => {
     })
   })
 
-  test("a settled call with a file offers Open full as its own link once the chevron opens the body", () => {
+  test("a settled call with a file offers Open full as its own link once its line opens the body", () => {
     const read = fixture("read")
     const session = reduce(emptySession("s", null), [
       { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "r", title: "clock.ts", status: "completed", _meta: { caudra: { ...read, card: { ...read.card, collapsed: false, row: false } } } } },

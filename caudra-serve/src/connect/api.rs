@@ -16,8 +16,8 @@ use tokio::task::JoinError;
 use tokio::time;
 
 use super::{
-    Connect, ConnectLink, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN, ENABLE_WAIT,
-    ROTATE_ANSWER_WITHIN, RefusalReason,
+    Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
+    ENABLE_WAIT, PeerPaths, ROTATE_ANSWER_WITHIN, RefusalReason,
 };
 use crate::Ingress;
 use crate::auth::{Auth, Principal};
@@ -58,10 +58,30 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(CONNECT_PATH, get(status).post(enable).delete(forget))
         .route(CONNECT_DISABLE_PATH, post(disable))
         .route(CONNECT_ROTATE_PATH, post(rotate))
+        .merge(super::punch::routes())
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {
-    Json(state.connect.status())
+    let mut status = state.connect.status();
+    if status.direct && status.state == ConnectState::Online {
+        status.peers = Some(peer_paths(&state));
+    }
+    Json(status)
+}
+
+/// How the remote nodes linked now and the devices with a socket or an
+/// event stream open reach the hub, each by its best route.
+fn peer_paths(state: &AppState) -> PeerPaths {
+    let node_paths = state
+        .nodes
+        .links()
+        .map(|links| links.remote_paths())
+        .unwrap_or_default();
+    PeerPaths::counted(
+        node_paths
+            .into_iter()
+            .chain(state.auth.devices().routes().best_paths()),
+    )
 }
 
 /// `POST /api/connect`: starts connect, and answers once the tunnel is
@@ -279,8 +299,8 @@ mod tests {
 
     use super::{
         CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange, ConnectLink,
-        ConnectStatus, Refusal, RefusalReason, Rotated, answer_detached, answer_rotation,
-        enable_holding,
+        ConnectStatus, PeerPaths, Refusal, RefusalReason, Rotated, answer_detached,
+        answer_rotation, enable_holding,
     };
     use crate::auth::tests::{auth, redeemable_codes, signed_in};
     use crate::auth::{LOCALHOST, Principal};
@@ -291,6 +311,7 @@ mod tests {
         STALE_CONNECT, SUSPENDED_DEVICE, Suspension, UNAVAILABLE,
     };
     use crate::lifetime::Lifetime;
+    use crate::route::RoutePath;
     use crate::test_server::TestServer;
     use crate::{Ingress, Peer, SERVE_LIMITS, serve_connection};
 
@@ -380,6 +401,7 @@ mod tests {
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -707,5 +729,25 @@ mod tests {
         let status = relay.status(&restarted);
         assert_eq!(status.state, ConnectState::Off);
         assert_eq!(status.host, None);
+    }
+
+    #[test]
+    fn peers_count_only_routes_past_the_relay_and_through_it() {
+        let counted = PeerPaths::counted([
+            RoutePath::Direct,
+            RoutePath::Relay,
+            RoutePath::Direct,
+            RoutePath::Lan,
+            RoutePath::Local,
+            RoutePath::Tailscale,
+        ]);
+
+        assert_eq!(
+            counted,
+            PeerPaths {
+                direct: 2,
+                relayed: 1
+            }
+        );
     }
 }

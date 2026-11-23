@@ -45,18 +45,18 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY
 } from "./model"
-import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import {
   BACK_TO_MAIN,
   BACKGROUND_CHILD,
+  CANCEL_SUBAGENT,
   CHILD_STATES,
   CLOSE_CONVERSATION,
-  DELEGATED,
+  DOCK_REASONS,
   ENDINGS,
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
   OPEN_CONVERSATION,
-  STOP_CHILD,
 } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
@@ -158,38 +158,21 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       animations: "disabled"
     })
     await task.click()
-    await expect(page).toHaveURL(/panel=tasks.*task=/)
+    if (desktop) await expect(page).toHaveURL(/panel=tasks.*task=/)
     const selectedUrl = page.url()
-    const transcript = panel.getByTestId("task-transcript")
-    await expect(transcript).toBeVisible()
-    await expect(transcript).toContainText(ORCHESTRATION_LATEST)
-    await expect(transcript).not.toContainText(ORCHESTRATION_FIRST)
+    await expect(conversation).toBeVisible()
+    const transcript = conversation.getByTestId("message-list")
     await expect(transcript.getByText(ORCHESTRATION_LATEST, { exact: true })).toBeInViewport()
-    const reads = () => requests.filter((frame) => frame.method === "_caudra/task/transcript")
-    expect(reads()[0].params.from).toBe("end")
-    expect(reads()[0].params.cursor).toBeUndefined()
+    if (desktop) await expect(panel.getByTestId("task-detail")).toBeVisible()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-tail.png`), animations: "disabled" })
-    const anchor = transcript.locator("[data-transcript-row]").first()
-    await anchor.scrollIntoViewIfNeeded()
-    const anchorKey = await anchor.getAttribute("data-transcript-row")
-    const anchorTop = (await anchor.boundingBox())!.y
-    await transcript.getByRole("button", { name: "Load earlier", exact: true }).evaluate((button) => (button as HTMLButtonElement).click())
-    await expect(transcript).toContainText(ORCHESTRATION_FIRST)
-    const keptAnchor = transcript.locator(`[data-transcript-row=${JSON.stringify(anchorKey)}]`)
-    await expect.poll(async () => Math.abs((await keptAnchor.boundingBox())!.y - anchorTop)).toBeLessThanOrEqual(1)
-    expect(reads().at(-1)?.params.cursor).toBe(0)
-    await transcript.getByText(ORCHESTRATION_FIRST, { exact: true }).scrollIntoViewIfNeeded()
-    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-earlier.png`), animations: "disabled" })
-    await expect(transcript.getByRole("button", { name: /Fork|Retry|Edit prompt/ })).toHaveCount(0)
-    const input = panel.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
+    const input = conversation.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
     await input.fill(ORCHESTRATION_GUIDE)
-    await input.scrollIntoViewIfNeeded()
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-guide.png`),
       animations: "disabled"
     })
     await input.press("Enter")
-    await expect(panel.getByRole("status").filter({ hasText: GUIDANCE_SENT })).toBeVisible()
+    await expect(conversation.getByRole("status").filter({ hasText: GUIDANCE_SENT })).toBeVisible()
     expect(guidance).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -200,34 +183,49 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     )
     await request.post(`${runtime.modelOrigin}/release`)
     await modelReached(ORCHESTRATION_GUIDE_WAIT)
-    await expect(transcript).toContainText(ORCHESTRATION_GUIDED)
-    await transcript.getByText(ORCHESTRATION_GUIDED, { exact: true }).scrollIntoViewIfNeeded()
+    await expect(transcript.getByText(ORCHESTRATION_GUIDED, { exact: true })).toBeVisible()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-live.png`), animations: "disabled" })
     await input.fill(ORCHESTRATION_REPLACE)
-    await panel.getByRole("button", { name: REPLACE, exact: true }).click()
-    await expect(panel.getByRole("group", { name: "Confirm replacement" })).toContainText(
+    await conversation.getByTestId("guide-send-menu").click()
+    await page.getByRole("menuitem").filter({ hasText: REPLACE }).click()
+    await expect(conversation.getByRole("group", { name: "Confirm replacement" })).toContainText(
       "cannot undo work already done"
     )
     expect(requests.filter((frame) => frame.method === "_caudra/task/guide")).toHaveLength(1)
-    await panel.getByRole("button", { name: REPLACE_CURRENT, exact: true }).click()
-    await expect(panel.getByRole("status").filter({ hasText: "Replacement accepted." })).toBeVisible()
+    await conversation.getByRole("button", { name: REPLACE_CURRENT, exact: true }).click()
+    await expect(conversation.getByRole("status").filter({ hasText: "Replacement accepted." })).toBeVisible()
     await modelReached(ORCHESTRATION_REPLACE_WAIT)
-    await panel.getByRole("button", { name: "Cancel subagent", exact: true }).click()
-    await expect(panel.getByTestId("task-detail")).toContainText(/Cancelling|cancelled/)
+    await stopFromView(conversation)
+    await expect(conversation.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
     await expect(input).toBeDisabled()
-    await expect(panel.getByTestId("task-detail")).toContainText("cancelled")
-    await expect(transcript).toContainText(ORCHESTRATION_REPLACED)
-    await expect(transcript).toContainText(ORCHESTRATION_GUIDED)
-    await transcript.scrollIntoViewIfNeeded()
+    await expect(conversation.getByTestId("child-composer-reason")).toHaveText(DOCK_REASONS.stopped)
+    await expect(transcript.getByText(ORCHESTRATION_REPLACED, { exact: true })).toBeVisible()
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-transcript.png`),
       animations: "disabled"
     })
     await page.reload()
-    await expect(page).toHaveURL(selectedUrl)
-    await expect(transcript).toContainText(ORCHESTRATION_REPLACED)
-    await expect(input).toBeDisabled()
-    await expect(panel.getByRole("button", { name: "Cancel subagent", exact: true })).toBeDisabled()
+    // An ended background child has no card after a reload. Its task link, kept in the address, opens its saved run once the Tasks panel lists it.
+    if (desktop) await expect(page).toHaveURL(selectedUrl)
+    else await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tasks", exact: true }).click()
+    const reloaded = page.getByTestId("child-view")
+    const saved = reloaded.getByTestId("message-list")
+    await expect(saved.getByText(ORCHESTRATION_REPLACED, { exact: true })).toBeVisible()
+    await expect(reloaded.getByRole("textbox", { name: GUIDE_FIELD, exact: true })).toBeDisabled()
+    await expect(reloaded.getByTestId("child-composer-reason")).toHaveText(DOCK_REASONS.stopped)
+    const reads = () => requests.filter((frame) => frame.method === "_caudra/task/transcript")
+    expect(reads().some((frame) => frame.params.from === "end" && frame.params.cursor === undefined)).toBe(true)
+    await expect.poll(() => reads().some((frame) => frame.params.cursor === 0)).toBe(true)
+    await expect(saved.getByText(ORCHESTRATION_REPLACED, { exact: true })).toBeInViewport()
+    await expect(reloaded.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
+    await expect(reloaded.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) })).toHaveCount(0)
+    await saved.dispatchEvent("wheel", { deltaY: -1 })
+    await expect(async () => {
+      await saved.evaluate((scroller) => scroller.scrollBy(0, -scroller.clientHeight))
+      await expect(saved.getByText(ORCHESTRATION_FIRST, { exact: true })).toBeAttached({ timeout: 1_000 })
+    }).toPass()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-earlier.png`), animations: "disabled" })
+    await expect(saved.getByRole("button", { name: /Fork|Retry|Edit prompt/ })).toHaveCount(0)
     expect(guidance).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -285,7 +283,7 @@ test("two children stream into their cards and conversations, take guidance and 
   await modelReached(CHILD_B_WAIT)
   for (const card of [first, second]) {
     await expect(card).toHaveAttribute("data-state", "working")
-    await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+    await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
     await expect(card.getByTestId("clock")).toBeVisible()
     await expect(card).not.toHaveAttribute("data-nested")
     await expect(card).toHaveCSS("border-top-width", "1px")
@@ -340,7 +338,7 @@ test("two children stream into their cards and conversations, take guidance and 
 
   await closeConversation(view)
   view = await openConversation(second)
-  await view.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+  await stopFromView(view)
   await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
   expect(sent.find((frame) => frame.method === "_caudra/subagent/cancel")?.params.sessionId).toBe(parentId)
   await closeConversation(view)
@@ -367,7 +365,7 @@ test("two children stream into their cards and conversations, take guidance and 
   await closeConversation(view)
   await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
   await shoot(page, info, CHILD_SHOTS, "02-finished")
-  const ending = first.getByTestId("delegation-ending")
+  const ending = (await cardDetails(first)).getByTestId("delegation-ending")
   await ending.getByText(ENDINGS.result, { exact: true }).click()
   await expect(ending).toContainText(CHILD_GUIDED_REPLY)
   await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
@@ -412,18 +410,18 @@ test("a running child moves to the background from its card, and its card and th
     /** The card, its head, and the status strip say the same once the parent's turn went on without the child. */
     const agreesInBackground = async () => {
       await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
-      await expect(card.locator(".delegation-head .tool-verb")).toHaveText(DELEGATED)
+      await expect(card.getByTestId("delegation-status")).toHaveText(IN_BACKGROUND)
       await expect(page.getByTestId("status-activity")).toHaveAttribute("data-activity", "ready")
     }
     await expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(BACKGROUND_CHILD_WAIT)), { timeout: 30_000 }).toBe(true)
     expect(features).toContain(BACKGROUND_FEATURE)
     await expect(card).toHaveAttribute("data-state", "working")
-    const move = card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })
+    expect(await cardMenuItems(card)).toEqual([CANCEL_SUBAGENT, BACKGROUND_CHILD])
     await shoot(page, info, BACKGROUND_SHOTS, "01-card-offers-background", card)
-    await move.click()
+    await chooseCardAction(card, BACKGROUND_CHILD)
     await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
-    await expect(move).toHaveCount(0)
     await expect(page.getByText(BACKGROUND_REPLY, { exact: true })).toBeVisible()
+    expect(await cardMenuItems(card)).toEqual([CANCEL_SUBAGENT])
     expect(sent).toHaveLength(1)
     expect(sent[0].params).toMatchObject({ sessionId: parentId, taskId: expect.any(String) })
     expect(answers.get(sent[0].id)).toMatchObject({ outcome: "backgrounded" })
@@ -432,7 +430,7 @@ test("a running child moves to the background from its card, and its card and th
 
     await page.reload()
     await agreesInBackground()
-    await expect(card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })).toHaveCount(0)
+    expect(await cardMenuItems(card)).not.toContain(BACKGROUND_CHILD)
     if (!phone) await page.getByRole("button", { name: "Open right panel" }).click()
     await page
       .getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
@@ -493,14 +491,14 @@ test("in a session whose children have no sessions of their own, each child's ca
     const first = underCall(CHILD_A_LABEL)
     const second = underCall(CHILD_B_LABEL)
     for (const card of [first, second]) {
-      await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
       await expect(await callRows(card)).toHaveCount(0)
     }
     await expect(ownRows).toHaveCount(0)
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
     for (const card of [first, second]) {
-      await expect(card.getByTestId("delegation-step")).toHaveCount(2)
+      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(2)
       await expect(card).toHaveAttribute("data-nested", "true")
       await expect(card).toHaveCSS("border-top-width", "0px")
       await expect(card.locator(":scope > .delegation-body")).toHaveCSS("border-left-width", "1px")
@@ -519,7 +517,7 @@ test("in a session whose children have no sessions of their own, each child's ca
     await request.post(`${runtime.modelOrigin}/release`)
     await modelReached(PLAN_WAIT_CHILD_DONE)
     await expect(background).toHaveAttribute("data-state", "completed")
-    await expect(background.getByTestId("delegation-step")).toHaveCount(1)
+    await expect((await cardDetails(background)).getByTestId("delegation-step")).toHaveCount(1)
     await expect(await callRows(background)).toHaveCount(0)
     await expect(ownRows).toHaveCount(0)
     await shoot(page, info, VENDOR_SHOTS, "02-background-child-under-its-call")

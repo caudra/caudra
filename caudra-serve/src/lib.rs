@@ -16,6 +16,7 @@ mod connect;
 mod console;
 mod detect_language;
 mod device_proof;
+mod device_routes;
 mod device_sessions;
 mod devices;
 mod docs;
@@ -46,6 +47,7 @@ pub use qr::pairing_qr;
 mod remote_media;
 mod removals;
 mod roots;
+mod route;
 mod routes;
 mod sessions;
 #[cfg(test)]
@@ -136,6 +138,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
+use route::{DirectVia, RoutePath};
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
 
@@ -157,14 +160,14 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
-    HeadlessNode, LinkPhase, LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus,
-    LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
-    NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
-    NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus,
-    SHELL_HISTORY_LINE, change_mail_token, create_mail_subscription, create_mail_token, grant_tui,
-    hub_lines, hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens,
-    node_lines, pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token,
-    revoke_node,
+    HeadlessNode, LinkPath, LinkPhase, LinkStore, LinkTransport, LinkWatch, LinkedControl,
+    LinkedHubStatus, LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE,
+    NO_NODES_LINE, NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE,
+    NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy,
+    PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_mail_token,
+    create_mail_subscription, create_mail_token, grant_tui, hub_lines, hub_reach, hub_status,
+    invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines, pair_hub, pause_mail,
+    remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -511,6 +514,8 @@ pub struct Server {
     stop: CancellationToken,
     runtime: Handle,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
+    #[cfg(test)]
+    links: Option<Arc<LinkHub>>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -640,6 +645,8 @@ impl Server {
             }
         }
         let links_at_stop = links.as_ref().ok().cloned();
+        #[cfg(test)]
+        let links_held = links_at_stop.clone();
         let connect = Arc::new(Connect::new(
             access.connect,
             access
@@ -834,7 +841,15 @@ impl Server {
             stop,
             runtime: handle,
             thread: Some(thread),
+            #[cfg(test)]
+            links: links_held,
         })
+    }
+
+    /// The hub that links nodes, unless linking did not start.
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> Option<&Arc<LinkHub>> {
+        self.links.as_ref()
     }
 
     #[cfg(test)]
@@ -1176,15 +1191,27 @@ pub(crate) enum Ingress {
     Connect,
 }
 
+/// How an [`Ingress::Connect`] connection reached the server: through the
+/// relay, or past it at the direct endpoint, from the internet or from a
+/// tailnet or local network, [`RoutePath::Tailscale`] or [`RoutePath::Lan`].
+/// A request that carries none came through the relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectPath {
+    Relayed,
+    Direct(DirectVia),
+    Nearby(RoutePath),
+}
+
 /// Hands each request on a connection the [`Peer`] at its other end, the
 /// [`Local`] address it reached, whether it runs over [`Tailnet`], its
-/// [`Ingress`], and its [`Lifetime`].
+/// [`Ingress`], its [`ConnectPath`] when it has one, and its [`Lifetime`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
     local: Local,
     tailnet: Tailnet,
     ingress: Ingress,
+    path: Option<ConnectPath>,
     lifetime: Lifetime,
 }
 
@@ -1199,6 +1226,9 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
         extensions.insert(self.local.clone());
         extensions.insert(self.tailnet);
         extensions.insert(self.ingress);
+        if let Some(path) = self.path {
+            extensions.insert(path);
+        }
         extensions.insert(self.lifetime.clone());
         self.service.call(request)
     }
@@ -1227,6 +1257,7 @@ pub(crate) async fn serve_connection<I>(
         peer,
         local: Local(local),
         ingress,
+        path: None,
         lifetime: lifetime.clone(),
     };
     match ingress {

@@ -133,6 +133,7 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         relay: RelayChoice::Hosted(LocationChoice::Eu),
         device_zone: TEST_DEVICE_ZONE.to_owned(),
         http3: true,
+        direct: false,
     };
     let network = RelayNetwork {
         roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
@@ -270,6 +271,7 @@ impl LocalRelay {
                 relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
                 http3,
+                direct: false,
             }),
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),
@@ -277,6 +279,7 @@ impl LocalRelay {
                 relay_udp_address: Some(self.relay.udp_addr()),
                 tcp_only,
                 quic_retry_first: None,
+                direct_nat: None,
                 transparency: None,
             }),
             ..Access::default()
@@ -817,6 +820,8 @@ fn addresses_list_the_connect_host_while_it_is_on() {
             url: https_url(&host, ""),
         }]
     );
+    assert_eq!(listed.direct, []);
+    assert_eq!(listed.direct_host, None);
 }
 
 #[test_case(LAN_HOST ; "a_lan_address")]

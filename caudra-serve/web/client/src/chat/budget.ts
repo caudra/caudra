@@ -36,9 +36,9 @@ export function cut(text: string, length: number): string {
 }
 
 /** `text` as a one-line summary shows it: its start, then an ellipsis when
- * there is more. */
-export function brief(text: string): string {
-  return text.length > SUMMARY_CHARS ? cut(text, SUMMARY_CHARS) + ELLIPSIS : text
+ * there is more than `length`. */
+export function brief(text: string, length = SUMMARY_CHARS): string {
+  return text.length > length ? cut(text, length) + ELLIPSIS : text
 }
 
 /** How many line breaks `text` holds from `from` on, read without splitting

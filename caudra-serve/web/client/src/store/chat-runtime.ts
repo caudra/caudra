@@ -34,7 +34,7 @@ const NOT_FOUND = 404
 export const BEFORE_PROMPT_WAIT_MS = 3000
 export const OUTBOX_UNSAVED = "This device could not save the waiting messages, so nothing changed. Free up some storage, then try again."
 /** The person's changes to the held prompts, which count only once the file keeps them. */
-const REFUSABLE = new Set<Msg["type"]>(["SentPrompt", "EditedHeld", "CancelledHeld", "ResentHeld"])
+const REFUSABLE = new Set<Msg["type"]>(["SentPrompt", "EditedHeld", "CancelledHeld", "ResentHeld", "AdoptedHeld"])
 
 /** Which session is open, kept across reloads and shared with other tabs. */
 export interface SessionRoute {
@@ -473,10 +473,10 @@ export function createChatRuntime(
         return
       case "ReadChildPage": {
         const { key, channel, sessionId, subagentId, read } = effect
-        const held = { ...(read.snapshotId === undefined ? {} : { snapshotId: read.snapshotId }), have: read.have }
+        const held = { ...(read.snapshotId === undefined ? {} : { snapshotId: read.snapshotId }), have: read.have, ...(read.run && { invocationId: read.run.invocationId }) }
         over(
           channel,
-          (through) => through.taskTranscript(sessionId, subagentId, read.position, held),
+          (through) => through.taskTranscript(sessionId, read.run?.taskId ?? subagentId, read.position, held),
           (page) => ({ type: "ChildPageRead", key, channel, sessionId, subagentId, read, page }),
           (error) => ({ type: "ChildPageFailed", key, channel, sessionId, subagentId, error })
         )
@@ -487,7 +487,10 @@ export function createChatRuntime(
         over(
           channel,
           (through) => through.listTasks(sessionId),
-          (listed) => ({ type: "TasksListed", key, channel, sessionId, tasks: listed.tasks }),
+          (listed) => {
+            get().holdTaskList(sessionId, listed)
+            return { type: "TasksListed", key, channel, sessionId, tasks: listed.tasks }
+          },
           () => ({ type: "TasksListed", key, channel, sessionId, tasks: [] })
         )
         return

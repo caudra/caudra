@@ -2,15 +2,18 @@ import { View } from "react-native"
 import { Redirect, router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
-import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE } from "~/navigation/routes"
+import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { ConnectionNote } from "~/servers/connection-note"
-import { ServerBar } from "~/servers/server-bar"
+import { RouteLabel } from "~/servers/route-label"
+import { ServerSwitcher } from "~/servers/server-switcher"
 import { useServers } from "~/servers/provider"
 import { NEW_SESSION } from "~/sessions/new-session"
 import { SessionList } from "~/sessions/session-list"
+import { icons } from "~/ui/icons"
 import { HeaderAction } from "~/workbench/header-action"
 
 const INBOX = "Inbox"
+const SETTINGS = "Settings"
 
 export default function Home() {
   const { registry, active } = useServers()
@@ -21,11 +24,17 @@ export default function Home() {
       <Stack.Screen
         options={{
           title: shown?.name,
-          headerLeft: ({ tintColor }) => <HeaderAction testID="open-inbox" label={INBOX} tint={tintColor} onPress={() => router.push(INBOX_ROUTE)} />,
-          headerRight: ({ tintColor }) => <HeaderAction testID="new-session" label={NEW_SESSION} tint={tintColor} onPress={() => router.push(NEW_SESSION_ROUTE)} />,
+          headerTitle: ({ tintColor }) => <ServerSwitcher tint={tintColor} />,
+          headerLeft: ({ tintColor }) => <HeaderAction testID="open-inbox" label={INBOX} icon={icons.inbox} tint={tintColor} onPress={() => router.push(INBOX_ROUTE)} />,
+          headerRight: ({ tintColor }) => <View className="flex-row">
+            <HeaderAction testID="new-session" label={NEW_SESSION} icon={icons.newSession} tint={tintColor} onPress={() => router.push(NEW_SESSION_ROUTE)} />
+            <HeaderAction testID="settings" label={SETTINGS} icon={icons.settings} tint={tintColor} onPress={() => router.push(SETTINGS_ROUTE)} />
+          </View>,
         }}
       />
-      <ServerBar />
+      <View className="flex-row justify-end px-4 pt-2">
+        <RouteLabel connection={active} />
+      </View>
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
       <SessionList connection={active} serverName={shown?.name} />
     </View>

@@ -16,7 +16,7 @@ export function OpenFileAction({ call }: { call: Pick<ToolCallState, "kind" | "r
   const path = callFile(call)
   if (scope === null || store === null || path === null) return null
   return (
-    <Pressable testID="tool-open-file" accessibilityRole="link" onPress={() => void openSessionFile(store, scope.session, path)} className="ml-5 min-h-8 justify-center self-start">
+    <Pressable testID="tool-open-file" accessibilityRole="link" onPress={() => void openSessionFile(store, scope.session, path)} className="ml-5 min-h-11 justify-center self-start">
       <Text className="text-sm text-foreground underline">{OPEN_FILE}</Text>
     </Pressable>
   )

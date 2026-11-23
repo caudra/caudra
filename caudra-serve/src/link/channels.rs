@@ -38,10 +38,11 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::controls::LinkActivity;
-use super::dial::Hub;
+use super::dial::{Hub, LinkStore};
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
+use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION, DONE,
@@ -168,7 +169,7 @@ pub(crate) async fn serve_link(
     served: Served,
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
-    pins: Option<Arc<dyn HubPins>>,
+    pins: Option<Arc<LinkStore>>,
 ) -> CloseCode {
     let served = Arc::new(served);
     let hub = node_id(hub);
@@ -222,7 +223,13 @@ pub(crate) async fn serve_link(
             future::or(policies, tell_changes(&link, &served.projects)),
             future::or(
                 announce(&link, &served),
-                hear(&link, pins.as_deref(), &hub, &served.moves),
+                hear(
+                    &link,
+                    pins.as_deref().map(|store| store as &dyn HubPins),
+                    pins.as_deref().map(LinkStore::direct_offers),
+                    &hub,
+                    &served.moves,
+                ),
             ),
         ),
     )
@@ -553,7 +560,11 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
 /// Serves the server of this process's state over `link`, a local-control
 /// link, until it ends: what the process holds, and each Move it asks.
 pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
-    future::or(announce(link, served), hear(link, None, "", &served.moves)).await
+    future::or(
+        announce(link, served),
+        hear(link, None, None, "", &served.moves),
+    )
+    .await
 }
 
 /// Tells the hub the node's sessions, then what changes, until the link
@@ -749,9 +760,16 @@ fn inventory(
     parts
 }
 
-/// Notes each control message the hub sends until the link ends, and
-/// answers each Move it asks with `moves`.
-async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str, moves: &Moves) -> LinkError {
+/// Notes each control message the hub sends until the link ends, the
+/// addresses it lists in `pins` and what its direct endpoint offers in
+/// `offers`, and answers each Move it asks with `moves`.
+async fn hear(
+    link: &Link,
+    pins: Option<&dyn HubPins>,
+    offers: Option<&DirectOffers>,
+    hub: &str,
+    moves: &Moves,
+) -> LinkError {
     let negotiated = match link.ready().await {
         Ok(negotiated) => negotiated,
         Err(error) => return error,
@@ -776,6 +794,38 @@ async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str, moves: &Moves)
                     && let Err(error) = save_addresses(pins, hub, addresses).await
                 {
                     return error;
+                }
+            }
+            Ok(Message::DirectCandidates {
+                server_name,
+                candidates,
+            }) => {
+                if let Some(offers) = offers {
+                    offers.keep(
+                        hub,
+                        DirectOffer {
+                            server_name,
+                            candidates,
+                        },
+                    );
+                }
+            }
+            Ok(Message::PunchOffer {
+                round,
+                key,
+                candidates,
+                in_ms,
+                ..
+            }) => {
+                if let Some(offers) = offers {
+                    offers.offered_punch(
+                        round.0,
+                        PunchOffer {
+                            key,
+                            candidates,
+                            in_ms,
+                        },
+                    );
                 }
             }
             Ok(Message::Move {
@@ -911,6 +961,7 @@ mod tests {
     use crate::link::tests::link_hub;
     use crate::link::{LinkHub, hello, now_ms};
     use crate::roots::Roots;
+    use crate::route::tests::loopback;
     use crate::test_server::private_dir;
 
     const NODE_KEY: &str = "node-key";
@@ -1111,7 +1162,7 @@ mod tests {
         )
         .unwrap();
         let driven = tokio::spawn(driver);
-        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
         let hearing = tokio::spawn({
             let link = link.clone();
             let pins = Arc::clone(&pins);
@@ -1121,7 +1172,7 @@ mod tests {
                 tenures: Arc::default(),
                 releases: None,
             };
-            async move { hear(&link, Some(pins.as_ref()), &hub_id, &moves).await }
+            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves).await }
         });
         timeout(SAVE_DEADLINE, changes.changed())
             .await

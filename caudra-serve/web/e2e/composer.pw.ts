@@ -22,7 +22,7 @@ import {
 } from "./model"
 import { dragRow, insideBox, overlapDown, rowNeighbours, shownOnTop, slotNeighbours, trayRows, type Neighbours } from "./queue"
 import { lastTurnMenu, revealEarlier } from "./timeline"
-import { UNSUPPORTED_IMAGE } from "../client/src/composer/draft"
+import { ATTACH_IMAGES, ATTACH_ITEMS, ATTACH_LABEL, UNSUPPORTED_IMAGE } from "../client/src/composer/draft"
 import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, sectionHeading, type QueueAction, type Section } from "../client/src/composer/lanes"
 import { MENU_LABELS, NEXT_LABEL, hintText } from "../client/src/composer/send-keys"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../client/src/acp/composer"
@@ -121,10 +121,17 @@ test("composer shares its server queue, favourites, file context and rewind acro
       .getByRole("button", { name: "Close", exact: true })
       .click()
   await expect(page.getByRole("dialog", { name: "Session settings", exact: true })).not.toBeVisible()
-  if (features.includes(PDF_FEATURE))
-    await expect(page.getByRole("button", { name: "Attach PDF", exact: true })).toBeEnabled()
-  else
-    await expect(page.getByRole("button", { name: `Attach PDF · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+  await page.getByRole("button", { name: ATTACH_LABEL, exact: true }).click()
+  const attachMenu = page.getByRole("menu")
+  await expect(attachMenu.getByRole("menuitem", { name: ATTACH_ITEMS.images, exact: true })).toBeEnabled()
+  const pdfItem = attachMenu.getByRole("menuitem", { name: ATTACH_ITEMS.pdf })
+  if (features.includes(PDF_FEATURE)) await expect(pdfItem).toBeEnabled()
+  else {
+    await expect(pdfItem).toBeDisabled()
+    await expect(pdfItem).toContainText(NEWER_SERVER)
+  }
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("button", { name: ATTACH_LABEL, exact: true })).toBeFocused()
 
   await input.click()
   await input.fill("/comp")
@@ -204,7 +211,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await expect(input).toHaveValue("")
   await page.getByRole("button", { name: "Remove Pasted text.txt", exact: true }).click()
 
-  const upload = page.locator('input[type="file"][aria-label="Attach images"]')
+  const upload = page.locator(`input[type="file"][aria-label="${ATTACH_IMAGES}"]`)
   await upload.setInputFiles({
     name: "unsupported.heic",
     mimeType: "image/heic",

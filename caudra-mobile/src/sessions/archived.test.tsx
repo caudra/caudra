@@ -14,6 +14,7 @@ const OLD: ListedSession = { id: "old", cwd: "/repo", title: "Fix the flaky test
 const OLDER: ListedSession = { id: "older", cwd: "/repo", title: "Bump the version", name: "older", archivedAt: Date.UTC(2026, 9, 1) }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.restoreAllMocks() })
 
 function answerAlert(text: string) {
@@ -56,6 +57,7 @@ test("Unarchive restores the session with an Undo", async () => {
 test("Delete asks first, and Cancel keeps the session", async () => {
   const store = await show([OLD])
   const alert = answerAlert(CANCEL)
+  await fireEvent.press(screen.getByTestId(`archived-more-${OLD.id}`))
   await fireEvent.press(screen.getByTestId(`delete-${OLD.id}`))
   expect(alert).toHaveBeenCalledWith(deleteTitle(1, OLD.title!), deleteEffect(1), expect.any(Array))
   expect(store.getState().deleteSessions).not.toHaveBeenCalled()
@@ -64,6 +66,7 @@ test("Delete asks first, and Cancel keeps the session", async () => {
 test("confirming Delete deletes the session", async () => {
   const store = await show([OLD])
   answerAlert(DELETE)
+  await fireEvent.press(screen.getByTestId(`archived-more-${OLD.id}`))
   await fireEvent.press(screen.getByTestId(`delete-${OLD.id}`))
   expect(store.getState().deleteSessions).toHaveBeenCalledWith([OLD])
 })
@@ -80,5 +83,6 @@ test("both actions wait while another change to the sessions is on its way", asy
   const store = await show([OLD])
   await act(async () => store.setState({ sessionActionBusy: true }))
   expect(screen.getByRole("button", { name: UNARCHIVE })).toBeDisabled()
-  expect(screen.getByRole("button", { name: DELETE })).toBeDisabled()
+  await fireEvent.press(screen.getByTestId(`archived-more-${OLD.id}`))
+  expect(screen.getByTestId(`delete-${OLD.id}`)).toBeDisabled()
 })

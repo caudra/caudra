@@ -26,7 +26,7 @@ use quinn::{
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
-use serde_json::Value;
+use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
@@ -37,21 +37,29 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+use super::direct::REQUEST_REJECTED;
+use super::limits::PER_NETWORK;
 use super::quic::{ALT_SVC_H3, Http3State, TunnelTransport};
 use super::relay_tests::{
     DEVTOOLS_SOCKET, ECHOES, FOREIGN_SITE, FRAME, LINK_SOCKET, LocalRelay, NO_PROTOCOL,
     TERMINAL_SOCKET, TICKET_FIELD, VIEWER_PROTOCOL, VIEWER_SOCKET, WORKBENCH_PROTOCOL,
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
-use super::{ConnectState, ConnectStatus};
+use super::{
+    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, HTTPS_PORT, PUNCH_IN, PeerPaths, PunchOffer,
+    TOO_MANY_PUNCHES, offered_candidates,
+};
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+use crate::addresses::{ADDRESSES_PATH, Addresses};
+use crate::auth::{TOO_MANY_SIGN_INS, UNKNOWN_HOST};
 use crate::devices::DEVICES_PATH;
 use crate::events::EVENTS_PATH;
 use crate::http3::H3_ALPN;
 use crate::http3::native_socket_tests::{Listener, next};
 use crate::http3::test_client::{self, Opened, Requests};
 use crate::http3::udp_gate::{Gate, UdpGate};
-use crate::routes::{INFO_PATH, NO_REFERRER};
+use crate::route::DirectVia;
+use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_PATH, NO_REFERRER};
 use crate::terminal::TERMINAL_PROTOCOL;
 use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
 
@@ -70,6 +78,16 @@ const NEVER_FELL_BACK: &str = "the tunnel never fell back to a WebSocket";
 const NOT_SEAMLESS: &str = "connect left Online while its tunnel moved to QUIC";
 const NEVER_SAVED: &str = "connect was never saved as off";
 const NEVER_STOPPED: &str = "connect never stopped";
+const NEVER_DIRECT: &str = "connect never named the address the relay saw";
+const NEVER_COUNTED: &str = "connect never counted one device direct and one through the relay";
+/// A label of the device's zone that is not the server's.
+const OTHER_LABEL: &str = "someone-else";
+const LOCALHOST: &str = "localhost";
+const WRONG_CODE: &str = "not-a-login-code";
+const JSON: &str = "application/json";
+/// Another client network: sign-ins count per IPv4 address.
+#[cfg(target_os = "linux")]
+const OTHER_NETWORK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 /// What moves under a live HTTP/3 connection.
 #[derive(Debug)]
@@ -89,7 +107,20 @@ struct H3Client {
 
 impl H3Client {
     async fn connect(relay: &TestRelay, host: &str) -> Self {
-        let (endpoint, connection) = quic_connect(relay, host).await.unwrap();
+        Self::connect_at(relay, relay.udp_addr(), host).await
+    }
+
+    async fn connect_at(relay: &TestRelay, address: SocketAddr, host: &str) -> Self {
+        Self::connect_from(relay, LOOPBACK, address, host).await
+    }
+
+    async fn connect_from(
+        relay: &TestRelay,
+        from: IpAddr,
+        address: SocketAddr,
+        host: &str,
+    ) -> Self {
+        let (endpoint, connection) = quic_connect_from(relay, from, address, host).await.unwrap();
         let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(connection))
             .await
             .unwrap();
@@ -134,16 +165,48 @@ impl H3Client {
     }
 
     async fn get(&mut self, host: &str, path: &str, token: Option<&str>) -> Reply {
-        let (response, mut stream) = self.open(host, path, token).await;
-        let mut body = Vec::new();
-        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
-            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
-        }
-        Reply {
-            status: response.status(),
-            headers: response.headers().clone(),
-            body: String::from_utf8(body).unwrap(),
-        }
+        let (response, stream) = self.open(host, path, token).await;
+        replied(response, stream).await
+    }
+
+    async fn post(&mut self, host: &str, path: &str, token: &str) -> Reply {
+        let (response, stream) = self
+            .request(Method::POST, host, path, Some(token))
+            .await
+            .unwrap();
+        replied(response, stream).await
+    }
+
+    /// Posts `body` as JSON to `path` at `host`, from a page of its own.
+    async fn post_json(&mut self, host: &str, path: &str, body: &Value) -> Reply {
+        let request = Request::post(https_url(host, path))
+            .header(ORIGIN, https_url(host, ""))
+            .header(CONTENT_TYPE, JSON)
+            .body(())
+            .unwrap();
+        let mut stream = self.requests.send_request(request).await.unwrap();
+        stream
+            .send_data(Bytes::from(body.to_string()))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        replied(response, stream).await
+    }
+}
+
+async fn replied(
+    response: Response<()>,
+    mut stream: RequestStream<BidiStream<Bytes>, Bytes>,
+) -> Reply {
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    Reply {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: String::from_utf8(body).unwrap(),
     }
 }
 
@@ -152,12 +215,31 @@ async fn quic_connect(
     relay: &TestRelay,
     host: &str,
 ) -> Result<(Endpoint, Connection), QuicConnectionError> {
+    quic_connect_at(relay, relay.udp_addr(), host).await
+}
+
+/// A client QUIC connection to `host` at `address`, trusting the relay's CA.
+async fn quic_connect_at(
+    relay: &TestRelay,
+    address: SocketAddr,
+    host: &str,
+) -> Result<(Endpoint, Connection), QuicConnectionError> {
+    quic_connect_from(relay, LOOPBACK, address, host).await
+}
+
+/// [`quic_connect_at`] from a socket at `from`.
+async fn quic_connect_from(
+    relay: &TestRelay,
+    from: IpAddr,
+    address: SocketAddr,
+    host: &str,
+) -> Result<(Endpoint, Connection), QuicConnectionError> {
     let mut tls = ClientConfig::clone(&relay.client_config());
     tls.alpn_protocols = vec![H3_ALPN.to_vec()];
     let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    let endpoint = Endpoint::client(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let endpoint = Endpoint::client(SocketAddr::new(from, 0)).unwrap();
     let connection = endpoint
-        .connect_with(config, relay.udp_addr(), host)
+        .connect_with(config, address, host)
         .unwrap()
         .await?;
     Ok((endpoint, connection))
@@ -257,6 +339,244 @@ fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
     assert_eq!(alt_svc(&tcp.headers), None);
     #[cfg(feature = "web-ui")]
     assert!(!tcp.body.contains(WEBTRANSPORT_OFFERED));
+}
+
+/// A server with `[connect] direct` on, its status once it names the
+/// address the relay saw, and that address.
+fn direct_hub(relay: &LocalRelay) -> (TestServer, ConnectStatus, SocketAddr) {
+    let mut access = relay.access();
+    access.connect.as_mut().unwrap().direct = true;
+    let hub = TestServer::start_with_access(access);
+    let status = relay.until(&hub, NEVER_DIRECT, |status| {
+        status.state == ConnectState::Online
+            && status.certificate_valid_until.is_some()
+            && status
+                .direct_candidates
+                .iter()
+                .any(|candidate| candidate.via == DirectVia::Public)
+    });
+    let public = status
+        .direct_candidates
+        .iter()
+        .find(|candidate| candidate.via == DirectVia::Public)
+        .unwrap()
+        .address;
+    (hub, status, public)
+}
+
+#[test]
+fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
+    let relay = LocalRelay::start();
+    let (_hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let other_host = format!("{OTHER_LABEL}.{}", status.device_host.unwrap());
+
+    let (page, refused) = relay.block_on(async {
+        let page = H3Client::connect_at(relay.relay(), public, &host)
+            .await
+            .get(&host, PAGE_PATH, None)
+            .await;
+        let (_endpoint, connection) = quic_connect_at(relay.relay(), public, &other_host)
+            .await
+            .unwrap();
+        (
+            page,
+            time::timeout(WAIT, connection.closed()).await.unwrap(),
+        )
+    });
+
+    assert!(status.direct);
+    assert_eq!(public.ip(), LOOPBACK);
+    assert_ne!(public, relay.relay().udp_addr());
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        matches!(&refused, QuicConnectionError::ApplicationClosed(close) if close.error_code == REQUEST_REJECTED.into()),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_direct_connection_answers_only_the_connect_host_and_shows_as_direct() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let token = hub.device_token();
+
+    let (misdirected, devices) = relay.block_on(async {
+        let mut client = H3Client::connect_at(relay.relay(), public, &host).await;
+        (
+            client.get(LOCALHOST, PAGE_PATH, None).await,
+            client.get(&host, DEVICES_PATH, Some(&token)).await,
+        )
+    });
+
+    assert_eq!(misdirected.status, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(misdirected.body, UNKNOWN_HOST);
+    assert_eq!(devices.status, StatusCode::OK, "{}", devices.body);
+    let devices: Value = serde_json::from_str(&devices.body).unwrap();
+    let route = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["current"] == true)
+        .map(|device| &device["last_route"])
+        .unwrap();
+    assert_eq!(
+        (&route["path"], &route["direct_via"], &route["transport"]),
+        (&json!("direct"), &json!("public"), &json!("quic"))
+    );
+}
+
+/// Past the limit even a good code is refused from that client's address,
+/// as through the relay, while another address still signs in.
+#[test]
+fn direct_sign_ins_stop_at_the_limit_for_the_clients_network() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let code = hub.login_code();
+
+    let (failed, refused) = relay.block_on(async {
+        let mut client = H3Client::connect_at(relay.relay(), public, &host).await;
+        let mut failed = Vec::new();
+        for _ in 0..PER_NETWORK {
+            let reply = client
+                .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: WRONG_CODE }))
+                .await;
+            failed.push(reply.status);
+        }
+        let refused = client
+            .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: code }))
+            .await;
+        (failed, refused)
+    });
+
+    assert!(
+        failed
+            .iter()
+            .all(|status| *status == StatusCode::UNAUTHORIZED),
+        "{failed:?}"
+    );
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.body, TOO_MANY_SIGN_INS);
+    #[cfg(target_os = "linux")]
+    {
+        let elsewhere = relay.block_on(async {
+            H3Client::connect_from(relay.relay(), OTHER_NETWORK, public, &host)
+                .await
+                .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: code }))
+                .await
+        });
+        assert_eq!(elsewhere.status, StatusCode::OK, "{}", elsewhere.body);
+    }
+}
+
+#[test]
+fn addresses_name_the_direct_candidates_and_their_host() {
+    let relay = LocalRelay::start();
+    let (hub, status, _) = direct_hub(&relay);
+    let token = hub.device_token();
+
+    let reply = hub.send(Method::GET, ADDRESSES_PATH, |request| {
+        request.bearer_auth(&token)
+    });
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(listed.direct, status.direct_candidates);
+    assert_eq!(listed.direct_host, status.host);
+}
+
+/// A device asking over HTTP/3 through the relay gets a round aimed at the
+/// address the relay saw, and no second one while the first runs. Through
+/// the TCP tunnel, or past the relay, it gets none.
+#[test]
+fn a_device_gets_a_punch_round_only_over_http3_through_the_relay() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.clone().unwrap();
+    let token = hub.device_token();
+
+    let (seen, offered, again, direct) = relay.block_on(async {
+        let mut relayed = H3Client::connect(relay.relay(), &host).await;
+        let offered = relayed.post(&host, DIRECT_PUNCH_PATH, &token).await;
+        let again = relayed.post(&host, DIRECT_PUNCH_PATH, &token).await;
+        let direct = H3Client::connect_at(relay.relay(), public, &host)
+            .await
+            .post(&host, DIRECT_PUNCH_PATH, &token)
+            .await;
+        (
+            relayed.endpoint.local_addr().unwrap(),
+            offered,
+            again,
+            direct,
+        )
+    });
+    let tunnelled = relay
+        .browse(
+            relay
+                .browser(&host)
+                .post(https_url(&host, DIRECT_PUNCH_PATH))
+                .header(ORIGIN, https_url(&host, ""))
+                .bearer_auth(&token),
+        )
+        .unwrap();
+
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.body);
+    let offer: PunchOffer = serde_json::from_str(&offered.body).unwrap();
+    assert_eq!(offer.seen, seen);
+    assert_eq!(
+        offer.candidates,
+        offered_candidates(&status.direct_candidates)
+    );
+    assert_eq!(offer.in_ms.0, u64::try_from(PUNCH_IN.as_millis()).unwrap());
+    assert_eq!(
+        (again.status, again.body.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_PUNCHES)
+    );
+    assert_eq!(direct.status, StatusCode::CONFLICT, "{}", direct.body);
+    assert_eq!(tunnelled.status, StatusCode::CONFLICT, "{}", tunnelled.body);
+}
+
+#[test]
+fn status_counts_the_devices_held_open_directly_and_through_the_relay() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let tokens = [hub.device_token(), hub.device_token()];
+
+    let _held = relay.block_on(async {
+        let mut direct = H3Client::connect_at(relay.relay(), public, &host).await;
+        let mut relayed = H3Client::connect(relay.relay(), &host).await;
+        let mut streams = Vec::new();
+        for (client, token) in [(&mut direct, &tokens[0]), (&mut relayed, &tokens[1])] {
+            let (response, mut events) = client.open(&host, EVENTS_PATH, Some(token)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(events.recv_data().await.unwrap().is_some());
+            streams.push(events);
+        }
+        (direct, relayed, streams)
+    });
+    let counted = relay.until(&hub, NEVER_COUNTED, |status| {
+        status.peers
+            == Some(PeerPaths {
+                direct: 1,
+                relayed: 1,
+            })
+    });
+
+    assert!(counted.direct);
+}
+
+#[test]
+fn without_direct_the_server_names_no_direct_address() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+
+    let status = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On);
+
+    assert!(!status.direct);
+    assert_eq!(status.direct_candidates, []);
 }
 
 #[test]
@@ -703,7 +1023,8 @@ fn a_native_socket_reaches_acp_through_the_relay() {
         assert_eq!(
             next(&mut told).await,
             SocketEvent::Opened {
-                protocol: ACP_PROTOCOL.to_owned()
+                protocol: ACP_PROTOCOL.to_owned(),
+                direct: false,
             }
         );
         socket.send_text(FRAME.to_owned()).unwrap();
@@ -716,5 +1037,68 @@ fn a_native_socket_reaches_acp_through_the_relay() {
                 }
             );
         }
+    });
+}
+
+/// The app's native sockets punch through to a hub that takes direct
+/// connections, asking over the connection they share through the relay,
+/// and a later socket opens at the candidate the punch reached, past the
+/// relay, under the hub's name.
+#[test]
+fn a_native_socket_opens_past_the_relay_once_a_punch_got_through() {
+    let relay = LocalRelay::start();
+    let (hub, status, _public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let ticket =
+            fresh_ticket(&mut test_client::requests(connection).await, &host, &token).await;
+        let mut roots = RootCertStore::empty();
+        for root in CertificateDer::pem_slice_iter(relay.relay().root_pem().as_bytes()) {
+            roots.add(root.unwrap()).unwrap();
+        }
+        let dialer = Dialer::trusting(roots, Handle::current())
+            .unwrap()
+            .reaching(vec![relay.relay().udp_addr()]);
+        let headers = HashMap::from([(AUTHORIZATION.to_string(), format!("{BEARER}{token}"))]);
+
+        let punched = time::timeout(
+            WAIT,
+            dialer.punch(&https_url(&host, DIRECT_PUNCH_PATH), &headers),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        dialer.prefer(&host, HTTPS_PORT, vec![punched]);
+        let (tell, mut told) = mpsc::unbounded_channel();
+        let socket = QuicSocket::open_with(
+            &dialer,
+            &format!("wss://{host}{}", own_acp_path()),
+            vec![
+                ACP_PROTOCOL.to_owned(),
+                format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
+            ],
+            &HashMap::new(),
+            Box::new(Listener(tell)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            next(&mut told).await,
+            SocketEvent::Opened {
+                protocol: ACP_PROTOCOL.to_owned(),
+                direct: true,
+            }
+        );
+        socket.send_text(FRAME.to_owned()).unwrap();
+        assert_eq!(
+            next(&mut told).await,
+            SocketEvent::Text {
+                text: FRAME.to_owned()
+            }
+        );
     });
 }

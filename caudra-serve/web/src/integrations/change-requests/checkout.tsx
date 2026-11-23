@@ -1,3 +1,4 @@
+import { GitBranchIcon, GitBranchPlusIcon } from "lucide-react"
 import { useContext, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { Button } from "#web/components/ui/button"
@@ -51,8 +52,14 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
     <DropdownMenu>
       <span title={reason}><DropdownMenuTrigger asChild><Button variant="outline" className="pointer-coarse:min-h-11" disabled={!target || busy}>{busy ? "Checking out…" : "Check out"}</Button></DropdownMenuTrigger></span>
       <DropdownMenuContent>
-        <DropdownMenuItem className="flex-col items-start gap-1 pointer-coarse:min-h-11" onSelect={() => { void checkout(true) }}>In a new worktree<span className="text-xs text-muted-foreground">Creates a separate folder and session. Leaves open worktrees unchanged.</span></DropdownMenuItem>
-        <DropdownMenuItem disabled={!inPlace} className="flex-col items-start gap-1 pointer-coarse:min-h-11" onSelect={() => { void checkout(false) }}>In this worktree<span className="text-xs text-muted-foreground">Switches the branch you are working in.</span></DropdownMenuItem>
+        <DropdownMenuItem className="items-start" onSelect={() => { void checkout(true) }}>
+          <GitBranchPlusIcon className="mt-0.5" />
+          <span className="flex flex-col gap-1">In a new worktree<span className="text-xs text-muted-foreground">Creates a separate folder and session. Leaves open worktrees unchanged.</span></span>
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!inPlace} className="items-start" onSelect={() => { void checkout(false) }}>
+          <GitBranchIcon className="mt-0.5" />
+          <span className="flex flex-col gap-1">In this worktree<span className="text-xs text-muted-foreground">Switches the branch you are working in.</span></span>
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
     {error !== null && <div className="basis-full"><IntegrationFailure error={error} /></div>}

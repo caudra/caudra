@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { ConnectAddress, ForgetConnect, moment, PhaseBadge, RotateConnect } from "#web/connect/connect-parts"
 import { ConnectSteps } from "#web/connect/connect-steps"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { CAP_NOTICE, HTTP3_STATES, KNOWN_NETWORKS, LAST_CHECK, locationChoiceSchema, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { CAP_NOTICE, DIRECT_MISSING, directAddresses, HTTP3_STATES, KNOWN_NETWORKS, peersText, LAST_CHECK, locationChoiceSchema, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import type { ConnectPhase, ConnectProgress } from "@/connect/progress"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
@@ -31,6 +31,15 @@ function Connection({ status, now }: { status: ConnectStatus; now: number }) {
       <DetailList>
         {status.tunnel_transport && <DetailRow name="Tunnel" testId="connect-tunnel">{TUNNEL_TRANSPORTS[status.tunnel_transport]}</DetailRow>}
         {status.http3 && <DetailRow name="HTTP/3" testId="connect-http3">{HTTP3_STATES[status.http3]}</DetailRow>}
+        <DetailRow name="Direct connections" testId="connect-direct">
+          <span className="flex flex-col">
+            <span data-testid="connect-direct-addresses">{directAddresses(status)}</span>
+            {status.direct && status.direct_missing.map((missing) => (
+              <span key={missing} className="text-muted-foreground" data-testid="connect-direct-missing">{DIRECT_MISSING[missing]}</span>
+            ))}
+            {status.direct && status.peers && <span data-testid="connect-direct-peers">{peersText(status.peers)}</span>}
+          </span>
+        </DetailRow>
         <DetailRow name="Certificate" testId="connect-certificate">{certificateText(status.certificate_valid_until, now)}</DetailRow>
         {status.relay && <DetailRow name="Relay">{status.relay}</DetailRow>}
       </DetailList>

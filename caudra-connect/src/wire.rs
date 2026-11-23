@@ -84,6 +84,10 @@ pub struct Ready {
     /// every connection ID the device's QUIC endpoint issues, so the relay routes the packets
     /// bearing them here.
     pub route: Option<Route>,
+    /// The address the relay saw a QUIC tunnel arrive from: the device's own UDP socket as
+    /// the internet reaches it. Absent over WebSocket and from relays that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<SocketAddr>,
 }
 
 impl Ready {
@@ -93,6 +97,7 @@ impl Ready {
             name,
             host,
             route: None,
+            observed: None,
         }
     }
 }
@@ -592,6 +597,14 @@ mod tests {
         Handshake::Ready(Ready::new("quiet-otter-7f3k".into(), "quiet-otter-7f3k.d.caudra.net".into())),
         r#"{"type":"ready","v":2,"name":"quiet-otter-7f3k","host":"quiet-otter-7f3k.d.caudra.net","route":null}"#
         ; "ready"
+    )]
+    #[test_case(
+        Handshake::Ready(Ready {
+            observed: Some(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 51234))),
+            ..Ready::new("quiet-otter-7f3k".into(), "quiet-otter-7f3k.d.caudra.net".into())
+        }),
+        r#"{"type":"ready","v":2,"name":"quiet-otter-7f3k","host":"quiet-otter-7f3k.d.caudra.net","route":null,"observed":"203.0.113.7:51234"}"#
+        ; "ready_observed"
     )]
     #[test_case(
         Handshake::Refused(Refused::new(RefuseCode::UnknownDevice, "no such device")),

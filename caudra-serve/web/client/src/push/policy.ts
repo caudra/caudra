@@ -69,7 +69,7 @@ const policySchema = z.object({
   completions: z.enum(["sound", "silent", "digest"]),
 })
 const sessionSchema = z.object({ node: z.string(), session: z.string(), muted: z.boolean(), snoozed_until: z.number().nullable() })
-const notificationsSchema = policySchema.extend({ sessions: z.array(sessionSchema) })
+export const notificationsSchema = policySchema.extend({ sessions: z.array(sessionSchema) })
 
 function policyOf(reply: z.infer<typeof policySchema>): NotificationPolicy {
   const quiet = reply.quiet_hours

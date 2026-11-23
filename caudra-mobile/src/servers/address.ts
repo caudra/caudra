@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { bestFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
+import { directViaSchema } from "@/lib/route"
 
 export const ADDRESSES_PATH = "/api/addresses"
 /** How long a direct or Tailscale address, or the one that last worked, has to answer. */
@@ -41,6 +42,45 @@ const addressesSchema = z.object({ addresses: z.array(z.unknown()) }).transform(
 
 export function parseAddresses(body: unknown): Address[] {
   return addressesSchema.parse(body)
+}
+
+/** How the phone reaches a direct candidate: over the internet past the relay, or on the server's tailnet or LAN. */
+const candidateViaSchema = z.union([directViaSchema, z.enum(["tailscale", "lan"])])
+export type CandidateVia = z.infer<typeof candidateViaSchema>
+/** The ways a punch may aim at, which the internet reaches. */
+const PUNCHABLE: ReadonlySet<CandidateVia> = new Set(["ipv6", "public"])
+
+/** A UDP address, such as `203.0.113.7:51234`, where the server takes QUIC past the relay. */
+export interface DirectCandidate {
+  address: string
+  via: CandidateVia
+}
+
+/** Whether a punch may aim at `candidate`: never one on the server's tailnet or LAN. */
+export function punchable(candidate: DirectCandidate): boolean {
+  return PUNCHABLE.has(candidate.via)
+}
+
+/** Where the server takes QUIC past the relay, and the host name a connection there must carry. */
+export interface DirectPaths {
+  host: string
+  candidates: DirectCandidate[]
+}
+
+const directCandidateSchema = z.object({ address: z.string().min(1), via: candidateViaSchema })
+
+/** What `GET /api/addresses` says of direct paths, without the ways this build does not know. */
+const directSchema = z.object({ direct: z.array(z.unknown()).default([]), direct_host: z.string().min(1).optional() })
+
+/** The direct paths the server listed beside its addresses, or null from a server that lists none. */
+export function parseDirect(body: unknown): DirectPaths | null {
+  const parsed = directSchema.safeParse(body)
+  if (!parsed.success || parsed.data.direct_host === undefined) return null
+  const candidates = parsed.data.direct.flatMap((candidate) => {
+    const known = directCandidateSchema.safeParse(candidate)
+    return known.success ? [known.data] : []
+  })
+  return candidates.length === 0 ? null : { host: parsed.data.direct_host, candidates }
 }
 
 /** The kind of the address a sign-in link opened: `caudra connect` serves only HTTPS. */

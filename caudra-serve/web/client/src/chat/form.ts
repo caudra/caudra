@@ -4,6 +4,7 @@ import type {
   ElicitationSchema,
   EnumOption,
 } from "@agentclientprotocol/sdk"
+import { brief, SHOWN_CHARS, SUMMARY_CHARS } from "@/chat/budget"
 
 /** What a field holds while the user fills it: text for typed-in values,
  * a flag for a checkbox, and the picked values of a multi-select. Records
@@ -30,6 +31,15 @@ export interface Field {
 }
 
 export type Submission = { content: FormContent } | { errors: Record<string, string> }
+
+/** A field's title as a form shows it: whole, up to a page. */
+export const fieldLabel = (field: Field) => brief(field.title, SHOWN_CHARS)
+
+/** An option's title as a form shows it: whole, up to a page. An option with
+ * no title of its own is labelled by its value, which can be any size, so it
+ * shows only the start. */
+export const optionLabel = (option: EnumOption) =>
+  brief(option.title, option.title === option.const ? SUMMARY_CHARS : SHOWN_CHARS)
 
 const REQUIRED = "Required"
 const NOT_A_NUMBER = "Enter a number"

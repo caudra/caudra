@@ -7,13 +7,14 @@ import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
+import type { OutboxEntry } from "@/chat/outbox"
 import type { AskDraft } from "@/chat/question"
 import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
-import type { Task, TranscriptPage } from "@/orchestration/model"
+import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
  * and `code` is the JSON-RPC code when the server refused. */
@@ -54,6 +55,8 @@ export type Intent =
   | { type: "CancelledHeld"; messageId: string }
   /** Resend on a prompt that may have reached a session that could run it twice: the person says it did not. */
   | { type: "ResentHeld"; messageId: string }
+  /** Prompts another entry for the same server held: they wait after this one's own, each once. */
+  | { type: "AdoptedHeld"; prompts: readonly OutboxEntry[] }
   /** Shows a session as the app saved it, until its load replaces what it shows. */
   | { type: "OpenedSaved"; session: ChatSession }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
@@ -71,7 +74,7 @@ export type Intent =
   | { type: "ReleasedSession"; request: string; sessionId: string }
   | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
-  | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
+  | { type: "OpenedChild"; sessionId: string; subagentId: string | null; run?: TaskRun }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }

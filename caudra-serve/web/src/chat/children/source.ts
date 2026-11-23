@@ -2,7 +2,8 @@ import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from
 
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
-import type { ChatItem, ChatSession, Subagent } from "@/chat/types"
+import { NO_USAGE, type Turn } from "@/chat/turns"
+import type { ChatItem, ChatSession, Subagent, Transcript } from "@/chat/types"
 import { StoreContext, taskWaiting, useApp } from "@/store"
 
 import { delegatedAt } from "@/chat/children/session"
@@ -16,6 +17,7 @@ export interface ParentSource {
 }
 
 const NEVER_CHANGES = () => () => undefined
+const NO_CALLS: readonly string[] = []
 export const ParentContext = createContext<ParentSource | null>(null)
 
 /** The store's session `sessionId`, as the parent of the children its rows name. */
@@ -54,9 +56,10 @@ export function useSubagent(subagentId: string): Subagent | undefined {
   return useParent((session) => session?.subagents.find((row) => row.id === subagentId))
 }
 
-/** How the child `subagentId` stands, as its card and its view say it. */
-export function useStanding(subagentId: string): Standing {
-  const subagent = useSubagent(subagentId)
+/** How the child `subagentId` stands, as its card and its view say it: by
+ * its row, else by the row its `listed` task makes of it. */
+export function useStanding(subagentId: string, listed?: Subagent): Standing {
+  const subagent = useSubagent(subagentId) ?? listed
   const asking = useParent((session) => childAsking(session, subagentId))
   const sessionId = useContext(ParentContext)?.sessionId
   const waiting = useApp((state) => (sessionId === undefined ? null : taskWaiting(state, sessionId, subagentId)))
@@ -66,4 +69,22 @@ export function useStanding(subagentId: string): Standing {
 /** The conversation of the child `subagentId`, as a transcript its rows read. */
 export function childTranscript(parent: ParentSource, subagentId: string): TranscriptSource {
   return { subscribe: parent.subscribe, get: () => parent.get()?.childConversations[subagentId]?.shown ?? EMPTY_TRANSCRIPT }
+}
+
+/** The calls the parent was told the child `subagentId` made, as one turn its
+ * rows read, for a child whose own conversation this page cannot read. */
+export function projectedTranscript(parent: ParentSource, subagentId: string): TranscriptSource {
+  let held: { session: ChatSession; shown: Transcript } | null = null
+  return {
+    subscribe: parent.subscribe,
+    get: () => {
+      const session = parent.get()
+      if (session === undefined) return EMPTY_TRANSCRIPT
+      if (held?.session === session) return held.shown
+      const turn: Turn = { id: subagentId, prompt: null, items: session.children[subagentId] ?? NO_CALLS, state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE }
+      const turns = { order: [subagentId], byId: { [subagentId]: turn }, owner: {}, revs: { [subagentId]: session.revision }, minted: 0 }
+      held = { session, shown: { entities: session.entities, turns, children: session.children, openCalls: session.openCalls, revision: session.revision } }
+      return held.shown
+    },
+  }
 }

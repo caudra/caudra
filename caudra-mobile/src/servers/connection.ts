@@ -3,6 +3,7 @@ import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto"
 import { fetch as nativeFetch } from "expo/fetch"
 import * as expoNetwork from "expo-network"
 import { push } from "../../modules/push"
+import { quic } from "../../modules/quic"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
@@ -19,11 +20,16 @@ import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, typ
 import type { PageLocation } from "@/store/connect"
 import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
-import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type AddressKind, type Candidate, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, parseDirect, probeOrder, punchable, type Address, type AddressKind, type Candidate, type DirectPaths, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
 import { createGate } from "~/servers/gate"
+import { createHolePunch } from "~/servers/hole-punch"
+import { socketOrigin } from "~/servers/nearby"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
+import { quicSockets, socketTransports } from "~/servers/quic"
 import type { ServerRecord } from "~/servers/registry"
+import type { Route } from "~/servers/route"
+import { createUpgrade } from "~/servers/upgrade"
 import { forgetWhenSignedOut } from "~/servers/forget-offline"
 import type { ServerFiles } from "~/servers/server-files"
 import { createTrust, either, guarded, NO_COOKIES, NO_REDIRECTS, PAIRING_PATH, parsed, reread, storedPairing, type AddressedFetch } from "~/servers/trust"
@@ -32,6 +38,8 @@ import { chatHref } from "~/navigation/routes"
 
 const ORIGIN_HEADER = "Origin"
 const USER_AGENT_HEADER = "User-Agent"
+const AUTHORIZATION = "Authorization"
+const BEARER = "Bearer "
 const CONTENT_TYPE = "Content-Type"
 const OCTET_STREAM = "application/octet-stream"
 const HTTPS = "https:"
@@ -46,7 +54,7 @@ const IMAGES_KEPT = 16
 /** The close code a terminal socket that never dialled reports, as a dropped connection does. */
 const NEVER_DIALLED = 1006
 
-export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
+export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
 export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
@@ -66,6 +74,12 @@ export interface ServerConnection {
   readonly probes: StoreApi<ProbeOutcomes>
   /** How images are read while the current address proved it is the paired server, else null. */
   readonly media: StoreApi<MediaAccess | null>
+  /** The address the last pick chose, null before one did. */
+  readonly route: StoreApi<Route | null>
+  /** Where the server last said it takes QUIC past the relay, kept in memory only, null while it named nowhere. */
+  readonly direct: StoreApi<DirectPaths | null>
+  /** The connect host the last sockets opened at over QUIC on the Tailscale or LAN address the last pick chose, else null. */
+  readonly nearbyHost: StoreApi<string | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
@@ -133,6 +147,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let reprobeMs = REPROBE_FIRST_MS
   let cancelSave: (() => void) | null = null
   let stopWatching: (() => void) | null = null
+  let stopHearingSockets: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
   /** Which origin handed out each ticket not used yet, and in which trust epoch of that origin, so its socket opens there while that epoch lasts. */
@@ -142,6 +157,18 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
   const probes = createStore<ProbeOutcomes>(() => ({}))
   const media = createStore<MediaAccess | null>(() => null)
+  const chosenRoute = createStore<Route | null>(() => null)
+  const direct = createStore<DirectPaths | null>(() => null)
+  const nearbyHost = createStore<string | null>(() => null)
+  const upgrade = createUpgrade({
+    look: lookCloser,
+    found: moveCloser,
+    heard: (reach) => {
+      const shown = chosenRoute.getState()
+      if (shown !== null && shown.reach !== reach) chosenRoute.setState({ ...shown, reach }, true)
+    },
+    later,
+  })
   let signingIn = pairingSignal
   const cancelled = () => pairingSignal?.aborted === true
   const trust = createTrust({
@@ -151,6 +178,16 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     random: (bytes) => new Uint8Array(getRandomBytes(bytes)),
     connectOrigin: () => httpsConnect(),
     ...(pairingSignal && { signal: pairingSignal }),
+  })
+
+  /** Punches toward the server through the quic module, which sends the token only to an address it may go to, over QUIC that checks the certificate naming that address. */
+  const holePunch = createHolePunch({
+    native: quic,
+    signed: (at) => {
+      const token = storage.getItem(DEVICE_TOKEN)
+      return awake && token && trust.admits(at) ? { [AUTHORIZATION]: `${BEARER}${token}`, [USER_AGENT_HEADER]: USER_AGENT } : null
+    },
+    later,
   })
 
   /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
@@ -218,10 +255,25 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     return new URL(issued.at)
   }
 
+  /** Where the sockets whose tickets `at` handed out open: over QUIC on the nearby route to it where the app can, else at `at`. */
+  function socketsAt(at: URL): URL {
+    const opened = socketOrigin(at, kindOf(at.origin), direct.getState(), quicSockets)
+    if (nearbyHost.getState() !== opened.nearbyHost) nearbyHost.setState(opened.nearbyHost, true)
+    return opened.origin
+  }
+
+  /** Opens later sockets at the address the app picked, rather than over QUIC on a nearby route to it. */
+  function dropNearby() {
+    const host = nearbyHost.getState()
+    if (host === null) return
+    quicSockets.nearby(host, null)
+    nearbyHost.setState(null, true)
+  }
+
   async function openSocket(ticket: string, node: NodeId, instance?: string): Promise<AcpSocket> {
     const at = ticketOrigin(ticket)
     if (at === null) throw new OtherServer()
-    const socket = await openAcpSocket(socketUrl(at, node, instance), ticket)
+    const socket = await openAcpSocket(socketUrl(socketsAt(at), node, instance), ticket)
     if (!awake) socket.close()
     sockets.add(socket)
     void socket.closed.then(() => sockets.delete(socket))
@@ -230,7 +282,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
 
   const openNodeTerminalSocket: OpenNodeTerminalSocket = (id, ticket, events, node) => {
     const at = ticketOrigin(ticket)
-    if (at !== null) return openTerminalSocket(terminalSocketUrl(at, id, node), ticket, events)
+    if (at !== null) return openTerminalSocket(terminalSocketUrl(socketsAt(at), id, node), ticket, events)
     queueMicrotask(() => events.closed(NEVER_DIALLED))
     return { send: () => {}, close: () => {} }
   }
@@ -256,6 +308,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (copyChanged(state, previous)) cancelSave ??= later(saveCopy, SNAPSHOT_SAVE_MS)
   })
   forgetWhenSignedOut(store, files)
+  chosenRoute.subscribe(considerPunch)
+  direct.subscribe(considerPunch)
 
   function saveCopy() {
     cancelSave?.()
@@ -304,9 +358,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
     refreshMedia()
     if (cancelled()) return
-    if (state.connection === "online" && lastWorking !== origin.origin) {
+    if (state.connection === "online") {
       lastWorking = origin.origin
-      changed({ lastWorking })
+      changed({ lastWorking, lastOnline: Date.now() })
     }
     if (state.connection === "online" && storedPairing(storage).kind === "none") void learnPairing()
     if (state.connection === "unreachable" && awake) {
@@ -326,7 +380,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     const answered = new Set<AddressKind>()
     /** Notes how `candidate`'s probe ended under its address's kind, where no other address of that kind answered in this pick. */
     const noted = (candidate: Candidate) => {
-      const kind = addresses.find((address) => address.url === candidate.url)?.kind ?? pairedKind(candidate.url)
+      const kind = kindOf(candidate.url)
       const note = (outcome: ProbeOutcome) => {
         if (trust.generation() !== generation || answered.has(kind)) return
         if (outcome === "answered") answered.add(kind)
@@ -347,6 +401,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
           if (origin.protocol === HTTPS && trust.proved(origin.origin) && stored.kind === "paired" && token) {
             push?.bindAnswers(server.id, JSON.stringify({ origin: origin.origin, token, ...stored.pairing }))
           }
+          chose(url)
         }
         probeFailure.setState(failure)
         return failure
@@ -357,6 +412,49 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       })
     picking = { generation, done }
     return done
+  }
+
+  function kindOf(url: string): AddressKind {
+    return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
+  }
+
+  /** Punches past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Never while sockets open over QUIC on a nearby route. */
+  function considerPunch() {
+    const at = origin.origin
+    const paths = direct.getState()
+    if (!awake || cancelled() || kindOf(at) !== "connect" || paths?.host !== origin.hostname || !paths.candidates.some(punchable)) {
+      holePunch.stop()
+      return
+    }
+    dropNearby()
+    holePunch.heard(at, socketTransports.getState()[origin.host])
+  }
+
+  /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
+  function chose(url: string) {
+    const kind = kindOf(url)
+    if (kind === "connect") dropNearby()
+    chosenRoute.setState({ url, kind, reach: kind === "connect" ? "checking" : "closest" }, true)
+    if (kind === "connect" && awake) upgrade.start()
+    else upgrade.stop()
+  }
+
+  /** The first local or Tailscale address that proves it is the paired server in this generation, while the app still uses the relay. */
+  async function lookCloser(): Promise<string | null> {
+    const nearby = addresses.filter((address) => address.kind !== "connect")
+    if (nearby.length === 0) return null
+    const generation = trust.generation()
+    const { url } = await firstReachable(probeOrder(nearby, null), (candidate) => trust.probe(candidate))
+    const stillRelayed = awake && !cancelled() && trust.generation() === generation && kindOf(origin.origin) === "connect"
+    return url !== null && stillRelayed && trust.proved(url) ? url : null
+  }
+
+  /** Makes `url` the address that worked last, then picks again and reconnects as after a network change, so requests and sockets move there. */
+  function moveCloser(url: string) {
+    if (!awake || cancelled()) return
+    lastWorking = url
+    changed({ lastWorking })
+    networkChanged()
   }
 
   /** Picks an address again while the server stays unreachable, waiting longer each time. */
@@ -384,7 +482,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   async function learnAddresses() {
     try {
       const response = await signedIn(serverFetch, storage)(ADDRESSES_PATH)
-      addresses = parseAddresses(await response.json())
+      const body: unknown = await response.json()
+      addresses = parseAddresses(body)
+      direct.setState(parseDirect(body), true)
       changed({ addresses })
     } catch (error) {
       console.debug("Caudra kept the addresses it knew", error)
@@ -470,6 +570,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     awake = false
     invalidate()
     stopReprobing()
+    upgrade.stop()
+    holePunch.stop()
     gate.close()
     store.getState().stopEvents()
     for (const socket of sockets) socket.close()
@@ -485,6 +587,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
   function networkChanged() {
     if (!awake) return
+    dropNearby()
+    holePunch.forget()
+    if (socketTransports.getState()[origin.host] === "punched") socketTransports.setState({ [origin.host]: undefined })
     pause()
     void resume()
   }
@@ -505,6 +610,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     probeFailure,
     probes,
     media,
+    route: chosenRoute,
+    direct,
+    nearbyHost,
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {
@@ -523,11 +631,14 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
     wake: async () => {
       stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
+      stopHearingSockets ??= socketTransports.subscribe(considerPunch)
       await resume()
     },
     suspend: () => {
       stopWatching?.()
       stopWatching = null
+      stopHearingSockets?.()
+      stopHearingSockets = null
       pause()
     },
     signOut: async () => {

@@ -1,4 +1,4 @@
-import { CheckIcon } from "lucide-react"
+import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react"
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from "react"
 import type { ThemedTokenWithVariants } from "shiki"
 
@@ -14,6 +14,12 @@ import type { incrementalHighlight } from "#web/chat/highlight"
 import { useNestingDepth } from "#web/chat/tools/nesting"
 import { COPY_LINE, COPY_SKIP } from "#web/chat/selection-markdown"
 import { cn } from "#web/lib/utils"
+
+export const WRAP_LINES = "Wrap lines"
+export const COPY_CODE = "Copy code"
+/** Where a mouse points, the header's buttons show on hover or focus, and stay while they say something. */
+const ON_HOVER =
+  "transition-opacity motion-reduce:transition-none pointer-fine:opacity-0 group-hover/code:opacity-100 group-focus-within/code:opacity-100 aria-pressed:opacity-100 data-copied:opacity-100"
 
 const loadHighlight = () => import("#web/chat/highlight")
 
@@ -79,23 +85,25 @@ export const CodeBlock = memo(function CodeBlock({
     ? previous.lines
     : plain.map((line, index) => previous && index < previous.lines.length - 1 ? previous.lines[index]! : line)
   return (
-    <div ref={ref} className={cn("min-w-0 overflow-hidden rounded-md bg-muted/30", !framed && "border")} data-testid="code-block" data-language={language} data-framed-by-parent={framed || undefined}>
-      <div className={cn("flex items-center gap-2 px-2 text-xs text-muted-foreground", !framed && "border-b")} {...{ [COPY_SKIP]: true }}>
-        <span className="mr-auto font-mono">
+    <div ref={ref} className={cn("group/code min-w-0 overflow-hidden rounded-md bg-muted/30", !framed && "border")} data-testid="code-block" data-language={language} data-framed-by-parent={framed || undefined}>
+      <div className={cn("flex items-center gap-1 px-2 text-xs text-muted-foreground", !framed && "border-b")} {...{ [COPY_SKIP]: true }}>
+        <span className="mr-auto min-w-0 truncate font-mono">
           {language}
           {startLine !== undefined && ` · lines ${startLine}–${startLine + lines.length - 1}`}
         </span>
-        <Button variant="ghost" size="sm" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
-          Wrap
+        <Button variant="ghost" size="icon-sm" className={ON_HOVER} aria-label={WRAP_LINES} title={WRAP_LINES} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
+          <WrapTextIcon aria-hidden />
         </Button>
         <Button
           variant="ghost"
-          size="sm"
-          title={copied.said ?? undefined}
-          aria-label={copied.said ?? undefined}
+          size="icon-sm"
+          className={ON_HOVER}
+          title={copied.said ?? COPY_CODE}
+          aria-label={copied.said ?? COPY_CODE}
+          data-copied={copied.said !== null || undefined}
           onClick={() => void copied.copy(text, "Code", true)}
         >
-          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
+          {copied.said ? <CheckIcon key="copied" aria-hidden className="animate-in zoom-in-75 duration-200 motion-reduce:animate-none" /> : <CopyIcon aria-hidden />}
         </Button>
       </div>
       <pre

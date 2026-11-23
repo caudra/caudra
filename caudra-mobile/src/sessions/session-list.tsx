@@ -1,3 +1,4 @@
+import type { LucideIcon } from "lucide-react-native"
 import { useEffect, useMemo, useState } from "react"
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, SectionList, Text, TextInput, View } from "react-native"
 import { router } from "expo-router"
@@ -15,6 +16,9 @@ import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref, NEW_SESSION_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
+import { Button } from "~/ui/button"
+import { EmptyState } from "~/ui/empty-state"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 import { placeLine, SessionRow } from "~/sessions/session-row"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
@@ -35,45 +39,22 @@ const NO_MATCHES = "No session matches."
 const STILL_INDEXING = "Still indexing. More may match soon."
 const THIS_SERVER = "This server"
 
-function NoSessions() {
-  return (
-    <View className="items-center gap-4 p-8">
-      <Text className="text-center text-muted-foreground">{NO_SESSIONS}</Text>
-      <Pressable testID="start-first-session" accessibilityRole="button" onPress={() => router.push(NEW_SESSION_ROUTE)} className="rounded-md bg-primary px-4 py-3">
-        <Text className="font-medium text-primary-foreground">{START_ONE}</Text>
-      </Pressable>
-    </View>
-  )
-}
-
-/** An empty inbox: the visit did what it came for. */
-function InboxEmpty({ showAll }: { showAll: () => void }) {
-  return (
-    <View testID="inbox-empty" className="items-center gap-4 p-8">
-      <Icon icon={icons.approve} size="lg" className="text-primary" />
-      <Text className="text-center text-base text-foreground">{INBOX_EMPTY}</Text>
-      <Pressable accessibilityRole="button" onPress={showAll} className="rounded-md border border-border px-4 py-3 active:bg-accent">
-        <Text className="text-foreground">{SHOW_ALL}</Text>
-      </Pressable>
-    </View>
-  )
-}
-
 function Empty({ filter, showAll }: { filter: TriageFilter; showAll: () => void }) {
-  if (filter === "needs") return <InboxEmpty showAll={showAll} />
-  if (filter === "all") return <NoSessions />
-  return <Text className="p-8 text-center text-muted-foreground">{filter === "working" ? NOTHING_WORKING : NOTHING_FINISHED}</Text>
+  if (filter === "needs") return <EmptyState testID="inbox-empty" icon={icons.approve} text={INBOX_EMPTY} action={<Button tone="outline" label={SHOW_ALL} onPress={showAll} />} />
+  if (filter === "all") return <EmptyState icon={icons.newSession} text={NO_SESSIONS} action={<Button testID="start-first-session" tone="primary" icon={icons.newSession} label={START_ONE} onPress={() => router.push(NEW_SESSION_ROUTE)} />} />
+  return <EmptyState icon={filter === "working" ? icons.attention.working : icons.notice.success} text={filter === "working" ? NOTHING_WORKING : NOTHING_FINISHED} />
 }
 
-function Chip({ testID, label, selected, onPress }: { testID: string; label: string; selected: boolean; onPress: () => void }) {
+function Chip({ testID, label, icon, selected, onPress }: { testID: string; label: string; icon?: LucideIcon; selected: boolean; onPress: () => void }) {
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
       accessibilityState={{ selected }}
       onPress={onPress}
-      className={`min-h-[44px] justify-center rounded-full border px-3 ${selected ? "border-primary bg-primary" : "border-border active:bg-accent"}`}
+      className={`min-h-[44px] flex-row items-center gap-1.5 rounded-full border px-3 ${selected ? "border-primary bg-primary" : "border-border active:bg-accent"}`}
     >
+      {icon && <Icon icon={icon} size="sm" className={selected ? "text-primary-foreground" : "text-muted-foreground"} />}
       <Text className={`text-sm ${selected ? "text-primary-foreground" : "text-foreground"}`}>{label}</Text>
     </Pressable>
   )
@@ -106,11 +87,11 @@ function SearchResults({ matches, indexing, error }: { matches: SessionMatch[] |
       )}
       ListHeaderComponent={
         <>
-          {error !== null && <Text className="px-4 py-2 text-sm text-destructive">{error}</Text>}
-          {indexing && <Text className="px-4 py-2 text-sm text-muted-foreground">{STILL_INDEXING}</Text>}
+          {error !== null && <Notice tone="danger" className={SCREEN_NOTICE} text={error} />}
+          {indexing && <Notice className={SCREEN_NOTICE} text={STILL_INDEXING} />}
         </>
       }
-      ListEmptyComponent={<Text className="p-8 text-center text-muted-foreground">{matches === null ? SEARCHING : NO_MATCHES}</Text>}
+      ListEmptyComponent={matches === null ? <ActivityIndicator accessibilityLabel={SEARCHING} className="p-8" /> : <EmptyState icon={icons.search} text={NO_MATCHES} />}
     />
   )
 }
@@ -183,9 +164,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
     <View className="flex-1">
       {saved !== null && <SavedCopyNote savedAt={saved.savedAt} />}
       {saved === null && online && !statusLive && !unlisted && (
-        <Text testID="status-stale" className="border-b border-border bg-muted px-4 py-2 text-sm text-muted-foreground">
-          {STATUS_STALE}
-        </Text>
+        <Notice testID="status-stale" className={SCREEN_NOTICE} text={STATUS_STALE} />
       )}
       <View className="flex-row items-center gap-2 border-b border-border px-4">
         <Icon icon={icons.search} size="sm" className="text-muted-foreground" />
@@ -214,6 +193,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
           ))}
           <Chip
             testID="grouping"
+            icon={icons.grouping}
             label={GROUPING_LABELS[grouping]}
             selected={grouping !== "none"}
             onPress={() => setGrouping(GROUPINGS[(GROUPINGS.indexOf(grouping) + 1) % GROUPINGS.length]!)}
@@ -240,7 +220,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
           onEndReached={() => {
             if (filter === "all" || filter === "finished") void showMore()
           }}
-          ListHeaderComponent={listError !== null ? <Text className="px-4 py-2 text-sm text-destructive">{listError}</Text> : undefined}
+          ListHeaderComponent={listError !== null ? <Notice tone="danger" className={SCREEN_NOTICE} text={listError} /> : undefined}
           ListFooterComponent={nextCursor !== null && (filter === "all" || filter === "finished") ? <ActivityIndicator className="p-4" /> : undefined}
           ListEmptyComponent={unlisted && saved === null ? <ActivityIndicator className="p-8" /> : <Empty filter={filter} showAll={() => setPicked("all")} />}
         />
