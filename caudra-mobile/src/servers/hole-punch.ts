@@ -76,11 +76,12 @@ export function createHolePunch({ native, signed, later }: HolePunchDeps): HoleP
       .catch((error: unknown): Punched => ({ type: "failed", reason: String(error) }))
     if (current !== run) return
     if (punched.type !== "through") {
-      console.debug("Caudra punched no hole to its server", punched)
+      console.info("Caudra punched no hole to its server", origin, punched)
       wait(puncher, origin, retryMs)
       retryMs = Math.min(retryMs * 2, PUNCH_MAX_MS)
       return
     }
+    console.info("Caudra punched a hole to its server", origin, punched.address)
     punching = null
     retryMs = PUNCH_RETRY_MS
     try {
