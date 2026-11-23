@@ -41,6 +41,8 @@ use caudra_connect::api::{DEFAULT_DEVICE_ZONE, ErrorCode, SuspensionReason};
 use caudra_connect::label::{Label, LabelError, LabelHash};
 use caudra_connect::location::{HOSTED_LOCATIONS, Location, NoLocation, fastest, probe};
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
+#[cfg(debug_assertions)]
+use caudra_h3::nat::Nat;
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -62,7 +64,7 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
-pub(crate) use direct::DirectCandidate;
+pub(crate) use direct::{DirectCandidate, Punches};
 use limits::SignInLimits;
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
@@ -566,6 +568,9 @@ pub struct RelayNetwork {
     /// must stay up to count as working, in place of a half minute.
     #[cfg(debug_assertions)]
     pub quic_retry_first: Option<Duration>,
+    /// The NAT the direct endpoint's socket sits behind.
+    #[cfg(debug_assertions)]
+    pub direct_nat: Option<Nat>,
     /// The Certificate Transparency search the device watches its names in,
     /// or `None` to watch none.
     pub transparency: Option<Url>,
@@ -597,6 +602,7 @@ impl RelayNetwork {
                 relay_udp_address: address(RELAY_UDP_ADDRESS_VAR),
                 tcp_only: false,
                 quic_retry_first: None,
+                direct_nat: None,
             }
         }
         #[cfg(not(debug_assertions))]
@@ -864,6 +870,9 @@ pub(crate) struct Connect {
     sign_ins: SignInLimits,
     /// Where clients reach the direct endpoint while it serves.
     direct: watch::Sender<Vec<DirectCandidate>>,
+    /// What punches from the direct endpoint's socket, which linked nodes
+    /// ask for.
+    punches: Arc<Punches>,
 }
 
 struct RunningConnect {
@@ -1007,6 +1016,9 @@ impl Connect {
             || watch::Sender::new(Vec::new()),
             |links| links.direct_candidates().clone(),
         );
+        let punches = links
+            .as_ref()
+            .map_or_else(Arc::default, |links| Arc::clone(links.punches()));
         Self {
             choice: Mutex::new(
                 config
@@ -1032,6 +1044,7 @@ impl Connect {
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
             direct,
+            punches,
         }
     }
 

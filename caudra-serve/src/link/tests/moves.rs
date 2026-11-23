@@ -102,7 +102,7 @@ impl Sharing {
             hub.accept_local(hub_frames),
         )
         .unwrap();
-        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback()));
+        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
         let options = LinkOptions {
             addresses: Vec::new(),
@@ -468,7 +468,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
         label: pin.label,
     }));
     let linked = hub.accept(accepted(&listener).await).await.unwrap();
-    tokio::spawn(Arc::clone(&hub).serve(linked, loopback()));
+    tokio::spawn(Arc::clone(&hub).serve(linked, loopback(), None));
     until_announced(&hub, held).await;
 
     let unasked = ended(take_over(&hub, announced, ReleaseWhen::Now, WAIT)).await;

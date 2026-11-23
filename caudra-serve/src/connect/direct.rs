@@ -2,26 +2,30 @@
 //! `[connect] direct`, the UDP socket of the QUIC tunnel also takes client
 //! connections, which reach it at the addresses its candidates name. Each
 //! is served as one through the relay: on the connect host alone, with the
-//! address it came from as its peer.
+//! address it came from as its peer. The endpoint's socket also punches
+//! holes toward linked nodes behind NATs that filter, and a connection from
+//! an address a punch verified lately counts as punched.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use caudra_connect::wire::HANDSHAKE_DEADLINE;
+use caudra_h3::{Puncher, punching_endpoint};
 use caudra_link::control::{DirectCandidate as OfferedCandidate, DirectVia as OfferedVia};
 use quinn::crypto::rustls::HandshakeData;
-use quinn::{Connection, Endpoint, EndpointConfig, Incoming, ServerConfig, TokioRuntime};
+use quinn::{AsyncUdpSocket, Connection, Endpoint, Incoming, Runtime, ServerConfig, TokioRuntime};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time;
+use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::Connect;
 use super::quic::{DRAIN_SLACK, handshake};
+use super::{Connect, RelayNetwork};
 use crate::http3::serve_http3;
 use crate::interfaces::{is_tailscale, is_unique_local};
 use crate::route::DirectVia;
@@ -33,6 +37,9 @@ const NO_ERROR: u32 = 0;
 /// `H3_REQUEST_REJECTED`: the connection named a host this server is not.
 pub(super) const REQUEST_REJECTED: u32 = 0x10b;
 const WRONG_SERVER_NAME: &[u8] = b"not this server's connect host";
+/// How long an address a punch verified counts a connection from it as
+/// punched.
+const PUNCHED_FOR: Duration = Duration::from_secs(60);
 
 /// An address the direct endpoint may answer clients at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +64,43 @@ impl DirectCandidate {
     }
 }
 
+/// What punches from the direct endpoint's socket while it is up, and the
+/// addresses a punch verified lately.
+#[derive(Default)]
+pub(crate) struct Punches {
+    puncher: Mutex<Option<Puncher>>,
+    punched: Mutex<HashMap<SocketAddr, Instant>>,
+}
+
+impl Punches {
+    pub(crate) fn puncher(&self) -> Option<Puncher> {
+        self.puncher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn serve(&self, puncher: Option<Puncher>) {
+        *self.puncher.lock().unwrap_or_else(PoisonError::into_inner) = puncher;
+    }
+
+    /// Counts connections from `address` as punched for [`PUNCHED_FOR`].
+    pub(crate) fn verified(&self, address: SocketAddr) {
+        let now = Instant::now();
+        let mut punched = self.punched.lock().unwrap_or_else(PoisonError::into_inner);
+        punched.retain(|_, until| *until > now);
+        punched.insert(canonical(address), now + PUNCHED_FOR);
+    }
+
+    fn punched(&self, address: SocketAddr) -> bool {
+        self.punched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical(address))
+            .is_some_and(|until| *until > Instant::now())
+    }
+}
+
 /// The tunnel's QUIC endpoint while `[connect] direct` is on: the tunnel
 /// dials from it, and clients connect to it. It outlives a tunnel redial,
 /// and dropping it closes it, with the tunnel and every direct connection on
@@ -65,6 +109,7 @@ pub(super) struct DirectEndpoint {
     endpoint: Endpoint,
     accepting: JoinHandle<()>,
     candidates: watch::Sender<Vec<DirectCandidate>>,
+    punches: Arc<Punches>,
 }
 
 impl DirectEndpoint {
@@ -75,14 +120,7 @@ impl DirectEndpoint {
         stop: CancellationToken,
         slots: Arc<Semaphore>,
     ) -> io::Result<Self> {
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.grease_quic_bit(false);
-        let endpoint = Endpoint::new(
-            endpoint_config,
-            Some(config),
-            caudra_h3::client_socket()?,
-            Arc::new(TokioRuntime),
-        )?;
+        let (endpoint, puncher) = punching_endpoint(socket(&connect.network)?, Some(config))?;
         let local = endpoint.local_addr()?;
         let accepting = tokio::spawn(accept(
             endpoint.clone(),
@@ -92,10 +130,12 @@ impl DirectEndpoint {
             slots,
         ));
         tracing::info!(%local, "direct QUIC endpoint up");
+        connect.punches.serve(Some(puncher));
         Ok(Self {
             endpoint,
             accepting,
             candidates: connect.direct.clone(),
+            punches: Arc::clone(&connect.punches),
         })
     }
 
@@ -154,7 +194,20 @@ impl Drop for DirectEndpoint {
         self.accepting.abort();
         self.endpoint.close(NO_ERROR.into(), &[]);
         self.withdraw();
+        self.punches.serve(None);
     }
+}
+
+/// The socket the direct endpoint runs on: one that dials from any
+/// address, or in a debug build, one behind the NAT a test put it behind.
+fn socket(network: &RelayNetwork) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    #[cfg(debug_assertions)]
+    if let Some(nat) = network.direct_nat {
+        return Ok(caudra_h3::nat::NatSocket::bind(nat)?);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = network;
+    TokioRuntime.wrap_udp_socket(caudra_h3::client_socket()?)
 }
 
 /// Where a client reaches an endpoint bound at `local`: each global IPv6
@@ -313,7 +366,9 @@ async fn serve(
         connection.close(REQUEST_REJECTED.into(), WRONG_SERVER_NAME);
         return;
     }
-    let via = if client.is_ipv6() {
+    let via = if connect.punches.punched(client) {
+        DirectVia::Punched
+    } else if client.is_ipv6() {
         DirectVia::Ipv6
     } else {
         DirectVia::Public
@@ -342,16 +397,20 @@ fn server_name(connection: &Connection) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, SocketAddr};
+    use std::time::Duration;
 
     use test_case::test_case;
+    use tokio::time;
 
-    use super::{DirectCandidate, candidates};
+    use super::{DirectCandidate, PUNCHED_FOR, Punches, candidates};
     use crate::route::DirectVia;
 
     const DUAL_STACK: &str = "[::]:41641";
     const IPV4_ONLY: &str = "0.0.0.0:41641";
     const OBSERVED: &str = "203.0.113.7:51234";
     const GLOBAL: &str = "2001:db8:1::22";
+    const PUNCHED_V4: &str = "198.51.100.4:41641";
+    const PUNCHED_MAPPED: &str = "[::ffff:198.51.100.4]:41641";
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
@@ -408,5 +467,24 @@ mod tests {
             })
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test_case(PUNCHED_V4, PUNCHED_V4, Duration::ZERO, true ; "verified")]
+    #[test_case(PUNCHED_MAPPED, PUNCHED_V4, Duration::ZERO, true ; "verified_as_mapped")]
+    #[test_case(PUNCHED_V4, OBSERVED, Duration::ZERO, false ; "another_address")]
+    #[test_case(PUNCHED_V4, PUNCHED_V4, PUNCHED_FOR, false ; "expired")]
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_counts_as_punched_from_an_address_a_punch_verified_lately(
+        verified: &str,
+        from: &str,
+        after: Duration,
+        punched: bool,
+    ) {
+        let punches = Punches::default();
+        punches.verified(address(verified));
+
+        time::advance(after).await;
+
+        assert_eq!(punches.punched(address(from)), punched);
     }
 }

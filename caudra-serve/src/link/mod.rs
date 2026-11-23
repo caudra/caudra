@@ -28,7 +28,10 @@ mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::iter;
 use std::mem;
+use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process;
 #[cfg(test)]
@@ -38,10 +41,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
+use caudra_h3::{PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, punch};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, Message, Policy, ProcessKind,
-    StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, Message, PUNCH_FEATURE, Policy,
+    ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -60,13 +64,14 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task;
+use tokio::task::{self, JoinSet};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
-use crate::connect::DirectCandidate;
+use crate::connect::{DirectCandidate, Punches};
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -128,6 +133,9 @@ const LOCAL_LABEL: &str = "This machine";
 /// What a server that cannot link says, before the error and the remedy.
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
+/// How long after its offer a hub starts punching toward a node: about the
+/// time the offer takes to cross the relay, so both ends start together.
+const PUNCH_IN: Duration = Duration::from_millis(50);
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -295,6 +303,9 @@ pub(crate) struct LinkHub {
     /// Where the server's direct endpoint takes connections, which connect
     /// publishes, and remote nodes are told of.
     direct: watch::Sender<Vec<DirectCandidate>>,
+    /// What punches from the direct endpoint's socket toward remote nodes
+    /// that ask.
+    punches: Arc<Punches>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
     /// Each node that linked, unlinked, or was revoked since the server
@@ -347,6 +358,7 @@ impl LinkHub {
             hello: hello(&public, random_id()?, ProcessKind::Server),
             addresses: watch::channel(Vec::new()).0,
             direct: watch::Sender::new(Vec::new()),
+            punches: Arc::default(),
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
             presences: Mutex::default(),
@@ -457,6 +469,11 @@ impl LinkHub {
         &self.direct
     }
 
+    /// What punches from the direct endpoint's socket, which connect keeps.
+    pub(crate) fn punches(&self) -> &Arc<Punches> {
+        &self.punches
+    }
+
     /// The connect address linked nodes are told of, if any.
     #[cfg(test)]
     pub(crate) fn connect_address(&self) -> Option<String> {
@@ -499,8 +516,15 @@ impl LinkHub {
 
     /// Serves the link `session` opened until it ends or the server stops.
     /// The sessions it announced stay, offline, once it goes. `route` is how
-    /// the link reaches the hub.
-    pub(crate) async fn serve(self: Arc<Self>, session: Session, route: Route) {
+    /// the link reaches the hub, and `seen` the address it arrives from when
+    /// it runs over QUIC through the relay, which a punch toward the node
+    /// aims at.
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        session: Session,
+        route: Route,
+        seen: Option<SocketAddr>,
+    ) {
         let peer = session.peer_identity().clone();
         let id = node_id(&peer);
         let kind = if peer == *self.acceptor.identity() {
@@ -542,8 +566,13 @@ impl LinkHub {
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
                     .await
                 {
+                    let seen = seen.filter(|_| {
+                        carries == Carries::Channels
+                            && kind == NodeKind::Remote
+                            && negotiated.peer.features.contains(PUNCH_FEATURE)
+                    });
                     tokio::select! {
-                        () = self.listen(&id, &instance, &link) => {}
+                        () = self.listen(&id, &instance, &link, seen) => {}
                         () = self.open_channels(&id, kind, &instance, &link, carries == Carries::Mail), if carries != Carries::Control => {}
                         () = async {
                             loop {
@@ -610,6 +639,77 @@ impl LinkHub {
                 return;
             }
         }
+    }
+
+    /// Offers the node at the other end of `link` punch round `round` and
+    /// punches toward `seen` and the first of `local` from the direct
+    /// endpoint's socket, counting each address a punch of the node's
+    /// verifies from as punched. Refuses nothing aloud: a round that cannot
+    /// run, while another runs, without the direct endpoint, or under a
+    /// round number another link took, is never answered, which the node
+    /// takes as a failed punch.
+    fn punch_toward(
+        &self,
+        id: &str,
+        link: &HubLink,
+        seen: SocketAddr,
+        round: Counter,
+        local: Vec<SocketAddr>,
+        punching: &mut JoinSet<()>,
+    ) -> caudra_link::Result<()> {
+        while punching.try_join_next().is_some() {}
+        let candidates: Vec<_> = self
+            .direct
+            .borrow()
+            .iter()
+            .filter_map(DirectCandidate::offered)
+            .take(MAX_DIRECT_CANDIDATES)
+            .collect();
+        let puncher = self.punches.puncher();
+        let (Some(puncher), false, true) = (puncher, candidates.is_empty(), punching.is_empty())
+        else {
+            tracing::debug!(node = %id, "no punch round for a node now");
+            return Ok(());
+        };
+        let Some(mut heard) = puncher.listen(round.0) else {
+            tracing::debug!(node = %id, "a punch round's number is taken");
+            return Ok(());
+        };
+        let key = PunchKey::generate()?;
+        link.link.control().send(Message::PunchOffer {
+            round,
+            key: key.clone(),
+            seen: Some(seen),
+            candidates,
+            in_ms: Counter(PUNCH_IN.as_millis().try_into().unwrap_or(u64::MAX)),
+        })?;
+        let mut targets = Vec::new();
+        for address in iter::once(seen).chain(local.into_iter().take(MAX_DIRECT_CANDIDATES)) {
+            let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+            if !targets.contains(&address) {
+                targets.push(address);
+            }
+        }
+        let (punches, node) = (Arc::clone(&self.punches), id.to_owned());
+        punching.spawn(async move {
+            time::sleep(PUNCH_IN).await;
+            tracing::debug!(%node, ?targets, "punching toward a node");
+            punch(
+                &puncher,
+                &mut heard,
+                &RoundKey::new(key.bytes()),
+                PunchRole::Listener,
+                &targets,
+                PUNCH_WITHIN,
+                |from| {
+                    tracing::info!(%node, %from, "a punch from a node got through");
+                    punches.verified(from);
+                    ControlFlow::Continue(())
+                },
+            )
+            .await;
+        });
+        Ok(())
     }
 
     /// [`Self::note_seen`] for a link that ended now, off the runtime's
@@ -983,10 +1083,18 @@ impl LinkHub {
     }
 
     /// Hears what node `id`'s process `instance` announces until its link
-    /// ends or the server stops.
-    async fn listen(self: &Arc<Self>, id: &str, instance: &Locator, link: &HubLink) {
+    /// ends or the server stops, and punches toward the node at `seen` and
+    /// the addresses it names when it asks, one round at a time.
+    async fn listen(
+        self: &Arc<Self>,
+        id: &str,
+        instance: &Locator,
+        link: &HubLink,
+        seen: Option<SocketAddr>,
+    ) {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
+        let mut punching = JoinSet::new();
         loop {
             let message = tokio::select! {
                 message = control.recv() => message,
@@ -1049,6 +1157,13 @@ impl LinkHub {
                     link.close(CloseCode::LinkDisabled);
                     return;
                 }
+                Ok(Message::PunchRequest { round, local }) => match seen {
+                    Some(seen) => self.punch_toward(id, link, seen, round, local, &mut punching),
+                    None => {
+                        tracing::debug!(node = %id, "ignored a punch request off relayed QUIC");
+                        Ok(())
+                    }
+                },
                 Ok(message @ Message::Result { .. }) => message.move_outcome().map(|outcome| {
                     if let Some(outcome) = outcome
                         && let Message::Result { op_id, .. } = message
@@ -1324,6 +1439,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             ChannelKind::Native.as_str().to_owned(),
             ADDRESSES_FEATURE.to_owned(),
             DIRECT_FEATURE.to_owned(),
+            PUNCH_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

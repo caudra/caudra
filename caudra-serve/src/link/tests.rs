@@ -1744,7 +1744,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     )
     .unwrap();
     let driven = tokio::spawn(driver);
-    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback()));
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
     let initial = link.ready().await.unwrap();
     hub.changed().await;
     time::pause();
@@ -1826,7 +1826,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
     )
     .unwrap();
     let driven = tokio::spawn(driver);
-    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback()));
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
     link.ready().await.unwrap();
     hub.changed().await;
     time::pause();

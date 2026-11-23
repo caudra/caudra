@@ -142,7 +142,7 @@ impl Process {
         state: Option<TempDir>,
         policy: Policy,
     ) -> Self {
-        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback()));
+        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
         let options = LinkOptions {
             addresses: Vec::new(),

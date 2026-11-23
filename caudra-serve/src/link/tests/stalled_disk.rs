@@ -217,7 +217,7 @@ impl NodeCall {
         match self {
             Self::Pair => assert!(accepted.is_ok(), "{:?}", accepted.err()),
             Self::Link => {
-                tokio::spawn(Arc::clone(&hub).serve(accepted.unwrap(), loopback()));
+                tokio::spawn(Arc::clone(&hub).serve(accepted.unwrap(), loopback(), None));
                 while !hub.linked().contains_key(&node) {
                     hub.changed().await;
                 }

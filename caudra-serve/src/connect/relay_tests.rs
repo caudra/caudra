@@ -279,6 +279,7 @@ impl LocalRelay {
                 relay_udp_address: Some(self.relay.udp_addr()),
                 tcp_only,
                 quic_retry_first: None,
+                direct_nat: None,
                 transparency: None,
             }),
             ..Access::default()

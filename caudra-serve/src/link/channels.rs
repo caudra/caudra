@@ -1144,7 +1144,7 @@ mod tests {
         )
         .unwrap();
         let driven = tokio::spawn(driver);
-        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback()));
+        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback(), None));
         let hearing = tokio::spawn({
             let link = link.clone();
             let pins = Arc::clone(&pins);
