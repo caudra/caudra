@@ -16,7 +16,7 @@ import { ALL_PROJECTS } from "#web/projects/project-tree"
 import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "#web/router"
-import { NO_SESSIONS } from "#web/sessions/session-list"
+import { NO_SESSIONS, SHELF_KEY, SHELF_OPEN } from "#web/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag } from "#web/test/touch"
 
@@ -85,6 +85,7 @@ afterEach(() => {
     act(() => root.unmount())
   }
   document.body.replaceChildren()
+  localStorage.clear()
   mock.clearAllMocks()
 })
 
@@ -493,6 +494,7 @@ test("Show more keeps the pages it found when the open session is on the second"
   const store = onlineStore()
   const listSessions = paged(sessions)
   store.setState({ listSessions, activeSessionId: sessions[PAGE + 1]!.id })
+  localStorage.setItem(`${SHELF_KEY}recent`, SHELF_OPEN)
   const container = mountSidebar(store)
   await settle()
 

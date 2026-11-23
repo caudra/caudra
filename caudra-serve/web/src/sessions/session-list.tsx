@@ -1,4 +1,4 @@
-import { SearchIcon, XIcon } from "lucide-react"
+import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { Fragment, lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -39,14 +39,16 @@ export const NEEDS_YOU = "Needs you"
 export const PINNED = "Pinned"
 export const RECENT = "Recent"
 export const WORKING = "Working"
+export const DONE = "Done"
+export const MARK_ALL_READ = "Mark all as read"
 const ARCHIVED = "Archived"
 export const SELECTION = "Selected sessions"
 const CLEAR = "Clear"
 const HEADING =
   "sticky top-0 z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
-const SHELF_KEY = "caudra-sidebar-shelf-"
+export const SHELF_KEY = "caudra-sidebar-shelf-"
 const SHELF_CLOSED = "closed"
-const SHELF_OPEN = "open"
+export const SHELF_OPEN = "open"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
@@ -214,7 +216,7 @@ function SectionHeading({ label, count }: { label: string; count?: number }) {
 /** A section that folds to its heading, and stays as the user left it until
  * `holdsOpen`, the open session when one of its rows shows it, changes. A
  * drop the section takes opens it. A `deferred` one renders its rows only while
- * open. */
+ * open. `peek` shows under the heading while it is folded. */
 function Shelf({
   name,
   label,
@@ -222,6 +224,7 @@ function Shelf({
   holdsOpen = null,
   defaultOpen = true,
   deferred = false,
+  peek,
   onDragOver,
   onDrop,
   children,
@@ -232,6 +235,7 @@ function Shelf({
   holdsOpen?: string | null
   defaultOpen?: boolean
   deferred?: boolean
+  peek?: ReactNode
   onDragOver?: (event: DragEvent<HTMLElement>) => void
   onDrop?: (event: DragEvent<HTMLElement>) => void
   children: ReactNode
@@ -246,7 +250,7 @@ function Shelf({
     setHeld(holdsOpen)
     if (holdsOpen !== null) setOpen(true)
   }
-  return (
+  const details = (
     <details
       open={open}
       aria-label={label}
@@ -269,6 +273,13 @@ function Shelf({
       {(open || !deferred) && children}
     </details>
   )
+  if (peek === undefined) return details
+  return (
+    <div>
+      {details}
+      {!open && peek}
+    </div>
+  )
 }
 
 /** The open session when `rows` lists it, which holds their section open. */
@@ -290,6 +301,15 @@ function visibleRows(list: HTMLElement): HTMLElement[] {
   return [...list.querySelectorAll<HTMLElement>(SESSION_ROW)].filter((row) => row.closest("details:not([open])") === null)
 }
 
+/** Where the keyboard goes once the rows `leaving` leave `list`: the first
+ * row shown after them that stays, else the last one before them. */
+function rowAfter(list: HTMLElement, leaving: ReadonlySet<string>): HTMLElement | null {
+  const rows = visibleRows(list)
+  const stays = (row: HTMLElement) => !leaving.has(row.dataset.sessionId!)
+  const last = rows.findLastIndex((row) => !stays(row))
+  return rows.slice(last + 1).find(stays) ?? rows.slice(0, last).findLast(stays) ?? null
+}
+
 /** Moves the focus between the rows shown, when it is on one of them. */
 function moveFocus(event: KeyboardEvent<HTMLElement>) {
   const step = Object.hasOwn(STEPS, event.key) ? STEPS[event.key] : undefined
@@ -307,7 +327,9 @@ function OrganizedSessions() {
   const organized = useOrganized()
   const reorder = useApp((state) => state.reorderPin)
   const archive = useApp((state) => state.archiveSessions)
+  const seeSessions = useApp((state) => state.seeSessions)
   const activeId = useApp((state) => state.activeSessionId)
+  const recentPeek = organized.recent.find((row) => row.id === activeId) ?? null
   const more = useApp((state) => state.nextCursor !== null)
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
@@ -420,8 +442,37 @@ function OrganizedSessions() {
               <Rows items={organized.working} />
             </Shelf>
           )}
+          {organized.done.length > 0 && (
+            <section aria-label={DONE} data-section="done">
+              <h3 className={HEADING}>
+                <SectionHeading label={DONE} count={organized.done.length} />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="-my-0.5 ml-auto font-normal text-muted-foreground pointer-coarse:h-11"
+                  onClick={(event) => {
+                    const ids = organized.done.map((row) => row.id)
+                    const next = event.detail === 0 ? rowAfter(list.current!, new Set(ids)) : null
+                    seeSessions(ids)
+                    next?.focus()
+                  }}
+                  data-testid="mark-all-read"
+                >
+                  <CheckCheckIcon aria-hidden />
+                  {MARK_ALL_READ}
+                </Button>
+              </h3>
+              <Rows items={organized.done} />
+            </section>
+          )}
           {organized.recent.length > 0 ? (
-            <Shelf name="recent" label={RECENT} count={organized.recent.length} holdsOpen={holding(organized.recent, activeId)}>
+            <Shelf
+              name="recent"
+              label={RECENT}
+              count={organized.recent.length}
+              defaultOpen={false}
+              peek={recentPeek && <Rows items={[recentPeek]} />}
+            >
               <RecentRows items={organized.recent} />
               {showMore}
             </Shelf>

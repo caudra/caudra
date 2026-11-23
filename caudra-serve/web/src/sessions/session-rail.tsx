@@ -112,7 +112,7 @@ export function SessionRail() {
       className="no-scrollbar absolute inset-0 flex flex-col gap-1 overflow-y-auto px-2 py-1"
       data-testid="session-rail"
     >
-      {railRows(organized, pill).map((group) => (
+      {railRows(organized).map((group) => (
         <SidebarMenu key={group.section} data-section={group.section} className="gap-1 not-first:border-t not-first:pt-1">
           {group.rows.map((row) => (
             <Marker key={row.id} session={row} pill={pill(row.id)} />

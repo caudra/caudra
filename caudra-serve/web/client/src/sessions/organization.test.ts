@@ -114,7 +114,7 @@ test.each<[Partial<ListedSession>, Attention | null, Section]>([
   [{ pinned: true }, "working", "pinned"],
   [{ pinned: true }, "unseen", "pinned"],
   [{}, "working", "working"],
-  [{}, "unseen", "recent"],
+  [{}, "unseen", "done"],
   [{}, null, "recent"],
   [{ archivedAt: 123, pinned: true }, "working", "archived"],
 ])("each session has one attention section", (fields, pill, expected) => {
@@ -222,21 +222,23 @@ test("many sessions mark what the most pressing of them want and count what the 
   expect(activity({ statuses, sessions: {}, unseenSessions: {} }, [])).toEqual({ pill: null, count: 0, subagents: 0, shells: 0 })
 })
 
-test("rows show what needs the user, the pins in their order, what works and then the rest", () => {
+test("rows show what needs the user, the pins in their order, what works, what finished unseen and then the rest", () => {
   const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
-  const pills: Record<string, Attention> = { busy: "working", asks: "input" }
+  const pills: Record<string, Attention> = { busy: "working", asks: "input", done: "unseen", "done-pin": "unseen" }
   const rows = [
     row("idle"),
+    row("done"),
     row("busy"),
     row("late-pin", { pinned: true, pinOrder: 2 }),
     row("asks"),
     row("gone", { archivedAt: 1 }),
     row("early-pin", { pinned: true, pinOrder: 1 }),
+    row("done-pin", { pinned: true, pinOrder: 3 }),
   ]
 
   const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
 
-  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "busy", "idle"])
+  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "done-pin", "busy", "done", "idle"])
 })
 
 test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
@@ -247,7 +249,7 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
       ["needs", ["asks"]],
       ["pinned", ["early-pin", "late-pin"]],
       ["working", ["busy"]],
-      ["recent", ["done"]],
+      ["done", ["done"]],
     ],
   ],
   ["marks only the pins while every session rests", {}, [["pinned", ["early-pin", "late-pin"]]]],
@@ -264,7 +266,7 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
   ]
   const pill = (id: string) => pills[id] ?? null
 
-  const groups = railRows(organize(rows, pill), pill)
+  const groups = railRows(organize(rows, pill))
 
   expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
 })

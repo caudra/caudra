@@ -48,6 +48,13 @@ describe("triage", () => {
     expect(ids(listed.working)).toEqual(["pinned"])
   })
 
+  test("a session this page saw finish unseen lists as finished without the server's looks", () => {
+    const listed = sorted([row("done", 3), row("seen", 4)], { done: "unseen" }, null)
+
+    expect(ids(listed.finished)).toEqual(["done"])
+    expect(ids(listed.all)).toEqual(["done", "seen"])
+  })
+
   test("ten sessions at once each list under the one filter that fits, and all ten under All", () => {
     const pills: Record<string, Attention | null> = {
       s0: "approval", s1: "input", s2: "failed", s3: "working", s4: "working", s5: "working", s6: null, s7: null, s8: "plan", s9: null,

@@ -30,6 +30,7 @@ import {
   STATUS_RETRY_MAX_MS,
   STREAM_SILENCE_MS,
   UNAUTHORIZED,
+  UNSEEN_KEY,
   WORKING_GRACE_MS,
   type ServerInfo,
   type Update,
@@ -528,6 +529,24 @@ test("a session seen to finish stays unseen across page loads, until it is opene
   store.getState().seeSession("s2")
 
   expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({ s1: true })
+})
+
+test("marking sessions read clears their done marks in one write and looks at each", () => {
+  const saved = new Map<string, string>([[UNSEEN_KEY, JSON.stringify(["s1", "s2", "s3"])]])
+  const storage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => void saved.set(key, value),
+    removeItem: (key: string) => void saved.delete(key),
+  }
+  const { store } = statusStore([], { storage })
+  const looked: string[] = []
+  store.setState({ markLooked: (id: string) => void looked.push(id) })
+
+  store.getState().seeSessions(["s1", "s3", "s4"])
+
+  expect(store.getState().unseenSessions).toEqual({ s2: true })
+  expect(JSON.parse(saved.get(UNSEEN_KEY)!)).toEqual(["s2"])
+  expect(looked).toEqual(["s1", "s3", "s4"])
 })
 
 test("a stored list of unseen sessions that is not one is read as empty", () => {

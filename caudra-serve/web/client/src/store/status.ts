@@ -70,6 +70,8 @@ export type Update = { kind: "version"; version: string } | { kind: "build"; bui
 export interface StatusState {
   unseenSessions: Record<string, true>
   seeSession: (id: string) => void
+  /** Clears the done mark of every session in `ids`, and tells the server the user looked at each. */
+  seeSessions: (ids: string[]) => void
   /** What each session open anywhere does, by session id. */
   statuses: Record<string, SessionStatus>
   /** The sessions that work, by when this page saw each start, the newest first. */
@@ -318,6 +320,15 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         const next = { ...get().unseenSessions }
         delete next[id]
         unseen(next)
+      },
+      seeSessions: (ids) => {
+        const marked = ids.filter((id) => Object.hasOwn(get().unseenSessions, id))
+        if (marked.length > 0) {
+          const next = { ...get().unseenSessions }
+          for (const id of marked) delete next[id]
+          unseen(next)
+        }
+        for (const id of ids) get().markLooked(id)
       },
       statuses: {},
       workingOrder: [],
