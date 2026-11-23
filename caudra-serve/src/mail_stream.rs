@@ -1,8 +1,8 @@
 //! What programs outside every session read of the hub's mail: the events
 //! in `mail_events`, through subscriptions the owner opens for subscribe
-//! tokens. `GET /api/mail/stream` sends a subscription's events after the
+//! tokens. `GET /mail/stream` sends a subscription's events after the
 //! acknowledgement stored for it, never after a `Last-Event-ID`, and
-//! `POST /api/mail/subscriptions/{id}/ack` moves that acknowledgement under
+//! `POST /mail/subscriptions/{id}/ack` moves that acknowledgement under
 //! the stream's generation. A new stream raises the generation, which ends
 //! the one before it.
 
@@ -40,8 +40,8 @@ use crate::link::now_ms;
 use crate::mail_ingress::{MailError, MailIngress, OUT_OF_SCOPE, service};
 use crate::routes::AppState;
 
-pub(crate) const STREAM_PATH: &str = "/api/mail/stream";
-pub(crate) const ACK_PATH: &str = "/api/mail/subscriptions/{id}/ack";
+pub(crate) const STREAM_PATH: &str = "/mail/stream";
+pub(crate) const ACK_PATH: &str = "/mail/subscriptions/{id}/ack";
 pub(crate) const SUBSCRIPTIONS_PATH: &str = "/api/mail/tokens/{id}/subscriptions";
 pub(crate) const SUBSCRIPTION_PATH: &str = "/api/mail/tokens/{id}/subscriptions/{subscription}";
 /// Events a stream sends past the acknowledged one before it waits for an ack.
@@ -323,7 +323,7 @@ async fn ack(
     Ok(Json(Acked { acked_seq }))
 }
 
-/// `GET /api/mail/stream?subscription=<id>`: a `subscribed` event, then the
+/// `GET /mail/stream?subscription=<id>`: a `subscribed` event, then the
 /// subscription's events after its stored acknowledgement, each under its
 /// sequence number as the event id. It ends with `superseded` once another
 /// stream takes the subscription, with `cursor_expired` once retention
@@ -704,7 +704,7 @@ mod tests {
         data: Value,
     }
 
-    /// One `GET /api/mail/stream`, read event by event.
+    /// One `GET /mail/stream`, read event by event.
     struct Stream {
         reply: HttpReply,
         read: String,

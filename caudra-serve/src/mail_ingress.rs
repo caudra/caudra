@@ -34,8 +34,8 @@ use crate::routes::AppState;
 
 const TEXT_LIMIT: usize = 32 * 1024;
 pub(crate) const BODY_LIMIT: usize = TEXT_LIMIT + 8 * 1024;
-const SEND_PATH: &str = "/api/mail/send";
-pub(crate) const PUBLISH_PATH: &str = "/api/mail/publish";
+pub(crate) const SEND_PATH: &str = "/mail/send";
+pub(crate) const PUBLISH_PATH: &str = "/mail/publish";
 const BEARER_PREFIX: &str = "Bearer ";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DIGEST_BYTES: usize = 32;
@@ -471,11 +471,12 @@ mod tests {
 
     use super::{
         BODY_LIMIT, DAILY_BYTES, DAILY_MESSAGES, INVALID_REQUEST, MISMATCH, OUT_OF_SCOPE,
-        RATE_LIMITED, STALE, TEXT_LIMIT, UNAUTHORIZED, now_ms,
+        PUBLISH_PATH, RATE_LIMITED, SEND_PATH, STALE, TEXT_LIMIT, UNAUTHORIZED, now_ms,
     };
     #[cfg(unix)]
     use super::{KEY_DIRECTORY, SIGNATURE_HEADER, SIGNATURE_PREFIX};
     use crate::instance::{read_record, record_path};
+    use crate::mail_stream::{ACK_PATH, STREAM_PATH};
     use crate::mail_tokens::{
         COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenPolicy,
     };
@@ -491,10 +492,9 @@ mod tests {
     const TEXT: &str = "build completed";
     const REQUEST: &str = "build-1";
     const SECOND: &str = "build-2";
-    const SEND_PATH: &str = "/api/mail/send";
-    const PUBLISH_PATH: &str = "/api/mail/publish";
     const TIMEOUT: Duration = Duration::from_secs(30);
     const FOREIGN: &str = "https://elsewhere.example";
+    const API_PREFIX: &str = "/api";
     #[cfg(unix)]
     const PRIVATE_TEXT: &str = "private-ingress-body-never-logged";
     #[cfg(unix)]
@@ -600,6 +600,21 @@ mod tests {
             });
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         }
+    }
+
+    #[test_case(Method::POST, SEND_PATH; "send")]
+    #[test_case(Method::POST, PUBLISH_PATH; "publish")]
+    #[test_case(Method::GET, STREAM_PATH; "stream")]
+    #[test_case(Method::POST, ACK_PATH; "ack")]
+    fn a_mail_token_route_is_never_under_api(method: Method, path: &str) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |_| {});
+        let reply = server.send(method, &format!("{API_PREFIX}{path}"), |request| {
+            request
+                .bearer_auth(token.secret.expose())
+                .json(&payload(true, TOPIC))
+        });
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     }
 
     #[cfg(unix)]

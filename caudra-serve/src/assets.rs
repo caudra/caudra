@@ -35,7 +35,7 @@ const HTTP3_OFFERED: &str = "on";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
-const SERVER_ROUTES: [&str; 3] = ["/api", "/auth", "/link"];
+const SERVER_ROUTES: [&str; 4] = ["/api", "/auth", "/link", "/mail"];
 const HASHED: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "no-cache";
 const READS: &str = "GET, HEAD";
@@ -394,6 +394,16 @@ mod tests {
                 .unwrap()
                 .trim_end_matches(GZIP_SUFFIX)
         )
+    }
+
+    #[test_case("/api/no-such-route", true ; "api")]
+    #[test_case("/auth", true ; "auth")]
+    #[test_case("/link/gather", true ; "link")]
+    #[test_case("/mail/send", true ; "mail")]
+    #[test_case("/mailbox", false ; "page_sharing_a_prefix")]
+    #[test_case("/sessions", false ; "page")]
+    fn a_server_route_is_never_the_page(path: &str, server_route: bool) {
+        assert_eq!(is_server_route(path), server_route);
     }
 
     #[test_case(None, false ; "missing")]

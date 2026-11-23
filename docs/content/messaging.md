@@ -437,10 +437,10 @@ caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 
 In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub has messaging on.
 
-The token reaches only the messaging names and topic patterns it lists. `POST /api/mail/send` sends to one name, and `POST /api/mail/publish` publishes on one topic:
+The token reaches only the messaging names and topic patterns it lists. `POST /mail/send` sends to one name, and `POST /mail/publish` publishes on one topic:
 
 ```sh
-curl http://localhost:22837/api/mail/send \
+curl http://localhost:22837/mail/send \
   -H "Authorization: Bearer $CAUDRA_MAIL_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "{\"alias\": \"@ci-watcher\", \"text\": \"Build 1042 failed\", \"request_id\": \"build-1042\", \"timestamp_ms\": $(date +%s000)}"
@@ -501,7 +501,7 @@ Each `--kind` narrows the subscription to those kinds. `--topic` patterns and `-
 Open the stream with the subscription's id:
 
 ```sh
-curl -N "http://localhost:22837/api/mail/stream?subscription=sub_01m74j70wseejvse8rx38arjz7" \
+curl -N "http://localhost:22837/mail/stream?subscription=sub_01m74j70wseejvse8rx38arjz7" \
   -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN"
 ```
 
@@ -510,7 +510,7 @@ The stream starts with a `subscribed` event that gives the `generation` and the 
 After it handles an event, the program acknowledges it and every event before it:
 
 ```sh
-curl http://localhost:22837/api/mail/subscriptions/sub_01m74j70wseejvse8rx38arjz7/ack \
+curl http://localhost:22837/mail/subscriptions/sub_01m74j70wseejvse8rx38arjz7/ack \
   -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"seq": 42, "generation": 3}'
