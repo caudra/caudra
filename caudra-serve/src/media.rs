@@ -383,7 +383,6 @@ fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
     let separator = if scope.contains('?') { '&' } else { '?' };
     let mut url = format!("{scope}{separator}ticket={ticket}");
     if let Some(instance) = instance {
-        url.push('&');
         form_urlencoded::Serializer::new(&mut url).append_pair(INSTANCE_FIELD, instance);
     }
     url
@@ -1322,10 +1321,12 @@ mod tests {
                 .url
         };
         assert!(url.starts_with(&scope));
-        assert!(url.ends_with(&format!("&{INSTANCE_FIELD}={ENCODED_INSTANCE}")));
         let query: Vec<_> =
             form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes()).collect();
         let ticket = &query.iter().find(|(key, _)| key == TICKET_FIELD).unwrap().1;
+        assert!(url.ends_with(&format!(
+            "{TICKET_FIELD}={ticket}&{INSTANCE_FIELD}={ENCODED_INSTANCE}"
+        )));
         assert_eq!(
             query
                 .iter()
