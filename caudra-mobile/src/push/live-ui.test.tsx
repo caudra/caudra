@@ -18,7 +18,7 @@ const SESSION = "0190abcd"
 const GENERATION = 1_795_000_000_100
 const VAPID_KEY = "vapid-key"
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useFocusEffect: () => undefined, useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
   push: {
     notificationsAllowed: () => true,

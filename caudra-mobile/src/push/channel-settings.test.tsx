@@ -18,7 +18,7 @@ const NTFY: PushChannel = { id: "io.heckel.ntfy", name: "ntfy", kind: "unifiedpu
 const SUNUP: PushChannel = { id: "org.unifiedpush.distributor.sunup", name: "Sunup", kind: "unifiedpush", saved: false }
 const SUBSCRIPTION = { endpoint: "https://push.example/up", p256dh: "key", auth: "secret" }
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useFocusEffect: () => undefined, useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
   push: {
     notificationsAllowed: () => true,

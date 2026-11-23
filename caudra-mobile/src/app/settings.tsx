@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { Linking, Platform, Share, Text, View } from "react-native"
 import Constants from "expo-constants"
-import { router, Stack } from "expo-router"
+import { router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
 import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
-import { ARCHIVED_ROUTE, DEVICES_ROUTE, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
+import { ARCHIVED_ROUTE, DEVICES_ROUTE, notificationCheckHref, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
 import { ChannelList } from "~/push/channel-list"
 import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
@@ -43,6 +43,7 @@ const TRY_AGAIN = "Try again"
 const PUSH_SERVICE = "Push service"
 const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open Android notification settings" })
 const SEND_TEST = "Send test notification"
+const CHECK_NOTIFICATIONS = "Check notifications"
 const NOT_SUPPORTED = "Push is not available on this platform yet."
 const LIVE_PROGRESS = "Live progress"
 const FOLLOW_TURNS = "Show progress of messages sent from this phone"
@@ -109,13 +110,15 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   const [error, setError] = useState<string | null>(null)
   const [menu, setMenu] = useState(false)
   const [policy, setPolicy] = useState(false)
+  const [focused, setFocused] = useState(0)
+  useFocusEffect(useCallback(() => setFocused((count) => count + 1), []))
 
   useEffect(() => {
     if (!SUPPORTED || busy || !reached) return
     let current = true
     void registration.lastAccepted().then((date) => { if (current) setLast(date) }, () => {})
     return () => { current = false }
-  }, [registration, busy, reached])
+  }, [registration, busy, reached, focused])
 
   async function sendTest() {
     setBusy(true)
@@ -164,7 +167,9 @@ function ServerSettings({ server }: { server: ServerRecord }) {
           <View className="flex-row"><Button testID={`push-retry-${server.id}`} icon={icons.refresh} label={TRY_AGAIN} disabled={busy} onPress={() => void enable(true)} /></View>
         )}
         {SUPPORTED && <View className="flex-row flex-wrap items-center gap-3">
-          <Button testID={`push-test-${server.id}`} icon={icons.sendTest} label={SEND_TEST} busy={busy} disabled={!allowed || !state.enabled} onPress={() => void sendTest()} />
+          {push
+            ? <Button testID={`push-check-${server.id}`} icon={icons.notifications} label={CHECK_NOTIFICATIONS} disabled={!state.enabled} onPress={() => router.push(notificationCheckHref(server.id))} />
+            : <Button testID={`push-test-${server.id}`} icon={icons.sendTest} label={SEND_TEST} busy={busy} disabled={!allowed || !state.enabled} onPress={() => void sendTest()} />}
           {last && <Text className="min-w-0 flex-1 text-sm text-muted-foreground">{`${LAST_ACCEPTED} ${new Date(last).toLocaleString()}`}</Text>}
         </View>}
         {error && <Notice tone="danger" text={error} />}

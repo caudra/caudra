@@ -72,6 +72,13 @@ interface PushModule extends NotificationEvents {
   /** Google only with Play services and a build that holds it, then each installed distributor. */
   channels(): PushChannel[]
   useChannel(id: string | null): void
+  /** Whether Android lets distributor `id` run unrestricted in the background; null for Google, which Play services runs. */
+  channelBackground(id: string): boolean | null
+  /** Opens Android's app info page of package `id`, where its battery use can be unrestricted. */
+  openAppInfo(id: string): void
+  /** Whether the user turned off the Sessions notification category. */
+  sessionsChannelBlocked(): boolean
+  openSessionsChannelSettings(): void
   registerInstance(vapid: string, instance: string): void
   unregisterInstance(instance: string): void
   subscriptionFor(instance: string): Subscription | null

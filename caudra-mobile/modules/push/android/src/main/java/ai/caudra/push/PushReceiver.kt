@@ -33,7 +33,7 @@ private const val OPENED = "opened"
 private const val OPENED_INSTANCE = "opened.instance"
 private const val UNREGISTERED = "unregistered"
 private const val ALLOWED = "allowed."
-private const val CHANNEL = "caudra.sessions"
+internal const val SESSIONS_CHANNEL = "caudra.sessions"
 private const val CHANNEL_NAME = "Sessions"
 private const val QUIET_CHANNEL = "caudra.quiet"
 private const val QUIET_CHANNEL_NAME = "Quiet session updates"
@@ -167,7 +167,7 @@ internal data class AlertChannel(val id: String, val name: String, val importanc
 /** A quiet alert, such as a routine finished turn, goes to a low-importance channel: no sound and no heads-up banner. */
 internal fun alertChannel(payload: JSONObject): AlertChannel =
   if (payload.optBoolean("quiet")) AlertChannel(QUIET_CHANNEL, QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW)
-  else AlertChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
+  else AlertChannel(SESSIONS_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
 
 internal data class AlertText(val title: String, val body: String)
 

@@ -1,9 +1,12 @@
 package ai.caudra.push
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.os.bundleOf
 import androidx.core.app.NotificationManagerCompat
@@ -53,6 +56,19 @@ class PushModule : Module() {
       if (id == null) UnifiedPush.removeDistributor(context) else UnifiedPush.saveDistributor(context, id)
     }
 
+    Function("channelBackground") { id: String ->
+      if (id == context.packageName) null else context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(id)
+    }
+    Function("openAppInfo") { id: String ->
+      open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", id, null)))
+    }
+    Function("sessionsChannelBlocked") {
+      NotificationManagerCompat.from(context).getNotificationChannel(SESSIONS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+    }
+    Function("openSessionsChannelSettings") {
+      open(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, SESSIONS_CHANNEL))
+    }
+
     Function("registerInstance") { vapid: String, instance: String ->
       PushStore(context).allow(instance, true)
       UnifiedPush.register(context, instance, REGISTRATION_NOTE, vapid)
@@ -97,6 +113,12 @@ class PushModule : Module() {
     }
     Function("promotionStatus") { promotionStatus(context) }
     Function("openPromotionSettings") { openPromotionSettings() }
+  }
+
+  private fun open(intent: Intent) {
+    val target = appContext.currentActivity ?: context
+    if (target == context) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    target.startActivity(intent)
   }
 
   /** Android's page for this app's live updates, else its notification settings. */
