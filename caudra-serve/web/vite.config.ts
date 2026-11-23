@@ -127,6 +127,7 @@ export default defineConfig({
       "/api": { target: server, ws: true },
       "/auth": { target: server },
       "/remote-media/": { target: server },
+      "/mail/": { target: server },
       "/f/": { target: server, ws: true },
     },
   },
