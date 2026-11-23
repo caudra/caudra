@@ -49,16 +49,27 @@ const KEEP_ALL_SESSIONS_TITLE: &str = "Remember for all sessions";
 const PARAGRAPH: &str = "\n\n";
 
 pub(crate) enum ReplyFormat {
-    Native,
-    Question { input: Value, via_permission: bool },
+    /// `secret` where the question is the `request_secret` card's lone masked field.
+    Native {
+        secret: bool,
+    },
+    Question {
+        input: Value,
+        via_permission: bool,
+    },
     Secret,
     Mcp,
 }
 
 impl ReplyFormat {
+    /// Whether the user is asked for a secret rather than an answer.
+    pub(crate) fn asks_secret(&self) -> bool {
+        matches!(self, Self::Secret | Self::Native { secret: true })
+    }
+
     pub(crate) fn decode(&self, result: &Value) -> String {
         match self {
-            Self::Native => match result.get("reply") {
+            Self::Native { .. } => match result.get("reply") {
                 Some(Value::String(reply)) => reply.clone(),
                 Some(reply) => reply.to_string(),
                 None => QUESTION_DISMISSED_REPLY.to_owned(),
@@ -538,7 +549,7 @@ mod tests {
     #[test_case(serde_json::json!({"value": SECRET}), serde_json::json!({"value": SECRET}).to_string(); "secret_reply")]
     fn native_replies_preserve_the_brokers_payload(reply: Value, expected: String) {
         assert_eq!(
-            ReplyFormat::Native.decode(&serde_json::json!({"reply": reply})),
+            ReplyFormat::Native { secret: false }.decode(&serde_json::json!({"reply": reply})),
             expected
         );
     }

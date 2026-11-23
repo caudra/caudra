@@ -79,6 +79,9 @@ fn sequence(state: PaneState) -> String {
             ("blocked", ":kind=auth", "Authentication required")
         }
         PaneState::Blocked(Some(BlockKind::Plan)) => ("blocked", ":kind=question", "Plan ready"),
+        PaneState::Blocked(Some(BlockKind::Secret)) => {
+            ("blocked", ":kind=question", "Waiting for a secret")
+        }
         PaneState::Done => ("done", "", "Task complete"),
         PaneState::Error => ("error", "", "Task failed"),
     };
@@ -101,6 +104,7 @@ mod tests {
     #[test_case(PaneState::Blocked(Some(BlockKind::Question)), "\x1b]7501;state=blocked:kind=question:app=caudra:msg=V2FpdGluZyBmb3IgYW4gYW5zd2Vy\x1b\\" ; "question")]
     #[test_case(PaneState::Blocked(Some(BlockKind::Auth)), "\x1b]7501;state=blocked:kind=auth:app=caudra:msg=QXV0aGVudGljYXRpb24gcmVxdWlyZWQ=\x1b\\" ; "auth")]
     #[test_case(PaneState::Blocked(Some(BlockKind::Plan)), "\x1b]7501;state=blocked:kind=question:app=caudra:msg=UGxhbiByZWFkeQ==\x1b\\" ; "plan")]
+    #[test_case(PaneState::Blocked(Some(BlockKind::Secret)), "\x1b]7501;state=blocked:kind=question:app=caudra:msg=V2FpdGluZyBmb3IgYSBzZWNyZXQ=\x1b\\" ; "secret")]
     #[test_case(PaneState::Done, "\x1b]7501;state=done:app=caudra:msg=VGFzayBjb21wbGV0ZQ==\x1b\\" ; "done")]
     #[test_case(PaneState::Error, "\x1b]7501;state=error:app=caudra:msg=VGFzayBmYWlsZWQ=\x1b\\" ; "error")]
     fn each_state_has_fixed_generic_text(state: PaneState, expected: &str) {

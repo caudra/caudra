@@ -786,3 +786,27 @@ fn pane_status_question_form_requires_a_decision(status: Status) {
         }
     );
 }
+
+#[test]
+fn pane_status_secret_form_waits_for_a_secret() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.question_form.open(
+        vec![AskedQuestion {
+            question: QUESTION_TEXT.into(),
+            header: QUESTION_HEADER.into(),
+            answer: AnswerKind::Secret {
+                name: QUESTION_HEADER.into(),
+                placeholder: None,
+                replaces: false,
+            },
+            ..Default::default()
+        }],
+        None,
+    );
+
+    let status = app.pane_status();
+
+    assert_eq!(status.state, PaneState::Blocked(Some(BlockKind::Secret)));
+    assert_eq!(status.label.as_deref(), Some(SECRET_BLOCKER));
+}
