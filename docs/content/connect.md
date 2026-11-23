@@ -145,6 +145,27 @@ The `/link` modal in a TUI shows the network each hub's link crosses: **LAN**, *
 
 `url` in `link/hubs.json` records the address that worked last. The node dials it only while `addresses` lists it, so editing `url` by hand no longer moves a node to another address. A node paired before this version has only the address it paired at, until it links once.
 
+## Direct connections
+
+A node away from the server's networks can link to the server over the internet without the relay. This is off by default, because it tells the server's public IP address to every node and device paired with it. Turn it on in the global `caudra.toml` and restart `caudra serve`:
+
+```toml
+[connect]
+direct = true
+```
+
+The server then takes QUIC connections from clients on the UDP socket that carries its tunnel. The relay tells the server the public address and port it saw that socket arrive from. The server offers that address and each global IPv6 address of its network interfaces, at the same port. It offers no addresses while the tunnel runs over a WebSocket or through a proxy, because then it has no UDP socket that the internet reaches.
+
+The server sends its addresses to each linked node over the link, and only to a node whose version understands them. A node keeps them in memory and never writes them to `link/hubs.json`. While it is linked through the relay, it tries them over QUIC in its background check, after the direct and Tailscale addresses, as [Address fallback](#address-fallback) describes. It skips them when a proxy would carry the connect address. The node dials under the connect address's name, and the Noise handshake proves the server's key, as it does through the relay. A link that moves shows as **Direct** in `/link` and **Nodes**.
+
+A direct connection gets the same checks as one through the relay. The server closes a connection whose TLS server name lacks the current secret label, refuses a request for another host, and counts failed [sign-ins](#sign-ins-from-the-internet) against the address the connection came from. It asks a client it has not heard from before to prove its address, and takes at most 8 direct connections from one address at once. Turning connect off, forgetting the device, a suspension, and a revocation close the socket and every direct connection on it.
+
+Most home routers and firewalls drop QUIC that the server did not start, so a direct connection often fails and the node stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port works best.
+
+Signed-in devices also get the addresses from `GET /api/addresses`, in a `direct` list beside the host name to dial them under. Browsers never use them, and the mobile app does not dial them yet.
+
+`caudra connect status` shows whether direct connections are on and at which addresses, and how many linked nodes and devices reach the server directly or through the relay. **Details** on the caudra connect card in **Devices** shows the same under **Direct connections**. **Devices** and **Nodes** show a direct connection as `Direct · IPv6` or `Direct · Public address`.
+
 ## What the relay sees
 
 The relay sees:
@@ -267,7 +288,7 @@ A browser that speaks HTTP/2 uses one connection to a server for its pages, requ
 
 The server compresses the web UI and large API responses, so the bandwidth limit goes further.
 
-All traffic passes through the relay. Peer-to-peer connections that skip it are not available yet.
+Traffic between a linked node and the server skips these limits once it takes a [direct connection](#direct-connections). Browser traffic always passes through the relay.
 
 ## Run your own relay
 
