@@ -60,7 +60,7 @@ import {
 } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
-import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../client/src/orchestration/model"
+import { BACK_TO_TASKS, BACKGROUND, BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT } from "../client/src/orchestration/model"
 import { startSession } from "./actions"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
@@ -149,10 +149,9 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       .getByRole("button", { name: "Tasks", exact: true })
       .click()
     const panel = page.getByTestId("orchestration-panel")
-    const task = panel
-      .getByRole("list", { name: "Task lineage" })
-      .getByRole("button", { name: new RegExp(ORCHESTRATION_LABEL) })
-    await expect(task).toContainText("running")
+    const lineage = panel.getByRole("list", { name: "Task lineage" })
+    const task = lineage.getByRole("button", { name: new RegExp(ORCHESTRATION_LABEL) })
+    await expect(lineage.getByRole("listitem").filter({ has: page.getByRole("button", { name: new RegExp(ORCHESTRATION_LABEL) }) })).toContainText("running")
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-list.png`),
       animations: "disabled"
@@ -165,6 +164,14 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await expect(transcript.getByText(ORCHESTRATION_LATEST, { exact: true })).toBeInViewport()
     if (desktop) await expect(panel.getByTestId("task-detail")).toBeVisible()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-tail.png`), animations: "disabled" })
+    if (desktop) {
+      await panel.getByRole("button", { name: BACK_TO_TASKS, exact: true }).click()
+      await expect(task).toBeFocused()
+      await expect(panel.locator('[aria-current="true"]')).toContainText(ORCHESTRATION_LABEL)
+      await expect(conversation).toBeVisible()
+      await task.click()
+      await expect(page).toHaveURL(selectedUrl)
+    }
     const input = conversation.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
     await input.fill(ORCHESTRATION_GUIDE)
     await page.screenshot({
@@ -436,10 +443,9 @@ test("a running child moves to the background from its card, and its card and th
       .getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
       .getByRole("button", { name: "Tasks", exact: true })
       .click()
-    const task = page.getByTestId("orchestration-panel")
-      .getByRole("list", { name: "Task lineage" })
-      .getByRole("button", { name: new RegExp(BACKGROUND_CHILD_LABEL) })
-    await expect(task).toContainText(IN_BACKGROUND_FACT)
+    const lineage = page.getByTestId("orchestration-panel").getByRole("list", { name: "Task lineage" })
+    const task = lineage.getByRole("listitem").filter({ has: page.getByRole("button", { name: new RegExp(BACKGROUND_CHILD_LABEL) }) })
+    await expect(task).toContainText(BACKGROUND)
     await shoot(page, info, BACKGROUND_SHOTS, "03-tasks-in-background")
     if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
 
