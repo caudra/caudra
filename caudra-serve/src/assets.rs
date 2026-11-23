@@ -341,8 +341,8 @@ mod tests {
     use super::{
         BUILD_PLACEHOLDER, ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML,
         HTTP3_OFFERED, HTTP3_PLACEHOLDER, INDEX, INDEX_PAGE, INFLATIONS, JAVASCRIPT,
-        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset, page,
-        page_policy, serve, web_ui_build,
+        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset,
+        is_server_route, page, page_policy, serve, web_ui_build,
     };
     use crate::connect::OffersHttp3;
     use crate::stamp::STAMP_FILE;
