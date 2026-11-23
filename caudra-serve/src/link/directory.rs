@@ -4,7 +4,7 @@
 //! remote node. The hub lists the sessions its own host shows, which leaves private ones out,
 //! and those any linked process announced, while that process stays linked and its remote
 //! control is not paused. It never lists a session under a private lease, or one the asking
-//! process holds.
+//! process holds, or a session of a node the hub does not grant the `sessions` scope.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -23,6 +23,7 @@ use serde::Deserialize;
 
 use super::registry::node_id;
 use super::{LinkHub, blocking};
+use crate::access::{Action, Requester, Resource, Target, authorize};
 
 const NO_DIRECTORY: &str = "the hub ended the channel before it sent what it lists";
 
@@ -124,6 +125,13 @@ impl LinkHub {
         }
         let mut announced_by_node = Vec::new();
         for (id, node) in self.linked().iter() {
+            let target = Target {
+                id,
+                scopes: &node.scopes,
+            };
+            if authorize(Requester::Local, target, Resource::Native, Action::Read).is_err() {
+                continue;
+            }
             let sessions: Vec<_> = node
                 .sessions
                 .iter()

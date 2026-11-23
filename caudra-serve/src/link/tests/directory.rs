@@ -2,8 +2,9 @@
 //! session. A process of a paired node is refused. One sharing the hub's state hears the hub's
 //! own sessions and those every linked process announced, by node. It never hears one a private
 //! lease in the hub's state hides, one a process holds while paused or after its link ended, or
-//! one it holds itself.
+//! one it holds itself, or one of a node the hub does not grant the `sessions` scope.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use caudra_agent::native::{
@@ -21,6 +22,7 @@ use tokio::time;
 use super::native::Echo;
 use super::relay::Process;
 use super::{POLL, WAIT, link_hub};
+use crate::access::Scope;
 use crate::link::LinkHub;
 use crate::link::channels::{NodeSession, SessionSource};
 use crate::link::directory::read_directory;
@@ -254,6 +256,24 @@ async fn a_session_is_left_out(unlisted: Unlisted) {
         other.lose();
         offline(&hub, &other.key, held).await;
     }
+
+    let directory = listed(&asker).await.unwrap();
+
+    assert_eq!(directory.nodes, [own_node(&hub, shown)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_the_hub_does_not_grant_sessions_is_left_out() {
+    let shown = SessionId::generate();
+    let (hub, state) = hub_showing(&[shown]);
+    let first = holder(&hub, false).await;
+    hub.change(&first.key, None, Some(BTreeSet::from([Scope::Mail])))
+        .await
+        .unwrap();
+    let relinked = first.relinked(&hub, Policy::default()).await;
+    share_policy(&relinked, false);
+    relinked.announce(&hub, SessionId::generate()).await;
+    let asker = Process::sharing(&hub, &state).await;
 
     let directory = listed(&asker).await.unwrap();
 
