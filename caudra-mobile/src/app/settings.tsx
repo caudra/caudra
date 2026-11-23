@@ -9,6 +9,7 @@ import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
 import { ARCHIVED_ROUTE, DEVICES_ROUTE, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
+import { ChannelList } from "~/push/channel-list"
 import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
@@ -39,9 +40,7 @@ const NOTIFICATIONS = "Notifications"
 const PAIRED_SERVERS = "Paired servers"
 const NO_SERVERS = "No paired servers"
 const TRY_AGAIN = "Try again"
-const CHANGE_SERVICE = "Change push service"
-const NO_SERVICE = "No push service selected"
-const BUILT_IN_SERVICE = " (built-in FCM)"
+const PUSH_SERVICE = "Push service"
 const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open Android notification settings" })
 const SEND_TEST = "Send test notification"
 const NOT_SUPPORTED = "Push is not available on this platform yet."
@@ -96,10 +95,6 @@ const PLACES = [
   { testID: "settings-archived", title: ARCHIVED_SESSIONS, icon: icons.archive, route: ARCHIVED_ROUTE },
   { testID: DEVICES_ID, title: DEVICES, icon: icons.devices, route: DEVICES_ROUTE },
 ] as const
-
-function serviceText(name: string, embedded: boolean): string {
-  return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
-}
 
 function ServerSettings({ server }: { server: ServerRecord }) {
   const { signOut, connectionFor, active } = useServers()
@@ -279,18 +274,18 @@ function ExportDiagnostics() {
 export default function SettingsScreen() {
   const { registry } = useServers()
   const manager = usePush()
-  const { allowed, service } = useStore(manager.device)
+  const { allowed, channels } = useStore(manager.device)
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
   const sameServers = useMemo(() => sameServerGroups(servers, registry.storageFor), [servers, registry])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  async function changeService() {
+  async function changeChannel(id: string) {
     setBusy(true)
     setError(null)
     try {
-      await manager.changeService()
+      await manager.changeChannel(id)
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -305,10 +300,8 @@ export default function SettingsScreen() {
         { key: "notifications", title: NOTIFICATIONS, icon: icons.notifications, body: <>
           {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}
           {push && <>
-            <Text className="text-muted-foreground">{service ? serviceText(service.name, service.embedded) : NO_SERVICE}</Text>
-            <View className="flex-row">
-              <Button testID="push-change-service" icon={icons.notifications} label={CHANGE_SERVICE} busy={busy} onPress={() => void changeService()} />
-            </View>
+            <Text className="text-foreground">{PUSH_SERVICE}</Text>
+            <ChannelList channels={channels} disabled={busy} onChoose={(id) => void changeChannel(id)} />
           </>}
           {SUPPORTED && <>
             {!allowed && <View className="flex-row">

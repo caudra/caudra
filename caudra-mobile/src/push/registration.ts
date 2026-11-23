@@ -32,7 +32,7 @@ const INVALID_KEY = "The server returned no push key."
 const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
 /** How a request that timed out or was cancelled fails. */
 const TRANSPORT_ABORTS: ReadonlySet<string> = new Set(["TimeoutError", "AbortError"])
-const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
+export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
 /** How long the push service gets to answer a registration before it is asked again, doubling each time. */
 export const ANSWER_WAIT_MS = 10_000
 export const REGISTRATION_RETRIES = 3
@@ -253,6 +253,11 @@ export function createRegistration(deps: RegistrationDeps) {
       status("off")
       deps.unregister()
       return enqueue(removeSubscription)
+    },
+    /** The phone offers no push channel: no distributor installed, and no Google push. */
+    noChannel() {
+      ++epoch
+      status("error", DISTRIBUTOR_REQUIRED, known("no-distributor"))
     },
     failed(reason: string) {
       if (!state.getState().enabled) return

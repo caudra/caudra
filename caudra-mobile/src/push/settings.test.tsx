@@ -89,7 +89,7 @@ beforeEach(() => {
 
 test("iOS settings have no push service to choose, and link to iOS Settings while notifications are blocked", async () => {
   await renderSettings()
-  expect(screen.queryByTestId("push-change-service")).toBeNull()
+  expect(screen.queryByTestId("push-no-channel")).toBeNull()
   expect(screen.getByTestId("push-open-settings")).toHaveTextContent(OPEN_SETTINGS)
   expect(screen.getByTestId(`push-enabled-${SERVER}`)).toBeEnabled()
 })

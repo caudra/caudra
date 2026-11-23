@@ -1,10 +1,13 @@
 import { requireOptionalNativeModule, type EventSubscription } from "expo-modules-core"
 
-export interface Distributor {
+/** `google` is the FCM distributor built into this app; `unifiedpush` is a distributor app installed on the phone. */
+export type PushChannelKind = "google" | "unifiedpush"
+
+/** A push service the phone can deliver through now. */
+export interface PushChannel {
   id: string
   name: string
-  /** The FCM distributor built into this app, used when no other is installed. */
-  embedded: boolean
+  kind: PushChannelKind
   saved: boolean
 }
 
@@ -65,14 +68,13 @@ interface NotificationEvents {
 
 interface PushModule extends NotificationEvents {
   bindAnswers(instance: string, binding: string | null): void
-  distributors(): Distributor[]
-  useDistributor(id: string | null): void
-  useCurrentOrDefaultDistributor(): Promise<string | null>
+  /** Google only with Play services and a build that holds it, then each installed distributor. */
+  channels(): PushChannel[]
+  useChannel(id: string | null): void
   registerInstance(vapid: string, instance: string): void
   unregisterInstance(instance: string): void
   subscriptionFor(instance: string): Subscription | null
   takeUnregistered(): string[]
-  pickDistributor(): Promise<string | null>
   notificationsAllowed(): boolean
   /** Lets live pushes of follow `gen` (or a newer one) show a card. */
   armFollow(instance: string, node: string, session: string, gen: number): void

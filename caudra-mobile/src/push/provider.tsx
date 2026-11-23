@@ -11,11 +11,13 @@ import { pushTarget } from "@/push/route"
 import type { AppStore } from "@/store"
 import { HOME_ROUTE, pushHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
+import { ChannelList } from "~/push/channel-list"
+import { ASK, defaultChannel, subscriptionKind } from "~/push/channels"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
 import type { Registry } from "~/servers/registry"
 import { Button } from "~/ui/button"
-import { applePush, push, type Distributor, type LiveSettings, type OpenedNotification, type PromotionStatus } from "../../modules/push"
+import { applePush, push, type LiveSettings, type OpenedNotification, type PromotionStatus, type PushChannel } from "../../modules/push"
 
 const NOTIFICATION_PERMISSION_API = 33
 /** The live payload schema the Android card renders. */
@@ -34,21 +36,30 @@ const ONLINE = "online"
 const PAGES = [HOME_ROUTE, SETTINGS_ROUTE] as const
 const CONTINUE = "Continue"
 const NOT_NOW = "Not now"
+const CHOOSE_TITLE = "Choose a push service"
+const CHOOSE_BODY = "More than one push service is installed. Caudra delivers notifications through the one you choose. Settings can change it later."
 
 /** The module that reports tapped notifications on this platform. */
 const notifications = push ?? applePush
 
-/** What the phone lets push do: post notifications, and on Android through which push service. */
+/** What the phone lets push do: post notifications, and on Android through which push channel. */
 interface PushDevice {
   allowed: boolean
-  service: Distributor | null
+  channels: PushChannel[]
+  /** The saved channel, while the phone still offers it. */
+  channel: PushChannel | null
   promotion: PromotionStatus
 }
 
+/** Whether push can register: `no-channel` when the phone offers no push service at all. */
+type Readiness = "ready" | "blocked" | "no-channel"
+
 function readDevice(): PushDevice {
+  const channels = push?.channels() ?? []
   return {
     allowed: !!push?.notificationsAllowed(),
-    service: push?.distributors().find((item) => item.saved) ?? null,
+    channels,
+    channel: channels.find((item) => item.saved) ?? null,
     promotion: push?.promotionStatus() ?? "unsupported",
   }
 }
@@ -60,7 +71,7 @@ function platformDeps(id: string): Omit<RegistrationDeps, "storage" | "request">
     register: (key) => push?.registerInstance(key, id),
     unregister: () => push?.unregisterInstance(id),
     subscription: () => push?.subscriptionFor(id) ?? null,
-    kind: () => readDevice().service?.embedded ? "fcm" : "unifiedpush",
+    kind: () => subscriptionKind(readDevice().channel),
     live: LIVE_SCHEMA,
   }
 }
@@ -70,7 +81,10 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
   const lives = new Map<string, Live>()
   const device = createStore<PushDevice>(readDevice)
   const liveSettings = createStore<LiveSettings>(() => push?.liveSettings() ?? NO_LIVE_SETTINGS)
-  let distributor: Promise<string | null> | null = null
+  let choosing: Promise<Readiness> | null = null
+  /** The channels the user picks among, while the app asks. */
+  const asking = createStore<PushChannel[] | null>(() => null)
+  let answer: ((id: string | null) => void) | null = null
   if (applePush) readAgain()
 
   function request(id: string): Send {
@@ -109,22 +123,46 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     else void applePush.notificationsAllowed().then((allowed) => device.setState({ allowed }), (error: unknown) => console.warn("Caudra could not read the notification permission", error))
   }
 
-  async function prepare(ask: boolean) {
+  function askChannel(channels: PushChannel[]): Promise<string | null> {
+    answer?.(null)
+    asking.setState(channels, true)
+    return new Promise((resolve) => {
+      answer = (id) => {
+        answer = null
+        asking.setState(null, true)
+        resolve(id)
+      }
+    })
+  }
+
+  /** Saves the default channel, asking when several distributors are installed and none is saved. */
+  async function chooseChannel(): Promise<Readiness> {
+    if (!push) return "no-channel"
+    const channels = push.channels()
+    const choice = defaultChannel(channels)
+    if (choice === null) return "no-channel"
+    const id = choice === ASK ? await askChannel(channels) : choice.id
+    if (id === null) return "blocked"
+    if (!channels.find((channel) => channel.id === id)?.saved) push.useChannel(id)
+    return "ready"
+  }
+
+  async function prepare(ask: boolean): Promise<Readiness> {
     if (applePush) {
       try {
-        return await (ask ? applePush.requestPermission() : applePush.notificationsAllowed())
+        return await (ask ? applePush.requestPermission() : applePush.notificationsAllowed()) ? "ready" : "blocked"
       } finally {
         readAgain()
       }
     }
-    if (!push) return false
+    if (!push) return "blocked"
     if (ask && Platform.OS === "android" && Number(Platform.Version) >= NOTIFICATION_PERMISSION_API) {
       await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS)
     }
     try {
-      if (!push.notificationsAllowed()) return false
-      distributor ??= push.useCurrentOrDefaultDistributor().finally(() => { distributor = null })
-      return (await distributor) !== null
+      if (!push.notificationsAllowed()) return "blocked"
+      choosing ??= chooseChannel().finally(() => { choosing = null })
+      return await choosing
     } finally {
       readAgain()
     }
@@ -132,6 +170,11 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
 
   return {
     device,
+    asking,
+    /** Answers the channel question: the chosen id, or null for none. */
+    answerChannel(id: string | null) {
+      answer?.(id)
+    },
     readAgain,
     registration,
     live,
@@ -172,17 +215,21 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
       }
     },
     async enable(id: string, enabled: boolean) {
-      const permitted = enabled && await prepare(true).catch((error: unknown) => {
+      const readiness: Readiness = enabled ? await prepare(true).catch((error: unknown) => {
         console.warn("Caudra could not ask for notifications", error)
-        return false
-      })
-      await registration(id).setEnabled(enabled, permitted)
+        return "blocked" as const
+      }) : "blocked"
+      const item = registration(id)
+      await item.setEnabled(enabled, readiness === "ready")
+      if (enabled && readiness === "no-channel") item.noChannel()
       await registry.flush()
     },
     async start(id: string) {
       const item = registration(id)
       try {
-        if (!item.state.getState().enabled || await prepare(false)) await item.start()
+        const readiness = item.state.getState().enabled ? await prepare(false) : "ready"
+        if (readiness === "ready") await item.start()
+        else if (readiness === "no-channel") item.noChannel()
         else item.permissionDenied()
       } catch (error) {
         item.failed(errorMessage(error))
@@ -193,12 +240,12 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
       registrations.delete(id)
       lives.delete(id)
     },
-    async changeService() {
-      const selected = await push?.pickDistributor()
-      if (!push || !selected) return
+    /** Moves every enabled server's subscription to channel `id`. */
+    async changeChannel(id: string) {
+      if (!push || device.getState().channel?.id === id) return
       const enabled = registry.state.getState().servers.map(({ id }) => registration(id)).filter((item) => item.state.getState().enabled)
       await Promise.all(enabled.map((item) => item.resetDistributor()))
-      push.useDistributor(selected)
+      push.useChannel(id)
       readAgain()
       await Promise.all(enabled.map((item) => item.start()))
     },
@@ -223,6 +270,7 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
   const [explain, setExplain] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const initialized = useRef(new Set<string>())
+  const asking = useStore(manager.asking)
 
   useEffect(() => {
     if (!notifications) return
@@ -303,6 +351,16 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
             <Text className="text-muted-foreground">{servers.filter(({ id }) => explain.includes(id)).map(({ name }) => name).join(", ")}</Text>
             <Button testID="push-explainer-enable" tone="primary" label={CONTINUE} busy={busy} onPress={() => void answer(true)} />
             <Button testID="push-explainer-later" tone="ghost" label={NOT_NOW} disabled={busy} onPress={() => void answer(false)} />
+          </View>
+        </View>
+      </Modal>
+      <Modal visible={asking !== null} transparent animationType="fade" onRequestClose={() => manager.answerChannel(null)}>
+        <View className="flex-1 justify-center bg-background/80 p-6">
+          <View testID="push-channel-picker" className="gap-4 rounded-xl border border-border bg-background p-6">
+            <Text className="text-xl font-semibold text-foreground">{CHOOSE_TITLE}</Text>
+            <Text className="text-foreground">{CHOOSE_BODY}</Text>
+            <ChannelList channels={asking ?? []} onChoose={(id) => manager.answerChannel(id)} />
+            <Button testID="push-channel-later" tone="ghost" label={NOT_NOW} onPress={() => manager.answerChannel(null)} />
           </View>
         </View>
       </Modal>
