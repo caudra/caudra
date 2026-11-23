@@ -445,13 +445,28 @@ test("a module that cannot start opens a nearby socket as a WebSocket at the rou
   expect(nearby(HOST, NEARBY)).toBe(false)
 })
 
-test("leaving a nearby route unpins its host once, and a network change forgets the route", () => {
+test.each<[string, (sockets: ReturnType<typeof transport>) => void]>([
+  ["a pin the module made after it moved, before it said so", ({ quic }) => quic.moved()],
+  ["a pin made again after the network change", ({ quic, nearby }) => {
+    quic.moved()
+    nearby(HOST, NEARBY)
+  }],
+])("leaving a nearby route unpins %s", (_, between) => {
+  const sockets = transport()
+  sockets.nearby(HOST, NEARBY)
+  between(sockets)
+
+  expect(sockets.nearby(HOST, null)).toBe(false)
+  expect(sockets.quic.calls.pinned.at(-1)).toEqual([HOST, HTTPS_PORT, []])
+})
+
+test("leaving a nearby route unpins its host each time, and a network change forgets the route", () => {
   const { quic, web, nearby, open } = transport()
   nearby(HOST, NEARBY)
 
   expect(nearby(HOST, null)).toBe(false)
   expect(nearby(HOST, null)).toBe(false)
-  expect(quic.calls.pinned).toEqual([[HOST, HTTPS_PORT, [NEARBY.address]], [HOST, HTTPS_PORT, []]])
+  expect(quic.calls.pinned).toEqual([[HOST, HTTPS_PORT, [NEARBY.address]], [HOST, HTTPS_PORT, []], [HOST, HTTPS_PORT, []]])
 
   nearby(HOST, NEARBY)
   quic.moved()

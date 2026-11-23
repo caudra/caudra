@@ -800,6 +800,33 @@ async fn a_network_change_opens_later_sockets_through_the_relay_again() {
     assert_eq!(next(&mut later_heard).await, opened_with(PROTOCOL));
 }
 
+/// The app unpins a host whenever it leaves a nearby route, even one a
+/// network change already forgot. An unpin with nothing pinned keeps the
+/// connection the host's sockets share, and one after a pin dials later
+/// sockets anew through the relay.
+#[test_case(false, 1 ; "nothing_pinned_keeps_the_shared_connection")]
+#[test_case(true, 2 ; "a_pin_gives_way_to_a_new_connection_through_the_relay")]
+#[tokio::test]
+async fn unpinning_a_host_dials_anew_only_after_a_pin(pinned: bool, connections: usize) {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    if pinned {
+        let candidate = server.endpoint.local_addr().unwrap();
+        dialer.pin(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    }
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert!(matches!(
+        next(&mut first_heard).await,
+        Some(SocketEvent::Opened { direct, .. }) if direct == pinned
+    ));
+
+    dialer.pin(SERVER_NAME, SECURE_PORT, Vec::new());
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut second_heard).await, opened_with(PROTOCOL));
+    assert_eq!(server.connections(), connections);
+}
+
 /// A candidate that never answers within the direct time leaves the socket
 /// to open through the relay.
 #[tokio::test]
