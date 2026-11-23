@@ -3,7 +3,9 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { SECTION_BREAK } from "@/chat/copy-markdown"
+import { CodeBlock } from "#web/chat/code-block"
 import { Markdown } from "#web/chat/markdown"
+import { Text } from "#web/chat/tools/bodies/kit"
 import { copyAsMarkdown, MESSAGE_LIST, selectionMarkdown, THOUGHT_TITLE } from "#web/chat/selection-markdown"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -13,6 +15,8 @@ const PROMPT = "Run **it**"
 const REPLY = "Done, see `out.txt`."
 const COMMAND = "ls -la"
 const THOUGHT = "Checking the plan"
+const SCRIPT = "cd web\nbun run typecheck"
+const OUTPUT = "first\nsecond\nthird"
 
 let root: Root | null = null
 
@@ -147,5 +151,18 @@ describe("copying several rows", () => {
     expect(event.defaultPrevented).toBe(true)
     expect(data.getData("text/plain")).toBe(`## User\n\n${PROMPT}${SECTION_BREAK}## Assistant\n\n${REPLY}`)
     expect(data.getData("text/html")).toMatch(/<strong[^>]*>it<\/strong>/)
+  })
+})
+
+describe("copying numbered lines", () => {
+  test("a command and its output copy without their line numbers", async () => {
+    const list = await mount(
+      <Row kind="tool" index={0}>
+        <section className="tool" data-tool="shell" data-status="succeeded" data-open="true">
+          <div className="tool-body"><CodeBlock text={SCRIPT} language="shellscript" numbered /><Text text={`${OUTPUT}\n`} numbered /></div>
+        </section>
+      </Row>
+    )
+    expect(selectionMarkdown(whole(list), list)).toBe(`\`\`\`shellscript\n${SCRIPT}\n\`\`\`\n\n\`\`\`text\n${OUTPUT}\n\`\`\``)
   })
 })

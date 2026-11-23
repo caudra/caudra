@@ -213,7 +213,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
         </TaskLink>
       </ChildSummary>
       <Details title={CHILD_DETAILS}>
-        {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
+        {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} numbered />}
         {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
         <Facts
           facts={[
