@@ -13,8 +13,9 @@ import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
 import { StatusPill, stateTone, type PillTone } from "#web/components/surfaces/status-pill"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { Guide } from "#web/orchestration/guide"
-import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestration/model"
+import { GUIDE_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestration/model"
 import { pastRunOf, taskOfKey } from "@/orchestration/target"
+import { useTaskList } from "@/orchestration/use-task-list"
 import { ActivityTrigger } from "#web/status/activity-chips"
 import { PrefillMeter } from "#web/status/prefill"
 import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
@@ -211,21 +212,8 @@ function useTodosReadBack(sessionId: string, subagentId: string) {
  * row of it, as for a task in the background or a past run, read again each
  * time the session's tasks change. */
 function useListedTask(sessionId: string, key: string, needed: boolean): Task | undefined {
-  const listTasks = useApp((state) => state.listTasks)
-  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
-  const lists = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
-  const [task, setTask] = useState<Task>()
-  useEffect(() => {
-    if (!needed || !lists) return
-    let current = true
-    listTasks(sessionId)
-      .then((list) => current && setTask(taskOfKey(list.tasks, key)))
-      .catch(() => undefined)
-    return () => {
-      current = false
-    }
-  }, [listTasks, sessionId, key, needed, lists, revision])
-  return needed ? task : undefined
+  const { list } = useTaskList(sessionId, needed)
+  return needed && list !== null ? taskOfKey(list.tasks, key) : undefined
 }
 
 function standingTone(standing: Standing): PillTone {

@@ -50,9 +50,9 @@ import {
 } from "@/orchestration/model"
 import { AskAboutTask } from "#web/controls/task-controls"
 import { offered, TASK_MENU, useTaskActions } from "./task-actions"
-import { useRemote } from "./use-remote"
 import { RemoteCommissions } from "#web/watch/remote-commissions"
 import { conversationOf, pastRunOf } from "@/orchestration/target"
+import { useTaskList } from "@/orchestration/use-task-list"
 
 const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
@@ -372,13 +372,10 @@ function TaskDetail({
 
 function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const { search, setPanel } = usePanel()
-  const listTasks = useApp((state) => state.listTasks)
-  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
   const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
   const readiness = useApp((state) => state.sessions[sessionId]?.readiness)
   const features = useApp((state) => sessionFeatures(state, sessionId))
-  const load = useCallback(() => listTasks(sessionId), [listTasks, sessionId])
-  const { data, error, refresh } = useRemote(load, revision)
+  const { list: data, error, refresh } = useTaskList(sessionId)
   const [shown, setShown] = useState(PAGE_ENTRIES)
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(() => new Set())
   const tasks = useMemo(

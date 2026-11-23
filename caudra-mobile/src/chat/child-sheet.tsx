@@ -51,6 +51,7 @@ import {
   type Task,
 } from "@/orchestration/model"
 import { pastRunOf } from "@/orchestration/target"
+import { useTaskList } from "@/orchestration/use-task-list"
 import { chatOpenFor, controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle } from "~/asks/controls"
 import { ChildFacts, ChildStrip, StandingPill } from "~/chat/child-details"
@@ -302,21 +303,8 @@ function ChildGuide({ sessionId, subagentId, subagent, past, ready, waiting }: {
 /** `initial` as the session's task list names it now, read again each time
  * the session's tasks change: its newest run, or the same run where it is a past one. */
 function useListedTask(sessionId: string, initial: Task | undefined, past: boolean): Task | undefined {
-  const listTasks = useApp((state) => state.listTasks)
-  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
-  const [task, setTask] = useState(initial)
-  const taskId = initial?.task_id
-  useEffect(() => {
-    if (taskId === undefined || revision === 0) return
-    let current = true
-    listTasks(sessionId)
-      .then((list) => current && setTask((was) => list.tasks.find((listed) => listed.task_id === taskId && (!past || listed.invocation_id === was?.invocation_id)) ?? was))
-      .catch(() => undefined)
-    return () => {
-      current = false
-    }
-  }, [listTasks, sessionId, taskId, revision, past])
-  return initial && task
+  const { list } = useTaskList(sessionId, initial !== undefined)
+  return initial && (list?.tasks.find((listed) => listed.task_id === initial.task_id && (!past || listed.invocation_id === initial.invocation_id)) ?? initial)
 }
 
 /** The conversation of the child `subagentId` over the whole screen, or the
