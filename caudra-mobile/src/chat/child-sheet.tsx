@@ -58,6 +58,7 @@ import { ChildFacts, ChildStrip, StandingPill } from "~/chat/child-details"
 import { CallList, MessageList } from "~/chat/message-list"
 import { RowServices } from "~/chat/services"
 import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
+import { ShowInChatButton, useChatReveal } from "~/chat/show-in-chat"
 import { ComposerButton } from "~/composer/composer"
 import { ActionMenu, type MenuAction } from "~/ui/action-menu"
 import { confirmAction } from "~/ui/confirm-action"
@@ -147,7 +148,7 @@ function useChildActions(sessionId: string, subagent: Subagent | undefined, chil
   if (canBackground)
     actions.push({
       testID: "child-background",
-      icon: icons.background,
+      icon: icons.toBackground,
       title: subagent.backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD,
       disabled: subagent.backgrounding || pending,
       onPress: () =>
@@ -300,6 +301,15 @@ function ChildGuide({ sessionId, subagentId, subagent, past, ready, waiting }: {
   )
 }
 
+/** The conversation of the child `subagentId` of `sessionId`, as the store holds it. */
+export function useChildTranscript(sessionId: string, subagentId: string): TranscriptSource {
+  const store = useContext(StoreContext)!
+  return useMemo(
+    () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId]?.childConversations[subagentId]?.shown ?? EMPTY_TRANSCRIPT }),
+    [store, sessionId, subagentId]
+  )
+}
+
 /** `initial` as the session's task list names it now, read again each time
  * the session's tasks change: its newest run, or the same run where it is a past one. */
 function useListedTask(sessionId: string, initial: Task | undefined, past: boolean): Task | undefined {
@@ -337,16 +347,14 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
   const readEarlier = useCallback(() => {
     if (!loadingEarlier) store.getState().readEarlier(sessionId, subagentId)
   }, [store, sessionId, subagentId, loadingEarlier])
-  const source = useMemo<TranscriptSource>(
-    () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId]?.childConversations[subagentId]?.shown ?? EMPTY_TRANSCRIPT }),
-    [store, sessionId, subagentId]
-  )
+  const source = useChildTranscript(sessionId, subagentId)
   const projected = useApp((state) => state.sessions[sessionId]?.children[subagentId] ?? NO_CALLS)
   const conversationEmpty = useApp((state) => !state.sessions[sessionId]?.childConversations[subagentId]?.shown.turns.order.length)
   const projectedOnly = conversationEmpty && projected.length > 0
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
   const callSessionId = projectedOnly ? sessionId : childSessionId
-  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true }), [sessionId, callSessionId])
+  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true, lane: subagentId }), [sessionId, callSessionId, subagentId])
+  const reveal = useChatReveal(sessionId, subagentId)
   const { actions, said, switching, endSwitch } = useChildActions(sessionId, run === undefined ? subagent : undefined, childSessionId, ready)
   const [menu, setMenu] = useState(false)
   useEffect(() => {
@@ -375,6 +383,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
                 ))}
               </ScrollView>
               <View className="flex-1" />
+              <ShowInChatButton sessionId={sessionId} target={{ kind: "subagent", id: subagentId }} testID="child-show-in-chat" />
               {actions.length > 0 && <IconButton testID="child-menu" icon={icons.more} label={CHILD_ACTIONS} onPress={() => setMenu(true)} />}
             </View>
             <View className="min-w-0 gap-1 px-1">
@@ -387,8 +396,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </View>
             <RowScopeContext value={scope}>
               <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
-                {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : (
-                  <MessageList sessionId={sessionId} running={working} source={source} footers onStartReached={earlier === null ? undefined : readEarlier} loadingEarlier={loadingEarlier} />
+                {projectedOnly ? <CallList sessionId={sessionId} keys={projected} reveal={reveal.site} onRevealed={reveal.revealed} /> : (
+                  <MessageList sessionId={sessionId} running={working} source={source} footers onStartReached={earlier === null ? undefined : readEarlier} loadingEarlier={loadingEarlier}
+                    reveal={conversationEmpty ? undefined : reveal.site} onRevealed={reveal.revealed} />
                 )}
               </RowServices>
             </RowScopeContext>

@@ -28,26 +28,30 @@ const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
 }
 
 /** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. A chat
- * row's line says by its state and icon that it opens, so only a fold inside a body, `marked`, draws a chevron. */
-export function Fold({ line, open, toggle, onLongPress, marked = false, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; marked?: boolean; children?: ReactNode }) {
+ * row's line says by its state and icon that it opens, so only a fold inside a body, `marked`, draws a chevron.
+ * `action` stands beside the line, apart from what a tap on the line does. */
+export function Fold({ line, open, toggle, onLongPress, marked = false, action, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; marked?: boolean; action?: ReactNode; children?: ReactNode }) {
   const pin = useFoldHeader(line, open ? toggle : null)
   const actionable = toggle !== null || onLongPress !== undefined
+  const header = (
+    <Pressable
+      ref={pin.header}
+      onLayout={pin.onLayout}
+      testID="fold"
+      disabled={!actionable}
+      accessibilityRole={actionable ? "button" : undefined}
+      accessibilityState={toggle === null ? undefined : { expanded: open }}
+      onPress={toggle ?? undefined}
+      onLongPress={onLongPress}
+      className={`${actionable ? "min-h-11" : "min-h-8"} ${action ? "min-w-0 flex-1" : ""} flex-row items-center gap-2`}
+    >
+      {marked && <FoldMark open={toggle === null ? undefined : open} />}
+      {line}
+    </Pressable>
+  )
   return (
     <View ref={pin.frame} onLayout={pin.onLayout} className="gap-1">
-      <Pressable
-        ref={pin.header}
-        onLayout={pin.onLayout}
-        testID="fold"
-        disabled={!actionable}
-        accessibilityRole={actionable ? "button" : undefined}
-        accessibilityState={toggle === null ? undefined : { expanded: open }}
-        onPress={toggle ?? undefined}
-        onLongPress={onLongPress}
-        className={`${actionable ? "min-h-11" : "min-h-8"} flex-row items-center gap-2`}
-      >
-        {marked && <FoldMark open={toggle === null ? undefined : open} />}
-        {line}
-      </Pressable>
+      {action ? <View className="flex-row items-center">{header}{action}</View> : header}
       {open && children}
     </View>
   )

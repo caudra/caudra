@@ -13,6 +13,7 @@ import type { ChatSession, Execution, LiveTaskOutput, ToolCallState, ToolItem } 
 export const OPENS_SHELL = "data-opens-shell"
 export const OPEN_OUTPUT = "Open output"
 export const CLOSE_OUTPUT = "Close output"
+export const SHELL_COMMAND = "Shell command"
 export const SHELL_COMMAND_ACTIONS = "Command actions"
 export const STOP_COMMAND = "Stop command"
 export const STOP_FOREGROUND_KEEPS = "The command stops now. The turn goes on without it."
@@ -35,6 +36,16 @@ export function shellCall({ callId, lane }: ShellTarget): ShellCall {
 export function shellRefusal(error: unknown): unknown {
   const conflict = shellConflict(error)
   return conflict === null ? error : new Error(SHELL_CONFLICTS[conflict])
+}
+
+/** Where a shell runs, when a subagent's conversation runs it. */
+export function ownerText(owner: string): string {
+  return `in ${owner}`
+}
+
+/** The first line of `command`, or what names a command that does not say what it runs. */
+export function shellTitle(command: string | null): string {
+  return command?.split("\n", 1)[0].trim() || SHELL_COMMAND
 }
 
 /** The name of the region that shows what `command` prints. */

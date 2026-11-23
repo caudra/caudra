@@ -1,10 +1,13 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
-import { FlatList, View, type ScrollViewInstance, type ViewProps } from "react-native"
+import { AccessibilityInfo, FlatList, View, type ScrollViewInstance, type ViewProps } from "react-native"
+
+import { DISMISS } from "@/chat/ask-words"
 
 import { JUMP_TO_LATEST, LIST_TOP_PX } from "@/chat/follow"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, NEXT_MATCH, PREVIOUS_MATCH, turnLabel } from "@/chat/navigation"
 import { reduce } from "@/chat/reducer"
+import { CALL_UNAVAILABLE, FINDING_CALL, SHOWING_CALL, type CallSite } from "@/chat/reveal"
 import type { ChatEvent } from "@/chat/types"
 import { StoreContext } from "@/store"
 import { MessageList } from "~/chat/message-list"
@@ -204,4 +207,37 @@ test("streaming into the pinned fold updates its line without measuring or rende
   expect(screen.getByTestId("pinned-bar")).toBe(bar)
   expect(bounds).not.toHaveBeenCalled()
   expect(draws).not.toHaveBeenCalled()
+})
+
+test("a reveal scrolls to its row, marks it and says so, and the mark goes once the reader scrolls", async () => {
+  const go = jest.spyOn(FlatList.prototype, "scrollToIndex").mockImplementation(() => {})
+  const announce = jest.spyOn(AccessibilityInfo, "announceForAccessibility").mockImplementation(() => {})
+  const done = jest.fn()
+  const reveal: CallSite = { lane: null, keys: [prompts[1].key], expand: false }
+  await render(<StoreContext value={openStore(sessionWith(prompts), [])}><MessageList sessionId={SESSION} running={false} reveal={reveal} onRevealed={done} /></StoreContext>)
+  expect(go).toHaveBeenLastCalledWith(expect.objectContaining({ index: 1 }))
+  expect(within(screen.getByTestId(`timeline-${prompts[1].key}`)).getByTestId("revealed-row")).toBeOnTheScreen()
+  expect(announce).toHaveBeenCalledWith(SHOWING_CALL)
+  expect(done).toHaveBeenCalled()
+  await fireEvent(screen.getByTestId("message-list"), "scrollBeginDrag", scroll(500))
+  expect(screen.queryByTestId("revealed-row")).toBeNull()
+})
+
+test("a call the conversation does not show reads earlier pages for it, then says it is unavailable and marks no other row", async () => {
+  const go = jest.spyOn(FlatList.prototype, "scrollToIndex").mockImplementation(() => {})
+  const read = jest.fn()
+  const done = jest.fn()
+  const store = openStore(sessionWith(prompts), [])
+  const reveal: CallSite = { lane: null, keys: ["tool:absent"], expand: true }
+  const view = await render(<StoreContext value={store}><MessageList sessionId={SESSION} running={false} reveal={reveal} onRevealed={done} onStartReached={read} /></StoreContext>)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(screen.getByText(FINDING_CALL)).toBeOnTheScreen()
+  expect(done).not.toHaveBeenCalled()
+  await view.rerender(<StoreContext value={store}><MessageList sessionId={SESSION} running={false} reveal={reveal} onRevealed={done} /></StoreContext>)
+  expect(screen.getByText(CALL_UNAVAILABLE)).toBeOnTheScreen()
+  expect(done).toHaveBeenCalled()
+  expect(go).not.toHaveBeenCalled()
+  expect(screen.queryByTestId("revealed-row")).toBeNull()
+  await fireEvent.press(button(DISMISS))
+  expect(screen.queryByTestId("reveal-status")).toBeNull()
 })

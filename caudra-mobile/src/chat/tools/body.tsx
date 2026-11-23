@@ -17,7 +17,7 @@ import { FallbackBody, OutputView } from "~/chat/tools/output"
 import { CodeBlock } from "~/markdown/code-block"
 import { Markdown } from "~/markdown/markdown"
 
-const NO_OUTPUT_YET = "No output yet."
+export const NO_OUTPUT_YET = "No output yet."
 
 /** What the call `id` prints while it runs, read here so only this leaf draws
  * again as it grows, or that it printed nothing yet where nothing else shows. */

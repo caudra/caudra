@@ -15,6 +15,7 @@ import {
   nestedTail,
   OUTPUT_NOT_HERE,
   outputLabel,
+  ownerText,
   SHELL_COMMAND_ACTIONS,
   sameShell,
   shellCall,
@@ -22,6 +23,7 @@ import {
   shellOutputText,
   shellRefusal,
   shellStanding,
+  shellTitle,
   shownShell,
   STOP_COMMAND,
   STOP_FOREGROUND_KEEPS,
@@ -45,7 +47,7 @@ import { copy } from "#web/lib/clipboard"
 import { ModeMark } from "#web/orchestration/mode-mark"
 import { OPEN_IN_TASKS } from "#web/orchestration/task-link"
 import { offered } from "#web/orchestration/task-actions"
-import { ActivityTrigger, ownerText, SHELL_COMMAND } from "#web/status/activity-chips"
+import { ActivityTrigger } from "#web/status/activity-chips"
 import { useControl } from "@/headless/use-control"
 import { sessionFeatures, useApp, type ShellTarget } from "@/store"
 
@@ -183,7 +185,7 @@ export function ShellView({ sessionId, shell, mode, ready, seat, actions }: { se
   const standing = shellStanding(shown)
   const running = isOpen(standing.execution)
   const command = shellCommand(shown)
-  const title = command?.split("\n", 1)[0].trim() || SHELL_COMMAND
+  const title = shellTitle(command)
   const owner = useSubagent(shell.lane ?? "")
   const streams = useApp((state) => sessionFeatures(state, sessionId).includes(TASK_OUTPUT_FEATURE))
   const taskOutput = useApp((state) => state.taskOutput)

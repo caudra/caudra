@@ -689,6 +689,22 @@ test("showing a call of a child's conversation opens it in the view, and opening
   expect(store.getState().chatReveal).toEqual({})
 })
 
+test("showing a call of the child the view already shows keeps the call, as a sheet that opened the child first needs", async () => {
+  const { store } = start(new ScriptedAgent())
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  store.getState().openChild(SESSION, REVEALED_CHILD)
+  const opened: (string | null)[] = []
+  const { openChild } = store.getState()
+  store.setState({ openChild: (sessionId, subagentId, run) => { opened.push(subagentId); openChild(sessionId, subagentId, run) } })
+  const site = { lane: REVEALED_CHILD, keys: ["tool:call"], expand: true }
+
+  store.getState().showCallInChat(SESSION, site, false)
+
+  expect(opened).toEqual([])
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: site })
+})
+
 /** A store whose server says another process, `HOLDER_PID`, holds
  * `HELD_SESSION` and answers a take-over of it with `answer`, recording what
  * each asked for. */

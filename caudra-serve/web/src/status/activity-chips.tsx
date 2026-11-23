@@ -8,7 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popo
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "#web/components/ui/sheet"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { ModeMark } from "#web/orchestration/mode-mark"
-import { OPENS_SHELL } from "@/chat/shell-view"
+import { OPENS_SHELL, ownerText, SHELL_COMMAND } from "@/chat/shell-view"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import type { Activity, Counted, RunningAgent, RunningShell, WaitingChild } from "@/orchestration/activity"
 import { stateText } from "@/orchestration/model"
@@ -20,7 +20,6 @@ export const RUNNING_LABEL = "Running"
 export const SHELLS_LABEL = "Shells"
 export const WAITING_LABEL = "Waiting for you"
 export const ACTIVITY_TITLE = "Activity"
-export const SHELL_COMMAND = "Shell command"
 export const RUNNING_AGENTS = "Running subagents"
 export const RUNNING_SHELLS = "Running shells"
 export const WAITING_AGENTS = "Subagents waiting for you"
@@ -31,11 +30,6 @@ export function runningText(count: number): string {
 
 export function moreText(count: number): string {
   return `${count} more`
-}
-
-/** Where a shell runs, when a subagent's conversation runs it. */
-export function ownerText(owner: string): string {
-  return `in ${owner}`
 }
 
 export function failedText(count: number): string {

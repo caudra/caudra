@@ -25,7 +25,7 @@ import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
 import { childOf, type CallSite, type ChatReveal, type ChatTarget } from "@/chat/reveal"
-import type { ShellTarget, SideView } from "@/chat/side-view"
+import { openChildOf, type ShellTarget, type SideView } from "@/chat/side-view"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
@@ -386,8 +386,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         set({ chatReveal: { ...get().chatReveal, [session.id]: { reopen: target } } })
       },
       showCallInChat: (sessionId, site, beside) => {
-        if (site.lane !== null) get().openChild(sessionId, site.lane)
-        else if (!beside && Object.hasOwn(get().sideViews, sessionId)) get().openChild(sessionId, null)
+        const moves = site.lane === null ? !beside && Object.hasOwn(get().sideViews, sessionId) : openChildOf(get(), sessionId) !== site.lane
+        if (moves) get().openChild(sessionId, site.lane)
         set({ chatReveal: { ...get().chatReveal, [sessionId]: site } })
       },
       revealedInChat: (sessionId) => {
