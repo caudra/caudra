@@ -343,13 +343,6 @@ impl NodeClass {
         }
     }
 
-    fn sandbox(self) -> &'static str {
-        match self {
-            Self::Interface => INTERFACE_SANDBOX,
-            Self::Frame => FRAME_SANDBOX,
-        }
-    }
-
     /// Whether a node's reply of `status` keeps the header `name`.
     fn keeps(self, status: StatusCode, name: &HeaderName) -> bool {
         #[cfg(test)]
@@ -361,15 +354,6 @@ impl NodeClass {
             || (self == Self::Frame
                 && (name.as_str().starts_with(CORS_HEADER_PREFIX)
                     || name == CROSS_ORIGIN_RESOURCE_POLICY))
-    }
-
-    /// `response` with this class's policy joined to any of its own.
-    fn sandboxed(self, mut response: Response) -> Response {
-        response.headers_mut().append(
-            CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(self.sandbox()),
-        );
-        response
     }
 
     /// What a node's `reply` hands the browser: no redirect, and only the
@@ -440,15 +424,13 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
     if admitted.status() != StatusCode::NO_CONTENT {
         return admitted;
     }
-    NodeClass::Interface.sandboxed(
-        match state.auth.mint_socket_ticket(scope, holder, Instant::now()) {
-            Ok(ticket) => Json(TicketReply { ticket }).into_response(),
-            Err(error) => {
-                tracing::error!(%error, "no socket ticket");
-                (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
-            }
-        },
-    )
+    match state.auth.mint_socket_ticket(scope, holder, Instant::now()) {
+        Ok(ticket) => Json(TicketReply { ticket }).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "no socket ticket");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
+        }
+    }
 }
 
 /// The process of its node `uri` selects, if it selects one.
@@ -469,12 +451,12 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
 }
 
 /// What the node `request` addresses answers, [`NodeClass::confined`], or
-/// why the hub refused it, under the policy of the request's class.
+/// why the hub refused it.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
-    class.sandboxed(match addressed(nodes, class, caller, request).await {
+    match addressed(nodes, class, caller, request).await {
         Ok((node, request)) => class.confined(node.http(request).await),
         Err(refusal) => *refusal,
-    })
+    }
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
@@ -625,11 +607,31 @@ fn strip_credentials(headers: &mut HeaderMap) {
     }
 }
 
-/// Caching and the CSP default to the strictest values; only the web UI's
-/// own files set theirs.
+/// The sandbox the hub joins to every reply under `path`, whoever made it:
+/// a node, or the hub refusing before the request reached one.
+fn sandbox_of(path: &str) -> Option<&'static str> {
+    if path.starts_with(NODES_PREFIX) {
+        Some(INTERFACE_SANDBOX)
+    } else if path.starts_with(FRAMES_PREFIX) || path.starts_with(remote_media::MEDIA_PREFIX) {
+        Some(FRAME_SANDBOX)
+    } else {
+        None
+    }
+}
+
 async fn harden_responses(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
+    let sandbox = sandbox_of(request.uri().path());
+    hardened(sandbox, next.run(request).await)
+}
+
+/// `response` with `sandbox` joined to any policy of its own. Caching and
+/// the CSP default to the strictest values; only the web UI's own files set
+/// theirs.
+fn hardened(sandbox: Option<&'static str>, mut response: Response) -> Response {
     let headers = response.headers_mut();
+    if let Some(sandbox) = sandbox {
+        headers.append(CONTENT_SECURITY_POLICY, HeaderValue::from_static(sandbox));
+    }
     for (name, value) in [
         (CACHE_CONTROL, NO_STORE),
         (CONTENT_SECURITY_POLICY, ONLY_OWN_RESOURCES),
@@ -820,6 +822,13 @@ mod tests {
     const SOME_VALUE: &str = "someone";
     const FOREIGN_HOST: &str = "elsewhere.example";
     const UNKNOWN_API_PATH: &str = "/api/no-such-route";
+    /// What [`hardened`] sets on every reply, a node's among them.
+    const HUB_SET_HEADERS: [HeaderName; 4] = [
+        CACHE_CONTROL,
+        CONTENT_SECURITY_POLICY,
+        REFERRER_POLICY,
+        X_CONTENT_TYPE_OPTIONS,
+    ];
     const ANSWERED_HEADERS: [(HeaderName, &str); 11] = [
         (CONTENT_TYPE, HTML),
         (ETAG, "\"tag\""),
@@ -897,6 +906,36 @@ mod tests {
 
         assert_eq!(reply.status, expected, "{}", reply.body);
         assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+
+    /// What the hub answers itself under a node's prefix or a media ticket's,
+    /// before any route runs, takes the sandbox a node's reply there does.
+    #[test_case(None, "/api/n/self", StatusCode::NOT_FOUND, INTERFACE_SANDBOX ; "interface_prefix_without_a_route")]
+    #[test_case(Some(FOREIGN_HOST), SELF_PROJECTS, StatusCode::MISDIRECTED_REQUEST, INTERFACE_SANDBOX ; "interface_for_an_unknown_host")]
+    #[test_case(None, "/f/self", StatusCode::NOT_FOUND, FRAME_SANDBOX ; "frame_prefix_without_a_route")]
+    #[test_case(Some(FOREIGN_HOST), DOM_FRAME, StatusCode::MISDIRECTED_REQUEST, FRAME_SANDBOX ; "frame_for_an_unknown_host")]
+    #[test_case(None, "/remote-media/ticket/extra", StatusCode::NOT_FOUND, FRAME_SANDBOX ; "media_without_a_route")]
+    fn hub_refusal_under_a_node_prefix_runs_in_its_sandbox(
+        host: Option<&str>,
+        path: &str,
+        expected: StatusCode,
+        sandbox: &str,
+    ) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| match host {
+            Some(host) => request.header(HOST, host),
+            None => request,
+        });
+
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        let policies: Vec<&[u8]> = reply
+            .headers
+            .get_all(CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        assert_eq!(policies, [sandbox.as_bytes()]);
     }
 
     #[cfg(not(feature = "web-ui"))]
@@ -1193,7 +1232,7 @@ mod tests {
         let mut headers: Vec<&HeaderName> = reply
             .headers()
             .keys()
-            .filter(|name| **name != CONTENT_SECURITY_POLICY)
+            .filter(|name| !HUB_SET_HEADERS.contains(name))
             .collect();
         headers.sort_by_key(|name| name.as_str());
         let mut kept: Vec<&HeaderName> = kept.iter().collect();
@@ -1240,7 +1279,11 @@ mod tests {
             principal,
             same_origin: true,
         };
-        future::block_on(delivered(&nodes, class, caller, request))
+        let sandbox = sandbox_of(request.uri().path());
+        hardened(
+            sandbox,
+            future::block_on(delivered(&nodes, class, caller, request)),
+        )
     }
 
     fn body(response: Response) -> String {
