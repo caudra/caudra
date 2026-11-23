@@ -6,9 +6,10 @@ import { StatusBar } from "expo-status-bar"
 import { BackHandler, Platform, Pressable, View } from "react-native"
 
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
-import { CHOICES_KEY, FullScreenExit, fullScreenChoices, useFullScreen, type FullScreenChoices, type FullScreenKind } from "~/ui/full-screen"
+import { CHOICES_KEY, FullScreenExit, fullScreenChoices, fullScreenPadding, useFullScreen, type FullScreenChoices, type FullScreenKind } from "~/ui/full-screen"
 
 const STORED: FullScreenChoices = { terminal: true, chat: false }
+const mockInsets = { top: 32, bottom: 16, left: 40, right: 8 }
 const mockSight = { focused: true, foreground: true }
 
 jest.mock("expo-secure-store", () => ({ getItem: jest.fn(() => JSON.stringify({ terminal: true, chat: false })), setItemAsync: jest.fn(async () => {}) }))
@@ -16,7 +17,7 @@ jest.mock("expo-status-bar", () => ({ StatusBar: { setHidden: jest.fn() } }))
 jest.mock("expo-navigation-bar", () => ({ NavigationBar: { setHidden: jest.fn() } }))
 jest.mock("expo-router", () => ({ useIsFocused: () => mockSight.focused }))
 jest.mock("~/terminal/use-foreground", () => ({ useForeground: () => mockSight.foreground }))
-jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 24, bottom: 0, left: 0, right: 0 }) }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => mockInsets }))
 
 const loaded = fullScreenChoices().getState()
 type BackListener = Parameters<typeof BackHandler.addEventListener>[1]
@@ -78,6 +79,18 @@ test("a shown full screen hides the bars, and gives them back when it loses focu
   await rerender(view, "terminal")
   await act(async () => view.unmount())
   expect(hiddenCalls()).toEqual({ status: [true, false, true, false, true, false], navigation: [true, false, true, false, true, false] })
+})
+
+test("a full screen reaches the top edge and keeps clear of side cutouts", () => {
+  expect(fullScreenPadding(true, mockInsets)).toEqual({ paddingLeft: mockInsets.left, paddingRight: mockInsets.right })
+  expect(fullScreenPadding(false, mockInsets)).toBeNull()
+})
+
+test("the exit button stays below the top cutout", async () => {
+  await render(<Screen kind="terminal" />)
+  let placed = screen.getByTestId("full-screen-exit").parent
+  while (placed !== null && placed.props.style?.top === undefined) placed = placed.parent
+  expect(placed?.props.style.top).toBeGreaterThan(mockInsets.top)
 })
 
 test("iOS hides only the status bar", async () => {

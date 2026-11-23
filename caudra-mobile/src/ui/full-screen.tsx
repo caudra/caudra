@@ -56,7 +56,8 @@ export function useFullScreenChoice(kind: FullScreenKind): boolean {
 }
 
 /** Hides the system bars while any shown full screen holds them, once the effects of a navigation settle, so a
- * full screen that opens over another keeps them hidden. A swipe from the edge shows them for a moment. */
+ * full screen that opens over another keeps them hidden. A swipe from the edge shows them for a moment, over the
+ * content and without changing the insets. */
 function holdBars(): () => void {
   barHolders++
   queueMicrotask(applyBars)
@@ -95,9 +96,10 @@ export function useFullScreen(kind: FullScreenKind) {
   }
 }
 
-/** Keeps a full screen's content clear of the display cutouts at its top and sides, which the header covers otherwise. */
+/** Keeps a full screen's content clear of side display cutouts, which cut through every row in landscape. Its top
+ * reaches the screen's edge, under a camera there. */
 export function fullScreenPadding(full: boolean, insets: EdgeInsets): ViewStyle | null {
-  return full ? { paddingTop: insets.top, paddingLeft: insets.left, paddingRight: insets.right } : null
+  return full ? { paddingLeft: insets.left, paddingRight: insets.right } : null
 }
 
 /**
