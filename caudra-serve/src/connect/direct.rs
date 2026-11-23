@@ -548,6 +548,7 @@ async fn serve(
         stop,
     )
     .await;
+    tracing::debug!(%client, ?path, "a direct QUIC connection ended");
 }
 
 /// The path of a direct connection from `client`: its tailnet or local
