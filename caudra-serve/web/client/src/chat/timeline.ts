@@ -1,3 +1,4 @@
+import { quietObservation } from "@/chat/observation"
 import { opensWide } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
@@ -28,11 +29,18 @@ interface RowBase {
   footer: string | null
 }
 
+/** A run of calls, or of quiet notices, drawn as one row. */
+type GroupKind = "work-group" | "notice-group"
+
 /** A row names its items by key and holds nothing they say, so it stays the
  * same row while they change. */
-export type TimelineRow = (RowBase & { kind: SingleKind; id: string }) | (RowBase & { kind: "work-group"; ids: readonly string[] })
+export type TimelineRow =
+  | (RowBase & { kind: SingleKind; id: string })
+  | (RowBase & { kind: "work-group"; ids: readonly string[] })
+  | (RowBase & { kind: "notice-group"; ids: readonly string[] })
 
 export type GroupRow = Extract<TimelineRow, { kind: "work-group" }>
+export type NoticeGroupRow = Extract<TimelineRow, { kind: "notice-group" }>
 
 interface TurnRows {
   turn: Turn
@@ -48,6 +56,8 @@ export interface DerivedRows {
 }
 
 const GROUP_LIMIT = 50
+/** What a group's key starts with, which says its kind once its items no longer could. */
+const GROUP_PREFIXES: Readonly<Record<GroupKind, string>> = { "work-group": "work:", "notice-group": "notices:" }
 /** Text lengths that part one size class from the next, so the list averages
  * the height of a long message apart from a short one's. */
 const TEXT_BUCKETS = [512, 2048, 8192, 32768]
@@ -72,12 +82,19 @@ function sizeOf(item: ChatItem): string {
   return kindOf(item)
 }
 
-/** Whether a call joins the run of calls around it, decided when it is first
- * seen: calls that read, search, fetch, look up or run, and write nothing. */
-function groups(item: ChatItem): boolean {
-  if (item.type !== "tool") return false
+/** The items a row shows, one or a group's. */
+export function rowIds(row: TimelineRow): readonly string[] {
+  return "ids" in row ? row.ids : [row.id]
+}
+
+/** The run an item joins, decided when it is first seen: calls that read,
+ * search, fetch, look up or run, and write nothing, join a run of work, and
+ * quiet observations a stack of notices. */
+function groupOf(item: ChatItem): GroupKind | null {
+  if (quietObservation(item)) return "notice-group"
+  if (item.type !== "tool") return null
   const card = item.call.structured?.card
-  return !card?.write && toolEntry(card?.family, item.call.toolName).work !== undefined
+  return !card?.write && toolEntry(card?.family, item.call.toolName).work !== undefined ? "work-group" : null
 }
 
 /** Usage reports are summed into their turn's footer, so they take no row,
@@ -101,7 +118,7 @@ export function endsTimeline(transcript: Pick<Transcript, "entities" | "turns">,
 
 function sameRow(old: TimelineRow, next: TimelineRow): boolean {
   if (old.kind !== next.kind || old.size !== next.size || old.footer !== next.footer) return false
-  if (old.kind !== "work-group" || next.kind !== "work-group") return true
+  if (!("ids" in old) || !("ids" in next)) return true
   return old.ids.length === next.ids.length && old.ids.every((id, index) => id === next.ids[index])
 }
 
@@ -112,8 +129,12 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
   let pendingGroup: string | null = null
   const flush = () => {
     if (pendingGroup === null) return
-    const size = pending.some((key) => sizeOf(entities[key]) === "tool:open") ? "tool:open" : "work-group"
-    made.push({ kind: "work-group", key: pendingGroup, turn: turn.id, size, footer: null, ids: pending })
+    if (pendingGroup.startsWith(GROUP_PREFIXES["notice-group"])) {
+      made.push({ kind: "notice-group", key: pendingGroup, turn: turn.id, size: "notice-group", footer: null, ids: pending })
+    } else {
+      const size = pending.some((key) => sizeOf(entities[key]) === "tool:open") ? "tool:open" : "work-group"
+      made.push({ kind: "work-group", key: pendingGroup, turn: turn.id, size, footer: null, ids: pending })
+    }
     pending = []
     pendingGroup = null
   }
@@ -122,7 +143,9 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
     if (item === undefined || !shown(item, showDecisions)) continue
     if (!(key in grouping)) {
       if (grouping === cached?.groups) grouping = { ...grouping }
-      ;(grouping as Record<string, string | null>)[key] = groups(item) ? (pendingGroup ?? `work:${key}`) : null
+      const kind = groupOf(item)
+      const prefix = kind === null ? null : GROUP_PREFIXES[kind]
+      ;(grouping as Record<string, string | null>)[key] = prefix === null ? null : pendingGroup?.startsWith(prefix) ? pendingGroup : `${prefix}${key}`
     }
     const group = grouping[key]
     if (group !== null) {
@@ -196,6 +219,7 @@ function itemText(item: ChatItem | undefined): string {
 
 /** What a search of the conversation reads in a row. */
 export function rowText(row: TimelineRow, entities: Transcript["entities"]): string {
+  if (row.kind === "notice-group") return row.ids.map((id) => itemText(entities[id])).join(" ")
   if (row.kind !== "work-group") return itemText(entities[row.id])
   const tools = row.ids.flatMap((id) => {
     const item = entities[id]

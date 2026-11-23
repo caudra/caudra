@@ -3,6 +3,7 @@ import {
   ERROR_HEADING,
   METADATA_SEPARATOR,
   NOTICE_HEADING,
+  NOTICES_HEADING,
   STATUS_LABELS,
   USER_HEADING,
   WORK_HEADING,
@@ -311,6 +312,13 @@ function rowParts(row: Element, kind: string, range: Range): Unit[] {
       return unit(row.querySelector("section.thought"), (thought) => thoughtSection(thought, range))
     case "notice":
       return unit(row.querySelector(".chat-notice"), (notice) => noticeSection(notice, range))
+    case "notice-group": {
+      const stack = row.querySelector(".notice-stack")
+      if (stack?.getAttribute("data-open") === "false") {
+        return unit(stack.querySelector(".notice-stack-line"), (line) => ({ heading: NOTICES_HEADING, metadata: viewLabel(false), body: serialize(line, range) }))
+      }
+      return [...row.querySelectorAll(".chat-notice")].flatMap((notice) => unit(notice, (element) => noticeSection(element, range)))
+    }
     case "work-group": {
       const group = row.querySelector(".work-group")
       if (!group || group.hasAttribute("data-single") || group.getAttribute("data-open") === "true") return callUnits(row, range)

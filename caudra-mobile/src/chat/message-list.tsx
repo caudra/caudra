@@ -166,7 +166,7 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   const { release } = follow
   const land = useCallback(
     (row: TimelineRow, index: number) => {
-      const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => reveal?.expand && reveal.keys.includes(id))] : reveal?.expand ? [row.id] : []
+      const opened = "ids" in row ? [row.key, ...row.ids.filter((id) => reveal?.expand && reveal.keys.includes(id))] : reveal?.expand ? [row.id] : []
       for (const key of opened) openRow(`${foldScope}:${key}`)
       release()
       void list.current?.scrollToIndex({ index, viewPosition: REVEAL_AT, animated: false })

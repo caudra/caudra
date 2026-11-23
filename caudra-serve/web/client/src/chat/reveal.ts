@@ -3,7 +3,7 @@ import { childSessionOf } from "@/chat/children/session"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { nestedChild, toolKey } from "@/chat/draft"
 import type { ShellTarget } from "@/chat/side-view"
-import type { TimelineRow } from "@/chat/timeline"
+import { rowIds, type TimelineRow } from "@/chat/timeline"
 import type { ChatItem, ChatSession } from "@/chat/types"
 import type { RunningShell, SessionStatus } from "@/events/stream"
 
@@ -132,5 +132,5 @@ export function sameSite(a: CallSite | null, b: CallSite | null): boolean {
 /** The last of `rows` that shows one of `keys`, or -1. */
 export function lastRowOf(rows: readonly TimelineRow[], keys: readonly string[]): number {
   const wanted = new Set(keys)
-  return rows.findLastIndex((row) => (row.kind === "work-group" ? row.ids.some((id) => wanted.has(id)) : wanted.has(row.id)))
+  return rows.findLastIndex((row) => rowIds(row).some((id) => wanted.has(id)))
 }
