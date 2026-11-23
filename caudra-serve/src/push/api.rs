@@ -246,16 +246,6 @@ fn test_probe(body: &[u8]) -> Result<Option<String>, ()> {
     readable.then_some(Some(probe)).ok_or(())
 }
 
-/// The push registration the server holds for device `id`.
-fn own_registration(state: &AppState, id: &DeviceId, now: Timestamp) -> Option<Registration> {
-    state
-        .auth
-        .devices()
-        .push_registrations(now)
-        .into_iter()
-        .find_map(|(device, registration)| (device == *id).then_some(registration))
-}
-
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum TestOutcome {
@@ -307,7 +297,10 @@ async fn push_status(
     match device(principal) {
         Ok(id) => Json(PushStatus {
             last_accepted: push.tests.last(&id),
-            endpoint: own_registration(&state, &id, Timestamp::now())
+            endpoint: state
+                .auth
+                .devices()
+                .push_registration(&id, Timestamp::now())
                 .map(|registration| registration.endpoint),
         })
         .into_response(),
@@ -336,7 +329,7 @@ async fn test_push(
     let Some(signed_out) = devices.closer(&Principal::Device(id.clone()), now) else {
         return (StatusCode::UNAUTHORIZED, SIGNED_OUT).into_response();
     };
-    let Some(registration) = own_registration(&state, &id, now) else {
+    let Some(registration) = devices.push_registration(&id, now) else {
         return (
             StatusCode::CONFLICT,
             Json(Refusal {

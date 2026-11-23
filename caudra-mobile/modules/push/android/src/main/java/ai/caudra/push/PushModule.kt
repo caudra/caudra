@@ -53,6 +53,7 @@ class PushModule : Module() {
     }
 
     Function("useChannel") { id: String? ->
+      if (id != UnifiedPush.getSavedDistributor(context)) PushStore(context).clearSubscriptions()
       if (id == null) UnifiedPush.removeDistributor(context) else UnifiedPush.saveDistributor(context, id)
     }
 

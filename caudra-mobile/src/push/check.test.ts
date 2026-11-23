@@ -3,7 +3,8 @@ import { expect, test } from "bun:test"
 import type { PushChannel } from "../../modules/push"
 import {
   AFTER_FAILURE, backgroundLimited, CATEGORY_OFF, type CheckDeps, distributorLost, GOOGLE_BACKGROUND, GOOGLE_LOST,
-  NO_SERVICE, PERMISSION_OFF, receivedAfter, runCheck, SERVER_HOLDS_OTHER, SERVER_TOO_OLD, type StepName, type StepResult,
+  NO_SERVICE, PERMISSION_OFF, receivedAfter, RUNNING, runCheck, SERVER_HOLDS_OTHER, SERVER_TOO_OLD, type StepName, type StepResult,
+  STILL_REGISTERING, TEST_UNCONFIRMED,
 } from "./check"
 import { DISTRIBUTOR_REQUIRED } from "./registration"
 
@@ -28,6 +29,7 @@ function phone(overrides: Partial<CheckDeps> = {}): CheckDeps {
     arrived: async () => { clock += DELAY_MS; return true },
     probe: () => PROBE,
     now: () => clock,
+    signal: new AbortController().signal,
     ...overrides,
   }
 }
@@ -72,10 +74,25 @@ test("a distributor Android may stop warns, and the check goes on", async () => 
   expect(results.roundtrip.state).toBe("ok")
 })
 
-test("a server too old to report its subscription skips that step only", async () => {
-  const results = await check(phone({ heldEndpoint: async () => undefined }))
+test("a server too old to report its subscription sends the test without waiting for a probe it drops", async () => {
+  const sent: string[] = []
+  const results = await check(phone({ heldEndpoint: async () => undefined, sendTest: async (probe) => void sent.push(probe), arrived: async () => false }))
   expect(results.server).toEqual({ state: "skipped", text: SERVER_TOO_OLD })
-  expect(results.roundtrip.state).toBe("ok")
+  expect(results.roundtrip).toEqual({ state: "skipped", text: TEST_UNCONFIRMED })
+  expect(sent).toEqual([PROBE])
+})
+
+test("a registration still under way fails without offering to start another", async () => {
+  const results = await check(phone({ registration: () => ({ enabled: true, status: "starting", detail: null, failure: null }) }))
+  expect(results.registration).toEqual({ state: "fail", text: STILL_REGISTERING })
+})
+
+test("an aborted check reports nothing after the step under way", async () => {
+  const controller = new AbortController()
+  const reported: [StepName, StepResult][] = []
+  const deps = phone({ signal: controller.signal, heldEndpoint: async () => { controller.abort(); return ENDPOINT } })
+  await runCheck(deps, (name, result) => { reported.push([name, result]) })
+  expect(reported.at(-1)).toEqual(["server", RUNNING])
 })
 
 test("a phone that is not registered says what the registration last said", async () => {

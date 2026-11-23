@@ -98,6 +98,14 @@ internal class PushStore(context: Context) {
     preferences.edit().remove(key(ENDPOINT, instance)).remove(key(P256DH, instance)).remove(key(AUTH, instance)).apply()
   }
 
+  /** Drops every server's endpoint, which belonged to the distributor the phone no longer uses. */
+  fun clearSubscriptions() {
+    val fields = listOf(ENDPOINT, P256DH, AUTH).map { ".$it" }
+    val editor = preferences.edit()
+    preferences.all.keys.filter { key -> fields.any(key::endsWith) }.forEach(editor::remove)
+    editor.apply()
+  }
+
   fun unregistered(instance: String) {
     clear(instance)
     val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty() + instance

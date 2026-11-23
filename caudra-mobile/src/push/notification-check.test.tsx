@@ -7,7 +7,7 @@ import type { Fetch, TokenStorage } from "@/store"
 import { ALL_GOOD, NEEDS_ATTENTION, NotificationCheck } from "~/push/notification-check"
 import { createPushManager, PushProvider, type PushManager } from "~/push/provider"
 import { PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
-import { backgroundLimited, GOOGLE_LOST, PERMISSION_OFF, SERVER_TOO_OLD } from "~/push/check"
+import { backgroundLimited, GOOGLE_LOST, PERMISSION_OFF, SERVER_TOO_OLD, TEST_UNCONFIRMED } from "~/push/check"
 import type { Registry, RegistryState } from "~/servers/registry"
 import { push, type PushChannel } from "../../modules/push"
 
@@ -71,6 +71,8 @@ let manager: PushManager
 let held: string | null | undefined
 /** Whether the test push reaches the phone. */
 let delivered: boolean
+/** Whether the test push arrives before the server answers the request that sent it. */
+let beatsAnswer: boolean
 
 async function renderCheck() {
   manager = createPushManager(registry, () => signedIn(fetch, storage))
@@ -87,10 +89,13 @@ beforeEach(() => {
   storage = memoryStorage()
   held = ENDPOINT
   delivered = true
+  beatsAnswer = false
   native.channels.mockReturnValue([GOOGLE])
   fetch.mockReset().mockImplementation(async (path, init) => {
     if (path === TEST_PUSH_PATH) {
-      if (delivered) setTimeout(() => manager.probes.setState({ instance: SERVER, probe: JSON.parse(String(init?.body)).probe }, true), PUSH_DELAY_MS)
+      const arrive = () => manager.probes.setState({ instance: SERVER, probe: JSON.parse(String(init?.body)).probe }, true)
+      if (delivered && beatsAnswer) arrive()
+      else if (delivered) setTimeout(arrive, PUSH_DELAY_MS)
       return Response.json({ status: "accepted", last_accepted: null })
     }
     if (path === PUSH_PATH && !init?.method) return Response.json(held === undefined ? { last_accepted: null } : { last_accepted: null, endpoint: held })
@@ -126,13 +131,10 @@ test("a distributor Android restricts warns with its app info, and a lost test f
   native.channels.mockReturnValue([NTFY])
   native.channelBackground.mockReturnValue(false)
   delivered = false
-  held = undefined
   jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] })
   try {
     await renderCheck()
     await waitFor(() => expect(screen.getByTestId("check-roundtrip-running")).toBeOnTheScreen())
-    expect(screen.getByTestId("check-server-skipped")).toBeOnTheScreen()
-    expect(screen.getByTestId("check-server")).toHaveTextContent(SERVER_TOO_OLD)
     expect(screen.getByTestId("check-background")).toHaveTextContent(backgroundLimited(NTFY.name))
     await act(async () => { await fireEvent.press(screen.getByTestId("check-fix-background")) })
     expect(native.openAppInfo).toHaveBeenCalledWith(NTFY.id)
@@ -156,4 +158,20 @@ test("Google losing the test says to check Play services", async () => {
   } finally {
     jest.useRealTimers()
   }
+})
+
+test("a test push that arrives before the server answers still counts", async () => {
+  beatsAnswer = true
+  await renderCheck()
+  expect(await screen.findByTestId("check-roundtrip-ok")).toBeOnTheScreen()
+})
+
+test("an older server skips the subscription and only sends the test, as it drops the probe", async () => {
+  held = undefined
+  delivered = false
+  await renderCheck()
+  expect(await screen.findByTestId("check-roundtrip-skipped")).toBeOnTheScreen()
+  expect(screen.getByTestId("check-roundtrip")).toHaveTextContent(TEST_UNCONFIRMED)
+  expect(screen.getByTestId("check-server")).toHaveTextContent(SERVER_TOO_OLD)
+  expect(screen.getByTestId("check-summary")).toHaveTextContent(ALL_GOOD)
 })

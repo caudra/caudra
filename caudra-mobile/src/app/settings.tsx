@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { Linking, Platform, Share, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, Stack, useFocusEffect } from "expo-router"
@@ -110,15 +110,12 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   const [error, setError] = useState<string | null>(null)
   const [menu, setMenu] = useState(false)
   const [policy, setPolicy] = useState(false)
-  const [focused, setFocused] = useState(0)
-  useFocusEffect(useCallback(() => setFocused((count) => count + 1), []))
-
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (!SUPPORTED || busy || !reached) return
     let current = true
     void registration.lastAccepted().then((date) => { if (current) setLast(date) }, () => {})
     return () => { current = false }
-  }, [registration, busy, reached, focused])
+  }, [registration, busy, reached]))
 
   async function sendTest() {
     setBusy(true)

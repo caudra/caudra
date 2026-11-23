@@ -1,9 +1,10 @@
 import type { LucideIcon } from "lucide-react-native"
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ActivityIndicator, AppState, Linking, ScrollView, Text, View } from "react-native"
 import { randomUUID } from "expo-crypto"
 import { useStore } from "zustand"
 
+import { errorMessage } from "@/lib/error-message"
 import { ChannelList } from "~/push/channel-list"
 import { type CheckDeps, type Fix, runCheck, STEP_TITLES, STEPS, type StepName, type StepResult, type StepState, WAITING } from "~/push/check"
 import { usePush, type PushManager } from "~/push/provider"
@@ -39,19 +40,28 @@ function waiting(): Record<StepName, StepResult> {
   return Object.fromEntries(STEPS.map((name) => [name, WAITING])) as Record<StepName, StepResult>
 }
 
-/** Whether the test push carrying `probe` reaches server `instance`'s receiver within `ms`, even while the app was paused. */
-function arrival(manager: PushManager, instance: string, probe: string, ms: number): Promise<boolean> {
+/**
+ * Whether the test push carrying `probe` reaches server `instance`'s receiver within `ms`, even while the app was
+ * paused or before the check began to listen. False once `signal` aborts.
+ */
+function arrival(manager: PushManager, instance: string, probe: string, ms: number, signal: AbortSignal): Promise<boolean> {
+  const heard = (last: { instance: string; probe: string } | null) => last?.instance === instance && last.probe === probe
   const stored = () => push?.takeProbe(instance) === probe
   return new Promise((resolve) => {
     const finish = (arrived: boolean) => {
       clearTimeout(timer)
       unsubscribe()
       lifecycle.remove()
+      signal.removeEventListener("abort", abort)
       resolve(arrived)
     }
-    const unsubscribe = manager.probes.subscribe((heard) => { if (heard?.instance === instance && heard.probe === probe) finish(true) })
+    const abort = () => finish(false)
+    const unsubscribe = manager.probes.subscribe((last) => { if (heard(last)) finish(true) })
     const lifecycle = AppState.addEventListener("change", (state) => { if (state === "active" && stored()) finish(true) })
     const timer = setTimeout(() => finish(stored()), ms)
+    signal.addEventListener("abort", abort)
+    if (signal.aborted) abort()
+    else if (heard(manager.probes.getState()) || stored()) finish(true)
   })
 }
 
@@ -69,7 +79,7 @@ function settled(registration: Registration): Promise<RegistrationState> {
   })
 }
 
-function checkDeps(manager: PushManager, server: string): CheckDeps {
+function checkDeps(manager: PushManager, server: string, signal: AbortSignal): CheckDeps {
   const registration = manager.registration(server)
   return {
     notificationsAllowed: () => !!push?.notificationsAllowed(),
@@ -80,9 +90,10 @@ function checkDeps(manager: PushManager, server: string): CheckDeps {
     subscription: () => registration.subscription(),
     heldEndpoint: () => registration.heldEndpoint(),
     sendTest: async (probe) => { await registration.testDelivery(probe) },
-    arrived: (probe, ms) => arrival(manager, server, probe, ms),
+    arrived: (probe, ms) => arrival(manager, server, probe, ms, signal),
     probe: randomUUID,
     now: Date.now,
+    signal,
   }
 }
 
@@ -100,16 +111,21 @@ function StepRow({ name, result, children }: { name: StepName; result: StepResul
   </View>
 }
 
-/** Element and Tusky style notification troubleshooting: each step that push needs, then a test that must arrive. */
+/** Each step that push needs on this phone, then a test notification that must arrive. */
 export function NotificationCheck({ server }: { server: string }) {
   const manager = usePush()
   const channels = useStore(manager.device, (device) => device.channels)
   const [results, setResults] = useState(waiting)
   const [running, setRunning] = useState(true)
   const [choosing, setChoosing] = useState(false)
+  const checking = useRef<AbortController | null>(null)
   const bottomInset = useBottomInset()
 
   const run = useCallback(async () => {
+    checking.current?.abort()
+    const controller = new AbortController()
+    checking.current = controller
+    const { signal } = controller
     setRunning(true)
     setChoosing(false)
     setResults(waiting())
@@ -118,13 +134,21 @@ export function NotificationCheck({ server }: { server: string }) {
     try {
       const { enabled, status } = manager.registration(server).state.getState()
       if (enabled && status !== "on" && status !== "starting") await manager.start(server)
-      await runCheck(checkDeps(manager, server), (name, result) => setResults((current) => ({ ...current, [name]: result })))
+      await runCheck(checkDeps(manager, server, signal), (name, result) => setResults((current) => ({ ...current, [name]: result })))
     } finally {
-      setRunning(false)
+      if (!signal.aborted) setRunning(false)
     }
   }, [manager, server])
 
-  useEffect(() => { void run() }, [run])
+  useEffect(() => {
+    void run()
+    return () => checking.current?.abort()
+  }, [run])
+
+  async function registerAgain() {
+    await manager.start(server)
+    await run()
+  }
 
   function fix(kind: Fix) {
     if (kind === "open-settings") void Linking.openSettings()
@@ -133,11 +157,16 @@ export function NotificationCheck({ server }: { server: string }) {
     else if (kind === "open-service") {
       const channel = manager.device.getState().channel
       if (channel) push?.openAppInfo(channel.id)
-    } else void manager.registration(server).start()
+    } else void registerAgain()
   }
 
   async function choose(id: string) {
-    await manager.changeChannel(id)
+    try {
+      await manager.changeChannel(id)
+    } catch (error) {
+      setResults((current) => ({ ...current, service: { state: "fail", text: errorMessage(error), fix: "choose-service" } }))
+      return
+    }
     await run()
   }
 

@@ -22,7 +22,7 @@ const TAILNET_ENTRY = "tailnet"
 const CONNECT_ENTRY = "connect"
 const OLD_ENTRY = "old-server"
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useFocusEffect: () => undefined, useRootNavigationState: () => undefined }))
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useFocusEffect: (effect: () => void) => jest.requireActual<typeof import("react")>("react").useEffect(effect, [effect]), useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
   push: null,
   applePush: {

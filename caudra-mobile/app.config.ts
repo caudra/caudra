@@ -27,7 +27,6 @@ function googlePush(): boolean {
 export default (): ExpoConfig => {
   const current = variant()
   const { name, scheme, id, apnsEnvironment } = VARIANTS[current]
-  const google = googlePush()
   return {
     name,
     slug: "caudra",
@@ -57,11 +56,11 @@ export default (): ExpoConfig => {
       "./plugins/with-camera-storage-limit",
       "./plugins/with-share-intents",
       "./plugins/with-android-signing",
-      ["./plugins/with-google-push", { enabled: google }],
+      ["./plugins/with-google-push", { enabled: googlePush() }],
       ["./plugins/with-ios-push", { apsEnvironment: apnsEnvironment }],
       ["expo-build-properties", { android: { usesCleartextTraffic: true } }],
     ],
     experiments: { typedRoutes: true, tsconfigPaths: false },
-    extra: { appVariant: current, apnsEnvironment, googlePush: google, build: process.env.CAUDRA_MOBILE_BUILD ?? null },
+    extra: { appVariant: current, apnsEnvironment, build: process.env.CAUDRA_MOBILE_BUILD ?? null },
   }
 }
