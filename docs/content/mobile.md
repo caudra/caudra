@@ -215,9 +215,36 @@ In **Settings**, under **Live progress**, turn off **Show progress of messages s
 
 ### Push services on Android
 
-The Android app receives notifications through [UnifiedPush](https://unifiedpush.org/). It uses the UnifiedPush distributor installed on the phone, such as [ntfy](https://ntfy.sh/), Sunup, or NextPush. On a phone with Google Play services and no distributor, it uses its built-in distributor, which delivers through Firebase Cloud Messaging. On a phone with neither, the app says that notifications are unavailable.
+The Android app receives notifications through Google or through a [UnifiedPush](https://unifiedpush.org/) distributor installed on the phone, such as [ntfy](https://ntfy.sh/), Sunup, or NextPush. Google push delivers through Firebase Cloud Messaging, and the app offers it only when Google Play services is installed and enabled. A build made without Google push offers only distributors.
 
-With more than one distributor, **Change push service** in the app's settings picks another. Tap **Send test notification** under a paired server. **Last accepted** shows when the push service accepted the test. Your phone should show the alert shortly. Some distributors, ntfy among them, need Android's battery optimization turned off to deliver while the phone sleeps.
+**Push service** in the app's settings lists the services this phone offers. When the app registers, it uses:
+
+1. The service you chose, while the phone still offers it.
+2. Otherwise the only installed distributor.
+3. With several distributors, the one you pick when the app asks.
+4. Google, when no distributor is installed.
+
+On a phone with none of these, the app says that notifications are unavailable. Choosing another service registers the phone again with each server that has notifications on. When the chosen distributor is uninstalled, the app picks again in the same order. Some distributors, ntfy among them, need Android's battery optimization turned off to deliver while the phone sleeps.
+
+### Check notifications
+
+On Android, tap **Check notifications** under a paired server. The check tests each step between the server and the phone, then sends a test notification and waits up to 60 seconds for it to arrive:
+
+| Step | Passes when |
+|---|---|
+| Notification permission | Caudra may post notifications. |
+| Session alerts | The **Sessions** notification category is on. |
+| Push service | A service is selected and installed. For Google, Google Play services is enabled. |
+| Background delivery | Android lets the distributor run in the background. This step only warns, and Google skips it. |
+| Phone registration | The phone holds a subscription from the push service. |
+| Server subscription | The server holds that same subscription. |
+| Test notification | The test arrives, and the step shows how long it took. |
+
+An older `caudra serve` cannot report the subscription it holds or mark its test, so the check skips the last two steps and only sends the test.
+
+A failed step offers a fix, such as **Open notification settings** or **Register again**, and the check skips the steps after it. **Run again** repeats the check. The test also shows as an alert in the notification shade.
+
+On iOS, tap **Send test notification** under a paired server. **Last accepted** shows when the push service accepted the test, and the phone should show the alert shortly.
 
 ### What the push service sees
 
