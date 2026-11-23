@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::iter;
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process;
@@ -44,8 +44,8 @@ use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_h3::{PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, punch};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, Message, PUNCH_FEATURE, Policy,
-    ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE,
+    Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -144,6 +144,26 @@ const PUNCH_IN: Duration = Duration::from_millis(50);
 pub(crate) enum NodeKind {
     Remote,
     Local,
+}
+
+/// The punch rounds of one link: the one running, and how many it ran.
+#[derive(Default)]
+struct Punching {
+    tasks: JoinSet<()>,
+    rounds: u32,
+}
+
+/// Whether a hub may punch toward `address`, a local address a node named
+/// rather than one the relay saw: never port 0 or an unspecified,
+/// loopback, multicast or broadcast address.
+fn punchable(address: SocketAddr) -> bool {
+    let ip = address.ip();
+    let broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    address.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !broadcast
 }
 
 /// The invitations not yet redeemed and the nodes paired, which the
@@ -655,9 +675,13 @@ impl LinkHub {
         seen: SocketAddr,
         round: Counter,
         local: Vec<SocketAddr>,
-        punching: &mut JoinSet<()>,
+        punching: &mut Punching,
     ) -> caudra_link::Result<()> {
-        while punching.try_join_next().is_some() {}
+        while punching.tasks.try_join_next().is_some() {}
+        if punching.rounds >= MAX_PUNCH_ROUNDS {
+            tracing::debug!(node = %id, rounds = punching.rounds, "a node asked for more punch rounds than a link gets");
+            return Ok(());
+        }
         let candidates: Vec<_> = self
             .direct
             .borrow()
@@ -666,7 +690,8 @@ impl LinkHub {
             .take(MAX_DIRECT_CANDIDATES)
             .collect();
         let puncher = self.punches.puncher();
-        let (Some(puncher), false, true) = (puncher, candidates.is_empty(), punching.is_empty())
+        let (Some(puncher), false, true) =
+            (puncher, candidates.is_empty(), punching.tasks.is_empty())
         else {
             tracing::debug!(node = %id, "no punch round for a node now");
             return Ok(());
@@ -676,6 +701,7 @@ impl LinkHub {
             return Ok(());
         };
         let key = PunchKey::generate()?;
+        punching.rounds += 1;
         link.link.control().send(Message::PunchOffer {
             round,
             key: key.clone(),
@@ -683,15 +709,21 @@ impl LinkHub {
             candidates,
             in_ms: Counter(PUNCH_IN.as_millis().try_into().unwrap_or(u64::MAX)),
         })?;
+        let canonical =
+            |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+        let local = local
+            .into_iter()
+            .map(canonical)
+            .filter(|address| punchable(*address))
+            .take(MAX_DIRECT_CANDIDATES);
         let mut targets = Vec::new();
-        for address in iter::once(seen).chain(local.into_iter().take(MAX_DIRECT_CANDIDATES)) {
-            let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+        for address in iter::once(canonical(seen)).chain(local) {
             if !targets.contains(&address) {
                 targets.push(address);
             }
         }
         let (punches, node) = (Arc::clone(&self.punches), id.to_owned());
-        punching.spawn(async move {
+        punching.tasks.spawn(async move {
             time::sleep(PUNCH_IN).await;
             tracing::debug!(%node, ?targets, "punching toward a node");
             punch(
@@ -1094,7 +1126,7 @@ impl LinkHub {
     ) {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
-        let mut punching = JoinSet::new();
+        let mut punching = Punching::default();
         loop {
             let message = tokio::select! {
                 message = control.recv() => message,

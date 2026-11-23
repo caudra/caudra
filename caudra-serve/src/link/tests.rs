@@ -67,6 +67,7 @@ use super::moves::{Moves, Releases};
 use super::registry::node_id;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
+    punchable,
 };
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
@@ -2540,4 +2541,19 @@ mod over_the_socket {
             );
         }
     }
+}
+
+#[test_case("203.0.113.7:41641", true ; "public_ipv4")]
+#[test_case("192.168.1.20:41641", true ; "lan_ipv4")]
+#[test_case("[2001:db8::7]:41641", true ; "global_ipv6")]
+#[test_case("203.0.113.7:0", false ; "port_zero")]
+#[test_case("0.0.0.0:41641", false ; "unspecified")]
+#[test_case("127.0.0.1:41641", false ; "loopback")]
+#[test_case("[::1]:41641", false ; "ipv6_loopback")]
+#[test_case("255.255.255.255:41641", false ; "broadcast")]
+#[test_case("224.0.0.251:5353", false ; "multicast")]
+#[test_case("[ff02::1]:41641", false ; "ipv6_multicast")]
+fn a_hub_punches_only_toward_addresses_a_node_can_answer_from(address: &str, expected: bool) {
+    let address: SocketAddr = address.parse().expect("a socket address");
+    assert_eq!(punchable(address), expected);
 }

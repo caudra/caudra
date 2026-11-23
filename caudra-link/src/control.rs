@@ -38,6 +38,8 @@ pub const MAX_DIRECT_CANDIDATES: usize = 16;
 /// Offered by a process that takes [`Message::PunchRequest`] and
 /// [`Message::PunchOffer`].
 pub const PUNCH_FEATURE: &str = "punch";
+/// The most [`Message::PunchRequest`]s a hub answers over one link.
+pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].
 pub const PUNCH_KEY_BYTES: usize = 32;
 pub const LOCAL_CONTROL_SERVICE: &str = "local-control";

@@ -24,7 +24,7 @@ use caudra_config::LinkService;
 #[cfg(test)]
 use caudra_h3::nat::Nat;
 use caudra_h3::{PUNCH_WITHIN, PunchKey, PunchRole, punch};
-use caudra_link::control::{Counter, Hello, Message, PUNCH_FEATURE, ProcessKind};
+use caudra_link::control::{Counter, Hello, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
@@ -71,8 +71,6 @@ const LOCAL_HUB: &str = "the Caudra server of this machine";
 pub(crate) const LINKED_LINE: &str = "Linked to";
 const LOST_LINE: &str = "Lost the link to";
 const DIALING_AGAIN: &str = "dialing it again";
-/// How many punch rounds a probe may ask the hub of a link for.
-const PUNCH_ROUNDS: u32 = 3;
 const HUB_DOES_NOT_PUNCH: &str = "the hub does not punch";
 const ROUND_TAKEN: &str = "a punch round's number is taken";
 
@@ -591,7 +589,11 @@ impl Dialer {
             .as_ref()
             .filter(|_| transport == Some(LinkTransport::Quic) && probing.is_some())
             .map(|endpoint| (&link, endpoint));
-        let mut punches = if punching.is_some() { PUNCH_ROUNDS } else { 0 };
+        let mut punches = if punching.is_some() {
+            MAX_PUNCH_ROUNDS
+        } else {
+            0
+        };
         let mut schedule = ProbeSchedule::new(self.store.first_probe);
         let end = loop {
             tokio::select! {
