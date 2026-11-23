@@ -42,7 +42,7 @@ use super::dial::{Hub, LinkStore};
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
-use super::probe::{DirectOffer, DirectOffers};
+use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION, DONE,
@@ -806,6 +806,24 @@ async fn hear(
                         DirectOffer {
                             server_name,
                             candidates,
+                        },
+                    );
+                }
+            }
+            Ok(Message::PunchOffer {
+                round,
+                key,
+                candidates,
+                in_ms,
+                ..
+            }) => {
+                if let Some(offers) = offers {
+                    offers.offered_punch(
+                        round.0,
+                        PunchOffer {
+                            key,
+                            candidates,
+                            in_ms,
                         },
                     );
                 }

@@ -1,17 +1,19 @@
 //! While a node links to a hub through its connect address, it probes the
 //! hub's direct and Tailscale addresses now and then, then the candidates of
-//! the hub's direct endpoint, and moves the link to the first that takes a
-//! handshake, so a laptop back on the hub's network leaves the relay without
-//! waiting for its link to fail.
+//! the hub's direct endpoint, then, over a link through the relay on QUIC,
+//! a punch through both ends' NATs toward those candidates, and moves the
+//! link to the first that takes a handshake, so a laptop back on the hub's
+//! network leaves the relay without waiting for its link to fail.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use caudra_link::control::{DirectCandidate, DirectVia, MAX_DIRECT_CANDIDATES};
-use caudra_link::{AddressKind, HubAddress, HubPin, HubPins, LinkError};
+use caudra_link::control::{Counter, DirectCandidate, DirectVia, MAX_DIRECT_CANDIDATES, PunchKey};
+use caudra_link::{AddressKind, CloseCode, HubAddress, HubPin, HubPins, LinkError};
 use caudra_proxy::ProxyRoute;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time;
 use url::Url;
 
@@ -32,19 +34,90 @@ pub(super) struct DirectOffer {
     pub(super) candidates: Vec<DirectCandidate>,
 }
 
+/// A hub's answer to a punch request: the round's key, the candidates to
+/// punch toward, and how long after it the hub starts punching.
+#[derive(Debug)]
+pub(super) struct PunchOffer {
+    pub(super) key: PunchKey,
+    pub(super) candidates: Vec<DirectCandidate>,
+    pub(super) in_ms: Counter,
+}
+
+type AwaitedPunches = Arc<Mutex<HashMap<u64, oneshot::Sender<PunchOffer>>>>;
+
 /// The [`DirectOffer`] of each hub that made one, in memory only: a hub
-/// tells it again over each link.
-pub(super) struct DirectOffers(watch::Sender<HashMap<String, DirectOffer>>);
+/// tells it again over each link. And the punch rounds the node asked its
+/// hubs for and awaits the offer of.
+pub(super) struct DirectOffers {
+    offers: watch::Sender<HashMap<String, DirectOffer>>,
+    punches: AwaitedPunches,
+}
+
+/// The offer of one punch round, once the hub makes it. Stops awaiting it
+/// once dropped.
+pub(super) struct AwaitedPunch {
+    round: u64,
+    offer: oneshot::Receiver<PunchOffer>,
+    punches: AwaitedPunches,
+}
+
+impl AwaitedPunch {
+    pub(super) async fn offer(&mut self) -> Result<PunchOffer, LinkError> {
+        (&mut self.offer)
+            .await
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))
+    }
+}
+
+impl Drop for AwaitedPunch {
+    fn drop(&mut self) {
+        self.punches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.round);
+    }
+}
 
 impl DirectOffers {
     pub(super) fn new() -> Self {
-        Self(watch::Sender::new(HashMap::new()))
+        Self {
+            offers: watch::Sender::new(HashMap::new()),
+            punches: AwaitedPunches::default(),
+        }
+    }
+
+    /// Awaits the offer of punch round `round`. `None` while the round is
+    /// awaited already.
+    pub(super) fn await_punch(&self, round: u64) -> Option<AwaitedPunch> {
+        let (answer, offer) = oneshot::channel();
+        let mut punches = self.punches.lock().unwrap_or_else(PoisonError::into_inner);
+        if punches.contains_key(&round) {
+            return None;
+        }
+        punches.insert(round, answer);
+        Some(AwaitedPunch {
+            round,
+            offer,
+            punches: Arc::clone(&self.punches),
+        })
+    }
+
+    /// Hands `offer` to whoever awaits punch round `round`, if anyone does.
+    pub(super) fn offered_punch(&self, round: u64, offer: PunchOffer) {
+        let awaiting = self
+            .punches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&round);
+        if let Some(awaiting) = awaiting {
+            let _ = awaiting.send(offer);
+        }
     }
 
     /// Keeps what hub `id` offered, forgetting its offer once it names no
     /// candidate.
     pub(super) fn keep(&self, id: &str, offer: DirectOffer) {
-        self.0.send_if_modified(|offers| {
+        self.offers.send_if_modified(|offers| {
             if offer.candidates.is_empty() {
                 return offers.remove(id).is_some();
             }
@@ -57,7 +130,7 @@ impl DirectOffers {
     }
 
     fn subscribe(&self) -> watch::Receiver<HashMap<String, DirectOffer>> {
-        self.0.subscribe()
+        self.offers.subscribe()
     }
 }
 
@@ -69,6 +142,10 @@ pub(super) enum Target {
     /// A candidate of the hub's direct endpoint, over QUIC to `address`
     /// with `url` naming the hub.
     Direct { url: Url, address: SocketAddr },
+    /// The candidates of the hub's direct endpoint that a punch from the
+    /// link's own socket gets through to, over QUIC with `url` naming the
+    /// hub.
+    Punch { url: Url },
 }
 
 /// How long until the next probe: `first` at the start and after the hub's
@@ -102,11 +179,13 @@ impl ProbeSchedule {
 
 /// What a probe of hub `pin` tries, in turn: the hub's direct and Tailscale
 /// addresses in the order it listed them, then the IPv6 and then the public
-/// candidates of what it `offered`, less any an HTTP proxy that `route`
-/// picks would carry, since a probe would bypass it.
+/// candidates of what it `offered`, then, if the link can `punch`, a punch
+/// toward those candidates, less any an HTTP proxy that `route` picks would
+/// carry, since a probe would bypass it.
 pub(super) fn candidates(
     pin: &HubPin,
     offered: Option<&DirectOffer>,
+    punch: bool,
     route: impl Fn(&Url) -> ProxyRoute,
 ) -> Vec<Target> {
     let listed = pin
@@ -118,8 +197,13 @@ pub(super) fn candidates(
         })
         .cloned()
         .map(Target::Listed);
-    let mut direct: Vec<_> = offered
-        .and_then(|offer| Some((direct_url(pin, &offer.server_name, &route)?, offer)))
+    let reached =
+        offered.and_then(|offer| Some((direct_url(pin, &offer.server_name, &route)?, offer)));
+    let punched = reached
+        .as_ref()
+        .filter(|_| punch)
+        .map(|(url, _)| Target::Punch { url: url.clone() });
+    let mut direct: Vec<_> = reached
         .into_iter()
         .flat_map(|(url, offer)| {
             offer
@@ -137,6 +221,7 @@ pub(super) fn candidates(
                 .into_iter()
                 .map(|(_, url, address)| Target::Direct { url, address }),
         )
+        .chain(punched)
         .collect()
 }
 
@@ -157,11 +242,13 @@ fn direct_url(pin: &HubPin, server_name: &str, route: impl Fn(&Url) -> ProxyRout
 /// `route` picking proxies, as `schedule` says, until `attempt` proves a
 /// link at one: that link and the target. A hub that lists none is probed
 /// once it lists or offers some, and a change to what it lists or offers
-/// starts the schedule again.
+/// starts the schedule again. Each probe punches too while `punches` has
+/// rounds left, each taking one.
 pub(super) async fn probe<T, F>(
     store: &LinkStore,
     id: &str,
     schedule: &mut ProbeSchedule,
+    punches: &mut u32,
     route: impl Fn(&Url) -> ProxyRoute,
     mut attempt: impl FnMut(Target) -> F,
 ) -> (T, Target)
@@ -171,12 +258,13 @@ where
     let mut saved = store.pins_saved();
     let mut offered = store.direct_offers().subscribe();
     let mut known = Vec::new();
+    let punch = *punches > 0;
     loop {
         saved.borrow_and_update();
         let offer = offered.borrow_and_update().get(id).cloned();
         let listed = match store.load_pin(id).await {
             Ok(pin) => pin
-                .map(|pin| candidates(&pin, offer.as_ref(), &route))
+                .map(|pin| candidates(&pin, offer.as_ref(), punch, &route))
                 .unwrap_or_default(),
             Err(error) => {
                 tracing::debug!(hub = id, %error, "could not read the addresses of a hub to probe");
@@ -198,6 +286,12 @@ where
             "probing the direct addresses of a hub"
         );
         for target in &known {
+            if let Target::Punch { .. } = target {
+                if *punches == 0 {
+                    continue;
+                }
+                *punches -= 1;
+            }
             match attempt(target.clone()).await {
                 Ok(proved) => return (proved, target.clone()),
                 Err(error) => tracing::debug!(
@@ -209,6 +303,8 @@ where
             }
         }
         schedule.failed();
+        #[cfg(test)]
+        store.failed_probes().send_modify(|failed| *failed += 1);
         tracing::debug!(hub = id, next = ?schedule.wait(), "no direct address of a hub took a link");
     }
 }
@@ -331,7 +427,7 @@ mod tests {
             _ => None,
         });
 
-        let tried = candidates(&pin(addresses), None, |url| env.route(url));
+        let tried = candidates(&pin(addresses), None, false, |url| env.route(url));
 
         assert_eq!(
             tried,
@@ -379,18 +475,76 @@ mod tests {
             candidate(IPV6_CANDIDATE, DirectVia::Ipv6),
         ]);
 
-        let tried = candidates(&pin(vec![connect(), direct()]), Some(&offered), |url| {
-            env.route(url)
+        let tried = candidates(
+            &pin(vec![connect(), direct()]),
+            Some(&offered),
+            false,
+            |url| env.route(url),
+        );
+
+        assert_eq!(tried, expected);
+    }
+
+    fn punch_target() -> Target {
+        Target::Punch {
+            url: DIRECT_URL.parse().unwrap(),
+        }
+    }
+
+    #[test_case(true, vec![direct_target(PUBLIC_CANDIDATE), punch_target()] ; "punches_last")]
+    #[test_case(false, vec![direct_target(PUBLIC_CANDIDATE)] ; "never_punches_unless_it_may")]
+    fn probes_punch_after_dialing_each_candidate(punch: bool, expected: Vec<Target>) {
+        let offered = offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)]);
+
+        let tried = candidates(&pin(vec![connect()]), Some(&offered), punch, |_| {
+            ProxyRoute::direct()
         });
 
         assert_eq!(tried, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_punches_only_while_rounds_are_left() {
+        let (store, _state) = store_listing(vec![connect()]).await;
+        store.direct_offers().keep(
+            HUB,
+            offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)]),
+        );
+        let tries = Mutex::new(Vec::new());
+        let mut punches = 1;
+
+        probe(
+            &store,
+            HUB,
+            &mut ProbeSchedule::new(FIRST_PROBE),
+            &mut punches,
+            |_| ProxyRoute::direct(),
+            |target| {
+                let mut tries = tries.lock().unwrap_or_else(PoisonError::into_inner);
+                tries.push(target);
+                let answer = if tries.len() > FAILED_PROBES {
+                    Ok(PROVED)
+                } else {
+                    unreachable()
+                };
+                async move { answer }
+            },
+        )
+        .await;
+
+        let direct = direct_target(PUBLIC_CANDIDATE);
+        assert_eq!(
+            *tries.lock().unwrap(),
+            [direct.clone(), punch_target(), direct.clone(), direct]
+        );
+        assert_eq!(punches, 0);
     }
 
     #[test]
     fn a_hub_without_a_connect_address_offers_no_direct_target() {
         let offered = offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)]);
 
-        let tried = candidates(&pin(vec![direct()]), Some(&offered), |_| {
+        let tried = candidates(&pin(vec![direct()]), Some(&offered), false, |_| {
             ProxyRoute::direct()
         });
 
@@ -434,6 +588,7 @@ mod tests {
             &store,
             HUB,
             &mut schedule,
+            &mut 0,
             |_| ProxyRoute::direct(),
             |_| {
                 let mut tries = tries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -476,6 +631,7 @@ mod tests {
             &store,
             HUB,
             &mut schedule,
+            &mut 0,
             |_| ProxyRoute::direct(),
             |_| async { Ok(started.elapsed()) },
         )
@@ -510,6 +666,7 @@ mod tests {
             &store,
             HUB,
             &mut schedule,
+            &mut 0,
             |_| ProxyRoute::direct(),
             |_| async { Ok(started.elapsed()) },
         )

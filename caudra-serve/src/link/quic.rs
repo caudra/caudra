@@ -13,9 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+#[cfg(test)]
+use caudra_h3::nat::{Nat, NatSocket};
+#[cfg(test)]
+use caudra_h3::punching_endpoint;
 use caudra_h3::{
-    Carried, H3_ALPN, MAX_FIELD_SECTION, OpenError, client_endpoint, client_transport, connect,
-    open_websocket, websocket_opening,
+    Carried, H3_ALPN, MAX_FIELD_SECTION, OpenError, Puncher, client_transport, connect,
+    open_websocket, punch_endpoint, websocket_opening,
 };
 use caudra_link::transport::{Frames, WebSocketTransport, connect_tls};
 use caudra_link::{AddressKind, CloseCode, HubAddress, LinkError};
@@ -78,12 +82,35 @@ impl LinkTransport {
     }
 }
 
+/// The endpoint a link over QUIC dials from, and what punches holes from
+/// its socket, so a punch opens the mappings a dial from it then uses.
+#[derive(Clone)]
+pub(super) struct LinkEndpoint {
+    pub(super) endpoint: Endpoint,
+    pub(super) puncher: Puncher,
+}
+
+impl LinkEndpoint {
+    pub(super) fn open() -> Result<Self, LinkError> {
+        let (endpoint, puncher) = punch_endpoint().map_err(lost)?;
+        Ok(Self { endpoint, puncher })
+    }
+
+    /// An endpoint whose socket sits behind `nat`.
+    #[cfg(test)]
+    pub(super) fn behind(nat: Nat) -> Result<Self, LinkError> {
+        let socket = NatSocket::bind(nat)?;
+        let (endpoint, puncher) = punching_endpoint(socket, None)?;
+        Ok(Self { endpoint, puncher })
+    }
+}
+
 /// A link socket a race dialed, what carries it if to a connect address,
 /// and the endpoint its QUIC connection sends from.
 pub(super) struct Dialed {
     pub(super) frames: Frames,
     pub(super) transport: Option<LinkTransport>,
-    pub(super) endpoint: Option<Endpoint>,
+    pub(super) endpoint: Option<LinkEndpoint>,
 }
 
 /// Which transport the next dial to a connect address starts with.
@@ -131,6 +158,9 @@ pub(super) struct Raced<T> {
 pub(super) struct Races {
     routes: Mutex<HashMap<String, Route>>,
     head_start: Duration,
+    /// The NAT a test puts each endpoint a dial over QUIC opens behind.
+    #[cfg(test)]
+    nat: Option<Nat>,
 }
 
 /// What a connect address's last proven link and failed handshakes over
@@ -199,7 +229,27 @@ impl Races {
         Self {
             routes: Mutex::default(),
             head_start,
+            #[cfg(test)]
+            nat: None,
         }
+    }
+
+    /// Puts each endpoint a dial over QUIC opens behind `nat`.
+    #[cfg(test)]
+    pub(super) fn behind(self, nat: Nat) -> Self {
+        Self {
+            nat: Some(nat),
+            ..self
+        }
+    }
+
+    /// An endpoint for a dial over QUIC to open.
+    pub(super) fn endpoint(&self) -> Result<LinkEndpoint, LinkError> {
+        #[cfg(test)]
+        if let Some(nat) = self.nat {
+            return LinkEndpoint::behind(nat);
+        }
+        LinkEndpoint::open()
     }
 
     /// Dials `address`: a connect address that no HTTP proxy carries over
@@ -228,7 +278,7 @@ impl Races {
         }
         let handshake = QuicHandshake::default();
         let quic = async {
-            let (frames, endpoint) = dial(&url, &handshake).await?;
+            let (frames, endpoint) = dial(&url, &handshake, self.endpoint()?).await?;
             Ok(Dialed {
                 frames,
                 transport: Some(LinkTransport::Quic),
@@ -495,13 +545,14 @@ fn vague(error: &LinkError) -> bool {
 }
 
 /// A link socket to the hub at connect address `url`, over a QUIC
-/// connection of its own, and the endpoint that connection sends from.
-/// Tells `handshake` once the connection's QUIC handshake completed.
+/// connection from `endpoint`, and that endpoint. Tells `handshake` once the
+/// connection's QUIC handshake completed.
 pub(super) async fn dial(
     url: &Url,
     handshake: &QuicHandshake,
-) -> Result<(Frames, Endpoint), LinkError> {
-    let (socket, endpoint) = open(url, handshake).await?;
+    endpoint: LinkEndpoint,
+) -> Result<(Frames, LinkEndpoint), LinkError> {
+    let (socket, endpoint) = open(url, handshake, endpoint).await?;
     Ok((WebSocketTransport.opened(socket).await, endpoint))
 }
 
@@ -511,9 +562,10 @@ pub(super) async fn dial_at(
     url: &Url,
     addresses: &[SocketAddr],
     handshake: &QuicHandshake,
-) -> Result<(Frames, Endpoint), LinkError> {
-    let (socket, endpoint) = open_at(url, addresses, handshake).await?;
-    Ok((WebSocketTransport.opened(socket).await, endpoint))
+    endpoint: &LinkEndpoint,
+) -> Result<Frames, LinkError> {
+    let socket = open_at(url, addresses, handshake, endpoint).await?;
+    Ok(WebSocketTransport.opened(socket).await)
 }
 
 /// Waits, at most [`WIND_DOWN_WITHIN`], until each connection `endpoint`
@@ -524,11 +576,16 @@ pub(super) async fn wind_down(endpoint: Endpoint) {
 }
 
 /// The bytes of a WebSocket that a hub at connect address `url` opened
-/// once its SETTINGS enabled extended CONNECT, telling `handshake` once the
-/// QUIC handshake completed.
-async fn open(url: &Url, handshake: &QuicHandshake) -> Result<(Carried, Endpoint), LinkError> {
+/// over a connection from `endpoint` once its SETTINGS enabled extended
+/// CONNECT, telling `handshake` once the QUIC handshake completed.
+async fn open(
+    url: &Url,
+    handshake: &QuicHandshake,
+    endpoint: LinkEndpoint,
+) -> Result<(Carried, LinkEndpoint), LinkError> {
     let host = url.host_str().ok_or(LinkError::Invitation)?;
-    open_at(url, &resolve(url, host).await?, handshake).await
+    let socket = open_at(url, &resolve(url, host).await?, handshake, &endpoint).await?;
+    Ok((socket, endpoint))
 }
 
 /// [`open`] at the first of `addresses` that answers, naming the hub as
@@ -537,7 +594,8 @@ async fn open_at(
     url: &Url,
     addresses: &[SocketAddr],
     handshake: &QuicHandshake,
-) -> Result<(Carried, Endpoint), LinkError> {
+    endpoint: &LinkEndpoint,
+) -> Result<Carried, LinkError> {
     if url.scheme() != SECURE_WEBSOCKET || url.fragment().is_some() {
         return Err(LinkError::Invitation);
     }
@@ -546,13 +604,12 @@ async fn open_at(
     let opening = websocket_opening(url)
         .and_then(|opening| opening.body(()).ok())
         .ok_or(LinkError::Invitation)?;
-    let endpoint = client_endpoint().map_err(lost)?;
-    let connection = connect(&endpoint, config, addresses, host)
+    let connection = connect(&endpoint.endpoint, config, addresses, host)
         .await
         .map_err(lost)?;
     handshake.complete();
     match open_websocket(connection, opening, MAX_FIELD_SECTION).await {
-        Ok(opened) => Ok((opened.socket, endpoint)),
+        Ok(opened) => Ok(opened.socket),
         Err(OpenError::Refused { status, refusal }) => Err(LinkError::Refused {
             status,
             said: refusal.said().await,
@@ -726,7 +783,7 @@ mod tests {
     use caudra_proxy::ProxyEnv;
     use futures_util::{SinkExt, StreamExt};
     use hyper::body::Bytes;
-    use quinn::{ApplicationClose, ConnectionError, Endpoint, RecvStream, VarInt};
+    use quinn::{ApplicationClose, ConnectionError, RecvStream, VarInt};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
@@ -740,9 +797,9 @@ mod tests {
         scripted_hub,
     };
     use super::{
-        Cycle, HEAD_START, Lead, Leg, LinkTransport, MAX_FIELD_SECTION, QUIC_BROKEN_AT_MOST,
-        QUIC_BROKEN_FOR, QuicHandshake, REFUSAL_GRACE, Races, completed, open, race, races_by,
-        wind_down,
+        Cycle, HEAD_START, Lead, Leg, LinkEndpoint, LinkTransport, MAX_FIELD_SECTION,
+        QUIC_BROKEN_AT_MOST, QUIC_BROKEN_FOR, QuicHandshake, REFUSAL_GRACE, Races, completed, open,
+        race, races_by, wind_down,
     };
     use crate::http3::H3_NO_ERROR;
 
@@ -1232,7 +1289,7 @@ mod tests {
         let hub = scripted_hub(host, WINDOW);
         let handshake = QuicHandshake::default();
         let url = Url::parse(&format!("wss://{host}{LINK_PATH}")).unwrap();
-        let mut dialing = pin!(open(&url, &handshake));
+        let mut dialing = pin!(open(&url, &handshake, LinkEndpoint::open().unwrap()));
 
         let (told_before, _connection) = time::timeout(WAIT, async {
             let incoming = tokio::select! {
@@ -1256,10 +1313,11 @@ mod tests {
         assert!(!told_before);
     }
 
-    async fn opened(host: &str) -> Result<(Carried, Endpoint), LinkError> {
+    async fn opened(host: &str) -> Result<(Carried, LinkEndpoint), LinkError> {
         open(
             &Url::parse(&format!("wss://{host}{LINK_PATH}")).unwrap(),
             &QuicHandshake::default(),
+            LinkEndpoint::open()?,
         )
         .await
     }
@@ -1600,7 +1658,7 @@ mod tests {
         node.block_on(async {
             let (socket, endpoint) = opened(host).await.unwrap();
             drop(socket);
-            wind_down(endpoint).await;
+            wind_down(endpoint.endpoint).await;
         });
         drop(node);
 

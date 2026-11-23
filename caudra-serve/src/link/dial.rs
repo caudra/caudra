@@ -8,7 +8,9 @@
 #[cfg(unix)]
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -19,7 +21,10 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, Hello, Message, ProcessKind};
+#[cfg(test)]
+use caudra_h3::nat::Nat;
+use caudra_h3::{PUNCH_WITHIN, PunchKey, PunchRole, punch};
+use caudra_link::control::{Counter, Hello, Message, PUNCH_FEATURE, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
@@ -31,7 +36,6 @@ use caudra_link::{
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use quinn::Endpoint;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
@@ -45,7 +49,7 @@ use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
 use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Target};
-use super::quic::{self, Cycle, Dialed, LinkTransport, QuicHandshake, Raced, Races};
+use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
 use crate::print_line;
 
@@ -67,6 +71,10 @@ const LOCAL_HUB: &str = "the Caudra server of this machine";
 pub(crate) const LINKED_LINE: &str = "Linked to";
 const LOST_LINE: &str = "Lost the link to";
 const DIALING_AGAIN: &str = "dialing it again";
+/// How many punch rounds a probe may ask the hub of a link for.
+const PUNCH_ROUNDS: u32 = 3;
+const HUB_DOES_NOT_PUNCH: &str = "the hub does not punch";
+const ROUND_TAKEN: &str = "a punch round's number is taken";
 
 /// This machine's link key and the hubs it trusts.
 pub struct LinkStore {
@@ -82,6 +90,9 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
+    /// Counts each probe that no target took a link at.
+    #[cfg(test)]
+    failed_probes: watch::Sender<usize>,
 }
 
 /// The hubs a node trusts. Every call reads or writes their file, so async
@@ -133,7 +144,14 @@ impl LinkStore {
             first_probe: FIRST_PROBE,
             pins_saved: watch::Sender::new(()),
             direct_offers: DirectOffers::new(),
+            #[cfg(test)]
+            failed_probes: watch::Sender::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn failed_probes(&self) -> &watch::Sender<usize> {
+        &self.failed_probes
     }
 
     #[cfg(test)]
@@ -159,6 +177,15 @@ impl LinkStore {
     pub(super) fn with_quic_head_start(self, head_start: Duration) -> Self {
         Self {
             races: Races::with_head_start(head_start),
+            ..self
+        }
+    }
+
+    /// The store with each endpoint a dial over QUIC opens behind `nat`.
+    #[cfg(test)]
+    pub(super) fn behind(self, nat: Nat) -> Self {
+        Self {
+            races: self.races.behind(nat),
             ..self
         }
     }
@@ -318,7 +345,7 @@ pub(crate) async fn pair(
     let id = linked.session.peer_identity().fingerprint().to_string();
     linked.session.close().await;
     if let Some(endpoint) = linked.endpoint {
-        quic::wind_down(endpoint).await;
+        quic::wind_down(endpoint.endpoint).await;
     }
     let mut pin = store
         .load_pin(&id)
@@ -344,11 +371,11 @@ pub(crate) struct Dialer {
 
 /// A link a handshake proved, what carries it if to a connect address, and
 /// the endpoint of the QUIC connection that carries it.
-struct Linked<S = Session> {
-    session: S,
+pub(super) struct Linked<S = Session> {
+    pub(super) session: S,
     path: LinkPath,
     transport: Option<LinkTransport>,
-    endpoint: Option<Endpoint>,
+    endpoint: Option<LinkEndpoint>,
 }
 
 /// A link started over a proven session, its driver running.
@@ -359,6 +386,8 @@ struct Live {
     path: LinkPath,
     /// What carries it, known only for a link to a connect address.
     transport: Option<LinkTransport>,
+    /// The endpoint its QUIC connection sends from, if it runs over QUIC.
+    endpoint: Option<LinkEndpoint>,
     /// Notes it as the link open to its hub, once a move made it so.
     opened: Option<Opened>,
 }
@@ -375,7 +404,7 @@ enum Serving {
 pub(super) enum Tried {
     /// Linked across a path, over a network transport if to a connect
     /// address.
-    Linked(Box<Session>, LinkPath, Option<LinkTransport>),
+    Linked(Box<Linked>),
     /// The hub's pin went, no longer allows a link, or the hub said it
     /// revoked the node.
     Ended(HubEnd),
@@ -410,13 +439,13 @@ impl Dialer {
             };
             match tried {
                 Tried::Ended(end) => return Ok(end),
-                Tried::Linked(session, path, transport) => {
-                    self.activity.connected(&hub, path, transport);
+                Tried::Linked(linked) => {
+                    self.activity.connected(&hub, linked.path, linked.transport);
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let mut live = self.start(&hub, *session, epoch, path, transport);
+                    let mut live = self.start(&hub, *linked, epoch);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
@@ -465,17 +494,15 @@ impl Dialer {
         }
     }
 
-    /// Starts link `epoch` to `hub` over `session`, across `path`, which
-    /// `transport` carries if to a connect address. `None` when it did not
-    /// start.
-    fn start(
-        &self,
-        hub: &Hub,
-        session: Session,
-        epoch: u64,
-        path: LinkPath,
-        transport: Option<LinkTransport>,
-    ) -> Option<Live> {
+    /// Starts link `epoch` to `hub` over the session of `linked`. `None`
+    /// when it did not start.
+    fn start(&self, hub: &Hub, linked: Linked, epoch: u64) -> Option<Live> {
+        let Linked {
+            session,
+            path,
+            transport,
+            endpoint,
+        } = linked;
         let hub_identity = session.peer_identity().clone();
         let options = LinkOptions {
             addresses: Vec::new(),
@@ -493,6 +520,7 @@ impl Dialer {
                 hub_identity,
                 path,
                 transport,
+                endpoint,
                 opened: None,
             }),
             Err(error) => {
@@ -518,8 +546,9 @@ impl Dialer {
             mut driven,
             hub_identity,
             path,
+            transport,
+            endpoint,
             opened,
-            ..
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -558,6 +587,11 @@ impl Dialer {
             Hub::Paired { id, .. } if path == LinkPath::Relay => Some(id.as_str()),
             _ => None,
         };
+        let punching = endpoint
+            .as_ref()
+            .filter(|_| transport == Some(LinkTransport::Quic) && probing.is_some())
+            .map(|endpoint| (&link, endpoint));
+        let mut punches = if punching.is_some() { PUNCH_ROUNDS } else { 0 };
         let mut schedule = ProbeSchedule::new(self.store.first_probe);
         let end = loop {
             tokio::select! {
@@ -579,7 +613,7 @@ impl Dialer {
                     }
                     break Ok(Serving::Ended(None));
                 },
-                proven = self.probed(probing, &mut schedule) => {
+                proven = self.probed(probing, &mut schedule, punching, &mut punches) => {
                     if let Some(moved) = self.switch(hub, proven, *epoch + 1, &mut driven).await {
                         *epoch += 1;
                         break Ok(Serving::Moved(Box::new(moved)));
@@ -601,9 +635,16 @@ impl Dialer {
 
     /// A link to paired hub `id` that a probe of its direct and Tailscale
     /// addresses and its direct endpoint proved as `schedule` says, and the
-    /// target. Without `id`, as for a link that no connect address carries,
-    /// it never resolves.
-    async fn probed(&self, id: Option<&str>, schedule: &mut ProbeSchedule) -> (Linked, Target) {
+    /// target, punching over `punching`, the link and the endpoint it sends
+    /// from, while `punches` has rounds left. Without `id`, as for a link
+    /// that no connect address carries, it never resolves.
+    async fn probed(
+        &self,
+        id: Option<&str>,
+        schedule: &mut ProbeSchedule,
+        punching: Option<(&Link, &LinkEndpoint)>,
+        punches: &mut u32,
+    ) -> (Linked, Target) {
         let Some(id) = id else {
             return std::future::pending().await;
         };
@@ -612,6 +653,7 @@ impl Dialer {
             store,
             id,
             schedule,
+            punches,
             caudra_config::proxy_route,
             |target| async move {
                 let handshake =
@@ -621,8 +663,12 @@ impl Dialer {
                         linked(store, &address, Cycle::Shared, handshake).await
                     }
                     Target::Direct { url, address } => {
-                        linked_direct(&url, address, handshake).await
+                        linked_direct(store, &url, address, handshake).await
                     }
+                    Target::Punch { url } => match punching {
+                        Some(punching) => linked_punched(store, &url, punching, handshake).await,
+                        None => Err(LinkError::Protocol(HUB_DOES_NOT_PUNCH)),
+                    },
                 }
             },
         )
@@ -643,7 +689,7 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let mut live = self.start(hub, proven.session, epoch, proven.path, proven.transport)?;
+        let mut live = self.start(hub, proven, epoch)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -1049,6 +1095,7 @@ where
 /// that `handshake` proves. The dial gets [`DIRECT_CONNECT_TIMEOUT`], and
 /// the handshake its own deadline.
 async fn linked_direct<F>(
+    store: &LinkStore,
     url: &Url,
     at: SocketAddr,
     handshake: impl FnOnce(Frames) -> F,
@@ -1056,9 +1103,24 @@ async fn linked_direct<F>(
 where
     F: Future<Output = Result<Session, LinkError>>,
 {
-    let (frames, endpoint) = time::timeout(
+    linked_from(store.races.endpoint()?, url, at, handshake).await
+}
+
+/// A link over QUIC from `endpoint` to a hub's direct endpoint at `at`,
+/// which `url` names, that `handshake` proves. The dial gets
+/// [`DIRECT_CONNECT_TIMEOUT`], and the handshake its own deadline.
+async fn linked_from<F>(
+    endpoint: LinkEndpoint,
+    url: &Url,
+    at: SocketAddr,
+    handshake: impl FnOnce(Frames) -> F,
+) -> Result<Linked, LinkError>
+where
+    F: Future<Output = Result<Session, LinkError>>,
+{
+    let frames = time::timeout(
         DIRECT_CONNECT_TIMEOUT,
-        quic::dial_at(url, &[at], &QuicHandshake::default()),
+        quic::dial_at(url, &[at], &QuicHandshake::default(), &endpoint),
     )
     .await
     .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))?;
@@ -1070,14 +1132,76 @@ where
     })
 }
 
+/// [`linked_from`] the endpoint of `link`, the link through the relay, to
+/// the candidate of a hub's direct endpoint, which `url` names, that a punch
+/// round the hub offered over `link` got through to: the hub's NAT then
+/// takes the dial from the mapping the punch opened.
+async fn linked_punched<F>(
+    store: &LinkStore,
+    url: &Url,
+    (link, endpoint): (&Link, &LinkEndpoint),
+    handshake: impl FnOnce(Frames) -> F,
+) -> Result<Linked, LinkError>
+where
+    F: Future<Output = Result<Session, LinkError>>,
+{
+    if !link
+        .ready()
+        .await?
+        .selected
+        .features
+        .contains(PUNCH_FEATURE)
+    {
+        return Err(LinkError::Protocol(HUB_DOES_NOT_PUNCH));
+    }
+    let round = getrandom::u64().map_err(io::Error::other)?;
+    let (Some(mut offered), Some(mut heard)) = (
+        store.direct_offers.await_punch(round),
+        endpoint.puncher.listen(round),
+    ) else {
+        return Err(LinkError::Protocol(ROUND_TAKEN));
+    };
+    let local = endpoint
+        .endpoint
+        .local_addr()
+        .into_iter()
+        .filter(|address| !address.ip().is_unspecified())
+        .collect();
+    link.control().send(Message::PunchRequest {
+        round: Counter(round),
+        local,
+    })?;
+    let offer = time::timeout(DIRECT_CONNECT_TIMEOUT, offered.offer())
+        .await
+        .map_err(|_| LinkError::Timeout)??;
+    let targets: Vec<_> = offer
+        .candidates
+        .iter()
+        .map(|candidate| candidate.address)
+        .collect();
+    let mut through = None;
+    punch(
+        &endpoint.puncher,
+        &mut heard,
+        &PunchKey::new(offer.key.bytes()),
+        PunchRole::Dialer,
+        &targets,
+        PUNCH_WITHIN + Duration::from_millis(offer.in_ms.0).min(PUNCH_WITHIN),
+        |from| {
+            through = Some(from);
+            ControlFlow::Break(())
+        },
+    )
+    .await;
+    let at = through.ok_or(LinkError::Timeout)?;
+    tracing::debug!(%at, ?targets, "a punch got through to a hub's direct endpoint");
+    linked_from(endpoint.clone(), url, at, handshake).await
+}
+
 /// What a handshake with `hub` came to.
 fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
     match linked {
-        Ok(linked) => Ok(Tried::Linked(
-            Box::new(linked.session),
-            linked.path,
-            linked.transport,
-        )),
+        Ok(linked) => Ok(Tried::Linked(Box::new(linked))),
         Err(error) if error.is_storage_refusal() => Err(error),
         Err(error) => {
             tracing::debug!(%hub, %error, "a hub dropped the handshake");
@@ -1228,7 +1352,6 @@ pub(crate) mod socket {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::net::{Ipv4Addr, SocketAddr};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1237,7 +1360,9 @@ mod tests {
         Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, dial_order, ends_a_try_in, ends_the_dial,
         in_turn, linked_through,
     };
-    use crate::link::quic::{Cycle, Dialed, Lead, LinkTransport, QuicHandshake, Raced};
+    use crate::link::quic::{
+        Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
+    };
     use crate::test_server::private_dir;
     use caudra_link::transport::{Frames, memory_pair};
     use caudra_link::{
@@ -1246,7 +1371,6 @@ mod tests {
     use futures_util::future::{self, BoxFuture};
     use futures_util::{FutureExt, SinkExt, StreamExt};
     use hyper::body::Bytes;
-    use quinn::Endpoint;
     use test_case::test_case;
     use tokio::time;
 
@@ -1475,7 +1599,6 @@ mod tests {
     ) {
         let state = private_dir();
         let (store, address) = connecting(state.path());
-        let endpoint = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         let handshakes = AtomicUsize::new(0);
 
         let linked = linked_through(
@@ -1492,7 +1615,7 @@ mod tests {
                     dialed: Dialed {
                         frames: memory_pair().0,
                         transport: Some(LinkTransport::Quic),
-                        endpoint: Some(endpoint),
+                        endpoint: Some(LinkEndpoint::open().unwrap()),
                     },
                     quic_whole: false,
                 })

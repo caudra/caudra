@@ -312,8 +312,12 @@ fn a_terminal_over_a_quic_link_outlives_a_move_of_the_node() {
     let (open, endpoint) = node
         .runtime
         .block_on(async {
-            let (frames, endpoint) =
-                quic::dial(invitation.dial_address(), &quic::QuicHandshake::default()).await?;
+            let (frames, endpoint) = quic::dial(
+                invitation.dial_address(),
+                &quic::QuicHandshake::default(),
+                quic::LinkEndpoint::open()?,
+            )
+            .await?;
             Ok::<_, LinkError>((node.pair_over(frames, &invitation).await?, endpoint))
         })
         .unwrap();
@@ -339,11 +343,11 @@ fn a_terminal_over_a_quic_link_outlives_a_move_of_the_node() {
     let moved_to = moved.local_addr().unwrap();
     {
         let _entered = linked.node.runtime.enter();
-        endpoint.rebind(moved).unwrap();
+        endpoint.endpoint.rebind(moved).unwrap();
     }
 
     let echoed = linked.rig.hub.block_on(echoed(&mut socket, MOVED));
     assert!(echoed, "{NEVER_ECHOED}");
-    assert_eq!(endpoint.local_addr().unwrap(), moved_to);
+    assert_eq!(endpoint.endpoint.local_addr().unwrap(), moved_to);
     assert!(!linked.open.driven.is_finished());
 }
