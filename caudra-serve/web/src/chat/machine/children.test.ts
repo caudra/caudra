@@ -14,7 +14,7 @@ import { chatStory, effects, given, LOAD_SIDE_EFFECTS, message, model, opens, sa
 import type { ChatModel } from "@/chat/machine/model"
 import { itemsOf } from "@/chat/reducer"
 import { ConversationRunning, useStreaming } from "@/chat/streaming"
-import { rowDeriver } from "@/chat/timeline"
+import { rowDeriver, rowIds } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChildBackground, ChildTier, Subagent } from "@/chat/types"
 import { LIST_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
@@ -331,7 +331,7 @@ describe("a Vendor child's calls", () => {
   /** Every item key a row of the timeline shows, by turn. */
   const rowKeys = (current: ChatModel): string[][] => {
     const byTurn = new Map<string, string[]>()
-    for (const row of derive(session(current))) byTurn.set(row.turn, [...(byTurn.get(row.turn) ?? []), ...(row.kind === "work-group" ? row.ids : [row.id])])
+    for (const row of derive(session(current))) byTurn.set(row.turn, [...(byTurn.get(row.turn) ?? []), ...rowIds(row)])
     return [...byTurn.values()]
   }
   /** Where the child's card shows: as a row of its own, or under the delegating call. */
