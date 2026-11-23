@@ -13,8 +13,11 @@ use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use http::header::InvalidHeaderValue;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
-    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, COOKIE, ETAG, HOST, LAST_MODIFIED, PROXY_AUTHORIZATION, REFERRER_POLICY,
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL, UPGRADE, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use hyper::ext::Protocol;
@@ -34,7 +37,7 @@ use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
     request_host, require_cli, require_credential, require_known_host, require_same_origin,
 };
-use crate::browser::VIEWER_TICKET_PATH;
+use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
 use crate::commissions;
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
@@ -67,7 +70,7 @@ use crate::remote_media;
 use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
-use crate::workbench::STREAM_TICKET_PATH;
+use crate::workbench::{BINARY_HEADER, HASH_HEADER, STREAM_TICKET_PATH};
 use crate::{Ingress, Peer, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -106,6 +109,36 @@ pub(crate) const FRAME_SANDBOX: &str =
 /// What the hub adds to every reply of a node's interfaces, which no page
 /// renders.
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
+/// The headers a node's reply keeps on the hub's origin: none of them
+/// redirects the browser, stores anything on the origin or clears it.
+const NODE_REPLY_HEADERS: [HeaderName; 19] = [
+    ACCEPT_RANGES,
+    ALLOW,
+    CACHE_CONTROL,
+    CONTENT_DISPOSITION,
+    CONTENT_ENCODING,
+    CONTENT_LANGUAGE,
+    CONTENT_LENGTH,
+    CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE,
+    ETAG,
+    LAST_MODIFIED,
+    VARY,
+    X_CONTENT_TYPE_OPTIONS,
+    SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_EXTENSIONS,
+    SEC_WEBSOCKET_PROTOCOL,
+    BINARY_HEADER,
+    HASH_HEADER,
+];
+/// What a node's reply keeps beside [`NODE_REPLY_HEADERS`] when it opens a
+/// socket.
+const SWITCHING_HEADERS: [HeaderName; 2] = [CONNECTION, UPGRADE];
+/// The CORS headers DevTools' frame needs to load its module scripts, which
+/// only frame content keeps, as it does the DOM frame's resource policy.
+const CORS_HEADER_PREFIX: &str = "access-control-";
+const NODE_REDIRECTED: &str = "The node answered with a redirect, which the hub never follows\n";
 pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
 pub(crate) const NODE_OFFLINE: &str =
     "This node is paired but not linked now; start Caudra on it and try again\n";
@@ -312,6 +345,48 @@ impl NodeClass {
             Self::Frame => FRAME_SANDBOX,
         }
     }
+
+    /// Whether a node's reply of `status` keeps the header `name`.
+    fn keeps(self, status: StatusCode, name: &HeaderName) -> bool {
+        #[cfg(test)]
+        if name == crate::compression::COMPRESSIBLE_ROUTE {
+            return true;
+        }
+        NODE_REPLY_HEADERS.contains(name)
+            || (status == StatusCode::SWITCHING_PROTOCOLS && SWITCHING_HEADERS.contains(name))
+            || (self == Self::Frame
+                && (name.as_str().starts_with(CORS_HEADER_PREFIX)
+                    || name == CROSS_ORIGIN_RESOURCE_POLICY))
+    }
+
+    /// `response` with this class's policy joined to any of its own.
+    fn sandboxed(self, mut response: Response) -> Response {
+        response.headers_mut().append(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(self.sandbox()),
+        );
+        response
+    }
+
+    /// What a node's `reply` hands the browser: no redirect, and only the
+    /// headers this class keeps.
+    fn confined(self, mut reply: Response) -> Response {
+        let status = reply.status();
+        if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+            tracing::warn!(%status, "node redirect refused");
+            return (StatusCode::BAD_GATEWAY, NODE_REDIRECTED).into_response();
+        }
+        let headers = reply.headers_mut();
+        let refused: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| !self.keeps(status, name))
+            .cloned()
+            .collect();
+        for name in refused {
+            headers.remove(name);
+        }
+        reply
+    }
 }
 
 /// Hands a request under a node's prefix to that node. A socket opening
@@ -355,13 +430,15 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
     if admitted.status() != StatusCode::NO_CONTENT {
         return admitted;
     }
-    match state.auth.mint_socket_ticket(scope, holder, Instant::now()) {
-        Ok(ticket) => Json(TicketReply { ticket }).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "no socket ticket");
-            (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
-        }
-    }
+    NodeClass::Interface.sandboxed(
+        match state.auth.mint_socket_ticket(scope, holder, Instant::now()) {
+            Ok(ticket) => Json(TicketReply { ticket }).into_response(),
+            Err(error) => {
+                tracing::error!(%error, "no socket ticket");
+                (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
+            }
+        },
+    )
 }
 
 /// What the hub tells a node of the caller of `request`, noting the route
@@ -374,22 +451,13 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
     caller
 }
 
-/// What the node `request` addresses answers, or why the hub refused it,
-/// under the policy of the request's class, with no cookie and none of the
-/// headers only the hub may set.
+/// What the node `request` addresses answers, [`NodeClass::confined`], or
+/// why the hub refused it, under the policy of the request's class.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
-    let mut response = match addressed(nodes, class, caller, request).await {
-        Ok((node, request)) => node.http(request).await,
+    class.sandboxed(match addressed(nodes, class, caller, request).await {
+        Ok((node, request)) => class.confined(node.http(request).await),
         Err(refusal) => *refusal,
-    };
-    let headers = response.headers_mut();
-    headers.remove(SET_COOKIE);
-    remove_reserved(headers);
-    headers.append(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(class.sandbox()),
-    );
-    response
+    })
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
@@ -525,23 +593,18 @@ pub(crate) async fn reach(
 }
 
 /// Drops what proves who the browser is to the hub, which no node needs,
-/// and every header only the hub may set for a node.
+/// and every header in the hub's reserved namespace, which only the hub
+/// sets for a node.
 fn strip_credentials(headers: &mut HeaderMap) {
-    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
-        headers.remove(name);
-    }
-    remove_reserved(headers);
-}
-
-/// Drops every header in the hub's reserved namespace, which only the hub
-/// sets, both ways.
-fn remove_reserved(headers: &mut HeaderMap) {
     let reserved: Vec<HeaderName> = headers
         .keys()
         .filter(|name| name.as_str().starts_with(HUB_HEADER_PREFIX))
         .cloned()
         .collect();
-    for name in reserved {
+    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION]
+        .into_iter()
+        .chain(reserved)
+    {
         headers.remove(name);
     }
 }
@@ -692,8 +755,8 @@ mod tests {
     use futures_util::future::BoxFuture;
     use http::Method;
     use http::header::{
-        AUTHORIZATION, CONNECTION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
-        UPGRADE,
+        ACCESS_CONTROL_ALLOW_ORIGIN, LINK, LOCATION, ORIGIN, SEC_WEBSOCKET_KEY,
+        SEC_WEBSOCKET_VERSION, SET_COOKIE, STRICT_TRANSPORT_SECURITY,
     };
     use test_case::test_case;
     use tracing::Level;
@@ -741,6 +804,19 @@ mod tests {
     const SOME_VALUE: &str = "someone";
     const FOREIGN_HOST: &str = "elsewhere.example";
     const UNKNOWN_API_PATH: &str = "/api/no-such-route";
+    const ANSWERED_HEADERS: [(HeaderName, &str); 11] = [
+        (CONTENT_TYPE, HTML),
+        (ETAG, "\"tag\""),
+        (BINARY_HEADER, "false"),
+        (ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (LOCATION, DEVICES_PATH),
+        (SET_COOKIE, HOSTILE_COOKIE),
+        (STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+        (LINK, "</sw.js>; rel=preload"),
+        (HeaderName::from_static("clear-site-data"), "\"*\""),
+        (HeaderName::from_static("refresh"), "0; url=/api/devices"),
+        (HeaderName::from_static("service-worker-allowed"), "/"),
+    ];
 
     /// Loopback is always the last link, and the advice for a server no
     /// other device reaches tells a wildcard with no other address from a
@@ -1035,6 +1111,54 @@ mod tests {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     }
 
+    /// A node cannot send the browser elsewhere on the hub's origin, where
+    /// it would follow with the device token, method and body.
+    #[test_case(NodeClass::Interface, StatusCode::TEMPORARY_REDIRECT ; "interface_temporary")]
+    #[test_case(NodeClass::Interface, StatusCode::PERMANENT_REDIRECT ; "interface_permanent")]
+    #[test_case(NodeClass::Frame, StatusCode::FOUND ; "frame_found")]
+    fn node_redirect_answers_bad_gateway(class: NodeClass, status: StatusCode) {
+        let reply = answered(class, status);
+
+        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+        assert!(!reply.headers().contains_key(LOCATION));
+    }
+
+    /// A node's reply keeps what describes its content, and never what
+    /// would store, clear, redirect or preload anything on the hub's origin.
+    #[test_case(NodeClass::Interface, StatusCode::OK, &[CONTENT_TYPE, ETAG, BINARY_HEADER] ; "interface")]
+    #[test_case(NodeClass::Interface, StatusCode::NOT_MODIFIED, &[CONTENT_TYPE, ETAG, BINARY_HEADER] ; "not_modified")]
+    #[test_case(NodeClass::Frame, StatusCode::OK, &[CONTENT_TYPE, ETAG, BINARY_HEADER, ACCESS_CONTROL_ALLOW_ORIGIN] ; "frame")]
+    fn node_reply_keeps_only_the_headers_its_class_allows(
+        class: NodeClass,
+        status: StatusCode,
+        kept: &[HeaderName],
+    ) {
+        let reply = answered(class, status);
+
+        assert_eq!(reply.status(), status);
+        let mut headers: Vec<&HeaderName> = reply
+            .headers()
+            .keys()
+            .filter(|name| **name != CONTENT_SECURITY_POLICY)
+            .collect();
+        headers.sort_by_key(|name| name.as_str());
+        let mut kept: Vec<&HeaderName> = kept.iter().collect();
+        kept.sort_by_key(|name| name.as_str());
+        assert_eq!(headers, kept);
+    }
+
+    /// What `class` of a node that answers `status` with every header in
+    /// [`ANSWERED_HEADERS`] hands back.
+    fn answered(class: NodeClass, status: StatusCode) -> Response {
+        reply_of(
+            Arc::new(Answering(status)),
+            class,
+            SELF_NODE,
+            Some(Principal::Cli),
+            Request::builder(),
+        )
+    }
+
     /// What `class` of a node that answers with a page that would script the
     /// hub's origin and set a cookie on it hands back.
     fn hostile_reply(
@@ -1043,7 +1167,17 @@ mod tests {
         principal: Option<Principal>,
         request: http::request::Builder,
     ) -> Response {
-        let nodes = Nodes::of_self(Arc::new(Hostile));
+        reply_of(Arc::new(Hostile), class, node, principal, request)
+    }
+
+    fn reply_of(
+        answering: Arc<dyn Node>,
+        class: NodeClass,
+        node: &str,
+        principal: Option<Principal>,
+        request: http::request::Builder,
+    ) -> Response {
+        let nodes = Nodes::of_self(answering);
         let request = request
             .uri(format!("{}{node}{HOSTILE_ROUTED}", class.prefix()))
             .body(Body::empty())
@@ -1081,6 +1215,26 @@ mod tests {
                 request.uri().path().to_owned(),
             );
             ready(page.into_response()).boxed()
+        }
+    }
+
+    /// A node that answers every request with its status and
+    /// [`ANSWERED_HEADERS`].
+    struct Answering(StatusCode);
+
+    impl Node for Answering {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+            None
+        }
+
+        fn http(&self, _: Request) -> BoxFuture<'static, Response> {
+            let mut reply = self.0.into_response();
+            for (name, value) in ANSWERED_HEADERS {
+                reply
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+            }
+            ready(reply).boxed()
         }
     }
 

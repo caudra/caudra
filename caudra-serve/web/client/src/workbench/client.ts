@@ -67,7 +67,7 @@ export function workbenchClient(id: string, options: Options) {
     const headers = new Headers(init.headers)
     const bearer = authorization()
     if (bearer) headers.set("Authorization", bearer)
-    const response = await fetch(url, { ...init, headers })
+    const response = await fetch(url, { ...init, headers, redirect: "error" })
     if (!response.ok && response.status !== 304) {
       const body = await response.text()
       let message = body || `${response.status} ${response.statusText}`

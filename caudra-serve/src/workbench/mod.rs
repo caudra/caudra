@@ -42,6 +42,7 @@ use crate::websocket;
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
+pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
