@@ -198,6 +198,7 @@ export const icons = {
   deny: XIcon,
   close: XIcon,
   question: MessageCircleQuestionIcon,
+  secret: KeyRoundIcon,
   answer: { picked: CheckIcon, notPicked: CircleIcon },
   option: { picked: CircleDotIcon, unpicked: CircleIcon, checked: SquareCheckIcon, unchecked: SquareIcon },
   toolState: { drafting: CircleDashedIcon, queued: CircleIcon, unknown: CircleHelpIcon, abandoned: MinusIcon },
@@ -216,6 +217,7 @@ export const icons = {
   } satisfies Record<TodoStatus, LucideIcon>,
   attention: {
     approval: ShieldAlertIcon,
+    secret: KeyRoundIcon,
     input: MessageCircleQuestionIcon,
     plan: ClipboardListIcon,
     failed: CircleAlertIcon,

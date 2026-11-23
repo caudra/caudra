@@ -33,6 +33,8 @@ const BLOCKS: Record<NonNullable<InboxItem["block"]>, string> = {
   permission: "Waits for a permission",
   question: "Waits for an answer",
   auth: "Waits for a sign-in",
+  plan: "Waits for a plan review",
+  secret: "Waits for a secret",
 }
 const BLOCKED = "Waits for you"
 export const STATE_LABELS: Record<CommissionState, string> = {

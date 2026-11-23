@@ -27,7 +27,7 @@ import {
   type RecentGroup,
   type Section,
 } from "@/sessions/organization"
-import type { SessionStatus, TodoSummary } from "@/events/stream"
+import type { BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({
@@ -41,6 +41,9 @@ const status = (state: SessionStatus["state"]): SessionStatus => ({
 test.each([
   [{ blocked: "permission" }, "approval"],
   [{ blocked: "question" }, "input"],
+  [{ blocked: "secret" }, "secret"],
+  [{ blocked: "auth" }, "input"],
+  [{ blocked: "someday" as BlockKind }, "input"],
   [{ blocked: "plan" }, "plan"],
   ["working", "working"],
   ["error", "failed"],
@@ -101,12 +104,30 @@ test("a finished plan waits behind an open ask and a turn this page started, and
   expect(attention(status({ blocked: "plan" }), { ...asking, turn: { promptId: null } }, true)).toBe("working")
 })
 
+const SECRET: Ask = {
+  kind: "question",
+  requestId: 2,
+  nativeId: "secret",
+  message: "API token",
+  questions: [{ question: "API token", header: "Token", options: [], multiple: false, optional: false, default: [], answer: { kind: "secret", name: "API_TOKEN" } }],
+  source: null,
+  subagentId: null,
+}
+
+test("a secret the page holds asks for a secret, and an approval still comes first", () => {
+  const session = { ...emptySession(ROW.id, ROW.cwd), asks: [SECRET] }
+  expect(attention(status("working"), session)).toBe("secret")
+  expect(attention(status({ blocked: "question" }), session)).toBe("secret")
+  expect(attention(status({ blocked: "secret" }), { ...session, asks: [PERMISSION, SECRET] })).toBe("approval")
+})
+
 test("a holder that went offline says nothing of what its session does", () => {
   expect(attention({ ...status({ blocked: "permission" }), offline: true })).toBeNull()
 })
 
 test.each<[Partial<ListedSession>, Attention | null, Section]>([
   [{ pinned: true }, "approval", "needs"],
+  [{ pinned: true }, "secret", "needs"],
   [{ pinned: true }, "input", "needs"],
   [{ pinned: true }, "plan", "needs"],
   [{ pinned: true }, "failed", "needs"],
