@@ -175,6 +175,12 @@ impl History {
         self.plan_written |= results.iter().any(ToolDoneEvent::wrote_plan);
     }
 
+    /// Whether a plan write was committed since [`Self::take_plan_written`]
+    /// last looked, leaving the flag for it.
+    pub(crate) fn plan_written(&self) -> bool {
+        self.plan_written
+    }
+
     /// Whether a plan write was committed since the last call.
     pub(crate) fn take_plan_written(&mut self) -> bool {
         mem::take(&mut self.plan_written)

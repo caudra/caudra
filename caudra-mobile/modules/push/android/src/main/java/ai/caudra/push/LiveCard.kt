@@ -31,6 +31,7 @@ private const val WAITING = "Waiting for you"
 private val BLOCKED: Map<String, String> = mapOf(
   "permission" to "Needs your approval",
   "question" to "Has a question for you",
+  "secret" to "Needs a secret from you",
   "auth" to "Needs you to sign in",
   "plan" to "Plan ready for review",
 )

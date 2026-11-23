@@ -317,7 +317,7 @@ export const MessageList = memo(function MessageList({
     }
     setSeeking(false)
     const row = rows[index]!
-    const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => expand && reveal.includes(id))] : expand ? [row.key] : []
+    const opened = "ids" in row ? [row.key, ...row.ids.filter((id) => expand && reveal.includes(id))] : expand ? [row.key] : []
     for (const key of opened) openRow(`${sessionId}:${key}`)
     goTo(index, (scroller.current?.clientHeight ?? 0) * REVEAL_AT)
     setRevealedKey(row.key)

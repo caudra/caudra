@@ -67,6 +67,11 @@ export function secretQuestion(questions: AskedQuestion[]): AskedQuestion | null
   return questions.length === 1 && only.answer?.kind === "secret" ? only : null
 }
 
+/** An ask for the token, key or password `request_secret` wants, rather than an answer. */
+export function isSecretAsk(ask: Ask): boolean {
+  return ask.kind === "question" && secretQuestion(ask.questions) !== null
+}
+
 export function initialDraft(question: AskedQuestion): QuestionDraft {
   return isTyped(question) ? { picked: [], typed: question.default[0] ?? "" } : { picked: question.default, typed: "" }
 }

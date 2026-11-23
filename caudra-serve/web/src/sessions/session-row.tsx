@@ -3,6 +3,7 @@ import {
   CircleAlertIcon,
   CircleIcon,
   ClipboardListIcon,
+  KeyRoundIcon,
   LoaderCircleIcon,
   MessageCircleQuestionIcon,
   MoreHorizontalIcon,
@@ -108,6 +109,7 @@ export function actionFailed(error: unknown) {
 
 export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
+  secret: "text-teal-600 dark:text-teal-400",
   input: "text-sky-600 dark:text-sky-400",
   plan: "text-fuchsia-600 dark:text-fuchsia-400",
   failed: "text-destructive",
@@ -141,6 +143,8 @@ export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolea
   switch (pill) {
     case "approval":
       return <ShieldAlertIcon aria-hidden className={tone} />
+    case "secret":
+      return <KeyRoundIcon aria-hidden className={tone} />
     case "input":
       return <MessageCircleQuestionIcon aria-hidden className={tone} />
     case "plan":

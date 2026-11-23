@@ -189,6 +189,8 @@ mod tests {
     #[test_case(&[BlockKind::Permission], true, false, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_work")]
     #[test_case(&[BlockKind::Question, BlockKind::Permission], true, false, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_question")]
     #[test_case(&[BlockKind::Permission, BlockKind::Question], true, false, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_a_later_question")]
+    #[test_case(&[BlockKind::Secret], true, false, PaneState::Blocked(Some(BlockKind::Secret)) ; "secret_over_work")]
+    #[test_case(&[BlockKind::Secret, BlockKind::Permission], false, false, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_secret")]
     #[test_case(&[], false, true, PaneState::Blocked(Some(BlockKind::Plan)) ; "plan_while_nothing_runs")]
     #[test_case(&[], true, true, PaneState::Working ; "work_over_plan")]
     #[test_case(&[BlockKind::Question], false, true, PaneState::Blocked(Some(BlockKind::Question)) ; "question_over_plan")]

@@ -22,6 +22,8 @@ pub enum BlockKind {
     Auth,
     /// A finished plan waits for the user to implement or refine it.
     Plan,
+    /// The agent's `request_secret` card waits for a token, key or password.
+    Secret,
 }
 
 impl PaneState {

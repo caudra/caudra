@@ -687,6 +687,7 @@ mod tests {
 
     #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Permission)), "blocked", json!("permission") ; "permission")]
     #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Plan)), "blocked", json!("plan") ; "plan")]
+    #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Secret)), "blocked", json!("secret") ; "secret")]
     #[test_case(Phase::Running, PaneState::Blocked(None), "blocked", Value::Null ; "waiting")]
     #[test_case(Phase::Ended, PaneState::Idle, "ended", Value::Null ; "ended")]
     #[test_case(Phase::Ended, PaneState::Blocked(Some(BlockKind::Question)), "ended", Value::Null ; "ended_while_asking")]

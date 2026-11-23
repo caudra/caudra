@@ -1,12 +1,14 @@
+import { isSecretAsk } from "@/chat/question"
 import { doneCount, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
-export type Attention = "approval" | "input" | "plan" | "failed" | "working" | "unseen"
+export type Attention = "approval" | "secret" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
   approval: "Approval",
+  secret: "Secret",
   input: "Input",
   plan: "Plan",
   failed: "Failed",
@@ -15,7 +17,8 @@ export const ATTENTION_LABELS: Record<Attention, string> = {
 }
 
 /** What a session wants of the user, the most pressing first. A holder that
- * went offline says nothing of what its session does now. */
+ * went offline says nothing of what its session does now. A wait of a kind
+ * this page does not know yet asks for input. */
 export function attention(
   status?: SessionStatus,
   session?: ChatSession,
@@ -25,12 +28,8 @@ export function attention(
   const blocked = state && typeof state === "object" ? state.blocked : null
   if (blocked === "permission" || session?.asks.some((ask) => ask.kind === "permission"))
     return "approval"
-  if (
-    blocked === "question" ||
-    blocked === "auth" ||
-    session?.asks.some((ask) => ask.kind !== "permission")
-  )
-    return "input"
+  if (blocked === "secret" || session?.asks.some(isSecretAsk)) return "secret"
+  if ((blocked !== null && blocked !== "plan") || session?.asks.some((ask) => ask.kind !== "permission")) return "input"
   if (blocked === "plan" && !session?.turn) return "plan"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
@@ -70,11 +69,11 @@ export function planOf(state: Pick<AppState, "statuses" | "sessions">, id: strin
 
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
-  return pill === "approval" || pill === "input" || pill === "plan" || pill === "failed"
+  return pill === "approval" || pill === "secret" || pill === "input" || pill === "plan" || pill === "failed"
 }
 
 /** Every attention, what waits on the user before what only informs. */
-export const ROLL_UP: Attention[] = ["approval", "input", "plan", "failed", "unseen", "working"]
+export const ROLL_UP: Attention[] = ["approval", "secret", "input", "plan", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */

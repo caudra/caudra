@@ -28,6 +28,7 @@ const JUMP = "min-w-0 truncate text-left underline decoration-muted-foreground/5
 const BLOCK = "flex flex-col gap-1 border-t pt-2"
 const PILL_TONES: Record<Attention, PillTone> = {
   approval: "warn",
+  secret: "warn",
   input: "warn",
   plan: "warn",
   failed: "error",

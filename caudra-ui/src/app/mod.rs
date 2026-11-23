@@ -350,6 +350,7 @@ const PERMISSION_BLOCKER: &str = "Permission requested";
 const AUTH_BLOCKER: &str = "Authentication required";
 const PLAN_BLOCKER: &str = "Plan ready";
 const QUESTION_BLOCKER: &str = "Question requested";
+const SECRET_BLOCKER: &str = "Secret requested";
 const AUTOPILOT_BLOCKER: &str = "Autopilot needs you";
 const AUTOPILOT_ENDED_NOTICE: &str = "Autopilot ended";
 const AUTOMATION_NOTICE_PREFIX: &str = "automation";
@@ -7692,6 +7693,11 @@ impl App {
         });
         let blocker = attention.or_else(|| {
             [
+                (
+                    self.blocking_secret_waits(),
+                    Some(BlockKind::Secret),
+                    SECRET_BLOCKER,
+                ),
                 (
                     self.question_form_waits(),
                     Some(BlockKind::Question),

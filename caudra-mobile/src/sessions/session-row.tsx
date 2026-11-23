@@ -30,6 +30,7 @@ const ERROR_TITLE = "Error"
 const PLACE_SEPARATOR = " · "
 const ATTENTION_TONES: Record<Attention, PillTone> = {
   approval: "warn",
+  secret: "warn",
   input: "warn",
   plan: "warn",
   failed: "error",

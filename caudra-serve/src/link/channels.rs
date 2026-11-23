@@ -45,8 +45,8 @@ use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::registry::node_id;
 use super::{
-    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION, DONE,
-    ERROR, IDLE, WORKING,
+    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
+    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
@@ -921,6 +921,7 @@ pub(crate) fn state_name(state: PaneState) -> &'static str {
         PaneState::Blocked(Some(BlockKind::Question)) => BLOCKED_ON_QUESTION,
         PaneState::Blocked(Some(BlockKind::Auth)) => BLOCKED_ON_AUTH,
         PaneState::Blocked(Some(BlockKind::Plan)) => BLOCKED_ON_PLAN,
+        PaneState::Blocked(Some(BlockKind::Secret)) => BLOCKED_ON_SECRET,
         PaneState::Done => DONE,
         PaneState::Error => ERROR,
     }

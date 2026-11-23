@@ -5,8 +5,8 @@ import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { placeVendorCards } from "@/chat/children/vendor/links"
 import { emptySession, reduce, sessionBefore } from "@/chat/reducer"
 import { matchingRows, turnStops } from "@/chat/navigation"
-import { deriveRows, promptMessageId, rowDeriver, rowText, type DerivedRows } from "@/chat/timeline"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import { deriveRows, promptMessageId, rowDeriver, rowIds, rowText, type DerivedRows } from "@/chat/timeline"
+import type { ChatEvent, ChatSession, NoticeItem } from "@/chat/types"
 
 const GROUPED = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Reading" }
 const GROUP_LIMIT = 50
@@ -30,7 +30,16 @@ function session(...events: ChatEvent[]): ChatSession {
   return reduce(emptySession("s", null), events)
 }
 
-const shape = (derived: DerivedRows) => derived.rows.map((row) => (row.kind === "work-group" ? [row.kind, row.ids] : [row.kind, row.id]))
+const shape = (derived: DerivedRows) => derived.rows.map((row) => ("ids" in row ? [row.kind, row.ids] : [row.kind, row.id]))
+
+let noticeCount = 0
+/** An observation, quiet unless `fields` give it a tone or decisions. */
+function observed(title: string, fields: Record<string, unknown> = {}): ChatEvent {
+  const eventId = `${title}-${noticeCount++}`
+  const event = { type: "notice", kind: "injected", tone: "info", text: `${title}\nBody`, observation: true, ...fields } as const
+  return { type: "structured", notification: { sessionId: "s", runId: 1, eventId, event } } as ChatEvent
+}
+const noticeKeys = (derived: DerivedRows): [string, number][] => derived.rows.map((row) => [row.kind, rowIds(row).length])
 
 /** A finished turn and an open one, each a prompt, a reply, two grouped reads, and a reply. */
 function twoTurns(): ChatSession {
@@ -172,6 +181,28 @@ test("a search reads a row's text, and a group's calls", () => {
   expect(rowText(rows[2], shown.entities)).toBe("Read 2 files · 2 running file_read r1 file_read r2")
 })
 
+test.each<[string, ChatEvent[], [string, number][]]>([
+  ["a run of quiet observations stacks into one row", [prompt("u1"), observed("Environment"), observed("Favorites"), observed("Mode")], [["prompt", 1], ["notice-group", 3]]],
+  ["one observation alone is a stack of one", [prompt("u1"), observed("Environment"), reply("a1", "Hi.")], [["prompt", 1], ["notice-group", 1], ["reply", 1]]],
+  ["a toned observation stands alone and parts the run", [prompt("u1"), observed("Environment"), observed("Engaged", { tone: "autopilot" }), observed("Mode")], [["prompt", 1], ["notice-group", 1], ["notice", 1], ["notice-group", 1]]],
+  ["a plain notice parts the run", [prompt("u1"), observed("Environment"), { type: "notice", text: "Noted." }, observed("Mode")], [["prompt", 1], ["notice-group", 1], ["notice", 1], ["notice-group", 1]]],
+  ["calls and observations each stack apart", [prompt("u1"), call("r1"), call("r2"), observed("Memory"), observed("Mode"), call("r3")], [["prompt", 1], ["work-group", 2], ["notice-group", 2], ["work-group", 1]]],
+  ["a stack never crosses a turn", [prompt("u1"), observed("Environment"), prompt("u2"), observed("Mode")], [["prompt", 1], ["notice-group", 1], ["prompt", 1], ["notice-group", 1]]],
+])("%s", (_name, events, rows) => {
+  expect(noticeKeys(deriveRows(null, session(...events)))).toEqual(rows)
+})
+
+test("a stack keeps its key while a second observation joins it, and a search reads every notice in it", () => {
+  const before = session(prompt("u1"), observed("Environment"))
+  const first = deriveRows(null, before)
+  const after = reduce(before, [observed("Mode")])
+  const second = deriveRows(first, after)
+
+  expect(second.rows[1].key).toBe(first.rows[1].key)
+  expect(rowIds(second.rows[1]).map((id) => (after.entities[id] as NoticeItem).text)).toEqual(["Environment\nBody", "Mode\nBody"])
+  expect(rowText(second.rows[1], after.entities)).toBe("Environment\nBody Mode\nBody")
+})
+
 /** A child's call as each tier names it: a Vendor child's is projected on its
  * parent as `<subagentId>:<callId>`, a child with a session of its own names
  * itself on calls under their own ids. */
@@ -190,7 +221,7 @@ test("a Vendor child's call takes no row of the turn it arrived in, and a child'
 
 test("a deriver kept across steps shows a Vendor child's card as a row, then under the call that started it, then as a row again once that call is rewound", () => {
   const rows = rowDeriver()
-  const keys = (shown: ChatSession) => rows(placeVendorCards(shown)).map((row) => (row.kind === "work-group" ? row.ids : [row.id])).flat()
+  const keys = (shown: ChatSession) => rows(placeVendorCards(shown)).flatMap(rowIds)
   const spawned = session(prompt("u1"), { type: "subagent", report: { sessionId: "s", subagentId: "child", label: "Child", state: "working" } })
   const linked = { ...reduce(spawned, [prompt("u2"), call("delegate", null, "task")]), delegations: { delegate: "child" } }
 

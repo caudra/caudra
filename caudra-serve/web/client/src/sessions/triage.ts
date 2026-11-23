@@ -19,12 +19,13 @@ export const GROUPING_LABELS: Record<Grouping, string> = { none: "No grouping", 
 /** What a session waiting on the user waits for. */
 export const BLOCKERS: Partial<Record<Attention, string>> = {
   approval: "Waiting for approval",
+  secret: "Waiting for a secret",
   input: "Waiting for an answer",
   plan: "Plan ready for review",
   failed: "Failed",
 }
 /** What waits on a decision first, then what failed. */
-const WAITING_RANK: Partial<Record<Attention, number>> = { approval: 0, input: 1, plan: 2, failed: 3 }
+const WAITING_RANK: Partial<Record<Attention, number>> = { approval: 0, secret: 1, input: 1, plan: 2, failed: 3 }
 
 /** The rows of each filter, each in the order the home lists it. */
 export type Triage = Record<TriageFilter, ListedSession[]>

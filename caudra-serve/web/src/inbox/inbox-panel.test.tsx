@@ -231,6 +231,18 @@ test("items show under their kind's heading with sender, recipient, and why they
   expect(problem.querySelector('[data-testid="review-held"]')).toBeNull()
 })
 
+test.each([
+  ["plan", "Waits for a plan review"],
+  ["secret", "Waits for a secret"],
+] as const)("an agent waiting on a %s says so", async (block, reason) => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([{ ...APPROVAL, block }]) }).fetch)
+  mount(store, <InboxList />)
+
+  await act(() => store.getState().refreshInbox())
+
+  expect(document.querySelector(ITEM)?.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(reason)
+})
+
 test("approving a held message sends the review's token and revision, then says so after the item leaves", async () => {
   const pages = { [INBOX_PATH]: page([HELD]) }
   const hub = fakeHub(pages)

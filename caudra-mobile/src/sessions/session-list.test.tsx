@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
-import type { SessionStatus } from "@/events/stream"
+import type { BlockKind, SessionStatus } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
@@ -25,8 +25,8 @@ const CONNECTION = { wake: async () => undefined }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 
-function blocked(session: string): SessionStatus {
-  return { session, state: { blocked: "permission" }, subagents: [], more: 0, holder: "server" }
+function blocked(session: string, kind: BlockKind = "permission"): SessionStatus {
+  return { session, state: { blocked: kind }, subagents: [], more: 0, holder: "server" }
 }
 
 async function show(store: AppStore) {
@@ -58,13 +58,16 @@ test("with no saved copy, the list waits for the server", async () => {
   expect(screen.queryByTestId("start-first-session")).toBeNull()
 })
 
-test("a home with a session waiting opens on Needs you, with what it waits for, and All lists the rest", async () => {
+test.each([
+  ["permission", "approval"],
+  ["secret", "secret"],
+] as const)("a home with a session waiting on a %s opens on Needs you, with what it waits for, and All lists the rest", async (kind, attention) => {
   const store = quietStore()
-  store.setState({ listed: [BLOCKED, LIVE], statuses: { [BLOCKED.id]: blocked(BLOCKED.id) } })
+  store.setState({ listed: [BLOCKED, LIVE], statuses: { [BLOCKED.id]: blocked(BLOCKED.id, kind) } })
   await show(store)
 
-  expect(screen.getByTestId(`session-${BLOCKED.id}`)).toHaveTextContent(ATTENTION_LABELS.approval, { exact: false })
-  expect(screen.getByTestId(`blocker-${BLOCKED.id}`)).toHaveTextContent(new RegExp(`^${BLOCKERS.approval!}.* · repo$`))
+  expect(screen.getByTestId(`session-${BLOCKED.id}`)).toHaveTextContent(ATTENTION_LABELS[attention], { exact: false })
+  expect(screen.getByTestId(`blocker-${BLOCKED.id}`)).toHaveTextContent(new RegExp(`^${BLOCKERS[attention]!}.* · repo$`))
   expect(screen.queryByTestId(`session-${LIVE.id}`)).toBeNull()
 
   await fireEvent.press(screen.getByTestId("filter-all"))

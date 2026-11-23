@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen, within } from "@testing-library/react-native"
 import { Text } from "react-native"
 
-import { DECLINE, DONE, NEXT_ASK, QUESTION, SAVE, SKIP, SUBMIT } from "@/chat/ask-words"
+import { DECLINE, DONE, NEXT_ASK, QUESTION, SAVE, SECRET_REQUESTED, SKIP, SUBMIT } from "@/chat/ask-words"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { StoreContext } from "@/store"
@@ -60,6 +60,7 @@ test("secret and link questions keep their own actions outside the evidence", as
   await open({ ...question, questions: [{ ...field, answer: { kind: "secret", name: "COLOR" } }] },
     { ...question, requestId: 2, nativeId: "link", questions: [], source: { source: "mcp", server: "test", message: "Review", url } })
   expectLayout(field.question, SAVE, DECLINE)
+  expect(within(screen.getByTestId("sheet-header")).getByText(SECRET_REQUESTED)).toBeOnTheScreen()
   await fireEvent.press(screen.getByRole("button", { name: NEXT_ASK }))
   expectLayout(`Open ${url}`, DONE, DECLINE)
 })

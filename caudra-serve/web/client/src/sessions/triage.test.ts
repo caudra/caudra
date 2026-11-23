@@ -30,6 +30,13 @@ describe("triage", () => {
     expect(ids(sorted(rows, pills, null).needs)).toEqual(["approval-old", "approval-new", "input-old", "failed-old"])
   })
 
+  test("a secret waits as long as an answer does, after approvals and before plans", () => {
+    const rows = [row("plan-old", 1), row("secret-new", 20), row("input-mid", 10), row("approval-new", 30)]
+    const pills: Record<string, Attention> = { "plan-old": "plan", "secret-new": "secret", "input-mid": "input", "approval-new": "approval" }
+
+    expect(ids(sorted(rows, pills, null).needs)).toEqual(["approval-new", "input-mid", "secret-new", "plan-old"])
+  })
+
   test("a wait heard live counts from when it was heard, one heard on connecting from the session's last change", () => {
     const blocked = row("blocked", 10)
 

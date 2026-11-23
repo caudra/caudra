@@ -1,8 +1,10 @@
 import { brief } from "@/chat/budget"
+import { isSecretAsk } from "@/chat/question"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 
 export const NEEDS_ANSWER = "Caudra needs your answer."
+export const NEEDS_SECRET = "Caudra needs a secret."
 export const TURN_FINISHED = "Caudra finished."
 export const TURN_FAILED = "Caudra stopped with an error."
 export const TURN_CANCELLED = "Turn cancelled."
@@ -14,7 +16,7 @@ export function turnAnnouncement(
   wasRunning: boolean,
   hadAsks: number
 ): string | null {
-  if (session.asks.length > hadAsks) return NEEDS_ANSWER
+  if (session.asks.length > hadAsks) return session.asks.slice(hadAsks).some(isSecretAsk) ? NEEDS_SECRET : NEEDS_ANSWER
   if (!wasRunning || session.turn !== null) return null
   const items = lastTurn(session.turns)?.items.map((key) => session.entities[key]) ?? []
   const last = items.at(-1)

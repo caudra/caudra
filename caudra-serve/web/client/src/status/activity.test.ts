@@ -7,6 +7,7 @@ import {
   activityOf,
   AWAITING_ANSWER,
   AWAITING_APPROVAL,
+  AWAITING_SECRET,
   READY,
   STOPPING_TURN,
   THINKING,
@@ -19,6 +20,7 @@ const COMMAND = "bun test"
 const SHELL_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", verbs: { plain: "Run", present: "Running", past: "Ran" } }
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "c1" }, options: [] }
 const QUESTION: Ask = { kind: "question", requestId: 2, nativeId: "q", message: "Which?", questions: [], source: null, subagentId: null }
+const SECRET: Ask = { ...QUESTION, requestId: 3, questions: [{ question: "Token?", header: "Token", options: [], multiple: false, optional: false, default: [], answer: { kind: "secret", name: "TOKEN" } }] }
 
 const says = (update: SessionUpdate): ChatEvent => ({ type: "update", update })
 const started: ChatEvent = { type: "turn-started", promptId: "p1" }
@@ -43,6 +45,8 @@ test.each<[string, ChatSession, Activity]>([
   ["a stop refused works on", session(prompt, started, call, { type: "stop-requested" }, { type: "stop-refused" }), { kind: "working", text: `Running ${COMMAND}` }],
   ["an approval outranks all", { ...session(prompt, started, call), asks: [QUESTION, PERMISSION] }, { kind: "waiting", text: AWAITING_APPROVAL }],
   ["a question waits for an answer", { ...session(prompt, started), asks: [QUESTION] }, { kind: "waiting", text: AWAITING_ANSWER }],
+  ["a secret waits for a secret", { ...session(prompt, started), asks: [QUESTION, SECRET] }, { kind: "waiting", text: AWAITING_SECRET }],
+  ["an approval outranks a secret", { ...session(prompt, started), asks: [SECRET, PERMISSION] }, { kind: "waiting", text: AWAITING_APPROVAL }],
 ])("%s", (_name, shown, activity) => {
   expect(activityOf(shown)).toEqual(activity)
 })
