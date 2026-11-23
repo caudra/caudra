@@ -1419,6 +1419,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "quinn",
+ "ring",
  "socket2",
  "test-case",
  "thiserror 2.0.21",
