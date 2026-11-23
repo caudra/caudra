@@ -524,7 +524,7 @@ async fn serve(
     stop: CancellationToken,
     _held: (OwnedSemaphorePermit, IpHold),
 ) {
-    let Some(connection) = handshake(incoming, client, &stop).await else {
+    let Some(connection) = handshake(incoming, client, true, &stop).await else {
         return;
     };
     let server_name = server_name(&connection);
