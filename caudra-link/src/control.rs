@@ -1,3 +1,4 @@
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use futures::{
     future::poll_fn,
@@ -5,6 +6,7 @@ use futures::{
     lock::Mutex as AsyncMutex,
     task::AtomicWaker,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeOwned, Error},
@@ -12,6 +14,7 @@ use serde::{
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, VecDeque},
+    fmt,
     net::SocketAddr,
     str::FromStr,
     sync::{Arc, Mutex},
@@ -32,6 +35,11 @@ pub const ADDRESSES_FEATURE: &str = "addresses";
 pub const DIRECT_FEATURE: &str = "direct";
 /// The most candidates one [`Message::DirectCandidates`] names.
 pub const MAX_DIRECT_CANDIDATES: usize = 16;
+/// Offered by a process that takes [`Message::PunchRequest`] and
+/// [`Message::PunchOffer`].
+pub const PUNCH_FEATURE: &str = "punch";
+/// The bytes of a [`PunchKey`].
+pub const PUNCH_KEY_BYTES: usize = 32;
 pub const LOCAL_CONTROL_SERVICE: &str = "local-control";
 const MOVE_RESULT_STATE: &str = "move";
 const INVALID_MOVE_RESULT: &str = "invalid move result";
@@ -366,6 +374,50 @@ pub struct DirectCandidate {
     pub via: DirectVia,
 }
 
+/// The key both ends of one punch round authenticate their punches with,
+/// base64 on the wire.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PunchKey([u8; PUNCH_KEY_BYTES]);
+
+impl PunchKey {
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0; PUNCH_KEY_BYTES];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| LinkError::Authentication)?;
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8; PUNCH_KEY_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PunchKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PunchKey")
+    }
+}
+
+impl Serialize for PunchKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_URL_SAFE_NO_PAD.encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PunchKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(D::Error::custom)?;
+        bytes
+            .try_into()
+            .map(Self)
+            .map_err(|_| D::Error::custom("expected a 32-byte punch key"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -462,6 +514,25 @@ pub enum Message {
     DirectCandidates {
         server_name: String,
         candidates: Vec<DirectCandidate>,
+    },
+    /// Asks the hub to punch toward the node's socket in round `round`,
+    /// which the node chose at random, at the address the hub sees the link
+    /// arrive from and at `local`, the socket's addresses on the node's own
+    /// networks. Sent only over a link whose hub offered [`PUNCH_FEATURE`].
+    PunchRequest {
+        round: Counter,
+        local: Vec<SocketAddr>,
+    },
+    /// The hub's answer to a [`Message::PunchRequest`]: the round's key,
+    /// the address the hub saw the link arrive from, if any, the candidates
+    /// of its direct endpoint to punch toward, and how long after this
+    /// message the hub starts punching.
+    PunchOffer {
+        round: Counter,
+        key: PunchKey,
+        seen: Option<SocketAddr>,
+        candidates: Vec<DirectCandidate>,
+        in_ms: Counter,
     },
 }
 
@@ -866,13 +937,14 @@ pub(crate) async fn write_json(
 mod tests {
     use std::collections::BTreeSet;
 
+    use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
         Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, INVALID_MOVE_RESULT,
         LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen,
-        Policy, ProcessKind,
+        PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
     };
     use crate::{CloseCode, LinkError, NodeIdentity, WIRE_VERSION, identity::random_id};
 
@@ -894,6 +966,12 @@ mod tests {
     const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
     const DIRECT_CANDIDATES_TYPE: &str = "direct_candidates";
     const NEWER_WAY: &str = "punched";
+    const ROUND: Counter = Counter(9_007_199_254_740_993);
+    const SEEN: &str = "198.51.100.4:51234";
+    const LOCAL: &str = "192.168.1.20:51234";
+    const PUNCH_IN_MS: Counter = Counter(50);
+    const PUNCH_OFFER_TYPE: &str = "punch_offer";
+    const KEY_FIELD: &str = "key";
 
     fn move_request(when: MoveWhen) -> Message {
         Message::Move {
@@ -1040,6 +1118,7 @@ mod tests {
     #[test_case(Message::Saved { session: SESSION.into() }; "saved")]
     #[test_case(Message::Addresses { addresses: Vec::new() }; "addresses")]
     #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
+    #[test_case(Message::PunchRequest { round: ROUND, local: Vec::new() }; "punch_request")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
@@ -1107,10 +1186,14 @@ mod tests {
         );
     }
 
-    #[test_case(true, true, true ; "both_offer_it")]
-    #[test_case(true, false, false ; "old_node")]
-    #[test_case(false, true, false ; "old_hub")]
-    fn direct_is_selected_only_when_both_offer_it(
+    #[test_case(DIRECT_FEATURE, true, true, true ; "direct_both_offer_it")]
+    #[test_case(DIRECT_FEATURE, true, false, false ; "direct_old_node")]
+    #[test_case(DIRECT_FEATURE, false, true, false ; "direct_old_hub")]
+    #[test_case(PUNCH_FEATURE, true, true, true ; "punch_both_offer_it")]
+    #[test_case(PUNCH_FEATURE, true, false, false ; "punch_old_node")]
+    #[test_case(PUNCH_FEATURE, false, true, false ; "punch_old_hub")]
+    fn a_feature_is_selected_only_when_both_offer_it(
+        feature: &str,
         hub_offers: bool,
         node_offers: bool,
         selected: bool,
@@ -1118,13 +1201,73 @@ mod tests {
         let (mut hub, mut node) = (hello(), hello());
         for (greeting, offers) in [(&mut hub, hub_offers), (&mut node, node_offers)] {
             if offers {
-                greeting.features.insert(DIRECT_FEATURE.into());
+                greeting.features.insert(feature.into());
             }
         }
 
         let negotiated = hub.negotiate(&node, HOLDER_EPOCH).unwrap();
 
-        assert_eq!(negotiated.features.contains(DIRECT_FEATURE), selected);
+        assert_eq!(negotiated.features.contains(feature), selected);
         assert_eq!(negotiated, node.negotiate(&hub, HOLDER_EPOCH).unwrap());
+    }
+
+    fn punch_offer(key: PunchKey) -> Message {
+        Message::PunchOffer {
+            round: ROUND,
+            key,
+            seen: Some(SEEN.parse().unwrap()),
+            candidates: vec![DirectCandidate {
+                address: PUBLIC_CANDIDATE.parse().unwrap(),
+                via: DirectVia::Public,
+            }],
+            in_ms: PUNCH_IN_MS,
+        }
+    }
+
+    #[test]
+    fn a_punch_request_and_offer_round_trip() {
+        let key = PunchKey::generate().unwrap();
+        let request = Message::PunchRequest {
+            round: ROUND,
+            local: vec![LOCAL.parse().unwrap()],
+        };
+
+        for message in [request, punch_offer(key.clone())] {
+            assert_eq!(
+                Message::decode(&message.encode().unwrap()).unwrap(),
+                message
+            );
+        }
+        let wire: Value =
+            serde_json::from_slice(&punch_offer(key.clone()).encode().unwrap()).unwrap();
+        assert_eq!(wire["type"], PUNCH_OFFER_TYPE);
+        assert_eq!(wire["round"], ROUND.0.to_string());
+        assert_eq!(
+            BASE64_URL_SAFE_NO_PAD
+                .decode(wire[KEY_FIELD].as_str().unwrap())
+                .unwrap(),
+            key.bytes()
+        );
+    }
+
+    #[test_case(PUNCH_KEY_BYTES - 1 ; "short")]
+    #[test_case(PUNCH_KEY_BYTES + 1 ; "long")]
+    fn a_punch_key_of_another_length_is_refused(length: usize) {
+        let mut wire: Value =
+            serde_json::from_slice(&punch_offer(PunchKey::generate().unwrap()).encode().unwrap())
+                .unwrap();
+        wire[KEY_FIELD] = json!(BASE64_URL_SAFE_NO_PAD.encode(vec![0; length]));
+
+        assert!(Message::decode(&serde_json::to_vec(&wire).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_punch_key_never_shows_in_debug_output() {
+        let key = PunchKey::generate().unwrap();
+
+        let shown = format!("{:?}", punch_offer(key.clone()));
+
+        assert!(!shown.contains(&BASE64_URL_SAFE_NO_PAD.encode(key.bytes())));
+        assert!(!shown.contains(&format!("{:?}", key.bytes())));
     }
 }
