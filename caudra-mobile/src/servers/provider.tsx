@@ -6,11 +6,12 @@ import { useStore } from "zustand"
 import { randomId } from "@/lib/random-id"
 import { pairingFailureNote } from "~/servers/recovery"
 import { StoreContext } from "@/store"
+import { OUTBOX_UNSAVED } from "@/store/chat-runtime"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { SETTINGS_ROUTE } from "~/navigation/routes"
 import { pairedKind } from "~/servers/address"
 import { createConnection, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
-import { carryFiles, carryItems, deviceOf, hubOf, keptOf, MERGED, mergedRecord, NOT_SIGNED_OUT, PAIRED_AGAIN, retire } from "~/servers/merge"
+import { carryFiles, carryHeld, carryItems, deviceOf, hubOf, keptOf, MERGED, mergedRecord, NOT_SIGNED_OUT, PAIRED_AGAIN, retire } from "~/servers/merge"
 import { nativeNotifier } from "~/servers/notifier"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { Registry, ServerRecord } from "~/servers/registry"
@@ -185,6 +186,13 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     const dropped = group.filter(({ id }) => id !== kept.id)
     const staying = connectionFor(kept.id)
     if (staying === null) return
+    for (const { id } of dropped) {
+      const leaving = connectionFor(id)
+      if (leaving !== null && !carryHeld(leaving.store.getState(), staying.store)) {
+        nativeNotifier.error(OUTBOX_UNSAVED)
+        return
+      }
+    }
     const notified = dropped.some(({ id }) => notifications.registration(id).state.getState().enabled === true)
     const signedOut = await retireAll(dropped, staying)
     if (dropped.some(({ id }) => id === registry.state.getState().activeId) && router.canDismiss()) {

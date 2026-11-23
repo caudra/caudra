@@ -7,6 +7,7 @@ import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { handleLink } from "@/chat/machine/links"
 import { handleLoad, openSession, shownPlacement } from "@/chat/machine/loads"
+import { adoptHeld } from "@/chat/machine/outbox"
 import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
 import { reconcileSockets } from "@/chat/machine/sockets"
 
@@ -55,6 +56,9 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   if (msg.type === "FlushDue") flush(ctx)
   else if (msg.type === "WorldChanged") {
     routeOwners(ctx)
+    openHeld(ctx)
+  } else if (msg.type === "AdoptedHeld") {
+    adoptHeld(ctx, msg.prompts)
     openHeld(ctx)
   } else if (msg.type !== "ControlsChanged") handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
   if (ctx.urgent) flush(ctx)

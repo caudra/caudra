@@ -198,7 +198,7 @@ function SameServerNotice({ group }: { group: readonly ServerRecord[] }) {
   }
 
   return (
-    <Notice testID={`same-server-${first}`} tone="warning" text={`${SAME_SERVER}: ${group.map(({ name }) => name).join(", ")}`} action={
+    <Notice testID={`same-server-${first}`} text={`${SAME_SERVER}: ${group.map(({ name }) => name).join(", ")}`} action={
       <Button testID={`same-server-merge-${first}`} label={MERGE} busy={busy} onPress={() => void press()} />
     } />
   )

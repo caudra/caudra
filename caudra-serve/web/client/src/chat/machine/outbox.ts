@@ -23,6 +23,19 @@ export function changeHeld(ctx: Ctx, messageId: string, change: (entry: OutboxEn
   }
 }
 
+/** Holds `prompts` after the prompts held already, each message id once.
+ * One that was out where it came from may have reached its server. */
+export function adoptHeld(ctx: Ctx, prompts: readonly OutboxEntry[]) {
+  const held = new Set(ctx.m.outbox.map(({ messageId }) => messageId))
+  const added: OutboxEntry[] = []
+  for (const entry of prompts) {
+    if (held.has(entry.messageId)) continue
+    held.add(entry.messageId)
+    added.push(entry.sentOn === null ? entry : { ...entry, sentOn: null, uncertain: true })
+  }
+  if (added.length > 0) ctx.m.outbox = [...ctx.m.outbox, ...added]
+}
+
 /** `entry` known not to have reached its server. */
 export function certain({ uncertain: _, ...entry }: OutboxEntry): OutboxEntry {
   return entry

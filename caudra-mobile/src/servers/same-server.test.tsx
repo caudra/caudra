@@ -1,11 +1,12 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, render } from "@testing-library/react-native"
 import { router } from "expo-router"
-import { createStore } from "zustand/vanilla"
 
+import { outboxText, type OutboxEntry } from "@/chat/outbox"
 import { devicePath } from "@/devices/api"
 import type { Send } from "@/lib/api"
 import { NOTIFICATIONS_PATH } from "@/push/policy"
+import { OUTBOX_UNSAVED } from "@/store/chat-runtime"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { SETTINGS_ROUTE } from "~/navigation/routes"
 import type { ConnectionDeps, ServerConnection } from "~/servers/connection"
@@ -13,7 +14,9 @@ import { MERGED, NOT_SIGNED_OUT, PAIRED_AGAIN } from "~/servers/merge"
 import { nativeNotifier } from "~/servers/notifier"
 import { ServersProvider, useServers, type Servers } from "~/servers/provider"
 import { loadRegistry, type Registry, type ServerRecord } from "~/servers/registry"
+import { serverFiles } from "~/servers/server-files"
 import { PAIRING, SIGNED_IN_AT } from "~/servers/trust"
+import { quietStore } from "~/test/quiet-store"
 
 const HUB = "hub-1"
 const TAILNET = "http://100.64.0.1:22837"
@@ -25,15 +28,21 @@ const OTHER_ID = "other"
 const OLD_DEVICE = "old-device"
 const NEW_DEVICE = "new-device"
 const DRAFTS_KEY = "caudra-composer-drafts-v1"
-const DRAFTS = "{\"s1\":{\"text\":\"half a prompt\"}}"
+const SESSION = "s1"
+const DRAFT_TEXT = "half a prompt"
+const DRAFTS = JSON.stringify({ [SESSION]: { text: DRAFT_TEXT, history: [] } })
+const FIRST = "Fix the build."
+const SECOND = "Now the tests."
 const SERVERS_KEY = "caudra.servers"
 const ACTIVE_KEY = "caudra.active"
 const STORAGE_PREFIX = "caudra.storage."
 const OFFLINE = "Network request failed"
+const FULL = "No space left on device"
 const NO_SETTINGS = { quiet_hours: null, completions: "sound", sessions: [] }
 
 const mockSecure = new Map<string, string>()
-const mockHub = { signedOut: [] as string[], answers: true, pairs: true as boolean }
+const mockFiles = new Map<string, string>()
+const mockHub = { signedOut: [] as string[], answers: true, pairs: true as boolean, full: false }
 
 jest.mock("expo-secure-store", () => ({
   getItemAsync: async (key: string) => mockSecure.get(key) ?? null,
@@ -43,8 +52,15 @@ jest.mock("expo-secure-store", () => ({
 jest.mock("expo-router", () => ({ router: { canDismiss: jest.fn(() => true), dismissAll: jest.fn(), push: jest.fn() } }))
 jest.mock("~/servers/notifier", () => ({ nativeNotifier: { message: jest.fn(), error: jest.fn(), undo: jest.fn(), update: jest.fn() } }))
 jest.mock("~/servers/server-files", () => {
-  const files = () => ({ read: () => null, write: () => undefined })
-  return { serverFiles: () => ({ outbox: files(), snapshot: files(), wipe: () => undefined }), sweepPreviews: () => undefined, sweepServerFiles: () => undefined }
+  const file = (id: string, kind: string) => ({ read: () => mockFiles.get(`${id}/${kind}`) ?? null, write: (text: string) => {
+    if (mockHub.full) throw new Error(FULL)
+    mockFiles.set(`${id}/${kind}`, text)
+  } })
+  return {
+    serverFiles: (id: string) => ({ outbox: file(id, "outbox"), snapshot: file(id, "snapshot"), wipe: () => void mockFiles.delete(`${id}/outbox`) }),
+    sweepPreviews: () => undefined,
+    sweepServerFiles: () => undefined,
+  }
 })
 jest.mock("~/push/provider", () => {
   const { createStore: store } = jest.requireActual<typeof import("zustand/vanilla")>("zustand/vanilla")
@@ -58,10 +74,9 @@ jest.mock("~/servers/connection", () => ({ createConnection: (server: ServerReco
 /** A connection to the one hub in these tests, as the device its storage signs in as. */
 function mockConnection(server: ServerRecord, { storage, changed }: ConnectionDeps): ServerConnection {
   const device = () => JSON.parse(storage.getItem(PAIRING) ?? "{}").device as string
-  const store = createStore(() => ({
+  const store = quietStore({ storage, outbox: serverFiles(server.id).outbox })
+  store.setState({
     connection: "connecting",
-    connectionFailure: null,
-    refusal: null,
     connect: async () => {
       storage.setItem(DEVICE_TOKEN, "new-token")
       if (mockHub.pairs) storage.setItem(PAIRING, JSON.stringify({ server: HUB, device: NEW_DEVICE, key: "key" }))
@@ -69,7 +84,7 @@ function mockConnection(server: ServerRecord, { storage, changed }: ConnectionDe
       store.setState({ connection: "online" })
       changed({ lastWorking: CONNECT, lastOnline: Date.now() })
     },
-  }))
+  })
   const request: Send = async (path, init) => {
     if (!mockHub.answers) throw new TypeError(OFFLINE)
     if (init?.method === "DELETE") mockHub.signedOut.push(path)
@@ -90,6 +105,10 @@ function keep(server: ServerRecord, items: Record<string, string>) {
   const servers: ServerRecord[] = JSON.parse(mockSecure.get(SERVERS_KEY) ?? "[]")
   mockSecure.set(SERVERS_KEY, JSON.stringify([...servers, server]))
   mockSecure.set(`${STORAGE_PREFIX}${server.id}`, JSON.stringify(items))
+}
+
+function held(promptId: string, text: string): OutboxEntry {
+  return { sessionId: SESSION, promptId, messageId: `m-${promptId}`, text, content: [{ type: "text", text }], draft: { text, attachments: [] }, createdAt: 0, sentOn: null }
 }
 
 function pairedWith(device: string, signedInAt: string, extra: Record<string, string> = {}) {
@@ -116,8 +135,10 @@ function shown(registry: Registry) {
 
 beforeEach(() => {
   mockSecure.clear()
-  Object.assign(mockHub, { signedOut: [], answers: true, pairs: true })
+  mockFiles.clear()
+  Object.assign(mockHub, { signedOut: [], answers: true, pairs: true, full: false })
   jest.mocked(nativeNotifier.message).mockClear()
+  jest.mocked(nativeNotifier.error).mockClear()
   jest.mocked(router.dismissAll).mockClear()
   jest.mocked(router.push).mockClear()
 })
@@ -205,4 +226,38 @@ test("merging away an entry not shown leaves the screens open", async () => {
 
   expect(shown(registry).activeId).toBe(OTHER_ID)
   expect(router.dismissAll).not.toHaveBeenCalled()
+})
+
+test("merging keeps the prompts the dropped entry waits to send, each once, and its drafts, while the shown screens stay open", async () => {
+  keep(entry(OLD_ID, TAILNET, "tailscale"), pairedWith(OLD_DEVICE, TAILNET, { [DRAFTS_KEY]: DRAFTS }))
+  keep(entry(OTHER_ID, CONNECT, "connect", 1), pairedWith(NEW_DEVICE, CONNECT))
+  mockFiles.set(`${OLD_ID}/outbox`, outboxText([held("p1", FIRST), held("p2", SECOND)]))
+  mockFiles.set(`${OTHER_ID}/outbox`, outboxText([held("p1", FIRST)]))
+  const registry = await provide(OTHER_ID)
+  const store = servers.connectionFor(OTHER_ID)!.store
+
+  await act(() => servers.merge([OLD_ID, OTHER_ID]))
+
+  expect(shown(registry).servers.map(({ id }) => id)).toEqual([OTHER_ID])
+  expect(servers.connectionFor(OTHER_ID)!.store).toBe(store)
+  expect(store.getState().outbox.map(({ messageId }) => messageId)).toEqual(["m-p1", "m-p2"])
+  expect(store.getState().drafts[SESSION]!.text).toBe(DRAFT_TEXT)
+  expect(JSON.parse(mockFiles.get(`${OTHER_ID}/outbox`)!).prompts.map(({ messageId }: OutboxEntry) => messageId)).toEqual(["m-p1", "m-p2"])
+  expect(router.dismissAll).not.toHaveBeenCalled()
+  expect(nativeNotifier.message).toHaveBeenCalledWith(MERGED)
+})
+
+test("a merge the device cannot save the waiting prompts for changes nothing and says so", async () => {
+  keep(entry(OLD_ID, TAILNET, "tailscale"), pairedWith(OLD_DEVICE, TAILNET))
+  keep(entry(OTHER_ID, CONNECT, "connect", 1), pairedWith(NEW_DEVICE, CONNECT))
+  mockFiles.set(`${OLD_ID}/outbox`, outboxText([held("p1", FIRST)]))
+  const registry = await provide(OTHER_ID)
+  mockHub.full = true
+
+  await act(() => servers.merge([OLD_ID, OTHER_ID]))
+
+  expect(shown(registry).servers.map(({ id }) => id)).toEqual([OLD_ID, OTHER_ID])
+  expect(mockHub.signedOut).toEqual([])
+  expect(mockFiles.get(`${OLD_ID}/outbox`)).toBe(outboxText([held("p1", FIRST)]))
+  expect(nativeNotifier.error).toHaveBeenCalledWith(OUTBOX_UNSAVED)
 })

@@ -1,7 +1,9 @@
+import type { Draft } from "@/composer/draft"
 import { devicePath } from "@/devices/api"
 import { Refused, type Send } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
 import { NOTIFICATIONS_PATH, notificationsSchema, sessionNotificationsPath, silenced } from "@/push/policy"
+import type { AppState, AppStore } from "@/store"
 import { DEVICE_TOKEN, type TokenStorage } from "@/store/shell"
 import { DELETE_KEY, STATUS_KEY } from "~/push/registration"
 import { pairedKind } from "~/servers/address"
@@ -83,7 +85,26 @@ export function carryItems(from: ReadonlyMap<string, string>, to: TokenStorage) 
   }
 }
 
-/** Copies the prompts waiting to be sent and the offline copy, where `to` has none. */
+function written(draft: Draft | undefined): boolean {
+  return draft !== undefined && (draft.text !== "" || draft.attachments.length > 0)
+}
+
+/**
+ * Moves into the live store `to` what the entry `from` would lose: the
+ * prompts it waits to send, held after `to`'s own and each once, and its
+ * draft for each session `to` has none for. Session ids are the hub's, so
+ * they mean the same in both. Its other preferences stay behind. False when
+ * `to` could not save the prompts, and then nothing moved.
+ */
+export function carryHeld(from: Pick<AppState, "outbox" | "drafts">, to: AppStore): boolean {
+  if (from.outbox.length > 0 && !to.getState().adoptHeld(from.outbox)) return false
+  for (const [sessionId, draft] of Object.entries(from.drafts)) {
+    if (written(draft) && !written(to.getState().drafts[sessionId])) to.getState().setDraft(sessionId, draft)
+  }
+  return true
+}
+
+/** Copies the prompts waiting to be sent and the offline copy, where `to` has none. `to` must have no store open yet, which would not read them. */
 export function carryFiles(from: ServerFiles, to: ServerFiles) {
   for (const kind of ["outbox", "snapshot"] as const) {
     const text = from[kind].read()
