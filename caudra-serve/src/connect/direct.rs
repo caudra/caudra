@@ -46,12 +46,37 @@ const PUNCHED_FOR: Duration = Duration::from_secs(60);
 /// How long after its offer the hub starts punching: about the time the
 /// offer takes to cross the relay, so both ends start together.
 pub(crate) const PUNCH_IN: Duration = Duration::from_millis(50);
+pub(crate) const TUNNEL_NOT_QUIC: &str = "No public address: the tunnel runs over WebSocket, not QUIC, so the relay sees no UDP address for this server.";
+pub(crate) const RELAY_UNREPORTED: &str = "No public address: the relay did not report this server's public address. The relay may need an update.";
+pub(crate) const NO_IPV6: &str = "No IPv6 address: this machine has no global IPv6 address.";
 
 /// An address the direct endpoint may answer clients at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectCandidate {
     pub address: SocketAddr,
     pub via: DirectVia,
+}
+
+/// Why the direct endpoint names no address of one public kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectMissing {
+    /// The tunnel runs over WebSocket, so the relay saw no UDP mapping.
+    TunnelNotQuic,
+    /// The QUIC tunnel is up, yet the relay reported no public address.
+    RelayUnreported,
+    /// No interface has a global IPv6 address the endpoint takes.
+    NoIpv6,
+}
+
+impl DirectMissing {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::TunnelNotQuic => TUNNEL_NOT_QUIC,
+            Self::RelayUnreported => RELAY_UNREPORTED,
+            Self::NoIpv6 => NO_IPV6,
+        }
+    }
 }
 
 impl DirectCandidate {
@@ -160,6 +185,7 @@ pub(super) struct DirectEndpoint {
     endpoint: Endpoint,
     accepting: JoinHandle<()>,
     candidates: watch::Sender<Vec<DirectCandidate>>,
+    missing: watch::Sender<Vec<DirectMissing>>,
     punches: Arc<Punches>,
 }
 
@@ -186,6 +212,7 @@ impl DirectEndpoint {
             endpoint,
             accepting,
             candidates: connect.direct.clone(),
+            missing: connect.direct_missing.clone(),
             punches: Arc::clone(&connect.punches),
         })
     }
@@ -210,13 +237,16 @@ impl DirectEndpoint {
             .into_iter()
             .map(|interface| interface.ip());
         let found = candidates(local, interfaces, observed);
-        tracing::info!(?found, "direct QUIC candidates");
+        let missing = missing(&found, observed);
+        tracing::info!(?found, ?missing, "direct QUIC candidates");
         self.candidates.send_replace(found);
+        self.missing.send_replace(missing);
     }
 
     /// Takes the candidates back while no QUIC tunnel runs on the endpoint.
     pub(super) fn withdraw(&self) {
         self.candidates.send_replace(Vec::new());
+        self.missing.send_replace(Vec::new());
     }
 
     /// Waits for direct connections a stop asked to wind down, within the
@@ -287,6 +317,17 @@ fn candidates(
         }
     }
     found
+}
+
+/// Why `found`, built with what the relay `observed`, names no address of
+/// a public kind.
+fn missing(found: &[DirectCandidate], observed: Option<SocketAddr>) -> Vec<DirectMissing> {
+    let relay_unreported = observed.is_none().then_some(DirectMissing::RelayUnreported);
+    let no_ipv6 = found
+        .iter()
+        .all(|candidate| candidate.via != DirectVia::Ipv6)
+        .then_some(DirectMissing::NoIpv6);
+    relay_unreported.into_iter().chain(no_ipv6).collect()
 }
 
 fn is_global_ipv6(ip: IpAddr) -> bool {
@@ -453,7 +494,7 @@ mod tests {
     use test_case::test_case;
     use tokio::time;
 
-    use super::{DirectCandidate, PUNCHED_FOR, Punches, candidates};
+    use super::{DirectCandidate, DirectMissing, PUNCHED_FOR, Punches, candidates, missing};
     use crate::route::DirectVia;
 
     const DUAL_STACK: &str = "[::]:41641";
@@ -518,6 +559,25 @@ mod tests {
             })
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test_case(&[GLOBAL], Some(OBSERVED), &[] ; "nothing_missing")]
+    #[test_case(&[GLOBAL], None, &[DirectMissing::RelayUnreported] ; "relay_unreported")]
+    #[test_case(&["::1"], Some(OBSERVED), &[DirectMissing::NoIpv6] ; "no_ipv6")]
+    #[test_case(&[], None, &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6] ; "neither")]
+    fn missing_names_each_public_kind_the_candidates_lack(
+        interfaces: &[&str],
+        observed: Option<&str>,
+        expected: &[DirectMissing],
+    ) {
+        let observed = observed.map(address);
+        let found = candidates(
+            address(DUAL_STACK),
+            interfaces.iter().map(|text| ip(text)),
+            observed,
+        );
+
+        assert_eq!(missing(&found, observed), expected);
     }
 
     #[test_case(PUNCHED_V4, PUNCHED_V4, Duration::ZERO, true ; "verified")]

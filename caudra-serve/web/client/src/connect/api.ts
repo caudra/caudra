@@ -41,6 +41,13 @@ export const HTTP3_STATES = {
 } as const
 export const DIRECT_OFF = "Off"
 export const DIRECT_WAITING = "Waiting for the relay"
+export const DIRECT_NONE = "No address found"
+export const DIRECT_MISSING = {
+  tunnel_not_quic: "No public address: the tunnel runs over WebSocket, not QUIC, so the relay sees no UDP address for this server.",
+  relay_unreported: "No public address: the relay did not report this server's public address. The relay may need an update.",
+  no_ipv6: "No IPv6 address: this machine has no global IPv6 address.",
+} as const
+const directMissingSchema = z.enum(["tunnel_not_quic", "relay_unreported", "no_ipv6"])
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -79,6 +86,9 @@ export const connectStatusSchema = z.object({
   /** Where clients reach the server past the relay while the tunnel is
    * online over QUIC. */
   direct_candidates: z.array(z.object({ address: z.string(), via: directViaSchema })).default([]),
+  /** Why no public address of a kind is among `direct_candidates`, while
+   * direct is on and the tunnel online. */
+  direct_missing: z.array(directMissingSchema).default([]),
   /** How many linked nodes and signed-in devices reach the server directly
    * and through the relay, in a status read while direct is on and the
    * tunnel online. */
@@ -115,7 +125,7 @@ export function transportLine(status: ConnectStatus): string | null {
 /** Where clients reach the server past the relay, or why nowhere. */
 export function directAddresses(status: ConnectStatus): string {
   if (!status.direct) return DIRECT_OFF
-  if (status.direct_candidates.length === 0) return DIRECT_WAITING
+  if (status.direct_candidates.length === 0) return status.direct_missing.length === 0 ? DIRECT_WAITING : DIRECT_NONE
   return status.direct_candidates.map(({ address, via }) => `${address} (${DIRECT_VIA[via]})`).join(", ")
 }
 

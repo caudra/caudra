@@ -65,7 +65,7 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
-pub(crate) use direct::{DirectCandidate, PUNCH_IN, Punches, offered_candidates};
+pub(crate) use direct::{DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates};
 use limits::SignInLimits;
 use punch::PunchRounds;
 #[cfg(test)]
@@ -404,6 +404,10 @@ pub(crate) struct ConnectStatus {
     /// online over QUIC.
     #[serde(default)]
     pub direct_candidates: Vec<DirectCandidate>,
+    /// Why no public address of a kind is among `direct_candidates`, while
+    /// direct is on and the tunnel online.
+    #[serde(default)]
+    pub direct_missing: Vec<DirectMissing>,
     /// How the linked nodes and signed-in devices reach the server now, only
     /// in the answer to `GET /api/connect` while direct is on and the tunnel
     /// online.
@@ -874,6 +878,8 @@ pub(crate) struct Connect {
     sign_ins: SignInLimits,
     /// Where clients reach the direct endpoint while it serves.
     direct: watch::Sender<Vec<DirectCandidate>>,
+    /// Why the direct endpoint names no address of a public kind.
+    direct_missing: watch::Sender<Vec<DirectMissing>>,
     /// What punches from the direct endpoint's socket, which linked nodes
     /// and signed-in devices ask for.
     punches: Arc<Punches>,
@@ -950,6 +956,7 @@ impl Connect {
             http3: None,
             direct: config.as_ref().is_some_and(|config| config.direct),
             direct_candidates: Vec::new(),
+            direct_missing: Vec::new(),
             peers: None,
         };
         if let Some(config) = &config {
@@ -1049,6 +1056,7 @@ impl Connect {
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
             direct,
+            direct_missing: watch::Sender::new(Vec::new()),
             punches,
             punch_rounds: PunchRounds::default(),
         }
@@ -1089,6 +1097,13 @@ impl Connect {
         }
         if status.state == ConnectState::Online {
             status.direct_candidates = self.direct.borrow().clone();
+            status.direct_missing = if !status.direct {
+                Vec::new()
+            } else if status.tunnel_transport == Some(TunnelTransport::WebSocket) {
+                vec![DirectMissing::TunnelNotQuic]
+            } else {
+                self.direct_missing.borrow().clone()
+            };
         } else {
             status.tunnel_transport = None;
             status.http3 = None;
@@ -2591,8 +2606,9 @@ mod tests {
         PendingRegistration, RECHECK_AT_MOST, REGISTRATION_BANNED, REGISTRATION_CLOSED,
         RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, ROTATE_AGAIN, ROTATE_CONTROL_WAIT,
         ROTATION_LIMIT, ROTATION_REFUSED, ROTATION_WAITING, RelayNetwork, RunningConnect, Serving,
-        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
-        paused,
+        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits,
+        direct::DirectMissing,
+        milliseconds, now, paused,
         quic::{Http3State, TunnelTransport},
         store::{
             CONNECT_DIRECTORY, DEVICE_FILE, LABEL_FILE, NEXT_LABEL_FILE, SAVE_FAILED, Store,
@@ -5465,6 +5481,26 @@ mod tests {
         assert_eq!(status.tunnel_error, None);
         assert_eq!(status.certificate_error, None);
         assert_eq!(status.state, ConnectState::Online);
+    }
+
+    #[test_case(false, TunnelTransport::WebSocket, &[] ; "direct_off")]
+    #[test_case(true, TunnelTransport::WebSocket, &[DirectMissing::TunnelNotQuic] ; "websocket_tunnel")]
+    #[test_case(true, TunnelTransport::Quic, &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6] ; "quic_tunnel")]
+    fn status_says_why_direct_lacks_a_public_address(
+        direct: bool,
+        transport: TunnelTransport,
+        said: &[DirectMissing],
+    ) {
+        let (_directory, connect) = connect(ConnectState::Online);
+        connect.status.send_modify(|status| {
+            status.direct = direct;
+            status.tunnel_online(transport, Http3State::On);
+        });
+        connect
+            .direct_missing
+            .send_replace(vec![DirectMissing::RelayUnreported, DirectMissing::NoIpv6]);
+
+        assert_eq!(connect.status().direct_missing, said);
     }
 
     #[test_case(Some(VALID_UNTIL), None ; "certificate_changes")]
