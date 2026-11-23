@@ -121,6 +121,11 @@ pub(crate) struct Caller {
     pub same_origin: bool,
 }
 
+/// What ends a socket the hub opened for a device, once the device is
+/// signed out, on the hub's side of a link.
+#[derive(Clone)]
+pub(crate) struct HolderSignedOut(pub CancellationToken);
+
 /// One ACP client: requests in on `input`, frames out on `output`, each a
 /// line of at most `max_line` bytes, for `controller`, as the hub names who
 /// holds the socket, acting for `on_behalf_of`, `None` for the hub's own
@@ -462,7 +467,8 @@ impl Node for LocalNode {
 }
 
 /// Every node route, in two classes. The interfaces need a request from a
-/// page the hub served, and all but the ticketed sockets a [`Principal`].
+/// page the hub served and a [`Principal`]: their sockets' tickets are the
+/// hub's, which names the principal once it spends one.
 /// What frames, media elements and navigations load sits under
 /// [`FRAME_ROUTES`] and needs neither: a ticket or a capability in its URL
 /// opens it. A service the node does not serve refuses each of its routes.
@@ -478,6 +484,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
@@ -498,17 +505,11 @@ fn services(state: Arc<NodeState>) -> Router {
         )
         .route(TAKE_OVER_PATH, post(take_over::take_over))
         .merge(serving(LinkService::Terminal, terminals))
-        .merge(command_line)
-        .route_layer(middleware::from_fn(require_principal));
-    let interfaces = Router::new()
         .merge(serving(LinkService::Workbench, workbench::socket_routes()))
         .merge(serving(LinkService::Browser, browser::socket_routes()))
-        .merge(serving(
-            LinkService::Terminal,
-            Router::new().route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect)),
-        ))
-        .merge(credentialed)
-        .route_layer(middleware::from_fn(require_admitted_origin));
+        .merge(command_line)
+        .route_layer(middleware::from_fn(require_principal));
+    let interfaces = credentialed.route_layer(middleware::from_fn(require_admitted_origin));
     let frames = Router::new()
         .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(serving(LinkService::Workbench, workbench::frame_routes()))

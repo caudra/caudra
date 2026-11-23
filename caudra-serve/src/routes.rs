@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::accounts::{self, Accounts};
-use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
+use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH, TicketReply, offered_ticket};
 use crate::addresses;
 use crate::agents;
 #[cfg(feature = "web-ui")]
@@ -35,6 +35,7 @@ use crate::auth::{
     Principal, request_host, require_cli, require_credential, require_known_host,
     require_same_origin,
 };
+use crate::browser::VIEWER_TICKET_PATH;
 use crate::commissions;
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
@@ -55,7 +56,8 @@ use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
 use crate::node::{
-    Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
+    Caller, FRAME_ROUTES, FRAMES_PREFIX, HolderSignedOut, NODES_PREFIX, Node, NodeLookup, Nodes,
+    SELF_NODE,
 };
 use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
@@ -64,7 +66,9 @@ use crate::placeholder::pages;
 use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::route::Route;
+use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
+use crate::workbench::STREAM_TICKET_PATH;
 use crate::{Ingress, Peer, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -84,6 +88,15 @@ const FALLBACK_NAME: &str = "download";
 const ATTRIBUTE_MARKS: &[u8] = b"!#$&+-.^_`|~";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
+/// Where a node's route sits under the hub, before the route.
+const NODE_ROUTE_PREFIX: &str = "/api/n/{node}";
+/// The node routes that admit a socket under their parent path, whose
+/// ticket the hub mints.
+const SOCKET_TICKET_ROUTES: [&str; 3] =
+    [TERMINAL_TICKET_PATH, STREAM_TICKET_PATH, VIEWER_TICKET_PATH];
+/// The last segment of a route in [`SOCKET_TICKET_ROUTES`].
+const TICKET_SEGMENT: &str = "ticket";
+const NO_SOCKET_TICKET: &str = "No secure random source\n";
 const FRAME_ROUTE: &str = "/f/{node}/{*path}";
 /// What the hub adds to every reply of a node's frame content, beside any
 /// policy of the node's own: browsers enforce each, so a node can only
@@ -235,11 +248,17 @@ pub(crate) fn router(state: AppState) -> Router {
             Arc::clone(&state),
             require_same_origin,
         ));
+    let socket_tickets = SOCKET_TICKET_ROUTES
+        .into_iter()
+        .fold(Router::new(), |routes, route| {
+            routes.route(&format!("{NODE_ROUTE_PREFIX}{route}"), post(socket_ticket))
+        });
     Router::new()
         .route(
             NODE_ROUTE,
             any(|state, request| forward(NodeClass::Interface, state, request)),
         )
+        .merge(socket_tickets)
         .route(
             FRAME_ROUTE,
             any(|state, request| forward(NodeClass::Frame, state, request)),
@@ -296,17 +315,64 @@ impl NodeClass {
     }
 }
 
-/// Hands a request under a node's prefix to that node.
+/// Hands a request under a node's prefix to that node. A socket opening
+/// without a credential takes its caller from the hub's ticket it offers.
 async fn forward(
     class: NodeClass,
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
-    let caller = auth::caller(&state, &request);
-    if let Some((principal, route)) = caller.principal.as_ref().zip(Route::of(&request)) {
-        state.auth.devices().routes().seen(principal, route);
+    let mut caller = noted_caller(&state, &request);
+    if class == NodeClass::Interface
+        && caller.principal.is_none()
+        && websocket::opening(&request).is_ok()
+        && let Some((holder, signed_out)) = offered_ticket(request.headers()).and_then(|ticket| {
+            state
+                .auth
+                .redeem_socket_ticket(ticket, request.uri().path(), Instant::now())
+        })
+    {
+        caller.principal = Some(holder);
+        request.extensions_mut().insert(HolderSignedOut(signed_out));
     }
     delivered(&state.nodes, class, caller, request).await
+}
+
+/// Asks the node `request` addresses to admit a socket, and once it does,
+/// hands the caller a ticket of the hub's that opens one socket under the
+/// route's parent path, for the caller alone.
+async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let caller = noted_caller(&state, &request);
+    let holder = caller.principal.clone();
+    let scope = request
+        .uri()
+        .path()
+        .strip_suffix(TICKET_SEGMENT)
+        .map(str::to_owned);
+    let admitted = delivered(&state.nodes, NodeClass::Interface, caller, request).await;
+    let (Some(holder), Some(scope)) = (holder, scope) else {
+        return admitted;
+    };
+    if admitted.status() != StatusCode::NO_CONTENT {
+        return admitted;
+    }
+    match state.auth.mint_socket_ticket(scope, holder, Instant::now()) {
+        Ok(ticket) => Json(TicketReply { ticket }).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "no socket ticket");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
+        }
+    }
+}
+
+/// What the hub tells a node of the caller of `request`, noting the route
+/// a device reached it by.
+fn noted_caller(state: &AppState, request: &Request) -> Caller {
+    let caller = auth::caller(state, request);
+    if let Some((principal, route)) = caller.principal.as_ref().zip(Route::of(request)) {
+        state.auth.devices().routes().seen(principal, route);
+    }
+    caller
 }
 
 /// What the node `request` addresses answers, or why the hub refused it,
@@ -373,7 +439,7 @@ async fn addressed(
         selection.cwd = directory.cwd.or(directory.path);
         *request.body_mut() = Body::from(body);
     }
-    let anonymous = class == NodeClass::Frame || websocket::opening(&request).is_ok();
+    let anonymous = class == NodeClass::Frame;
     let node = reach(nodes, &id, &selection, caller.principal.as_ref(), anonymous).await?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
@@ -403,6 +469,9 @@ async fn addressed(
     if let Some(protocol) = parts.extensions.remove::<Protocol>() {
         extensions.insert(protocol);
     }
+    if let Some(signed_out) = parts.extensions.remove::<HolderSignedOut>() {
+        extensions.insert(signed_out);
+    }
     strip_credentials(&mut parts.headers);
     parts.uri = uri;
     parts.extensions = extensions;
@@ -412,8 +481,8 @@ async fn addressed(
 /// The node `id` names, or what a request for one the hub cannot reach
 /// hears: only that it lacks a credential, unless it carries one, so no one
 /// learns which ids are paired. A request without one goes no further
-/// unless `anonymous` admits it: frame content and the sockets a ticket
-/// opens.
+/// unless `anonymous` admits it: frame content, and the ACP socket, whose
+/// ticket the hub spends once the node is reached.
 pub(crate) async fn reach(
     nodes: &Nodes,
     id: &str,
@@ -895,21 +964,24 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// A socket's ticket is its credential, and no socket renders a page.
-    #[test]
-    fn anonymous_socket_opening_reaches_its_node() {
+    /// A socket opening names its caller by the hub's ticket, which the hub
+    /// spends before it reaches the node: one without a caller goes no
+    /// further.
+    #[test_case(None, StatusCode::UNAUTHORIZED ; "anonymous")]
+    #[test_case(Some(Principal::Cli), StatusCode::OK ; "ticket_holder")]
+    fn socket_opening_reaches_its_node_only_for_a_caller(
+        principal: Option<Principal>,
+        expected: StatusCode,
+    ) {
         let opening = Request::builder()
             .header(CONNECTION, websocket::CONNECTION_UPGRADE)
             .header(UPGRADE, websocket::WEBSOCKET)
             .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)
             .header(SEC_WEBSOCKET_KEY, WEBSOCKET_KEY);
 
-        let reply = hostile_reply(NodeClass::Interface, SELF_NODE, None, opening);
+        let reply = hostile_reply(NodeClass::Interface, SELF_NODE, principal, opening);
 
-        assert_eq!(
-            (reply.status(), body(reply).as_str()),
-            (StatusCode::OK, HOSTILE_ROUTED)
-        );
+        assert_eq!(reply.status(), expected);
     }
 
     /// The node's own policy stays and the hub's joins it, so a node can

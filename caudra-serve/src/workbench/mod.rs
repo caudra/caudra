@@ -53,6 +53,7 @@ pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
+pub(crate) const STREAM_TICKET_PATH: &str = "/worktrees/{id}/{stream}/ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
@@ -367,7 +368,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
         .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))
         .route("/worktrees/{id}/git/stash/drop", post(git::stash_drop))
-        .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
+        .route(STREAM_TICKET_PATH, post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
         .route(DOWNLOAD_TICKET_PATH, post(download::ticket))

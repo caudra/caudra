@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Extension;
 use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
 use caudra_files::fs::confined::{self, Root};
 use caudra_files::fs::watch::{Changes, Watch};
 use caudra_files::search::engine::{Event, Query as SearchQuery, Run};
@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::{
 use super::git::{self, StatusReply};
 use super::intel;
 use super::{Access, ApiError, run, watch_reach};
-use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
+use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
 use crate::auth::Principal;
 use crate::node::NodeState;
 use crate::websocket;
@@ -50,19 +50,6 @@ pub(super) enum StreamKind {
     Search,
     Watch,
     Intel,
-}
-
-impl StreamKind {
-    fn scope(&self, id: &str) -> String {
-        format!(
-            "{id}/{}",
-            match self {
-                Self::Search => "search",
-                Self::Watch => "watch",
-                Self::Intel => "intel",
-            }
-        )
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -136,26 +123,24 @@ struct Search {
     root: PathBuf,
 }
 
+/// Admits a `kind` stream of worktree `id`, for which the hub hands the
+/// page a ticket of its own.
 pub(super) async fn ticket(
     State(state): State<Arc<NodeState>>,
     Path((id, kind)): Path<(String, StreamKind)>,
-    Extension(holder): Extension<Principal>,
-) -> Result<Json<TicketReply>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     if matches!(kind, StreamKind::Intel) {
         state.projects.intel.enabled()?;
     }
-    run(Arc::clone(&state), id.clone(), Access::Read, |_, _| Ok(())).await?;
-    let ticket = state
-        .auth
-        .mint_workbench_ticket(kind.scope(&id), holder, Instant::now())
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    Ok(Json(TicketReply { ticket }))
+    run(Arc::clone(&state), id, Access::Read, |_, _| Ok(())).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn connect(
     State(state): State<Arc<NodeState>>,
     Path((id, kind)): Path<(String, StreamKind)>,
     Query(query): Query<WatchQuery>,
+    Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
     if matches!(kind, StreamKind::Intel)
@@ -163,15 +148,7 @@ pub(super) async fn connect(
     {
         return error.into_response();
     }
-    let mut holder = None;
-    let accepted = match accept(&mut request, &HANDSHAKE, |ticket| {
-        let (principal, closed) =
-            state
-                .auth
-                .redeem_workbench_connection(ticket, &kind.scope(&id), Instant::now())?;
-        holder = Some(principal);
-        Some(closed)
-    }) {
+    let accepted = match accept_held(&mut request, &HANDSHAKE, &state.auth, &holder) {
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
     };
@@ -187,9 +164,6 @@ pub(super) async fn connect(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
     let closed = accepted.closed;
-    let Some(holder) = holder else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
     task::spawn(async move {
         if let Ok(opened) = accepted.upgrading.opened().await {
             let (input_limit, frame_limit) = if matches!(kind, StreamKind::Intel) {

@@ -53,6 +53,7 @@ use super::{
     DEVICE_ONLY, DEVTOOLS_CSP, NOT_A_PROJECT,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
+use crate::auth::Principal;
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::PROJECTS_PATH;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
@@ -542,14 +543,28 @@ fn an_agent_call_carries_a_render_page_up_to_the_body_limit(
     assert_eq!(reply.status, status, "{}", reply.body);
 }
 
-#[test]
-fn a_viewer_socket_from_another_origin_is_refused() {
+/// The hub's ticket names who opens the viewer, and the node still refuses
+/// a page on another origin.
+#[test_case(false, StatusCode::UNAUTHORIZED ; "without_the_hubs_ticket")]
+#[test_case(true, StatusCode::FORBIDDEN ; "with_the_hubs_ticket")]
+fn a_viewer_socket_from_another_origin_is_refused(ticketed: bool, expected: StatusCode) {
     let fixture = Fixture::without_browser();
-    let request = fixture.viewer_request(BOGUS_TICKET, FOREIGN_ORIGIN, ViewerKind::Screencast);
+    let ticket = match ticketed {
+        true => fixture
+            .server
+            .server
+            .auth
+            .mint_socket_ticket(fixture.path(""), Principal::Cli, Instant::now())
+            .unwrap()
+            .expose()
+            .to_owned(),
+        false => BOGUS_TICKET.to_owned(),
+    };
+    let request = fixture.viewer_request(&ticket, FOREIGN_ORIGIN, ViewerKind::Screencast);
 
     let status = fixture.server.block_on(refused(request));
 
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, expected);
 }
 
 #[test]

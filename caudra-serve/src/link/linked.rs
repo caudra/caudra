@@ -27,11 +27,12 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as SocketError;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
 use crate::auth::{Auth, Principal};
 use crate::lifetime::{Hold, Lifetime};
-use crate::node::{AcpClient, Caller, Node};
+use crate::node::{AcpClient, Caller, HolderSignedOut, Node};
 use crate::route::Route;
 use crate::websocket::{self, Upgrade};
 
@@ -150,11 +151,15 @@ impl Node for LinkedNode {
         }
         let socket_held = websocket::held(&request);
         let lifetime = request.extensions_mut().remove::<Lifetime>();
+        let signed_out = request
+            .extensions_mut()
+            .remove::<HolderSignedOut>()
+            .map_or_else(CancellationToken::new, |signed_out| signed_out.0);
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
             match open(&link.link, ChannelKind::Http, controller, on_behalf_of).await {
-                Ok(channel) => exchange(channel, request, link, socket_held).await,
+                Ok(channel) => exchange(channel, request, link, socket_held, signed_out).await,
                 Err(error) => refused(&link.ended(error.close_code())),
             }
         }
@@ -175,14 +180,16 @@ async fn open(
 }
 
 /// Sends `request` over `channel` as the one request of its HTTP connection,
-/// and relays the upgraded socket once the node switched protocols, holding
-/// the browser's connection open with `held` while an HTTP/2 one carries it.
-/// The link carries HTTP/1.1, so an HTTP/2 opening crosses it as an upgrade.
+/// and relays the upgraded socket once the node switched protocols, until
+/// `signed_out` is cancelled, holding the browser's connection open with
+/// `held` while an HTTP/2 one carries it. The link carries HTTP/1.1, so an
+/// HTTP/2 opening crosses it as an upgrade.
 async fn exchange(
     channel: Channel,
     mut request: Request,
     link: HubLink,
     held: Option<Hold>,
+    signed_out: CancellationToken,
 ) -> Response {
     let over_http2 = match websocket::as_upgrade(&mut request) {
         Ok(rewritten) => rewritten,
@@ -210,7 +217,10 @@ async fn exchange(
         if over_http2 {
             websocket::as_opened(&mut response);
         }
-        tokio::spawn(relay_upgraded(browser, node, websocket, link, held));
+        tokio::spawn(
+            signed_out
+                .run_until_cancelled_owned(relay_upgraded(browser, node, websocket, link, held)),
+        );
     }
     response
 }

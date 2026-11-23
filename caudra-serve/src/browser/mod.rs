@@ -26,7 +26,6 @@ use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
 use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
-    TicketRequest, ViewerKind,
 };
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
@@ -37,7 +36,6 @@ use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::task;
 
-use crate::acp_socket::TicketReply;
 use crate::auth::{Principal, request_host};
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
@@ -55,7 +53,7 @@ const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
 pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
 const PROJECT_PARAMETER: &str = "{project}";
-const TICKET_PATH: &str = "/browser/{project}/ticket";
+pub(crate) const VIEWER_TICKET_PATH: &str = "/browser/{project}/ticket";
 const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";
 const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
 const DEVTOOLS_PATH: &str = "/browser/{project}/devtools/{tab}/{ticket}";
@@ -124,7 +122,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(INSTALL_PATH, post(install))
         .route(PORTS_PATH, get(listening))
         .route(STATUS_PATH, get(status))
-        .route(TICKET_PATH, post(ticket))
+        .route(VIEWER_TICKET_PATH, post(ticket))
         .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
         .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
@@ -152,10 +150,6 @@ pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
         .route(DEVTOOLS_UI_PATH, get(devtools_asset))
         .route(dom::FRAME_PATH, get(dom::frame))
         .route(dom::RESOURCE_PATH, get(dom::resource))
-}
-
-fn viewer_scope(project: &str, kind: ViewerKind) -> String {
-    format!("browser/{project}/viewer/{kind:?}")
 }
 
 fn devtools_scope(project: &str, tab: &str) -> String {
@@ -207,23 +201,19 @@ async fn install(
 }
 
 /// Mints the ticket one viewer socket of `kind` offers.
+/// Starts project `project`'s browser for a viewer socket, for which the
+/// hub hands the page a ticket of its own.
 async fn ticket(
     State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
-    Extension(holder): Extension<Principal>,
-    Json(request): Json<TicketRequest>,
-) -> Result<Json<TicketReply>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     known(&state, &project).await?;
     state
         .projects
         .browsers()
         .supervisor(&project)
         .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
-    let ticket = state
-        .auth
-        .mint_workbench_ticket(viewer_scope(&project, request.kind), holder, Instant::now())
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    Ok(Json(TicketReply { ticket }))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn devtools_ticket(

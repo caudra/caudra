@@ -32,7 +32,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::MobileSession;
-use crate::auth::{Principal, Ticket};
+use crate::auth::{Auth, Principal, Ticket};
 use crate::devices::DeviceId;
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
@@ -395,6 +395,27 @@ pub(crate) fn accept(
     handshake: &Handshake,
     redeem: impl FnOnce(&str) -> Option<CancellationToken>,
 ) -> Result<Accepted, Box<Response>> {
+    accept_closing(request, handshake, |headers| {
+        offered_ticket(headers).and_then(redeem)
+    })
+}
+
+/// [`accept`] for a socket the hub opens for `holder`, whose ticket the hub
+/// spent: it ends once `holder` is signed out.
+pub(crate) fn accept_held(
+    request: &mut Request,
+    handshake: &Handshake,
+    auth: &Auth,
+    holder: &Principal,
+) -> Result<Accepted, Box<Response>> {
+    accept_closing(request, handshake, |_| auth.closer(holder))
+}
+
+fn accept_closing(
+    request: &mut Request,
+    handshake: &Handshake,
+    closer: impl FnOnce(&HeaderMap) -> Option<CancellationToken>,
+) -> Result<Accepted, Box<Response>> {
     let opening =
         websocket::opening(request).map_err(|refusal| Box::new(refusal.into_response()))?;
     let headers = request.headers();
@@ -403,7 +424,7 @@ pub(crate) fn accept(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
         ));
     }
-    let Some(closed) = offered_ticket(headers).and_then(redeem) else {
+    let Some(closed) = closer(headers) else {
         tracing::debug!("refused a socket without a fresh ticket");
         return Err(Box::new(
             (
@@ -438,7 +459,7 @@ fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
-fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
     offered_protocols(headers).find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX))
 }
 
