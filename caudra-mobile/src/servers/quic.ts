@@ -17,7 +17,7 @@ export function hearOpenings(heard: TransportHeard): () => void {
 }
 
 /** Opens the app's sockets over QUIC where the build has the quic module and they go to a connect address. */
-export const quicSockets = createQuicSockets(quic, openPlatformSocket, (host, transport) => {
+export const quicSockets = createQuicSockets(quic, openPlatformSocket, (host, transport, socket) => {
   if (socketTransports.getState()[host] !== transport) socketTransports.setState({ [host]: transport })
-  for (const heard of openings) heard(host, transport)
+  for (const heard of openings) heard(host, transport, socket)
 })

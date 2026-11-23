@@ -189,6 +189,11 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       return awake && token && trust.admits(at) ? { [AUTHORIZATION]: `${BEARER}${token}`, [USER_AGENT_HEADER]: USER_AGENT } : null
     },
     later,
+    begun: quicSockets.begun,
+    punched: () => {
+      store.getState().moveChatSockets()
+      store.getState().moveTerminalSockets()
+    },
   })
 
   /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
@@ -455,10 +460,10 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (at !== null) holePunch.heard(at, socketTransports.getState()[origin.host])
   }
 
-  function socketOpened(host: string, transport: SocketTransport) {
+  function socketOpened(host: string, transport: SocketTransport, socket: number) {
     if (host !== origin.host) return
     const at = punchOrigin()
-    if (at !== null) holePunch.opened(at, transport)
+    if (at !== null) holePunch.opened(at, transport, socket)
   }
 
   /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */

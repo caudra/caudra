@@ -99,9 +99,9 @@ function webSockets() {
 function transport(native: (quic: ReturnType<typeof fakeQuic>) => QuicModule | null = (quic) => quic.native) {
   const quic = fakeQuic()
   const web = webSockets()
-  const heard: [string, SocketTransport][] = []
-  const sockets = createQuicSockets(native(quic), web.open, (host, over) => heard.push([host, over]))
-  return { quic, web, heard, nearby: sockets.nearby, open: (url = SOCKET_URL) => sockets.open(new URL(url), PROTOCOLS) }
+  const heard: [string, SocketTransport, number][] = []
+  const sockets = createQuicSockets(native(quic), web.open, (host, over, socket) => heard.push([host, over, socket]))
+  return { quic, web, heard, nearby: sockets.nearby, begun: sockets.begun, open: (url = SOCKET_URL) => sockets.open(new URL(url), PROTOCOLS) }
 }
 
 /** Every event `socket` dispatches, in order. */
@@ -199,8 +199,8 @@ test("an opening that never went out hands the socket to a WebSocket, and later 
   expect(open()).not.toBeNull()
 })
 
-test("the app hears whether each socket to a connect host opened over QUIC or as a WebSocket, and nothing for other hosts", () => {
-  const { quic, heard, open } = transport()
+test("the app hears whether each socket to a connect host opened over QUIC or as a WebSocket, numbered as they began, and nothing for other hosts", () => {
+  const { quic, heard, begun, open } = transport()
   open("wss://192.168.1.20:22837/api/acp")
   open()
   expect(heard).toEqual([])
@@ -212,7 +212,8 @@ test("the app hears whether each socket to a connect host opened over QUIC or as
   quic.refuse(UNAVAILABLE)
   open(OTHER_SOCKET_URL)
 
-  expect(heard).toEqual([[HOST, "quic"], [HOST, "websocket"], [HOST, "websocket"], [new URL(OTHER_SOCKET_URL).host, "websocket"]])
+  expect(heard).toEqual([[HOST, "quic", 0], [HOST, "websocket", 1], [HOST, "websocket", 2], [new URL(OTHER_SOCKET_URL).host, "websocket", 3]])
+  expect(begun()).toBe(4)
 })
 
 test("a socket that opened past the relay, through a hole a punch made, is heard as punched", () => {
@@ -223,7 +224,7 @@ test("a socket that opened past the relay, through a hole a punch made, is heard
   quic.tell({ ...OPENED, direct: true })
   quic.tell({ ...OPENED, id: 1, direct: false })
 
-  expect(heard).toEqual([[HOST, "punched"], [HOST, "quic"]])
+  expect(heard).toEqual([[HOST, "punched", 0], [HOST, "quic", 1]])
 })
 
 test("a socket after one that went unanswered opens as a platform WebSocket given its URL as a string", () => {
@@ -407,7 +408,7 @@ test("a host on a nearby route pins its sockets to the route's address before ea
 
   expect(quic.calls.pinned).toEqual([[HOST, HTTPS_PORT, [NEARBY.address]], [HOST, HTTPS_PORT, [NEARBY.address]]])
   expect(quic.calls.opened).toEqual([SOCKET_URL])
-  expect(heard).toEqual([[HOST, "quic"]])
+  expect(heard).toEqual([[HOST, "quic", 0]])
 })
 
 test.each<[string, (quic: ReturnType<typeof fakeQuic>) => QuicModule | null]>([

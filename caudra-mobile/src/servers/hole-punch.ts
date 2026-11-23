@@ -15,6 +15,10 @@ export interface HolePunchDeps {
   /** The headers that sign a request to `origin`, or null while that origin may not have the token. */
   signed: (origin: string) => Record<string, string> | null
   later: (run: () => void, ms: number) => () => void
+  /** How many sockets began opening so far, which numbers the next one. */
+  begun: () => number
+  /** A round got through to the server at `origin`, and a connection through the hole is open for its sockets to move to. */
+  punched: (origin: string) => void
 }
 
 export interface HolePunch {
@@ -26,11 +30,12 @@ export interface HolePunch {
    */
   heard: (origin: string, transport: SocketTransport | undefined) => void
   /**
-   * Hears a socket to the server at `origin` that just opened over `transport`. Once a round got through, later sockets
-   * open there, and one that opens through the relay again shows the hole closed, so the app punches anew after a wait.
-   * One that opens through the hole calls off a round that runs or waits.
+   * Hears that socket number `socket` to the server at `origin`, counted as `begun` counts, just opened over
+   * `transport`. Once a round got through, sockets that begin later open through the hole, and one of them that opens
+   * through the relay shows the hole closed, so the app punches anew after a wait. A socket that began before may have
+   * taken the relay first, so it shows nothing. One that opens through the hole calls off a round that runs or waits.
    */
-  opened: (origin: string, transport: SocketTransport) => void
+  opened: (origin: string, transport: SocketTransport, socket: number) => void
   /** Stops punching, and forgets any round in flight. Later sockets keep the hole a round got through. */
   stop: () => void
   /** Stops, and opens later sockets through the relay again, as the holes punched on the network the phone left lead nowhere. */
@@ -47,14 +52,20 @@ function hostAndPort(origin: string): [string, number] {
   return [url.hostname, url.port === "" ? HTTPS_PORT : Number(url.port)]
 }
 
-/** Punches holes past the relay toward a server through the quic module `native`, where it can, waiting longer after each round that got none. */
-export function createHolePunch({ native, signed, later }: HolePunchDeps): HolePunch {
+/**
+ * Punches holes past the relay toward a server through the quic module `native`, where it can, waiting longer after
+ * each round that got none. A round that got through leaves a connection open through the hole, which later sockets
+ * share, and `punched` moves the open ones there.
+ */
+export function createHolePunch({ native, signed, later, begun, punched: movable }: HolePunchDeps): HolePunch {
   const puncher = canPunch(native) ? native : null
   let run = 0
   /** The origin a round runs or waits for. */
   let punching: string | null = null
   /** The origin a round got through to, whose later sockets open past the relay. */
   let through: string | null = null
+  /** The number of the first socket that began after the hole opened. */
+  let throughFrom = 0
   let cancel: (() => void) | null = null
   let retryMs = PUNCH_RETRY_MS
 
@@ -90,12 +101,9 @@ export function createHolePunch({ native, signed, later }: HolePunchDeps): HoleP
     console.info("Caudra punched a hole to its server", origin, punched.address)
     punching = null
     retryMs = PUNCH_RETRY_MS
-    try {
-      puncher.prefer(...hostAndPort(origin), [punched.address])
-      through = origin
-    } catch (error) {
-      console.debug("Caudra could not open sockets through the hole it punched", error)
-    }
+    through = origin
+    throughFrom = begun()
+    movable(origin)
   }
 
   function start(puncher: Puncher, origin: string, ms: number | null) {
@@ -118,7 +126,7 @@ export function createHolePunch({ native, signed, later }: HolePunchDeps): HoleP
     }
   }
 
-  /** Hears a socket to `origin` over `transport`, which shows the hole closed only when it just `opened`. */
+  /** Hears a socket to `origin` over `transport`, which shows the hole closed only when it `opened` after the hole did. */
   function hear(origin: string, transport: SocketTransport | undefined, opened: boolean) {
     if (puncher === null) return
     if (transport === "punched") {
@@ -138,7 +146,7 @@ export function createHolePunch({ native, signed, later }: HolePunchDeps): HoleP
 
   return {
     heard: (origin, transport) => hear(origin, transport, false),
-    opened: (origin, transport) => hear(origin, transport, true),
+    opened: (origin, transport, socket) => hear(origin, transport, socket >= throughFrom),
     stop,
     forget,
   }

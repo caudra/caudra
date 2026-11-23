@@ -16,6 +16,8 @@ function harness({ canPunch = true, signed = true } = {}) {
   const timers: { run: () => void; ms: number; live: boolean }[] = []
   const rounds: { url: string; headers: Record<string, string>; answer: (punched: Punched) => void }[] = []
   const preferred: [string, number, string[]][] = []
+  const moved: string[] = []
+  let begun = 0
   const native = canPunch
     ? {
         punch: (url: string, headers: Record<string, string>) => new Promise<Punched>((answer) => rounds.push({ url, headers, answer })),
@@ -32,7 +34,11 @@ function harness({ canPunch = true, signed = true } = {}) {
         timer.live = false
       }
     },
+    begun: () => begun,
+    punched: (origin) => void moved.push(origin),
   })
+  /** Begins opening a socket, and answers its number. */
+  const begin = () => begun++
   const live = () => timers.filter((timer) => timer.live)
   function fire() {
     const [timer] = live()
@@ -44,22 +50,22 @@ function harness({ canPunch = true, signed = true } = {}) {
     rounds.shift()!.answer(punched)
     await settle()
   }
-  return { holePunch, live, rounds, preferred, fire, answer }
+  return { holePunch, live, rounds, preferred, moved, begin, fire, answer }
 }
 
 async function settle() {
   for (let turn = 0; turn < 10; turn += 1) await Promise.resolve()
 }
 
-test("QUIC through the relay punches at once, signed, and a round that got through opens later sockets at the candidate", async () => {
-  const { holePunch, rounds, preferred, live, answer } = harness()
+test("QUIC through the relay punches at once, signed, and a round that got through moves the open sockets through the hole", async () => {
+  const { holePunch, rounds, moved, live, answer } = harness()
 
   holePunch.heard(RELAY, "quic")
 
   expect(rounds.map(({ url, headers }) => [url, headers])).toEqual([[`${RELAY}${DIRECT_PUNCH_PATH}`, SIGNED]])
+  expect(moved).toEqual([])
   await answer(THROUGH)
-  expect(preferred).toEqual([[RELAY_HOST, HTTPS_PORT, [CANDIDATE]]])
-  expect(live()).toEqual([])
+  expect([moved, live()]).toEqual([[RELAY], []])
 })
 
 test("more sockets over QUIC while a round runs start no other round", () => {
@@ -72,7 +78,7 @@ test("more sockets over QUIC while a round runs start no other round", () => {
 })
 
 test("rounds that got no hole wait longer before each next one, up to the longest wait", async () => {
-  const { holePunch, live, rounds, preferred, fire, answer } = harness()
+  const { holePunch, live, rounds, moved, fire, answer } = harness()
   holePunch.heard(RELAY, "quic")
   const waits: number[] = []
 
@@ -84,18 +90,18 @@ test("rounds that got no hole wait longer before each next one, up to the longes
 
   expect(waits).toEqual([PUNCH_RETRY_MS, PUNCH_RETRY_MS * 2, PUNCH_RETRY_MS * 4, PUNCH_RETRY_MS * 8, PUNCH_RETRY_MS * 16, PUNCH_RETRY_MS * 32, PUNCH_MAX_MS])
   expect(rounds).toHaveLength(1)
-  expect(preferred).toEqual([])
+  expect(moved).toEqual([])
 })
 
 test.each([
   ["after one opened through the hole", ["punched", "quic"]],
   ["first after the round", ["quic"]],
-] as const)("a socket that opens through the relay %s punches again after a wait", async (_, openings) => {
-  const { holePunch, live, rounds, fire, answer } = harness()
+] as const)("a socket that began after the round got through and opens through the relay %s punches again after a wait", async (_, openings) => {
+  const { holePunch, live, rounds, begin, fire, answer } = harness()
   holePunch.heard(RELAY, "quic")
   await answer(THROUGH)
 
-  for (const transport of openings) holePunch.opened(RELAY, transport)
+  for (const transport of openings) holePunch.opened(RELAY, transport, begin())
 
   expect(rounds).toHaveLength(0)
   expect(live().map((timer) => timer.ms)).toEqual([PUNCH_RETRY_MS])
@@ -113,27 +119,38 @@ test("the relay the last socket opened over before a round got through starts no
   expect([rounds, live()]).toEqual([[], []])
 })
 
+test("a socket that began before the round got through and opens through the relay after it starts no other round", async () => {
+  const { holePunch, live, rounds, begin, answer } = harness()
+  holePunch.heard(RELAY, "quic")
+  const early = begin()
+  await answer(THROUGH)
+
+  holePunch.opened(RELAY, "quic", early)
+
+  expect([rounds, live()]).toEqual([[], []])
+})
+
 test("a socket that opens through the hole calls off the round that waits", async () => {
-  const { holePunch, live, rounds, answer } = harness()
+  const { holePunch, live, rounds, begin, answer } = harness()
   holePunch.heard(RELAY, "quic")
   await answer(THROUGH)
-  holePunch.opened(RELAY, "quic")
+  holePunch.opened(RELAY, "quic", begin())
 
-  holePunch.opened(RELAY, "punched")
+  holePunch.opened(RELAY, "punched", begin())
   holePunch.heard(RELAY, "punched")
 
   expect([rounds, live()]).toEqual([[], []])
 })
 
 test("a round that answers after the app stopped punching opens nothing, and punching again starts anew", async () => {
-  const { holePunch, rounds, preferred, answer } = harness()
+  const { holePunch, rounds, moved, answer } = harness()
   holePunch.heard(RELAY, "quic")
 
   holePunch.stop()
   await answer(THROUGH)
   holePunch.heard(RELAY, "quic")
 
-  expect(preferred).toEqual([])
+  expect(moved).toEqual([])
   expect(rounds).toHaveLength(1)
 })
 
@@ -155,10 +172,7 @@ test("after a network change later sockets open through the relay again, and the
   holePunch.forget()
   holePunch.heard(RELAY, "quic")
 
-  expect(preferred).toEqual([
-    [RELAY_HOST, HTTPS_PORT, [CANDIDATE]],
-    [RELAY_HOST, HTTPS_PORT, []],
-  ])
+  expect(preferred).toEqual([[RELAY_HOST, HTTPS_PORT, []]])
   expect(rounds).toHaveLength(1)
 })
 
