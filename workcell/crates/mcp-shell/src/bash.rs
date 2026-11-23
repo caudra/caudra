@@ -15,7 +15,7 @@ mod variables;
 pub use contexts::{
     BashCommandContext, BashCommandContexts, BashContextAssumptions, BashContextDiagnostic,
     BashContextError, BashContextIssue, BashCwdSet, MAX_CONTEXT_BYTES, MAX_CWD_PATH_BYTES,
-    MAX_CWD_STATES,
+    MAX_CWD_STATES, logical_path,
 };
 pub use variables::{
     VariableEffect, names_variables, plain_identifier, variable_builtin, variable_effect,
@@ -385,6 +385,45 @@ impl BashProgram {
         self.source.get(span.start..span.end)
     }
 
+    /// Decodes each word opening with a tilde that names the home directory,
+    /// `~` alone or `~/…`, as Bash does with `home` for `HOME`. A `~user`
+    /// names another account's home and stays undecodable.
+    pub(crate) fn expand_home(&mut self, home: &str) {
+        let source = &self.source;
+        for node in &mut self.nodes {
+            let BashNodeKind::Command { command } = &mut node.structure else {
+                continue;
+            };
+            let targets = command
+                .redirects
+                .iter_mut()
+                .filter_map(|redirect| redirect.target.as_mut());
+            for word in command.words.iter_mut().chain(targets) {
+                let Some(rest) = source
+                    .get(word.span.start..word.span.end)
+                    .and_then(|text| text.strip_prefix('~'))
+                    .filter(|_| word.literal.is_none())
+                else {
+                    continue;
+                };
+                let rest = match rest {
+                    "" => Some(String::new()),
+                    rest if rest.starts_with('/') => decode_static_word(rest),
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let literal = format!("{home}{rest}");
+                    word.fragments = vec![BashWordFragment {
+                        span: word.span.clone(),
+                        quoting: BashQuoting::Unquoted,
+                        value: BashFragmentValue::Literal(literal.clone()),
+                    }];
+                    word.literal = Some(literal);
+                }
+            }
+        }
+    }
+
     pub fn commands(&self) -> impl Iterator<Item = (BashNodeId, &BashCommand)> {
         self.nodes
             .iter()
@@ -568,12 +607,14 @@ mod tests {
         BASH_ANALYSIS_VERSION, BASH_GRAMMAR_VERSION, BashCommand, BashCoverageKind,
         BashDiagnosticKind, BashLimits, BashNodeId, BashNodeKind, BashOperatorKind, BashParseError,
         BashPayloadKind, BashProgram, BashQuoting, BashRedirectKind, MAX_BASH_REGION_ARGV_BYTES,
-        MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS, MAX_BASH_SOURCE_BYTES, parse_bash,
-        parse_bash_with_limits, parse_tree_with_clock,
+        MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS, MAX_BASH_SOURCE_BYTES,
+        decode_static_word, parse_bash, parse_bash_with_limits, parse_tree_with_clock,
     };
     use crate::{ShellInput, ShellPermissionPolicy, ShellToolGroup, ShellWord};
+    use test_case::test_case;
 
     const HEREDOC: &str = "python3 - <<'PY'\nprint('one')\nPY\n";
+    const HOME: &str = "/home/dev";
     const REDIRECT_TAILS: &str = "cat first >out second 2>&1 third";
     const DEADLINE_FIXTURE_REPETITIONS: usize = 256;
     const COVERAGE_FIXTURES: &[&str] = &[
@@ -785,6 +826,48 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    #[test_case("HEAD~3" => Some("HEAD~3".into()) ; "a_revision")]
+    #[test_case("'a'~" => Some("a~".into()) ; "after_a_quoted_start")]
+    #[test_case("~" => None ; "the_home_directory")]
+    #[test_case("~/notes" => None ; "under_the_home_directory")]
+    #[test_case("~dev" => None ; "another_accounts_home")]
+    #[test_case("name=~/notes" => None ; "an_assignment_value")]
+    #[test_case("PATH=a:~/bin" => None ; "after_a_colon")]
+    fn a_tilde_names_a_home_only_where_bash_expands_it(word: &str) -> Option<String> {
+        decode_static_word(word)
+    }
+
+    /// Only the home directory Bash will be given is decoded: another
+    /// account's home and a quoted tilde keep meaning what they did.
+    #[test]
+    fn a_leading_tilde_decodes_to_the_home_the_command_runs_with() {
+        let mut program = parse_bash("cat ~ ~/notes ~dev HEAD~1 '~/quoted' < ~/input").unwrap();
+        program.expand_home(HOME);
+        let command = first_command(&program);
+        assert_eq!(
+            command
+                .words
+                .iter()
+                .map(|word| word.literal.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("cat"),
+                Some(HOME),
+                Some("/home/dev/notes"),
+                None,
+                Some("HEAD~1"),
+                Some("~/quoted"),
+            ]
+        );
+        assert_eq!(
+            command.redirects[0]
+                .target
+                .as_ref()
+                .and_then(|target| target.literal.as_deref()),
+            Some("/home/dev/input")
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ const ANALYSIS_VERSION: &str = "caudra-shell-patterns/v1";
 const PREPARED_SOURCE: &str = "prepared-shell";
 const IMPORTED_SOURCE: &str = "imported-shell";
 const NULL_DEVICE: &str = "/dev/null";
+const DEVICE_DIRECTORY: &str = "/dev/";
 const END_OF_OPTIONS: &str = "--";
 const SHELL_CODE_FLAG: char = 'c';
 const SHELL_VALUE_OPTIONS: &[&str] = &["--rcfile", "--init-file"];
@@ -392,6 +393,8 @@ pub(crate) struct CommandFacts<'a> {
     /// Each argument's pattern when it is a safe glob, aligned with
     /// `scope.arguments`.
     pub globs: Vec<Option<&'a str>>,
+    /// The files its redirects read.
+    pub reads: Vec<&'a str>,
 }
 
 pub(crate) struct ShellFacts<'a> {
@@ -399,6 +402,11 @@ pub(crate) struct ShellFacts<'a> {
     /// Why approving the line's commands one by one does not cover it, the
     /// most severe cause found, or `None` when it does.
     pub opacity: Option<ShellOpacity>,
+    /// `opacity`, with a redirect that reads a named file taken as a read of
+    /// it, which each command's `reads` lists, rather than as a cause. Only
+    /// the question of whether a line only reads may use it: a rule that
+    /// approves a command never saw what its redirects feed it.
+    pub read_opacity: Option<ShellOpacity>,
     /// Whether `commands` falls short of what the line runs, so it cannot be
     /// learned or templated command by command. Code handed inline to an
     /// interpreter does not count here: the interpreter is still a command a
@@ -435,6 +443,7 @@ pub(crate) fn shell_facts<'a>(
     let mut commands = Vec::new();
     let regions = region_opacity(program);
     let mut opaque_cause = line_opacity(program, contexts, regions);
+    let mut read_cause = opaque_cause;
     let mut inline_code = None;
     let mut unaccounted = !program.is_complete() || !contexts.complete;
     for (id, command) in program.commands() {
@@ -452,6 +461,7 @@ pub(crate) fn shell_facts<'a>(
             .max(fed_script(command, &words));
         let Some(scope) = command_scope(program, command) else {
             opaque_cause = opaque_cause.max(cause.or(Some(ShellOpacity::Unparsed)));
+            read_cause = read_cause.max(cause.or(Some(ShellOpacity::Unparsed)));
             unaccounted = true;
             continue;
         };
@@ -468,24 +478,39 @@ pub(crate) fn shell_facts<'a>(
         opaque_cause = opaque_cause
             .max(cause)
             .max(workdir)
-            .max(effect_opacity(program, command, &globs));
+            .max(effect_opacity(program, command, &globs, false));
+        read_cause = read_cause
+            .max(cause)
+            .max(workdir)
+            .max(effect_opacity(program, command, &globs, true));
+        let reads = command
+            .redirects
+            .iter()
+            .filter_map(|redirect| match redirect_effect(program, redirect) {
+                RedirectEffect::Reads(target) => Some(target),
+                _ => None,
+            })
+            .collect();
         commands.push(CommandFacts {
             span: &program.nodes()[id.0].span,
             command,
             context,
             scope,
             globs,
+            reads,
         });
     }
     commands.sort_by_key(|command| command.span.start);
     let represented = program.commands().count();
     if represented == 0 && regions.is_none() || represented != contexts_by_node.len() {
         opaque_cause = Some(ShellOpacity::Unparsed);
+        read_cause = Some(ShellOpacity::Unparsed);
     }
     unaccounted |= commands.is_empty() || commands.len() != contexts_by_node.len();
     ShellFacts {
         commands,
         opacity: opaque_cause.max(inline_code),
+        read_opacity: read_cause.max(inline_code),
         opaque: opaque_cause.is_some(),
         unaccounted,
     }
@@ -646,17 +671,28 @@ fn workdir_opacity(context: Option<&BashCommandContext>) -> Option<ShellOpacity>
 /// does not fix, safe globs aside, and redirects to anything but a descriptor
 /// or the null device. A heredoc or here-string is a redirect too: no rule's
 /// argv sees the text it feeds, which a program like `psql` runs.
+///
+/// With `reads_are_reads`, a redirect reading a named file is left to the
+/// caller to confine, except a device: Bash opens a socket for
+/// `/dev/tcp/host/port`.
 fn effect_opacity(
     program: &BashProgram,
     command: &BashCommand,
     globs: &[Option<&str>],
+    reads_are_reads: bool,
 ) -> Option<ShellOpacity> {
     let dynamic = unreviewable_values(command, globs).then_some(ShellOpacity::Dynamic);
     let redirect = (!command.payloads.is_empty()
         || command
             .redirects
             .iter()
-            .any(|redirect| redirect_effect(program, redirect) != RedirectEffect::Inert))
+            .any(|redirect| match redirect_effect(program, redirect) {
+                RedirectEffect::Inert => false,
+                RedirectEffect::Reads(target) => {
+                    !reads_are_reads || target.starts_with(DEVICE_DIRECTORY)
+                }
+                RedirectEffect::Writes(_) | RedirectEffect::Unknown => true,
+            }))
     .then_some(ShellOpacity::Redirect);
     dynamic.max(redirect)
 }

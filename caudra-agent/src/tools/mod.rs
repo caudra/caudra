@@ -46,6 +46,7 @@ use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
 use crate::background::{JobScope, JobView, ShellLive};
 use crate::cancel::{CancelMap, CancelToken};
@@ -430,8 +431,7 @@ pub const READ_ONLY_TOOL_RESTRICTED: &str = "tool is not available in strict rea
 /// Appended when the tool is listed but this one call is refused, so the model
 /// narrows the call instead of concluding the tool is gone. The prefix above
 /// stays first: the Lua runtime matches on it.
-pub const READ_ONLY_CALL_GUIDANCE: &str =
-    "this agent may only make calls that change nothing and read nothing outside the project";
+pub const READ_ONLY_CALL_GUIDANCE: &str = "this agent may only make calls that change nothing";
 pub const DOOM_LOOP_MESSAGE: &str = "You have called this tool with identical input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 pub(crate) const DOOM_LOOP_GUIDANCE: &str =
     "You are stuck in a loop. Break out and try a different approach.";
@@ -659,6 +659,8 @@ pub struct ToolContext {
     /// result's omitted lines against, redacted and bounded. Set only while
     /// that feature is on, and cleared for batch children and nested dispatch.
     pub decision_focus: Option<Value>,
+    /// Once spent, dispatch and the `code` gateway refuse this run's calls.
+    pub call_allowance: CallAllowance,
 }
 
 impl ToolContext {
@@ -924,6 +926,7 @@ pub fn standalone_tool_ctx(
         steering_order: Vec::new(),
         speculative: None,
         decision_focus: None,
+        call_allowance: CallAllowance::default(),
         model: Arc::clone(&MODEL),
         chat_provider: Arc::clone(&PROVIDER),
         chat_model: Arc::clone(&MODEL),

@@ -12,7 +12,7 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use thiserror::Error;
 
-use super::budget::{Overrun, RunBudget, Spend};
+use super::budget::{CallAllowance, Overrun, RunBudget, Spend};
 use super::{Agent, AgentParams, AgentRunParams, History};
 use crate::AnswerBroker;
 use crate::background::JobView;
@@ -73,9 +73,15 @@ pub const ASIDE_TOOLS: &[&str] = &[
     PLAN_TOOL_NAME,
     AUTOMATION_TOOL_NAME,
 ];
-/// Tool calls one side question may make before it is stopped, each call a
-/// `code` snippet makes on the host among them.
-pub const MAX_ASIDE_TOOL_CALLS: usize = 25;
+/// Tool calls one side question may make, each call a `code` snippet makes on
+/// the host among them. Past them, its calls are refused with
+/// [`ASIDE_TOOLS_SPENT`].
+pub const MAX_ASIDE_TOOL_CALLS: usize = 60;
+/// Responses that still call tools once the calls are spent before the side
+/// question is stopped.
+const MAX_CALLING_TURNS_AFTER_CAP: usize = 2;
+pub const ASIDE_TOOLS_SPENT: &str =
+    "This side question has used its tool calls. Answer now from what you have.";
 /// Tokens one side question may spend, as [`RunBudget`] counts them, before
 /// it is stopped.
 pub const MAX_ASIDE_TOKENS: u64 = 200_000;
@@ -148,6 +154,7 @@ pub async fn run_aside(
     let (stop, cancel) = ctx.cancel.child();
     let answers = Arc::new(AnswerBroker::default());
     answers.close();
+    let allowance = CallAllowance::default();
     let params = AgentParams {
         cache_key: prefix.cache_key.clone(),
         tool_filter: aside_filter(ctx, &prefix.model),
@@ -178,6 +185,7 @@ pub async fn run_aside(
     .with_job_view(ctx.job_scope().map(JobView::new))
     .with_cancel(cancel)
     .with_auto_compact(false)
+    .with_call_allowance(allowance.clone())
     .with_answers(answers);
     let input = AgentInput {
         paste_ranges: Vec::new(),
@@ -201,6 +209,8 @@ pub async fn run_aside(
             events: ctx.event_tx.clone(),
             ledger: None,
         },
+        allowance,
+        calling_after_cap: 0,
         stop: Some(stop),
         overrun: None,
     };
@@ -237,11 +247,14 @@ fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
         .reads_only()
 }
 
-/// Relays the run's events, settling each request's spend on the way and
-/// stopping the run at the first cap it passes.
+/// Relays the run's events, settling each request's spend on the way. Once
+/// the run has made its tool calls, its further calls are refused; it is
+/// stopped when it goes on calling or past the token cap.
 struct Watch {
     budget: RunBudget,
     spend: Spend,
+    allowance: CallAllowance,
+    calling_after_cap: usize,
     stop: Option<CancelTrigger>,
     overrun: Option<Overrun>,
 }
@@ -250,14 +263,30 @@ impl Watch {
     async fn take(&mut self, mut envelope: Envelope) {
         self.budget.observe(&envelope.event);
         if let AgentEvent::TurnComplete(turn) = &mut envelope.event {
+            if self.allowance.is_spent() && turn.message.has_tool_calls() {
+                self.calling_after_cap += 1;
+            }
             turn.purpose = LedgerPurpose::Btw;
             self.spend.report(turn, LedgerPurpose::Btw).await;
+        }
+        if self.budget.calls_spent() {
+            self.allowance.spend();
         }
         let _ = self.spend.events.send_envelope(envelope);
     }
 
+    fn overrun(&self) -> Option<Overrun> {
+        if self.calling_after_cap >= MAX_CALLING_TURNS_AFTER_CAP {
+            Some(Overrun::ToolCalls)
+        } else if self.budget.tokens() > MAX_ASIDE_TOKENS {
+            Some(Overrun::Tokens)
+        } else {
+            None
+        }
+    }
+
     fn stop_if_over(&mut self) {
-        if let Some(overrun) = self.budget.overrun()
+        if let Some(overrun) = self.overrun()
             && let Some(stop) = self.stop.take()
         {
             self.overrun = Some(overrun);
@@ -1293,6 +1322,70 @@ mod tests {
         );
     }
 
+    /// A response that makes `calls` reads, under ids of their own.
+    fn reading(calls: usize) -> StreamResponse {
+        let uses = (0..calls)
+            .map(|index| {
+                let id = format!("{CALL_ID}_{index}");
+                ContentBlock::tool_use(&id, FILE_READ_TOOL_NAME, json!({PATH_FIELD: id}))
+            })
+            .collect();
+        response(uses, StopReason::ToolUse, 0)
+    }
+
+    /// `spending`, then `calling_after` responses that each make one more
+    /// read, then the answer.
+    fn past_the_cap(spending: StreamResponse, calling_after: usize) -> Vec<StreamResponse> {
+        let mut responses = vec![spending];
+        responses.extend((0..calling_after).map(|index| {
+            let id = match index {
+                0 => CALL_ID.to_owned(),
+                _ => format!("{CALL_ID}_after_{index}"),
+            };
+            let call = ContentBlock::tool_use(&id, FILE_READ_TOOL_NAME, json!({PATH_FIELD: id}));
+            response(vec![call], StopReason::ToolUse, 0)
+        }));
+        responses.push(answer());
+        responses
+    }
+
+    fn tool_starts(events: &[AgentEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolStart(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_call_past_the_cap_is_refused_and_the_answer_stands() {
+        let fixture = Fixture::new(
+            past_the_cap(reading(MAX_ASIDE_TOOL_CALLS), 1),
+            PermissionMode::Ask,
+        );
+        let mut history = forked();
+        assert_eq!(
+            fixture.ask(&mut history, QUESTION).unwrap(),
+            DoneReason::EndTurn
+        );
+        assert_eq!(result(&history), (ASIDE_TOOLS_SPENT.to_owned(), true));
+        assert_eq!(texts(history.as_slice()).last().unwrap(), ANSWER);
+        assert_eq!(tool_starts(&fixture.events()), MAX_ASIDE_TOOL_CALLS);
+    }
+
+    #[test]
+    fn a_run_that_goes_on_calling_past_the_cap_is_stopped() {
+        let fixture = Fixture::new(
+            past_the_cap(reading(MAX_ASIDE_TOOL_CALLS), MAX_CALLING_TURNS_AFTER_CAP),
+            PermissionMode::Ask,
+        );
+        let mut history = forked();
+        let error = fixture.ask(&mut history, QUESTION).unwrap_err();
+        assert!(
+            matches!(error, AsideError::OverBudget(Overrun::ToolCalls)),
+            "{error}"
+        );
+    }
+
     #[test]
     fn each_host_call_of_a_snippet_counts_toward_the_call_cap() {
         install(Arc::new(CallingRunner {
@@ -1300,21 +1393,27 @@ mod tests {
             method: LOOKUP_METHOD,
             times: MAX_ASIDE_TOOL_CALLS,
         }));
-        let mut fixture = Fixture::new(
-            calling(CODE_TOOL_NAME, json!({"code": SNIPPET}), 0),
-            PermissionMode::Yolo,
-        );
+        let snippet = calling(CODE_TOOL_NAME, json!({"code": SNIPPET}), 0).remove(0);
+        let mut fixture = Fixture::new(past_the_cap(snippet, 1), PermissionMode::Yolo);
         fixture.ctx.mcp = Some(recognised_stub_session(
             LOOKUP_SERVER,
             &[(LOOKUP_TOOL, true)],
             json!({"content": [{"type": "text", "text": LOOKUP_RESULT}]}),
         ));
         let mut history = forked();
-        let error = fixture.ask(&mut history, QUESTION).unwrap_err();
-        assert!(
-            matches!(error, AsideError::OverBudget(Overrun::ToolCalls)),
-            "{error}"
+        assert_eq!(
+            fixture.ask(&mut history, QUESTION).unwrap(),
+            DoneReason::EndTurn
         );
+        let refused = history
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. } if content == ASIDE_TOOLS_SPENT)
+            })
+            .count();
+        assert_eq!(refused, 1);
     }
 
     /// A re-auth reads the answer channel. The side question's own is
@@ -1412,6 +1511,13 @@ mod tests {
         Fixture::new(responses, PermissionMode::Ask)
     }
 
+    fn calling_on_past_the_call_cap() -> Fixture {
+        let mut responses =
+            past_the_cap(reading(MAX_ASIDE_TOOL_CALLS), MAX_CALLING_TURNS_AFTER_CAP);
+        responses.push(answer());
+        Fixture::new(responses, PermissionMode::Ask)
+    }
+
     fn out_of_turns() -> Fixture {
         let mut fixture = Fixture::new(
             vec![
@@ -1428,6 +1534,7 @@ mod tests {
     /// An answer that ended short of its turn is kept, and the follow-up
     /// after it still sends every call with its result.
     #[test_case(over_the_cap_calling ; "token_cap_after_a_call")]
+    #[test_case(calling_on_past_the_call_cap ; "call_cap_after_calls")]
     #[test_case(out_of_turns ; "max_turns_after_a_call")]
     fn a_follow_up_after_an_unfinished_answer_sends_every_call_paired(setup: fn() -> Fixture) {
         let fixture = setup();

@@ -218,15 +218,18 @@ impl ShellPermissionPolicy {
         }
     }
 
+    /// `home` is the `HOME` the command will run with, which a leading `~`
+    /// names. Without one such a word stays undecodable.
     pub(crate) fn prepare(
         &self,
         command: &str,
+        home: Option<&str>,
     ) -> (
         ShellCommandAnalysis,
         Result<BashProgram, BashParseError>,
         ShellPolicyDecision,
     ) {
-        match analyze_with_program(command) {
+        match analyze_with_program(command, home) {
             Ok((analysis, program)) => {
                 let decision = self.authorize_analysis(&analysis).map_or_else(
                     |error| ShellPolicyDecision::deny(error.to_string()),
@@ -310,16 +313,20 @@ pub(crate) fn inspect(command: &str) -> ShellCommandAnalysis {
 
 #[cfg(all(test, feature = "mcp"))]
 fn analyze(command: &str) -> Result<ShellCommandAnalysis, AuthorizationError> {
-    analyze_with_program(command)
+    analyze_with_program(command, None)
         .map(|(analysis, _)| analysis)
         .map_err(|_| AuthorizationError::Opaque)
 }
 
 fn analyze_with_program(
     command: &str,
+    home: Option<&str>,
 ) -> Result<(ShellCommandAnalysis, BashProgram), BashParseError> {
     let tree = parse_tree(command, &BashLimits::default())?;
-    let program = lower_tree(command, &tree);
+    let mut program = lower_tree(command, &tree);
+    if let Some(home) = home {
+        program.expand_home(home);
+    }
     let commands: BTreeMap<_, _> = program
         .commands()
         .filter_map(|(_, command)| command.words.first().map(|word| (word.span.start, command)))

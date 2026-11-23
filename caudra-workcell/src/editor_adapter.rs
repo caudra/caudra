@@ -11,7 +11,7 @@ use caudra_agent::permissions::editor::{
 };
 use caudra_agent::permissions::{
     PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionResource,
-    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
+    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject, ReadRoots,
     pattern_recognition::ObservationProvenance,
 };
 use caudra_agent::tools::native::plan::{self, PlanAuthority, PlanTarget};
@@ -608,7 +608,7 @@ fn shell_plan_access(shell: &PreparedShell) -> PlanModeAccess {
     let read_only = shell.bash_program().ok().is_some_and(|program| {
         shell.bash_command_contexts().ok().is_some_and(|contexts| {
             let facts = pattern_analysis::shell_facts(program, &contexts);
-            facts.opacity.is_none()
+            facts.read_opacity.is_none()
                 && facts.commands.iter().all(|command| {
                     read_only_shell::scope_is_read_only(&command.scope, &command.globs)
                 })
@@ -639,6 +639,7 @@ async fn prepare_example(
                 groups.shell,
                 shell,
                 &project,
+                &ReadRoots::project(&project),
                 Some(&raw),
                 ShellNativeRedirect::Off,
                 false,
@@ -851,7 +852,7 @@ mod tests {
     };
     use caudra_agent::permissions::{
         COMMAND_OBSERVATION_ATTRIBUTE, PermissionLifetime, PermissionManager,
-        PermissionResourceAccess, PermissionResourceKind, StructuredPermissionEffect,
+        PermissionResourceAccess, PermissionResourceKind, ReadRoots, StructuredPermissionEffect,
         pattern_recognition::CommandObservation,
     };
     use caudra_agent::tools::native::{
@@ -1497,7 +1498,7 @@ mod tests {
     }
 
     #[test_case("git status --short", false, true; "read_only")]
-    #[test_case("git diff HEAD~1", true, false; "unquoted_revision")]
+    #[test_case("git diff HEAD~1", false, true; "unquoted_revision")]
     #[test_case("git diff 'HEAD~1'", false, true; "quoted_revision")]
     #[test_case("find . -name *.rs", true, false; "unquoted_glob")]
     #[test_case("find . -name '*.rs'", false, true; "quoted_glob")]
@@ -1507,13 +1508,14 @@ mod tests {
     #[test_case("git push origin main", false, false; "write")]
     #[test_case("git clean -n", false, false; "unsupported_dry_run")]
     #[test_case("touch editor-sentinel", false, false; "unknown_writer")]
-    #[test_case("diff a b", false, false; "unknown_reader")]
+    #[test_case("od a b", false, false; "unknown_reader")]
     #[test_case("/bin/cat notes.md", false, false; "source_mismatch")]
     #[test_case("env git status", true, false; "env_wrapper")]
     #[test_case("command git status", true, false; "command_wrapper")]
     #[test_case("bash -c 'git status'", true, false; "shell_wrapper")]
     #[test_case("cat notes.md > editor-sentinel", true, true; "write_redirect")]
-    #[test_case("cat < notes.md", true, true; "read_redirect")]
+    #[test_case("cat < notes.md", false, true; "read_redirect")]
+    #[test_case("cat < /dev/tcp/example.com/80", true, true; "socket_redirect")]
     #[test_case("cat notes.md 2>/dev/null", false, true; "null_redirect")]
     #[test_case("cat .env", false, true; "protected_not_checked_by_plan_access")]
     #[test_case("cat /etc/shadow", false, true; "confinement_not_checked_by_plan_access")]
@@ -1531,7 +1533,7 @@ mod tests {
         let program = prepared.bash_program().unwrap();
         let contexts = prepared.bash_command_contexts().unwrap();
         let facts = shell_facts(program, &contexts);
-        assert_eq!(facts.opacity.is_some(), opaque);
+        assert_eq!(facts.read_opacity.is_some(), opaque);
         assert!(!facts.commands.is_empty());
         assert_eq!(
             facts.commands.iter().all(|command| {
@@ -1555,6 +1557,8 @@ mod tests {
     #[test_case("cat /etc/shadow", vec![false]; "outside_operand")]
     #[test_case("cd src && cat notes.md", vec![true, true]; "known_cwd")]
     #[test_case("cd - && cat notes.md", vec![false, false]; "unknown_cwd")]
+    #[test_case("cat < notes.md", vec![true]; "confined_read_redirect")]
+    #[test_case("cat < /etc/shadow", vec![false]; "outside_read_redirect")]
     fn prepared_scope_success_does_not_bypass_confinement(command: &str, confined: Vec<bool>) {
         let fixture = Fixture::new();
         let prepared = fixture.prepare_shell(command);
@@ -1573,8 +1577,9 @@ mod tests {
                     read_only_shell::confined_read(
                         &command.scope,
                         &command.globs,
+                        &command.reads,
                         &command.context.unwrap().incoming,
-                        &fixture.project(),
+                        &ReadRoots::project(fixture.project()),
                     )
                 })
                 .collect::<Vec<_>>(),
