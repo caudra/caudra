@@ -237,6 +237,7 @@ pub(crate) async fn serve_link(
                     pins.as_deref().map(LinkStore::direct_offers),
                     &hub,
                     &served.moves,
+                    Some(&*served.node),
                 ),
             ),
         ),
@@ -605,7 +606,7 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, caller: HubCaller) {
 pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
     future::or(
         announce(link, served),
-        hear(link, None, None, "", &served.moves),
+        hear(link, None, None, "", &served.moves, None),
     )
     .await
 }
@@ -804,14 +805,16 @@ fn inventory(
 }
 
 /// Notes each control message the hub sends until the link ends, the
-/// addresses it lists in `pins` and what its direct endpoint offers in
-/// `offers`, and answers each Move it asks with `moves`.
+/// addresses it lists in `pins`, what its direct endpoint offers in
+/// `offers` and the devices signed in to it in `node`, and answers each
+/// Move it asks with `moves`.
 async fn hear(
     link: &Link,
     pins: Option<&dyn HubPins>,
     offers: Option<&DirectOffers>,
     hub: &str,
     moves: &Moves,
+    node: Option<&dyn Node>,
 ) -> LinkError {
     let negotiated = match link.ready().await {
         Ok(negotiated) => negotiated,
@@ -896,6 +899,11 @@ async fn hear(
                         tracing::debug!(%error, "could not answer a Move");
                     }
                 });
+            }
+            Ok(Message::SignedIn { devices }) => {
+                if let Some(node) = node {
+                    node.hub_signed_in(hub, devices);
+                }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
             Err(error) => return error,
@@ -1215,7 +1223,7 @@ mod tests {
                 tenures: Arc::default(),
                 releases: None,
             };
-            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves).await }
+            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves, None).await }
         });
         timeout(SAVE_DEADLINE, changes.changed())
             .await

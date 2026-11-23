@@ -15,8 +15,8 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage, Policy,
-    ProcessKind,
+    ADDRESSES_FEATURE, Control, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage,
+    Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::todos::{TodoState, TodoSummary};
@@ -71,7 +71,8 @@ use super::{
 };
 use crate::access::Scope;
 use crate::acp_socket::{
-    ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
+    ACP_PATH, ACP_PROTOCOL, BEARER_SCHEME, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH,
+    TICKET_PROTOCOL_PREFIX,
 };
 use crate::auth::{Auth, Principal, Secret};
 use crate::browser::status_path;
@@ -196,6 +197,9 @@ const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
 const PAGE_ID: &str = "page-1";
 const FIRST_INPUT: u64 = 1;
 const NEVER_CLOSED: &str = "the socket did not close in time";
+const TICKET_OUTLIVED_SIGN_OUT: &str = "a node's ticket still opened once its device signed out";
+const URL_FIELD: &str = "url";
+const DOWNLOAD_TICKET: &str = "download-ticket";
 const REUSED_INVITATION: &str = "a spent invitation paired a second node";
 const RECONNECTED_REVOKED: &str = "a revoked node linked again";
 const STRANGER_LISTED: &str = "a key the hub never paired was listed as a node";
@@ -297,12 +301,35 @@ impl Rig {
         )
     }
 
+    /// The id of the device the rig's token signs in.
+    fn device(&self) -> String {
+        let devices = self.send(Method::GET, DEVICES_PATH, None);
+        let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
+        devices
+            .iter()
+            .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
+            .and_then(|device| device[ID_FIELD].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
     fn open_socket(&self, path: &str, protocols: &str) -> Socket {
+        self.open_socket_as(path, protocols, None)
+    }
+
+    /// Opens a socket at `path`, signed in with `bearer` when there is one.
+    fn open_socket_as(&self, path: &str, protocols: &str, bearer: Option<&str>) -> Socket {
         let addr = self.hub.server.url().addr();
         let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
         headers.insert(ORIGIN, format!("{HTTP_SCHEME}{addr}").parse().unwrap());
+        if let Some(token) = bearer {
+            headers.insert(
+                AUTHORIZATION,
+                format!("{BEARER_SCHEME} {token}").parse().unwrap(),
+            );
+        }
         self.hub.block_on(async {
             let stream = TcpStream::connect(addr).await.unwrap();
             client_async(request, stream).await.unwrap().0
@@ -1109,6 +1136,74 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
     assert!(echoed, "{NEVER_ECHOED}");
 }
 
+#[cfg(unix)]
+#[test_case(false; "ticketed")]
+#[test_case(true; "bearer")]
+fn a_node_socket_closes_when_its_device_signs_out(bearer: bool) {
+    let linked = Linked::start(Arc::default());
+    let device = linked.rig.device();
+    let (path, ticket) = linked.echoing_terminal();
+    let mut socket = if bearer {
+        linked
+            .rig
+            .open_socket_as(&path, TERMINAL_PROTOCOL, Some(&linked.rig.token))
+    } else {
+        linked.rig.open_socket(
+            &path,
+            &format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
+        )
+    };
+    assert!(
+        linked.rig.hub.block_on(echoes(&mut socket)),
+        "{NEVER_ECHOED}"
+    );
+
+    let signed_out = linked
+        .rig
+        .send(Method::DELETE, &format!("{DEVICES_PATH}/{device}"), None);
+    assert!(signed_out.status.is_success(), "{}", signed_out.body);
+
+    let closed = linked.rig.hub.block_on(async {
+        time::timeout(WAIT, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+    });
+    assert!(closed.is_ok(), "{NEVER_CLOSED}");
+}
+
+#[test]
+fn a_ticket_a_node_minted_for_a_device_ends_when_it_signs_out() {
+    let linked = Linked::start(Arc::default());
+    let device = linked.rig.device();
+    let worktree = linked.add_project();
+    let minted = linked.rig.send(
+        Method::POST,
+        &linked.path(&format!("/worktrees/{worktree}/{DOWNLOAD_TICKET}")),
+        Some(json!({ PATH_FIELD: FILE })),
+    );
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.body);
+    let minted: Value = serde_json::from_str(&minted.body).unwrap();
+    let url = minted[URL_FIELD].as_str().unwrap();
+    let download = || linked.rig.hub.send(Method::GET, url, |request| request);
+    let before = download();
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+
+    let signed_out = linked
+        .rig
+        .send(Method::DELETE, &format!("{DEVICES_PATH}/{device}"), None);
+    assert!(signed_out.status.is_success(), "{}", signed_out.body);
+
+    eventually(TICKET_OUTLIVED_SIGN_OUT, || {
+        download().status == StatusCode::UNAUTHORIZED
+    });
+}
+
 /// Types into a terminal's socket, and answers whether the terminal echoed
 /// it within [`WAIT`].
 #[cfg(unix)]
@@ -1194,14 +1289,7 @@ fn paired_node_answers_a_prompt_over_the_hubs_acp_socket() {
 fn browser_credentials_never_reach_a_node_and_whom_the_hub_acts_for_does() {
     let probe = Arc::new(Probe::default());
     let linked = Linked::start_with(TestNode::probing(Arc::clone(&probe)));
-    let devices = linked.rig.send(Method::GET, DEVICES_PATH, None);
-    let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
-    let device = devices
-        .iter()
-        .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
-        .and_then(|device| device[ID_FIELD].as_str())
-        .unwrap()
-        .to_owned();
+    let device = linked.rig.device();
 
     let reply = linked
         .rig
@@ -1721,6 +1809,17 @@ fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, adve
     assert_eq!(!addresses.is_empty(), advertised);
 }
 
+/// The next control message the hub sends a node besides the devices
+/// signed in to it, which it tells as a link opens.
+async fn told(control: &mut Control) -> caudra_link::Result<ControlMessage> {
+    loop {
+        match control.recv().await {
+            Ok(ControlMessage::SignedIn { .. }) => {}
+            heard => return heard,
+        }
+    }
+}
+
 #[test_case(true; "feature_advertised")]
 #[test_case(false; "old_node")]
 #[tokio::test]
@@ -1777,7 +1876,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
         .unwrap();
     let mut control = link.control();
-    let changed = time::timeout(WAIT, control.recv()).await;
+    let changed = time::timeout(WAIT, told(&mut control)).await;
     if supports {
         let message = changed.expect(NO_ADDRESS_UPDATE).unwrap();
         assert_eq!(
@@ -1788,7 +1887,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
         );
         hub.set_connect_address(None).unwrap();
         assert_eq!(
-            time::timeout(WAIT, control.recv())
+            time::timeout(WAIT, told(&mut control))
                 .await
                 .expect(NO_ADDRESS_UPDATE)
                 .unwrap(),
@@ -1856,7 +1955,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
     hub.direct_candidates()
         .send_replace(vec![published.clone()]);
 
-    let offered = time::timeout(WAIT, control.recv()).await;
+    let offered = time::timeout(WAIT, told(&mut control)).await;
     if supports {
         assert_eq!(
             offered.expect(NO_DIRECT_OFFER).unwrap(),
@@ -1867,7 +1966,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
         );
         hub.direct_candidates().send_replace(Vec::new());
         assert_eq!(
-            time::timeout(WAIT, control.recv())
+            time::timeout(WAIT, told(&mut control))
                 .await
                 .expect(NO_DIRECT_OFFER)
                 .unwrap(),

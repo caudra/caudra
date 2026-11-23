@@ -111,6 +111,10 @@ pub(crate) trait Node: Send + Sync {
     fn connect_agent(&self, _client: AcpClient) -> bool {
         false
     }
+
+    /// Notes that `devices` are signed in to the hub `hub` now, as it told
+    /// across a link, so what any other device of the hub opened here ends.
+    fn hub_signed_in(&self, _hub: &str, _devices: Vec<String>) {}
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -121,11 +125,6 @@ pub(crate) struct Caller {
     pub principal: Option<Principal>,
     pub same_origin: bool,
 }
-
-/// What ends a socket the hub opened for a device, once the device is
-/// signed out, on the hub's side of a link.
-#[derive(Clone)]
-pub(crate) struct HolderSignedOut(pub CancellationToken);
 
 /// One ACP client: requests in on `input`, frames out on `output`, each a
 /// line of at most `max_line` bytes, for `controller`, as the hub names who
@@ -417,6 +416,7 @@ fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
 /// A node in the hub's process: its ACP host and the services over it.
 pub(crate) struct LocalNode {
     host: Arc<dyn AcpConnector>,
+    auth: Arc<Auth>,
     services: Router,
 }
 
@@ -424,6 +424,7 @@ impl LocalNode {
     pub(crate) fn new(state: NodeState) -> Self {
         Self {
             host: Arc::clone(&state.host),
+            auth: Arc::clone(&state.auth),
             services: services(Arc::new(state)),
         }
     }
@@ -465,6 +466,12 @@ impl Node for LocalNode {
                 client.controller,
             )
             .is_some()
+    }
+
+    fn hub_signed_in(&self, hub: &str, devices: Vec<String>) {
+        self.auth
+            .devices()
+            .hub_signed_in(hub, devices.into_iter().collect());
     }
 }
 

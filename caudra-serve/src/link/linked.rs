@@ -15,7 +15,7 @@ use futures_lite::io::{AsyncWriteExt, copy, split};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http::header::UPGRADE;
-use http::{HeaderValue, StatusCode};
+use http::{HeaderValue, Method, StatusCode};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::upgrade::OnUpgrade;
@@ -30,9 +30,9 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
-use crate::auth::{Auth, Principal};
+use crate::auth::{self, Auth, Principal};
 use crate::lifetime::{Hold, Lifetime};
-use crate::node::{AcpClient, Caller, HolderSignedOut, Node};
+use crate::node::{AcpClient, Caller, Node};
 use crate::route::Route;
 use crate::websocket::{self, Upgrade};
 
@@ -144,17 +144,22 @@ impl Node for LinkedNode {
             |principal| self.auth.attribution(principal),
         );
         let on_behalf_of = principal.and_then(Principal::acting);
-        if caller.is_some_and(|caller| caller.same_origin) {
+        if caller.as_ref().is_some_and(|caller| caller.same_origin) {
             request
                 .headers_mut()
                 .insert(SAME_ORIGIN_HEADER, HeaderValue::from_static(SAME_ORIGIN));
         }
+        let upgrading =
+            request.headers().contains_key(UPGRADE) || request.method() == Method::CONNECT;
+        let signed_out = match principal.filter(|_| upgrading) {
+            Some(principal) => match self.auth.closer(principal) {
+                Some(signed_out) => signed_out,
+                None => return future::ready(auth::unauthorized()).boxed(),
+            },
+            None => CancellationToken::new(),
+        };
         let socket_held = websocket::held(&request);
         let lifetime = request.extensions_mut().remove::<Lifetime>();
-        let signed_out = request
-            .extensions_mut()
-            .remove::<HolderSignedOut>()
-            .map_or_else(CancellationToken::new, |signed_out| signed_out.0);
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);

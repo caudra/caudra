@@ -648,6 +648,7 @@ impl LinkHub {
                             }
                         }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                         () = self.offer_direct(&link), if carries == Carries::Channels && kind == NodeKind::Remote && negotiated.peer.features.contains(DIRECT_FEATURE) => {}
+                        () = self.tell_signed_in(&link), if carries == Carries::Channels => {}
                     }
                 }
                 Some(instance)
@@ -699,6 +700,32 @@ impl LinkHub {
                 changed = direct.changed() => changed,
             };
             if changed.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Tells the node at the other end of `link` which devices are signed
+    /// in, and again each time that changes, so what a device opened there
+    /// ends once it is signed out. Ends once the link refused a message.
+    async fn tell_signed_in(&self, link: &HubLink) {
+        let devices = self.auth.devices();
+        let mut changes = devices.changes();
+        let mut told = None;
+        loop {
+            changes.borrow_and_update();
+            let signed_in = devices.signed_in_ids(Timestamp::now());
+            if told.as_ref() != Some(&signed_in) {
+                let message = Message::SignedIn {
+                    devices: signed_in.iter().cloned().collect(),
+                };
+                if let Err(error) = link.link.control().send(message) {
+                    link.close(error.close_code());
+                    return;
+                }
+                told = Some(signed_in);
+            }
+            if changes.changed().await.is_err() {
                 return;
             }
         }

@@ -36,7 +36,7 @@ const = "WIRE_VERSION"
 # v6 adds fenced take-over requests, restricted local control links, and the
 # hub's `agent` channel for opening persistent agents. v7 names whom the hub
 # opens each channel for (`on_behalf_of`), which a node that predates it
-# refuses as an unknown field.
+# refuses as an unknown field, and the hub's `signed_in` list of devices.
 kind = "protocol"
 
 [[tracked]]

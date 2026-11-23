@@ -59,8 +59,7 @@ use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
 use crate::node::{
-    Caller, FRAME_ROUTES, FRAMES_PREFIX, HolderSignedOut, NODES_PREFIX, Node, NodeLookup, Nodes,
-    SELF_NODE,
+    Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
 };
 use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
@@ -398,13 +397,13 @@ impl NodeClass {
 async fn forward(
     class: NodeClass,
     State(state): State<Arc<AppState>>,
-    mut request: Request,
+    request: Request,
 ) -> Response {
     let mut caller = noted_caller(&state, &request);
     if class == NodeClass::Interface
         && caller.principal.is_none()
         && websocket::opening(&request).is_ok()
-        && let Some((holder, signed_out)) = offered_ticket(request.headers()).and_then(|ticket| {
+        && let Some((holder, _)) = offered_ticket(request.headers()).and_then(|ticket| {
             let opening = SocketScope {
                 path: request.uri().path().to_owned(),
                 instance: instance_of(request.uri()),
@@ -415,7 +414,6 @@ async fn forward(
         })
     {
         caller.principal = Some(holder);
-        request.extensions_mut().insert(HolderSignedOut(signed_out));
     }
     delivered(&state.nodes, class, caller, request).await
 }
@@ -563,9 +561,6 @@ async fn addressed(
     }
     if let Some(protocol) = parts.extensions.remove::<Protocol>() {
         extensions.insert(protocol);
-    }
-    if let Some(signed_out) = parts.extensions.remove::<HolderSignedOut>() {
-        extensions.insert(signed_out);
     }
     strip_credentials(&mut parts.headers);
     parts.uri = uri;
