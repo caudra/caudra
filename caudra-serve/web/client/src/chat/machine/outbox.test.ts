@@ -111,6 +111,30 @@ test("a prompt out when its socket drops waits for the person where the session 
   )
 })
 
+test("prompts another entry held wait after this one's own, each once, and go out on their own", () => {
+  const held = (promptId: string, text: string) => ({
+    sessionId: SESSION,
+    promptId,
+    messageId: `m-${promptId}`,
+    text,
+    content: content(text),
+    draft: { text, attachments: [] },
+    createdAt: 0,
+    sentOn: null,
+  })
+  chatStory(
+    given(),
+    ...selfReady(),
+    ...lost(),
+    sent("p1", FIRST),
+    message({ type: "AdoptedHeld", prompts: [held("p1", FIRST), held("p2", SECOND)] }),
+    waiting("m-p1", "m-p2"),
+    ...reloads(),
+    effects.expectExact([sendOf("p1", FIRST, 2)]),
+    waiting("m-p2")
+  )
+})
+
 test("Cancel drops a prompt that may have gone out", () => {
   chatStory(
     given(),

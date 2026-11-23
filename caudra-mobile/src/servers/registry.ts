@@ -19,6 +19,8 @@ const serverSchema = z.object({
   addresses: z.array(addressSchema),
   /** The origin that answered last, which the app tries first. */
   lastWorking: z.string().nullable(),
+  /** When the app last reached the server, in Unix milliseconds. */
+  lastOnline: z.number().optional(),
 })
 const itemsSchema = z.record(z.string(), z.string())
 
@@ -40,6 +42,10 @@ export interface Registry {
   /** Changes a saved server; one not saved yet is left alone. */
   update: (id: string, change: Partial<Omit<ServerRecord, "id">>) => void
   remove: (id: string) => void
+  /** Saves `server` in place of the first of `dropped` and removes the others, in one change, so the list never shows both. The server shown moves to `server` when it was one of `dropped`. */
+  replace: (dropped: readonly string[], server: ServerRecord) => void
+  /** What server `id`'s storage holds, key by key. */
+  items: (id: string) => ReadonlyMap<string, string>
   activate: (id: string) => void
   /** Saves every storage change still waiting, as before the app may be stopped. */
   flush: () => Promise<void>
@@ -127,6 +133,13 @@ export async function loadRegistry(): Promise<Registry> {
     void SecureStore.setItemAsync(ACTIVE_KEY, id).catch(warnUnsaved("the server shown"))
   }
 
+  function dropStorage(id: string) {
+    contents.delete(id)
+    storages.delete(id)
+    storageWrites.forget(id)
+    void SecureStore.deleteItemAsync(storageKey(id)).catch(warnUnsaved(`the removal of server ${id}`))
+  }
+
   return {
     state,
     storageFor,
@@ -147,10 +160,7 @@ export async function loadRegistry(): Promise<Registry> {
       const { activeId } = state.getState()
       state.setState({ servers })
       saveServers()
-      contents.delete(id)
-      storages.delete(id)
-      storageWrites.forget(id)
-      void SecureStore.deleteItemAsync(storageKey(id)).catch(warnUnsaved(`the removal of server ${id}`))
+      dropStorage(id)
       if (activeId === id) {
         const next = servers[0]?.id ?? null
         if (next === null) {
@@ -161,6 +171,20 @@ export async function loadRegistry(): Promise<Registry> {
         }
       }
     },
+    replace: (dropped, server) => {
+      const { servers: current, activeId } = state.getState()
+      const gone = new Set(dropped.filter((id) => id !== server.id))
+      const replaced = (known: ServerRecord) => known.id === server.id || gone.has(known.id)
+      const at = current.findIndex(replaced)
+      const kept = current.filter((known) => !replaced(known))
+      const moved = activeId !== null && gone.has(activeId)
+      state.setState({ servers: at === -1 ? [...kept, server] : kept.toSpliced(at, 0, server), ...(moved && { activeId: server.id }) })
+      saveServers()
+      changed(server.id)
+      for (const id of gone) dropStorage(id)
+      if (moved) void SecureStore.setItemAsync(ACTIVE_KEY, server.id).catch(warnUnsaved("the server shown"))
+    },
+    items: (id) => new Map(contents.get(id)),
     activate,
     flush,
   }
