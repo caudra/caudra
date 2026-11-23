@@ -58,6 +58,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(CONNECT_PATH, get(status).post(enable).delete(forget))
         .route(CONNECT_DISABLE_PATH, post(disable))
         .route(CONNECT_ROTATE_PATH, post(rotate))
+        .merge(super::punch::routes())
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {

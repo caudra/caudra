@@ -31,7 +31,6 @@ use std::io;
 use std::iter;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::process;
 #[cfg(test)]
@@ -41,7 +40,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
-use caudra_h3::{PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, punch};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE,
@@ -65,13 +63,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{self, JoinSet};
-use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
-use crate::connect::{DirectCandidate, Punches};
+use crate::connect::{DirectCandidate, PUNCH_IN, Punches, offered_candidates};
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -133,9 +130,6 @@ const LOCAL_LABEL: &str = "This machine";
 /// What a server that cannot link says, before the error and the remedy.
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
-/// How long after its offer a hub starts punching toward a node: about the
-/// time the offer takes to cross the relay, so both ends start together.
-const PUNCH_IN: Duration = Duration::from_millis(50);
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -682,33 +676,11 @@ impl LinkHub {
             tracing::debug!(node = %id, rounds = punching.rounds, "a node asked for more punch rounds than a link gets");
             return Ok(());
         }
-        let candidates: Vec<_> = self
-            .direct
-            .borrow()
-            .iter()
-            .filter_map(DirectCandidate::offered)
-            .take(MAX_DIRECT_CANDIDATES)
-            .collect();
-        let puncher = self.punches.puncher();
-        let (Some(puncher), false, true) =
-            (puncher, candidates.is_empty(), punching.tasks.is_empty())
-        else {
+        let candidates = offered_candidates(&self.direct.borrow());
+        if candidates.is_empty() || !punching.tasks.is_empty() {
             tracing::debug!(node = %id, "no punch round for a node now");
             return Ok(());
-        };
-        let Some(mut heard) = puncher.listen(round.0) else {
-            tracing::debug!(node = %id, "a punch round's number is taken");
-            return Ok(());
-        };
-        let key = PunchKey::generate()?;
-        punching.rounds += 1;
-        link.link.control().send(Message::PunchOffer {
-            round,
-            key: key.clone(),
-            seen: Some(seen),
-            candidates,
-            in_ms: Counter(PUNCH_IN.as_millis().try_into().unwrap_or(u64::MAX)),
-        })?;
+        }
         let canonical =
             |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
         let local = local
@@ -722,25 +694,20 @@ impl LinkHub {
                 targets.push(address);
             }
         }
-        let (punches, node) = (Arc::clone(&self.punches), id.to_owned());
-        punching.tasks.spawn(async move {
-            time::sleep(PUNCH_IN).await;
-            tracing::debug!(%node, ?targets, "punching toward a node");
-            punch(
-                &puncher,
-                &mut heard,
-                &RoundKey::new(key.bytes()),
-                PunchRole::Listener,
-                &targets,
-                PUNCH_WITHIN,
-                |from| {
-                    tracing::info!(%node, %from, "a punch from a node got through");
-                    punches.verified(from);
-                    ControlFlow::Continue(())
-                },
-            )
-            .await;
-        });
+        let key = PunchKey::generate()?;
+        let Some(punched) = self.punches.listen(round.0, &key, targets, id.to_owned()) else {
+            tracing::debug!(node = %id, "no direct endpoint, or a punch round's number is taken");
+            return Ok(());
+        };
+        punching.rounds += 1;
+        link.link.control().send(Message::PunchOffer {
+            round,
+            key,
+            seen: Some(seen),
+            candidates,
+            in_ms: Counter(PUNCH_IN.as_millis().try_into().unwrap_or(u64::MAX)),
+        })?;
+        punching.tasks.spawn(punched);
         Ok(())
     }
 
@@ -1389,11 +1356,7 @@ fn direct_offer(
         .and_then(|address| Url::parse(&address.url).ok())?
         .host_str()?
         .to_owned();
-    let offered: Vec<_> = candidates
-        .iter()
-        .filter_map(DirectCandidate::offered)
-        .take(MAX_DIRECT_CANDIDATES)
-        .collect();
+    let offered = offered_candidates(candidates);
     (!offered.is_empty()).then_some((server_name, offered))
 }
 

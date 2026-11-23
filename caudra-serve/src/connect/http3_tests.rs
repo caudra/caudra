@@ -45,7 +45,10 @@ use super::relay_tests::{
     TERMINAL_SOCKET, TICKET_FIELD, VIEWER_PROTOCOL, VIEWER_SOCKET, WORKBENCH_PROTOCOL,
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
-use super::{ConnectState, ConnectStatus, PeerPaths};
+use super::{
+    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, PUNCH_IN, PeerPaths, PunchOffer,
+    TOO_MANY_PUNCHES, offered_candidates,
+};
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Addresses};
 use crate::auth::{TOO_MANY_SIGN_INS, UNKNOWN_HOST};
@@ -163,6 +166,14 @@ impl H3Client {
 
     async fn get(&mut self, host: &str, path: &str, token: Option<&str>) -> Reply {
         let (response, stream) = self.open(host, path, token).await;
+        replied(response, stream).await
+    }
+
+    async fn post(&mut self, host: &str, path: &str, token: &str) -> Reply {
+        let (response, stream) = self
+            .request(Method::POST, host, path, Some(token))
+            .await
+            .unwrap();
         replied(response, stream).await
     }
 
@@ -474,6 +485,57 @@ fn addresses_name_the_direct_candidates_and_their_host() {
     let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(listed.direct, status.direct_candidates);
     assert_eq!(listed.direct_host, status.host);
+}
+
+/// A device asking over HTTP/3 through the relay gets a round aimed at the
+/// address the relay saw, and no second one while the first runs. Through
+/// the TCP tunnel, or past the relay, it gets none.
+#[test]
+fn a_device_gets_a_punch_round_only_over_http3_through_the_relay() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.clone().unwrap();
+    let token = hub.device_token();
+
+    let (seen, offered, again, direct) = relay.block_on(async {
+        let mut relayed = H3Client::connect(relay.relay(), &host).await;
+        let offered = relayed.post(&host, DIRECT_PUNCH_PATH, &token).await;
+        let again = relayed.post(&host, DIRECT_PUNCH_PATH, &token).await;
+        let direct = H3Client::connect_at(relay.relay(), public, &host)
+            .await
+            .post(&host, DIRECT_PUNCH_PATH, &token)
+            .await;
+        (
+            relayed.endpoint.local_addr().unwrap(),
+            offered,
+            again,
+            direct,
+        )
+    });
+    let tunnelled = relay
+        .browse(
+            relay
+                .browser(&host)
+                .post(https_url(&host, DIRECT_PUNCH_PATH))
+                .header(ORIGIN, https_url(&host, ""))
+                .bearer_auth(&token),
+        )
+        .unwrap();
+
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.body);
+    let offer: PunchOffer = serde_json::from_str(&offered.body).unwrap();
+    assert_eq!(offer.seen, seen);
+    assert_eq!(
+        offer.candidates,
+        offered_candidates(&status.direct_candidates)
+    );
+    assert_eq!(offer.in_ms.0, u64::try_from(PUNCH_IN.as_millis()).unwrap());
+    assert_eq!(
+        (again.status, again.body.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_PUNCHES)
+    );
+    assert_eq!(direct.status, StatusCode::CONFLICT, "{}", direct.body);
+    assert_eq!(tunnelled.status, StatusCode::CONFLICT, "{}", tunnelled.body);
 }
 
 #[test]

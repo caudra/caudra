@@ -9,13 +9,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
 use caudra_connect::wire::HANDSHAKE_DEADLINE;
-use caudra_h3::{Puncher, punching_endpoint};
-use caudra_link::control::{DirectCandidate as OfferedCandidate, DirectVia as OfferedVia};
+use caudra_h3::{PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, Puncher, punch, punching_endpoint};
+use caudra_link::control::{
+    DirectCandidate as OfferedCandidate, DirectVia as OfferedVia, MAX_DIRECT_CANDIDATES, PunchKey,
+};
 use quinn::crypto::rustls::HandshakeData;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Incoming, Runtime, ServerConfig, TokioRuntime};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,9 @@ const WRONG_SERVER_NAME: &[u8] = b"not this server's connect host";
 /// How long an address a punch verified counts a connection from it as
 /// punched.
 const PUNCHED_FOR: Duration = Duration::from_secs(60);
+/// How long after its offer the hub starts punching: about the time the
+/// offer takes to cross the relay, so both ends start together.
+pub(crate) const PUNCH_IN: Duration = Duration::from_millis(50);
 
 /// An address the direct endpoint may answer clients at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,16 @@ impl DirectCandidate {
             via,
         })
     }
+}
+
+/// What a punch round offers its peer to punch toward: the candidates it
+/// may dial, at most [`MAX_DIRECT_CANDIDATES`].
+pub(crate) fn offered_candidates(candidates: &[DirectCandidate]) -> Vec<OfferedCandidate> {
+    candidates
+        .iter()
+        .filter_map(DirectCandidate::offered)
+        .take(MAX_DIRECT_CANDIDATES)
+        .collect()
 }
 
 /// What punches from the direct endpoint's socket while it is up, and the
@@ -98,6 +114,41 @@ impl Punches {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&canonical(address))
             .is_some_and(|until| *until > Instant::now())
+    }
+
+    /// Listens for punch round `round` now and, once polled, [`PUNCH_IN`]
+    /// later punches toward `targets` from the direct endpoint's socket as
+    /// the round's listener, counting each address a punch of `peer`'s
+    /// verifies from as punched. `None` without the endpoint, or while
+    /// another listens for `round`.
+    pub(crate) fn listen(
+        self: &Arc<Self>,
+        round: u64,
+        key: &PunchKey,
+        targets: Vec<SocketAddr>,
+        peer: String,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let puncher = self.puncher()?;
+        let mut heard = puncher.listen(round)?;
+        let (punches, key) = (Arc::clone(self), RoundKey::new(key.bytes()));
+        Some(async move {
+            time::sleep(PUNCH_IN).await;
+            tracing::debug!(%peer, ?targets, "punching toward a peer");
+            punch(
+                &puncher,
+                &mut heard,
+                &key,
+                PunchRole::Listener,
+                &targets,
+                PUNCH_WITHIN,
+                |from| {
+                    tracing::info!(%peer, %from, "a punch from a peer got through");
+                    punches.verified(from);
+                    ControlFlow::Continue(())
+                },
+            )
+            .await;
+        })
     }
 }
 

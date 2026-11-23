@@ -10,6 +10,7 @@ mod direct;
 #[cfg(test)]
 mod http3_tests;
 mod limits;
+mod punch;
 mod quic;
 #[cfg(test)]
 pub(crate) mod relay_tests;
@@ -64,8 +65,11 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
-pub(crate) use direct::{DirectCandidate, Punches};
+pub(crate) use direct::{DirectCandidate, PUNCH_IN, Punches, offered_candidates};
 use limits::SignInLimits;
+use punch::PunchRounds;
+#[cfg(test)]
+pub(crate) use punch::{DIRECT_PUNCH_PATH, PunchOffer, TOO_MANY_PUNCHES};
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
 use quic::{Http3State, TunnelTransport};
@@ -871,8 +875,9 @@ pub(crate) struct Connect {
     /// Where clients reach the direct endpoint while it serves.
     direct: watch::Sender<Vec<DirectCandidate>>,
     /// What punches from the direct endpoint's socket, which linked nodes
-    /// ask for.
+    /// and signed-in devices ask for.
     punches: Arc<Punches>,
+    punch_rounds: PunchRounds,
 }
 
 struct RunningConnect {
@@ -1045,6 +1050,7 @@ impl Connect {
             sign_ins: SignInLimits::new(Instant::now()),
             direct,
             punches,
+            punch_rounds: PunchRounds::default(),
         }
     }
 

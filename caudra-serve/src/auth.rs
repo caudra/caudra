@@ -1138,7 +1138,7 @@ pub(crate) mod tests {
     use crate::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
-    use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+    use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH, DIRECT_PUNCH_PATH};
     use crate::device_proof::{CHALLENGE_PATH, PAIRING_PATH};
     use crate::device_sessions::{LOOK_PATH, SEEN_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
@@ -1208,10 +1208,11 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 79] = [
+    const HUB_ROUTES: [(Method, &str); 80] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
+        (Method::POST, DIRECT_PUNCH_PATH),
         (Method::GET, VAPID_PATH),
         (Method::PUT, SELF_PUSH_PATH),
         (Method::DELETE, SELF_PUSH_PATH),
