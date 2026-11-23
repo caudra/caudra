@@ -87,18 +87,42 @@ test("rounds that got no hole wait longer before each next one, up to the longes
   expect(preferred).toEqual([])
 })
 
-test("a socket that opens through the relay after a round got through punches again after a wait", async () => {
+test.each([
+  ["after one opened through the hole", ["punched", "quic"]],
+  ["first after the round", ["quic"]],
+] as const)("a socket that opens through the relay %s punches again after a wait", async (_, openings) => {
   const { holePunch, live, rounds, fire, answer } = harness()
   holePunch.heard(RELAY, "quic")
   await answer(THROUGH)
-  holePunch.heard(RELAY, "punched")
 
-  holePunch.heard(RELAY, "quic")
+  for (const transport of openings) holePunch.opened(RELAY, transport)
 
   expect(rounds).toHaveLength(0)
   expect(live().map((timer) => timer.ms)).toEqual([PUNCH_RETRY_MS])
   fire()
   expect(rounds).toHaveLength(1)
+})
+
+test("the relay the last socket opened over before a round got through starts no other round", async () => {
+  const { holePunch, live, rounds, answer } = harness()
+  holePunch.heard(RELAY, "quic")
+  await answer(THROUGH)
+
+  holePunch.heard(RELAY, "quic")
+
+  expect([rounds, live()]).toEqual([[], []])
+})
+
+test("a socket that opens through the hole calls off the round that waits", async () => {
+  const { holePunch, live, rounds, answer } = harness()
+  holePunch.heard(RELAY, "quic")
+  await answer(THROUGH)
+  holePunch.opened(RELAY, "quic")
+
+  holePunch.opened(RELAY, "punched")
+  holePunch.heard(RELAY, "punched")
+
+  expect([rounds, live()]).toEqual([[], []])
 })
 
 test("a round that answers after the app stopped punching opens nothing, and punching again starts anew", async () => {

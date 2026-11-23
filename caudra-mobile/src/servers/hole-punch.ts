@@ -20,11 +20,17 @@ export interface HolePunchDeps {
 export interface HolePunch {
   /**
    * Hears what the last socket to the server at `origin`, a `caudra connect` address the server takes QUIC past, opened
-   * over. QUIC through the relay starts punching toward the server, unless a round runs or waits already, and again
-   * after each round that got no hole. Once one got through, later sockets open there, and one that opens through the
-   * relay again shows the hole closed, so the app punches anew after a wait.
+   * over, as the app last knew it. QUIC through the relay starts punching toward the server, unless a round runs or
+   * waits already, or one got through, and again after each round that got no hole. That socket may have opened before
+   * the hole, so it never shows the hole closed.
    */
   heard: (origin: string, transport: SocketTransport | undefined) => void
+  /**
+   * Hears a socket to the server at `origin` that just opened over `transport`. Once a round got through, later sockets
+   * open there, and one that opens through the relay again shows the hole closed, so the app punches anew after a wait.
+   * One that opens through the hole calls off a round that runs or waits.
+   */
+  opened: (origin: string, transport: SocketTransport) => void
   /** Stops punching, and forgets any round in flight. Later sockets keep the hole a round got through. */
   stop: () => void
   /** Stops, and opens later sockets through the relay again, as the holes punched on the network the phone left lead nowhere. */
@@ -112,21 +118,27 @@ export function createHolePunch({ native, signed, later }: HolePunchDeps): HoleP
     }
   }
 
+  /** Hears a socket to `origin` over `transport`, which shows the hole closed only when it just `opened`. */
+  function hear(origin: string, transport: SocketTransport | undefined, opened: boolean) {
+    if (puncher === null) return
+    if (transport === "punched") {
+      if (punching === origin) stop()
+      through = origin
+      retryMs = PUNCH_RETRY_MS
+      return
+    }
+    if (transport !== "quic" || punching === origin) return
+    if (through === null) {
+      start(puncher, origin, null)
+    } else if (through === origin && opened) {
+      through = null
+      start(puncher, origin, retryMs)
+    }
+  }
+
   return {
-    heard: (origin, transport) => {
-      if (puncher === null) return
-      if (transport === "punched") {
-        through = origin
-        return
-      }
-      if (transport !== "quic" || punching === origin) return
-      if (through === origin) {
-        through = null
-        start(puncher, origin, retryMs)
-      } else if (through === null) {
-        start(puncher, origin, null)
-      }
-    },
+    heard: (origin, transport) => hear(origin, transport, false),
+    opened: (origin, transport) => hear(origin, transport, true),
     stop,
     forget,
   }
