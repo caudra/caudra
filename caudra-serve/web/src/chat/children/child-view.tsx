@@ -6,6 +6,7 @@ import { todosBefore, todosOf } from "@/chat/todos/model"
 import { TodoChip, TodoPanel } from "#web/chat/todos/panel"
 import { todoSource } from "#web/chat/todos/panel-setting"
 import { TurnFooter } from "#web/chat/turn/footer"
+import { ShowInChat } from "#web/chat/show-in-chat"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
@@ -201,6 +202,12 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const read = useCallback(() => readEarlier(sessionId, subagentId), [readEarlier, sessionId, subagentId])
   const earlier = useMemo<EarlierPage | null>(() => (earlierAt === null ? null : { reading: readingEarlier, failed, read }), [earlierAt, readingEarlier, failed, read])
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
+  const reveal = useApp((state) => {
+    const revealing = state.chatReveal[sessionId]
+    return revealing !== undefined && !("reopen" in revealing) && revealing.lane === subagentId ? revealing : undefined
+  })
+  const revealedInChat = useApp((state) => state.revealedInChat)
+  const revealed = useCallback(() => revealedInChat(sessionId), [revealedInChat, sessionId])
   useTodosReadBack(sessionId, subagentId)
   const label = subagent?.label || subagentId
   const todos = useParent((session) => todosOf(session, subagentId))
@@ -212,6 +219,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
     <>
       <StatusPill size="sm" tone={standingTone(standing)} live={standing.execution === "running"} label={standing.word} data-testid="child-state" />
       {subagent && <ChildTime subagent={subagent} />}
+      <ShowInChat sessionId={sessionId} target={{ kind: "subagent", id: subagentId }} mode={mode} testId="child-show-in-chat" />
       {subagent && <ChildHeadMenu sessionId={sessionId} subagent={subagent} actionable={ready && working && !past} ready={ready} />}
       {actions}
       <div className="child-meta">
@@ -236,7 +244,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
     >
       {shown === "rows" || calls ? (
         <ServicesContext value={services}>
-          <MessageList key={rowsSessionId} transcript={transcript} sessionId={rowsSessionId} rootSessionId={sessionId} scope={childSessionId} running={working} turnFooter={calls ? undefined : childTurnFooter} earlier={calls ? null : earlier} />
+          <MessageList key={rowsSessionId} transcript={transcript} sessionId={rowsSessionId} rootSessionId={sessionId} scope={childSessionId} running={working} turnFooter={calls ? undefined : childTurnFooter} earlier={calls ? null : earlier} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
         </ServicesContext>
       ) : (
         <ShownLine shown={shown} retry={read} />

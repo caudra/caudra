@@ -24,7 +24,7 @@ import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
-import { childOf, type ChatTarget } from "@/chat/reveal"
+import { childOf, type CallSite, type ChatReveal, type ChatTarget } from "@/chat/reveal"
 import type { ShellTarget, SideView } from "@/chat/side-view"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
@@ -94,9 +94,13 @@ export interface ChatState {
   /** What each session shows beside or over its own conversation, by session id. */
   sideViews: Record<string, SideView>
   /** What each session's chat scrolls to once it shows the session, by session id. */
-  chatReveal: Record<string, ChatTarget>
+  chatReveal: Record<string, ChatReveal>
   /** Shows `session`'s own conversation and scrolls it to `target`. */
   revealInChat: (session: OpenTarget, target: ChatTarget) => void
+  /** Scrolls the conversation of `sessionId` that holds `site` to it: the
+   * session's own, with the side view left open where it shows `beside` the
+   * conversation, or the child's in the side view. */
+  showCallInChat: (sessionId: string, site: CallSite, beside: boolean) => void
   /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot,
    * and opens the subagent conversation the target names. */
   revealedInChat: (sessionId: string) => void
@@ -130,10 +134,10 @@ export interface ChatState {
   /** Shows the conversation of the child `subagentId` of `sessionId`, reading
    * its saved pages where the page holds none of it; null shows the parent alone.
    * With `run`, `subagentId` is the key the past run is kept under, and the
-   * conversation reads that run alone. */
+   * conversation reads that run alone. Forgets where the chat was to scroll. */
   openChild: (sessionId: string, subagentId: string | null, run?: TaskRun) => void
   /** Shows what the shell command `shell` prints beside or over the conversation of `sessionId`, in place of
-   * whatever showed there. `openChild` with null closes it. */
+   * whatever showed there. `openChild` with null closes it. Forgets where the chat was to scroll. */
   openShell: (sessionId: string, shell: ShellTarget) => void
   /** Reads the page before the first one a child's conversation holds. */
   readEarlier: (sessionId: string, subagentId: string) => void
@@ -251,6 +255,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return ready(sessionId) !== null || waitsForChat(get(), sessionId)
     }
 
+    function forgetReveal(sessionId: string) {
+      if (!Object.hasOwn(get().chatReveal, sessionId)) return
+      const { [sessionId]: _forgotten, ...rest } = get().chatReveal
+      set({ chatReveal: rest })
+    }
+
     let held: OutboxEntry[] = []
     try {
       held = readOutbox(deps.outbox?.read() ?? null)
@@ -361,18 +371,29 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           throw error
         }
       },
-      openChild: (sessionId, subagentId, run) => dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) }),
-      openShell: (sessionId, shell) => dispatch({ type: "OpenedShell", sessionId, shell }),
+      openChild: (sessionId, subagentId, run) => {
+        forgetReveal(sessionId)
+        dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) })
+      },
+      openShell: (sessionId, shell) => {
+        forgetReveal(sessionId)
+        dispatch({ type: "OpenedShell", sessionId, shell })
+      },
       chatReveal: {},
       revealInChat: (session, target) => {
         get().open(session)
         if (Object.hasOwn(get().sideViews, session.id)) get().openChild(session.id, null)
-        set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
+        set({ chatReveal: { ...get().chatReveal, [session.id]: { reopen: target } } })
+      },
+      showCallInChat: (sessionId, site, beside) => {
+        if (site.lane !== null) get().openChild(sessionId, site.lane)
+        else if (!beside && Object.hasOwn(get().sideViews, sessionId)) get().openChild(sessionId, null)
+        set({ chatReveal: { ...get().chatReveal, [sessionId]: site } })
       },
       revealedInChat: (sessionId) => {
-        const { [sessionId]: target, ...rest } = get().chatReveal
-        set({ chatReveal: rest })
-        const child = target === undefined ? null : childOf(target)
+        const revealing = get().chatReveal[sessionId]
+        forgetReveal(sessionId)
+        const child = revealing === undefined || !("reopen" in revealing) ? null : childOf(revealing.reopen)
         if (child !== null) get().openChild(sessionId, child)
       },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),

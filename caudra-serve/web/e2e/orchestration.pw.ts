@@ -383,6 +383,7 @@ test("two children stream into their cards and conversations, take guidance and 
 
 /** Where the background shots go, beside the run's other artifacts. */
 const BACKGROUND_SHOTS = "stage2-background"
+const SHOW_IN_CHAT_SHOTS = "show-in-chat"
 const TASK_BACKGROUND = "_caudra/task/background"
 test("a running child moves to the background from its card, and its card and the Tasks panel agree after a reload", async ({ page, request }, info) => {
   test.setTimeout(120_000)
@@ -434,6 +435,19 @@ test("a running child moves to the background from its card, and its card and th
     expect(answers.get(sent[0].id)).toMatchObject({ outcome: "backgrounded" })
     await agreesInBackground()
     await shoot(page, info, BACKGROUND_SHOTS, "02-card-in-background", card)
+
+    if (!phone) await page.setViewportSize(SPLIT_VIEWPORT)
+    const conversation = await openConversation(card)
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await conversation.getByTestId("child-show-in-chat").click()
+    const delegation = page.getByTestId("parent-lane").locator(".timeline-row").filter({ has: card })
+    await expect(delegation).toHaveAttribute("data-revealed", "true")
+    await expect(card).toBeInViewport()
+    expect(await delegation.evaluate((row) => row.contains(document.activeElement))).toBe(true)
+    await expect(conversation).toHaveCount(phone ? 0 : 1)
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, SHOW_IN_CHAT_SHOTS, `${info.project.name}-delegation.png`) })
+    await page.emulateMedia({ reducedMotion: "no-preference" })
+    if (!phone) await closeConversation(conversation)
 
     await page.reload()
     await agreesInBackground()

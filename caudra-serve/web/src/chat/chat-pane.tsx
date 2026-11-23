@@ -17,7 +17,7 @@ import { CiteSelection } from "#web/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "#web/chat/interrupted-banner"
 import { MessageList } from "#web/chat/message-list"
-import { revealKeys } from "@/chat/reveal"
+import { revealKeys, type CallSite } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "#web/chat/todos/panel"
 import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
@@ -198,10 +198,15 @@ function Session({ session }: { session: ChatSession }) {
   )
   const revealing = useApp((state) => state.chatReveal[session.id])
   const revealedInChat = useApp((state) => state.revealedInChat)
-  const reveal = useMemo(() => (revealing === undefined ? undefined : revealKeys(session, revealing)), [session, revealing])
+  const reveal = useMemo<CallSite | null>(() => {
+    if (revealing === undefined) return null
+    if (!("reopen" in revealing)) return revealing.lane === null ? revealing : null
+    const { reopen } = revealing
+    return { lane: null, keys: revealKeys(session, reopen), expand: reopen.kind === "shell" && reopen.shell?.subagent === undefined }
+  }, [session, revealing])
   const revealed = useCallback(() => revealedInChat(session.id), [revealedInChat, session.id])
   useEffect(() => {
-    if (reveal?.length === 0 && session.readiness !== "loading") revealed()
+    if (reveal?.keys.length === 0 && session.readiness !== "loading") revealed()
   }, [reveal, session.readiness, revealed])
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controls, setControls] = useState<{ section?: ControlsSection } | null>(null)
@@ -253,7 +258,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} expand={revealing?.kind === "shell" && revealing.shell?.subagent === undefined} onRevealed={revealed} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

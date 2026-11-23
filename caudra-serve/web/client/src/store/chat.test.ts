@@ -34,6 +34,7 @@ import { outboxText, type OutboxEntry } from "@/chat/outbox"
 import type { OwnerQueue } from "@/acp/controls"
 import { itemsOf } from "@/chat/reducer"
 import type { ChatTarget } from "@/chat/reveal"
+import type { SideView } from "@/chat/side-view"
 import { NoticeRow } from "#web/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
 import { MESSAGE_ID } from "@/test/ids"
@@ -618,7 +619,7 @@ test("revealing in a session's chat opens it over any child it showed and holds 
 
   expect(store.getState().activeSessionId).toBe(SESSION)
   expect(store.getState().sideViews).toEqual({})
-  expect(store.getState().chatReveal).toEqual({ [SESSION]: { kind: "shell", shell: null } })
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: { reopen: { kind: "shell", shell: null } } })
 
   store.getState().revealedInChat(SESSION)
 
@@ -655,6 +656,37 @@ test.each([
   store.getState().revealedInChat(SESSION)
 
   expect(store.getState().sideViews).toEqual({ [SESSION]: { kind: "child", key: REVEALED_CHILD } })
+})
+
+test.each([
+  ["beside the conversation keeps the view open", true, { [SESSION]: { kind: "shell", callId: "call", lane: null } }],
+  ["over the conversation closes the view first", false, {}],
+] satisfies [string, boolean, Record<string, SideView>][])("showing a call of the session's own conversation %s", async (_name, beside, sideViews) => {
+  const { store } = start(new ScriptedAgent())
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  store.getState().openShell(SESSION, { callId: "call", lane: null })
+  const site = { lane: null, keys: ["tool:call"], expand: true }
+
+  store.getState().showCallInChat(SESSION, site, beside)
+
+  expect(store.getState().sideViews).toEqual(sideViews)
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: site })
+})
+
+test("showing a call of a child's conversation opens it in the view, and opening another view forgets the call", async () => {
+  const { store } = start(new ScriptedAgent())
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  store.getState().openShell(SESSION, { callId: "call", lane: REVEALED_CHILD })
+  const site = { lane: REVEALED_CHILD, keys: ["tool:call"], expand: true }
+
+  store.getState().showCallInChat(SESSION, site, false)
+
+  expect(store.getState().sideViews).toEqual({ [SESSION]: { kind: "child", key: REVEALED_CHILD } })
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: site })
+  store.getState().openChild(SESSION, null)
+  expect(store.getState().chatReveal).toEqual({})
 })
 
 /** A store whose server says another process, `HOLDER_PID`, holds

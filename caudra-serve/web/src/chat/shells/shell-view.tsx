@@ -31,6 +31,7 @@ import { ServicesContext, TranscriptContext, useSessionTranscript, type ChatServ
 import type { Subagent } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
 import { childTranscript, ParentContext, projectedTranscript, useParent, useSubagent } from "#web/chat/children/source"
+import { ShowInChat } from "#web/chat/show-in-chat"
 import { CallBody } from "#web/chat/tools/bodies/call"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { TailWindow } from "#web/chat/tools/window"
@@ -199,6 +200,7 @@ export function ShellView({ sessionId, shell, mode, ready, seat, actions }: { se
       <StatusPill size="sm" tone={stateTone(standing.execution)} live={running} label={standing.label} data-testid="shell-state" />
       <ModeMark background={taskId !== null} />
       {running && startedAt !== undefined && <Clock since={startedAt} className={META} />}
+      <ShowInChat sessionId={sessionId} target={{ kind: "shell", shell }} mode={mode} testId="shell-show-in-chat" />
       <ShellViewMenu sessionId={sessionId} shell={shell} shown={shown} running={running} ready={ready} />
       {actions}
       <div className="child-meta">
