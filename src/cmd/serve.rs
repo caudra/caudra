@@ -22,8 +22,8 @@ use caudra_serve::{
     Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, PairingId,
     PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Running, SIGNED_IN_LINE,
     STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed, VERSION, erase,
-    find_interface, grant_tui, invite_node, no_interface_line, no_pair_line, node_lines,
-    pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run, settled_pairing,
+    find_interface, invite_node, no_interface_line, no_pair_line, node_lines, pair_lines,
+    pair_screen, pid_line, print_line, revoke_node, sessions_may_run, settled_pairing,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -35,7 +35,7 @@ use smol::{Timer, future};
 
 use super::HeldToExit;
 use super::acp::{self, HostForks, Served, ServedGuards};
-use crate::cli::{Cli, NodesAction, TuiGrant};
+use crate::cli::{Cli, NodesAction};
 use crate::docs;
 use crate::setup;
 
@@ -795,7 +795,6 @@ pub fn nodes(action: NodesAction) -> Result<ExitCode> {
     let printed = match action {
         NodesAction::List => node_lines(&running)?,
         NodesAction::Revoke { id } => revoke_node(&running, &id)?,
-        NodesAction::Tui { id, grant } => grant_tui(&running, &id, grant == TuiGrant::On)?,
     };
     println!("{printed}");
     Ok(ExitCode::SUCCESS)

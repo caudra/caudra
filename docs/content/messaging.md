@@ -362,7 +362,7 @@ In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commissio
 
 #### Watch from the TUI
 
-In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and the TUI linked to the hub that runs the commission.
+In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and this TUI on the hub's machine, sharing the server's state directory. From another machine, watch the commission in the web UI.
 
 A fixed header above the transcript names the assignee, its machine, and the commission, and marks what follows as untrusted agent output. The TUI shows the assignee's whole session, so the header says so, and dividers mark where work on the commission starts and stops. When the view cannot open, the tab that asked says why: no attempt claimed the commission yet, the assignee's machine is offline, the session is private, paused, or closed, or the assignee's machine runs a Caudra that cannot open a session read-only. Closing the view leaves the work running.
 

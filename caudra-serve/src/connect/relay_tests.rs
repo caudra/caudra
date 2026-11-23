@@ -104,7 +104,7 @@ const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 pub(crate) const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 pub(crate) const ECHOES: usize = 2;
 pub(crate) const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-pub(crate) const LINK_SOCKET: &str = "/api/link";
+pub(crate) const LINK_SOCKET: &str = "/link";
 pub(crate) const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
 pub(crate) const WORKBENCH_SOCKET: &str =
     "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";

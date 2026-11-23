@@ -82,14 +82,13 @@ async fn only_a_link_that_carries_channels_opens_a_session(
     expected: Result<(), CloseCode>,
 ) {
     let shown = SessionId::generate();
-    let (hub, host, _state) = hub_hosting(shown);
+    let (hub, host, state) = hub_hosting(shown);
     let policy = if channels {
         Policy::default()
     } else {
         mail_only_policy()
     };
-    let opener = Process::link_under(&hub, policy).await;
-    hub.grant_tui(&opener.key, true).await.unwrap().unwrap();
+    let opener = Process::sharing_under(&hub, &state, policy).await;
 
     let opened = opener.open(&node_id(hub.acceptor.identity()), shown).await;
 

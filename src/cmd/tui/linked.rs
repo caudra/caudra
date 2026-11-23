@@ -10,9 +10,9 @@ use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    AcpConnector, CloseCode, HostSessions, Instance, LinkError, LinkPath, LinkPhase, LinkStore,
-    LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy, NodeError, NodeParts, NodePolicy,
-    Projects, Roots, StatusFeed, move_to_server, pairing_qr,
+    AcpConnector, AttachError, CloseCode, HostSessions, Instance, LinkError, LinkPath, LinkPhase,
+    LinkStore, LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy, NodeError, NodeParts,
+    NodePolicy, Projects, Roots, StatusFeed, move_to_server, pairing_qr,
 };
 use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
@@ -72,24 +72,28 @@ impl Default for RemoteController {
 }
 
 /// Why a read-only channel did not open, in the words a commission's live view shows.
-fn observe_refusal(error: LinkError) -> String {
+fn observe_refusal(error: AttachError) -> String {
     match error {
-        LinkError::Closed(CloseCode::VersionMismatch) => LIVE_VIEW_READ_ONLY_UNSUPPORTED.to_owned(),
-        LinkError::Closed(CloseCode::PolicyDenied) => LIVE_VIEW_PRIVATE.to_owned(),
-        LinkError::Closed(CloseCode::LinkLost | CloseCode::LinkDisabled) => {
+        AttachError::Link(LinkError::Closed(CloseCode::VersionMismatch)) => {
+            LIVE_VIEW_READ_ONLY_UNSUPPORTED.to_owned()
+        }
+        AttachError::Link(LinkError::Closed(CloseCode::PolicyDenied)) => {
+            LIVE_VIEW_PRIVATE.to_owned()
+        }
+        AttachError::Link(LinkError::Closed(CloseCode::LinkLost | CloseCode::LinkDisabled)) => {
             LIVE_VIEW_OFFLINE.to_owned()
         }
         error => error.to_string(),
     }
 }
 
-/// Opens remote tabs through `control`'s hubs as `controller`, a watching tab on a read-only
-/// channel.
+/// Opens remote tabs through the server of this machine's state as `controller`, a watching
+/// tab on a read-only channel.
 fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher {
     Arc::new(
         move |address: SessionAddress, tab: TabParams, access: Access| {
             let observe = access == Access::Observe;
-            let opening = control.open_native_through_any(
+            let opening = control.open_native(
                 address.node,
                 address.session,
                 controller.label.clone(),
@@ -111,7 +115,8 @@ fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher
     )
 }
 
-/// Lists what `control`'s hubs let this process attach to, asking as `controller`.
+/// Lists what the server of this machine's state lets this process attach to, asking as
+/// `controller`.
 fn lister(control: LinkedControl, controller: &RemoteController) -> AttachLister {
     let label = controller.label.clone();
     Arc::new(move || {

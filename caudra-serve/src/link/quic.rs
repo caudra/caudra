@@ -868,7 +868,7 @@ mod tests {
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const FORBIDDEN: u16 = 403;
-    const CONNECT_ADDRESS: &str = "wss://quiet-otter.eu.d.caudra.net/api/link";
+    const CONNECT_ADDRESS: &str = "wss://quiet-otter.eu.d.caudra.net/link";
     const CONNECT_HOST: &str = "quiet-otter.eu.d.caudra.net";
     const PROXY: &str = "http://127.0.0.1:3128";
     const HTTPS_PROXY: &str = "HTTPS_PROXY";
@@ -904,7 +904,7 @@ mod tests {
     /// H3_EXCESSIVE_LOAD, which closes a connection whose control stream
     /// carried a frame past the limit (RFC 9114 section 8.1).
     const H3_EXCESSIVE_LOAD: VarInt = VarInt::from_u32(0x107);
-    const LINK_PATH: &str = "/api/link";
+    const LINK_PATH: &str = "/link";
     const MESSAGE_BYTE: u8 = b'm';
     const WROTE_PAST_THE_WINDOW: &str = "the socket took more than the hub let through";
     const DIAL_ENDED: &str = "the dial ended before its QUIC handshake";

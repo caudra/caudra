@@ -15,7 +15,7 @@ import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { formatTime } from "@/devices/text"
-import { NO_LINKING, PROCESS_KINDS, TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
+import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
 import { routeDetail, routeLabel, type Route } from "@/lib/route"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
@@ -27,7 +27,6 @@ export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
-export const TUI_ACCESS = "Its TUI can open sessions through this server"
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */
 export function versionSkew(instance: Pick<NodeInstance, "app_version">, hubVersion: string | null): string | null {
@@ -131,22 +130,6 @@ function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActio
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
 }
 
-function TuiAccess({ node }: { node: LinkedNode }) {
-  const grant = useApp((state) => state.grantNodeTui)
-  return (
-    <label className="flex min-h-11 items-center gap-2 text-sm">
-      <input
-        type="checkbox"
-        className="size-4 accent-primary"
-        checked={node.scopes.includes(TUI_GRANT)}
-        onChange={(event) => void grant(node.id, event.target.checked)}
-        data-testid="node-tui-grant"
-      />
-      {TUI_ACCESS}
-    </label>
-  )
-}
-
 function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void }) {
   const skew = useApp((state) => node.instances.map((instance) => versionSkew(instance, state.info?.version ?? null)).find((shown) => shown !== null) ?? null)
   const [renaming, setRenaming] = useState(false)
@@ -214,11 +197,6 @@ function NodeDetails({ node, onOpenChange }: { node: LinkedNode | undefined; onO
                       <Instance key={instance.instance} node={node} instance={instance} />
                     ))}
                   </ul>
-                </DetailSection>
-              )}
-              {paired(node) && (
-                <DetailSection title="Access">
-                  <TuiAccess node={node} />
                 </DetailSection>
               )}
             </DialogBody>

@@ -1,8 +1,8 @@
 //! A linked process asks its hub what it may attach to on a `native` channel that names no
-//! session. A process without the `tui` grant is refused. One with it hears the hub's own
-//! sessions and those other granted processes announced, by node. It never hears one a private
-//! lease in the hub's state hides, one a process holds while paused or after its link ended,
-//! one a node without the grant holds, or one it holds itself.
+//! session. A process of a paired node is refused. One sharing the hub's state hears the hub's
+//! own sessions and those every linked process announced, by node. It never hears one a private
+//! lease in the hub's state hides, one a process holds while paused or after its link ended, or
+//! one it holds itself.
 
 use std::sync::Arc;
 
@@ -42,7 +42,6 @@ const LISTED_REFUSED: &str = "the hub listed what it should refuse";
 /// Why the hub leaves a session another process announced out of what it lists.
 #[derive(Clone, Copy)]
 enum Unlisted {
-    Ungranted,
     Private,
     Paused,
     Offline,
@@ -88,14 +87,9 @@ fn share_policy(process: &Process, paused: bool) {
         .unwrap();
 }
 
-/// Links a process the hub granted `tui` when `granted`, whose remote control runs unless
-/// `paused`.
-async fn holder(hub: &Arc<LinkHub>, granted: bool, paused: bool) -> Process {
-    let process = if granted {
-        Process::granted(hub).await
-    } else {
-        Process::link(hub).await
-    };
+/// Links a process of a paired node, whose remote control runs unless `paused`.
+async fn holder(hub: &Arc<LinkHub>, paused: bool) -> Process {
+    let process = Process::link(hub).await;
     share_policy(&process, paused);
     process
 }
@@ -141,13 +135,13 @@ fn refusal(listed: Result<WireDirectory, LinkError>) -> CloseCode {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_granted_process_hears_the_hubs_sessions_and_each_announced_one_by_node() {
+async fn a_local_asker_hears_the_hubs_sessions_and_a_remote_holders_by_node() {
     let shown = SessionId::generate();
-    let (hub, _state) = hub_showing(&[shown]);
-    let holder = holder(&hub, true, false).await;
+    let (hub, state) = hub_showing(&[shown]);
+    let holder = holder(&hub, false).await;
     let held = SessionId::generate();
     holder.announce(&hub, held).await;
-    let asker = Process::granted(&hub).await;
+    let asker = Process::sharing(&hub, &state).await;
 
     let directory = listed(&asker).await.unwrap();
 
@@ -175,11 +169,11 @@ async fn an_announced_title_names_the_session(
     listed_title: &str,
     pushed: SessionName,
 ) {
-    let (hub, _state) = hub_showing(&[]);
-    let holder = holder(&hub, true, false).await;
+    let (hub, state) = hub_showing(&[]);
+    let holder = holder(&hub, false).await;
     let held = SessionId::generate();
     holder.announce_titled(&hub, held, title, prompt).await;
-    let asker = Process::granted(&hub).await;
+    let asker = Process::sharing(&hub, &state).await;
 
     let directory = listed(&asker).await.unwrap();
 
@@ -198,17 +192,14 @@ async fn an_announced_title_names_the_session(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_nodes_announcing_one_session_are_each_listed_with_their_own_title() {
-    let (hub, _state) = hub_showing(&[]);
-    let (first, second) = (
-        holder(&hub, true, false).await,
-        holder(&hub, true, false).await,
-    );
+    let (hub, state) = hub_showing(&[]);
+    let (first, second) = (holder(&hub, false).await, holder(&hub, false).await);
     let held = SessionId::generate();
     first.announce_titled(&hub, held, HELD_TITLE, None).await;
     second
         .announce_titled(&hub, held, OTHER_HELD_TITLE, None)
         .await;
-    let asker = Process::granted(&hub).await;
+    let asker = Process::sharing(&hub, &state).await;
 
     let directory = listed(&asker).await.unwrap();
 
@@ -229,7 +220,6 @@ async fn two_nodes_announcing_one_session_are_each_listed_with_their_own_title()
     assert_eq!(titles, expected);
 }
 
-#[test_case(Unlisted::Ungranted ; "held_by_a_node_without_the_tui_grant")]
 #[test_case(Unlisted::Private ; "hidden_by_a_private_lease")]
 #[test_case(Unlisted::Paused ; "held_while_remote_control_is_paused")]
 #[test_case(Unlisted::Offline ; "held_by_a_process_whose_link_ended")]
@@ -242,13 +232,12 @@ async fn a_session_is_left_out(unlisted: Unlisted) {
         Unlisted::Private => hub_showing(&[shown, held]),
         _ => hub_showing(&[shown]),
     };
-    let asker = Process::granted(&hub).await;
+    let asker = Process::sharing(&hub, &state).await;
     share_policy(&asker, false);
     let other = match unlisted {
         Unlisted::Private | Unlisted::AskersOwn => None,
-        Unlisted::Ungranted => Some(holder(&hub, false, false).await),
-        Unlisted::Paused => Some(holder(&hub, true, true).await),
-        Unlisted::Offline | Unlisted::LeasedPrivate => Some(holder(&hub, true, false).await),
+        Unlisted::Paused => Some(holder(&hub, true).await),
+        Unlisted::Offline | Unlisted::LeasedPrivate => Some(holder(&hub, false).await),
     };
     if !matches!(unlisted, Unlisted::Private) {
         other.as_ref().unwrap_or(&asker).announce(&hub, held).await;
@@ -272,7 +261,7 @@ async fn a_session_is_left_out(unlisted: Unlisted) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_process_without_the_tui_grant_is_refused() {
+async fn a_remote_process_is_refused_the_directory() {
     let (hub, _state) = hub_showing(&[SessionId::generate()]);
     let asker = Process::link(&hub).await;
 
@@ -283,8 +272,8 @@ async fn a_process_without_the_tui_grant_is_refused() {
 #[test_case(Some(NATIVE_PROTOCOL_VERSION + 1) ; "a_later_one")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mismatched_native_version_is_refused(native_version: Option<u32>) {
-    let (hub, _state) = hub_showing(&[SessionId::generate()]);
-    let asker = Process::granted(&hub).await;
+    let (hub, state) = hub_showing(&[SessionId::generate()]);
+    let asker = Process::sharing(&hub, &state).await;
     let header = OpenHeader {
         native_version,
         ..OpenHeader::new(ChannelKind::Native, REQUEST.into(), CONTROLLER.into())

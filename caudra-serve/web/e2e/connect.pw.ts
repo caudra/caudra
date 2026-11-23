@@ -279,8 +279,8 @@ test("Auto confirms a legacy address move while connect is off", async ({ page }
 })
 
 test("Nodes pairs through connect and remembers a direct interface", async ({ page }) => {
-  const direct = "ws://192.0.2.7:4610/api/link#v=1&id=a&secret=s&hub=h"
-  const connect = `wss://${HOST}/api/link#v=1&id=a&secret=s&hub=h&via=connect`
+  const direct = "ws://192.0.2.7:4610/link#v=1&id=a&secret=s&hub=h"
+  const connect = `wss://${HOST}/link#v=1&id=a&secret=s&hub=h&via=connect`
   await page.route("**/api/nodes/invitations", (route) => route.fulfill({ json: {
     urls: [direct, connect], interfaces: [DIRECT], qr_codes: [DIRECT_QR, QR], expires_at: Date.now() + 300_000,
   } }))

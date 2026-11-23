@@ -1,21 +1,17 @@
 //! A linked process opens a `native` channel through its hub to a session
-//! addressed by node key and session id. The hub admits it only from a node
-//! with the `tui` grant, joins a session its own host shows, and relays any
-//! other, byte for byte, to the process that announced it, until either
+//! addressed by node key and session id. The hub admits it only from a
+//! process sharing its state, joins a session its own host shows, and relays
+//! any other, byte for byte, to the process that announced it, until either
 //! side drops. A session no process announced is refused before any node
 //! hears of it.
 
-#[cfg(unix)]
-use std::path::Path;
 use std::sync::Arc;
 
 use caudra_link::control::{
     Counter, Hello, Holder, InventorySession, Message, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::testing::awaiting_close_advisory;
-#[cfg(unix)]
-use caudra_link::transport::UnixTransport;
+use caudra_link::testing::{awaiting_close_advisory, verified_local};
 use caudra_link::transport::memory_pair;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions,
@@ -27,8 +23,6 @@ use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use futures_util::join;
 use tempfile::TempDir;
 use test_case::test_case;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -37,8 +31,6 @@ use url::Url;
 
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
-#[cfg(unix)]
-use crate::link::api::local::own_uid;
 use crate::link::channels::open_native;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
@@ -107,31 +99,22 @@ impl Process {
         .await
     }
 
-    /// Links a process that shares the hub's state at `root`, and so its key, over the
-    /// server's local socket as a TUI on its machine does.
-    #[cfg(unix)]
-    async fn sharing(hub: &Arc<LinkHub>, root: &Path) -> Self {
-        let identity = NodeIdentity::load_or_create(root).unwrap();
-        let (node_end, hub_end) = UnixStream::pair().unwrap();
-        let transport = UnixTransport {
-            verify_uid: own_uid,
-        };
-        let (node_frames, hub_frames) =
-            futures_util::try_join!(transport.local(node_end), transport.local(hub_end)).unwrap();
+    /// Links a process that shares the hub's state `state`, and so its key, as a TUI on
+    /// its machine does over the server's local socket.
+    pub(super) async fn sharing(hub: &Arc<LinkHub>, state: &TempDir) -> Self {
+        Self::sharing_under(hub, state, Policy::default()).await
+    }
+
+    /// [`Self::sharing`] for a process whose hello tells `policy`.
+    pub(super) async fn sharing_under(hub: &Arc<LinkHub>, state: &TempDir, policy: Policy) -> Self {
+        let identity = NodeIdentity::load_or_create(&state.path().canonicalize().unwrap()).unwrap();
+        let (node_frames, hub_frames) = memory_pair();
         let (node_session, hub_session) = futures_util::try_join!(
-            Session::local(node_frames, &identity, true),
-            hub.accept_local(hub_frames),
+            Session::local(verified_local(node_frames), &identity, true),
+            hub.accept_local(verified_local(hub_frames)),
         )
         .unwrap();
-        Self::started(
-            hub,
-            &identity,
-            node_session,
-            hub_session,
-            None,
-            Policy::default(),
-        )
-        .await
+        Self::started(hub, &identity, node_session, hub_session, None, policy).await
     }
 
     async fn started(
@@ -166,13 +149,6 @@ impl Process {
             driven,
             _state: state,
         }
-    }
-
-    /// Links a process of a node the hub granted `tui`.
-    pub(super) async fn granted(hub: &Arc<LinkHub>) -> Self {
-        let process = Self::link(hub).await;
-        hub.grant_tui(&process.key, true).await.unwrap().unwrap();
-        process
     }
 
     /// Announces `session` as held here, and waits until the hub heard it.
@@ -318,7 +294,7 @@ pub(super) async fn ended(channel: &mut Channel) -> Option<CloseCode> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_without_the_tui_grant_is_refused_before_any_host_hears_of_it() {
+async fn a_remote_links_native_channel_is_refused_before_any_host_hears_of_it() {
     let shown = SessionId::generate();
     let (hub, host, _state) = hub_hosting(shown);
     let mut holder = Process::link(&hub).await;
@@ -338,30 +314,12 @@ async fn a_link_without_the_tui_grant_is_refused_before_any_host_hears_of_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_node_granted_tui_is_served_and_taking_the_grant_refuses_it_again() {
-    let shown = SessionId::generate();
-    let (hub, _host, _state) = hub_hosting(shown);
-    let opener = Process::link(&hub).await;
-    let hub_key = node_id(hub.acceptor.identity());
-
-    let ungranted = opener.open(&hub_key, shown).await;
-    hub.grant_tui(&opener.key, true).await.unwrap().unwrap();
-    let granted = opener.open(&hub_key, shown).await;
-    hub.grant_tui(&opener.key, false).await.unwrap().unwrap();
-    let taken_away = opener.open(&hub_key, shown).await;
-
-    assert_eq!(refusal(ungranted), CloseCode::PolicyDenied);
-    assert!(granted.is_ok(), "{:?}", granted.err());
-    assert_eq!(refusal(taken_away), CloseCode::PolicyDenied);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_relayed_channel_carries_its_header_and_every_byte_unchanged() {
-    let (hub, _host, _state) = hub_hosting(SessionId::generate());
+    let (hub, _host, state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
     let session = SessionId::generate();
     holder.announce(&hub, session).await;
-    let opener = Process::granted(&hub).await;
+    let opener = Process::sharing(&hub, &state).await;
     let (up, down) = (pattern(UP_SEED), pattern(DOWN_SEED));
 
     let opened = opener.open(&holder.key, session).await.unwrap();
@@ -384,10 +342,10 @@ async fn a_relayed_channel_carries_its_header_and_every_byte_unchanged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guessed_private_id_is_refused_before_the_holder_hears_of_it() {
-    let (hub, _host, _state) = hub_hosting(SessionId::generate());
+    let (hub, _host, state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
     holder.announce(&hub, SessionId::generate()).await;
-    let opener = Process::granted(&hub).await;
+    let opener = Process::sharing(&hub, &state).await;
 
     let guessed = opener.open(&holder.key, SessionId::generate()).await;
 
@@ -398,8 +356,8 @@ async fn a_guessed_private_id_is_refused_before_the_holder_hears_of_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hubs_own_session_is_joined_on_its_own_host() {
     let shown = SessionId::generate();
-    let (hub, host, _state) = hub_hosting(shown);
-    let opener = Process::granted(&hub).await;
+    let (hub, host, state) = hub_hosting(shown);
+    let opener = Process::sharing(&hub, &state).await;
 
     let mut opened = opener
         .open(&node_id(hub.acceptor.identity()), shown)
@@ -420,7 +378,6 @@ async fn the_hubs_own_session_is_joined_on_its_own_host() {
 /// server opens it on the server's own host before that process sends the inventory that drops
 /// it. A channel opened in between joins the session where its lease is, and is never relayed
 /// to the process that let it go, which would refuse it. One the process still runs is relayed.
-#[cfg(unix)]
 #[test_case(true ; "moved_to_the_server")]
 #[test_case(false ; "still_held_by_the_process")]
 #[tokio::test(flavor = "multi_thread")]
@@ -433,9 +390,9 @@ async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) 
     };
     let (hub, host, state) = hub_hosting(shown);
     let hub_key = node_id(hub.acceptor.identity());
-    let mut holder = Process::sharing(&hub, &state.path().canonicalize().unwrap()).await;
+    let mut holder = Process::sharing(&hub, &state).await;
     holder.announce(&hub, session).await;
-    let opener = Process::granted(&hub).await;
+    let opener = Process::sharing(&hub, &state).await;
 
     let opened = opener.open(&hub_key, session).await;
 
@@ -457,11 +414,11 @@ async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) 
 #[test_case(false ; "the_holder")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
-    let (hub, _host, _state) = hub_hosting(SessionId::generate());
+    let (hub, _host, state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
     let session = SessionId::generate();
     holder.announce(&hub, session).await;
-    let opener = Process::granted(&hub).await;
+    let opener = Process::sharing(&hub, &state).await;
     let mut opened = opener.open(&holder.key, session).await.unwrap();
     let (_, mut relayed) = holder.held().await;
 
@@ -483,12 +440,12 @@ async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
 /// ending can end the wait and tell the opener.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_ends_with_its_holders_link_while_its_read_awaits_an_advisory() {
-    let (hub, _host, _state) = hub_hosting(SessionId::generate());
+    let (hub, _host, state) = hub_hosting(SessionId::generate());
     hub.hold_link_clocks();
     let mut holder = Process::link(&hub).await;
     let session = SessionId::generate();
     holder.announce(&hub, session).await;
-    let opener = Process::granted(&hub).await;
+    let opener = Process::sharing(&hub, &state).await;
     let mut opened = opener.open(&holder.key, session).await.unwrap();
     let (_, relayed) = holder.held().await;
     let awaiting = awaiting_close_advisory(relayed.id());

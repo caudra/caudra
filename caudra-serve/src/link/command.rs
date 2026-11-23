@@ -5,7 +5,6 @@ use http::StatusCode;
 use jiff::Timestamp;
 
 use super::api::{NodeView, SessionCounts};
-use super::registry::TUI_GRANT;
 use crate::ServeError;
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
@@ -25,10 +24,6 @@ const LINKED: &str = "linked";
 const OFFLINE: &str = "offline";
 const OFFLINE_SINCE: &str = "offline since";
 const REVOKED: &str = "revoked";
-pub(crate) const TUI_ALLOWED: &str = "TUI allowed";
-pub(crate) const TUI_GRANTED: &str = "can now open sessions through this server from its TUI";
-pub(crate) const TUI_UNGRANTED: &str =
-    "can no longer open sessions through this server from its TUI";
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 
 /// Mints an invitation on the running server and answers what `caudra serve
@@ -73,19 +68,6 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
     }
 }
 
-/// Lets the processes of node `id` open sessions through the running server, or stops them,
-/// and answers what `caudra serve nodes tui` prints.
-pub fn grant_tui(running: &Running, id: &str, granted: bool) -> Result<String, ServeError> {
-    match Client::new()?.grant_tui(&running.record, id, granted, REQUEST_TIMEOUT) {
-        Ok(()) if granted => Ok(format!("Node {id} {TUI_GRANTED}.")),
-        Ok(()) => Ok(format!("Node {id} {TUI_UNGRANTED}.")),
-        Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
-            Err(ServeError::NoSuchNode { id: id.to_owned() })
-        }
-        Err(error) => Err(unavailable(error)),
-    }
-}
-
 /// The error that names why, when the server answered that it links no
 /// process.
 fn unavailable(error: ServeError) -> ServeError {
@@ -104,13 +86,8 @@ fn node_line(node: &NodeView) -> String {
         (None, false, Some(seen)) => format!("{OFFLINE_SINCE} {}", timestamp(seen)),
         (None, false, None) => OFFLINE.to_owned(),
     };
-    let tui = if node.scopes.contains(TUI_GRANT) {
-        format!(", {TUI_ALLOWED}")
-    } else {
-        String::new()
-    };
     format!(
-        "{}  {}  {state}, {}{tui}",
+        "{}  {}  {state}, {}",
         node.id,
         node.label,
         sessions(&node.sessions)

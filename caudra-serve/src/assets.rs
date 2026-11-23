@@ -35,7 +35,7 @@ const HTTP3_OFFERED: &str = "on";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
-const SERVER_ROUTES: [&str; 2] = ["/api", "/auth"];
+const SERVER_ROUTES: [&str; 3] = ["/api", "/auth", "/link"];
 const HASHED: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "no-cache";
 const READS: &str = "GET, HEAD";
@@ -788,6 +788,7 @@ mod tests {
     #[test_case("/api" ; "api")]
     #[test_case("/api/missing" ; "unknown_api_route")]
     #[test_case("/auth/missing" ; "unknown_auth_route")]
+    #[test_case("/link/missing" ; "unknown_link_route")]
     fn server_paths_never_fall_back_to_the_page(path: &str) {
         let server = TestServer::start();
 

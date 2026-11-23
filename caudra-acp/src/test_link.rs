@@ -27,7 +27,7 @@ pub(crate) const TRANSPORTS: [&str; 2] = ["pipes", "link"];
 const CONTROLLER: &str = "ACP test controller";
 const REQUEST: &str = "ACP test channel";
 const HUB: &str = "ACP test hub";
-const HUB_URL: &str = "http://localhost/api/link";
+const HUB_URL: &str = "http://localhost/link";
 const PRIVATE_MODE: u32 = 0o700;
 const LINK_TIMEOUT: &str = "in-memory ACP link did not finish before its deadline";
 

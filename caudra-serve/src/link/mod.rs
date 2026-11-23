@@ -78,19 +78,19 @@ use crate::node::{Node, NodeLookup};
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
-    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
-    routes, upgrade,
+    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
 pub(crate) use channels::HostedSessions;
 use channels::NativeHost;
 pub use command::{
-    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_tui, invite_node,
-    node_lines, revoke_node,
+    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
+    revoke_node,
 };
 pub use controls::{
-    LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus,
+    AttachError, LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, NOT_ON_HUB,
+    ProcessLinkStatus,
 };
 pub use dial::LinkStore;
 use directory::announced_name;
@@ -831,22 +831,6 @@ impl LinkHub {
     ) -> Result<Option<NodeView>, LinkError> {
         let (pairing, node, label) = (Arc::clone(&self.pairing), id.to_owned(), label.to_owned());
         let Some(record) = blocking(move || pairing.registry.relabel(&node, &label)).await?? else {
-            return Ok(None);
-        };
-        Ok(Some(paired_view(record, self.linked().get(id))))
-    }
-
-    /// Lets the processes of node `id` open sessions through this hub, or stops them, and
-    /// answers the node as listed, or `None` when no node has that id. A channel open already
-    /// stays open.
-    pub(crate) async fn grant_tui(
-        &self,
-        id: &str,
-        granted: bool,
-    ) -> Result<Option<NodeView>, LinkError> {
-        let (pairing, node) = (Arc::clone(&self.pairing), id.to_owned());
-        let Some(record) = blocking(move || pairing.registry.grant_tui(&node, granted)).await??
-        else {
             return Ok(None);
         };
         Ok(Some(paired_view(record, self.linked().get(id))))

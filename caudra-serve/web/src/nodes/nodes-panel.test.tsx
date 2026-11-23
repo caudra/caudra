@@ -10,12 +10,11 @@ import {
   NODES_PATH,
   NO_LINKING,
   nodePath,
-  TUI_GRANT,
   type Invitation,
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, versionSkew } from "#web/nodes/nodes-panel"
 import type { Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
@@ -76,7 +75,7 @@ const INTERFACES = [
   { interface: "eth0", address: "[2001:db8::7]:4610" },
 ]
 const LINK_COMMAND = '[data-testid="link-command"]'
-const CONNECT_URL = "wss://device.example.test/api/link#v=1&id=a&secret=s&hub=h&via=connect"
+const CONNECT_URL = "wss://device.example.test/link#v=1&id=a&secret=s&hub=h&via=connect"
 const CONNECT_QR = { size: 21, path: "M2 2h3v1h-3z" }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -122,10 +121,8 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, connect
       return new Response("No node with this id is paired with this server", { status: NOT_FOUND })
     }
     if (method === "PATCH") {
-      const change = JSON.parse(String(init!.body)) as { label?: string; tui?: boolean }
-      const others = node.scopes.filter((scope) => scope !== TUI_GRANT)
-      const scopes = change.tui === undefined ? node.scopes : change.tui ? [...others, TUI_GRANT] : others
-      const changed = { ...node, label: change.label ?? node.label, scopes }
+      const change = JSON.parse(String(init!.body)) as { label: string }
+      const changed = { ...node, label: change.label }
       paired.set(node.id, changed)
       return Response.json(changed)
     }
@@ -297,32 +294,6 @@ test("renaming a node saves the trimmed label and lists it", async () => {
   expect(hub.asked).toContainEqual({ method: "PATCH", path: nodePath(REMOTE.id), body: { label: RENAMED } })
   expect(cardOf(container, REMOTE).querySelector('[data-testid="node-label"]')?.textContent).toBe(RENAMED)
   expect(cardOf(container, REMOTE).querySelector("form")).toBeNull()
-})
-
-test("a paired node's TUI access starts off, and the toggle grants it and takes it away", async () => {
-  const hub = fakeHub([REMOTE, LOCAL])
-  const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
-  await act(() => store.getState().refreshNodes())
-  const toggle = () => document.querySelector<HTMLInputElement>('[data-testid="node-details"] [data-testid="node-tui-grant"]')!
-  expect((await openDetails(cardOf(container, LOCAL))).querySelector('[data-testid="node-tui-grant"]')).toBeNull()
-  await act(async () => void document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
-
-  const details = await openDetails(cardOf(container, REMOTE))
-  expect(toggle().checked).toBe(false)
-  expect(details.textContent).toContain(TUI_ACCESS)
-  await click(toggle())
-  await act(async () => undefined)
-  const granted = toggle().checked
-  await click(toggle())
-  await act(async () => undefined)
-
-  expect(hub.asked.filter((request) => request.method === "PATCH")).toEqual([
-    { method: "PATCH", path: nodePath(REMOTE.id), body: { tui: true } },
-    { method: "PATCH", path: nodePath(REMOTE.id), body: { tui: false } },
-  ])
-  expect(granted).toBe(true)
-  expect(toggle().checked).toBe(false)
 })
 
 test("revoking a node asks first, then lists it revoked without actions", async () => {

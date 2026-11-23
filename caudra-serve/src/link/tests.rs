@@ -102,17 +102,17 @@ use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSess
 
 const INTEL_SOURCE: &str = "intel.rs";
 const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
-const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
-const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
-const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
-const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
+const CONNECT_ADDRESS: &str = "wss://hub.example/link";
+const DIRECT_ADDRESS: &str = "ws://192.168.1.2/link";
+const TAILNET_ADDRESS: &str = "ws://100.64.0.1/link";
+const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/link";
 const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
 const NO_DIRECT_OFFER: &str = "the hub did not tell its changed direct candidates";
 /// The host of [`CONNECT_ADDRESS`], which a direct dial names.
 const CONNECT_HOST: &str = "hub.example";
 const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
 const PUBLIC_VIA: &str = "public";
-const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
+const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -1693,9 +1693,9 @@ pub(super) fn link_hub(state: &Path) -> LinkHub {
 }
 
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Remote, false ; "remote_ipv4")]
-#[test_case("ws://[::1]/api/link", NodeKind::Remote, false ; "remote_ipv6")]
-#[test_case("ws://[::ffff:127.0.0.1]/api/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
-#[test_case("ws://localhost/api/link", NodeKind::Remote, false ; "remote_localhost")]
+#[test_case("ws://[::1]/link", NodeKind::Remote, false ; "remote_ipv6")]
+#[test_case("ws://[::ffff:127.0.0.1]/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
+#[test_case("ws://localhost/link", NodeKind::Remote, false ; "remote_localhost")]
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Local, true ; "local_node")]
 #[test_case(DIRECT_ADDRESS, NodeKind::Remote, true ; "remote_lan")]
 fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, advertised: bool) {
@@ -2277,20 +2277,16 @@ mod over_the_socket {
         NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
         now_ms,
     };
-    use crate::link::api::{LINK_PROTOCOL, ONE_CHANGE};
-    use crate::link::command::{TUI_ALLOWED, TUI_GRANTED, TUI_UNGRANTED};
-    use crate::link::registry::TUI_GRANT;
+    use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
     };
     use crate::test_server::TestServer;
     use crate::{
-        Claim, Instance, Running, ServeError, ServeRecord, grant_tui, invite_node, node_lines,
-        revoke_node,
+        Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
     };
 
-    const SCOPES_FIELD: &str = "scopes";
-    const TUI_FIELD: &str = "tui";
+    const RETIRED_TUI_FIELD: &str = "tui";
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
     const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
@@ -2434,62 +2430,23 @@ mod over_the_socket {
     }
 
     #[test]
-    fn command_line_grants_a_nodes_tui_and_takes_it_away() {
+    fn a_node_change_without_a_label_or_naming_the_retired_tui_grant_is_refused() {
         let rig = Rig::around(TestServer::start_claimed());
-        let running = running(&rig.hub);
         let node = TestNode::local(Arc::default());
-        let printed = invite_node(&running).unwrap();
-        let url = printed.lines().collect::<Vec<_>>()[1]
-            .strip_prefix(LINK_COMMAND_PREFIX)
-            .and_then(|quoted| quoted.strip_suffix(QUOTE))
-            .unwrap();
-        let _open = node.pair(url).unwrap();
+        let _open = node.pair(&rig.invite()).unwrap();
         rig.until_online(&node.id(), true);
-        let id = node.id();
-        let scoped = |rig: &Rig| rig.node(&id).unwrap()[SCOPES_FIELD].clone();
 
-        let granted = grant_tui(&running, &id, true).unwrap();
-        let granted_scopes = scoped(&rig);
-        let listed_granted = node_lines(&running).unwrap();
-        let ungranted = grant_tui(&running, &id, false).unwrap();
-        let ungranted_scopes = scoped(&rig);
-        let listed_ungranted = node_lines(&running).unwrap();
-        let unknown = grant_tui(&running, UNPAIRED_NODE, true);
-        let ambiguous = [
+        let refused = [
             json!({}),
-            json!({ LABEL_FIELD: NEW_LABEL, TUI_FIELD: true }),
+            json!({ RETIRED_TUI_FIELD: true }),
+            json!({ LABEL_FIELD: NEW_LABEL, RETIRED_TUI_FIELD: true }),
         ]
-        .map(|change| rig.send(Method::PATCH, &node_path(&id), Some(change)));
+        .map(|change| {
+            rig.send(Method::PATCH, &node_path(&node.id()), Some(change))
+                .status
+        });
 
-        assert_eq!(granted, format!("Node {id} {TUI_GRANTED}."));
-        assert!(
-            granted_scopes
-                .as_array()
-                .unwrap()
-                .contains(&Value::from(TUI_GRANT))
-        );
-        assert!(listed_granted.ends_with(TUI_ALLOWED), "{listed_granted}");
-        assert_eq!(ungranted, format!("Node {id} {TUI_UNGRANTED}."));
-        assert!(
-            !ungranted_scopes
-                .as_array()
-                .unwrap()
-                .contains(&Value::from(TUI_GRANT))
-        );
-        assert!(
-            !listed_ungranted.contains(TUI_ALLOWED),
-            "{listed_ungranted}"
-        );
-        assert!(
-            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
-            "{unknown:?}"
-        );
-        for reply in ambiguous {
-            assert_eq!(
-                (reply.status, reply.body.as_str()),
-                (StatusCode::UNPROCESSABLE_ENTITY, ONE_CHANGE)
-            );
-        }
+        assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 3]);
     }
 
     #[test]
