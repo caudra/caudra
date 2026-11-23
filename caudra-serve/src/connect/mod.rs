@@ -62,16 +62,19 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::{ParseError as UrlError, Url};
 
+use crate::devices::DeviceId;
 use crate::link::LinkHub;
 use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
 pub(crate) use direct::{
-    DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates, told_candidates,
+    DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates, punch_targets,
+    told_candidates,
 };
 use limits::SignInLimits;
-use punch::PunchRounds;
 #[cfg(test)]
-pub(crate) use punch::{DIRECT_PUNCH_PATH, PunchOffer, TOO_MANY_PUNCHES};
+pub(crate) use punch::{DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, PunchOffer, TOO_MANY_PUNCHES};
+use punch::{Gathered, PunchRounds};
+pub(crate) use punch::{LINK_GATHER_PATH, PUNCH_ROUND_HEADER, gather_routes};
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
 use quic::{Http3State, TunnelTransport};
@@ -886,6 +889,8 @@ pub(crate) struct Connect {
     /// and signed-in devices ask for.
     punches: Arc<Punches>,
     punch_rounds: PunchRounds,
+    /// Where the relay saw each device's gather requests arrive from lately.
+    punch_gathers: Gathered<DeviceId>,
 }
 
 struct RunningConnect {
@@ -1061,6 +1066,7 @@ impl Connect {
             direct_missing: watch::Sender::new(Vec::new()),
             punches,
             punch_rounds: PunchRounds::default(),
+            punch_gathers: Gathered::default(),
         }
     }
 

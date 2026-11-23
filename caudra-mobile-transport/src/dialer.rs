@@ -256,12 +256,12 @@ impl Dialer {
 
     /// Sets where later sockets to `host` at `port` dial, in place of what
     /// [`Self::prefer`] or [`Self::pin`] set before. Setting the same
-    /// candidates the same way again keeps the session they share.
+    /// candidates the same way again keeps the session they share, and so
+    /// does setting none where none were set.
     fn choose(&self, host: &str, port: u16, candidates: Vec<SocketAddr>, only: bool) {
         let origin = Origin::new(host, port);
         let unchanged = if candidates.is_empty() {
-            self.preferred().remove(&origin);
-            false
+            self.preferred().remove(&origin).is_none()
         } else {
             let chosen = Preferred { candidates, only };
             self.preferred().insert(origin.clone(), chosen.clone()) == Some(chosen)
@@ -273,6 +273,12 @@ impl Dialer {
 
     pub(crate) fn runtime(&self) -> &Handle {
         &self.runtime
+    }
+
+    /// The endpoint every connection sends from, with what each verifies
+    /// its server by.
+    pub(crate) fn endpoint(&self) -> (&Endpoint, ClientConfig) {
+        (&self.endpoint, self.client.clone())
     }
 
     pub(crate) fn timing(&self) -> &Timing {
@@ -411,7 +417,7 @@ impl Dialer {
         self.pool.forget(lease);
     }
 
-    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         #[cfg(debug_assertions)]
         if let Some(addresses) = &self.reaching {
             return Ok(addresses.clone());

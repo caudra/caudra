@@ -224,6 +224,7 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route(NODE_ROUTE, any(forward))
         .route(link::LINK_PATH, websocket::route(link::upgrade))
+        .merge(connect::gather_routes())
         .with_state(Arc::clone(&state))
         .merge(same_origin)
         .merge(mail_ingress::routes(Arc::clone(&state)).with_state(Arc::clone(&state)))

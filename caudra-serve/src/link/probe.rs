@@ -37,11 +37,13 @@ pub(super) struct DirectOffer {
     pub(super) candidates: Vec<DirectCandidate>,
 }
 
-/// A hub's answer to a punch request: the round's key, the candidates to
-/// punch toward, and how long after it the hub starts punching.
+/// A hub's answer to a punch request: the round's key, where the hub saw
+/// the link arrive from, if it said, the candidates to punch toward, and how
+/// long after it the hub starts punching.
 #[derive(Debug)]
 pub(super) struct PunchOffer {
     pub(super) key: PunchKey,
+    pub(super) seen: Option<SocketAddr>,
     pub(super) candidates: Vec<DirectCandidate>,
     pub(super) in_ms: Counter,
 }
@@ -147,8 +149,9 @@ pub(super) enum Target {
     Direct { url: Url, address: SocketAddr },
     /// The candidates of the hub's direct endpoint that a punch from the
     /// link's own socket gets through to, over QUIC with `url` naming the
-    /// hub.
-    Punch { url: Url },
+    /// hub, gathering first at `relay`, the connect address the link went
+    /// through.
+    Punch { url: Url, relay: Url },
     /// A candidate of the hub's direct endpoint on the tailnet or local
     /// network `path` names, over QUIC to `address` with `url` naming the
     /// hub.
@@ -299,8 +302,12 @@ fn off_the_relay(
         offered.and_then(|offer| Some((direct_url(pin, &offer.server_name, &route)?, offer)));
     let punched = reached
         .as_ref()
+        .zip(connect_url(pin))
         .filter(|_| punch)
-        .map(|(url, _)| Target::Punch { url: url.clone() });
+        .map(|((url, _), relay)| Target::Punch {
+            url: url.clone(),
+            relay,
+        });
     let mut direct: Vec<_> = reached
         .into_iter()
         .flat_map(|(url, offer)| {
@@ -330,13 +337,18 @@ fn off_the_relay(
 /// address at `server_name`, unless an HTTP proxy that `route` picks
 /// carries what goes there.
 fn direct_url(pin: &HubPin, server_name: &str, route: impl Fn(&Url) -> ProxyRoute) -> Option<Url> {
+    let mut url = connect_url(pin)?;
+    url.set_host(Some(server_name)).ok()?;
+    (!quic::proxied_by(&url, route)).then_some(url)
+}
+
+/// The connect address hub `pin` lists, if any.
+fn connect_url(pin: &HubPin) -> Option<Url> {
     let connect = pin
         .addresses
         .iter()
         .find(|address| address.kind == AddressKind::Connect)?;
-    let mut url = Url::parse(&connect.url).ok()?;
-    url.set_host(Some(server_name)).ok()?;
-    (!quic::proxied_by(&url, route)).then_some(url)
+    Url::parse(&connect.url).ok()
 }
 
 /// Probes the [`candidates`] of hub `id`'s pin and offer in `store` from a
@@ -668,6 +680,7 @@ mod tests {
     fn punch_target() -> Target {
         Target::Punch {
             url: DIRECT_URL.parse().unwrap(),
+            relay: CONNECT.parse().unwrap(),
         }
     }
 

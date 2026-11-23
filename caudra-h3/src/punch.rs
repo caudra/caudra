@@ -194,6 +194,46 @@ fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
+/// A set of address families, IPv4 and IPv6, such as those a socket
+/// reached a peer over. An IPv4-mapped IPv6 address counts as IPv4.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Families {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl Families {
+    /// The families of `addresses`.
+    pub fn of(addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
+        addresses
+            .into_iter()
+            .fold(Self::default(), |families, address| families.with(address))
+    }
+
+    /// These families and the family of `address`.
+    #[must_use]
+    pub fn with(self, address: SocketAddr) -> Self {
+        if canonical(address).is_ipv6() {
+            Self { ipv6: true, ..self }
+        } else {
+            Self { ipv4: true, ..self }
+        }
+    }
+
+    /// Whether the family of `address` is among these.
+    pub fn holds(self, address: SocketAddr) -> bool {
+        if canonical(address).is_ipv6() {
+            self.ipv6
+        } else {
+            self.ipv4
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.ipv4 && !self.ipv6
+    }
+}
+
 /// A UDP socket a QUIC endpoint runs on that keeps punches from it.
 #[derive(Debug)]
 pub struct PunchSocket {
@@ -444,9 +484,14 @@ mod tests {
     use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
     use test_case::test_case;
 
-    use super::{PUNCH_KEY_LEN, PUNCH_LEN, PunchKey, PunchRefusal, PunchRole, PunchSocket, punch};
+    use super::{
+        Families, PUNCH_KEY_LEN, PUNCH_LEN, PunchKey, PunchRefusal, PunchRole, PunchSocket, punch,
+    };
 
     const ROUND: u64 = 0x0123_4567_89ab_cdef;
+    const IPV4: &str = "198.51.100.4:51000";
+    const MAPPED: &str = "[::ffff:198.51.100.4]:51000";
+    const IPV6: &str = "[2001:db8::7]:51000";
     const KEY: [u8; PUNCH_KEY_LEN] = [7; PUNCH_KEY_LEN];
     const OTHER_KEY: [u8; PUNCH_KEY_LEN] = [8; PUNCH_KEY_LEN];
     const NONCE: [u8; 16] = [3; 16];
@@ -462,6 +507,25 @@ mod tests {
 
     fn key(bytes: &[u8; PUNCH_KEY_LEN]) -> PunchKey {
         PunchKey::new(bytes)
+    }
+
+    #[test_case(&[], &[] ; "none")]
+    #[test_case(&[IPV4], &[IPV4, MAPPED] ; "ipv4")]
+    #[test_case(&[MAPPED], &[IPV4, MAPPED] ; "mapped_as_ipv4")]
+    #[test_case(&[IPV6], &[IPV6] ; "ipv6")]
+    #[test_case(&[IPV4, IPV6], &[IPV4, MAPPED, IPV6] ; "both")]
+    fn families_hold_the_family_of_each_address_they_were_made_of(
+        addresses: &[&str],
+        held: &[&str],
+    ) {
+        let families = Families::of(addresses.iter().map(|text| text.parse().unwrap()));
+
+        let holds: Vec<&str> = [IPV4, MAPPED, IPV6]
+            .into_iter()
+            .filter(|text| families.holds(text.parse().unwrap()))
+            .collect();
+        assert_eq!(holds, held);
+        assert_eq!(families.is_empty(), addresses.is_empty());
     }
 
     #[test]

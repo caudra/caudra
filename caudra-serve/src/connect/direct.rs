@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use axum::Router;
 use caudra_connect::wire::HANDSHAKE_DEADLINE;
-use caudra_h3::{PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, Puncher, punch, punching_endpoint};
+use caudra_h3::{
+    Families, PUNCH_WITHIN, PunchKey as RoundKey, PunchRole, Puncher, punch, punching_endpoint,
+};
 use caudra_link::control::{
     DirectCandidate as OfferedCandidate, DirectVia as OfferedVia, MAX_DIRECT_CANDIDATES, PunchKey,
 };
@@ -29,6 +31,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::punch::Gathered;
 use super::quic::{DRAIN_SLACK, handshake};
 use super::{Connect, RelayNetwork};
 use crate::http3::serve_http3;
@@ -126,12 +129,39 @@ pub(crate) fn offered_candidates(candidates: &[DirectCandidate]) -> Vec<OfferedC
         .collect()
 }
 
-/// What punches from the direct endpoint's socket while it is up, and the
-/// addresses a punch verified lately.
+/// Where a round punches toward a peer the relay saw at each of `seen`,
+/// each once, and only those of a family a punchable candidate is in: a
+/// server with no public address of a family has no route a punch toward
+/// that family leaves by. A global IPv6 candidate, or a public one the
+/// relay saw over IPv6, lets a round punch toward IPv6, and a public IPv4
+/// one toward IPv4.
+pub(crate) fn punch_targets(
+    candidates: &[DirectCandidate],
+    seen: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<SocketAddr> {
+    let reached = Families::of(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.punchable())
+            .map(|candidate| candidate.address),
+    );
+    let mut targets = Vec::new();
+    for address in seen.into_iter().map(canonical) {
+        if reached.holds(address) && !targets.contains(&address) {
+            targets.push(address);
+        }
+    }
+    targets
+}
+
+/// What punches from the direct endpoint's socket while it is up, the
+/// addresses a punch verified lately, and the addresses linked nodes
+/// gathered for the rounds they are about to ask for.
 #[derive(Default)]
 pub(crate) struct Punches {
     puncher: Mutex<Option<Puncher>>,
     punched: Mutex<HashMap<SocketAddr, Instant>>,
+    pub(crate) round_gathers: Gathered<u64>,
 }
 
 impl Punches {
@@ -179,7 +209,8 @@ impl Punches {
         let (punches, key) = (Arc::clone(self), RoundKey::new(key.bytes()));
         Some(async move {
             time::sleep(PUNCH_IN).await;
-            tracing::debug!(%peer, ?targets, "punching toward a peer");
+            tracing::info!(%peer, ?targets, "punching toward a peer");
+            let mut through = false;
             punch(
                 &puncher,
                 &mut heard,
@@ -190,10 +221,14 @@ impl Punches {
                 |from| {
                     tracing::info!(%peer, %from, "a punch from a peer got through");
                     punches.verified(from);
+                    through = true;
                     ControlFlow::Continue(())
                 },
             )
             .await;
+            if !through {
+                tracing::info!(%peer, ?targets, "no punch from a peer got through");
+            }
         })
     }
 }
@@ -380,7 +415,7 @@ fn is_global_ipv6(ip: IpAddr) -> bool {
 
 /// `address` with an IPv4-mapped IPv6 address as the IPv4 one, as a
 /// dual-stack socket reports an IPv4 client.
-fn canonical(address: SocketAddr) -> SocketAddr {
+pub(super) fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
@@ -545,7 +580,7 @@ mod tests {
 
     use super::{
         DirectCandidate, DirectMissing, PUNCHED_FOR, Punches, candidates, connect_path, missing,
-        offered_candidates, told_candidates,
+        offered_candidates, punch_targets, told_candidates,
     };
     use crate::ConnectPath;
     use crate::route::{DirectVia, RoutePath};
@@ -556,6 +591,7 @@ mod tests {
     const GLOBAL: &str = "2001:db8:1::22";
     const PUNCHED_V4: &str = "198.51.100.4:41641";
     const PUNCHED_MAPPED: &str = "[::ffff:198.51.100.4]:41641";
+    const SEEN_V6: &str = "[2001:db8:7::9]:51000";
     const TAILSCALE_V4: &str = "100.64.0.2";
     const TAILSCALE_V6: &str = "fd7a:115c:a1e0::2";
     const LAN_V4: &str = "192.168.1.20";
@@ -721,6 +757,45 @@ mod tests {
         let found = candidates(address(DUAL_STACK), &named(interfaces), &[], observed);
 
         assert_eq!(missing(&found, observed), expected);
+    }
+
+    /// A hub reached over IPv4 alone, as one with no global IPv6 address
+    /// is, never punches toward the IPv6 mapping a phone reached the relay
+    /// over, and one with IPv6 alone never toward IPv4.
+    #[test_case(&[OBSERVED], &[PUNCHED_V4, SEEN_V6], &[PUNCHED_V4] ; "ipv4_hub_drops_ipv6")]
+    #[test_case(&["[2001:db8:1::22]:41641"], &[PUNCHED_V4, SEEN_V6], &[SEEN_V6] ; "ipv6_hub_drops_ipv4")]
+    #[test_case(&[OBSERVED, "[2001:db8:1::22]:41641"], &[SEEN_V6, PUNCHED_MAPPED, PUNCHED_V4], &[SEEN_V6, PUNCHED_V4] ; "both_each_once")]
+    #[test_case(&["[2001:db8:1::22]:41641"], &[PUNCHED_MAPPED], &[] ; "mapped_is_ipv4")]
+    #[test_case(&[], &[PUNCHED_V4, SEEN_V6], &[] ; "no_public_candidate")]
+    fn a_round_punches_only_toward_families_a_public_candidate_is_in(
+        public: &[&str],
+        seen: &[&str],
+        expected: &[&str],
+    ) {
+        let mut found: Vec<DirectCandidate> = public
+            .iter()
+            .map(|text| DirectCandidate {
+                address: address(text),
+                via: if address(text).is_ipv6() {
+                    DirectVia::Ipv6
+                } else {
+                    DirectVia::Public
+                },
+            })
+            .collect();
+        found.push(DirectCandidate {
+            address: SocketAddr::new(ip(TAILSCALE_V6), 41641),
+            via: DirectVia::Tailscale,
+        });
+        found.push(DirectCandidate {
+            address: SocketAddr::new(ip(LAN_V4), 41641),
+            via: DirectVia::Lan,
+        });
+
+        let targets = punch_targets(&found, seen.iter().map(|text| address(text)));
+
+        let expected: Vec<SocketAddr> = expected.iter().map(|text| address(text)).collect();
+        assert_eq!(targets, expected);
     }
 
     #[test_case(PUNCHED_V4, PUNCHED_V4, Duration::ZERO, true ; "verified")]

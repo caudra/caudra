@@ -2,14 +2,15 @@
 //! the relay at the hub's device name, which no DNS knows here, so the
 //! node's dials to that name reach the in-process relay instead.
 
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_config::LinkService;
+use caudra_h3::Families;
 use caudra_h3::nat::Nat;
 use caudra_link::control::{Holder, ProcessKind};
 use caudra_link::testing::resolve;
@@ -53,8 +54,8 @@ use crate::link::controls::LinkPath;
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::headless::NodePolicy;
 use crate::link::moves::Moves;
-use crate::link::quic::LinkTransport;
-use crate::link::quic::testing::resolve_udp;
+use crate::link::quic::testing::{resolve_udp, resolve_udp_to};
+use crate::link::quic::{self, LinkEndpoint, LinkTransport};
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello};
 use crate::roots::Roots;
@@ -91,6 +92,8 @@ const NO_PUBLIC_CANDIDATE: &str = "the hub's direct endpoint named no public can
 const NEVER_LINKED_NEARBY: &str = "the node never linked over TCP on its LAN";
 const NEVER_MOVED_NEARBY: &str = "the node never moved its link to QUIC on its LAN";
 const LEFT_TCP: &str = "a failed QUIC dial moved the node's link off TCP";
+/// The punch round a node gathers for.
+const GATHERED_ROUND: u64 = 7;
 
 type Linking = JoinHandle<Result<HubEnd, LinkError>>;
 
@@ -570,6 +573,49 @@ fn a_node_behind_a_nat_punches_through_to_the_hubs_direct_endpoint(
         node.runtime.block_on(linking).unwrap().unwrap(),
         HubEnd::Stopped
     );
+}
+
+/// A node about to ask a hub with `[connect] direct` for a punch round
+/// gathers for that round through the relay in each address family the
+/// relay's name resolves to: the hub keeps, for that round alone, where the
+/// relay saw the node's link socket, and a family where nothing answers
+/// counts as unreached.
+#[test_case(false ; "in_one_family")]
+#[test_case(true ; "past_a_family_where_nothing_answers")]
+fn a_node_gathers_for_its_round_in_each_family_the_relay_answers_in(silent_ipv6: bool) {
+    let relay = LocalRelay::start();
+    let mut access = relay.access();
+    access.connect.as_mut().unwrap().direct = true;
+    let hub = TestServer::start_with_access(access);
+    let host = relay.online_over_http3(&hub);
+    relay.until(&hub, NEVER_PUBLISHED, |status| {
+        status
+            .direct_candidates
+            .iter()
+            .any(|candidate| candidate.via == DirectVia::Public)
+    });
+    let silent = UdpSocket::bind((Ipv6Addr::LOCALHOST, ANY_PORT)).unwrap();
+    let mut answering = vec![relay.relay().udp_addr()];
+    if silent_ipv6 {
+        answering.push(silent.local_addr().unwrap());
+    }
+    resolve_udp_to(&host, &answering);
+    let node = node_runtime();
+    let endpoint = node.block_on(async { LinkEndpoint::open() }).unwrap();
+    let relay_url = Url::parse(&connect_link(&host)).unwrap();
+
+    let reached = node.block_on(quic::gather(&relay_url, GATHERED_ROUND, &endpoint));
+
+    let port = endpoint.endpoint.local_addr().unwrap().port();
+    let seen = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let round_gathers = &hub.server.links().unwrap().punches().round_gathers;
+    assert!(
+        round_gathers
+            .take(&(GATHERED_ROUND + 1), Instant::now())
+            .is_empty()
+    );
+    assert_eq!(round_gathers.take(&GATHERED_ROUND, Instant::now()), [seen]);
+    assert_eq!(reached, Families::of([seen]));
 }
 
 /// A node linked over TCP to the hub's direct address on loopback, which it

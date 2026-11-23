@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use caudra_h3::nat::{Nat, NatSocket};
 use caudra_h3::{
-    ATTEMPT_STAGGER, PUNCH_WITHIN, PunchKey, PunchRole, Puncher, Unanswered, punch, punch_key,
-    punching_endpoint,
+    ATTEMPT_STAGGER, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole, Puncher, Unanswered, punch,
+    punch_key, punching_endpoint,
 };
 use futures_util::FutureExt;
 use h3::server::RequestStream;
@@ -31,7 +31,7 @@ use rcgen::generate_simple_self_signed;
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{RootCertStore, ServerConfig as TlsServerConfig};
-use serde_json::json;
+use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
@@ -59,6 +59,10 @@ const TWO_PROTOCOLS_PATH: &str = "/two-protocols";
 const NOT_OFFERED_PATH: &str = "/not-offered";
 const EXTENSION_PATH: &str = "/extension";
 const PUNCH_PATH: &str = "/api/direct/punch";
+const GATHER_PATH: &str = "/api/direct/punch/gather";
+const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+const DUAL_STACK: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+const SAME_SOCKET: &str = "the gather and the punch request left different sockets";
 const ROUND: u64 = 7;
 const PROTOCOL: &str = "caudra.echo";
 const OTHER_PROTOCOL: &str = "caudra.other";
@@ -240,13 +244,22 @@ fn server_config(transport: TransportConfig) -> (ServerConfig, RootCertStore) {
     (config, roots)
 }
 
+/// How a test's server takes punch requests.
+#[derive(Clone)]
+enum Punches {
+    /// Behind a NAT, through a relay.
+    Relayed(Arc<Punching>),
+    /// On a dual-stack socket, taking gather requests too.
+    Gathering(Arc<Gathering>),
+}
+
 /// Serves on `endpoint` as [`server`] does, and offers punch rounds at
 /// [`PUNCH_PATH`] with `punching`.
 fn serve(
     endpoint: Endpoint,
     roots: RootCertStore,
     extended: bool,
-    punching: Option<Arc<Punching>>,
+    punching: Option<Punches>,
 ) -> Server {
     let connections = Arc::new(AtomicUsize::new(0));
     let accepting = endpoint.clone();
@@ -259,6 +272,7 @@ fn serve(
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                let from = connection.remote_address();
                 counted.fetch_add(1, Ordering::AcqRel);
                 let Ok(mut server) = h3::server::builder()
                     .enable_extended_connect(extended)
@@ -273,8 +287,13 @@ fn serve(
                         continue;
                     };
                     let path = request.uri().path().to_owned();
-                    match &punching {
-                        Some(punching) if path == PUNCH_PATH => punching.offer(&mut stream).await,
+                    match (&punching, path.as_str()) {
+                        (Some(Punches::Relayed(punching)), PUNCH_PATH) => {
+                            punching.offer(&mut stream).await;
+                        }
+                        (Some(Punches::Gathering(gathering)), PUNCH_PATH | GATHER_PATH) => {
+                            gathering.heard(&path, from, &mut stream).await;
+                        }
                         _ => answer(&path, &mut stream).await,
                     }
                     held.push(stream);
@@ -396,9 +415,129 @@ async fn punching_server() -> (Server, SocketAddr) {
         seen,
     };
     (
-        serve(endpoint, roots, true, Some(Arc::new(punching))),
+        serve(
+            endpoint,
+            roots,
+            true,
+            Some(Punches::Relayed(Arc::new(punching))),
+        ),
         relay_address,
     )
+}
+
+/// A connect host on a dual-stack socket, which the app reaches over IPv4
+/// and IPv6 alike: where each gather and punch request arrived from, and a
+/// round's candidates, which answer the app's punches.
+struct Gathering {
+    key: [u8; PUNCH_KEY_LEN],
+    candidates: Vec<SocketAddr>,
+    heard: Mutex<Vec<(String, SocketAddr)>>,
+}
+
+impl Gathering {
+    /// Notes where the request to `path` came `from`, then answers a gather
+    /// with no content, and a punch request with a round toward the
+    /// candidates.
+    async fn heard(
+        &self,
+        path: &str,
+        from: SocketAddr,
+        stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    ) {
+        let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+        self.heard.lock().unwrap().push((path.to_owned(), from));
+        if path == GATHER_PATH {
+            let gathered = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(())
+                .unwrap();
+            stream.send_response(gathered).await.unwrap();
+            stream.finish().await.unwrap();
+            return;
+        }
+        let candidates: Vec<Value> = self
+            .candidates
+            .iter()
+            .map(|candidate| json!({"address": candidate.to_string(), "via": "public"}))
+            .collect();
+        let offer = json!({
+            "round": ROUND.to_string(),
+            "key": URL_SAFE_NO_PAD.encode(self.key),
+            "seen": from.to_string(),
+            "candidates": candidates,
+            "in_ms": "0",
+        });
+        stream.send_response(Response::new(())).await.unwrap();
+        stream
+            .send_data(Bytes::from(offer.to_string()))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+    }
+
+    fn heard_requests(&self) -> Vec<(String, SocketAddr)> {
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+/// A candidate of a round that answers each punch of the app's with one of
+/// its own, and tells each it heard.
+async fn candidate(ip: IpAddr, key: [u8; PUNCH_KEY_LEN]) -> (SocketAddr, UnboundedReceiver<()>) {
+    let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let (tell, heard) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let key = PunchKey::new(&key);
+        let mut datagram = vec![0; u16::MAX.into()];
+        while let Ok((len, from)) = socket.recv_from(&mut datagram).await {
+            if key
+                .verify(PunchRole::Dialer, ROUND, &datagram[..len])
+                .is_err()
+            {
+                continue;
+            }
+            let _ = tell.send(());
+            let answer = key.punch(PunchRole::Listener, ROUND).unwrap();
+            let _ = socket.send_to(&answer, from).await;
+        }
+    });
+    (address, heard)
+}
+
+/// A [`Gathering`] host on a dual-stack socket whose rounds offer a
+/// candidate on IPv4 loopback and one on IPv6 loopback, and those
+/// candidates' news of the punches they heard.
+async fn gathering_server() -> (
+    Server,
+    Arc<Gathering>,
+    [(SocketAddr, UnboundedReceiver<()>); 2],
+) {
+    let key = punch_key().unwrap();
+    let ipv4 = candidate(LOOPBACK, key).await;
+    let ipv6 = candidate(LOOPBACK_V6, key).await;
+    let gathering = Arc::new(Gathering {
+        key,
+        candidates: vec![ipv4.0, ipv6.0],
+        heard: Mutex::default(),
+    });
+    let (config, roots) = server_config(TransportConfig::default());
+    let endpoint = Endpoint::server(config, SocketAddr::new(DUAL_STACK, 0)).unwrap();
+    let server = serve(
+        endpoint,
+        roots,
+        true,
+        Some(Punches::Gathering(Arc::clone(&gathering))),
+    );
+    (server, gathering, [ipv4, ipv6])
+}
+
+/// A dialer that reaches `server` at each of `ips`.
+fn dialer_reaching(server: &Server, ips: &[IpAddr]) -> Dialer {
+    let port = server.endpoint.local_addr().unwrap().port();
+    Dialer::trusting(server.roots.clone(), Handle::current())
+        .unwrap()
+        .reaching(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+        .timed(generous())
 }
 
 /// A dialer behind `nat` that reaches `server` through `relay`.
@@ -783,6 +922,55 @@ async fn a_punch_through_the_apps_nat_opens_later_sockets_past_the_relay(nat: Na
     assert_eq!(server.connections(), if through { 2 } else { 1 });
 }
 
+/// A phone that reaches the relay over IPv6 and IPv4 gathers over the
+/// family its shared connection does not use, from the same socket, so the
+/// server learns its mapping in each, and punches toward the candidates of
+/// both families.
+#[tokio::test]
+async fn a_phone_with_both_families_gathers_over_the_other_and_punches_toward_both() {
+    let (server, gathering, [(ipv4, mut ipv4_heard), (ipv6, mut ipv6_heard)]) =
+        gathering_server().await;
+    let dialer = dialer_reaching(&server, &[LOOPBACK, LOOPBACK_V6]);
+
+    let punched = punched(&dialer).await;
+
+    assert!(
+        punched == Some(ipv4) || punched == Some(ipv6),
+        "{punched:?}"
+    );
+    let heard = gathering.heard_requests();
+    let paths: Vec<&str> = heard.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, [GATHER_PATH, PUNCH_PATH]);
+    let (gathered, asked) = (heard[0].1, heard[1].1);
+    assert_ne!(gathered.is_ipv6(), asked.is_ipv6());
+    assert_eq!(gathered.port(), asked.port(), "{SAME_SOCKET}");
+    for heard in [&mut ipv4_heard, &mut ipv6_heard] {
+        assert_eq!(time::timeout(WAIT, heard.recv()).await.unwrap(), Some(()));
+    }
+}
+
+/// A phone that reaches the relay over IPv4 alone gathers nothing, and
+/// punches as it did before gathering.
+#[tokio::test]
+async fn a_phone_with_one_family_punches_without_gathering() {
+    let (server, gathering, [(ipv4, mut ipv4_heard), _]) = gathering_server().await;
+    let dialer = dialer_reaching(&server, &[LOOPBACK]);
+
+    let punched = punched(&dialer).await;
+
+    assert_eq!(punched, Some(ipv4));
+    let paths: Vec<String> = gathering
+        .heard_requests()
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(paths, [PUNCH_PATH]);
+    assert_eq!(
+        time::timeout(WAIT, ipv4_heard.recv()).await.unwrap(),
+        Some(())
+    );
+}
+
 /// The holes a punch made lead nowhere from another network, so after a
 /// network change later sockets open through the relay again.
 #[tokio::test]
@@ -798,6 +986,33 @@ async fn a_network_change_opens_later_sockets_through_the_relay_again() {
     let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
 
     assert_eq!(next(&mut later_heard).await, opened_with(PROTOCOL));
+}
+
+/// The app unpins a host whenever it leaves a nearby route, even one a
+/// network change already forgot. An unpin with nothing pinned keeps the
+/// connection the host's sockets share, and one after a pin dials later
+/// sockets anew through the relay.
+#[test_case(false, 1 ; "nothing_pinned_keeps_the_shared_connection")]
+#[test_case(true, 2 ; "a_pin_gives_way_to_a_new_connection_through_the_relay")]
+#[tokio::test]
+async fn unpinning_a_host_dials_anew_only_after_a_pin(pinned: bool, connections: usize) {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    if pinned {
+        let candidate = server.endpoint.local_addr().unwrap();
+        dialer.pin(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    }
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert!(matches!(
+        next(&mut first_heard).await,
+        Some(SocketEvent::Opened { direct, .. }) if direct == pinned
+    ));
+
+    dialer.pin(SERVER_NAME, SECURE_PORT, Vec::new());
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut second_heard).await, opened_with(PROTOCOL));
+    assert_eq!(server.connections(), connections);
 }
 
 /// A candidate that never answers within the direct time leaves the socket

@@ -68,7 +68,9 @@ use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
-use crate::connect::{DirectCandidate, PUNCH_IN, Punches, offered_candidates, told_candidates};
+use crate::connect::{
+    DirectCandidate, PUNCH_IN, Punches, offered_candidates, punch_targets, told_candidates,
+};
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -158,6 +160,31 @@ fn punchable(address: SocketAddr) -> bool {
         && !ip.is_loopback()
         && !ip.is_multicast()
         && !broadcast
+}
+
+/// Where a hub with candidates `direct` punches toward a node in a round:
+/// where the relay saw its link arrive from, `seen`, and the addresses it
+/// `gathered` for the round, those of a family a public candidate is in,
+/// then the addresses on its own networks it named, `local`, that a punch
+/// may aim at, each once.
+fn round_targets(
+    direct: &[DirectCandidate],
+    seen: SocketAddr,
+    gathered: &[SocketAddr],
+    local: Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut targets = punch_targets(direct, iter::once(seen).chain(gathered.iter().copied()));
+    let local = local
+        .into_iter()
+        .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
+        .filter(|address| punchable(*address))
+        .take(MAX_DIRECT_CANDIDATES);
+    for address in local {
+        if !targets.contains(&address) {
+            targets.push(address);
+        }
+    }
+    targets
 }
 
 /// The invitations not yet redeemed and the nodes paired, which the
@@ -676,24 +703,14 @@ impl LinkHub {
             tracing::debug!(node = %id, rounds = punching.rounds, "a node asked for more punch rounds than a link gets");
             return Ok(());
         }
-        let candidates = offered_candidates(&self.direct.borrow());
+        let direct = self.direct.borrow().clone();
+        let candidates = offered_candidates(&direct);
         if candidates.is_empty() || !punching.tasks.is_empty() {
             tracing::debug!(node = %id, "no punch round for a node now");
             return Ok(());
         }
-        let canonical =
-            |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
-        let local = local
-            .into_iter()
-            .map(canonical)
-            .filter(|address| punchable(*address))
-            .take(MAX_DIRECT_CANDIDATES);
-        let mut targets = Vec::new();
-        for address in iter::once(canonical(seen)).chain(local) {
-            if !targets.contains(&address) {
-                targets.push(address);
-            }
-        }
+        let gathered = self.punches.round_gathers.take(&round.0, Instant::now());
+        let targets = round_targets(&direct, seen, &gathered, local);
         let key = PunchKey::generate()?;
         let Some(punched) = self.punches.listen(round.0, &key, targets, id.to_owned()) else {
             tracing::debug!(node = %id, "no direct endpoint, or a punch round's number is taken");

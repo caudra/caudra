@@ -102,8 +102,13 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
     return url.protocol === SECURE_SOCKETS && url.hostname.endsWith(CONNECT_DOMAIN)
   }
 
+  /**
+   * Opens later sockets to `host` through the relay again. It unpins even a host whose route a network change already
+   * forgot here, as a pin made after the module moved but before it said so outlives that move, and the module keeps
+   * the connection when nothing was pinned.
+   */
   function unpin(host: string) {
-    if (!routes.delete(host)) return
+    routes.delete(host)
     try {
       native?.pin?.(host, HTTPS_PORT, [])
     } catch (error) {

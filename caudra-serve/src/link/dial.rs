@@ -23,7 +23,7 @@ use std::time::Duration;
 use caudra_config::LinkService;
 #[cfg(test)]
 use caudra_h3::nat::Nat;
-use caudra_h3::{PUNCH_WITHIN, PunchKey, PunchRole, punch};
+use caudra_h3::{Families, PUNCH_WITHIN, PunchKey, PunchRole, punch};
 use caudra_link::control::{Counter, Hello, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
@@ -685,8 +685,10 @@ impl Dialer {
                     Target::Nearby { url, address, path } => {
                         linked_direct(store, &url, address, path, handshake).await
                     }
-                    Target::Punch { url } => match punching {
-                        Some(punching) => linked_punched(store, &url, punching, handshake).await,
+                    Target::Punch { url, relay } => match punching {
+                        Some(punching) => {
+                            linked_punched(store, (&url, &relay), punching, handshake).await
+                        }
                         None => Err(LinkError::Protocol(HUB_DOES_NOT_PUNCH)),
                     },
                 }
@@ -1165,10 +1167,12 @@ where
 /// [`linked_from`] the endpoint of `link`, the link through the relay, to
 /// the candidate of a hub's direct endpoint, which `url` names, that a punch
 /// round the hub offered over `link` got through to: the hub's NAT then
-/// takes the dial from the mapping the punch opened.
+/// takes the dial from the mapping the punch opened. The round first
+/// gathers at `relay`, the connect address `link` went through, in each
+/// family, and punches only toward candidates in a family it reached.
 async fn linked_punched<F>(
     store: &LinkStore,
-    url: &Url,
+    (url, relay): (&Url, &Url),
     (link, endpoint): (&Link, &LinkEndpoint),
     handshake: impl FnOnce(Frames) -> F,
 ) -> Result<Linked, LinkError>
@@ -1197,6 +1201,7 @@ where
         .into_iter()
         .filter(|address| !address.ip().is_unspecified())
         .collect();
+    let gathered = quic::gather(relay, round, endpoint).await;
     link.control().send(Message::PunchRequest {
         round: Counter(round),
         local,
@@ -1204,11 +1209,16 @@ where
     let offer = time::timeout(DIRECT_CONNECT_TIMEOUT, offered.offer())
         .await
         .map_err(|_| LinkError::Timeout)??;
-    let targets: Vec<_> = offer
+    let candidates = offer
         .candidates
         .iter()
         .map(|candidate| candidate.address)
         .collect();
+    let targets = punchable(
+        candidates,
+        offer.seen.into_iter().fold(gathered, Families::with),
+    );
+    tracing::info!(round, ?targets, "punching toward a hub's direct endpoint");
     let mut through = None;
     punch(
         &endpoint.puncher,
@@ -1223,9 +1233,29 @@ where
         },
     )
     .await;
-    let at = through.ok_or(LinkError::Timeout)?;
-    tracing::debug!(%at, ?targets, "a punch got through to a hub's direct endpoint");
+    let Some(at) = through else {
+        tracing::info!(
+            round,
+            ?targets,
+            "no punch to a hub's direct endpoint got through"
+        );
+        return Err(LinkError::Timeout);
+    };
+    tracing::info!(round, %at, "a punch got through to a hub's direct endpoint");
     linked_from(endpoint.clone(), url, at, LinkPath::Direct, handshake).await
+}
+
+/// The candidates of `offered` in `families`, those the node reached the
+/// relay over, or all of them when it learned of none: a punch toward
+/// another family leaves by no route.
+fn punchable(offered: Vec<SocketAddr>, families: Families) -> Vec<SocketAddr> {
+    if families.is_empty() {
+        return offered;
+    }
+    offered
+        .into_iter()
+        .filter(|candidate| families.holds(*candidate))
+        .collect()
 }
 
 /// The IP address `address` names, `None` for a name.
@@ -1391,13 +1421,16 @@ pub(crate) mod socket {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::net::SocketAddr;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use caudra_h3::Families;
+
     use super::{
         Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, dial_order, ends_a_try_in, ends_the_dial,
-        in_turn, linked_through,
+        in_turn, linked_through, punchable,
     };
     use crate::link::quic::{
         Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
@@ -1414,6 +1447,11 @@ mod tests {
     use tokio::time;
 
     const TRIES: usize = 12;
+    const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
+    const IPV6_CANDIDATE: &str = "[2001:db8:1::22]:41641";
+    /// Where the relay saw a node's socket in each family.
+    const REACHED_IPV4: &str = "198.51.100.4:40000";
+    const REACHED_IPV6: &str = "[2001:db8:2::9]:40000";
     const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
     /// When in a try of [`CONNECT_DEADLINE`] QUIC opens: past what half the
     /// whole deadline would leave a handshake over it.
@@ -1958,5 +1996,25 @@ mod tests {
             ceiling = ceiling.saturating_mul(2).min(LAST_RETRY);
         }
         assert_eq!(backoff.ceiling, LAST_RETRY);
+    }
+
+    #[test_case(&[PUBLIC_CANDIDATE, IPV6_CANDIDATE], &[REACHED_IPV4], &[PUBLIC_CANDIDATE] ; "only_the_family_reached")]
+    #[test_case(&[PUBLIC_CANDIDATE, IPV6_CANDIDATE], &[REACHED_IPV4, REACHED_IPV6], &[PUBLIC_CANDIDATE, IPV6_CANDIDATE] ; "both_families_reached")]
+    #[test_case(&[PUBLIC_CANDIDATE, IPV6_CANDIDATE], &[], &[PUBLIC_CANDIDATE, IPV6_CANDIDATE] ; "each_when_none_was_learned")]
+    fn a_node_punches_toward_candidates_of_the_families_it_reached(
+        offered: &[&str],
+        reached: &[&str],
+        expected: &[&str],
+    ) {
+        let addresses = |addresses: &[&str]| -> Vec<SocketAddr> {
+            addresses
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect()
+        };
+
+        let targets = punchable(addresses(offered), Families::of(addresses(reached)));
+
+        assert_eq!(targets, addresses(expected));
     }
 }
