@@ -160,7 +160,6 @@ pub(crate) enum Action {
 }
 
 /// The node a request reaches: its id, and the scopes the hub granted it.
-#[derive(Clone, Copy)]
 pub(crate) struct Target<'a> {
     pub id: &'a str,
     pub scopes: &'a BTreeSet<Scope>,
@@ -232,9 +231,10 @@ pub(crate) fn authorize(
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::LinkService;
     use test_case::test_case;
 
-    use super::*;
+    use super::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 
     const NODE: &str = "node-a";
     const OTHER_NODE: &str = "node-b";
@@ -302,22 +302,14 @@ mod tests {
         assert_eq!(decide(requester, scopes, resource, action), expected);
     }
 
-    #[test]
-    fn scopes_keep_their_names_on_the_wire() {
-        let named: Vec<String> = Scope::ALL
-            .iter()
-            .map(|scope| {
-                serde_json::to_value(scope)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-
-        assert_eq!(
-            named,
-            Scope::ALL.map(|scope| scope.name().to_owned()).to_vec()
-        );
+    #[test_case(Scope::Sessions, "sessions" ; "sessions")]
+    #[test_case(Scope::Workbench, "workbench" ; "workbench")]
+    #[test_case(Scope::Terminal, "terminal" ; "terminal")]
+    #[test_case(Scope::Browser, "browser" ; "browser")]
+    #[test_case(Scope::Mail, "mail" ; "mail")]
+    #[test_case(Scope::MailWake, "mail:wake" ; "mail_wake")]
+    fn a_scope_keeps_its_name_on_the_wire_and_the_command_line(scope: Scope, name: &str) {
+        assert_eq!(serde_json::to_value(scope).unwrap(), name);
+        assert_eq!(Scope::named(name), Some(scope));
     }
 }

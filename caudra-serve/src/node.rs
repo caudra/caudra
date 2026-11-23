@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::{self, Next};
@@ -22,12 +22,14 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use http::StatusCode;
+use http::header::UPGRADE;
+use http::{Method, StatusCode};
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
 
 use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
@@ -52,6 +54,7 @@ use crate::{browser, media};
 
 /// The node `caudra serve` holds in its own process.
 pub(crate) const SELF_NODE: &str = "self";
+const SERVED_FROM_HUB: &str = "served a request from the hub";
 /// What every node's paths sit under, followed by the node's id.
 pub(crate) const NODES_PREFIX: &str = "/api/n/";
 /// Where the hub serves the node services of [`SELF_NODE`].
@@ -544,7 +547,7 @@ fn services(state: Arc<NodeState>) -> Router {
                 }
                 if policy.paused
                     && (!request.method().is_safe()
-                        || request.headers().contains_key(http::header::UPGRADE))
+                        || request.headers().contains_key(UPGRADE))
                 {
                     return (
                         StatusCode::FORBIDDEN,
@@ -562,7 +565,8 @@ fn services(state: Arc<NodeState>) -> Router {
 }
 
 /// Logs each request a hub sends across a link, with whom it acts for, so
-/// the node's owner can audit what the hub did.
+/// the node's owner can audit what the hub did: what opens a socket or may
+/// change something at `info`, and every read at `debug`.
 async fn audit(request: Request, next: Next) -> Response {
     let caller = request
         .extensions()
@@ -575,19 +579,33 @@ async fn audit(request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     let method = request.method().clone();
+    let socket = request.headers().contains_key(UPGRADE) || method == Method::CONNECT;
     let route = request
         .extensions()
         .get::<MatchedPath>()
         .map(|route| route.as_str().to_owned());
+    let started = Instant::now();
     let response = next.run(request).await;
-    tracing::info!(
-        hub = %caller.hub,
-        on_behalf_of = ?caller.on_behalf_of,
-        %method,
-        route,
-        status = response.status().as_u16(),
-        "served a request from the hub"
-    );
+    macro_rules! served {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                hub = %caller.hub,
+                on_behalf_of = ?caller.on_behalf_of,
+                %method,
+                route,
+                socket,
+                status = response.status().as_u16(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "{SERVED_FROM_HUB}"
+            )
+        };
+    }
+    if socket || !method.is_safe() {
+        served!(Level::INFO);
+    } else {
+        served!(Level::DEBUG);
+    }
     response
 }
 
@@ -625,15 +643,29 @@ async fn served_only(served: bool, service: LinkService, request: Request, next:
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::middleware;
+    use axum::routing::any;
     use caudra_storage::StateDir;
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, SessionName};
+    use futures_lite::future;
+    use http::header::UPGRADE;
+    use http::{Method, StatusCode};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
 
-    use super::SessionNames;
+    use super::{Caller, SERVED_FROM_HUB, SessionNames, audit};
+    use crate::auth::{HubCaller, Principal};
     use crate::sessions::tests::Message;
 
     const MODEL: &str = "anthropic/claude-test";
@@ -642,8 +674,58 @@ mod tests {
     const SECOND_TITLE: &str = "Ship the release";
     const RENAMED: &str = "Ship the release notes";
     const PROMPT: &str = "why does the test fail";
+    const AUDITED_ROUTE: &str = "/audited";
+    const HUB: &str = "hub-a";
+    const WEBSOCKET: &str = "websocket";
 
     type StoredSession = Session<Message, Value, Value>;
+
+    /// What a hub opens or may change shows in the node's log by default,
+    /// and what it only reads shows below that.
+    #[test_case(Method::GET, false, Level::DEBUG ; "read")]
+    #[test_case(Method::POST, false, Level::INFO ; "change")]
+    #[test_case(Method::GET, true, Level::INFO ; "socket_opening")]
+    fn the_audit_logs_what_a_hub_changes_above_what_it_reads(
+        method: Method,
+        socket: bool,
+        expected: Level,
+    ) {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+        let audited = TowerToHyperService::new(
+            Router::new()
+                .route(AUDITED_ROUTE, any(|| async { StatusCode::NO_CONTENT }))
+                .route_layer(middleware::from_fn(audit)),
+        );
+        let mut request = Request::builder().method(method).uri(AUDITED_ROUTE);
+        if socket {
+            request = request.header(UPGRADE, WEBSOCKET);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(Caller {
+            principal: Some(Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: None,
+            })),
+            same_origin: false,
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            future::block_on(audited.call(request)).unwrap();
+        });
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(SERVED_FROM_HUB))
+            .unwrap();
+        assert!(line.contains(expected.as_str()), "{line}");
+        assert!(line.contains(&format!("socket={socket}")), "{line}");
+    }
 
     /// A store held open as a running node holds it, so the names are read
     /// on a kept connection.
