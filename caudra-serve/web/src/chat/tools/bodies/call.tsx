@@ -31,7 +31,7 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
     <CallDecisionContext value={item}>
       {command && (
         <Streaming value={drafting}>
-          <CodeBlock text={command} language={COMMAND_LANGUAGE} />
+          <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />
         </Streaming>
       )}
       <LiveWindow id={item.key} live={tier === "window"} empty={shown === null && call.content.length === 0}>

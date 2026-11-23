@@ -1,0 +1,14 @@
+/* Line numbers come from a counter rather than the text, so a selection or a copy never holds them. A wrapped line
+ * hangs beside its number. */
+.code-numbered > [data-copy-line] {
+  display: grid;
+  grid-template-columns: var(--code-gutter) minmax(0, 1fr);
+  column-gap: 0.75rem;
+}
+.code-numbered > [data-copy-line]::before {
+  counter-increment: code-line;
+  content: counter(code-line);
+  text-align: right;
+  color: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
+  user-select: none;
+}
