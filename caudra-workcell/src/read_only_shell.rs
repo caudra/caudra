@@ -10,16 +10,16 @@
 use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
-    PermissionResourceAccess, PermissionResourceKind, executables::versioned_interpreter,
-    filesystem_permission_resource, physical_boundary_check, sed_only_prints,
+    ReadRoots, ShellOpacity, executables::versioned_interpreter, sed_only_prints,
 };
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
     ShellCommandScope, ShellWord,
-    bash::{BashCwdSet, VariableEffect, variable_effect},
+    bash::{BashCwdSet, VariableEffect, logical_path, variable_effect},
 };
 
+use crate::pattern_analysis::{CommandFacts, ShellFacts};
 use crate::shell_glob::expand_glob;
 
 const VERSION_FLAG: &str = "--version";
@@ -64,17 +64,34 @@ const TYPE_FLAGS: &str = "afptP";
 const GIT: &str = "git";
 const GIT_READ_SUBCOMMANDS: &[&str] = &[
     "blame",
+    "check-ignore",
+    "check-ref-format",
     "describe",
     "diff",
+    "for-each-ref",
     "log",
     "ls-files",
     "ls-tree",
+    "merge-base",
+    "name-rev",
     "rev-list",
     "rev-parse",
     "shortlog",
     "show",
+    "show-ref",
     "status",
 ];
+/// `git grep` takes too many flags to list, and only these run anything:
+/// `-O` opens a pager on the matches, and `--textconv` runs the conversion
+/// drivers the repository configures.
+const GIT_GREP_DENIED_FLAGS: &[&str] = &["-O", "--open-files-in-pager", "--textconv"];
+const GIT_WORKTREE_LIST_FLAGS: &[&str] = &["--porcelain", "-v", "--verbose", "-z"];
+/// `cat-file` reads objects through these alone. `--textconv`, `--filters`, and
+/// the batch modes are absent.
+const GIT_CAT_FILE_FLAGS: &[&str] = &["-p", "-t", "-s", "-e"];
+/// Short flags whose value travels glued to them, as in `-U5`, `-M50%`, and
+/// `-Sneedle`.
+const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -127,10 +144,63 @@ const GIT_READ_FLAGS: &[&str] = &[
     "--follow",
     "--shortstat",
     "--no-patch",
+    "--word-diff",
+    "--find-renames",
+    "--find-copies",
+    "--ancestry-path",
+    "--topo-order",
+    "--date-order",
+    "--untracked-files",
+    "--ignored",
+    "--branch",
+    "--others",
+    "--modified",
+    "--deleted",
+    "--exclude-standard",
+    "--ignore-case",
+    "--regexp-ignore-case",
+    "--extended-regexp",
+    "--fixed-strings",
+    "--perl-regexp",
+    "--all-match",
+    "--invert-grep",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-blank-lines",
+    "--is-ancestor",
+    "--fork-point",
+    "--octopus",
+    "--independent",
+    "--hash",
+    "--dereference",
+    "--always",
+    "--name-only",
+    "--no-index",
+    "--stdin",
+    "--normalize",
+    "--allow-onelevel",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
     "-p",
     "-s",
+    "-sb",
+    "-b",
+    "-w",
+    "-i",
+    "-E",
+    "-F",
+    "-P",
+    "-c",
+    "-d",
+    "-m",
+    "-o",
     "-u",
     "-uno",
+    "-uall",
+    "-unormal",
     "-z",
     "-r",
     "-t",
@@ -151,6 +221,22 @@ const GIT_READ_VALUE_FLAGS: &[&str] = &[
     "--committer=",
     "--grep=",
     "--skip=",
+    "--unified=",
+    "--find-renames=",
+    "--find-copies=",
+    "--stat=",
+    "--short=",
+    "--word-diff=",
+    "--diff-filter=",
+    "--untracked-files=",
+    "--ignored=",
+    "--sort=",
+    "--count=",
+    "--exclude=",
+    "--contains=",
+    "--merged=",
+    "--no-merged=",
+    "--points-at=",
 ];
 const GIT_FORMAT_FLAGS: &[&str] = &["--format=", "--pretty="];
 /// `%G?`, `%GS`, and the rest of the signature placeholders verify a signature,
@@ -174,51 +260,129 @@ const GREP: &str = "grep";
 /// read-only agent may run. `--file` and `--exclude-from` read a path nobody
 /// reviewed, and `-R` follows every symlink it meets rather than only the ones
 /// named on the command line, which no textual check can see. All three are
-/// absent below rather than denied.
-const GREP_READ_FLAGS: &[&str] = &[
-    "--after-context",
-    "--basic-regexp",
-    "--before-context",
-    "--binary",
-    "--binary-files",
-    "--byte-offset",
-    "--color",
-    "--colour",
-    "--context",
-    "--count",
-    "--exclude",
-    "--exclude-dir",
-    "--extended-regexp",
-    "--files-with-matches",
-    "--files-without-match",
-    "--fixed-strings",
-    "--group-separator",
-    "--ignore-case",
-    "--include",
-    "--initial-tab",
-    "--invert-match",
-    "--label",
-    "--line-buffered",
-    "--line-number",
-    "--line-regexp",
-    "--max-count",
-    "--no-filename",
-    "--no-group-separator",
-    "--no-ignore-case",
-    "--no-messages",
-    "--null",
-    "--null-data",
-    "--only-matching",
-    "--perl-regexp",
-    "--quiet",
-    "--recursive",
-    "--regexp",
-    "--silent",
-    "--text",
-    "--with-filename",
-    "--word-regexp",
-];
-const GREP_READ_SHORT_FLAGS: &str = "ABCEFGHIPTUabcehilmnoqrsvwxyzZ";
+/// absent below rather than denied. A digit is a switch: `-5` is `-C 5`.
+const GREP_OPTIONS: Options = Options::switches(
+    "EFGHIPTUZabchilnoqrsvwxyz0123456789",
+    &[
+        "--basic-regexp",
+        "--binary",
+        "--byte-offset",
+        "--color",
+        "--colour",
+        "--count",
+        "--extended-regexp",
+        "--files-with-matches",
+        "--files-without-match",
+        "--fixed-strings",
+        "--ignore-case",
+        "--initial-tab",
+        "--invert-match",
+        "--line-buffered",
+        "--line-number",
+        "--line-regexp",
+        "--no-filename",
+        "--no-group-separator",
+        "--no-ignore-case",
+        "--no-messages",
+        "--null",
+        "--null-data",
+        "--only-matching",
+        "--perl-regexp",
+        "--quiet",
+        "--recursive",
+        "--silent",
+        "--text",
+        "--with-filename",
+        "--word-regexp",
+    ],
+)
+.valued(
+    "ABCem",
+    &[
+        "--after-context",
+        "--before-context",
+        "--binary-files",
+        "--context",
+        "--exclude",
+        "--exclude-dir",
+        "--group-separator",
+        "--include",
+        "--label",
+        "--max-count",
+        "--regexp",
+    ],
+);
+/// Only what finds the search pattern among ripgrep's words: its flags are
+/// judged by `RG_DENIED_FLAGS`. A flag missing here leaves the pattern
+/// unplaced, and then every word is confined like a path. A flag listed as
+/// taking a value that does not would make a path the pattern, so only the
+/// certain ones are, and `-f` is not: its value is a file to read.
+const RG_OPTIONS: Options = Options::switches(
+    "0FHINPSUVabcilnopqsuvwx.",
+    &[
+        "--case-sensitive",
+        "--column",
+        "--count",
+        "--count-matches",
+        "--files-with-matches",
+        "--files-without-match",
+        "--fixed-strings",
+        "--glob-case-insensitive",
+        "--heading",
+        "--hidden",
+        "--ignore-case",
+        "--invert-match",
+        "--json",
+        "--line-number",
+        "--multiline",
+        "--no-filename",
+        "--no-heading",
+        "--no-ignore",
+        "--no-ignore-vcs",
+        "--no-line-number",
+        "--null",
+        "--only-matching",
+        "--pcre2",
+        "--pretty",
+        "--quiet",
+        "--smart-case",
+        "--stats",
+        "--text",
+        "--trim",
+        "--unrestricted",
+        "--vimgrep",
+        "--with-filename",
+        "--word-regexp",
+    ],
+)
+.valued(
+    "ABCEMTdegjmrt",
+    &[
+        "--after-context",
+        "--before-context",
+        "--color",
+        "--colors",
+        "--context",
+        "--encoding",
+        "--engine",
+        "--glob",
+        "--iglob",
+        "--max-columns",
+        "--max-count",
+        "--max-depth",
+        "--max-filesize",
+        "--regexp",
+        "--replace",
+        "--sort",
+        "--sortr",
+        "--threads",
+        "--type",
+        "--type-not",
+    ],
+);
+/// Flags that give grep or ripgrep its patterns some other way, or none at
+/// all, so that its first operand is a path.
+const PATTERN_SOURCES: &[&str] = &["-e", "-f", "--regexp", "--file", "--files", "--type-list"];
 const FIND: &str = "find";
 const FIND_DENIED_FLAGS: &[&str] = &[
     "-delete",
@@ -235,25 +399,54 @@ const FIND_DENIED_FLAGS: &[&str] = &[
     "-files0-from",
 ];
 const SORT: &str = "sort";
-const SORT_READ_FLAGS: &[&str] = &[
-    "--unique",
-    "--reverse",
-    "--numeric-sort",
-    "--human-numeric-sort",
-    "--general-numeric-sort",
-    "--ignore-case",
-    "--ignore-leading-blanks",
-    "--dictionary-order",
-    "--ignore-nonprinting",
-    "--month-sort",
-    "--stable",
-    "--version-sort",
-    "--check",
-    "--zero-terminated",
-];
-const SORT_READ_SHORT_FLAGS: &str = "urnhgfbdiMsVcCz";
+/// `-o`, `-T`, and `--compress-program` write or run something, and
+/// `--files0-from` and `--random-source` read a path nobody reviewed, so all
+/// are absent.
+const SORT_OPTIONS: Options = Options::switches(
+    "urnhgfbdiMsVcCz",
+    &[
+        "--unique",
+        "--reverse",
+        "--numeric-sort",
+        "--human-numeric-sort",
+        "--general-numeric-sort",
+        "--ignore-case",
+        "--ignore-leading-blanks",
+        "--dictionary-order",
+        "--ignore-nonprinting",
+        "--month-sort",
+        "--stable",
+        "--version-sort",
+        "--check",
+        "--zero-terminated",
+    ],
+)
+.valued("kt", &["--key", "--field-separator"]);
 const SED: &str = "sed";
+const ECHO: &str = "echo";
+const PRINTF: &str = "printf";
+const TR: &str = "tr";
+const UNIQ: &str = "uniq";
 const END_OF_FLAGS: &str = "--";
+pub(crate) const REFUSAL_LEAD: &str = "This line does more than read.";
+const FILE_TOOLS: &str = "Read files with file_read, file_grep, or file_glob instead.";
+const CODE_TOOL: &str = "Use the code tool to compute, or file_grep to search.";
+const WEB_TOOL: &str = "Use webfetch to read a URL.";
+const URL_READERS: &[&str] = &["curl", "wget"];
+const AWK: &str = "awk";
+const CONTROL_FLOW_REFUSAL: &str = "It runs loops or conditions. Run each command on its own.";
+const REDIRECT_REFUSAL: &str = "It writes through a redirect or feeds a command text from a \
+     heredoc or here-string. Drop the redirect, or read the file with file_read.";
+const DYNAMIC_REFUSAL: &str =
+    "Part of it is only known when it runs, such as `$(...)` or `$VAR`. Spell out the values.";
+const WRAPPER_REFUSAL: &str =
+    "It runs a command through another program, such as `xargs` or `env`. Run the command itself.";
+const INLINE_SCRIPT_REFUSAL: &str = "It runs inline code through an interpreter.";
+const INDIRECT_REFUSAL: &str = "It runs code through `eval` or `source`.";
+const PRIVILEGE_REFUSAL: &str = "It runs with elevated privileges.";
+const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
+const URL_SCHEME_END: &str = "://";
+const URL_SCHEME_PUNCTUATION: &str = "+.-";
 const CD: &str = "cd";
 const UNSET: &str = "unset";
 const SET: &str = "set";
@@ -267,69 +460,329 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// same is true of `sed`, which is why `sed` is recognized by its script rather
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "basename", "cat", "cd", "df", "dirname", "echo", "head", "ls", "ps", "pwd", "readlink",
-    "realpath", "stat", "tail", "uname", "which",
+    "[", "basename", "cat", "cd", "df", "dirname", ECHO, "head", "ls", "ps", "pwd", "readlink",
+    "realpath", "stat", "tail", "test", "true", "uname", "which",
 ];
 /// Readers that take every operand as a path to read, so a safe glob among
 /// them only names more of the same. `echo` and the name tools print or
-/// resolve what they are given instead.
+/// resolve what they are given instead, and `uniq` writes its second operand.
 const GLOB_READERS: &[&str] = &[
-    "cat", "du", "file", "head", "ls", SORT, "stat", "tail", "tree", "wc",
+    "cat",
+    "cmp",
+    "comm",
+    "cut",
+    "diff",
+    "du",
+    "file",
+    "head",
+    "ls",
+    "md5sum",
+    "nl",
+    "paste",
+    "sha1sum",
+    "sha256sum",
+    SORT,
+    "stat",
+    "tail",
+    "tree",
+    "wc",
 ];
-/// `du` and `wc` write nothing, so the allow-list is about what they read:
 /// `--files0-from` takes its operands from a file nobody reviewed, and the
-/// dereference flags walk out of the project through a symlink. Both are absent
-/// rather than denied, so a new flag has to be added here to be allowed.
-const DU_READ_FLAGS: &[&str] = &[
-    "--all",
-    "--apparent-size",
-    "--block-size",
-    "--bytes",
-    "--count-links",
-    "--exclude",
-    "--human-readable",
-    "--inodes",
-    "--max-depth",
-    "--null",
-    "--one-file-system",
-    "--separate-dirs",
-    "--si",
-    "--summarize",
-    "--threshold",
-    "--time",
-    "--time-style",
-    "--total",
+/// dereference flags walk out of the project through a symlink. Both are
+/// absent rather than denied, so a new flag has to be added here to be allowed.
+const DU_OPTIONS: Options = Options::switches(
+    "0Pabchklmsx",
+    &[
+        "--all",
+        "--apparent-size",
+        "--bytes",
+        "--count-links",
+        "--human-readable",
+        "--inodes",
+        "--null",
+        "--one-file-system",
+        "--separate-dirs",
+        "--si",
+        "--summarize",
+        "--time",
+        "--total",
+    ],
+)
+.valued(
+    "Bdt",
+    &[
+        "--block-size",
+        "--exclude",
+        "--max-depth",
+        "--threshold",
+        "--time-style",
+    ],
+);
+const CHECKSUM_OPTIONS: Options =
+    Options::switches("btz", &["--binary", "--text", "--tag", "--zero"]);
+/// Each reader's flags, read as an allow-list. Checksums are listed without
+/// `--check`, which takes its files from a list nobody reviewed, and `diff`
+/// without `-l`, which pipes through `pr`.
+const READERS: &[(&str, Options)] = &[
+    ("du", DU_OPTIONS),
+    (
+        "wc",
+        Options::switches(
+            "Lclmw",
+            &[
+                "--bytes",
+                "--chars",
+                "--lines",
+                "--max-line-length",
+                "--words",
+            ],
+        )
+        .valued("", &["--total"]),
+    ),
+    (
+        "file",
+        Options::switches(
+            "bhi",
+            &[
+                "--brief",
+                "--mime",
+                "--mime-type",
+                "--mime-encoding",
+                "--no-dereference",
+            ],
+        ),
+    ),
+    (
+        "tree",
+        Options::switches("adfips", &["--dirsfirst", "--noreport"]),
+    ),
+    (SORT, SORT_OPTIONS),
+    (
+        UNIQ,
+        Options::switches(
+            "Dcdiuz",
+            &[
+                "--all-repeated",
+                "--count",
+                "--group",
+                "--ignore-case",
+                "--repeated",
+                "--unique",
+                "--zero-terminated",
+            ],
+        )
+        .valued("fsw", &["--check-chars", "--skip-chars", "--skip-fields"]),
+    ),
+    (
+        "cut",
+        Options::switches(
+            "nsz",
+            &["--complement", "--only-delimited", "--zero-terminated"],
+        )
+        .valued(
+            "bcdf",
+            &[
+                "--bytes",
+                "--characters",
+                "--delimiter",
+                "--fields",
+                "--output-delimiter",
+            ],
+        ),
+    ),
+    (
+        TR,
+        Options::switches(
+            "Ccdst",
+            &[
+                "--complement",
+                "--delete",
+                "--squeeze-repeats",
+                "--truncate-set1",
+            ],
+        ),
+    ),
+    (
+        "cmp",
+        Options::switches(
+            "bls",
+            &["--print-bytes", "--quiet", "--silent", "--verbose"],
+        )
+        .valued("in", &["--bytes", "--ignore-initial"]),
+    ),
+    (
+        "comm",
+        Options::switches(
+            "123z",
+            &[
+                "--check-order",
+                "--nocheck-order",
+                "--total",
+                "--zero-terminated",
+            ],
+        )
+        .valued("", &["--output-delimiter"]),
+    ),
+    (
+        "paste",
+        Options::switches("sz", &["--serial", "--zero-terminated"]).valued("d", &["--delimiters"]),
+    ),
+    (
+        "nl",
+        Options::switches("p", &["--no-renumber"]).valued(
+            "bdfhilnsvw",
+            &[
+                "--body-numbering",
+                "--footer-numbering",
+                "--header-numbering",
+                "--join-blank-lines",
+                "--line-increment",
+                "--number-format",
+                "--number-separator",
+                "--number-width",
+                "--section-delimiter",
+                "--starting-line-number",
+            ],
+        ),
+    ),
+    (
+        "diff",
+        Options::switches(
+            "Nqru",
+            &[
+                "--brief",
+                "--color",
+                "--new-file",
+                "--recursive",
+                "--unified",
+            ],
+        )
+        .valued("U", &[]),
+    ),
+    ("md5sum", CHECKSUM_OPTIONS),
+    ("sha1sum", CHECKSUM_OPTIONS),
+    ("sha256sum", CHECKSUM_OPTIONS),
 ];
-const DU_READ_SHORT_FLAGS: &str = "0BPabcdhklmstx";
-const WC_READ_FLAGS: &[&str] = &[
-    "--bytes",
-    "--chars",
-    "--lines",
-    "--max-line-length",
-    "--total",
-    "--words",
-];
-const WC_READ_SHORT_FLAGS: &str = "Lclmw";
-const FILE_READ_FLAGS: &[&str] = &[
-    "-b",
-    "--brief",
-    "-i",
-    "--mime",
-    "--mime-type",
-    "--mime-encoding",
-    "-h",
-    "--no-dereference",
-];
-const TREE_READ_FLAGS: &[&str] = &[
-    "-a",
-    "-d",
-    "-f",
-    "-i",
-    "-p",
-    "-s",
-    "--dirsfirst",
-    "--noreport",
-];
+/// `uniq` writes its second operand.
+const UNIQ_MAX_OPERANDS: usize = 1;
+
+/// A getopt command line's grammar: one-letter switches, one-letter flags that
+/// take the rest of their cluster or the next word as a value, and long flags
+/// without and with one. A long flag may always carry its value after `=`.
+struct Options {
+    switches: &'static str,
+    valued: &'static str,
+    long: &'static [&'static str],
+    long_valued: &'static [&'static str],
+}
+
+enum Word {
+    Operand,
+    Flag { takes_next: bool },
+    Unknown,
+}
+
+/// What a getopt command line's words are: the operands, and the values flags
+/// took from the word after them.
+struct Parsed {
+    operands: Vec<usize>,
+    values: Vec<usize>,
+}
+
+impl Options {
+    const fn switches(switches: &'static str, long: &'static [&'static str]) -> Self {
+        Self {
+            switches,
+            valued: "",
+            long,
+            long_valued: &[],
+        }
+    }
+
+    const fn valued(self, valued: &'static str, long_valued: &'static [&'static str]) -> Self {
+        Self {
+            valued,
+            long_valued,
+            ..self
+        }
+    }
+
+    fn word(&self, argument: &str) -> Word {
+        let Some(flags) = argument.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            return Word::Operand;
+        };
+        if flags.starts_with('-') {
+            return match argument.split_once('=') {
+                Some((name, _))
+                    if self.long.contains(&name) || self.long_valued.contains(&name) =>
+                {
+                    Word::Flag { takes_next: false }
+                }
+                None if self.long.contains(&argument) => Word::Flag { takes_next: false },
+                None if self.long_valued.contains(&argument) => Word::Flag { takes_next: true },
+                _ => Word::Unknown,
+            };
+        }
+        for (position, letter) in flags.char_indices() {
+            if self.valued.contains(letter) {
+                return Word::Flag {
+                    takes_next: position + letter.len_utf8() == flags.len(),
+                };
+            }
+            if !self.switches.contains(letter) {
+                return Word::Unknown;
+            }
+        }
+        Word::Flag { takes_next: false }
+    }
+
+    /// Whether every flag is one this grammar names. A word a flag takes as
+    /// its value is judged as a word of its own, so one that looks like a flag
+    /// has to be a known one.
+    ///
+    /// Abbreviations are deliberately not resolved: `--cont` costs a prompt
+    /// rather than an allowance, which is the safe direction for an allow-list.
+    fn admits(&self, arguments: &[&str]) -> bool {
+        arguments
+            .iter()
+            .take_while(|argument| **argument != END_OF_FLAGS)
+            .all(|argument| !matches!(self.word(argument), Word::Unknown))
+    }
+
+    /// The operands and taken values, or `None` at a flag this grammar does not
+    /// name, which leaves where the operands start unknown.
+    fn parse(&self, arguments: &[&str]) -> Option<Parsed> {
+        let mut parsed = Parsed {
+            operands: Vec::new(),
+            values: Vec::new(),
+        };
+        let mut index = 0;
+        while let Some(argument) = arguments.get(index) {
+            index += 1;
+            if *argument == END_OF_FLAGS {
+                parsed.operands.extend(index..arguments.len());
+                break;
+            }
+            match self.word(argument) {
+                Word::Operand => parsed.operands.push(index - 1),
+                Word::Flag { takes_next: true } if index < arguments.len() => {
+                    parsed.values.push(index);
+                    index += 1;
+                }
+                Word::Flag { .. } => {}
+                Word::Unknown => return None,
+            }
+        }
+        Some(parsed)
+    }
+}
+
+fn reader_options(executable: &str) -> Option<&'static Options> {
+    READERS
+        .iter()
+        .find(|(reader, _)| *reader == executable)
+        .map(|(_, options)| options)
+}
 
 /// Reports whether every command in an analyzed line only observes.
 ///
@@ -386,21 +839,20 @@ pub(crate) fn shell_read_only_verdict(
         executable if version_probe(executable, &arguments) => true,
         GIT => git_is_read_only(&arguments),
         RG => !denies(&arguments, RG_DENIED_FLAGS) && no_attached_pattern_file(&arguments),
-        GREP => {
-            only_read_flags(&arguments, GREP_READ_FLAGS, GREP_READ_SHORT_FLAGS)
-                && no_attached_pattern_file(&arguments)
+        GREP => GREP_OPTIONS.admits(&arguments),
+        executable if let Some(options) = reader_options(executable) => {
+            options.admits(&arguments)
+                && (executable != UNIQ
+                    || options
+                        .parse(&arguments)
+                        .is_some_and(|parsed| parsed.operands.len() <= UNIQ_MAX_OPERANDS))
         }
         FIND => !denies(&arguments, FIND_DENIED_FLAGS),
-        SORT => only_read_flags(&arguments, SORT_READ_FLAGS, SORT_READ_SHORT_FLAGS),
         SED => sed_only_prints(&arguments),
         "date" => arguments.iter().all(|argument| {
             matches!(*argument, "-u" | "--utc" | "--universal") || argument.starts_with('+')
         }),
-        "file" => only_read_flags(&arguments, FILE_READ_FLAGS, ""),
-        "tree" => only_read_flags(&arguments, TREE_READ_FLAGS, ""),
-        "du" => only_read_flags(&arguments, DU_READ_FLAGS, DU_READ_SHORT_FLAGS),
-        "wc" => only_read_flags(&arguments, WC_READ_FLAGS, WC_READ_SHORT_FLAGS),
-        "printf" => arguments
+        PRINTF => arguments
             .first()
             .is_some_and(|format| !format.starts_with('-') || *format == "--"),
         executable @ (LOOKUP_COMMAND | LOOKUP_TYPE) => name_lookup(executable, &arguments),
@@ -412,6 +864,64 @@ pub(crate) fn shell_read_only_verdict(
         Ok(())
     } else {
         Err(NotReadOnly::UnsupportedInvocation)
+    }
+}
+
+/// Why a line is not a read, as a read-only agent is told when its call is
+/// refused, or `None` when it is one.
+pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
+    let reason = match facts.read_opacity {
+        Some(cause) => opacity_refusal(cause),
+        None => facts.commands.iter().find_map(command_refusal)?,
+    };
+    Some(format!("{REFUSAL_LEAD} {reason}"))
+}
+
+fn opacity_refusal(cause: ShellOpacity) -> String {
+    match cause {
+        ShellOpacity::ControlFlow => CONTROL_FLOW_REFUSAL.into(),
+        ShellOpacity::Redirect => REDIRECT_REFUSAL.into(),
+        ShellOpacity::Dynamic => DYNAMIC_REFUSAL.into(),
+        ShellOpacity::Wrapper => WRAPPER_REFUSAL.into(),
+        ShellOpacity::InlineScript { .. } => format!("{INLINE_SCRIPT_REFUSAL} {CODE_TOOL}"),
+        ShellOpacity::Indirect => INDIRECT_REFUSAL.into(),
+        ShellOpacity::Privilege => PRIVILEGE_REFUSAL.into(),
+        ShellOpacity::Unparsed => UNPARSED_REFUSAL.into(),
+    }
+}
+
+fn command_refusal(command: &CommandFacts) -> Option<String> {
+    let source = &command.scope.source;
+    let executable = command.scope.executable.as_str();
+    Some(
+        match shell_read_only_verdict(&command.scope, &command.globs).err()? {
+            NotReadOnly::UnknownCommand => format!(
+                "Caudra doesn't know whether `{executable}` only reads. {}",
+                pointer(executable)
+            ),
+            NotReadOnly::UnsupportedInvocation => format!(
+                "Caudra doesn't know whether `{source}` only reads. One of its subcommands or \
+                 flags isn't on the read-only list. {FILE_TOOLS}"
+            ),
+            NotReadOnly::UndecodableWord => {
+                format!("`{source}` has a word that is only known when it runs. Spell it out.")
+            }
+            NotReadOnly::SourceMismatch => format!(
+                "`{source}` names its program by a path or in quotes. Use the bare name, \
+                 `{executable}`."
+            ),
+        },
+    )
+}
+
+/// The tool that does what an unknown command was likely reached for.
+fn pointer(executable: &str) -> &'static str {
+    if URL_READERS.contains(&executable) {
+        WEB_TOOL
+    } else if executable == AWK || versioned_interpreter(executable).is_some() {
+        CODE_TOOL
+    } else {
+        FILE_TOOLS
     }
 }
 
@@ -478,14 +988,29 @@ pub(crate) fn name_lookup(executable: &str, arguments: &[&str]) -> bool {
             .all(|name| !name.is_empty() && !name.starts_with('-'))
 }
 
-fn git_is_read_only(mut arguments: &[&str]) -> bool {
-    while let [
-        "--no-pager" | "--literal-pathspecs" | "--no-optional-locks",
-        rest @ ..,
-    ] = arguments
-    {
-        arguments = rest;
+/// Splits git's global options from its subcommand and what follows, and
+/// returns the directories its `-C` options move it to, in order.
+fn git_globals<'a, 'b>(mut arguments: &'b [&'a str]) -> (Vec<&'a str>, &'b [&'a str]) {
+    let mut directories = Vec::new();
+    loop {
+        match arguments {
+            [
+                "--no-pager" | "-P" | "--literal-pathspecs" | "--no-optional-locks",
+                rest @ ..,
+            ] => {
+                arguments = rest;
+            }
+            ["-C", directory, rest @ ..] => {
+                directories.push(*directory);
+                arguments = rest;
+            }
+            _ => return (directories, arguments),
+        }
     }
+}
+
+fn git_is_read_only(arguments: &[&str]) -> bool {
+    let (_, arguments) = git_globals(arguments);
     let Some((&subcommand, arguments)) = arguments.split_first() else {
         return false;
     };
@@ -507,6 +1032,21 @@ fn git_is_read_only(mut arguments: &[&str]) -> bool {
             ["show", rest @ ..] => git_read_arguments(rest),
             _ => false,
         },
+        "stash" => match arguments {
+            ["list" | "show", rest @ ..] => git_read_arguments(rest),
+            _ => false,
+        },
+        "worktree" => match arguments {
+            ["list", rest @ ..] => rest
+                .iter()
+                .all(|argument| GIT_WORKTREE_LIST_FLAGS.contains(argument)),
+            _ => false,
+        },
+        "grep" => !denies(arguments, GIT_GREP_DENIED_FLAGS),
+        "cat-file" => match arguments {
+            [mode, _object] => GIT_CAT_FILE_FLAGS.contains(mode) || !mode.starts_with('-'),
+            _ => false,
+        },
         subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(arguments),
     }
 }
@@ -524,6 +1064,11 @@ fn git_read_arguments(arguments: &[&str]) -> bool {
         } else if argument.starts_with('-')
             && !GIT_READ_FLAGS.contains(&argument)
             && !git_read_value_flag(argument)
+            && !GIT_GLUED_FLAGS.iter().any(|flag| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|value| !value.is_empty())
+            })
             && !argument.strip_prefix('-').is_some_and(decimal)
             && !argument.strip_prefix("--max-count=").is_some_and(decimal)
         {
@@ -545,44 +1090,22 @@ pub(crate) fn decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Reads a flag list as an allow-list, the inverse of `denies`. A long flag may
-/// carry its value attached, and a one-letter flag may travel inside a cluster,
-/// so `--context=3` and `-in` are recognized without listing every spelling.
-///
-/// Abbreviations are deliberately not resolved: `--cont` costs a prompt rather
-/// than an allowance, which is the safe direction for an allow-list and the
-/// unsafe one for a deny-list. Everything past `--` is an operand by
-/// definition, and operands are the confinement check's question, not this one's.
-fn only_read_flags(arguments: &[&str], long: &[&str], short: &str) -> bool {
-    arguments
-        .iter()
-        .take_while(|argument| **argument != END_OF_FLAGS)
-        .all(|argument| {
-            let Some(rest) = argument.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
-                return true;
-            };
-            if long.contains(argument)
-                || argument
-                    .split_once('=')
-                    .is_some_and(|(name, _)| long.contains(&name))
-            {
-                return true;
-            }
-            !rest.starts_with('-') && rest.chars().all(|flag| short.contains(flag))
-        })
-}
-
 fn no_attached_pattern_file(arguments: &[&str]) -> bool {
     arguments
         .iter()
         .all(|argument| *argument == "-f" || !hides_in_cluster(argument, "-f"))
 }
 
+/// Whether a command only reads, and only where reading needs no approval:
+/// every directory it may run in, every operand, and every file `reads`
+/// redirects into it resolves inside one of `roots`. Git runs only in the
+/// repository's own checkouts, whose config is the project's.
 pub(crate) fn confined_read(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
+    reads: &[&str],
     incoming: &BashCwdSet,
-    project: &Path,
+    roots: &ReadRoots,
 ) -> bool {
     let BashCwdSet::Known(directories) = incoming else {
         return false;
@@ -590,19 +1113,22 @@ pub(crate) fn confined_read(
     !directories.is_empty()
         && scope_is_read_only(scope, globs)
         && directories.iter().all(|directory| {
-            directory.starts_with(project)
-                && resolves_inside("", directory, project)
+            roots.admits(directory)
+                && reads
+                    .iter()
+                    .all(|path| path_stays_in_roots(path, directory, roots))
                 && match scope.executable.as_str() {
-                    CD => cd_target(scope, directory, project).is_some(),
+                    CD => cd_target(scope, directory, roots).is_some(),
                     UNSET | SET => true,
-                    _ => scope_stays_in_project(scope, globs, directory, project),
+                    GIT => git_stays_in_checkouts(scope, globs, directory, roots),
+                    _ => scope_stays_in_roots(scope, globs, directory, roots),
                 }
         })
 }
 
 /// Where a `cd` leaves the shell, or `None` when the command does not say, or
-/// says somewhere outside the project.
-fn cd_target(scope: &ShellCommandScope, current: &Path, project: &Path) -> Option<PathBuf> {
+/// says somewhere reading would need approval.
+fn cd_target(scope: &ShellCommandScope, current: &Path, roots: &ReadRoots) -> Option<PathBuf> {
     if !scope_is_read_only(scope, &[]) {
         return None;
     }
@@ -612,51 +1138,159 @@ fn cd_target(scope: &ShellCommandScope, current: &Path, project: &Path) -> Optio
         [target] | ["--", target] => *target,
         _ => return None,
     };
-    if target.starts_with('-') || !stays_inside(target) {
+    if target.starts_with(['-', '~']) {
         return None;
     }
-    let moved = current.join(target);
-    resolves_inside(target, current, project).then_some(moved)
+    let moved = logical_path(current, target);
+    roots.admits(&moved).then_some(moved)
 }
 
-fn scope_stays_in_project(
+/// Git reads where its `-C` options move it, each taken like a `cd`, and only
+/// in the repository's own checkouts, whose config is the project's.
+fn git_stays_in_checkouts(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
     workdir: &Path,
-    project: &Path,
+    roots: &ReadRoots,
+) -> bool {
+    let Some(arguments) = reviewed_arguments(scope, globs) else {
+        return false;
+    };
+    let (directories, rest) = git_globals(&arguments);
+    let mut directory = workdir.to_path_buf();
+    for moved in directories {
+        if moved.starts_with('~') {
+            return false;
+        }
+        directory = logical_path(&directory, moved);
+    }
+    roots.admits_git(&directory)
+        && arguments_stay_in_roots(
+            &arguments,
+            globs,
+            arguments.len() - rest.len(),
+            &[],
+            &directory,
+            roots,
+        )
+}
+
+fn scope_stays_in_roots(
+    scope: &ShellCommandScope,
+    globs: &[Option<&str>],
+    workdir: &Path,
+    roots: &ReadRoots,
 ) -> bool {
     reviewed_arguments(scope, globs).is_some_and(|arguments| {
-        arguments.iter().enumerate().all(|(index, argument)| {
+        let text = text_arguments(&scope.executable, &arguments);
+        arguments_stay_in_roots(&arguments, globs, 0, &text, workdir, roots)
+    })
+}
+
+/// Whether every argument from `first` on, but the `text` ones, stays inside
+/// the roots.
+fn arguments_stay_in_roots(
+    arguments: &[&str],
+    globs: &[Option<&str>],
+    first: usize,
+    text: &[usize],
+    workdir: &Path,
+    roots: &ReadRoots,
+) -> bool {
+    arguments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter(|(index, _)| !text.contains(index))
+        .all(|(index, argument)| {
             if glob_at(globs, index).is_some() {
-                glob_stays_in_project(argument, workdir, project)
+                glob_stays_in_roots(argument, workdir, roots)
             } else {
-                argument_stays_in_project(argument, workdir, project)
+                argument_stays_in_roots(argument, workdir, roots)
             }
         })
-    })
+}
+
+/// The arguments a command takes as text rather than as paths: what `echo`,
+/// `printf`, and `tr` print or translate, the pattern grep or ripgrep looks
+/// for, and a value a flag takes from the next word. A value that names a file
+/// is never among them, because no grammar here lists a flag taking one. A `sed`
+/// script needs no place here: the only ones admitted are line numbers.
+fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
+    match executable {
+        ECHO | PRINTF | TR => (0..arguments.len()).collect(),
+        GREP => search_text(arguments, &GREP_OPTIONS),
+        RG => search_text(arguments, &RG_OPTIONS),
+        executable => reader_options(executable)
+            .and_then(|options| options.parse(arguments))
+            .map(|parsed| parsed.values)
+            .unwrap_or_default(),
+    }
+}
+
+/// The values a search's flags take, and its first operand when nothing else
+/// gives it a pattern, because then that operand is the pattern.
+fn search_text(arguments: &[&str], options: &Options) -> Vec<usize> {
+    let Some(mut parsed) = options.parse(arguments) else {
+        return Vec::new();
+    };
+    if !denies(arguments, PATTERN_SOURCES)
+        && let Some(&pattern) = parsed.operands.first()
+    {
+        parsed.values.push(pattern);
+    }
+    parsed.values
 }
 
 /// Bash passes what a glob matches, or the pattern itself when nothing does,
 /// so each of those has to stay inside. An expansion past its bounds is not
 /// confined.
-fn glob_stays_in_project(pattern: &str, workdir: &Path, project: &Path) -> bool {
+fn glob_stays_in_roots(pattern: &str, workdir: &Path, roots: &ReadRoots) -> bool {
     expand_glob(pattern, workdir).is_some_and(|matches| {
         if matches.is_empty() {
-            resolves_inside(pattern, workdir, project)
+            roots.admits(&workdir.join(pattern))
         } else {
-            matches
-                .iter()
-                .all(|path| resolves_inside(path, workdir, project))
+            matches.iter().all(|path| roots.admits(&workdir.join(path)))
         }
     })
 }
 
-fn argument_stays_in_project(argument: &str, workdir: &Path, project: &Path) -> bool {
+/// Text cannot see through a symlink, and a root can contain one pointing
+/// anywhere, so an operand is resolved and bounded by the same symlink-aware
+/// check the file tools use.
+///
+/// Most words are not paths at all, and they need no special case: the rules
+/// above have already excluded every form that escapes, so a flag or a pattern
+/// joins the workdir and canonicalizes to its own lexical form, which is inside.
+/// Only a link can leave, and only resolving finds it.
+fn argument_stays_in_roots(argument: &str, workdir: &Path, roots: &ReadRoots) -> bool {
     // A flag carrying an attached value hides a second operand, and
-    // `--file=/etc/passwd` reads it just as surely as a bare path would.
-    argument
-        .split(['=', ':'])
-        .all(|part| stays_inside(part) && resolves_inside(part, workdir, project))
+    // `--file=/etc/passwd` reads it just as surely as a bare path would. A
+    // revision can carry a path after `:`, but a URL's `//` is not a root: as
+    // a path, `https://host/x` lies under a directory named `https:`.
+    argument.split('=').all(|value| {
+        if url_shaped(value) {
+            path_stays_in_roots(value, workdir, roots)
+        } else {
+            value
+                .split(':')
+                .all(|part| path_stays_in_roots(part, workdir, roots))
+        }
+    })
+}
+
+fn path_stays_in_roots(path: &str, workdir: &Path, roots: &ReadRoots) -> bool {
+    stays_inside(path, workdir) && roots.admits(&workdir.join(path))
+}
+
+/// Whether a word starts with a URL scheme and `://`.
+fn url_shaped(word: &str) -> bool {
+    word.split_once(URL_SCHEME_END).is_some_and(|(scheme, _)| {
+        scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme.chars().all(|letter| {
+                letter.is_ascii_alphanumeric() || URL_SCHEME_PUNCTUATION.contains(letter)
+            })
+    })
 }
 
 /// The words the shell will pass, or `None` when any of them is not knowable
@@ -689,41 +1323,27 @@ fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
     globs.get(index).copied().flatten()
 }
 
-/// Text cannot see through a symlink, and a project can contain one pointing
-/// anywhere, so an operand is resolved and bounded by the same symlink-aware
-/// check the file tools use.
-///
-/// Most words are not paths at all, and they need no special case: the rules
-/// above have already excluded every form that escapes, so a flag or a pattern
-/// joins the workdir and canonicalizes to its own lexical form, which is inside.
-/// Only a link can leave, and only resolving finds it.
-fn resolves_inside(operand: impl AsRef<Path>, workdir: &Path, project: &Path) -> bool {
-    let path = workdir.join(operand);
-    physical_boundary_check(project, &path) == Some(true)
-        && !filesystem_permission_resource(
-            PermissionResourceKind::File,
-            &path,
-            PermissionResourceAccess::Read,
-            project,
-        )
-        .requires_prompt
-}
-
 /// The two forms resolution cannot be trusted to judge.
 ///
 /// `join` treats `~` as an ordinary component, so `~/.ssh/id_rsa` would resolve
 /// to a file inside the project that happens not to exist and pass. A `..`
 /// climbing out of a path that does not exist has nothing to canonicalize
-/// against, so it has to be read off the text.
+/// against, so it is only judged where what it climbs out of exists.
 ///
 /// An absolute path has neither problem and is left to resolution: `join`
 /// replaces the base with it, and a path inside the project is inside the
 /// project however it was spelled.
-fn stays_inside(operand: &str) -> bool {
+fn stays_inside(operand: &str, workdir: &Path) -> bool {
+    let components: Vec<Component> = Path::new(operand).components().collect();
     !operand.starts_with('~')
-        && !Path::new(operand)
-            .components()
-            .any(|component| component == Component::ParentDir)
+        && components
+            .iter()
+            .rposition(|component| *component == Component::ParentDir)
+            .is_none_or(|last| {
+                workdir
+                    .join(components[..=last].iter().collect::<PathBuf>())
+                    .exists()
+            })
 }
 
 fn denies(arguments: &[&str], denied: &[&str]) -> bool {
@@ -758,22 +1378,27 @@ fn hides_in_cluster(argument: &str, flag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        FIND, GIT, NotReadOnly, RG, SED, confined_read, is_read_only, scope_is_read_only,
-        shell_read_only_verdict,
+        CODE_TOOL, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly, REDIRECT_REFUSAL,
+        REFUSAL_LEAD, RG, ReadRoots, SED, WEB_TOOL, WRAPPER_REFUSAL, confined_read, is_read_only,
+        refusal, scope_is_read_only, shell_read_only_verdict,
     };
     use crate::pattern_analysis::shell_facts;
     use test_case::test_case;
-    use workcell::shell::bash::{BashContextAssumptions, parse_bash};
+    use workcell::shell::bash::{
+        BashCommandContexts, BashContextAssumptions, BashProgram, parse_bash,
+    };
     use workcell::shell::{ShellCommandAnalysis, ShellCommandScope, ShellWord};
 
     const PROJECT: &str = "/home/dev/project";
     const DENIAL_IS_LOAD_BEARING: &str = "a denied flag must keep disqualifying its command";
     const COMMAND_SEPARATOR: &str = " && ";
+    const NOTES: &str = "notes.md";
 
-    #[test_case("git diff HEAD~1", Err(NotReadOnly::UndecodableWord); "unquoted_revision")]
+    #[test_case("git diff HEAD~1", Ok(()); "unquoted_revision")]
+    #[test_case("cat ~dev/notes.md", Err(NotReadOnly::UndecodableWord); "another_accounts_home")]
     #[test_case("git diff 'HEAD~1'", Ok(()); "single_quoted_revision")]
     #[test_case("git diff \"HEAD~1\"", Ok(()); "double_quoted_revision")]
     #[test_case("find . -name *.rs", Err(NotReadOnly::UndecodableWord); "unquoted_glob")]
@@ -784,7 +1409,7 @@ mod tests {
     #[test_case("/bin/cat $HOME", Err(NotReadOnly::SourceMismatch); "source_mismatch_precedes_decoding")]
     #[test_case("/bin/cat notes.md", Err(NotReadOnly::SourceMismatch); "qualified_executable")]
     #[test_case("'cat' notes.md", Err(NotReadOnly::SourceMismatch); "quoted_executable")]
-    #[test_case("diff a b", Err(NotReadOnly::UnknownCommand); "unknown_reader")]
+    #[test_case("od a b", Err(NotReadOnly::UnknownCommand); "unknown_reader")]
     #[test_case("touch notes.md", Err(NotReadOnly::UnknownCommand); "unknown_writer")]
     #[test_case("env git status", Err(NotReadOnly::UnknownCommand); "environment_wrapper")]
     #[test_case("command git status", Err(NotReadOnly::UnsupportedInvocation); "command_wrapper")]
@@ -820,6 +1445,29 @@ mod tests {
     #[test_case("find src/* -name x", Err(NotReadOnly::UndecodableWord); "a_glob_for_a_reader_with_an_expression")]
     fn parsed_scope_verdicts(command: &str, expected: Result<(), NotReadOnly>) {
         assert_eq!(parsed_verdict(command), expected);
+    }
+
+    #[test_case("touch notes.md", Some(FILE_TOOLS); "an_unknown_command")]
+    #[test_case("curl https://example.com", Some(WEB_TOOL); "a_url_reader")]
+    #[test_case("awk '{print $1}' notes.md", Some(CODE_TOOL); "awk")]
+    #[test_case("python3 -c 'print(1)'", Some(CODE_TOOL); "inline_python")]
+    #[test_case("git push origin main", Some(FILE_TOOLS); "a_writing_subcommand")]
+    #[test_case("git status > status.txt", Some(REDIRECT_REFUSAL); "an_output_redirect")]
+    #[test_case("cat $(ls)", Some(DYNAMIC_REFUSAL); "a_command_substitution")]
+    #[test_case("ls | xargs cat", Some(WRAPPER_REFUSAL); "xargs")]
+    #[test_case("cat notes.md && git log", None; "a_read")]
+    fn a_refusal_says_why(command: &str, reason: Option<&str>) {
+        let program = parse_bash(command).unwrap();
+        let contexts = assumed_contexts(&program, Path::new(PROJECT));
+        let refusal = refusal(&shell_facts(&program, &contexts));
+        match reason {
+            Some(reason) => {
+                let refusal = refusal.expect("a refusal");
+                assert!(refusal.starts_with(REFUSAL_LEAD), "{refusal}");
+                assert!(refusal.contains(reason), "{refusal}");
+            }
+            None => assert_eq!(refusal, None),
+        }
     }
 
     fn parsed_verdict(command: &str) -> Result<(), NotReadOnly> {
@@ -909,6 +1557,14 @@ mod tests {
         workdir: &Path,
         project: &Path,
     ) -> Vec<bool> {
+        confined_reads_in(analysis, workdir, &ReadRoots::project(project))
+    }
+
+    fn confined_reads_in(
+        analysis: &ShellCommandAnalysis,
+        workdir: &Path,
+        roots: &ReadRoots,
+    ) -> Vec<bool> {
         let source = analysis
             .scopes
             .iter()
@@ -916,7 +1572,24 @@ mod tests {
             .collect::<Vec<_>>()
             .join(COMMAND_SEPARATOR);
         let program = parse_bash(&source).expect("program");
-        let contexts = program.command_contexts_with_assumptions(
+        let contexts = assumed_contexts(&program, workdir);
+        analysis
+            .scopes
+            .iter()
+            .map(|scope| {
+                contexts
+                    .commands
+                    .iter()
+                    .find(|context| {
+                        program.nodes()[context.command.0].span.start == scope.start_byte
+                    })
+                    .is_some_and(|context| confined_read(scope, &[], &[], &context.incoming, roots))
+            })
+            .collect()
+    }
+
+    fn assumed_contexts(program: &BashProgram, workdir: &Path) -> BashCommandContexts {
+        program.command_contexts_with_assumptions(
             workdir,
             BashContextAssumptions {
                 startup_preserves_cwd: true,
@@ -929,20 +1602,7 @@ mod tests {
                 lastpipe_disabled: true,
                 logical_pwd_matches_initial: true,
             },
-        );
-        analysis
-            .scopes
-            .iter()
-            .map(|scope| {
-                contexts
-                    .commands
-                    .iter()
-                    .find(|context| {
-                        program.nodes()[context.command.0].span.start == scope.start_byte
-                    })
-                    .is_some_and(|context| confined_read(scope, &[], &context.incoming, project))
-            })
-            .collect()
+        )
     }
 
     /// Whether a whole line is confined, for the cases about how one command's
@@ -1002,7 +1662,33 @@ mod tests {
     #[test_case("git rev-list --count HEAD" => true ; "git_rev_list")]
     #[test_case("git push origin main" => false ; "git_push_is_not_a_read_subcommand")]
     #[test_case("git -c core.pager=sh log" => false ; "git_dash_c_can_run_a_pager")]
-    #[test_case("git -C /elsewhere log" => false ; "git_dash_big_c_leaves_the_repository")]
+    #[test_case("git -C /elsewhere log" => true ; "git_dash_big_c_is_judged_by_where_it_reads")]
+    #[test_case("git -C src -c core.pager=sh log" => false ; "git_dash_c_after_a_directory")]
+    #[test_case("git diff -U5 --stat=120 --word-diff -M50% HEAD~1" => true ; "git_diff_shapes")]
+    #[test_case("git diff --unified=3 --diff-filter=AM --find-renames=40" => true ; "git_diff_attached_values")]
+    #[test_case("git log -Sneedle -Gregex -i -E --grep=x --ancestry-path a..b" => true ; "git_log_searches")]
+    #[test_case("git status -sb --untracked-files=no" => true ; "git_status_short_branch")]
+    #[test_case("git ls-files --others --exclude-standard" => true ; "git_untracked_listing")]
+    #[test_case("git rev-parse --short=12 HEAD" => true ; "git_short_revision_length")]
+    #[test_case("git grep -n needle -- src" => true ; "git_grep")]
+    #[test_case("git grep -O needle" => false ; "git_grep_opening_a_pager")]
+    #[test_case("git grep -Ovim needle" => false ; "git_grep_naming_its_pager")]
+    #[test_case("git grep --textconv needle" => false ; "git_grep_running_textconv")]
+    #[test_case("git merge-base --is-ancestor a b" => true ; "git_merge_base")]
+    #[test_case("git for-each-ref --sort=-committerdate --count=5 --format=%(refname) refs/heads" => true ; "git_for_each_ref")]
+    #[test_case("git show-ref --heads" => true ; "git_show_ref")]
+    #[test_case("git name-rev HEAD" => true ; "git_name_rev")]
+    #[test_case("git worktree list --porcelain" => true ; "git_worktree_list")]
+    #[test_case("git worktree add ../x" => false ; "git_worktree_add")]
+    #[test_case("git stash list" => true ; "git_stash_list")]
+    #[test_case("git stash show -p" => true ; "git_stash_show")]
+    #[test_case("git stash pop" => false ; "git_stash_pop")]
+    #[test_case("git cat-file -p HEAD" => true ; "git_cat_file_print")]
+    #[test_case("git cat-file commit HEAD" => true ; "git_cat_file_by_type")]
+    #[test_case("git cat-file --textconv HEAD:a" => false ; "git_cat_file_textconv")]
+    #[test_case("git cat-file --batch" => false ; "git_cat_file_batch")]
+    #[test_case("git hash-object -w f" => false ; "git_hash_object_writes")]
+    #[test_case("git diff --output=patch" => false ; "git_diff_writing_a_file")]
     #[test_case("git --git-dir=/elsewhere/.git log" => false ; "attached_value_form_is_denied")]
     #[test_case("git" => false ; "git_with_no_subcommand")]
     #[test_case("rg pattern src" => true ; "ripgrep")]
@@ -1056,6 +1742,35 @@ mod tests {
     #[test_case("du -sh ." => true ; "du_summarizing")]
     #[test_case("du -L ." => false ; "du_following_every_symlink")]
     #[test_case("du --exclude-from=list ." => false ; "du_unreviewed_exclusions")]
+    #[test_case("du -d1 -h ." => true ; "du_glued_depth")]
+    #[test_case("grep -A3 -B2 -C5 -m10 needle f" => true ; "grep_glued_counts")]
+    #[test_case("grep -5 needle f" => true ; "grep_numeric_context")]
+    #[test_case("grep -rnA3 needle src" => true ; "grep_count_closing_a_cluster")]
+    #[test_case("grep -f patterns f" => false ; "grep_pattern_file")]
+    #[test_case("grep -nf patterns f" => false ; "grep_pattern_file_inside_a_cluster")]
+    #[test_case("sort -t, -k2,2n f" => true ; "sort_glued_key_and_separator")]
+    #[test_case("sort --key=2 --field-separator=: f" => true ; "sort_attached_key_and_separator")]
+    #[test_case("sort -t, -o out f" => false ; "sort_writing_after_a_separator")]
+    #[test_case("sort -k1 -uo out f" => false ; "sort_writing_after_a_key")]
+    #[test_case("uniq -c f" => true ; "uniq_counting")]
+    #[test_case("uniq -f 2 f" => true ; "uniq_skipping_fields")]
+    #[test_case("uniq f out" => false ; "uniq_writing_its_second_operand")]
+    #[test_case("cut -d, -f1,3 f" => true ; "cut_fields")]
+    #[test_case("tr -d /" => true ; "tr_deleting")]
+    #[test_case("cmp -s a b" => true ; "cmp_quiet")]
+    #[test_case("comm -12 a b" => true ; "comm_common_lines")]
+    #[test_case("paste -sd, f" => true ; "paste_serial")]
+    #[test_case("nl -ba f" => true ; "nl_numbering_every_line")]
+    #[test_case("true" => true ; "true_does_nothing")]
+    #[test_case("test -f f" => true ; "test_a_file")]
+    #[test_case("[ -d src ]" => true ; "test_bracket")]
+    #[test_case("diff -ruN a b" => true ; "diff_recursive_unified")]
+    #[test_case("diff -U3 --color=always a b" => true ; "diff_context_lines")]
+    #[test_case("diff -l a b" => false ; "diff_paginating_through_pr")]
+    #[test_case("diff --from-file=a b" => false ; "diff_unlisted_flag")]
+    #[test_case("sha256sum f" => true ; "checksum")]
+    #[test_case("sha256sum -c sums" => false ; "checksum_checking_a_list")]
+    #[test_case("md5sum --check sums" => false ; "checksum_checking_a_list_by_name")]
     fn single_commands_are_classified(command: &str) -> bool {
         is_read_only(&analysis(&[command]), false)
     }
@@ -1160,6 +1875,21 @@ mod tests {
     #[test_case("cat .git/HEAD" => true ; "inert_git_metadata")]
     #[test_case("git show HEAD:.env" => false ; "protected_revision_path")]
     #[test_case("rg --file=.env needle" => false ; "protected_attached_operand")]
+    #[test_case("grep -rn /api/ src" => true ; "a_grep_pattern_is_not_a_path")]
+    #[test_case("rg -n -t rust http://localhost src" => true ; "a_ripgrep_pattern_after_a_value")]
+    #[test_case("grep -e /etc/passwd src" => true ; "a_pattern_given_by_flag")]
+    #[test_case("grep needle /etc/passwd" => false ; "a_path_after_the_pattern")]
+    #[test_case("grep -e needle /etc/passwd" => false ; "a_path_where_a_flag_gave_the_pattern")]
+    #[test_case("grep --regexp=needle /etc/passwd" => false ; "a_path_where_a_long_flag_gave_the_pattern")]
+    #[test_case("rg -f patterns /etc/passwd" => false ; "a_path_where_a_file_gave_the_patterns")]
+    #[test_case("rg --files /etc" => false ; "a_listing_has_no_pattern")]
+    #[test_case("rg --ignore-file /etc/shadow needle" => false ; "an_unplaced_flag_leaves_every_word_a_path")]
+    #[test_case("echo /etc/passwd" => true ; "echo_prints_its_words")]
+    #[test_case("tr -d /" => true ; "tr_translates_its_words")]
+    #[test_case("sort -t / -k2 notes.md" => true ; "a_separator_is_not_a_path")]
+    #[test_case("cut -d / -f2 /etc/passwd" => false ; "a_value_does_not_cover_the_operand")]
+    #[test_case("git log --grep=https://example.com/issue/1" => true ; "a_url_is_not_a_root")]
+    #[test_case("cat ftp://example.com/../../../etc/passwd" => false ; "a_url_cannot_climb_out")]
     fn operands_are_confined_to_the_project(command: &str) -> bool {
         line_is_confined(
             &analysis(&[command]),
@@ -1297,5 +2027,62 @@ mod tests {
     #[test_case(&["cd -", "cat notes.md"] => vec![false, false] ; "a_move_nothing_can_place_disqualifies_the_rest")]
     fn each_command_on_the_line_is_answered_on_its_own(commands: &[&str]) -> Vec<bool> {
         confined_reads(&analysis(commands), Path::new(PROJECT), Path::new(PROJECT))
+    }
+
+    struct Roots {
+        _temp: tempfile::TempDir,
+        roots: ReadRoots,
+        project: PathBuf,
+        checkout: PathBuf,
+        documents: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn roots() -> Roots {
+        let temp = tempfile::tempdir().expect("roots");
+        let [project, checkout, documents, outside] =
+            ["project", "checkout", "documents", "outside"].map(|name| {
+                let directory = temp.path().join(name);
+                std::fs::create_dir(&directory).expect("root");
+                std::fs::write(directory.join(NOTES), "notes").expect("notes");
+                directory.canonicalize().expect("canonical root")
+            });
+        Roots {
+            roots: ReadRoots::project(&project)
+                .with_checkouts(vec![checkout.clone()])
+                .with_documents(vec![documents.clone()]),
+            _temp: temp,
+            project,
+            checkout,
+            documents,
+            outside,
+        }
+    }
+
+    /// A read reaches every root the permission rules let reads into, and git
+    /// runs only in the repository's own checkouts: a repository anywhere else
+    /// brings a config that can name programs for git to run.
+    #[test_case(|roots: &Roots| format!("cd {} && git log --oneline -3", roots.checkout.display()) => vec![true, true] ; "git_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("cat {}/{NOTES}", roots.checkout.display()) => vec![true] ; "a_file_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("cat {}/{NOTES}", roots.documents.display()) => vec![true] ; "a_project_document")]
+    #[test_case(|roots: &Roots| format!("cd {} && git log", roots.documents.display()) => vec![true, false] ; "git_among_the_documents")]
+    #[test_case(|roots: &Roots| format!("cd {} && ls", roots.outside.display()) => vec![false, false] ; "a_directory_outside_every_root")]
+    #[test_case(|roots: &Roots| format!("cat {}/.env", roots.checkout.display()) => vec![false] ; "a_protected_file_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("git -C {} log --oneline", roots.checkout.display()) => vec![true] ; "git_moved_into_another_checkout")]
+    #[test_case(|roots: &Roots| format!("git -C {} log", roots.documents.display()) => vec![false] ; "git_moved_among_the_documents")]
+    #[test_case(|_: &Roots| "git -C ../checkout log -- notes.md".to_owned() => vec![true] ; "git_moved_to_a_sibling_checkout")]
+    #[test_case(|_: &Roots| "git -C ../outside log".to_owned() => vec![false] ; "git_moved_outside_every_root")]
+    #[test_case(|_: &Roots| "cd ../checkout && git status".to_owned() => vec![true, true] ; "a_move_to_a_sibling_checkout")]
+    #[test_case(|_: &Roots| format!("cat ../checkout/{NOTES}") => vec![true] ; "a_file_in_a_sibling_checkout")]
+    #[test_case(|_: &Roots| format!("cat ../outside/{NOTES}") => vec![false] ; "a_file_outside_every_root")]
+    #[test_case(|_: &Roots| format!("cat missing/../../outside/{NOTES}") => vec![false] ; "a_climb_out_of_a_missing_directory")]
+    fn a_read_reaches_every_root(command: fn(&Roots) -> String) -> Vec<bool> {
+        let roots = roots();
+        let command = command(&roots);
+        confined_reads_in(
+            &analysis(&command.split(COMMAND_SEPARATOR).collect::<Vec<_>>()),
+            &roots.project,
+            &roots.roots,
+        )
     }
 }

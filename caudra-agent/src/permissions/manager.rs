@@ -1,7 +1,7 @@
 use super::editor::{PermissionAuthorityProvider, PermissionPublication};
 use super::{
     BOUNDARY_UNVERIFIABLE_PREFIX, ConfiguredPolicy, PermissionBroker, PermissionLifetime,
-    PermissionPolicyError, PermissionRuleRecord, PluginRuleStore, SharedPermissionState,
+    PermissionPolicyError, PermissionRuleRecord, PluginRuleStore, ReadRoots, SharedPermissionState,
     builtin_rules, configured_policy, physical_boundary_check, shared_policy,
 };
 use super::{
@@ -264,6 +264,25 @@ pub(super) struct ProjectContext {
     pub(super) canonical_project: Option<PathBuf>,
     pub(super) policy_context_error: Option<String>,
     pub(super) builtin_rules: Vec<PermissionRule>,
+    pub(super) read_roots: Arc<ReadRoots>,
+}
+
+impl ProjectContext {
+    fn new(
+        cwd: &Path,
+        canonical_project: Option<PathBuf>,
+        policy_context_error: Option<String>,
+        state_dir: Option<&StateDir>,
+    ) -> Self {
+        let read_roots = ReadRoots::discover(cwd, state_dir);
+        Self {
+            cwd: cwd.to_path_buf(),
+            canonical_project,
+            policy_context_error,
+            builtin_rules: builtin_rules(&read_roots),
+            read_roots: Arc::new(read_roots),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,7 +370,12 @@ impl PermissionManager {
     ) -> Self {
         let seed = PermissionMode::from(config.yolo);
         let configured = configured_policy(config, None);
-        let builtin_rules = builtin_rules(&cwd, policy.as_ref().map(|state| &state.state_dir));
+        let project = ProjectContext::new(
+            &cwd,
+            None,
+            policy_context_error,
+            policy.as_ref().map(|state| &state.state_dir),
+        );
 
         // Warn if wildcard deny is present — it blocks ALL tools including builtins.
         let has_wildcard_deny = configured
@@ -401,12 +425,7 @@ impl PermissionManager {
             configured: RwLock::new(configured),
             permission_mode: Mutex::new(PermissionModeState { seed, stored: None }),
             decisions: Arc::default(),
-            project: Mutex::new(ProjectContext {
-                cwd,
-                canonical_project: None,
-                policy_context_error,
-                builtin_rules,
-            }),
+            project: Mutex::new(project),
             policy,
             plugin_rules,
             patterns: Arc::default(),
@@ -447,6 +466,11 @@ impl PermissionManager {
             .unwrap_or_else(|| caudra_storage::paths::canonicalize_clean(&project.cwd))
     }
 
+    /// The directories reads need no approval in, rebuilt with the project.
+    pub fn read_roots(&self) -> Arc<ReadRoots> {
+        Arc::clone(&self.project().read_roots)
+    }
+
     pub fn set_project(&self, cwd: &Path) {
         let mut revision = self
             .context_revision
@@ -459,12 +483,12 @@ impl PermissionManager {
             Ok(project) => (Some(project), None),
             Err(error) => (None, Some(error)),
         };
-        *self.project() = ProjectContext {
-            cwd: cwd.to_path_buf(),
-            canonical_project: canonical_project.clone(),
+        *self.project() = ProjectContext::new(
+            cwd,
+            canonical_project,
             policy_context_error,
-            builtin_rules: builtin_rules(cwd, self.state_dir()),
-        };
+            self.state_dir(),
+        );
         self.broker.revoke_passive_decisions();
         self.notify_policy_changed("");
     }
@@ -486,12 +510,12 @@ impl PermissionManager {
             .configured
             .write()
             .unwrap_or_else(|error| error.into_inner()) = configured;
-        *self.project() = ProjectContext {
-            cwd: cwd.to_path_buf(),
+        *self.project() = ProjectContext::new(
+            cwd,
             canonical_project,
             policy_context_error,
-            builtin_rules: builtin_rules(cwd, self.state_dir()),
-        };
+            self.state_dir(),
+        );
         self.broker.revoke_passive_decisions();
         self.notify_policy_changed("");
     }

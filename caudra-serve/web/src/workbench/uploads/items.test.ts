@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { fromDrop, fromFiles } from "./items"
+import { droppedItems, fromDrop, fromFiles, inside, relativeTo } from "./items"
 
 /** A dropped file entry. */
 const fileEntry = (name: string) => ({ name, isFile: true, isDirectory: false, file: (done: (file: File) => void) => done(new File([name], name)) })
@@ -32,4 +32,25 @@ test("a drop reads every batch of its folders, and keeps the empty ones", async 
   const set = await fromDrop("src", drop)
   expect(set.files.map(item => item.path)).toEqual(["src/assets/one.png", "src/assets/two.png", "src/top.txt"])
   expect(set.folders).toEqual(["src/assets/empty"])
+})
+
+test.each<[string, string, string]>([
+  ["/repo", "/repo", ""],
+  ["/repo", "/repo/src/app", "src/app"],
+  ["/repo/", "/repo/src", "src"],
+])("%s holds %s at %p", (root, directory, path) => {
+  expect(relativeTo(root, directory)).toBe(path)
+})
+
+test("a set moved inside a folder keeps its files and empty folders under it", () => {
+  const file = new File(["a"], "a.txt")
+  expect(inside("up", { files: [{ path: "docs/a.txt", file }], folders: ["empty"] })).toEqual({ files: [{ path: "up/docs/a.txt", file }], folders: ["up/empty"] })
+  expect(inside("", { files: [{ path: "a.txt", file }], folders: [] }).files[0]!.path).toBe("a.txt")
+})
+
+test.each<[string, string[], string[]]>([
+  ["up", ["up/a.txt", "up/docs/x.md", "up/docs/y.md", "up/b.txt"], ["up/a.txt", "up/docs", "up/b.txt"]],
+  ["", ["docs/x.md", "a.txt"], ["docs", "a.txt"]],
+])("what was dropped in %p names each file and folder at its top once", (folder, paths, items) => {
+  expect(droppedItems(folder, paths)).toEqual(items)
 })

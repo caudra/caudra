@@ -436,13 +436,17 @@ Viewing, zooming, searching, and reading notes with the [`memory` tool](/docs/me
 
 A read-only agent is a subagent that may not change anything: research tasks, `task` calls in plan mode, and every agent a workflow starts in `read-only` capability mode. Only audited host tools with safe call effects are eligible, and the read-only tools of a [recognised MCP server](/docs/mcp/#recognised-servers). Other MCP and plugin tools are excluded. When an audited `shell` is available, Caudra judges each command line rather than the tool as a whole.
 
-A line is admitted when the classifier rules every command in it read-only and every path it touches resolves inside the project. `git diff`, `git log`, `rg`, and `wc -l` pass. Git options that only shape what is printed pass in their `=` form, such as `--format='%h %ci'`, `--date=short`, and `--since=2.weeks`. A format holding `%G` does not, because signature placeholders run gpg. Anything that writes, anything the parser could not read, and anything reaching outside the project is refused with a message naming the call and the reason, and the agent can retry with a narrower line. The same classifier answers here and in plan mode, so a command plan mode would refuse is refused here too.
+A line is admitted when the classifier rules every command in it a read. `git diff`, `git log`, `git grep`, `git -C <dir> status`, `rg`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, and `sha256sum` pass. Git options that only shape what is printed pass in their `=` form, such as `--format='%h %ci'`, `--date=short`, and `--since=2.weeks`. A format holding `%G` does not, because signature placeholders run gpg. The same classifier answers here and in plan mode, so a command plan mode would refuse is refused here too.
 
-The confinement check resolves symlinks before allowing a command, so a link checked into the repository cannot direct a read outside the project. The check does not restrict what an allowed command reads inside the project. A read-only agent can still read any file you have.
+A line that does more than read is refused, and the refusal says why: a loop, a redirect that writes, `$(...)` or `$VAR`, `xargs`, inline code, or a command Caudra does not know. It also names the tool to use instead, such as `file_read`, `webfetch`, or `code`, so the agent can retry.
 
-A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside the project. A glob counts only where its matches are paths to read: an operand of `ls`, `cat`, `head`, `tail`, `wc`, `du`, `file`, `stat`, `tree`, or `sort`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit is refused. A remote workspace refuses globs, because Caudra cannot list its files.
+Where an admitted line reads decides whether it asks. It runs without asking when every path it touches resolves inside the project, the repository's main checkout and its linked worktrees, the [scratch directory](/docs/configuration/#directory-layout), or this project's plans and memory notes. Git runs without asking only inside a repository checkout, because a repository's config can run programs. A line that reads anywhere else goes through your permission rules like any other call, so it asks unless a rule allows it.
 
-A read-only agent's file tools can also read this project's plans and memory notes without asking, as described under [Plan mode](#plan-mode). A shell line reading them is refused, because they sit outside the project. A task can read the session plan with the `plan` tool but cannot replace it. An agent a workflow starts while the session is in Plan can read it too. One started in Build gets no plan.
+The check resolves symlinks first, so a link checked into the repository cannot carry a read outside those places without a prompt. It does not restrict which files an allowed command reads inside them.
+
+A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside those places, or the line asks. A glob counts only where its matches are paths to read: an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit asks. A remote workspace refuses globs, because Caudra cannot list its files.
+
+A read-only agent's file tools read the same places without asking. A task can read the session plan with the `plan` tool but cannot replace it. An agent a workflow starts while the session is in Plan can read it too. One started in Build gets no plan.
 
 Profiles cannot relax this restriction or grant write access or the main agent's right to replace the plan.
 
@@ -665,7 +669,7 @@ Structured requests distinguish files, directories, URLs, commands, queries, and
 
 - File matching uses normalized path components and resolves existing symlinks.
 - Protected paths such as `.git`, `.ssh`, `.aws`, and dotenv files require exact authority.
-- Access outside the project prompts even when ordinary project reads and writes are trusted, apart from the scratch directory.
+- Access outside the project prompts even when ordinary project reads and writes are trusted, apart from the scratch directory. Reads also run without a prompt in the repository's main checkout and its linked worktrees.
 - URL matching and fetching reject credentials and ambiguous encoded path separators or dot segments.
 - Shell authority includes the initial working directory.
 - A deny that intersects any resource blocks the complete call.

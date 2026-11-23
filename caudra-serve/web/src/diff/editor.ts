@@ -31,22 +31,33 @@ type Wrapping = { columns: number; tabSize: number; linkColumns(label: string): 
 const px = (value: string) => parseFloat(value) || 0
 const fontOf = (style: CSSStyleDeclaration) => `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
 
-export function metrics(view: EditorView, wrap: boolean): Metrics {
-  const style = getComputedStyle(view.contentDOM)
-  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
-  const probe = view.dom.appendChild(element("button", "dv-fold", ""))
-  const touchTarget = px(getComputedStyle(probe).minHeight)
-  probe.remove()
-  const separator = rem * SEPARATOR_REM
-  return {
-    lineHeight: parseFloat(style.lineHeight) || view.defaultLineHeight,
-    separator,
-    fold: Math.max(separator, touchTarget),
-    wrap: wrap ? wrapping(view, style) : null,
-  }
+/** The parts of a line that `wrapping` measures. */
+function lineSample() {
+  const content = element("div", "cm-content")
+  const line = content.appendChild(element("div", "cm-line"))
+  const link = content.appendChild(element("button", "dv-move-link", ""))
+  return { content, line, link }
 }
 
-function wrapping(view: EditorView, style: CSSStyleDeclaration): Wrapping {
+type LineSample = ReturnType<typeof lineSample>
+
+/** Adds every probe it reads to the editor before reading any style, so the page restyles once. */
+export function metrics(view: EditorView, wrap: boolean): Metrics {
+  const probe = element("button", "dv-fold", "")
+  const sample = wrap ? lineSample() : null
+  view.dom.append(probe, ...sample ? [sample.content] : [])
+  const style = getComputedStyle(view.contentDOM)
+  const lineHeight = parseFloat(style.lineHeight) || view.defaultLineHeight
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
+  const touchTarget = px(getComputedStyle(probe).minHeight)
+  const wrapped = sample && wrapping(view, style, sample)
+  probe.remove()
+  sample?.content.remove()
+  const separator = rem * SEPARATOR_REM
+  return { lineHeight, separator, fold: Math.max(separator, touchTarget), wrap: wrapped }
+}
+
+function wrapping(view: EditorView, style: CSSStyleDeclaration, sample: LineSample): Wrapping {
   const context = document.createElement("canvas").getContext("2d")
   const width = (font: string, text: string) => {
     if (!context) return 0
@@ -54,14 +65,11 @@ function wrapping(view: EditorView, style: CSSStyleDeclaration): Wrapping {
     return context.measureText(text).width
   }
   const charWidth = width(fontOf(style), WIDTH_SAMPLE) / WIDTH_SAMPLE.length || view.defaultCharacterWidth
-  const content = view.dom.appendChild(element("div", "cm-content"))
-  const line = getComputedStyle(content.appendChild(element("div", "cm-line")))
-  const link = content.appendChild(element("button", "dv-move-link", ""))
-  const linkStyle = getComputedStyle(link)
+  const line = getComputedStyle(sample.line)
+  const linkStyle = getComputedStyle(sample.link)
   const padding = px(line.paddingLeft) + px(line.paddingRight)
-  const linkChrome = link.getBoundingClientRect().width + px(linkStyle.marginLeft) + px(linkStyle.marginRight)
+  const linkChrome = sample.link.getBoundingClientRect().width + px(linkStyle.marginLeft) + px(linkStyle.marginRight)
   const linkFont = fontOf(linkStyle)
-  content.remove()
   return {
     columns: Math.max(1, Math.floor((view.contentDOM.clientWidth - padding) / charWidth)),
     tabSize: view.state.tabSize,
@@ -463,10 +471,22 @@ export function paintSide(input: SideInput, handlers: Handlers) {
 /** The old text's lines and their syntax, for deleted lines drawn in the unified view. */
 export type OldText = { doc: Text; syntax: LazySyntax | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
 
-function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
+/** The old side's move links and marks by line, which each deleted block reads its own from. */
+type OldMarks = { links: Map<number, MoveLink>; marks: Map<number, Style[]> }
+
+function oldMarks(model: DiffModel): OldMarks {
   const links = new Map(model.links.old.map(link => [link.line, link]))
   const marks = new Map<number, Style[]>()
-  for (const mark of model.marks.old) marks.set(mark.line, [...marks.get(mark.line) ?? [], { from: mark.from, to: mark.to, className: `dv-mark-${mark.kind}` }])
+  for (const mark of model.marks.old) {
+    const style = { from: mark.from, to: mark.to, className: `dv-mark-${mark.kind}` }
+    const line = marks.get(mark.line)
+    if (line) line.push(style)
+    else marks.set(mark.line, [style])
+  }
+  return { links, marks }
+}
+
+function oldLines(old: OldText, model: DiffModel, lines: Lines, { links, marks }: OldMarks): DeletedLine[] {
   return Array.from({ length: Math.min(lines.end, old.doc.lines + 1) - lines.start }, (_, offset) => {
     const number = lines.start + offset
     const line = old.doc.line(number)
@@ -480,7 +500,7 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
 }
 
 export function renderOldLines(parent: HTMLElement, old: OldText, model: DiffModel, lines: Lines) {
-  for (const line of oldLines(old, model, lines)) {
+  for (const line of oldLines(old, model, lines, oldMarks(model))) {
     const row = element("div", "cm-change-old-line")
     fill(row, line.text, 0, line.text.length, line.tokens())
     parent.append(row)
@@ -492,9 +512,10 @@ export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout,
   const paired = new Map([...layout.oldLines].map(([next, before]) => [before, next]))
   const mapped = widgets.flatMap(widget => widget.side === "new" ? [widget] : paired.has(widget.line) ? [{ ...widget, line: paired.get(widget.line)! }] : [])
   const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions, metrics, widgets: mapped }, handlers)
+  const marks = oldMarks(model)
   for (const { before, old: lines } of layout.deleted) {
     const own = widgets.filter(widget => widget.side === "old" && widget.line >= lines.start && widget.line < lines.end).map(widget => ({ ...widget, line: old.fileLine(widget.line) }))
-    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, metrics), DELETED_SIDE))
+    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines, marks), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, metrics), DELETED_SIDE))
   }
   const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => numberMarker(old.fileLine(number)).range(doc.line(line).from))
   return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })

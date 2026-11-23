@@ -807,6 +807,7 @@ mod tests {
             Method::CONNECT,
             Uri::from_static(TEST_HOST),
             HeaderMap::new(),
+            None,
         ));
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);

@@ -1,24 +1,23 @@
-import { GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, MonitorIcon, SquareTerminalIcon } from "lucide-react"
+import { GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, SquareTerminalIcon } from "lucide-react"
 import { cn } from "cn"
-import { useContext, useEffect, useMemo, useState, type ReactNode } from "react"
+import { useContext, useEffect, useMemo } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { HOME_LABEL } from "#web/center/tab-menu"
 import { NEW_SESSION, ShellContext } from "#web/components/shell"
-import { EmptyState } from "#web/components/surfaces/empty-state"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
-import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import type { OverviewCard, OverviewCommit } from "@/home/api"
 import { homePlaces, homeSessions, projectName, scopeName, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useNow } from "#web/hooks/use-now"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { MachineBadge, Row, Section } from "#web/home/section"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
-import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
+import { placeLabel } from "@/projects/api"
 import { MADE_BY, makerOf } from "@/projects/forest"
 import { usePick } from "#web/projects/project-tree"
 import { usePlaceActivity } from "#web/projects/use-place-activity"
@@ -28,14 +27,12 @@ import type { ListedSession } from "@/sessions/api"
 import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
-import { machineReachable, nodeLabel, projectsOf, remoteMachines, useApp } from "@/store"
+import { machineReachable, projectsOf, remoteMachines, useApp } from "@/store"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
 const OVERVIEW_LIMIT = 20
 const DESKTOP_ROWS = 6
 const PHONE_ROWS = 4
-export const SHOW_ALL = "Show all"
-export const SHOW_FEWER = "Show fewer"
 export const OPEN_GRAPH = "Open graph"
 export const NEEDS_YOU = "Needs you"
 export const WORKING_NOW = "Working now"
@@ -44,64 +41,10 @@ export const PLACES = "Projects & worktrees"
 export const BOARD_CARDS = "Board cards"
 export const RECENT_COMMITS = "Recent commits"
 export const MACHINES = "Machines"
-const LOADING = "Loading…"
 const OPEN_BOARD = "Open board"
 const OPEN_TERMINAL = "Open terminal"
 /** A place's indent by how many linked worktrees it sits under, the deepest lining up with the last. */
 const INDENTS = ["", "pl-4", "pl-8", "pl-12"]
-
-function MachineBadge({ node }: { node: NodeId }) {
-  const label = useApp((state) => (node === SELF_NODE ? null : nodeLabel(state, node)))
-  if (label === null) return null
-  return <StatusPill tone="muted" size="sm" icon={MonitorIcon} label={label} data-testid="machine-badge" />
-}
-
-/** A row that opens what it names, with what it says below its name. */
-function Row({ title, details, badge, mark, onOpen, actions, testId, indent = "", ...data }: { title: string; details: (string | null)[]; badge?: ReactNode; mark?: ReactNode; onOpen: () => void; actions?: ReactNode; testId: string; indent?: string } & Record<`data-${string}`, string>) {
-  return (
-    <li className={cn("flex min-w-0 items-center gap-1 pr-1", indent)} data-testid={testId} {...data}>
-      <button type="button" className="grid min-w-0 flex-1 gap-0.5 rounded-md px-3 py-2 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={onOpen}>
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-sm font-medium">{title}</span>
-          {mark}
-        </span>
-        <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-          {badge}
-          <span className="truncate">{details.filter((detail) => detail !== null && detail !== "").join(PLACE_SEPARATOR)}</span>
-        </span>
-      </button>
-      {actions}
-    </li>
-  )
-}
-
-/** A titled list of at most `limit` rows until asked for all, or what it says when it has none. */
-function Section({ title, testId, rows, limit, empty, more }: { title: string; testId: string; rows: ReactNode[] | null; limit: number; empty?: string; more?: { label: string; run: () => void } }) {
-  const [all, setAll] = useState(false)
-  if (rows?.length === 0 && empty === undefined) return null
-  const longer = rows !== null && rows.length > limit
-  const toggle = longer && more === undefined ? { label: all ? SHOW_FEWER : SHOW_ALL, run: () => setAll(!all) } : null
-  const link = more ?? toggle
-  return (
-    <section className="grid min-w-0 content-start gap-2" data-testid={testId} aria-label={title}>
-      <header className="flex min-h-8 items-center justify-between gap-2">
-        <h2 className="text-sm font-medium text-muted-foreground">{title}</h2>
-        {link !== null && (
-          <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={link.run}>
-            {link.label}
-          </Button>
-        )}
-      </header>
-      {rows === null ? (
-        <p role="status" className="text-sm text-muted-foreground">{LOADING}</p>
-      ) : rows.length === 0 ? (
-        <EmptyState compact data-testid="home-empty">{empty}</EmptyState>
-      ) : (
-        <ul className="grid divide-y rounded-md border">{all ? rows : rows.slice(0, limit)}</ul>
-      )}
-    </section>
-  )
-}
 
 function SessionItem({ session }: { session: ListedSession }) {
   const now = useNow()

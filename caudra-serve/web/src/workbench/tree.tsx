@@ -29,7 +29,7 @@ import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
 import { NO_SELECTION, pick, pickOf, type Pick, type Selection } from "./selection"
-import { useUploads } from "./uploads/flow"
+import { placeOf, useUploads } from "./uploads/flow"
 import { fromDrop } from "./uploads/items"
 import { TREE_ROW, useFileDrop } from "./uploads/use-drop"
 import type { Status } from "./source-control/model"
@@ -164,7 +164,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const download = (path: string) => client.downloadTicket(path, includeIgnored)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
   const uploads = useUploads({
-    client, settle, place: worktree.root.split("/").at(-1) || worktree.root,
+    client, settle, place: placeOf(worktree.root),
     reveal: path => openInTab.revealFolder(worktreeRefOf(worktree), path),
   })
   const dropping = useFileDrop(

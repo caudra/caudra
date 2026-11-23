@@ -190,7 +190,7 @@ function FileSection({ file, client, commands, open, toggle }: FileSectionProps)
   const reserve = placeholderHeight(file)
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
     <FileRow file={file} open={open} toggle={toggle} commands={commands} full={approached} />
-    {open && <div className="flex flex-col" style={drawn ? undefined : { minHeight: reserve }}>
+    {open && <div className="flex flex-col [content-visibility:auto]" style={{ containIntrinsicHeight: `auto ${reserve}px`, minHeight: drawn ? undefined : reserve }}>
       {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
     </div>}
   </section>

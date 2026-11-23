@@ -33,6 +33,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::agent::LoadedInstructions;
+use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
 use crate::agent::run::AgentParams;
 use crate::agent::subagent::{
@@ -872,6 +873,7 @@ impl WorkflowHostContext {
             steering_order: Vec::new(),
             speculative: None,
             decision_focus: None,
+            call_allowance: CallAllowance::default(),
         }
     }
 }

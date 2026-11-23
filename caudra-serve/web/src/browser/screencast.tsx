@@ -48,11 +48,13 @@ export type BrowserViewProps = {
   area?: AreaControl | null
 }
 
-/** Draws a decoded frame of a `header.width` by `header.height` page, then frees its bitmap. */
+/** Draws a decoded frame of a `header.width` by `header.height` page, then frees its bitmap.
+ * Setting a canvas size reallocates its backing store even to the same value, so only a new
+ * size does. */
 function paint(element: HTMLCanvasElement, bitmap: ImageBitmap, header: Frame["header"]) {
   try {
-    element.width = bitmap.width
-    element.height = bitmap.height
+    if (element.width !== bitmap.width) element.width = bitmap.width
+    if (element.height !== bitmap.height) element.height = bitmap.height
     element.style.aspectRatio = `${header.width} / ${header.height}`
     element.getContext("2d")?.drawImage(bitmap, 0, 0)
     element.dataset.frame = String(header.seq)

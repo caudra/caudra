@@ -238,6 +238,20 @@ test.each<[string, string[]]>([
   }
 })
 
+test("a diff whose lines do not wrap paints without reading how wide its editors are", async () => {
+  const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth")!
+  const read: Element[] = []
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get(this: HTMLElement) { read.push(this); return clientWidth.get!.call(this) } })
+  localStorage.setItem(WORD_WRAP_KEY, "off")
+  try {
+    await view(MOVES, { split: true })
+    expect(read.filter(element => element.classList.contains("cm-content"))).toEqual([])
+  } finally {
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth)
+    localStorage.removeItem(WORD_WRAP_KEY)
+  }
+})
+
 const MOD = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true }
 const press = (editor: EditorView, key: string, modifiers: KeyboardEventInit = {}) =>
   act(async () => { runScopeHandlers(editor, new KeyboardEvent("keydown", { key, ...modifiers }), "editor") })

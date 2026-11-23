@@ -27,6 +27,8 @@ const LINE_END = SELECT_LINE_INDENT + SELECT_LINE_WIDTH - 10
 const DRAG_STEPS = 5
 /** The desktop toolbar is one row, so the page starts this close below the toolbar's top edge. */
 const TOOLBAR_HEIGHT_LIMIT = 56
+/** `NO_PAGE` in src/browser/page.tsx. */
+const NO_PAGE = "Open a page first."
 
 interface Runtime {
   binary: string
@@ -55,6 +57,14 @@ async function newBrowserTab(page: Page, phone: boolean) {
       .click()
   await openNewTab(page, "new-browser-tab")
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
+}
+
+/** The row of `port` in `scope`, after showing every row, since a busy machine lists more
+ * servers than a section shows at first. */
+async function portRow(scope: Locator, port: string) {
+  await expect(scope.getByTestId("browser-port").first()).toBeVisible()
+  for (const more of await scope.getByRole("button", { name: "Show all", exact: true }).all()) await more.click()
+  return scope.locator(`[data-port="${port}"]`)
 }
 
 /** Shows the chat tab, which lets the browser tab's viewer go. */
@@ -187,9 +197,15 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await newBrowserTab(page, phone)
     const address = page.getByRole("textbox", { name: "Browser address" })
     await expect(address).toBeEnabled()
-    await address.fill(app.url)
-    await address.press("Enter")
+    const home = page.getByTestId("browser-home")
+    const fixtureRow = await portRow(home, new URL(app.url).port)
+    await expect(fixtureRow).toContainText("Browser fixture")
+    const grab = page.getByRole("button", { name: "Grab", exact: true })
+    await expect(grab).toHaveAttribute("aria-disabled", "true")
+    await expect(grab).toHaveAttribute("title", NO_PAGE)
+    await fixtureRow.getByRole("button").click()
     await expect(page.getByRole("tab", { name: /Browser fixture/ })).toBeVisible()
+    await expect(home).toHaveCount(0)
     if (!phone) {
       const panel = page.getByRole("region", { name: "Built-in browser" })
       const top = (await panel.locator(".browser-toolbar").boundingBox())!.y
@@ -276,7 +292,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       await expect(consoleSheet).toHaveCount(0)
     }
     await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Local ports…", exact: true }).click()
-    await expect(page.getByRole("dialog", { name: "Open a local dev server" })).toContainText(
+    await expect(await portRow(page.getByRole("dialog", { name: "Open a local dev server" }), new URL(app.url).port)).toContainText(
       `:${new URL(app.url).port}/`
     )
     await page.getByRole("button", { name: "Close", exact: true }).click()

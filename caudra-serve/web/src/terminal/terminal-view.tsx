@@ -25,6 +25,7 @@ import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteR
 import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD } from "#web/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { refusedText } from "@/terminal/open"
+import { useTerminalDrop } from "#web/terminal/use-terminal-drop"
 import type { TerminalNotification } from "#web/terminal/osc"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
 
@@ -94,6 +95,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
   const [mac] = useState(onMac)
   const [selected, setSelected] = useState(false)
+  const [screen, setScreen] = useState<HTMLDivElement | null>(null)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
@@ -243,6 +245,10 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       element.removeEventListener("focusout", typed)
     }
   }, [shown, id, node, updateStatus])
+  const dropParts = useTerminalDrop(screen, id, node, (text) => {
+    terminal.current?.xterm.paste(text)
+    moveKeyboardTo(field.current, SCROLL_KEPT)
+  })
   const readsClipboard = typeof navigator.clipboard?.readText === "function"
   const paste = () =>
     void navigator.clipboard?.readText().then(
@@ -254,6 +260,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.xterm.hasSelection() ?? false)}>
         <ContextMenuTrigger asChild>
           <div
+            ref={setScreen}
             className="relative min-h-0 min-w-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black"
             data-testid="terminal-screen"
             data-keyboard-surface
@@ -296,6 +303,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
           <TerminalItems id={id} node={node} kind="context" />
         </ContextMenuContent>
       </ContextMenu>
+      {dropParts}
       {touch && (
         <div
           role="group"

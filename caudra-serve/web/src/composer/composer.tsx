@@ -87,6 +87,8 @@ import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
+import { useChatDrop } from "#web/composer/use-chat-drop"
+
 import "#web/composer/composer.css"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
@@ -240,25 +242,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
     if (attachments.length) attach(attachments)
   }
 
-  useEffect(() => {
-    const chat = root.current?.closest('[data-testid="chat"]')
-    if (!chat || locked) return
-    const over = (event: Event) => {
-      if ((event as DragEvent).dataTransfer?.types.includes("Files")) event.preventDefault()
-    }
-    const drop = (event: Event) => {
-      const files = [...((event as DragEvent).dataTransfer?.files ?? [])]
-      if (!files.length) return
-      event.preventDefault()
-      void readFiles(files)
-    }
-    chat.addEventListener("dragover", over)
-    chat.addEventListener("drop", drop)
-    return () => {
-      chat.removeEventListener("dragover", over)
-      chat.removeEventListener("drop", drop)
-    }
-  }, [session.id, locked, pdf])
+  const dropParts = useChatDrop({ root, sessionId: session.id, pdf, enabled: locked === null, current, readFiles, attach })
 
   function attachResource(target: McpTarget) {
     return mcpRead(session.id, target.server, target.uri)
@@ -498,6 +482,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
           />
           {chips.nodes}
         </div>
+        {dropParts}
         <div className="mt-1 flex min-w-0 items-center gap-1">
           <input
             ref={upload}

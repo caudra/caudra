@@ -4,6 +4,7 @@ import type { FrameMessage, ToFrame } from "../dom-messages"
 import type { DomTarget } from "@/browser/schema"
 import type { Region } from "../client"
 import { installInput, NO_HOVER } from "./input"
+import { addsRegions } from "./regions"
 
 const MAX_REGIONS = 16
 const MAX_LOG_LENGTH = 4096
@@ -60,6 +61,7 @@ let applying = false
 let grabbing = false
 let installed: ReturnType<typeof installInput> | undefined
 let regionKey = ""
+let regionNodes: Element[] = []
 const grabCursor = new CSSStyleSheet()
 grabCursor.replaceSync(GRAB_CURSOR)
 
@@ -124,12 +126,16 @@ function placeRegions() {
 
 function scanRegions() {
   const nodes: number[] = []
+  regionNodes = []
   const scan = (root: Document | ShadowRoot) => {
     for (const node of root.querySelectorAll("*")) {
       if (node.shadowRoot) scan(node.shadowRoot)
       if (!node.matches("canvas,iframe") || overlayNodes.has(node)) continue
       const id = replayer.getMirror().getId(node)
-      if (id > 0 && nodes.length < MAX_REGIONS) nodes.push(id)
+      if (id > 0 && nodes.length < MAX_REGIONS) {
+        nodes.push(id)
+        regionNodes.push(node)
+      }
     }
   }
   scan(document)
@@ -233,6 +239,7 @@ function custom(event: Extract<eventWithTime, { type: EventType.Custom }>) {
 function apply(message: Extract<ToFrame, { type: "domBatch" }>) {
   applying = true
   let regionsChanged = false
+  let mutated = false
   try {
     if (doc !== message.doc || generation !== message.generation) {
       localScroll.clear()
@@ -259,7 +266,10 @@ function apply(message: Extract<ToFrame, { type: "domBatch" }>) {
         })
       }
       if (event.type === EventType.IncrementalSnapshot) {
-        if (event.data.source === IncrementalSource.Mutation) regionsChanged = true
+        if (event.data.source === IncrementalSource.Mutation) {
+          mutated = true
+          if (addsRegions(event.data.adds)) regionsChanged = true
+        }
         if (event.data.source === IncrementalSource.Scroll) {
           if ((localScroll.get(event.data.id) ?? 0) > performance.now()) continue
           remoteScroll.set(event.data.id, { left: event.data.x, top: event.data.y })
@@ -273,7 +283,8 @@ function apply(message: Extract<ToFrame, { type: "domBatch" }>) {
       )
       replayer.getCastFn(event, sync)()
     }
-    if (regionsChanged) scanRegions()
+    if (regionsChanged || regionNodes.some((node) => !node.isConnected)) scanRegions()
+    else if (mutated) placeRegions()
     showGrab()
   } catch (error) {
     post({ type: "log", text: String(error).slice(0, MAX_LOG_LENGTH) })

@@ -26,6 +26,7 @@ use caudra_providers::{
     StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
+use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
 use super::call_ids::CallIds;
 use super::commit_preamble;
@@ -651,6 +652,7 @@ pub struct Agent<'h> {
     response_text: Option<String>,
     continuing_response: bool,
     auto_compact: bool,
+    call_allowance: CallAllowance,
     loaded_instructions: LoadedInstructions,
     rollback_len: usize,
     mcp: Option<McpSession>,
@@ -830,6 +832,7 @@ impl<'h> Agent<'h> {
             response_text: None,
             continuing_response: false,
             auto_compact: compaction::auto_compact_enabled(),
+            call_allowance: CallAllowance::default(),
             loaded_instructions: LoadedInstructions::new(),
             rollback_len: 0,
             mcp: None,
@@ -915,6 +918,12 @@ impl<'h> Agent<'h> {
 
     pub fn with_auto_compact(mut self, enabled: bool) -> Self {
         self.auto_compact = enabled;
+        self
+    }
+
+    /// Refuses the run's tool calls once `allowance` is spent.
+    pub fn with_call_allowance(mut self, allowance: CallAllowance) -> Self {
+        self.call_allowance = allowance;
         self
     }
 
@@ -4878,6 +4887,7 @@ impl<'h> Agent<'h> {
             shell_live: None,
             speculative: None,
             decision_focus: self.decision_focus(),
+            call_allowance: self.call_allowance.clone(),
         }
     }
 

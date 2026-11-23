@@ -693,6 +693,11 @@ pub trait ToolInvocation: Send + Sync {
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
         registered
     }
+    /// Why a read-only agent may not make this call, when the tool can name
+    /// more than the call's effect. Consulted after `preflight`.
+    fn read_only_refusal(&self) -> Option<String> {
+        None
+    }
     /// Performs non-effectful native inspection before plan and boundary
     /// checks. Legacy tools leave this unset and retain the existing
     /// permission lifecycle.
