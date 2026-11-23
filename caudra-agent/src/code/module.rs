@@ -32,7 +32,8 @@ pub type CallRun = Box<
 /// for every session, and the pages answer `help()` on demand.
 pub struct ModuleDoc {
     pub namespace: &'static str,
-    /// Request words that suggest this namespace. A multi-word cue needs every word.
+    /// Request words that suggest this namespace, singular: a plural in the request matches
+    /// too. A multi-word cue needs every word.
     pub cues: &'static [&'static str],
     /// One line, always loaded, so it must be the same for every session.
     pub summary: &'static str,

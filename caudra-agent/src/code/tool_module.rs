@@ -508,7 +508,7 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
 };
 
 pub static WORKFLOW_DOC: ModuleDoc = ModuleDoc {
-    cues: &["workflows", "orchestrate"],
+    cues: &["orchestrate"],
     namespace: WORKFLOW_MODULE,
     summary: "`workflow`: list or start a scripted multi-agent workflow, inspect its status, or pause and resume a run. Use `workflow.list`, `.start` or `.status`.",
     page: "workflow: durable, multi-agent workflows: TypeScript or JavaScript scripts that launch subagents in phases, keep a journal, and can be paused and resumed. Load the `caudra-workflow-dev` skill before writing or debugging one. A run outlives the call that started it, so every call answers at once. Read progress back with `workflow.status`. A run's completion is reported to you later, so start it and carry on rather than wait: a snippet cannot sleep.\n\

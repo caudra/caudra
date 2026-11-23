@@ -158,11 +158,10 @@ const SOURCE_NOUNS: &[&str] = &[
     "type",
 ];
 const SKILL_LOADED_WEAK: &str = "skill_loaded_weak";
-/// Member-name words specific enough to route on without a namespace. Generic verbs like `list`
-/// and `send` still help pick an example after the module qualifies.
+/// Member-name words specific enough to route on without a namespace, in their singular form.
+/// Generic verbs like `list` and `send` still help pick an example after the module qualifies.
 const DISTINCTIVE_MEMBER_WORDS: &[&str] = &[
     "commission",
-    "commissions",
     "html",
     "screenshot",
     "environment",
@@ -5445,10 +5444,46 @@ fn module_words(task: &str) -> BTreeSet<String> {
                 .peek()
                 .is_some_and(|next| SOURCE_NOUNS.contains(next))
         {
-            words.extend(significant_words(token));
+            words.extend(
+                significant_words(token)
+                    .iter()
+                    .map(|word| cue_form(word).into_owned()),
+            );
         }
     }
     words
+}
+
+/// `word` as its singular when it ends like a plain English plural, so `tickets` meets the cue
+/// `ticket` and `entries` meets `entry`. A stem shorter than three letters stays whole, and so
+/// do `-ss`, `-us` and `-is`: `os`, `class` and `status` are not plurals.
+fn cue_form(word: &str) -> Cow<'_, str> {
+    const MIN_STEM: usize = 3;
+    if let Some(stem) = word.strip_suffix("ies")
+        && stem.len() + 1 >= MIN_STEM
+    {
+        return Cow::Owned(format!("{stem}y"));
+    }
+    if let Some(stem) = word.strip_suffix("es")
+        && stem.len() >= MIN_STEM
+        && ["s", "x", "z", "ch", "sh"]
+            .iter()
+            .any(|ending| stem.ends_with(ending))
+    {
+        return Cow::Borrowed(stem);
+    }
+    match word.strip_suffix('s') {
+        Some(stem)
+            if stem.len() >= MIN_STEM && !["s", "u", "i"].iter().any(|e| stem.ends_with(e)) =>
+        {
+            Cow::Borrowed(stem)
+        }
+        _ => Cow::Borrowed(word),
+    }
+}
+
+fn has_cue_word(words: &BTreeSet<String>, word: &str) -> bool {
+    words.contains(cue_form(word).as_ref())
 }
 
 pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
@@ -5477,20 +5512,20 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
             return None;
         }
         let members: Vec<_> = members.into_iter().collect();
-        let score = usize::from(words.contains(ns))
+        let score = usize::from(has_cue_word(&words, ns))
             + usize::from(ns == MESSAGING_MODULE && mentions_peer)
             + doc
                 .cues
                 .iter()
-                .filter(|cue| cue.split_whitespace().all(|w| words.contains(w)))
+                .filter(|cue| cue.split_whitespace().all(|w| has_cue_word(&words, w)))
                 .count()
             + DISTINCTIVE_MEMBER_WORDS
                 .iter()
                 .filter(|&&w| {
-                    words.contains(w)
+                    has_cue_word(&words, w)
                         && members
                             .iter()
-                            .any(|m| m.name.split('_').any(|part| part == w))
+                            .any(|m| m.name.split('_').any(|part| cue_form(part) == w))
                 })
                 .count();
         if score == 0 {
@@ -5498,7 +5533,8 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
         }
         let example = members.iter().rev().max_by_key(|m| {
             significant_words(&member_text(m))
-                .intersection(&words)
+                .iter()
+                .filter(|word| has_cue_word(&words, word))
                 .count()
         })?;
         Some((
@@ -7582,6 +7618,10 @@ mod tests {
     #[test_case("refactor this function and run clippy", None; "ordinary_refactor")]
     #[test_case("list the files in the repo", None; "ordinary_list")]
     #[test_case("why does the build fail", None; "ordinary_build")]
+    #[test_case("show the open tickets", Some("board"); "plural_cue")]
+    #[test_case("which workflows can I start", Some("workflow"); "plural_namespace")]
+    #[test_case("list my commissions", Some("messaging"); "plural_member_word")]
+    #[test_case("search old conversations", Some("history"); "plural_of_a_singular_cue")]
     fn code_suggestion_shortlist(task: &str, expected: Option<&str>) {
         let candidates = module_shortlist(
             task,
@@ -7589,6 +7629,21 @@ mod tests {
             &BTreeSet::new(),
         );
         assert_eq!(candidates.first().map(|c| c.name.as_str()), expected);
+    }
+
+    #[test_case("tickets", "ticket"; "plain_plural")]
+    #[test_case("entries", "entry"; "ies_plural")]
+    #[test_case("boxes", "box"; "es_plural")]
+    #[test_case("classes", "class"; "es_after_double_s")]
+    #[test_case("images", "image"; "silent_e_plural")]
+    #[test_case("os", "os"; "short_word")]
+    #[test_case("ties", "tie"; "short_ies_stem_drops_only_s")]
+    #[test_case("status", "status"; "us_ending")]
+    #[test_case("class", "class"; "ss_ending")]
+    #[test_case("analysis", "analysis"; "is_ending")]
+    #[test_case("messaging", "messaging"; "no_ing_stemming")]
+    fn cue_form_singularizes_plurals_only(word: &str, expected: &str) {
+        assert_eq!(cue_form(word), expected);
     }
 
     #[test]
@@ -7661,6 +7716,7 @@ mod tests {
             let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
             let (mut agent, _events) = make_agent(provider, &mut history);
             agent.session_id = Some(SessionRef::generate());
+            agent.config.generate_titles = false;
             let calls = Arc::new(AtomicUsize::new(0));
             agent.permissions.set_decisions(Some(feature_decisions(
                 &directory,

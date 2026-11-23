@@ -121,7 +121,6 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "past",
         "last week",
         "conversation",
-        "conversations",
         "yesterday",
         "transcript",
     ],
