@@ -9,7 +9,7 @@ import type { Candidate } from "~/servers/address"
 export const PAIRING = "caudra-pairing"
 /** Where the app keeps the origin the user's sign-in link pointed at, the one address a device with no pairing trusts. */
 export const SIGNED_IN_AT = "caudra-signed-in-at"
-export const CHALLENGE_PATH = "/api/devices/challenge"
+export const CHALLENGE_PATH = "/auth/challenge"
 export const PAIRING_PATH = "/api/devices/self/pairing"
 /** Follows no redirect, so a request reaches the address it names or fails. */
 export const NO_REDIRECTS = "manual"

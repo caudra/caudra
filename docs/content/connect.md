@@ -47,7 +47,7 @@ https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/#code=Vb2…
 █▀▀▀▀▀█ ▄▀ █ █▀▀▀▀▀█
 …
 Run this command where another Caudra process runs to link it, once, within 5 minutes:
-caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/api/link#v=1&id=…&secret=…&hub=…&via=connect'
+caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/link#v=1&id=…&secret=…&hub=…&via=connect'
 ```
 
 The QR code appears only in a terminal. Until the address has its [certificate](#certificates), a line saying that it waits stands in for the sign-in link.

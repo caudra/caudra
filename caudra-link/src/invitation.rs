@@ -51,7 +51,7 @@ impl Invitation {
         }
         address.set_fragment(None);
         address.set_query(None);
-        address.set_path("/api/link");
+        address.set_path("/link");
         let scheme = match address.scheme() {
             "http" => "ws",
             "https" => "wss",

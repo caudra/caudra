@@ -102,17 +102,17 @@ use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSess
 
 const INTEL_SOURCE: &str = "intel.rs";
 const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
-const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
-const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
-const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
-const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
+const CONNECT_ADDRESS: &str = "wss://hub.example/link";
+const DIRECT_ADDRESS: &str = "ws://192.168.1.2/link";
+const TAILNET_ADDRESS: &str = "ws://100.64.0.1/link";
+const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/link";
 const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
 const NO_DIRECT_OFFER: &str = "the hub did not tell its changed direct candidates";
 /// The host of [`CONNECT_ADDRESS`], which a direct dial names.
 const CONNECT_HOST: &str = "hub.example";
 const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
 const PUBLIC_VIA: &str = "public";
-const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
+const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -1693,9 +1693,9 @@ pub(super) fn link_hub(state: &Path) -> LinkHub {
 }
 
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Remote, false ; "remote_ipv4")]
-#[test_case("ws://[::1]/api/link", NodeKind::Remote, false ; "remote_ipv6")]
-#[test_case("ws://[::ffff:127.0.0.1]/api/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
-#[test_case("ws://localhost/api/link", NodeKind::Remote, false ; "remote_localhost")]
+#[test_case("ws://[::1]/link", NodeKind::Remote, false ; "remote_ipv6")]
+#[test_case("ws://[::ffff:127.0.0.1]/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
+#[test_case("ws://localhost/link", NodeKind::Remote, false ; "remote_localhost")]
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Local, true ; "local_node")]
 #[test_case(DIRECT_ADDRESS, NodeKind::Remote, true ; "remote_lan")]
 fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, advertised: bool) {

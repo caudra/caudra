@@ -1,4 +1,4 @@
-//! The hub's routes for linked nodes: `GET /api/link`, where a node dials
+//! The hub's routes for linked nodes: `GET /link`, where a node dials
 //! in, and `/api/nodes`, where the command line and any signed-in device list
 //! the paired nodes, invite one more, rename one, let its TUI open sessions
 //! here or stop it, and revoke one.
@@ -32,7 +32,7 @@ use crate::route::{Route, RoutePath, RouteTransport};
 use crate::routes::AppState;
 use crate::websocket::{self, Socket};
 
-pub(crate) const LINK_PATH: &str = "/api/link";
+pub(crate) const LINK_PATH: &str = "/link";
 pub(crate) const NODES_PATH: &str = "/api/nodes";
 pub(crate) const INVITATIONS_PATH: &str = "/api/nodes/invitations";
 pub(crate) const NODE_PATH: &str = "/api/nodes/{id}";
@@ -257,7 +257,7 @@ async fn revoke(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
     }
 }
 
-/// `GET /api/link`: a WebSocket on the server's port, or on its socket an
+/// `GET /link`: a WebSocket on the server's port, or on its socket an
 /// upgrade to `caudra-link/1`, then link records. It takes no credential:
 /// the handshake that follows proves the node's keys.
 pub(crate) async fn upgrade(

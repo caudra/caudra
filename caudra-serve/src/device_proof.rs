@@ -48,7 +48,7 @@ use crate::devices::DeviceId;
 use crate::routes::AppState;
 use crate::{Ingress, Local};
 
-pub(crate) const CHALLENGE_PATH: &str = "/api/devices/challenge";
+pub(crate) const CHALLENGE_PATH: &str = "/auth/challenge";
 pub(crate) const PAIRING_PATH: &str = "/api/devices/self/pairing";
 const KEY_FILE: &str = "pairing.key";
 #[cfg(not(unix))]

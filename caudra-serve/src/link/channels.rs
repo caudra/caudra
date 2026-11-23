@@ -988,8 +988,8 @@ mod tests {
     const REQUEST: &str = "request";
     const CONTROLLER: &str = "controller";
     const NOT_AN_ID: &str = "not-an-id";
-    const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
-    const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
+    const DIRECT_ADDRESS: &str = "ws://192.168.1.2/link";
+    const CONNECT_ADDRESS: &str = "wss://hub.example/link";
     const SAVE_DEADLINE: Duration = Duration::from_secs(10);
     const LOOPBACK: &str = "127.0.0.1:0";
     const CERTIFICATE_NAME: &str = "untrusted.example";
@@ -1106,11 +1106,8 @@ mod tests {
             )
             .unwrap();
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        let address = Url::parse(&format!(
-            "wss://{}/api/link",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address =
+            Url::parse(&format!("wss://{}/link", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let stream = TlsAcceptor::from(Arc::new(config))

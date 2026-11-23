@@ -486,17 +486,17 @@ mod tests {
 
     const HUB: &str = "hub";
 
-    #[test_case("wss://quiet-otter.eu.d.caudra.net/api/link", AddressKind::Connect, LinkPath::Relay ; "connect")]
-    #[test_case("ws://100.64.0.1:4096/api/link", AddressKind::Tailnet, LinkPath::Tailscale ; "tailnet")]
-    #[test_case("ws://192.168.1.2:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "rfc1918")]
-    #[test_case("ws://169.254.3.4:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "link_local")]
-    #[test_case("ws://[fd12:3456::1]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "unique_local")]
-    #[test_case("ws://[fe80::1]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "link_local_v6")]
-    #[test_case("ws://[::ffff:10.0.0.2]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "mapped_private")]
-    #[test_case("ws://studio.local:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "mdns")]
-    #[test_case("ws://203.0.113.7:4096/api/link", AddressKind::Direct, LinkPath::Direct ; "public_v4")]
-    #[test_case("ws://[2001:db8::7]:4096/api/link", AddressKind::Direct, LinkPath::Direct ; "public_v6")]
-    #[test_case("wss://hub.example.com/api/link", AddressKind::Direct, LinkPath::Direct ; "public_name")]
+    #[test_case("wss://quiet-otter.eu.d.caudra.net/link", AddressKind::Connect, LinkPath::Relay ; "connect")]
+    #[test_case("ws://100.64.0.1:4096/link", AddressKind::Tailnet, LinkPath::Tailscale ; "tailnet")]
+    #[test_case("ws://192.168.1.2:4096/link", AddressKind::Direct, LinkPath::Lan ; "rfc1918")]
+    #[test_case("ws://169.254.3.4:4096/link", AddressKind::Direct, LinkPath::Lan ; "link_local")]
+    #[test_case("ws://[fd12:3456::1]:4096/link", AddressKind::Direct, LinkPath::Lan ; "unique_local")]
+    #[test_case("ws://[fe80::1]:4096/link", AddressKind::Direct, LinkPath::Lan ; "link_local_v6")]
+    #[test_case("ws://[::ffff:10.0.0.2]:4096/link", AddressKind::Direct, LinkPath::Lan ; "mapped_private")]
+    #[test_case("ws://studio.local:4096/link", AddressKind::Direct, LinkPath::Lan ; "mdns")]
+    #[test_case("ws://203.0.113.7:4096/link", AddressKind::Direct, LinkPath::Direct ; "public_v4")]
+    #[test_case("ws://[2001:db8::7]:4096/link", AddressKind::Direct, LinkPath::Direct ; "public_v6")]
+    #[test_case("wss://hub.example.com/link", AddressKind::Direct, LinkPath::Direct ; "public_name")]
     fn a_link_names_the_network_its_address_crosses(url: &str, kind: AddressKind, path: LinkPath) {
         let address = HubAddress {
             url: url.to_owned(),

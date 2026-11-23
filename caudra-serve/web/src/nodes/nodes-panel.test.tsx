@@ -75,7 +75,7 @@ const INTERFACES = [
   { interface: "eth0", address: "[2001:db8::7]:4610" },
 ]
 const LINK_COMMAND = '[data-testid="link-command"]'
-const CONNECT_URL = "wss://device.example.test/api/link#v=1&id=a&secret=s&hub=h&via=connect"
+const CONNECT_URL = "wss://device.example.test/link#v=1&id=a&secret=s&hub=h&via=connect"
 const CONNECT_QR = { size: 21, path: "M2 2h3v1h-3z" }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true

@@ -1478,10 +1478,10 @@ mod tests {
     const UNAVAILABLE: u16 = 503;
     const OVER_TCP: &[u8] = b"tcp";
     const OVER_QUIC: &[u8] = b"quic";
-    const DIRECT: &str = "ws://192.168.1.2/api/link";
-    const TAILNET: &str = "ws://100.64.0.1/api/link";
-    const CONNECT: &str = "wss://hub.example/api/link";
-    const REMOVED: &str = "ws://192.168.1.3/api/link";
+    const DIRECT: &str = "ws://192.168.1.2/link";
+    const TAILNET: &str = "ws://100.64.0.1/link";
+    const CONNECT: &str = "wss://hub.example/link";
+    const REMOVED: &str = "ws://192.168.1.3/link";
 
     #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
     #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]
