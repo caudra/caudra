@@ -448,6 +448,43 @@ fn push_turn_finished_reaches_a_device_however_fast_the_turn_ran() {
     assert_eq!(subscriber.read(&pushed)[BODY_FIELD], FINISHED_BODY);
 }
 
+/// An app paired twice with one server registers the same endpoint for both
+/// of its devices, as the iOS relay hands out one endpoint per phone and
+/// server key. The later registration takes the endpoint, so the phone hears
+/// each event once, encrypted to the keys it registered last.
+#[test]
+fn push_reaches_an_endpoint_two_devices_share_once() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    working(&status, session, PaneState::Idle);
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let (earlier, later) = (server.device_token(), server.device_token());
+    subscribe(
+        &server,
+        &earlier,
+        &Subscriber::new().registration(&service.endpoint),
+    );
+    let subscriber = Subscriber::new();
+    subscribe(&server, &later, &subscriber.registration(&service.endpoint));
+
+    working(&status, session, PaneState::Working);
+    working(&status, session, PaneState::Idle);
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(subscriber.read(&pushed)[BODY_FIELD], FINISHED_BODY);
+    assert!(listed_service(&server, &earlier).is_null());
+    assert_eq!(
+        server
+            .server
+            .auth
+            .devices()
+            .push_registrations(Timestamp::now())
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn push_gone_forgets_the_subscription() {
     let service = PushService::start(vec![StatusCode::GONE]);

@@ -370,6 +370,11 @@ pub enum DirectVia {
     Ipv6,
     /// The address the relay saw the hub's tunnel arrive from.
     Public,
+    /// A Tailscale address of the hub, which punches never aim at.
+    Tailscale,
+    /// A private address of the hub on a local network, which punches never
+    /// aim at.
+    Lan,
     /// A way a newer hub names, which this process does not dial.
     #[serde(other)]
     Unknown,
@@ -972,6 +977,8 @@ mod tests {
     const SERVER_NAME: &str = "quiet-otter.eu.d.caudra.net";
     const IPV6_CANDIDATE: &str = "[2001:db8:1::22]:41641";
     const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
+    const TAILSCALE_CANDIDATE: &str = "100.64.0.2:41641";
+    const LAN_CANDIDATE: &str = "192.168.1.20:41641";
     const DIRECT_CANDIDATES_TYPE: &str = "direct_candidates";
     const NEWER_WAY: &str = "punched";
     const ROUND: Counter = Counter(9_007_199_254_740_993);
@@ -1150,6 +1157,14 @@ mod tests {
                     address: PUBLIC_CANDIDATE.parse().unwrap(),
                     via: DirectVia::Public,
                 },
+                DirectCandidate {
+                    address: TAILSCALE_CANDIDATE.parse().unwrap(),
+                    via: DirectVia::Tailscale,
+                },
+                DirectCandidate {
+                    address: LAN_CANDIDATE.parse().unwrap(),
+                    via: DirectVia::Lan,
+                },
             ],
         };
 
@@ -1166,6 +1181,8 @@ mod tests {
                 "candidates": [
                     { "address": IPV6_CANDIDATE, "via": "ipv6" },
                     { "address": PUBLIC_CANDIDATE, "via": "public" },
+                    { "address": TAILSCALE_CANDIDATE, "via": "tailscale" },
+                    { "address": LAN_CANDIDATE, "via": "lan" },
                 ],
             })
         );

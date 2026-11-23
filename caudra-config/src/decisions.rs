@@ -19,7 +19,7 @@ const OPENAI_DEFAULT_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
 const GOOGLE_DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_RERANK_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_RERANK_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 90;
 const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
 const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
@@ -277,6 +277,8 @@ macro_rules! features {
         }
 
         impl DecisionFeatures {
+            pub const OFF: Self = Self { $($field: FeatureMode::Off,)+ };
+
             pub const ALL: &[DecisionFeature] = &[$(DecisionFeature {
                 name: stringify!($field),
                 modes: &[FeatureMode::Off, FeatureMode::Shadow $(, FeatureMode::$mode)+],
@@ -299,39 +301,39 @@ macro_rules! features {
 }
 
 features! {
-    permission_advice: [Advise],
+    permission_advice: [Advise] = Advise,
         "Add warnings to an existing permission prompt without delaying the answer.";
-    auto_screening: [Enforce],
+    auto_screening: [Enforce] = Enforce,
         "Escalate an eligible Auto call to a prompt on a flag or engine failure. Only `enforce` lets Auto run scripts and other lines that cannot be checked command by command. No answer channel means denial.";
-    shell_effect: [Advise],
+    shell_effect: [Advise] = Advise,
         "Warn about possible project writes during Plan review only when `shell_writes` is configured. Never establish read-only authority.";
-    content_screening: [Advise, Enforce],
+    content_screening: [Advise, Enforce] = Enforce,
         "Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
-    skill_suggestions: [Advise],
+    skill_suggestions: [Advise] = Advise,
         "Suggest a shortlisted skill. The agent still chooses whether to load it.";
     code_suggestions: [Advise] = Advise,
         "Suggest an available `code` module for the request and show one of its calls.";
-    goal_prescreen: [Enforce],
+    goal_prescreen: [Enforce] = Enforce,
         "Skip an unlikely-to-pass goal evaluation within the continuation budget and continue work. Only the normal evaluator can certify completion.";
-    subagent_routing: [Enforce],
+    subagent_routing: [Enforce] = Enforce,
         "Choose a model job for a new unpinned subagent from its task label, mode, profile, and a redacted prompt excerpt. Explicit jobs, models chosen on the `task` call, profile pins, and continuations keep their routing.";
-    question_tool_nudge: [Advise],
+    question_tool_nudge: [Advise] = Advise,
         "At a main-session handoff with a usable question tool, advise adds one visible reminder per user-input episode to ask a live user question through that tool. Shadow only evaluates. Uses a redacted, bounded request and reply excerpt. Uncertainty and failures leave the reply unchanged.";
-    memory_search: [Enforce],
+    memory_search: [Enforce] = Enforce,
         "Rerank the memory tool's keyword matches against the agent's query and omit those judged unrelated, saying how many were omitted. Sends the query and each candidate note's name, heading, and a redacted body excerpt.";
-    history_search: [Enforce],
+    history_search: [Enforce] = Enforce,
         "Rerank session history search's keyword matches against the agent's query, drop those judged unrelated, and return the rest best first. Sends the query and each candidate's kind, tool, date, session title, and a redacted excerpt.";
-    memory_recall: [Advise],
+    memory_recall: [Advise] = Advise,
         "Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt.";
-    memory_duplicates: [Advise],
+    memory_duplicates: [Advise] = Advise,
         "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Sends redacted excerpts of the new note and of keyword-matched notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
-    compaction_retention: [Enforce],
+    compaction_retention: [Enforce] = Enforce,
         "During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts.";
-    output_pointers: [Advise],
+    output_pointers: [Advise] = Advise,
         "When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines.";
-    source_code_context: [Enforce],
+    source_code_context: [Enforce] = Enforce,
         "In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text.";
 }
 
@@ -504,6 +506,19 @@ impl DecisionThresholds {
     }
 }
 
+/// How far a project's disabling of Auto screening reaches. Layers keep the
+/// strongest restriction any of them set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AutoRestriction {
+    #[default]
+    None,
+    /// The project disabled screening that is on only by default, which
+    /// matters only while an endpoint can screen.
+    WithEndpoint,
+    /// The project disabled screening the global config sets explicitly.
+    Always,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RawDecisionsConfig {
@@ -526,7 +541,7 @@ pub struct RawDecisionsConfig {
     #[serde(skip)]
     project_error: Option<DecisionsConfigError>,
     #[serde(skip)]
-    auto_screening_restricted: bool,
+    auto_restriction: AutoRestriction,
 }
 
 /// The shared `[decisions]` settings joined with the active endpoint, which
@@ -540,7 +555,7 @@ pub struct DecisionsConfig {
     pub log_retention_days: u32,
     pub features: DecisionFeatures,
     pub thresholds: DecisionThresholds,
-    pub auto_screening_restricted: bool,
+    pub auto_restriction: AutoRestriction,
 }
 
 impl Default for DecisionsConfig {
@@ -553,7 +568,7 @@ impl Default for DecisionsConfig {
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             features: DecisionFeatures::default(),
             thresholds: DecisionThresholds::default(),
-            auto_screening_restricted: false,
+            auto_restriction: AutoRestriction::None,
         }
     }
 }
@@ -581,7 +596,7 @@ impl RawDecisionsConfig {
         );
         self.features.overlay(overlay.features);
         self.project_error = self.project_error.take().or(overlay.project_error);
-        self.auto_screening_restricted |= overlay.auto_screening_restricted;
+        self.auto_restriction = self.auto_restriction.max(overlay.auto_restriction);
     }
 
     pub(crate) fn restrict(&mut self, overlay: Self) {
@@ -616,14 +631,30 @@ impl RawDecisionsConfig {
                 return Err(DecisionsConfigError::ProjectOverride(field));
             }
         }
-        let screening_restricted = self.features.auto_screening == Some(FeatureMode::Enforce)
-            && (overlay.features.auto_screening == Some(FeatureMode::Off)
-                || (matches!(
-                    self.features.content_screening,
-                    Some(FeatureMode::Advise | FeatureMode::Enforce)
-                ) && overlay.features.content_screening == Some(FeatureMode::Off)));
+        let defaults = DecisionFeatures::default();
+        let disables_screening = |auto: Option<&FeatureMode>, content: Option<&FeatureMode>| {
+            auto == Some(&FeatureMode::Enforce)
+                && (overlay.features.auto_screening == Some(FeatureMode::Off)
+                    || (matches!(content, Some(FeatureMode::Advise | FeatureMode::Enforce))
+                        && overlay.features.content_screening == Some(FeatureMode::Off)))
+        };
+        let auto = self.features.auto_screening.as_ref();
+        let content = self.features.content_screening.as_ref();
+        let restriction = if disables_screening(auto, content) {
+            AutoRestriction::Always
+        } else if disables_screening(
+            auto.or(Some(&defaults.auto_screening)),
+            content.or(Some(&defaults.content_screening)),
+        ) {
+            AutoRestriction::WithEndpoint
+        } else {
+            AutoRestriction::None
+        };
         self.features.restrict(overlay.features)?;
-        self.auto_screening_restricted |= screening_restricted || overlay.auto_screening_restricted;
+        self.auto_restriction = self
+            .auto_restriction
+            .max(restriction)
+            .max(overlay.auto_restriction);
         if overlay.log.is_some() {
             self.log = overlay.log;
         }
@@ -690,7 +721,7 @@ impl RawDecisionsConfig {
                 .unwrap_or(DEFAULT_LOG_RETENTION_DAYS),
             features: self.features.resolve()?,
             thresholds: self.thresholds.unwrap_or_default(),
-            auto_screening_restricted: self.auto_screening_restricted,
+            auto_restriction: self.auto_restriction,
         };
         config.validate()?;
         Ok(config)
@@ -760,6 +791,16 @@ impl DecisionsConfig {
             description: "Probability thresholds, all finite and from 0 to 1 inclusive.",
         },
     ];
+
+    /// Whether a project disabled Auto screening that this config requires,
+    /// so every eligible Auto call must prompt.
+    pub fn restricts_auto(&self) -> bool {
+        match self.auto_restriction {
+            AutoRestriction::None => false,
+            AutoRestriction::WithEndpoint => self.endpoint.is_some(),
+            AutoRestriction::Always => true,
+        }
+    }
 
     pub fn with_endpoint(self, endpoint: Option<DecisionEndpoint>) -> Self {
         Self { endpoint, ..self }
@@ -1088,11 +1129,12 @@ fn parse_base_url(
 #[cfg(test)]
 mod tests {
     use super::{
-        DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS, DecisionApiKey,
-        DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset, DecisionProtocol,
-        DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE, FeatureMode,
-        GOOGLE_FULL_ENDPOINT_MESSAGE, INVALID_BASE_URL_MESSAGE, INVALID_CREDENTIAL_MESSAGE,
-        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
+        AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS,
+        DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset,
+        DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
+        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, INVALID_BASE_URL_MESSAGE,
+        INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
+        RawDecisionsConfig,
     };
     use crate::{ConfigError, RawConfig};
     use caudra_storage::auth::NameError;
@@ -1153,7 +1195,11 @@ mod tests {
         assert_eq!(config.features.code_suggestions, FeatureMode::Advise);
         assert!(!config.log);
         assert!(config.thresholds.shell_writes.is_none());
-        assert_eq!(config.features.question_tool_nudge, FeatureMode::Off);
+        assert_eq!(config.features.question_tool_nudge, FeatureMode::Advise);
+        assert_eq!(config.features.auto_screening, FeatureMode::Enforce);
+        assert_eq!(config.features.content_screening, FeatureMode::Enforce);
+        assert_eq!(config.features.memory_nudge, FeatureMode::Off);
+        assert!(!config.restricts_auto());
         assert_eq!(
             config.thresholds.question_tool_nudge,
             super::DEFAULT_QUESTION_TOOL_NUDGE
@@ -1681,20 +1727,20 @@ mod tests {
         assert_eq!(config.log_retention_days, 7);
     }
 
-    #[test_case("enforce", "off", "auto_screening = 'off'", true; "required_screening_disabled")]
-    #[test_case("enforce", "advise", "content_screening = 'off'", true; "required_taint_protection_disabled")]
-    #[test_case("enforce", "enforce", "content_screening = 'off'", true; "withholding_taint_protection_disabled")]
-    #[test_case("enforce", "shadow", "content_screening = 'off'", false; "shadow_content_has_no_policy_effect")]
-    #[test_case("enforce", "off", "content_screening = 'off'", false; "already_disabled_content")]
-    #[test_case("enforce", "advise", "", false; "no_restriction")]
-    #[test_case("off", "advise", "content_screening = 'off'", false; "global_auto_screening_off")]
-    #[test_case("off", "off", "auto_screening = 'off'", false; "global_off_baseline")]
-    #[test_case("shadow", "advise", "auto_screening = 'off'", false; "shadow_has_no_policy_effect")]
+    #[test_case("enforce", "off", "auto_screening = 'off'", AutoRestriction::Always; "required_screening_disabled")]
+    #[test_case("enforce", "advise", "content_screening = 'off'", AutoRestriction::Always; "required_taint_protection_disabled")]
+    #[test_case("enforce", "enforce", "content_screening = 'off'", AutoRestriction::Always; "withholding_taint_protection_disabled")]
+    #[test_case("enforce", "shadow", "content_screening = 'off'", AutoRestriction::None; "shadow_content_has_no_policy_effect")]
+    #[test_case("enforce", "off", "content_screening = 'off'", AutoRestriction::None; "already_disabled_content")]
+    #[test_case("enforce", "advise", "", AutoRestriction::None; "no_restriction")]
+    #[test_case("off", "advise", "content_screening = 'off'", AutoRestriction::None; "global_auto_screening_off")]
+    #[test_case("off", "off", "auto_screening = 'off'", AutoRestriction::None; "global_off_baseline")]
+    #[test_case("shadow", "advise", "auto_screening = 'off'", AutoRestriction::None; "shadow_has_no_policy_effect")]
     fn project_disabling_required_screening_requires_auto_prompts(
         auto: &str,
         content: &str,
         project_features: &str,
-        restricted: bool,
+        restriction: AutoRestriction,
     ) {
         let mut global: RawConfig = toml::from_str(&format!(
             "[decisions.features]\nauto_screening = '{auto}'\ncontent_screening = '{content}'"
@@ -1704,7 +1750,11 @@ mod tests {
         global.merge(project);
         global.merge(RawConfig::default());
         let config = global.into_config(false).unwrap().decisions;
-        assert_eq!(config.auto_screening_restricted, restricted);
+        assert_eq!(config.auto_restriction, restriction);
+        assert_eq!(
+            config.restricts_auto(),
+            restriction == AutoRestriction::Always
+        );
         if project_features.contains("auto_screening") {
             assert_eq!(config.features.auto_screening, FeatureMode::Off);
         }
@@ -1713,17 +1763,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn project_off_preserves_unconfigured_auto_baseline() {
-        let mut global = RawConfig::default();
-        global.merge(
-            toml::from_str(
-                "[decisions.features]\nauto_screening = 'off'\ncontent_screening = 'off'",
-            )
-            .unwrap(),
-        );
+    #[test_case("", "auto_screening = 'off'", AutoRestriction::WithEndpoint; "default_screening_disabled")]
+    #[test_case("", "content_screening = 'off'", AutoRestriction::WithEndpoint; "default_taint_protection_disabled")]
+    #[test_case("content_screening = 'advise'", "content_screening = 'off'", AutoRestriction::WithEndpoint; "default_auto_with_global_content")]
+    #[test_case("auto_screening = 'off'", "content_screening = 'off'", AutoRestriction::None; "global_auto_off")]
+    #[test_case("", "skill_suggestions = 'off'", AutoRestriction::None; "unrelated_feature")]
+    fn project_disabling_default_screening_restricts_auto_only_with_an_endpoint(
+        global_features: &str,
+        project_features: &str,
+        restriction: AutoRestriction,
+    ) {
+        let mut global: RawConfig =
+            toml::from_str(&format!("[decisions.features]\n{global_features}")).unwrap();
+        global.merge(toml::from_str(&format!("[decisions.features]\n{project_features}")).unwrap());
         let config = global.into_config(false).unwrap().decisions;
-        assert!(!config.auto_screening_restricted);
+        assert_eq!(config.auto_restriction, restriction);
+        assert!(!config.restricts_auto());
+        let endpoint = DecisionEndpoint::new(
+            NAME,
+            DecisionProtocol::TypeSafe,
+            LOCAL_BASE_URL.parse().unwrap(),
+        );
+        assert_eq!(
+            config.with_endpoint(Some(endpoint)).restricts_auto(),
+            restriction != AutoRestriction::None
+        );
     }
 
     #[test_case("question_tool_nudge", FeatureMode::Advise, true; "question_tool_nudge_disabled")]
@@ -1797,7 +1861,7 @@ mod tests {
     }
 
     #[test_case("api_key = 'secret'")]
-    #[test_case("auto_screening_restricted = false")]
+    #[test_case("auto_restriction = 'None'")]
     #[test_case("[features]\nunknown = 'shadow'")]
     #[test_case("[features]\ncode_context = 'shadow'")]
     #[test_case("[thresholds]\nunknown = 0.1")]

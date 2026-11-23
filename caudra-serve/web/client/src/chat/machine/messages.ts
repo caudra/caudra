@@ -7,6 +7,7 @@ import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
+import type { OutboxEntry } from "@/chat/outbox"
 import type { AskDraft } from "@/chat/question"
 import type { ShellTarget } from "@/chat/side-view"
 import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
@@ -55,6 +56,8 @@ export type Intent =
   | { type: "CancelledHeld"; messageId: string }
   /** Resend on a prompt that may have reached a session that could run it twice: the person says it did not. */
   | { type: "ResentHeld"; messageId: string }
+  /** Prompts another entry for the same server held: they wait after this one's own, each once. */
+  | { type: "AdoptedHeld"; prompts: readonly OutboxEntry[] }
   /** Shows a session as the app saved it, until its load replaces what it shows. */
   | { type: "OpenedSaved"; session: ChatSession }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }

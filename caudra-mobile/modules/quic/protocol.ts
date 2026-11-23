@@ -38,6 +38,12 @@ export interface QuicModule {
   punch?(url: string, headers: Record<string, string>): Promise<Punched>
   /** Opens later sockets to `host` at `port` at `candidates` first, past the relay, until the network changes. None opens them through the relay again. */
   prefer?(host: string, port: number, candidates: string[]): void
+  /**
+   * Opens later sockets to `host` at `port` only at `candidates`, addresses on the phone's tailnet or local network,
+   * until the network changes. An opening that fails there is `unanswered`, never sent through the relay. None opens
+   * them through the relay again. Absent where the platform has no such call.
+   */
+  pin?(host: string, port: number, candidates: string[]): void
   addListener(event: "onSocketEvent", listener: (event: QuicEvent) => void): EventSubscription
   /** The phone's network changed, and the sockets moved to it. */
   addListener(event: "onNetworkChanged", listener: () => void): EventSubscription

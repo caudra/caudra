@@ -36,6 +36,7 @@ fn qn_config(mode: FeatureMode) -> DecisionsConfig {
         )),
         log: true,
         timeout_ms: QN_TIMEOUT_MS,
+        features: DecisionFeatures::OFF,
         ..DecisionsConfig::default()
     };
     config.features.question_tool_nudge = mode;

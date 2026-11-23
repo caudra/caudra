@@ -149,7 +149,7 @@ mod tests {
     use async_trait::async_trait;
     use caudra_config::ModelPolicy;
     use caudra_config::decisions::{
-        DecisionEndpoint, DecisionProtocol, DecisionsConfig, FeatureMode,
+        DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_providers::Model;
@@ -191,6 +191,7 @@ mod tests {
                 DecisionProtocol::TypeSafe,
                 BASE_URL.parse().unwrap(),
             )),
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.content_screening = content_screening;

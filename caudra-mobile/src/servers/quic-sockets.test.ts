@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 
 import { ABNORMAL_CLOSURE, INVALID_STATE_ERROR, NORMAL_CLOSURE, offerNativeSockets, openSocket, READY_STATE, type Socket, type SocketEventMap } from "@/transport/socket"
 import { BACKLOGGED, REFUSED, UNAVAILABLE, type QuicEvent, type QuicModule } from "../../modules/quic/protocol"
-import { createQuicSockets, openPlatformSocket, type SocketTransport } from "~/servers/quic-sockets"
+import { createQuicSockets, openPlatformSocket, type NearbyRoute, type SocketTransport } from "~/servers/quic-sockets"
 
 const HOST = "quiet-otter.d.caudra.net"
 const SOCKET_URL = `wss://${HOST}/api/acp?node=self`
@@ -13,6 +13,9 @@ const OPENED: QuicEvent = { id: 0, type: "opened", protocol: PROTOCOLS[0]! }
 const UNANSWERED: QuicEvent = { id: 0, type: "unanswered", unreached: "timedOut", reason: "" }
 const LOST: SocketEventMap["close"] = { code: ABNORMAL_CLOSURE, reason: "", wasClean: false }
 const NOT_A_STRING = "The URL is not a string"
+const HTTPS_PORT = 443
+const NEARBY: NearbyRoute = { address: "100.64.0.2:41641", origin: "http://100.64.0.2:22837" }
+const NEARBY_SOCKET_URL = `${NEARBY.origin.replace("http:", "ws:")}/api/acp?node=self`
 
 const realWebSocket = globalThis.WebSocket
 
@@ -23,7 +26,7 @@ afterEach(() => {
 
 /** A quic module the test answers for, as the native side would. */
 function fakeQuic() {
-  const calls = { opened: [] as string[], sent: [] as (string | number[])[], closed: [] as [number | null, string][], released: [] as number[] }
+  const calls = { opened: [] as string[], sent: [] as (string | number[])[], closed: [] as [number | null, string][], released: [] as number[], pinned: [] as [string, number, string[]][] }
   let refusal: unknown = null
   let sendRefusal: unknown = null
   let releaseRefused = false
@@ -50,6 +53,7 @@ function fakeQuic() {
       calls.released.push(id)
       if (releaseRefused) throw new Error("released twice")
     },
+    pin: (host, port, candidates) => void calls.pinned.push([host, port, candidates]),
     addListener,
   }
   const coded = (code: string | null) => (code === null ? null : Object.assign(new Error(code), { code }))
@@ -92,12 +96,12 @@ function webSockets() {
   return { opened, open }
 }
 
-function transport() {
+function transport(native: (quic: ReturnType<typeof fakeQuic>) => QuicModule | null = (quic) => quic.native) {
   const quic = fakeQuic()
   const web = webSockets()
   const heard: [string, SocketTransport][] = []
-  const openQuic = createQuicSockets(quic.native, web.open, (host, over) => heard.push([host, over]))
-  return { quic, web, heard, open: (url = SOCKET_URL) => openQuic(new URL(url), PROTOCOLS) }
+  const sockets = createQuicSockets(native(quic), web.open, (host, over) => heard.push([host, over]))
+  return { quic, web, heard, nearby: sockets.nearby, open: (url = SOCKET_URL) => sockets.open(new URL(url), PROTOCOLS) }
 }
 
 /** Every event `socket` dispatches, in order. */
@@ -142,7 +146,7 @@ test.each([
 })
 
 test("without the quic module every socket opens as a WebSocket", () => {
-  expect(createQuicSockets(null, webSockets().open)(new URL(SOCKET_URL), PROTOCOLS)).toBeNull()
+  expect(createQuicSockets(null, webSockets().open).open(new URL(SOCKET_URL), PROTOCOLS)).toBeNull()
 })
 
 test("a module that cannot start opens that socket and every later one as a WebSocket, whatever the network", () => {
@@ -226,7 +230,7 @@ test("a socket after one that went unanswered opens as a platform WebSocket give
   const quic = fakeQuic()
   globalThis.WebSocket = StrictWebSocket as unknown as typeof WebSocket
   StrictWebSocket.made = []
-  offerNativeSockets(createQuicSockets(quic.native, openPlatformSocket))
+  offerNativeSockets(createQuicSockets(quic.native, openPlatformSocket).open)
 
   openSocket(SOCKET_URL, PROTOCOLS)
   quic.tell(UNANSWERED)
@@ -391,4 +395,67 @@ test("an open socket carries text and binary messages both ways and closes clean
   expect(quic.calls.sent).toEqual(["hello", [1, 2, 3]])
   expect(quic.calls.closed).toEqual([[NORMAL_CLOSURE, BYE]])
   expect(events).toEqual(["open", "hi", { code: NORMAL_CLOSURE, reason: BYE, wasClean: true }])
+})
+
+test("a host on a nearby route pins its sockets to the route's address before each, and they are heard over QUIC, not punched", () => {
+  const { quic, heard, nearby, open } = transport()
+
+  expect(nearby(HOST, NEARBY)).toBe(true)
+  open()
+  expect(nearby(HOST, NEARBY)).toBe(true)
+  quic.tell({ ...OPENED, direct: true })
+
+  expect(quic.calls.pinned).toEqual([[HOST, HTTPS_PORT, [NEARBY.address]], [HOST, HTTPS_PORT, [NEARBY.address]]])
+  expect(quic.calls.opened).toEqual([SOCKET_URL])
+  expect(heard).toEqual([[HOST, "quic"]])
+})
+
+test.each<[string, (quic: ReturnType<typeof fakeQuic>) => QuicModule | null]>([
+  ["a module without pin, as on iOS", (quic) => ({ ...quic.native, pin: undefined })],
+  ["no quic module", () => null],
+])("with %s no route is nearby, so sockets open at the address the app picked", (_, native) => {
+  const { quic, nearby } = transport(native)
+
+  expect(nearby(HOST, NEARBY)).toBe(false)
+  expect(quic.calls.pinned).toEqual([])
+})
+
+test("a nearby opening that never went out opens a WebSocket at the route's origin, never the relay, and later sockets skip the route until the network changes", () => {
+  const { quic, web, nearby, open } = transport()
+  nearby(HOST, NEARBY)
+  open()
+
+  quic.tell(UNANSWERED)
+
+  expect(web.opened.map(({ url, protocols }) => [url, protocols])).toEqual([[NEARBY_SOCKET_URL, PROTOCOLS]])
+  expect(nearby(HOST, NEARBY)).toBe(false)
+  expect(quic.calls.pinned.at(-1)).toEqual([HOST, HTTPS_PORT, []])
+  quic.moved()
+  expect(nearby(HOST, NEARBY)).toBe(true)
+})
+
+test("a module that cannot start opens a nearby socket as a WebSocket at the route's origin", () => {
+  const { quic, web, nearby, open } = transport()
+  nearby(HOST, NEARBY)
+  quic.refuse(UNAVAILABLE)
+
+  open()
+
+  expect(web.opened.map(({ url }) => url)).toEqual([NEARBY_SOCKET_URL])
+  expect(nearby(HOST, NEARBY)).toBe(false)
+})
+
+test("leaving a nearby route unpins its host once, and a network change forgets the route", () => {
+  const { quic, web, nearby, open } = transport()
+  nearby(HOST, NEARBY)
+
+  expect(nearby(HOST, null)).toBe(false)
+  expect(nearby(HOST, null)).toBe(false)
+  expect(quic.calls.pinned).toEqual([[HOST, HTTPS_PORT, [NEARBY.address]], [HOST, HTTPS_PORT, []]])
+
+  nearby(HOST, NEARBY)
+  quic.moved()
+  open()
+  quic.tell(UNANSWERED)
+  expect(web.opened.map(({ url }) => url)).toEqual([SOCKET_URL])
 })

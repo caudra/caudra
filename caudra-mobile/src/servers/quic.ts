@@ -7,6 +7,6 @@ import { createQuicSockets, openPlatformSocket, type SocketTransport } from "~/s
 export const socketTransports = createStore<Partial<Record<string, SocketTransport>>>(() => ({}))
 
 /** Opens the app's sockets over QUIC where the build has the quic module and they go to a connect address. */
-export const openQuicSocket = createQuicSockets(quic, openPlatformSocket, (host, transport) => {
+export const quicSockets = createQuicSockets(quic, openPlatformSocket, (host, transport) => {
   if (socketTransports.getState()[host] !== transport) socketTransports.setState({ [host]: transport })
 })

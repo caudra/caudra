@@ -1269,7 +1269,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_config::{Effect, FeatureFlags, PermissionRule, PermissionsConfig};
     use caudra_decision::{
         Answer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest as EngineRequest,
@@ -1900,6 +1900,7 @@ mod tests {
                     DecisionProtocol::TypeSafe,
                     DECISION_BASE_URL.parse().unwrap(),
                 )),
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             let state = StateDir::from_path(dir.path().join("state"));

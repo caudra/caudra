@@ -1,5 +1,6 @@
 use super::*;
 use crate::components::link_modal::PHONE_LOADING;
+use caudra_config::decisions::DecisionFeatures;
 use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
@@ -1734,6 +1735,7 @@ fn decisions_command_reads_configuration_without_probing(mode: PermissionMode) {
                 DECISIONS_TEST_BASE_URL.parse().unwrap(),
             )
         }),
+        features: DecisionFeatures::OFF,
         ..Default::default()
     };
     let decisions = Decisions::new(config, &app.storage).unwrap();

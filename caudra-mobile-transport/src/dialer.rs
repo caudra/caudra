@@ -1,7 +1,8 @@
 //! Where a socket's QUIC connection comes from: the TLS it trusts, the
 //! transport it is bounded by, the endpoint every connection sends from
 //! and punches holes from, the candidates past the relay a punch got
-//! through to, the connections sockets share, and the runtime they run on.
+//! through to or the app pinned a host to, the connections sockets share,
+//! and the runtime they run on.
 
 use std::collections::HashMap;
 use std::io;
@@ -49,6 +50,14 @@ const LINGER: Duration = Duration::from_secs(10);
 /// before the socket dials through the relay instead. A punch just opened
 /// the path, so a handshake there is quick or never comes.
 const DIRECT_WITHIN: Duration = Duration::from_secs(1);
+
+/// Where a host's connections go past the relay: first to `candidates`,
+/// or with `only`, nowhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Preferred {
+    candidates: Vec<SocketAddr>,
+    only: bool,
+}
 
 static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
@@ -99,8 +108,8 @@ impl Default for Timing {
 /// certificate against a set of roots, never send early data, which a
 /// replay could repeat, and carry every socket to their host until they
 /// fail, drain, or linger unused. A host's connections go first to the
-/// candidates a punch preferred for it, under the host's name, until the
-/// network changes.
+/// candidates a punch preferred for it, or only to those the app pinned it
+/// to, under the host's name, until the network changes.
 #[derive(Clone)]
 pub struct Dialer {
     client: ClientConfig,
@@ -108,7 +117,7 @@ pub struct Dialer {
     endpoint: Endpoint,
     /// What punches from the endpoint's socket, anew for each socket.
     puncher: Arc<Mutex<Puncher>>,
-    preferred: Arc<Mutex<HashMap<Origin, Vec<SocketAddr>>>>,
+    preferred: Arc<Mutex<HashMap<Origin, Preferred>>>,
     pool: Arc<Pool>,
     timing: Timing,
     #[cfg(debug_assertions)]
@@ -221,7 +230,7 @@ impl Dialer {
             .clone()
     }
 
-    fn preferred(&self) -> MutexGuard<'_, HashMap<Origin, Vec<SocketAddr>>> {
+    fn preferred(&self) -> MutexGuard<'_, HashMap<Origin, Preferred>> {
         self.preferred
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -233,13 +242,33 @@ impl Dialer {
     /// session the host's sockets share takes no later socket, which dials
     /// anew, and carries its own until they close.
     pub fn prefer(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
+        self.choose(host, port, candidates, false);
+    }
+
+    /// Dials later sockets to `host` at `port` only at `candidates`,
+    /// addresses on the device's tailnet or local network, under the host's
+    /// name, until the network changes: a dial there that fails leaves the
+    /// socket unanswered, never dialled through the relay. None dials them
+    /// through the relay again.
+    pub fn pin(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
+        self.choose(host, port, candidates, true);
+    }
+
+    /// Sets where later sockets to `host` at `port` dial, in place of what
+    /// [`Self::prefer`] or [`Self::pin`] set before. Setting the same
+    /// candidates the same way again keeps the session they share.
+    fn choose(&self, host: &str, port: u16, candidates: Vec<SocketAddr>, only: bool) {
         let origin = Origin::new(host, port);
-        if candidates.is_empty() {
+        let unchanged = if candidates.is_empty() {
             self.preferred().remove(&origin);
+            false
         } else {
-            self.preferred().insert(origin.clone(), candidates);
+            let chosen = Preferred { candidates, only };
+            self.preferred().insert(origin.clone(), chosen.clone()) == Some(chosen)
+        };
+        if !unchanged {
+            self.pool.renew(&origin);
         }
-        self.pool.renew(&origin);
     }
 
     pub(crate) fn runtime(&self) -> &Handle {
@@ -315,8 +344,22 @@ impl Dialer {
 
     /// A session to `host` at `port`, and whether it runs past the relay.
     async fn session(&self, host: &str, port: u16) -> Result<(Session, bool), Failure> {
-        if let Some(session) = self.direct_session(host, port).await {
-            return Ok((session, true));
+        let origin = Origin::new(host, port);
+        let preferred = self.preferred().get(&origin).cloned();
+        if let Some(preferred) = preferred {
+            if preferred.only {
+                let connection = connect(
+                    &self.endpoint,
+                    self.client.clone(),
+                    &preferred.candidates,
+                    host,
+                )
+                .await?;
+                return Ok((Session::new(connection, MAX_FIELD_SECTION).await?, true));
+            }
+            if let Some(session) = self.direct_session(host, &origin, preferred).await {
+                return Ok((session, true));
+            }
         }
         let addresses = self
             .resolve(host, port)
@@ -326,24 +369,32 @@ impl Dialer {
         Ok((Session::new(connection, MAX_FIELD_SECTION).await?, false))
     }
 
-    /// A session to `host` at the candidates a punch preferred for it at
-    /// `port`, if it starts within the direct time. Candidates it failed at
-    /// are no longer preferred.
-    async fn direct_session(&self, host: &str, port: u16) -> Option<Session> {
-        let origin = Origin::new(host, port);
-        let candidates = self.preferred().get(&origin)?.clone();
+    /// A session to `host` at the candidates a punch `preferred` for it at
+    /// `origin`, if it starts within the direct time. Candidates it failed
+    /// at are no longer preferred.
+    async fn direct_session(
+        &self,
+        host: &str,
+        origin: &Origin,
+        preferred: Preferred,
+    ) -> Option<Session> {
         let dialed = time::timeout(self.timing.direct_within, async {
-            let connection =
-                connect(&self.endpoint, self.client.clone(), &candidates, host).await?;
+            let connection = connect(
+                &self.endpoint,
+                self.client.clone(),
+                &preferred.candidates,
+                host,
+            )
+            .await?;
             Session::new(connection, MAX_FIELD_SECTION).await
         })
         .await;
         if let Ok(Ok(session)) = dialed {
             return Some(session);
         }
-        let mut preferred = self.preferred();
-        if preferred.get(&origin) == Some(&candidates) {
-            preferred.remove(&origin);
+        let mut kept = self.preferred();
+        if kept.get(origin) == Some(&preferred) {
+            kept.remove(origin);
         }
         None
     }

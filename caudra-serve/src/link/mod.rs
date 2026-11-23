@@ -68,7 +68,7 @@ use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
-use crate::connect::{DirectCandidate, PUNCH_IN, Punches, offered_candidates};
+use crate::connect::{DirectCandidate, PUNCH_IN, Punches, offered_candidates, told_candidates};
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -1356,8 +1356,8 @@ fn direct_offer(
         .and_then(|address| Url::parse(&address.url).ok())?
         .host_str()?
         .to_owned();
-    let offered = offered_candidates(candidates);
-    (!offered.is_empty()).then_some((server_name, offered))
+    let told = told_candidates(candidates);
+    (!told.is_empty()).then_some((server_name, told))
 }
 
 /// A paired node as listed, and as it is linked now if it is.

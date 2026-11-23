@@ -6,7 +6,7 @@ import { BottomSheet, SheetTitle } from "~/asks/controls"
 import type { ServerConnection } from "~/servers/connection"
 import { socketTransports } from "~/servers/quic"
 import type { SocketTransport } from "~/servers/quic-sockets"
-import { directVia, PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketTransport, type Route } from "~/servers/route"
+import { directVia, PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketHost, socketTransport, type Route } from "~/servers/route"
 
 const TITLE = "Connection"
 const ROUTE = "Route"
@@ -38,13 +38,14 @@ function RouteSheet({ route, transport, onClose }: { route: Route; transport: So
   )
 }
 
-/** How the phone reaches `connection`'s server, such as LAN, Relay · QUIC or Direct · QUIC, which opens the details when tapped. */
-export function RouteLabel({ connection }: { connection: Pick<ServerConnection, "route"> }) {
+/** How the phone reaches `connection`'s server, such as LAN, Tailscale · QUIC, Relay · QUIC or Direct · QUIC, which opens the details when tapped. */
+export function RouteLabel({ connection }: { connection: Pick<ServerConnection, "route" | "nearbyHost"> }) {
   const route = useStore(connection.route)
-  const heard = useStore(socketTransports, (transports) => (route === null ? undefined : transports[new URL(route.url).host]))
+  const nearbyHost = useStore(connection.nearbyHost)
+  const heard = useStore(socketTransports, (transports) => (route === null ? undefined : transports[socketHost(route.url, nearbyHost)]))
   const [open, setOpen] = useState(false)
   if (route === null) return null
-  const transport = socketTransport(route.url, heard)
+  const transport = socketTransport(route.url, nearbyHost, heard)
   const title = routeTitle(route, transport)
   return (
     <>

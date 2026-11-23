@@ -957,7 +957,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
-    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_providers::{Message, WorkflowEventOrigin, expand_message};
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog};
@@ -1262,6 +1262,7 @@ return result;
             }),
             timeout_ms: DECISION_TIMEOUT_MS,
             log: true,
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         let decisions =

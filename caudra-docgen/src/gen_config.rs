@@ -895,15 +895,20 @@ fn write_decisions_section(out: &mut String) {
          active. `caudra auth login --decision` adds one and makes it active. See \
          [Decision endpoints](/docs/providers/#decision-endpoints). With no active endpoint, \
          Caudra still validates this table. It starts no engine, sends no decision requests, \
-         reads no engine credentials, and leaves decision logs untouched. No passive feature or decision logging is enabled by default. Explicit \
+         reads no engine credentials, and leaves decision logs untouched. Once an endpoint is \
+         active, every feature except `memory_nudge` is on by default, as the \
+         [feature table](#decisions-features) lists. Decision logging stays off unless you set \
+         `log = true`. Explicit \
          workflow [`decide()` calls](/docs/workflows/#typed-decisions) and the MCP \
          [`decide()` and `rerank()` helpers](/docs/mcp/#decisions-and-reranking) need an active \
          endpoint but no passive feature.\n\n\
          These settings are global-only. Projects may set individual features \
          to `\"off\"`, set `log = false`, or keep or shorten inherited log retention. \
          Other project overrides are errors, even when they repeat a global value. \
-         Disabling globally required Auto screening or its active content screening restores \
-         prompting for eligible Auto calls. `base_url`, `protocol`, `model`, `api_key_env`, \
+         Disabling Auto screening or its active content screening restores prompting for \
+         eligible Auto calls. When the global file sets that screening explicitly, the prompting \
+         applies even with no active endpoint. When the screening is on only by default, it \
+         applies only while an endpoint is active. `base_url`, `protocol`, `model`, `api_key_env`, \
          and `allow_http` are not accepted here. The error for each one shows the \
          `providers.toml` table that replaces it. The [upgrade](#config-file-versions) \
          comments out `allow_remote`, because configuring an endpoint is now the consent to \
@@ -972,7 +977,7 @@ fn write_decisions_section(out: &mut String) {
     write_table(out, DecisionThresholds::FIELDS);
     out.push_str(
         "\n#### Question-tool nudge\n\n\
-         `question_tool_nudge` defaults to `off` and supports `off`, `shadow`, and `advise`. \
+         `question_tool_nudge` defaults to `advise` and supports `off`, `shadow`, and `advise`. \
          It checks an attempted final prose reply for a live request for the user to clarify, choose, \
          supply information, or approve a next step. It needs a configured engine and a usable \
          `question` tool with an answer channel in the main session. Subagents and frontends without \

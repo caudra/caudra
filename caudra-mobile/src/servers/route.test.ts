@@ -3,9 +3,11 @@ import { expect, test } from "bun:test"
 import { DIRECT_VIA, ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
 import type { AddressKind } from "~/servers/address"
 import type { SocketTransport } from "~/servers/quic-sockets"
-import { directVia, routeLabel, routePath, routeTitle, socketTransport } from "~/servers/route"
+import { directVia, routeLabel, routePath, routeTitle, socketHost, socketTransport } from "~/servers/route"
 
-const RELAY_URL = "https://quiet-otter.d.caudra.net"
+const RELAY_HOST = "quiet-otter.d.caudra.net"
+const RELAY_URL = `https://${RELAY_HOST}`
+const HOME_LAN = "http://192.168.1.20:22837"
 
 test.each<[string, AddressKind, RoutePath]>([
   ["http://192.168.1.20:22837", "direct", "lan"],
@@ -25,13 +27,23 @@ test.each<[string, AddressKind, RoutePath]>([
   expect(routeLabel({ url, kind })).toBe(ROUTE_PATHS[path])
 })
 
-test.each<[string, SocketTransport | undefined, SocketTransport | undefined]>([
-  [RELAY_URL, "quic", "quic"],
-  [RELAY_URL, "websocket", "websocket"],
-  [RELAY_URL, undefined, undefined],
-  ["http://192.168.1.20:22837", undefined, "websocket"],
-])("sockets to %s heard as %s run over %s", (url, heard, transport) => {
-  expect(socketTransport(url, heard)).toBe(transport)
+test.each<[string, string | null, SocketTransport | undefined, SocketTransport | undefined]>([
+  [RELAY_URL, null, "quic", "quic"],
+  [RELAY_URL, null, "websocket", "websocket"],
+  [RELAY_URL, null, undefined, undefined],
+  [HOME_LAN, null, undefined, "websocket"],
+  [HOME_LAN, RELAY_HOST, "quic", "quic"],
+  [HOME_LAN, RELAY_HOST, "websocket", "websocket"],
+])("sockets on the route to %s, over nearby QUIC to %s, heard as %s run over %s", (url, nearbyHost, heard, transport) => {
+  expect(socketTransport(url, nearbyHost, heard)).toBe(transport)
+})
+
+test.each([
+  [HOME_LAN, null, "192.168.1.20:22837"],
+  [HOME_LAN, RELAY_HOST, RELAY_HOST],
+  [RELAY_URL, null, RELAY_HOST],
+])("sockets on the route to %s, over nearby QUIC to %s, open at %s", (url, nearbyHost, host) => {
+  expect(socketHost(url, nearbyHost)).toBe(host)
 })
 
 test("the title names QUIC only when the sockets run over it, and the direct path once they run through a punched hole", () => {

@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::Path;
 #[cfg(unix)]
@@ -40,7 +40,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 
 #[cfg(unix)]
 use super::channels::serve_control;
@@ -48,7 +48,7 @@ use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
-use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Target};
+use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Target};
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
 use crate::print_line;
@@ -82,8 +82,8 @@ pub struct LinkStore {
     /// How long one try at a connect address gets, from its dial to its
     /// proven handshake.
     connect_deadline: Duration,
-    /// How long after a link through a connect address the first probe of
-    /// the hub's other addresses runs.
+    /// How long after a link that probes, as one through a connect address
+    /// does, the first probe runs.
     first_probe: Duration,
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
@@ -367,13 +367,15 @@ pub(crate) struct Dialer {
     pub stop: CancellationToken,
 }
 
-/// A link a handshake proved, what carries it if to a connect address, and
-/// the endpoint of the QUIC connection that carries it.
+/// A link a handshake proved, what carries it if to a connect address, the
+/// endpoint of the QUIC connection that carries it, and the IP address it
+/// dialed, when its address named one.
 pub(super) struct Linked<S = Session> {
     pub(super) session: S,
     path: LinkPath,
     transport: Option<LinkTransport>,
     endpoint: Option<LinkEndpoint>,
+    ip: Option<IpAddr>,
 }
 
 /// A link started over a proven session, its driver running.
@@ -386,6 +388,8 @@ struct Live {
     transport: Option<LinkTransport>,
     /// The endpoint its QUIC connection sends from, if it runs over QUIC.
     endpoint: Option<LinkEndpoint>,
+    /// The IP address it dialed, when its address named one.
+    ip: Option<IpAddr>,
     /// Notes it as the link open to its hub, once a move made it so.
     opened: Option<Opened>,
 }
@@ -500,6 +504,7 @@ impl Dialer {
             path,
             transport,
             endpoint,
+            ip,
         } = linked;
         let hub_identity = session.peer_identity().clone();
         let options = LinkOptions {
@@ -519,6 +524,7 @@ impl Dialer {
                 path,
                 transport,
                 endpoint,
+                ip,
                 opened: None,
             }),
             Err(error) => {
@@ -530,8 +536,9 @@ impl Dialer {
 
     /// Serves `hub` over `live` until the link drops, until the node stops,
     /// the hub's pin goes, or the hub closes the link because it revoked the
-    /// node, or until a probe moved the link off a connect address. `epoch`
-    /// counts the links to `hub`, the one a move starts too.
+    /// node, or until a probe moved the link off a connect address or off TCP
+    /// to a nearby address. `epoch` counts the links to `hub`, the one a
+    /// move starts too.
     async fn serve(
         &self,
         hub: &Hub,
@@ -546,6 +553,7 @@ impl Dialer {
             path,
             transport,
             endpoint,
+            ip,
             opened,
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
@@ -582,12 +590,18 @@ impl Dialer {
             }
         });
         let probing = match hub {
-            Hub::Paired { id, .. } if path == LinkPath::Relay => Some(id.as_str()),
-            _ => None,
+            Hub::Paired { id, .. } => {
+                Probing::of(path, transport, ip).map(|probing| (id.as_str(), probing))
+            }
+            #[cfg(unix)]
+            Hub::Local(_) => None,
         };
         let punching = endpoint
             .as_ref()
-            .filter(|_| transport == Some(LinkTransport::Quic) && probing.is_some())
+            .filter(|_| {
+                transport == Some(LinkTransport::Quic)
+                    && matches!(probing, Some((_, Probing::Relay)))
+            })
             .map(|endpoint| (&link, endpoint));
         let mut punches = if punching.is_some() {
             MAX_PUNCH_ROUNDS
@@ -615,7 +629,7 @@ impl Dialer {
                     }
                     break Ok(Serving::Ended(None));
                 },
-                proven = self.probed(probing, &mut schedule, punching, &mut punches) => {
+                proven = self.probed(probing.as_ref(), &mut schedule, punching, &mut punches) => {
                     if let Some(moved) = self.switch(hub, proven, *epoch + 1, &mut driven).await {
                         *epoch += 1;
                         break Ok(Serving::Moved(Box::new(moved)));
@@ -635,25 +649,26 @@ impl Dialer {
         end
     }
 
-    /// A link to paired hub `id` that a probe of its direct and Tailscale
-    /// addresses and its direct endpoint proved as `schedule` says, and the
-    /// target, punching over `punching`, the link and the endpoint it sends
-    /// from, while `punches` has rounds left. Without `id`, as for a link
-    /// that no connect address carries, it never resolves.
+    /// A link to paired hub `id` that a probe from a link `probing` runs
+    /// over proved as `schedule` says, and the target, punching over
+    /// `punching`, the link and the endpoint it sends from, while `punches`
+    /// has rounds left. Without `probing`, as for a link that probes for
+    /// nothing, it never resolves.
     async fn probed(
         &self,
-        id: Option<&str>,
+        probing: Option<&(&str, Probing)>,
         schedule: &mut ProbeSchedule,
         punching: Option<(&Link, &LinkEndpoint)>,
         punches: &mut u32,
     ) -> (Linked, Target) {
-        let Some(id) = id else {
+        let Some((id, probing)) = probing else {
             return std::future::pending().await;
         };
-        let store = &self.store;
+        let (store, id) = (&self.store, *id);
         probe::probe(
             store,
             id,
+            probing,
             schedule,
             punches,
             caudra_config::proxy_route,
@@ -665,7 +680,10 @@ impl Dialer {
                         linked(store, &address, Cycle::Shared, handshake).await
                     }
                     Target::Direct { url, address } => {
-                        linked_direct(store, &url, address, handshake).await
+                        linked_direct(store, &url, address, LinkPath::Direct, handshake).await
+                    }
+                    Target::Nearby { url, address, path } => {
+                        linked_direct(store, &url, address, path, handshake).await
                     }
                     Target::Punch { url } => match punching {
                         Some(punching) => linked_punched(store, &url, punching, handshake).await,
@@ -710,7 +728,7 @@ impl Dialer {
             ?target,
             path = live.path.label(),
             transport = live.transport.unwrap_or(LinkTransport::Tcp).label(),
-            "moved a link to a hub off its connect address"
+            "a probe moved a link to a hub"
         );
         if let (Hub::Paired { id, .. }, Target::Listed(address)) = (hub, target)
             && let Err(error) = dial_first(&self.store, id, address).await
@@ -856,6 +874,7 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
                     path: LinkPath::Local,
                     transport: None,
                     endpoint: None,
+                    ip: None,
                 }),
                 hub,
             )
@@ -1027,6 +1046,7 @@ where
 {
     let connect = address.kind == AddressKind::Connect;
     let path = LinkPath::of(address);
+    let ip = dialed_ip(address);
     let until = Instant::now() + store.connect_deadline;
     let linking = async {
         let dialing = dial(until);
@@ -1047,6 +1067,7 @@ where
                 path,
                 transport: dialed.transport,
                 endpoint: dialed.endpoint,
+                ip,
             });
         }
         let remaining = until.saturating_duration_since(Instant::now());
@@ -1068,6 +1089,7 @@ where
                     path,
                     transport: dialed.transport,
                     endpoint: dialed.endpoint,
+                    ip,
                 });
             }
         };
@@ -1083,6 +1105,7 @@ where
             path,
             transport: Some(LinkTransport::Tcp),
             endpoint: None,
+            ip,
         })
     };
     if !connect {
@@ -1093,28 +1116,32 @@ where
         .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
 }
 
-/// A link over QUIC to a hub's direct endpoint at `at`, which `url` names,
-/// that `handshake` proves. The dial gets [`DIRECT_CONNECT_TIMEOUT`], and
-/// the handshake its own deadline.
+/// A link across `path` over QUIC to a hub's direct endpoint at `at`,
+/// which `url` names, that `handshake` proves. The dial gets
+/// [`DIRECT_CONNECT_TIMEOUT`], and the handshake its own deadline.
 async fn linked_direct<F>(
     store: &LinkStore,
     url: &Url,
     at: SocketAddr,
+    path: LinkPath,
     handshake: impl FnOnce(Frames) -> F,
 ) -> Result<Linked, LinkError>
 where
     F: Future<Output = Result<Session, LinkError>>,
 {
-    linked_from(store.races.endpoint()?, url, at, handshake).await
+    linked_from(store.races.endpoint()?, url, at, path, handshake).await
 }
 
-/// A link over QUIC from `endpoint` to a hub's direct endpoint at `at`,
-/// which `url` names, that `handshake` proves. The dial gets
-/// [`DIRECT_CONNECT_TIMEOUT`], and the handshake its own deadline.
+/// A link across `path` over QUIC from `endpoint` to a hub's direct
+/// endpoint at `at`, which `url` names in TLS, checked as a dial to the
+/// connect address is, and in the request, that `handshake` proves. The
+/// dial gets [`DIRECT_CONNECT_TIMEOUT`], and the handshake its own
+/// deadline.
 async fn linked_from<F>(
     endpoint: LinkEndpoint,
     url: &Url,
     at: SocketAddr,
+    path: LinkPath,
     handshake: impl FnOnce(Frames) -> F,
 ) -> Result<Linked, LinkError>
 where
@@ -1128,9 +1155,10 @@ where
     .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))?;
     Ok(Linked {
         session: handshake(frames).await?,
-        path: LinkPath::Direct,
+        path,
         transport: Some(LinkTransport::Quic),
         endpoint: Some(endpoint),
+        ip: Some(at.ip()),
     })
 }
 
@@ -1197,7 +1225,16 @@ where
     .await;
     let at = through.ok_or(LinkError::Timeout)?;
     tracing::debug!(%at, ?targets, "a punch got through to a hub's direct endpoint");
-    linked_from(endpoint.clone(), url, at, handshake).await
+    linked_from(endpoint.clone(), url, at, LinkPath::Direct, handshake).await
+}
+
+/// The IP address `address` names, `None` for a name.
+fn dialed_ip(address: &HubAddress) -> Option<IpAddr> {
+    match Url::parse(&address.url).ok()?.host()? {
+        Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
+        Host::Domain(_) => None,
+    }
 }
 
 /// What a handshake with `hub` came to.

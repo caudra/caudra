@@ -1189,7 +1189,7 @@ mod tests {
                     log,
                     features: DecisionFeatures {
                         permission_advice: FeatureMode::Advise,
-                        ..Default::default()
+                        ..DecisionFeatures::OFF
                     },
                     ..Default::default()
                 },

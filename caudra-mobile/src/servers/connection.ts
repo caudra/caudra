@@ -20,12 +20,13 @@ import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, typ
 import type { PageLocation } from "@/store/connect"
 import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
-import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, parseDirect, probeOrder, type Address, type AddressKind, type Candidate, type DirectPaths, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, parseDirect, probeOrder, punchable, type Address, type AddressKind, type Candidate, type DirectPaths, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { createHolePunch } from "~/servers/hole-punch"
+import { socketOrigin } from "~/servers/nearby"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
-import { socketTransports } from "~/servers/quic"
+import { quicSockets, socketTransports } from "~/servers/quic"
 import type { ServerRecord } from "~/servers/registry"
 import type { Route } from "~/servers/route"
 import { createUpgrade } from "~/servers/upgrade"
@@ -53,7 +54,7 @@ const IMAGES_KEPT = 16
 /** The close code a terminal socket that never dialled reports, as a dropped connection does. */
 const NEVER_DIALLED = 1006
 
-export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
+export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
 export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
@@ -77,6 +78,8 @@ export interface ServerConnection {
   readonly route: StoreApi<Route | null>
   /** Where the server last said it takes QUIC past the relay, kept in memory only, null while it named nowhere. */
   readonly direct: StoreApi<DirectPaths | null>
+  /** The connect host the last sockets opened at over QUIC on the Tailscale or LAN address the last pick chose, else null. */
+  readonly nearbyHost: StoreApi<string | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
@@ -156,6 +159,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const media = createStore<MediaAccess | null>(() => null)
   const chosenRoute = createStore<Route | null>(() => null)
   const direct = createStore<DirectPaths | null>(() => null)
+  const nearbyHost = createStore<string | null>(() => null)
   const upgrade = createUpgrade({
     look: lookCloser,
     found: moveCloser,
@@ -251,10 +255,25 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     return new URL(issued.at)
   }
 
+  /** Where the sockets whose tickets `at` handed out open: over QUIC on the nearby route to it where the app can, else at `at`. */
+  function socketsAt(at: URL): URL {
+    const opened = socketOrigin(at, kindOf(at.origin), direct.getState(), quicSockets)
+    if (nearbyHost.getState() !== opened.nearbyHost) nearbyHost.setState(opened.nearbyHost, true)
+    return opened.origin
+  }
+
+  /** Opens later sockets at the address the app picked, rather than over QUIC on a nearby route to it. */
+  function dropNearby() {
+    const host = nearbyHost.getState()
+    if (host === null) return
+    quicSockets.nearby(host, null)
+    nearbyHost.setState(null, true)
+  }
+
   async function openSocket(ticket: string, node: NodeId, instance?: string): Promise<AcpSocket> {
     const at = ticketOrigin(ticket)
     if (at === null) throw new OtherServer()
-    const socket = await openAcpSocket(socketUrl(at, node, instance), ticket)
+    const socket = await openAcpSocket(socketUrl(socketsAt(at), node, instance), ticket)
     if (!awake) socket.close()
     sockets.add(socket)
     void socket.closed.then(() => sockets.delete(socket))
@@ -263,7 +282,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
 
   const openNodeTerminalSocket: OpenNodeTerminalSocket = (id, ticket, events, node) => {
     const at = ticketOrigin(ticket)
-    if (at !== null) return openTerminalSocket(terminalSocketUrl(at, id, node), ticket, events)
+    if (at !== null) return openTerminalSocket(terminalSocketUrl(socketsAt(at), id, node), ticket, events)
     queueMicrotask(() => events.closed(NEVER_DIALLED))
     return { send: () => {}, close: () => {} }
   }
@@ -339,9 +358,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
     refreshMedia()
     if (cancelled()) return
-    if (state.connection === "online" && lastWorking !== origin.origin) {
+    if (state.connection === "online") {
       lastWorking = origin.origin
-      changed({ lastWorking })
+      changed({ lastWorking, lastOnline: Date.now() })
     }
     if (state.connection === "online" && storedPairing(storage).kind === "none") void learnPairing()
     if (state.connection === "unreachable" && awake) {
@@ -399,19 +418,22 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
   }
 
-  /** Punches past the relay while the app reaches its server there, awake, and the server listed where it takes QUIC past it under the relay's name. */
+  /** Punches past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Never while sockets open over QUIC on a nearby route. */
   function considerPunch() {
     const at = origin.origin
-    if (!awake || cancelled() || kindOf(at) !== "connect" || direct.getState()?.host !== origin.hostname) {
+    const paths = direct.getState()
+    if (!awake || cancelled() || kindOf(at) !== "connect" || paths?.host !== origin.hostname || !paths.candidates.some(punchable)) {
       holePunch.stop()
       return
     }
+    dropNearby()
     holePunch.heard(at, socketTransports.getState()[origin.host])
   }
 
   /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
   function chose(url: string) {
     const kind = kindOf(url)
+    if (kind === "connect") dropNearby()
     chosenRoute.setState({ url, kind, reach: kind === "connect" ? "checking" : "closest" }, true)
     if (kind === "connect" && awake) upgrade.start()
     else upgrade.stop()
@@ -565,6 +587,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
   function networkChanged() {
     if (!awake) return
+    dropNearby()
     holePunch.forget()
     if (socketTransports.getState()[origin.host] === "punched") socketTransports.setState({ [origin.host]: undefined })
     pause()
@@ -589,6 +612,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     media,
     route: chosenRoute,
     direct,
+    nearbyHost,
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {

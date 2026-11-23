@@ -51,6 +51,12 @@ pub(crate) enum DirectVia {
     Public,
     /// An address both ends punched through their NATs.
     Punched,
+    /// A Tailscale address of one of the hub's interfaces, only a candidate:
+    /// a connection from a tailnet takes [`RoutePath::Tailscale`].
+    Tailscale,
+    /// A private address of one of the hub's interfaces, only a candidate:
+    /// a connection from a local network takes [`RoutePath::Lan`].
+    Lan,
 }
 
 impl DirectVia {
@@ -59,6 +65,8 @@ impl DirectVia {
             Self::Ipv6 => "IPv6",
             Self::Public => "public address",
             Self::Punched => "hole-punched",
+            Self::Tailscale => "Tailscale",
+            Self::Lan => "LAN",
         }
     }
 }
@@ -144,6 +152,7 @@ pub(crate) fn classify(
             let (path, direct_via) = match (ingress, connect_path) {
                 (Ingress::Connect, ConnectPath::Relayed) => (RoutePath::Relay, None),
                 (Ingress::Connect, ConnectPath::Direct(via)) => (RoutePath::Direct, Some(via)),
+                (Ingress::Connect, ConnectPath::Nearby(path)) => (path, None),
                 (Ingress::Direct, _) if addr.ip().is_loopback() => (RoutePath::Local, None),
                 (Ingress::Direct, _) if tailnet.0 => (RoutePath::Tailscale, None),
                 (Ingress::Direct, _) => (RoutePath::Lan, None),
@@ -266,6 +275,8 @@ pub(crate) mod tests {
     #[test_case(PUBLIC_V6, Some(ConnectPath::Direct(DirectVia::Ipv6)), RoutePath::Direct, Some(DirectVia::Ipv6) ; "direct_ipv6")]
     #[test_case(PUBLIC_V4, Some(ConnectPath::Direct(DirectVia::Public)), RoutePath::Direct, Some(DirectVia::Public) ; "direct_public")]
     #[test_case(PUBLIC_V4, Some(ConnectPath::Direct(DirectVia::Punched)), RoutePath::Direct, Some(DirectVia::Punched) ; "direct_punched")]
+    #[test_case(TAILNET, Some(ConnectPath::Nearby(RoutePath::Tailscale)), RoutePath::Tailscale, None ; "nearby_tailscale")]
+    #[test_case(LAN, Some(ConnectPath::Nearby(RoutePath::Lan)), RoutePath::Lan, None ; "nearby_lan")]
     fn connect_requests_take_their_path(
         addr: &str,
         connect_path: Option<ConnectPath>,
@@ -305,6 +316,20 @@ pub(crate) mod tests {
             })
             .unwrap(),
             json!({"path": "direct", "direct_via": "ipv6", "transport": "quic", "protocol": "h3", "since": SINCE})
+        );
+    }
+
+    #[test]
+    fn nearby_route_serializes_as_its_path_over_http3() {
+        let route = connect_request(TAILNET, Some(ConnectPath::Nearby(RoutePath::Tailscale)));
+
+        assert_eq!(
+            serde_json::to_value(Route {
+                since: SINCE,
+                ..route
+            })
+            .unwrap(),
+            json!({"path": "tailscale", "transport": "quic", "protocol": "h3", "since": SINCE})
         );
     }
 

@@ -1092,7 +1092,7 @@ version = 7
 # the start of a turn. A `decide()` or `rerank()` call from a workflow or a
 # `code` snippet may ask for up to the larger of the two.
 # Type: integer.
-# rerank_timeout_ms = 3000
+# rerank_timeout_ms = 10000
 
 # Retain bounded decision records in the local `caudra.db`.
 # Type: boolean.
@@ -1110,20 +1110,20 @@ version = 7
 # Add warnings to an existing permission prompt without delaying the answer.
 # Modes: off, shadow, advise.
 # Type: string.
-# permission_advice = "off"
+# permission_advice = "advise"
 
 # Escalate an eligible Auto call to a prompt on a flag or engine failure. Only
 # `enforce` lets Auto run scripts and other lines that cannot be checked
 # command by command. No answer channel means denial. Modes: off, shadow,
 # enforce.
 # Type: string.
-# auto_screening = "off"
+# auto_screening = "enforce"
 
 # Warn about possible project writes during Plan review only when
 # `shell_writes` is configured. Never establish read-only authority. Modes:
 # off, shadow, advise.
 # Type: string.
-# shell_effect = "off"
+# shell_effect = "advise"
 
 # Screen web, MCP and `code` output for text that tries to instruct the agent.
 # `advise` adds caution to a flagged result and tightens upload/credential Auto
@@ -1132,12 +1132,12 @@ version = 7
 # not screen in full, with a notice saying why. You still see the result on its
 # card. Modes: off, shadow, advise, enforce.
 # Type: string.
-# content_screening = "off"
+# content_screening = "enforce"
 
 # Suggest a shortlisted skill. The agent still chooses whether to load it.
 # Modes: off, shadow, advise.
 # Type: string.
-# skill_suggestions = "off"
+# skill_suggestions = "advise"
 
 # Suggest an available `code` module for the request and show one of its calls.
 # Modes: off, shadow, advise.
@@ -1148,14 +1148,14 @@ version = 7
 # continue work. Only the normal evaluator can certify completion. Modes: off,
 # shadow, enforce.
 # Type: string.
-# goal_prescreen = "off"
+# goal_prescreen = "enforce"
 
 # Choose a model job for a new unpinned subagent from its task label, mode,
 # profile, and a redacted prompt excerpt. Explicit jobs, models chosen on the
 # `task` call, profile pins, and continuations keep their routing. Modes: off,
 # shadow, enforce.
 # Type: string.
-# subagent_routing = "off"
+# subagent_routing = "enforce"
 
 # At a main-session handoff with a usable question tool, advise adds one
 # visible reminder per user-input episode to ask a live user question through
@@ -1163,21 +1163,21 @@ version = 7
 # excerpt. Uncertainty and failures leave the reply unchanged. Modes: off,
 # shadow, advise.
 # Type: string.
-# question_tool_nudge = "off"
+# question_tool_nudge = "advise"
 
 # Rerank the memory tool's keyword matches against the agent's query and omit
 # those judged unrelated, saying how many were omitted. Sends the query and
 # each candidate note's name, heading, and a redacted body excerpt. Modes: off,
 # shadow, enforce.
 # Type: string.
-# memory_search = "off"
+# memory_search = "enforce"
 
 # Rerank session history search's keyword matches against the agent's query,
 # drop those judged unrelated, and return the rest best first. Sends the query
 # and each candidate's kind, tool, date, session title, and a redacted excerpt.
 # Modes: off, shadow, enforce.
 # Type: string.
-# history_search = "off"
+# history_search = "enforce"
 
 # Remind the agent of at most three saved notes likely relevant to a new user
 # message, a todo step it starts, an unmet goal, or the work after compaction,
@@ -1186,14 +1186,14 @@ version = 7
 # the evaluator's reason, and each keyword-matched note's name, heading, and
 # redacted excerpt. Modes: off, shadow, advise.
 # Type: string.
-# memory_recall = "off"
+# memory_recall = "advise"
 
 # When a new memory note is written, name existing notes that may cover the
 # same topic in the write receipt. The write itself is never blocked or
 # changed. Sends redacted excerpts of the new note and of keyword-matched
 # notes. Modes: off, shadow, advise.
 # Type: string.
-# memory_duplicates = "off"
+# memory_duplicates = "advise"
 
 # Judge whether a new user message corrects the agent or states a rule for the
 # project. When it does and `agent.memory_nudges` allows a reminder, the agent
@@ -1208,21 +1208,21 @@ version = 7
 # excerpts, and each recent result's tool name with redacted input and output
 # excerpts. Modes: off, shadow, enforce.
 # Type: string.
-# compaction_retention = "off"
+# compaction_retention = "enforce"
 
 # When a saved tool output was truncated, point the agent to at most two
 # omitted line ranges likely to matter. Nothing extra is removed. Sends
 # redacted excerpts of the in-progress todos, latest request, tool input, and
 # omitted lines. Modes: off, shadow, advise.
 # Type: string.
-# output_pointers = "off"
+# output_pointers = "advise"
 
 # In local sessions, judge the first 64 code-context rows against the task and
 # keep only those judged relevant, best first. Sends the task and each row's
 # symbol name, kind, path, line span, and reference counts, never source text.
 # Modes: off, shadow, enforce.
 # Type: string.
-# source_code_context = "off"
+# source_code_context = "enforce"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,

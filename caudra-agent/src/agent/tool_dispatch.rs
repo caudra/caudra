@@ -2500,7 +2500,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Weak};
 
-    use caudra_config::decisions::{DecisionsConfig, FeatureMode};
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
     use caudra_config::{
         DefaultEffect, Effect, Feature, FeatureFlags, PermissionRule, PermissionsConfig,
         SHELL_SYNC_REQUIRED, ToolKey,
@@ -3158,6 +3158,7 @@ mod tests {
                     DecisionProtocol::TypeSafe,
                     CONTENT_BASE_URL.parse().unwrap(),
                 )),
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.content_screening = FeatureMode::Advise;
@@ -3237,6 +3238,7 @@ mod tests {
                     DecisionProtocol::TypeSafe,
                     CONTENT_BASE_URL.parse().unwrap(),
                 )),
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.content_screening = mode.clone();
@@ -3296,6 +3298,7 @@ mod tests {
                 DecisionProtocol::TypeSafe,
                 CONTENT_BASE_URL.parse().unwrap(),
             )),
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.content_screening = FeatureMode::Enforce;
@@ -3553,6 +3556,7 @@ mod tests {
                 DecisionProtocol::TypeSafe,
                 CONTENT_BASE_URL.parse().unwrap(),
             )),
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.content_screening = mode;
@@ -3690,6 +3694,7 @@ mod tests {
                     DecisionProtocol::TypeSafe,
                     CONTENT_BASE_URL.parse().unwrap(),
                 )),
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.output_pointers = mode;

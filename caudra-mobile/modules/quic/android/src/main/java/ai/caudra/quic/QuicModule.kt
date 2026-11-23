@@ -14,6 +14,7 @@ import uniffi.caudra_mobile_transport.SocketException
 import uniffi.caudra_mobile_transport.SocketListener
 import uniffi.caudra_mobile_transport.Unreached
 import uniffi.caudra_mobile_transport.networkChanged
+import uniffi.caudra_mobile_transport.pin
 import uniffi.caudra_mobile_transport.prefer
 import uniffi.caudra_mobile_transport.punch
 import uniffi.caudra_mobile_transport.uniffiEnsureInitialized
@@ -96,6 +97,15 @@ class QuicModule : Module() {
       try {
         uniffiEnsureInitialized()
         prefer(host, port.toUShort(), candidates)
+      } catch (error: Throwable) {
+        throw RefusedException(error)
+      }
+    }
+
+    Function("pin") { host: String, port: Int, candidates: List<String> ->
+      try {
+        uniffiEnsureInitialized()
+        pin(host, port.toUShort(), candidates)
       } catch (error: Throwable) {
         throw RefusedException(error)
       }

@@ -5179,7 +5179,7 @@ mod tests {
         TaskCard, ToolFilter,
     };
     use caudra_config::decisions::{
-        DecisionEndpoint, DecisionProtocol, DecisionsConfig, FeatureMode,
+        DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
     use caudra_config::shell_env::ShellEnvConfig;
     use caudra_config::{
@@ -8453,6 +8453,7 @@ mod tests {
                 DecisionProtocol::TypeSafe,
                 DECISION_BASE_URL.parse().expect("decision URL"),
             )),
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         config.features.source_code_context = mode;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Linking, Platform, Share, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, Stack } from "expo-router"
@@ -13,6 +13,7 @@ import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
+import { MERGE, SAME_SERVER, sameServerGroups } from "~/servers/merge"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
 import { RouteLabel } from "~/servers/route-label"
@@ -181,6 +182,28 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   )
 }
 
+/** Entries that reach one server, and the action that keeps one of them. */
+function SameServerNotice({ group }: { group: readonly ServerRecord[] }) {
+  const { merge } = useServers()
+  const [busy, setBusy] = useState(false)
+  const first = group[0]!.id
+
+  async function press() {
+    setBusy(true)
+    try {
+      await merge(group.map(({ id }) => id))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Notice testID={`same-server-${first}`} text={`${SAME_SERVER}: ${group.map(({ name }) => name).join(", ")}`} action={
+      <Button testID={`same-server-merge-${first}`} label={MERGE} busy={busy} onPress={() => void press()} />
+    } />
+  )
+}
+
 function LiveProgressSettings() {
   const manager = usePush()
   const settings = useStore(manager.liveSettings)
@@ -259,6 +282,7 @@ export default function SettingsScreen() {
   const { allowed, service } = useStore(manager.device)
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
+  const sameServers = useMemo(() => sameServerGroups(servers, registry.storageFor), [servers, registry])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -296,6 +320,7 @@ export default function SettingsScreen() {
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
         { key: "full-screen", title: FULL_SCREEN, icon: icons.fullScreen, body: <FullScreenSettings /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
+          {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}
           {servers.map((server) => <ServerSettings key={server.id} server={server} />)}
           {servers.length === 0 && <EmptyState icon={icons.server} text={NO_SERVERS} />}
         </> },

@@ -138,7 +138,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
-use route::DirectVia;
+use route::{DirectVia, RoutePath};
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
 
@@ -1192,12 +1192,14 @@ pub(crate) enum Ingress {
 }
 
 /// How an [`Ingress::Connect`] connection reached the server: through the
-/// relay, or past it at the direct endpoint. A request that carries none
-/// came through the relay.
+/// relay, or past it at the direct endpoint, from the internet or from a
+/// tailnet or local network, [`RoutePath::Tailscale`] or [`RoutePath::Lan`].
+/// A request that carries none came through the relay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectPath {
     Relayed,
     Direct(DirectVia),
+    Nearby(RoutePath),
 }
 
 /// Hands each request on a connection the [`Peer`] at its other end, the

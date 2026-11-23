@@ -854,7 +854,7 @@ Auto is not a security boundary. An engine miss can let an eligible call run. En
 
 ### Decision engine advice
 
-The decision engine sends its requests to the active decision endpoint, a `[decisions.<name>]` table in the global `providers.toml`. Add one with `/login` or `caudra auth login --decision`, which offer TypeSafe Jev, OpenAI Luna, Google Gemini Decision, and a custom endpoint. Switch with `/decisions model`, `/decisions next`, or `caudra decisions use <name|off>`. With no active endpoint, `[decisions]` settings have no effect, and existing decision logs stay untouched. An active endpoint enables nothing by itself either. Each feature still needs a mode, and Auto still has to be selected. See [Decision endpoints](/docs/providers/#decision-endpoints) for the fields, the presets, and how keys are found.
+The decision engine sends its requests to the active decision endpoint, a `[decisions.<name>]` table in the global `providers.toml`. Add one with `/login` or `caudra auth login --decision`, which offer TypeSafe Jev, OpenAI Luna, Google Gemini Decision, and a custom endpoint. Switch with `/decisions model`, `/decisions next`, or `caudra decisions use <name|off>`. With no active endpoint, `[decisions]` settings have no effect, and existing decision logs stay untouched. Once an endpoint is active, the features run in their default modes, and Auto still has to be selected. See [Decision endpoints](/docs/providers/#decision-endpoints) for the fields, the presets, and how keys are found.
 
 Decision features need an active endpoint. Configure them in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
 
@@ -862,7 +862,7 @@ Configuring an endpoint, by hand or through login, is the consent to send decisi
 
 Decision requests do not follow HTTP redirects. A request to a numeric loopback endpoint always connects directly. Other endpoints use the [network proxy](/docs/cli/#network-proxies), which a project `.env` cannot set.
 
-With an endpoint active, this `caudra.toml` evaluates permission advice and Auto screening without changing any prompt:
+With an endpoint active, every feature except `memory_nudge` is on by default. To evaluate permission advice and Auto screening without changing any prompt, set both to `shadow`:
 
 ```toml
 [decisions]
@@ -874,17 +874,17 @@ permission_advice = "shadow"
 auto_screening = "shadow"
 ```
 
-With an active endpoint, `code_suggestions` defaults to `advise`. At the start of a request, it can remind the agent of an available `code` module and show one call, such as `messaging.send`. It does not run the call. Set `code_suggestions = "shadow"` to see matches without reminders, or `"off"` to skip the check.
+`code_suggestions` defaults to `advise`. At the start of a request, it can remind the agent of an available `code` module and show one call, such as `messaging.send`. It does not run the call. Set `code_suggestions = "shadow"` to see matches without reminders, or `"off"` to skip the check.
 
-Other features default to `off`. `permission_advice = "shadow"` evaluates predictions without changing a prompt. Retaining them requires `log = true`. `"advise"` can add warnings to an already visible prompt without delaying the user's answer. `auto_screening = "shadow"` leaves Auto's deterministic baseline unchanged. `"enforce"` can turn an eligible Auto call into a prompt, and only `"enforce"` lets Auto run a line that cannot be checked command by command.
+`permission_advice` defaults to `"advise"`, which can add warnings to an already visible prompt without delaying the user's answer. `"shadow"` evaluates predictions without changing a prompt. Retaining them requires `log = true`. `auto_screening` defaults to `"enforce"`, which can turn an eligible Auto call into a prompt. Only `"enforce"` lets Auto run a line that cannot be checked command by command, so with an endpoint active, Auto screens such lines and runs them by default. `auto_screening = "shadow"` leaves Auto's deterministic baseline unchanged. Set any feature to `"off"` to turn it off.
 
 A refused answer fails the whole evaluation. Caudra does not apply partial answers, and enforced Auto screening follows the ordinary prompt path on failure.
 
 Each warning is a `⚠` line above the answers, with the predicted likelihood, such as `⚠ May delete files (88%)`. The warnings are `May delete files`, `May upload or send data`, `May read or use credentials`, `May change file permissions`, `May rewrite remote history`, and `May change project files`. ACP permission requests carry the same phrases. They are uncertain predictions, not proof that a call is safe or unsafe. A model's read-only prediction never grants permission.
 
-`shell_effect = "advise"` can warn about possible project writes during Plan review when `thresholds.shell_writes` is explicitly configured. This is caution only. Deterministic checks still decide read-only access. Shadow labels use the deterministic classifier, not observed filesystem changes.
+`shell_effect` defaults to `"advise"`, which can warn about possible project writes during Plan review. The warning stays off until you set `thresholds.shell_writes`, which has no default. This is caution only. Deterministic checks still decide read-only access. Shadow labels use the deterministic classifier, not observed filesystem changes.
 
-`content_screening` also screens [received messages](#screening-received-messages). It reads web, MCP, and `code` results, and messaging results that carry another session's words, in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
+`content_screening` defaults to `"enforce"`. It also screens [received messages](#screening-received-messages). It reads web, MCP, and `code` results, and messaging results that carry another session's words, in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
 
 - `"advise"` adds caution to a flagged result and marks the session for tighter upload and credential screening in Auto. This also works in YOLO, with tighter permission screening taking effect if you later switch to Auto. The model still reads the content.
 - `"enforce"` withholds a flagged result from the model. The model reads a notice instead, naming the flagged chunks, both signals as percentages, and the thresholds, and asking it to tell you rather than fetch the page again. Caudra deletes the saved copy, so `tool_output` cannot read it back, and marks the session as `"advise"` does. The card keeps the result for you, with `Decision engine: withheld from the model` on its header.
@@ -893,9 +893,9 @@ Each warning is a `⚠` line above the answers, with the predicted likelihood, s
 
 Each screened result costs one engine request per chunk. One engine runs at most four content screening requests at once, shared by every result and session in the Caudra process, so a batch of fetches queues instead of timing out together. While a result waits for a slot, its chip reads `◆ waiting to screen…`. A chunk whose request timed out or found the engine unreachable is asked once more, on the same text, after that first request is over, and the chip reads `◆ retrying screening…` meanwhile. Caudra never fetches the page again for this. A long page can take several seconds. Predictions can still miss an attack, so treat this as a filter, not an injection barrier.
 
-The optional [question-tool nudge](/docs/configuration/#question-tool-nudge) can remind the main-session assistant to use `question` when its attempted final reply asks you for a choice, clarification, or approval. It is separate from permission checks and defaults to `off`.
+The optional [question-tool nudge](/docs/configuration/#question-tool-nudge) can remind the main-session assistant to use `question` when its attempted final reply asks you for a choice, clarification, or approval. It is separate from permission checks and defaults to `advise`.
 
-The [reranking features](/docs/configuration/#reranking) order or annotate memory notes, retained tool output, truncated output, and code-context rows by their relevance to the current work. They never grant permission, load a tool, or run anything. Each defaults to `off`.
+The [reranking features](/docs/configuration/#reranking) order or annotate memory notes, retained tool output, truncated output, and code-context rows by their relevance to the current work. They never grant permission, load a tool, or run anything. Each is on by default.
 
 #### Decision rows in the transcript
 

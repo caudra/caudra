@@ -660,7 +660,7 @@ mod tests {
             )),
             features: DecisionFeatures {
                 permission_advice: FeatureMode::Shadow,
-                ..Default::default()
+                ..DecisionFeatures::OFF
             },
             ..Default::default()
         };
@@ -885,9 +885,9 @@ mod tests {
         config
     }
 
-    #[test_case(FeatureMode::Off, false, false; "unchanged_settings_keep_the_engine")]
-    #[test_case(FeatureMode::Off, true, true; "a_reread_rebuilds_it")]
-    #[test_case(FeatureMode::Enforce, false, true; "changed_settings_rebuild_it")]
+    #[test_case(FeatureMode::Enforce, false, false; "unchanged_settings_keep_the_engine")]
+    #[test_case(FeatureMode::Enforce, true, true; "a_reread_rebuilds_it")]
+    #[test_case(FeatureMode::Off, false, true; "changed_settings_rebuild_it")]
     fn an_engine_is_rebuilt_only_when_something_changed(
         mode: FeatureMode,
         reread: bool,

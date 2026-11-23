@@ -2,6 +2,7 @@
 //! the relay at the hub's device name, which no DNS knows here, so the
 //! node's dials to that name reach the in-process relay instead.
 
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use super::{
-    Agent, HUB_LABEL, ID_PLACEHOLDER, INITIALIZE, LINK_LOST, Linked, NODE_THREADS,
+    ANY_PORT, Agent, HUB_LABEL, ID_PLACEHOLDER, INITIALIZE, LINK_LOST, Linked, NODE_THREADS,
     PROTOCOL_VERSION, Rig, Socket, TestNode, URLS_FIELD, dialer, eventually,
 };
 #[cfg(unix)]
@@ -43,6 +44,7 @@ use crate::connect::relay_tests::{
 };
 use crate::connect::{
     CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectState, ConnectStatus,
+    DirectCandidate,
 };
 use crate::http3::udp_gate::{Gate, UdpGate};
 use crate::link::api::INVITATIONS_PATH;
@@ -56,7 +58,7 @@ use crate::link::quic::testing::resolve_udp;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello};
 use crate::roots::Roots;
-use crate::route::{DirectVia, RoutePath};
+use crate::route::{DirectVia, RoutePath, RouteTransport};
 use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINALS_PATH};
 use crate::test_server::{PAGE_PATH, TestServer, private_dir, self_path};
 use crate::websocket::WEBSOCKET;
@@ -84,6 +86,11 @@ const SOCKET_KEPT: &str = "the page's socket outlived the link that carried it";
 const NEVER_PROBED: &str = "no probe of the hub's direct endpoint ever ended";
 const NOT_CARRIED: &str = "the node's link never ran on the path and transport expected";
 const NOT_ROUTED: &str = "the hub never routed the node's link as expected";
+const NEVER_PUBLISHED: &str = "the hub's direct endpoint never named a candidate";
+const NO_PUBLIC_CANDIDATE: &str = "the hub's direct endpoint named no public candidate";
+const NEVER_LINKED_NEARBY: &str = "the node never linked over TCP on its LAN";
+const NEVER_MOVED_NEARBY: &str = "the node never moved its link to QUIC on its LAN";
+const LEFT_TCP: &str = "a failed QUIC dial moved the node's link off TCP";
 
 type Linking = JoinHandle<Result<HubEnd, LinkError>>;
 
@@ -558,6 +565,115 @@ fn a_node_behind_a_nat_punches_through_to_the_hubs_direct_endpoint(
         carried() == Some((Some(path), Some(transport)))
     });
     eventually(NOT_ROUTED, || route() == Some((route_path, via)));
+    stop.cancel();
+    assert_eq!(
+        node.runtime.block_on(linking).unwrap().unwrap(),
+        HubEnd::Stopped
+    );
+}
+
+/// A node linked over TCP to the hub's direct address on loopback, which it
+/// counts as its LAN, dials the hub's direct endpoint over QUIC once the
+/// hub names a LAN candidate at the same IP. When the endpoint `answers`
+/// there, the link moves to QUIC, and a page's socket to the node closes as
+/// a lost link does and opens again over the new link. When nothing
+/// answers there, the link stays on TCP. Either way the node keeps dialing
+/// the address it paired at first.
+#[test_case(true ; "moves_to_quic")]
+#[test_case(false ; "stays_on_tcp_when_quic_fails")]
+fn a_node_linked_over_tcp_on_its_lan_moves_to_quic_at_the_hubs_nearby_candidate(answers: bool) {
+    let relay = LocalRelay::start();
+    let mut access = relay.access();
+    access.connect.as_mut().unwrap().direct = true;
+    let rig = Rig::around(TestServer::start_with_access(access));
+    let host = relay.online(&rig.hub);
+    resolve(&host, relay.addr());
+    let published = relay.until(&rig.hub, NEVER_PUBLISHED, |status| {
+        !status.direct_candidates.is_empty()
+    });
+    let endpoint = published
+        .direct_candidates
+        .iter()
+        .find(|candidate| candidate.via == DirectVia::Public)
+        .expect(NO_PUBLIC_CANDIDATE)
+        .address;
+    let silent = UdpSocket::bind((endpoint.ip(), ANY_PORT)).unwrap();
+    let nearby = if answers {
+        endpoint
+    } else {
+        silent.local_addr().unwrap()
+    };
+    let invitation = Invitation::parse(&rig.invite()).unwrap();
+    let session = SessionId::generate();
+    let node = TestNode::local(Agent::holding(session));
+    let stop = CancellationToken::new();
+    let store = LinkStore::open(node.root())
+        .unwrap()
+        .with_first_probe(Duration::ZERO);
+    let pin = node
+        .runtime
+        .block_on(dial::pair(&store, &invitation, HUB_LABEL))
+        .unwrap();
+    let dialer = serving(&node, store, stop.clone());
+    let linking = node.runtime.spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id.clone(),
+        label: pin.label.clone(),
+    }));
+    let (id, links) = (node.id(), Arc::clone(rig.hub.server.links().unwrap()));
+    let held = || {
+        links
+            .statuses()
+            .into_iter()
+            .any(|status| status.session == session && status.node == id && !status.offline)
+    };
+    let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
+    let carried = || {
+        dialer
+            .activity
+            .hubs()
+            .first()
+            .map(|hub| (hub.path, hub.transport))
+    };
+    let routed = || {
+        rig.hub
+            .block_on(links.views())
+            .unwrap()
+            .into_iter()
+            .find(|view| view.id == id)
+            .and_then(|view| view.instances.first()?.route.clone())
+            .map(|route| route.transport)
+    };
+    eventually(NEVER_LINKED_NEARBY, || {
+        carried() == Some((Some(LinkPath::Lan), None))
+    });
+    eventually(NO_CONNECT_ADDRESS, || has_connect(&kept()));
+    eventually(NEVER_HELD, held);
+    let mut socket = rig.open_acp(&id);
+    assert!(initializes(&rig, &mut socket), "{NOT_INITIALIZED}");
+
+    links.direct_candidates().send_modify(|candidates| {
+        candidates.push(DirectCandidate {
+            address: nearby,
+            via: DirectVia::Lan,
+        });
+    });
+
+    if answers {
+        eventually(NEVER_MOVED_NEARBY, || {
+            carried() == Some((Some(LinkPath::Lan), Some(LinkTransport::Quic)))
+        });
+        let closed = rig.close_code(&mut socket);
+        let mut reopened = rig.open_acp(&id);
+        assert_eq!(closed, Some(LINK_LOST), "{SOCKET_KEPT}");
+        assert!(initializes(&rig, &mut reopened), "{NOT_INITIALIZED}");
+        eventually(NOT_ROUTED, || routed() == Some(RouteTransport::Quic));
+    } else {
+        eventually(NEVER_PROBED, || *dialer.store.failed_probes().borrow() > 0);
+        assert_eq!(carried(), Some((Some(LinkPath::Lan), None)), "{LEFT_TCP}");
+        assert_eq!(routed(), Some(RouteTransport::Tcp), "{LEFT_TCP}");
+        assert!(initializes(&rig, &mut socket), "{NOT_INITIALIZED}");
+    }
+    assert_eq!(kept().url, pin.url);
     stop.cancel();
     assert_eq!(
         node.runtime.block_on(linking).unwrap().unwrap(),

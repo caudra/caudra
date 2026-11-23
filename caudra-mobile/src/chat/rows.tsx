@@ -121,6 +121,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {live && <ActivityIndicator size="small" />}
+      <Icon icon={icons.thinking} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {header}
         {time}

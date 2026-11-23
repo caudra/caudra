@@ -8,13 +8,19 @@ import type { Send } from "@/lib/api"
 import { PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
 import SettingsScreen from "~/app/settings"
 import { createPushManager, PushProvider } from "~/push/provider"
-import type { Registry, RegistryState } from "~/servers/registry"
+import { SAME_SERVER } from "~/servers/merge"
+import type { Registry, RegistryState, ServerRecord } from "~/servers/registry"
+import { PAIRING } from "~/servers/trust"
 import { CHOICES_KEY } from "~/ui/full-screen"
 import { applePush } from "../../modules/push"
 
 const SERVER = "server-1"
 const OPEN_SETTINGS = "Open iOS Settings"
 const ACCEPTED_AT = "2026-11-18T10:00:00Z"
+const HUB = "hub-1"
+const TAILNET_ENTRY = "tailnet"
+const CONNECT_ENTRY = "connect"
+const OLD_ENTRY = "old-server"
 
 jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
@@ -28,7 +34,8 @@ jest.mock("../../modules/push", () => ({
 }))
 jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}) }))
 const mockStore = createStore(() => ({ connection: "online", notifications: null, refreshNotifications: async () => undefined }))
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => ({store: mockStore}), signOut: jest.fn() }) }))
+const mockMerge = jest.fn(async (_ids: readonly string[]) => undefined)
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => ({store: mockStore}), signOut: jest.fn(), merge: mockMerge }) }))
 
 function memoryStorage(): TokenStorage {
   const items = new Map<string, string>([["caudra.push.enabled", "false"]])
@@ -36,12 +43,16 @@ function memoryStorage(): TokenStorage {
 }
 
 const storage = memoryStorage()
+const storages = new Map<string, TokenStorage>()
+const ONE_SERVER: ServerRecord[] = [{ id: SERVER, name: SERVER, addresses: [], lastWorking: null }]
 const mockRegistry: Registry = {
-  state: createStore<RegistryState>()(() => ({ servers: [{ id: SERVER, name: SERVER, addresses: [], lastWorking: null }], activeId: SERVER })),
-  storageFor: () => storage,
+  state: createStore<RegistryState>()(() => ({ servers: ONE_SERVER, activeId: SERVER })),
+  storageFor: (id) => storages.get(id) ?? storage,
   save: () => undefined,
   update: () => undefined,
   remove: () => undefined,
+  replace: () => undefined,
+  items: () => new Map(),
   activate: () => undefined,
   flush: async () => undefined,
 }
@@ -61,7 +72,16 @@ async function renderSettings() {
   })
 }
 
+function pairedWith(hub: string | null): TokenStorage {
+  const paired = memoryStorage()
+  if (hub !== null) paired.setItem(PAIRING, JSON.stringify({ server: hub, device: "device", key: "key" }))
+  return paired
+}
+
 beforeEach(() => {
+  storages.clear()
+  mockMerge.mockClear()
+  mockRegistry.state.setState({ servers: ONE_SERVER, activeId: SERVER })
   mockStore.setState({ connection: "online" })
   notificationsAllowed.mockReset().mockResolvedValue(false)
   send.mockReset().mockResolvedValue(Response.json({ last_accepted: null }))
@@ -103,4 +123,25 @@ test("the full screen switches keep a choice for terminals and one for chats on 
   expect(screen.getByTestId("full-screen-terminals")).toHaveProp("value", true)
   expect(screen.getByTestId("full-screen-chats")).toHaveProp("value", false)
   expect(jest.mocked(SecureStore.setItemAsync).mock.calls).toEqual([[CHOICES_KEY, JSON.stringify({ terminal: true, chat: false })]])
+})
+
+test("paired servers that reach one hub show one notice whose Merge folds them", async () => {
+  storages.set(TAILNET_ENTRY, pairedWith(HUB)).set(CONNECT_ENTRY, pairedWith(HUB)).set(OLD_ENTRY, pairedWith(null))
+  const entry = (id: string): ServerRecord => ({ id, name: `${id}.example`, addresses: [], lastWorking: null })
+  mockRegistry.state.setState({ servers: [entry(TAILNET_ENTRY), entry(OLD_ENTRY), entry(CONNECT_ENTRY)], activeId: TAILNET_ENTRY })
+  await renderSettings()
+
+  expect(screen.getAllByText(new RegExp(`^${SAME_SERVER}`))).toHaveLength(1)
+  expect(screen.getByText(`${SAME_SERVER}: tailnet.example, connect.example`)).toBeTruthy()
+  await fireEvent.press(screen.getByTestId(`same-server-merge-${TAILNET_ENTRY}`))
+  expect(mockMerge).toHaveBeenCalledWith([TAILNET_ENTRY, CONNECT_ENTRY])
+})
+
+test("entries without a hub id, as from an older server, show no notice", async () => {
+  storages.set(TAILNET_ENTRY, pairedWith(null)).set(CONNECT_ENTRY, pairedWith(null))
+  const entry = (id: string): ServerRecord => ({ id, name: `${id}.example`, addresses: [], lastWorking: null })
+  mockRegistry.state.setState({ servers: [entry(TAILNET_ENTRY), entry(CONNECT_ENTRY)], activeId: TAILNET_ENTRY })
+  await renderSettings()
+
+  expect(screen.queryByText(new RegExp(`^${SAME_SERVER}`))).toBeNull()
 })

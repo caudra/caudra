@@ -3,10 +3,12 @@
 //! the hub's direct endpoint, then, over a link through the relay on QUIC,
 //! a punch through both ends' NATs toward those candidates, and moves the
 //! link to the first that takes a handshake, so a laptop back on the hub's
-//! network leaves the relay without waiting for its link to fail.
+//! network leaves the relay without waiting for its link to fail. A node
+//! linked over TCP to the hub's Tailscale or LAN address probes only the
+//! hub's direct endpoint at that same address, to move the link to QUIC.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,10 +19,11 @@ use tokio::sync::{oneshot, watch};
 use tokio::time;
 use url::Url;
 
+use super::controls::LinkPath;
 use super::dial::LinkStore;
-use super::quic;
+use super::quic::{self, LinkTransport};
 
-/// How long after a link through a connect address its first probe runs.
+/// How long after a link that probes its first probe runs.
 pub(super) const FIRST_PROBE: Duration = Duration::from_secs(5);
 /// The wait after the first failed probe, which doubles after each failure.
 const PROBE_AFTER_FAILURE: Duration = Duration::from_secs(30);
@@ -146,6 +149,47 @@ pub(super) enum Target {
     /// link's own socket gets through to, over QUIC with `url` naming the
     /// hub.
     Punch { url: Url },
+    /// A candidate of the hub's direct endpoint on the tailnet or local
+    /// network `path` names, over QUIC to `address` with `url` naming the
+    /// hub.
+    Nearby {
+        url: Url,
+        address: SocketAddr,
+        path: LinkPath,
+    },
+}
+
+/// What the link a probe would replace runs over, which decides what the
+/// probe tries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Probing {
+    /// The hub's connect address, through the relay.
+    Relay,
+    /// TCP to the hub's address at `ip` on the tailnet or local network
+    /// `path` names.
+    Nearby { path: LinkPath, ip: IpAddr },
+}
+
+impl Probing {
+    /// What a link across `path` over `transport`, dialed at `ip` when its
+    /// address named one, probes from: one through the relay, or one off
+    /// QUIC to a Tailscale or LAN address. `None` for any other, which
+    /// never probes.
+    pub(super) fn of(
+        path: LinkPath,
+        transport: Option<LinkTransport>,
+        ip: Option<IpAddr>,
+    ) -> Option<Self> {
+        match (path, ip) {
+            (LinkPath::Relay, _) => Some(Self::Relay),
+            (LinkPath::Tailscale | LinkPath::Lan, Some(ip))
+                if transport != Some(LinkTransport::Quic) =>
+            {
+                Some(Self::Nearby { path, ip })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// How long until the next probe: `first` at the start and after the hub's
@@ -177,12 +221,66 @@ impl ProbeSchedule {
     }
 }
 
-/// What a probe of hub `pin` tries, in turn: the hub's direct and Tailscale
+/// What a probe of hub `pin` from a link `probing` runs over tries, in turn,
+/// less any an HTTP proxy that `route` picks would carry, since a probe
+/// would bypass it. Through the relay: the hub's direct and Tailscale
 /// addresses in the order it listed them, then the IPv6 and then the public
 /// candidates of what it `offered`, then, if the link can `punch`, a punch
-/// toward those candidates, less any an HTTP proxy that `route` picks would
-/// carry, since a probe would bypass it.
+/// toward those candidates. Over TCP to a nearby address: the candidate it
+/// `offered` on the same network at the same IP, and nothing else, so the
+/// link never leaves that network.
 pub(super) fn candidates(
+    pin: &HubPin,
+    offered: Option<&DirectOffer>,
+    probing: &Probing,
+    punch: bool,
+    route: impl Fn(&Url) -> ProxyRoute,
+) -> Vec<Target> {
+    match probing {
+        Probing::Relay => off_the_relay(pin, offered, punch, route),
+        Probing::Nearby { path, ip } => nearby(pin, offered, *path, *ip, route)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// The candidate among what hub `pin` `offered` on the tailnet or local
+/// network `path` names whose IP is `ip`, over QUIC to the hub's direct
+/// endpoint as [`direct_url`] names it.
+fn nearby(
+    pin: &HubPin,
+    offered: Option<&DirectOffer>,
+    path: LinkPath,
+    ip: IpAddr,
+    route: impl Fn(&Url) -> ProxyRoute,
+) -> Option<Target> {
+    let offer = offered?;
+    let address = offer
+        .candidates
+        .iter()
+        .find(|candidate| {
+            nearby_path(candidate.via) == Some(path)
+                && candidate.address.ip().to_canonical() == ip.to_canonical()
+        })?
+        .address;
+    Some(Target::Nearby {
+        url: direct_url(pin, &offer.server_name, route)?,
+        address,
+        path,
+    })
+}
+
+/// The network a candidate offered `via` a tailnet or local network is on.
+fn nearby_path(via: DirectVia) -> Option<LinkPath> {
+    match via {
+        DirectVia::Tailscale => Some(LinkPath::Tailscale),
+        DirectVia::Lan => Some(LinkPath::Lan),
+        DirectVia::Ipv6 | DirectVia::Public | DirectVia::Unknown => None,
+    }
+}
+
+/// [`candidates`] from a link through the relay.
+fn off_the_relay(
     pin: &HubPin,
     offered: Option<&DirectOffer>,
     punch: bool,
@@ -219,7 +317,10 @@ pub(super) fn candidates(
         .chain(
             direct
                 .into_iter()
-                .map(|(_, url, address)| Target::Direct { url, address }),
+                .map(|(via, url, address)| match nearby_path(via) {
+                    Some(path) => Target::Nearby { url, address, path },
+                    None => Target::Direct { url, address },
+                }),
         )
         .chain(punched)
         .collect()
@@ -238,15 +339,16 @@ fn direct_url(pin: &HubPin, server_name: &str, route: impl Fn(&Url) -> ProxyRout
     (!quic::proxied_by(&url, route)).then_some(url)
 }
 
-/// Probes the [`candidates`] of hub `id`'s pin and offer in `store`, with
-/// `route` picking proxies, as `schedule` says, until `attempt` proves a
-/// link at one: that link and the target. A hub that lists none is probed
-/// once it lists or offers some, and a change to what it lists or offers
-/// starts the schedule again. Each probe punches too while `punches` has
-/// rounds left, each taking one.
+/// Probes the [`candidates`] of hub `id`'s pin and offer in `store` from a
+/// link `probing` runs over, with `route` picking proxies, as `schedule`
+/// says, until `attempt` proves a link at one: that link and the target. A
+/// hub that lists none is probed once it lists or offers some, and a change
+/// to what it lists or offers starts the schedule again. Each probe punches
+/// too while `punches` has rounds left, each taking one.
 pub(super) async fn probe<T, F>(
     store: &LinkStore,
     id: &str,
+    probing: &Probing,
     schedule: &mut ProbeSchedule,
     punches: &mut u32,
     route: impl Fn(&Url) -> ProxyRoute,
@@ -264,7 +366,7 @@ where
         let offer = offered.borrow_and_update().get(id).cloned();
         let listed = match store.load_pin(id).await {
             Ok(pin) => pin
-                .map(|pin| candidates(&pin, offer.as_ref(), punch, &route))
+                .map(|pin| candidates(&pin, offer.as_ref(), probing, punch, &route))
                 .unwrap_or_default(),
             Err(error) => {
                 tracing::debug!(hub = id, %error, "could not read the addresses of a hub to probe");
@@ -282,6 +384,7 @@ where
         }
         tracing::debug!(
             hub = id,
+            ?probing,
             addresses = known.len(),
             "probing the direct addresses of a hub"
         );
@@ -311,7 +414,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -325,9 +428,11 @@ mod tests {
 
     use super::{
         DirectOffer, DirectOffers, FIRST_PROBE, LAST_PROBE, PROBE_AFTER_FAILURE, ProbeSchedule,
-        Target, candidates, probe,
+        Probing, Target, candidates, probe,
     };
+    use crate::link::controls::LinkPath;
     use crate::link::dial::LinkStore;
+    use crate::link::quic::LinkTransport;
     use crate::test_server::private_dir;
 
     const HUB: &str = "hub";
@@ -339,6 +444,9 @@ mod tests {
     const HTTPS_PROXY: &str = "HTTPS_PROXY";
     const NO_PROXY: &str = "NO_PROXY";
     const DIRECT_HOST: &str = "192.168.1.2";
+    const MAPPED_DIRECT_HOST: &str = "::ffff:192.168.1.2";
+    const OTHER_DIRECT_HOST: &str = "192.168.1.3";
+    const TAILSCALE_HOST: &str = "100.64.0.1";
     const PROVED: &str = "proved";
     /// The connect host the hub names its direct endpoint by, with its label.
     const SERVER_NAME: &str = "studio.quiet-otter.eu.d.caudra.net";
@@ -346,6 +454,8 @@ mod tests {
     const IPV6_CANDIDATE: &str = "[2001:db8:1::22]:41641";
     const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
     const LATER_CANDIDATE: &str = "198.51.100.4:41641";
+    const LAN_CANDIDATE: &str = "192.168.1.2:41641";
+    const TAILSCALE_CANDIDATE: &str = "100.64.0.1:41641";
     const FAILED_PROBES: usize = 3;
 
     fn address(url: &str, kind: AddressKind) -> HubAddress {
@@ -427,7 +537,9 @@ mod tests {
             _ => None,
         });
 
-        let tried = candidates(&pin(addresses), None, false, |url| env.route(url));
+        let tried = candidates(&pin(addresses), None, &Probing::Relay, false, |url| {
+            env.route(url)
+        });
 
         assert_eq!(
             tried,
@@ -456,9 +568,17 @@ mod tests {
         }
     }
 
-    #[test_case(None, None, vec![Target::Listed(direct()), direct_target(IPV6_CANDIDATE), direct_target(PUBLIC_CANDIDATE)] ; "listed_then_ipv6_then_public")]
+    fn nearby_target(address: &str, path: LinkPath) -> Target {
+        Target::Nearby {
+            url: DIRECT_URL.parse().unwrap(),
+            address: address.parse().unwrap(),
+            path,
+        }
+    }
+
+    #[test_case(None, None, vec![Target::Listed(direct()), direct_target(IPV6_CANDIDATE), direct_target(PUBLIC_CANDIDATE), nearby_target(TAILSCALE_CANDIDATE, LinkPath::Tailscale), nearby_target(LAN_CANDIDATE, LinkPath::Lan)] ; "listed_then_ipv6_then_public_then_nearby")]
     #[test_case(Some(PROXY), None, vec![] ; "all_through_a_proxy")]
-    #[test_case(Some(PROXY), Some(SERVER_NAME), vec![direct_target(IPV6_CANDIDATE), direct_target(PUBLIC_CANDIDATE)] ; "bypassing_the_proxy_for_the_hubs_name")]
+    #[test_case(Some(PROXY), Some(SERVER_NAME), vec![direct_target(IPV6_CANDIDATE), direct_target(PUBLIC_CANDIDATE), nearby_target(TAILSCALE_CANDIDATE, LinkPath::Tailscale), nearby_target(LAN_CANDIDATE, LinkPath::Lan)] ; "bypassing_the_proxy_for_the_hubs_name")]
     fn probes_try_the_direct_endpoint_after_the_listed_addresses(
         proxy: Option<&str>,
         bypass: Option<&str>,
@@ -470,19 +590,79 @@ mod tests {
             _ => None,
         });
         let offered = offer(vec![
+            candidate(LAN_CANDIDATE, DirectVia::Lan),
             candidate(PUBLIC_CANDIDATE, DirectVia::Public),
             candidate(LATER_CANDIDATE, DirectVia::Unknown),
+            candidate(TAILSCALE_CANDIDATE, DirectVia::Tailscale),
             candidate(IPV6_CANDIDATE, DirectVia::Ipv6),
         ]);
 
         let tried = candidates(
             &pin(vec![connect(), direct()]),
             Some(&offered),
+            &Probing::Relay,
             false,
             |url| env.route(url),
         );
 
         assert_eq!(tried, expected);
+    }
+
+    fn nearby_offer() -> DirectOffer {
+        offer(vec![
+            candidate(PUBLIC_CANDIDATE, DirectVia::Public),
+            candidate(TAILSCALE_CANDIDATE, DirectVia::Tailscale),
+            candidate(LAN_CANDIDATE, DirectVia::Lan),
+        ])
+    }
+
+    fn nearby_probing(path: LinkPath, ip: &str) -> Probing {
+        Probing::Nearby {
+            path,
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    #[test_case(Some(nearby_offer()), LinkPath::Lan, DIRECT_HOST, vec![nearby_target(LAN_CANDIDATE, LinkPath::Lan)] ; "lan_ip_match")]
+    #[test_case(Some(nearby_offer()), LinkPath::Tailscale, TAILSCALE_HOST, vec![nearby_target(TAILSCALE_CANDIDATE, LinkPath::Tailscale)] ; "tailscale_ip_match")]
+    #[test_case(Some(nearby_offer()), LinkPath::Lan, MAPPED_DIRECT_HOST, vec![nearby_target(LAN_CANDIDATE, LinkPath::Lan)] ; "mapped_ip_match")]
+    #[test_case(Some(nearby_offer()), LinkPath::Lan, OTHER_DIRECT_HOST, vec![] ; "ip_mismatch")]
+    #[test_case(Some(nearby_offer()), LinkPath::Tailscale, DIRECT_HOST, vec![] ; "via_mismatch")]
+    #[test_case(Some(offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)])), LinkPath::Lan, DIRECT_HOST, vec![] ; "no_nearby_candidates")]
+    #[test_case(None, LinkPath::Lan, DIRECT_HOST, vec![] ; "no_offer")]
+    fn a_link_over_tcp_to_a_nearby_address_probes_only_the_candidate_at_its_ip(
+        offered: Option<DirectOffer>,
+        path: LinkPath,
+        ip: &str,
+        expected: Vec<Target>,
+    ) {
+        let tried = candidates(
+            &pin(vec![connect(), direct(), tailnet()]),
+            offered.as_ref(),
+            &nearby_probing(path, ip),
+            true,
+            |_| ProxyRoute::direct(),
+        );
+
+        assert_eq!(tried, expected);
+    }
+
+    #[test_case(LinkPath::Relay, Some(LinkTransport::Quic), None, Some(Probing::Relay) ; "relay")]
+    #[test_case(LinkPath::Lan, None, Some(DIRECT_HOST), Some(nearby_probing(LinkPath::Lan, DIRECT_HOST)) ; "lan_over_tcp")]
+    #[test_case(LinkPath::Tailscale, None, Some(TAILSCALE_HOST), Some(nearby_probing(LinkPath::Tailscale, TAILSCALE_HOST)) ; "tailscale_over_tcp")]
+    #[test_case(LinkPath::Lan, Some(LinkTransport::Quic), Some(DIRECT_HOST), None ; "lan_over_quic")]
+    #[test_case(LinkPath::Lan, None, None, None ; "lan_by_name")]
+    #[test_case(LinkPath::Direct, None, Some(DIRECT_HOST), None ; "direct")]
+    #[test_case(LinkPath::Local, None, None, None ; "local")]
+    fn a_link_probes_from_the_relay_or_off_quic_on_a_nearby_address(
+        path: LinkPath,
+        transport: Option<LinkTransport>,
+        ip: Option<&str>,
+        expected: Option<Probing>,
+    ) {
+        let ip = ip.map(|ip| ip.parse::<IpAddr>().unwrap());
+
+        assert_eq!(Probing::of(path, transport, ip), expected);
     }
 
     fn punch_target() -> Target {
@@ -496,9 +676,13 @@ mod tests {
     fn probes_punch_after_dialing_each_candidate(punch: bool, expected: Vec<Target>) {
         let offered = offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)]);
 
-        let tried = candidates(&pin(vec![connect()]), Some(&offered), punch, |_| {
-            ProxyRoute::direct()
-        });
+        let tried = candidates(
+            &pin(vec![connect()]),
+            Some(&offered),
+            &Probing::Relay,
+            punch,
+            |_| ProxyRoute::direct(),
+        );
 
         assert_eq!(tried, expected);
     }
@@ -516,6 +700,7 @@ mod tests {
         probe(
             &store,
             HUB,
+            &Probing::Relay,
             &mut ProbeSchedule::new(FIRST_PROBE),
             &mut punches,
             |_| ProxyRoute::direct(),
@@ -544,9 +729,13 @@ mod tests {
     fn a_hub_without_a_connect_address_offers_no_direct_target() {
         let offered = offer(vec![candidate(PUBLIC_CANDIDATE, DirectVia::Public)]);
 
-        let tried = candidates(&pin(vec![direct()]), Some(&offered), false, |_| {
-            ProxyRoute::direct()
-        });
+        let tried = candidates(
+            &pin(vec![direct()]),
+            Some(&offered),
+            &Probing::Relay,
+            false,
+            |_| ProxyRoute::direct(),
+        );
 
         assert_eq!(tried, [Target::Listed(direct())]);
     }
@@ -577,9 +766,18 @@ mod tests {
         Err(LinkError::Closed(CloseCode::LinkLost))
     }
 
+    #[test_case(None, Probing::Relay, Target::Listed(direct()) ; "through_the_relay")]
+    #[test_case(Some(nearby_offer()), nearby_probing(LinkPath::Lan, DIRECT_HOST), nearby_target(LAN_CANDIDATE, LinkPath::Lan) ; "over_tcp_on_the_lan")]
     #[tokio::test(start_paused = true)]
-    async fn a_node_probes_again_later_after_each_failure() {
+    async fn a_node_probes_again_later_after_each_failure(
+        offered: Option<DirectOffer>,
+        probing: Probing,
+        expected: Target,
+    ) {
         let (store, _state) = store_listing(vec![connect(), direct()]).await;
+        if let Some(offered) = offered {
+            store.direct_offers().keep(HUB, offered);
+        }
         let started = Instant::now();
         let tries = Mutex::new(Vec::new());
         let mut schedule = ProbeSchedule::new(FIRST_PROBE);
@@ -587,6 +785,7 @@ mod tests {
         let (proved, at) = probe(
             &store,
             HUB,
+            &probing,
             &mut schedule,
             &mut 0,
             |_| ProxyRoute::direct(),
@@ -603,7 +802,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!((proved, at), (PROVED, Target::Listed(direct())));
+        assert_eq!((proved, at), (PROVED, expected));
         let first = FIRST_PROBE;
         let second = first + PROBE_AFTER_FAILURE;
         let third = second + PROBE_AFTER_FAILURE * 2;
@@ -630,6 +829,7 @@ mod tests {
         let (proved, at) = probe(
             &store,
             HUB,
+            &Probing::Relay,
             &mut schedule,
             &mut 0,
             |_| ProxyRoute::direct(),
@@ -665,6 +865,7 @@ mod tests {
         let (proved, at) = probe(
             &store,
             HUB,
+            &Probing::Relay,
             &mut schedule,
             &mut 0,
             |_| ProxyRoute::direct(),
