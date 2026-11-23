@@ -53,7 +53,7 @@ const IMAGES_KEPT = 16
 /** The close code a terminal socket that never dialled reports, as a dropped connection does. */
 const NEVER_DIALLED = 1006
 
-export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
+export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
 export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
@@ -339,9 +339,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
     refreshMedia()
     if (cancelled()) return
-    if (state.connection === "online" && lastWorking !== origin.origin) {
+    if (state.connection === "online") {
       lastWorking = origin.origin
-      changed({ lastWorking })
+      changed({ lastWorking, lastOnline: Date.now() })
     }
     if (state.connection === "online" && storedPairing(storage).kind === "none") void learnPairing()
     if (state.connection === "unreachable" && awake) {

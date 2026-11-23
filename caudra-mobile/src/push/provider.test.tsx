@@ -64,6 +64,8 @@ function registryOf(ids: string[], activeId: string): Registry {
     save: () => undefined,
     update: () => undefined,
     remove: () => undefined,
+    replace: () => undefined,
+    items: () => new Map(),
     activate: () => undefined,
     flush: async () => undefined,
   }
