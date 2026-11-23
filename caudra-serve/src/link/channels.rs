@@ -67,6 +67,14 @@ const SESSIONS_READ_EVERY: Duration = Duration::from_secs(1);
 /// Between the node's key and the session's id in a native channel's
 /// session address.
 const NATIVE_ADDRESS_SEPARATOR: char = '/';
+/// What a hub opens toward a node: its lists and interfaces over `http`, a
+/// device's or its own agent host's ACP, and a local process's native client.
+const FROM_HUB: [ChannelKind; 4] = [
+    ChannelKind::Http,
+    ChannelKind::Acp,
+    ChannelKind::Agent,
+    ChannelKind::Native,
+];
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,6 +252,16 @@ pub(crate) async fn serve_link(
         link.close(code.clone());
     }
     code
+}
+
+/// Admits only the kinds of channel a hub opens toward a node, before the
+/// node hears of one.
+pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
+    if FROM_HUB.iter().any(|kind| header.kind == kind.as_str()) {
+        Ok(())
+    } else {
+        Err(LinkError::Closed(CloseCode::PolicyDenied))
+    }
 }
 
 async fn serve_channel(
@@ -955,7 +973,7 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_native, hear, inventory, status};
+    use super::{Moves, NodeSession, admit_from_hub, admit_native, hear, inventory, status};
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -1287,6 +1305,18 @@ mod tests {
 
     fn address(node_key: &str, session: impl ToString) -> Option<String> {
         Some(format!("{node_key}/{}", session.to_string()))
+    }
+
+    #[test_case(ChannelKind::Http, true ; "http")]
+    #[test_case(ChannelKind::Acp, true ; "acp")]
+    #[test_case(ChannelKind::Agent, true ; "agent")]
+    #[test_case(ChannelKind::Native, true ; "native")]
+    #[test_case(ChannelKind::Mail, false ; "mail")]
+    #[test_case(ChannelKind::Control, false ; "control")]
+    fn a_node_admits_only_the_channels_a_hub_opens(kind: ChannelKind, admitted: bool) {
+        let header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into());
+
+        assert_eq!(admit_from_hub(&header).is_ok(), admitted);
     }
 
     #[test]

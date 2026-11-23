@@ -30,7 +30,7 @@ use tokio::time;
 use crate::auth::{LOCALHOST, PairingId, PairingState};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
-use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
+use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeInvitation, NodeView, node_path};
 use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
 };
@@ -163,30 +163,6 @@ impl Client {
             &node_path(id),
             Body::empty(),
             MAX_REPLY_BYTES,
-            timeout,
-        )
-        .map(drop)
-    }
-
-    /// Lets the processes of node `id` open sessions through the server, or stops them.
-    pub(crate) fn grant_tui(
-        &self,
-        record: &ServeRecord,
-        id: &str,
-        granted: bool,
-        timeout: Duration,
-    ) -> Result<(), ServeError> {
-        let change = NodeChange {
-            label: None,
-            tui: Some(granted),
-        };
-        let body = serde_json::to_vec(&change).map_err(failed(record))?;
-        self.send(
-            record,
-            Method::PATCH,
-            &node_path(id),
-            Body::from(body),
-            MAX_NODES_REPLY_BYTES,
             timeout,
         )
         .map(drop)

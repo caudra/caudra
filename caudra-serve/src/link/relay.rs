@@ -1,10 +1,11 @@
 //! The hub's side of a `native` channel a linked process opens to attach to
-//! a session (R-4BTRANSPORT). Only a process whose node holds the `tui`
-//! grant opens one. The hub joins a session its own host shows, and relays
-//! any other, header and bytes unchanged, to the process that announced it,
-//! whose node admits it again under its own policy. A session no process
-//! announced, as a private one never is, is refused before any node hears
-//! of it. A `mail` channel goes to the hub's mail router instead.
+//! a session (R-4BTRANSPORT). Only a process sharing the server's state opens
+//! one: a remote node's link carries mail alone. The hub joins a session its
+//! own host shows, and relays any other, header and bytes unchanged, to the
+//! process that announced it, whose node admits it again under its own
+//! policy. A session no process announced, as a private one never is, is
+//! refused before any node hears of it. A `mail` channel goes to the hub's
+//! mail router instead.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,12 +19,12 @@ use futures_lite::io::{AsyncWriteExt, copy, split};
 use tokio::task::JoinSet;
 
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
-use super::registry::{TUI_GRANT, node_id};
+use super::registry::node_id;
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::node::Node;
 
 /// Admits only `native` and `mail` channels from a linked process.
-/// [`LinkHub`] then checks the grant and the address of a native one, and the
+/// [`LinkHub`] then checks who opened a native one and its address, and the
 /// service a mail one needs.
 pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
     if [ChannelKind::Native, ChannelKind::Mail]
@@ -51,8 +52,8 @@ impl LinkHub {
     }
 
     /// Serves each channel process `instance` of node `id` opens on `link`
-    /// until the link ends, refusing all but `mail` when `mail_only`. Every
-    /// channel ends with it.
+    /// until the link ends, refusing all but `mail` when `mail_only` or from
+    /// a process not sharing the server's state. Every channel ends with it.
     pub(super) async fn open_channels(
         self: &Arc<Self>,
         id: &str,
@@ -82,14 +83,13 @@ impl LinkHub {
                 ));
                 continue;
             }
-            if mail_only {
+            if mail_only || kind != NodeKind::Local {
                 tracing::debug!(node = %id, kind = header.kind, "refused a channel from a link that carries only mail");
                 let _ = responder.refuse(CloseCode::PolicyDenied);
                 continue;
             }
             channels.spawn(Arc::clone(self).open_channel(
                 id.to_owned(),
-                kind,
                 instance.clone(),
                 header,
                 responder,
@@ -101,17 +101,11 @@ impl LinkHub {
     async fn open_channel(
         self: Arc<Self>,
         id: String,
-        kind: NodeKind,
         instance: Locator,
         header: OpenHeader,
         responder: Responder,
         control: Control,
     ) {
-        if !self.grants_tui(&id, kind).await {
-            tracing::debug!(node = %id, "refused a native channel from a node without the tui grant");
-            let _ = responder.refuse(CloseCode::PolicyDenied);
-            return;
-        }
         let Some(address) = header.session.as_deref() else {
             return self.serve_directory(&id, &instance, responder).await;
         };
@@ -137,20 +131,6 @@ impl LinkHub {
                 let _ = responder.refuse(CloseCode::PolicyDenied);
             }
         }
-    }
-
-    /// Whether the process of node `id` may open sessions through the hub:
-    /// one sharing the server's state may, and a paired node with the `tui`
-    /// grant.
-    async fn grants_tui(&self, id: &str, kind: NodeKind) -> bool {
-        if kind == NodeKind::Local {
-            return true;
-        }
-        let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-        matches!(
-            blocking(move || pairing.registry.grants(&id, TUI_GRANT)).await,
-            Ok(Ok(true))
-        )
     }
 
     /// The link of the process of node `node` that announced `session`,

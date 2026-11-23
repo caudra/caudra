@@ -9,8 +9,6 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const NODES_PATH = "/api/nodes"
 export const INVITATIONS_PATH = "/api/nodes/invitations"
-/** The scope that lets a paired node's TUI open sessions through this server. Pairing never grants it. */
-export const TUI_GRANT = "tui"
 /** What the server answers while it links no process, with why in its body. */
 export const LINKING_UNAVAILABLE = 503
 export const NO_LINKING = "This server links no processes now."
@@ -90,8 +88,6 @@ export interface NodesApi {
   list: () => Promise<LinkedNode[]>
   invite: () => Promise<Invitation>
   rename: (id: NodeId, label: string) => Promise<LinkedNode>
-  /** Lets the node's TUI open sessions through this server, or stops it. */
-  grantTui: (id: NodeId, granted: boolean) => Promise<LinkedNode>
   revoke: (id: NodeId) => Promise<void>
 }
 
@@ -117,19 +113,17 @@ export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
       throw error
     }
   }
-  async function change(id: NodeId, body: { label: string } | { tui: boolean }): Promise<LinkedNode> {
-    const changed = await send(nodePath(id), {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    })
-    return nodeSchema.parse(await changed.json())
-  }
   return {
     list: async () => z.array(nodeSchema).parse(await (await send(NODES_PATH)).json()),
     invite: async () => invitationSchema.parse(await (await send(INVITATIONS_PATH, { method: "POST" })).json()),
-    rename: (id, label) => change(id, { label }),
-    grantTui: (id, granted) => change(id, { tui: granted }),
+    rename: async (id, label) => {
+      const changed = await send(nodePath(id), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label }),
+      })
+      return nodeSchema.parse(await changed.json())
+    },
     revoke: async (id) => {
       await send(nodePath(id), { method: "DELETE" })
     },

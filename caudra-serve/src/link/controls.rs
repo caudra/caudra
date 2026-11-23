@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -7,6 +6,7 @@ use caudra_agent::native::WireDirectory;
 use caudra_link::{AddressKind, Channel, CloseCode, HubAddress, Link, LinkError};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
+use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -22,13 +22,24 @@ use super::registry::node_id;
 
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
-#[cfg(unix)]
 const LOCAL_LABEL: &str = "local server";
+pub const NOT_ON_HUB: &str =
+    "attaching needs a Caudra server running on this machine. From another machine, use the web UI";
 /// The suffix of the names mDNS answers on the local network.
 const MDNS_SUFFIX: &str = ".local";
 const LOCALHOST: &str = "localhost";
 
 pub(super) type DialTasks = Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>;
+
+/// Why this process could not attach to a session, or list what it may attach to.
+#[derive(Debug, Error)]
+pub enum AttachError {
+    /// No link to the server of this process's state is open, so no hub opens sessions for it.
+    #[error("{NOT_ON_HUB}")]
+    NotOnHub,
+    #[error(transparent)]
+    Link(#[from] LinkError),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkPhase {
@@ -223,6 +234,7 @@ impl LinkActivity {
         }
     }
 
+    #[cfg(unix)]
     fn link(&self, id: &str) -> Option<Link> {
         self.links()
             .iter()
@@ -314,104 +326,70 @@ impl LinkedControl {
         }
     }
 
-    /// Opens a `native` channel to session `session` on the node whose key
-    /// is `node_key`, over this process's link to the hub whose
-    /// [`LinkedHubStatus::id`] is `hub`, as controller `controller`. A paired
-    /// hub's key is its id, and the server of this machine shares this
-    /// process's key. The hub serves a session it holds itself, and relays
-    /// any other to the node that holds it, byte for byte. The channel
-    /// carries native frames both ways and ends when either side drops.
-    /// Fails with [`CloseCode::LinkLost`] while no link to `hub` is open,
-    /// and with the code the hub or node refused it with: `PolicyDenied`
-    /// for an address it does not show or a link without the `tui` grant,
-    /// `VersionMismatch` for another native protocol version. A `read_only`
-    /// channel only observes the session.
-    pub async fn open_native(
-        &self,
-        hub: &str,
-        node_key: &str,
-        session: SessionId,
-        controller: &str,
-        read_only: bool,
-    ) -> Result<Channel, LinkError> {
-        let link = self
-            .dialer
-            .activity
-            .link(hub)
-            .ok_or(LinkError::Closed(CloseCode::LinkLost))?;
-        open_native(&link, node_key, session, controller, read_only).await
-    }
-
-    /// [`Self::open_native`] through the first hub that opens it: the hub
-    /// that is node `node_key`, then every other link open now, oldest
-    /// first. Runs on the links' runtime, so any executor may await it.
-    /// Fails with the last hub's refusal, or [`CloseCode::LinkLost`] while
-    /// no link is open.
-    pub fn open_native_through_any(
+    /// Opens a `native` channel to session `session` on the node whose key is `node_key`, as
+    /// controller `controller`, through the server of this process's state. A hub refuses
+    /// native channels from a paired node. It serves a session it holds itself, and relays
+    /// any other to the node that holds it, byte for byte. The channel carries native frames
+    /// both ways and ends when either side drops. Runs on the links' runtime, so any executor
+    /// may await it. Fails with
+    /// [`AttachError::NotOnHub`] while no link to that server is open, and with the code the
+    /// hub or node refused it with: `PolicyDenied` for an address it does not show,
+    /// `VersionMismatch` for another native protocol version. A `read_only` channel only
+    /// observes the session.
+    pub fn open_native(
         &self,
         node_key: String,
         session: SessionId,
         controller: String,
         read_only: bool,
-    ) -> impl Future<Output = Result<Channel, LinkError>> + Send + 'static {
-        let links = nearest_first(self.dialer.activity.links().clone(), &node_key);
+    ) -> impl Future<Output = Result<Channel, AttachError>> + Send + 'static {
+        let link = self.local_link();
         let opening = self.runtime.spawn(async move {
-            let mut refused = LinkError::Closed(CloseCode::LinkLost);
-            for (_, link) in links {
-                match open_native(&link, &node_key, session, &controller, read_only).await {
-                    Ok(channel) => return Ok(channel),
-                    Err(error) => refused = error,
-                }
-            }
-            Err(refused)
+            let link = link.ok_or(AttachError::NotOnHub)?;
+            Ok(open_native(&link, &node_key, session, &controller, read_only).await?)
         });
         async move {
             opening
                 .await
-                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
+                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost).into()))
         }
     }
 
-    /// Every session this process may attach to through the hubs it has a link open to now,
-    /// by node, each hub asked once as controller `controller`. A node more than one hub lists
-    /// is listed once, as the first named it, and a hub that names no node itself is named as
-    /// this process paired with it. Runs on the links' runtime, so any executor may await it.
-    /// Fails with the last hub's refusal when none answered, or [`CloseCode::LinkLost`] while
-    /// no link is open.
+    /// Every session this process may attach to through the server of its state, by node,
+    /// asked as controller `controller`. The hub itself is named as this machine's server.
+    /// Runs on the links' runtime, so any executor may await it. Fails with
+    /// [`AttachError::NotOnHub`] while no link to that server is open, else with its refusal.
     pub fn attachable(
         &self,
         controller: String,
-    ) -> impl Future<Output = Result<WireDirectory, LinkError>> + Send + 'static {
-        let links = self.dialer.activity.links().clone();
-        let labels: HashMap<String, String> = self
-            .dialer
-            .activity
-            .statuses
-            .borrow()
-            .iter()
-            .map(|hub| (hub.id.clone(), hub.label.clone()))
-            .collect();
+    ) -> impl Future<Output = Result<WireDirectory, AttachError>> + Send + 'static {
+        let link = self.local_link();
         let asking = self.runtime.spawn(async move {
-            let (mut listed, mut refusal) = (None, LinkError::Closed(CloseCode::LinkLost));
-            for (hub, link) in links {
-                match read_directory(&link, &controller).await {
-                    Ok(answer) => {
-                        let label = labels.get(&hub).map(String::as_str);
-                        merge(listed.get_or_insert_default(), answer, label);
-                    }
-                    Err(error) => {
-                        tracing::debug!(%hub, %error, "a hub did not list its attachable sessions");
-                        refusal = error;
-                    }
-                }
-            }
-            listed.ok_or(refusal)
+            let link = link.ok_or(AttachError::NotOnHub)?;
+            let mut listed = WireDirectory::default();
+            merge(
+                &mut listed,
+                read_directory(&link, &controller).await?,
+                Some(LOCAL_LABEL),
+            );
+            Ok(listed)
         });
         async move {
             asking
                 .await
-                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
+                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost).into()))
         }
+    }
+
+    /// The link open now to the server of this process's state.
+    #[cfg(unix)]
+    fn local_link(&self) -> Option<Link> {
+        self.dialer.activity.link(LOCAL_ID)
+    }
+
+    #[cfg(not(unix))]
+    fn local_link(&self) -> Option<Link> {
+        None
     }
 
     /// The key this process's sessions are addressed under, which the server of this machine
@@ -485,12 +463,6 @@ impl LinkedControl {
     }
 }
 
-/// `hubs` with the hub whose id is `node_key` first, the rest in order.
-fn nearest_first<T>(mut hubs: Vec<(String, T)>, node_key: &str) -> Vec<(String, T)> {
-    hubs.sort_by_key(|(hub, _)| hub != node_key);
-    hubs
-}
-
 pub struct LinkWatch {
     activity: watch::Receiver<Vec<LinkedHubStatus>>,
     policy: watch::Receiver<Arc<PolicySnapshot>>,
@@ -507,28 +479,12 @@ impl LinkWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinkActivity, LinkPath, LinkPhase, nearest_first};
+    use super::{LinkActivity, LinkPath, LinkPhase};
     use crate::link::dial::Hub;
     use caudra_link::{AddressKind, HubAddress};
     use test_case::test_case;
 
     const HUB: &str = "hub";
-    const NODE: &str = "node";
-    const OTHER: &str = "other";
-    const LOCAL: &str = "local";
-
-    #[test_case(&[OTHER, NODE, LOCAL], &[NODE, OTHER, LOCAL] ; "the_node_first")]
-    #[test_case(&[OTHER, LOCAL], &[OTHER, LOCAL] ; "in_order_without_it")]
-    fn a_channel_tries_the_hub_that_holds_the_session_first(open: &[&str], tried: &[&str]) {
-        let hubs = open.iter().map(|hub| (hub.to_string(), ())).collect();
-
-        let order: Vec<_> = nearest_first(hubs, NODE)
-            .into_iter()
-            .map(|(hub, ())| hub)
-            .collect();
-
-        assert_eq!(order, tried);
-    }
 
     #[test_case("wss://quiet-otter.eu.d.caudra.net/api/link", AddressKind::Connect, LinkPath::Relay ; "connect")]
     #[test_case("ws://100.64.0.1:4096/api/link", AddressKind::Tailnet, LinkPath::Tailscale ; "tailnet")]

@@ -18,9 +18,9 @@ const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
 /// What a paired node may serve the hub until a node policy narrows it.
 pub(crate) const DEFAULT_SCOPES: [&str; 4] = ["sessions", "workbench", "terminal", "browser"];
-/// The scope that lets a node's TUI open sessions through the hub. Pairing
-/// never grants it.
-pub(crate) const TUI_GRANT: &str = "tui";
+/// The scope that once let a node's TUI open sessions through the hub, which
+/// a record saved before it was retired may still hold.
+const RETIRED_TUI_SCOPE: &str = "tui";
 pub(super) const DEFAULT_LABEL: &str = "Linked node";
 
 /// One paired node. Its credential is the digest of the keys it proves at
@@ -192,33 +192,6 @@ impl NodeRegistry {
         Ok(true)
     }
 
-    /// Whether node `id` holds `scope` and was never revoked.
-    pub(crate) fn grants(&self, id: &str, scope: &str) -> Result<bool, LinkError> {
-        Ok(!self.unsaved().contains(id)
-            && self.list()?.iter().any(|node| {
-                node.id == id && node.revoked_at.is_none() && node.scopes.contains(scope)
-            }))
-    }
-
-    /// Gives node `id` the [`TUI_GRANT`], or takes it away, and answers its record, or `None`
-    /// when no node has that id.
-    pub(crate) fn grant_tui(
-        &self,
-        id: &str,
-        granted: bool,
-    ) -> Result<Option<NodeRecord>, LinkError> {
-        self.update(|nodes| {
-            Ok(nodes.iter_mut().find(|node| node.id == id).map(|node| {
-                if granted {
-                    node.scopes.insert(TUI_GRANT.to_owned());
-                } else {
-                    node.scopes.remove(TUI_GRANT);
-                }
-                node.clone()
-            }))
-        })
-    }
-
     /// Whether node `id` was revoked, saved or not.
     pub(crate) fn revoked(&self, id: &str) -> bool {
         self.unsaved().contains(id)
@@ -291,7 +264,7 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
             nodes: Vec::new(),
         });
     };
-    let registry: Registry =
+    let mut registry: Registry =
         serde_json::from_slice(data).map_err(|_| LinkError::CorruptStore(NODES_FILE_NAME))?;
     if registry.version != NODES_VERSION {
         return Err(LinkError::StoreVersion {
@@ -299,10 +272,11 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
             version: registry.version,
         });
     }
-    for node in &registry.nodes {
+    for node in &mut registry.nodes {
         node.identity
             .verify()
             .map_err(|_| LinkError::CorruptStore(NODES_FILE_NAME))?;
+        node.scopes.remove(RETIRED_TUI_SCOPE);
     }
     Ok(registry)
 }
@@ -428,6 +402,22 @@ mod tests {
         registry.name(&record.id, OTHER_NAME).unwrap();
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
+    }
+
+    #[test]
+    fn a_saved_tui_grant_is_dropped_on_load() {
+        let (_directory, registry) = registry();
+        registry.trust(&identity(), PAIRED_AT).unwrap();
+        registry
+            .update(|nodes| {
+                nodes[0].scopes.insert(RETIRED_TUI_SCOPE.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        let scopes = registry.list().unwrap().remove(0).scopes;
+
+        assert_eq!(scopes, DEFAULT_SCOPES.map(str::to_owned).into());
     }
 
     #[test]

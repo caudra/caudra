@@ -46,7 +46,6 @@ const NOT_SAVED: &str =
     "The node is denied until the server can save its revocation; see the server's log\n";
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
 const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
-pub(crate) const ONE_CHANGE: &str = "Send exactly one of label and tui\n";
 
 /// An invitation that pairs one node within five minutes: one URL for each
 /// address the node may dial, all for the same single use.
@@ -133,14 +132,11 @@ impl From<Policy> for PolicyView {
     }
 }
 
-/// What `PATCH /api/nodes/{id}` changes of a paired node: its name, or whether its processes
-/// may open sessions through this hub.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct NodeChange {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tui: Option<bool>,
+/// What `PATCH /api/nodes/{id}` changes of a paired node: its name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeChange {
+    label: String,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -224,7 +220,7 @@ fn dial_url(address: SocketAddr) -> Option<Url> {
     Url::parse(&format!("{HTTP_SCHEME}{address}")).ok()
 }
 
-/// `PATCH /api/nodes/{id}` with `{"label": …}` or `{"tui": true|false}`.
+/// `PATCH /api/nodes/{id}` with `{"label": …}`.
 async fn change(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -234,18 +230,7 @@ async fn change(
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    let changed = match change {
-        NodeChange {
-            label: Some(label),
-            tui: None,
-        } => links.relabel(&id, &label).await,
-        NodeChange {
-            label: None,
-            tui: Some(granted),
-        } => links.grant_tui(&id, granted).await,
-        _ => return (StatusCode::UNPROCESSABLE_ENTITY, ONE_CHANGE).into_response(),
-    };
-    match changed {
+    match links.relabel(&id, &change.label).await {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {
