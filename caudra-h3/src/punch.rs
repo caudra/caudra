@@ -38,6 +38,11 @@ pub const PUNCH_KEY_LEN: usize = 32;
 pub const PUNCH_EVERY: Duration = Duration::from_millis(50);
 /// The longest a round punches.
 pub const PUNCH_WITHIN: Duration = Duration::from_secs(3);
+/// The field of a device's punch request that tells how its gather went,
+/// for the server's log alone.
+pub const PUNCH_GATHER_HEADER: &str = "caudra-punch-gather";
+/// The most bytes of a [`PUNCH_GATHER_HEADER`] value.
+pub const MAX_PUNCH_GATHER: usize = 64;
 const MAGIC: &[u8; 7] = b"CDRPNCH";
 const VERSION: u8 = 1;
 /// The QUIC fixed bit, which every QUIC packet an endpoint without the

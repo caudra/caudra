@@ -22,8 +22,9 @@ pub use self::client::{
 };
 pub use self::frames::{Bounded, BoundedConnection};
 pub use self::punch::{
-    Families, PUNCH_EVERY, PUNCH_KEY_LEN, PUNCH_LEN, PUNCH_WITHIN, PunchKey, PunchRefusal,
-    PunchRole, PunchRound, PunchSocket, Puncher, punch, punch_key, punching_endpoint,
+    Families, MAX_PUNCH_GATHER, PUNCH_EVERY, PUNCH_GATHER_HEADER, PUNCH_KEY_LEN, PUNCH_LEN,
+    PUNCH_WITHIN, PunchKey, PunchRefusal, PunchRole, PunchRound, PunchSocket, Puncher, punch,
+    punch_key, punching_endpoint,
 };
 
 /// The ALPN protocol of HTTP/3.

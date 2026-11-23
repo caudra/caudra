@@ -16,6 +16,7 @@
 //! there, the round runs over the one family as before.
 
 use std::collections::HashMap;
+use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -24,10 +25,11 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_h3::{
-    Families, GATHER_WITHIN, Gathered, OpenError, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole,
-    gather, punch,
+    Families, GATHER_WITHIN, Gathered, MAX_PUNCH_GATHER, OpenError, PUNCH_GATHER_HEADER,
+    PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole, Unanswered, gather, punch,
 };
-use http::{Method, Request};
+use http::{HeaderValue, Method, Request};
+use quinn::ConnectionError;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -139,6 +141,126 @@ impl Offer {
     }
 }
 
+/// An address family, as a gather's outcome names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn of(address: SocketAddr) -> Self {
+        if address.ip().to_canonical().is_ipv6() {
+            Self::V6
+        } else {
+            Self::V4
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::V4 => Self::V6,
+            Self::V6 => Self::V4,
+        }
+    }
+}
+
+impl Display for Family {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::V4 => "v4",
+            Self::V6 => "v6",
+        })
+    }
+}
+
+/// Roughly why a gather's connection or request failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failed {
+    TimedOut,
+    /// The relay or the server closed the connection.
+    Refused,
+    /// No dial could start, such as toward a family the socket cannot send to.
+    Unstarted,
+    /// The request went out and no answer came.
+    Lost,
+    Other,
+}
+
+impl Failed {
+    fn of(error: &Unanswered) -> Self {
+        match error {
+            Unanswered::TimedOut | Unanswered::Connection(ConnectionError::TimedOut) => {
+                Self::TimedOut
+            }
+            Unanswered::Connection(
+                ConnectionError::ConnectionClosed(_)
+                | ConnectionError::ApplicationClosed(_)
+                | ConnectionError::Reset
+                | ConnectionError::VersionMismatch,
+            ) => Self::Refused,
+            Unanswered::Connect(_) | Unanswered::Endpoint(_) => Self::Unstarted,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Display for Failed {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TimedOut => "timeout",
+            Self::Refused => "refused",
+            Self::Unstarted => "unstarted",
+            Self::Lost => "lost",
+            Self::Other => "other",
+        })
+    }
+}
+
+/// How the gather before a punch round went, which the punch request tells
+/// the server in [`PUNCH_GATHER_HEADER`] for its log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gathering {
+    /// The relay's host resolved to these addresses of each family, none
+    /// of the family the shared session does not use.
+    OneFamily { ipv4: usize, ipv6: usize },
+    /// The relay's host did not resolve.
+    Unresolved,
+    /// No connection reached the relay in `family`.
+    Unreached { family: Family, failed: Failed },
+    /// The server answered the gather in `family` with `status`.
+    Refused { family: Family, status: u16 },
+    /// The gather in `family` reached the relay and got no answer.
+    Unanswered { family: Family, failed: Failed },
+    /// The server kept the address the gather in `family` arrived from.
+    Gathered { family: Family },
+}
+
+impl Gathering {
+    /// What the server's log shows: short ASCII, at most
+    /// [`MAX_PUNCH_GATHER`] bytes.
+    fn token(self) -> String {
+        let mut token = self.to_string();
+        token.truncate(MAX_PUNCH_GATHER);
+        token
+    }
+}
+
+impl Display for Gathering {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OneFamily { ipv4, ipv6 } => write!(formatter, "one-family v6={ipv6} v4={ipv4}"),
+            Self::Unresolved => formatter.write_str("unresolved"),
+            Self::Unreached { family, failed } => write!(formatter, "unreached {family} {failed}"),
+            Self::Refused { family, status } => write!(formatter, "refused {family} {status}"),
+            Self::Unanswered { family, failed } => {
+                write!(formatter, "unanswered {family} {failed}")
+            }
+            Self::Gathered { family } => write!(formatter, "gathered {family}"),
+        }
+    }
+}
+
 /// A `POST` to `target` with `headers`.
 fn post(target: &Url, headers: &HashMap<String, String>) -> Result<Request<()>, SocketError> {
     let invalid = || SocketError::Url {
@@ -185,7 +307,7 @@ impl Dialer {
         let port = target
             .port_or_known_default()
             .ok_or_else(|| invalid(URL_HOST))?;
-        let request = post(&target, headers)?;
+        let mut request = post(&target, headers)?;
         let mut gathering = target.clone();
         gathering.set_path(&format!("{}{GATHER_SUFFIX}", target.path()));
         let gathering = post(&gathering, headers)?;
@@ -194,7 +316,10 @@ impl Dialer {
             .await
             .map_err(|_| PunchError::TimedOut)??;
         let relayed = lease.session().connection().remote_address();
-        let families = self.gather(host, port, gathering, relayed).await;
+        let (families, gathering) = self.gather(host, port, gathering, relayed).await;
+        if let Ok(told) = HeaderValue::from_str(&gathering.token()) {
+            request.headers_mut().insert(PUNCH_GATHER_HEADER, told);
+        }
         let deadline = Instant::now() + timing.open_within;
         let body = time::timeout(timing.answer_within, async {
             let mut answer = lease
@@ -222,6 +347,7 @@ impl Dialer {
             %host,
             ?relayed,
             ?families,
+            %gathering,
             server_targets = ?offer.targets,
             ?candidates,
             "punching toward a server"
@@ -239,40 +365,68 @@ impl Dialer {
     /// the relay in the family `host` resolves to besides that of
     /// `relayed`, where the session the sockets share reached the relay.
     /// The server then keeps the address the relay saw it arrive from for
-    /// the next round. The families a connection reached the relay over.
+    /// the next round. The families a connection reached the relay over,
+    /// and how the gather went.
     async fn gather(
         &self,
         host: &str,
         port: u16,
         request: Request<()>,
         relayed: SocketAddr,
-    ) -> Families {
+    ) -> (Families, Gathering) {
         let families = Families::of([relayed]);
-        let others: Vec<SocketAddr> = match self.resolve(host, port).await {
-            Ok(addresses) => addresses
-                .into_iter()
-                .filter(|address| !families.holds(*address))
-                .collect(),
+        let family = Family::of(relayed).other();
+        let resolved = match self.resolve(host, port).await {
+            Ok(resolved) => resolved,
             Err(error) => {
                 tracing::debug!(%host, %error, "no addresses of the relay to gather at");
-                return families;
+                return (families, Gathering::Unresolved);
             }
         };
+        let others: Vec<SocketAddr> = resolved
+            .iter()
+            .copied()
+            .filter(|address| !families.holds(*address))
+            .collect();
         if others.is_empty() {
-            return families;
+            let count = |of| {
+                resolved
+                    .iter()
+                    .filter(|address| Family::of(**address) == of)
+                    .count()
+            };
+            let ipv4 = count(Family::V4);
+            let ipv6 = count(Family::V6);
+            return (families, Gathering::OneFamily { ipv4, ipv6 });
         }
         let (endpoint, client) = self.endpoint();
         let within = GATHER_WITHIN.min(self.timing().open_within);
         match gather(endpoint, client, &others, host, request, within).await {
             Gathered::Unreached(error) => {
                 tracing::debug!(%host, ?others, %error, "no connection to the relay in another family");
-                families
+                let failed = Failed::of(&error);
+                (families, Gathering::Unreached { family, failed })
             }
             Gathered::Reached { at, answer } => {
+                let gathering = match &answer {
+                    Ok(()) => Gathering::Gathered { family },
+                    Err(OpenError::Refused { status, .. }) => Gathering::Refused {
+                        family,
+                        status: *status,
+                    },
+                    Err(OpenError::Unanswered(error)) => Gathering::Unanswered {
+                        family,
+                        failed: Failed::of(error),
+                    },
+                    Err(OpenError::Lost(_)) => Gathering::Unanswered {
+                        family,
+                        failed: Failed::Lost,
+                    },
+                };
                 if let Err(error) = answer {
                     tracing::debug!(%host, %at, %error, "the server kept no address gathered");
                 }
-                families.with(at)
+                (families.with(at), gathering)
             }
         }
     }
@@ -310,11 +464,12 @@ impl Dialer {
 mod tests {
     use std::net::SocketAddr;
 
-    use caudra_h3::Families;
+    use caudra_h3::{Families, MAX_PUNCH_GATHER, Unanswered};
+    use quinn::{ConnectError, ConnectionError};
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{Offer, PunchError, punchable};
+    use super::{Failed, Family, Gathering, Offer, PunchError, punchable};
 
     const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
     const SHORT_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
@@ -380,6 +535,38 @@ mod tests {
         let candidates = punchable(&[address(&CANDIDATE), address(&CANDIDATE_V6)], families);
 
         assert_eq!(candidates, expected.iter().map(address).collect::<Vec<_>>());
+    }
+
+    #[test_case(Gathering::OneFamily { ipv4: 0, ipv6: 2 }, "one-family v6=2 v4=0" ; "one_family")]
+    #[test_case(Gathering::OneFamily { ipv4: usize::MAX, ipv6: usize::MAX }, "one-family v6=18446744073709551615 v4=18446744073709551615" ; "one_family_resolving_the_most")]
+    #[test_case(Gathering::Unresolved, "unresolved" ; "unresolved")]
+    #[test_case(Gathering::Unreached { family: Family::V4, failed: Failed::TimedOut }, "unreached v4 timeout" ; "unreached")]
+    #[test_case(Gathering::Refused { family: Family::V4, status: 409 }, "refused v4 409" ; "refused")]
+    #[test_case(Gathering::Unanswered { family: Family::V6, failed: Failed::Lost }, "unanswered v6 lost" ; "unanswered")]
+    #[test_case(Gathering::Gathered { family: Family::V4 }, "gathered v4" ; "gathered")]
+    fn a_gather_tells_the_server_how_it_went_in_short_visible_ascii(
+        gathering: Gathering,
+        expected: &str,
+    ) {
+        let token = gathering.token();
+
+        assert_eq!(token, expected);
+        assert!(token.len() <= MAX_PUNCH_GATHER, "{token}");
+        assert!(
+            token
+                .bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic()),
+            "{token}"
+        );
+    }
+
+    #[test_case(Unanswered::TimedOut, Failed::TimedOut ; "timed_out")]
+    #[test_case(Unanswered::Connection(ConnectionError::TimedOut), Failed::TimedOut ; "handshake_timed_out")]
+    #[test_case(Unanswered::Connection(ConnectionError::Reset), Failed::Refused ; "reset")]
+    #[test_case(Unanswered::Connect(ConnectError::InvalidRemoteAddress(CANDIDATE.parse().unwrap())), Failed::Unstarted ; "unaddressable")]
+    #[test_case(Unanswered::NoExtendedConnect, Failed::Other ; "other")]
+    fn a_failed_gather_names_roughly_why(error: Unanswered, expected: Failed) {
+        assert_eq!(Failed::of(&error), expected);
     }
 
     #[test_case(json!({"round": "1", "key": SHORT_KEY, "candidates": [], "in_ms": "50"}) ; "a_short_key")]

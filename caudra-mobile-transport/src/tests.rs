@@ -18,13 +18,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use caudra_h3::nat::{Nat, NatSocket};
 use caudra_h3::{
-    ATTEMPT_STAGGER, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole, Puncher, Unanswered, punch,
-    punch_key, punching_endpoint,
+    ATTEMPT_STAGGER, PUNCH_GATHER_HEADER, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole,
+    Puncher, Unanswered, punch, punch_key, punching_endpoint,
 };
 use futures_util::FutureExt;
 use h3::server::RequestStream;
 use http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL};
-use http::{Response, StatusCode};
+use http::{HeaderValue, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rcgen::generate_simple_self_signed;
@@ -64,6 +64,9 @@ const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const DUAL_STACK: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 const SAME_SOCKET: &str = "the gather and the punch request left different sockets";
 const ROUND: u64 = 7;
+/// What a phone reaching the server at one IPv4 address alone tells of its
+/// gather.
+const ONE_FAMILY: &str = "one-family v6=0 v4=1";
 const PROTOCOL: &str = "caudra.echo";
 const OTHER_PROTOCOL: &str = "caudra.other";
 const EXTENSION: &str = "permessage-deflate";
@@ -292,7 +295,8 @@ fn serve(
                             punching.offer(&mut stream).await;
                         }
                         (Some(Punches::Gathering(gathering)), PUNCH_PATH | GATHER_PATH) => {
-                            gathering.heard(&path, from, &mut stream).await;
+                            let told = request.headers().get(PUNCH_GATHER_HEADER);
+                            gathering.heard(&path, from, told, &mut stream).await;
                         }
                         _ => answer(&path, &mut stream).await,
                     }
@@ -432,16 +436,19 @@ struct Gathering {
     key: [u8; PUNCH_KEY_LEN],
     candidates: Vec<SocketAddr>,
     heard: Mutex<Vec<(String, SocketAddr)>>,
+    /// What the punch request told of the gather before it.
+    told: Mutex<Option<String>>,
 }
 
 impl Gathering {
-    /// Notes where the request to `path` came `from`, then answers a gather
-    /// with no content, and a punch request with a round toward the
-    /// candidates.
+    /// Notes where the request to `path` came `from`, and what a punch
+    /// request `told` of its gather, then answers a gather with no content,
+    /// and a punch request with a round toward the candidates.
     async fn heard(
         &self,
         path: &str,
         from: SocketAddr,
+        told: Option<&HeaderValue>,
         stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     ) {
         let from = SocketAddr::new(from.ip().to_canonical(), from.port());
@@ -455,6 +462,7 @@ impl Gathering {
             stream.finish().await.unwrap();
             return;
         }
+        *self.told.lock().unwrap() = told.map(|told| told.to_str().unwrap().to_owned());
         let candidates: Vec<Value> = self
             .candidates
             .iter()
@@ -477,6 +485,10 @@ impl Gathering {
 
     fn heard_requests(&self) -> Vec<(String, SocketAddr)> {
         self.heard.lock().unwrap().clone()
+    }
+
+    fn told(&self) -> Option<String> {
+        self.told.lock().unwrap().clone()
     }
 }
 
@@ -519,6 +531,7 @@ async fn gathering_server() -> (
         key,
         candidates: vec![ipv4.0, ipv6.0],
         heard: Mutex::default(),
+        told: Mutex::default(),
     });
     let (config, roots) = server_config(TransportConfig::default());
     let endpoint = Endpoint::server(config, SocketAddr::new(DUAL_STACK, 0)).unwrap();
@@ -944,6 +957,8 @@ async fn a_phone_with_both_families_gathers_over_the_other_and_punches_toward_bo
     let (gathered, asked) = (heard[0].1, heard[1].1);
     assert_ne!(gathered.is_ipv6(), asked.is_ipv6());
     assert_eq!(gathered.port(), asked.port(), "{SAME_SOCKET}");
+    let family = if gathered.is_ipv6() { "v6" } else { "v4" };
+    assert_eq!(gathering.told(), Some(format!("gathered {family}")));
     for heard in [&mut ipv4_heard, &mut ipv6_heard] {
         assert_eq!(time::timeout(WAIT, heard.recv()).await.unwrap(), Some(()));
     }
@@ -965,6 +980,7 @@ async fn a_phone_with_one_family_punches_without_gathering() {
         .map(|(path, _)| path)
         .collect();
     assert_eq!(paths, [PUNCH_PATH]);
+    assert_eq!(gathering.told().as_deref(), Some(ONE_FAMILY));
     assert_eq!(
         time::timeout(WAIT, ipv4_heard.recv()).await.unwrap(),
         Some(())
