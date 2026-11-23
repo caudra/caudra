@@ -133,6 +133,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::auth::HubCaller;
     use crate::route::{RouteTransport, classify};
     use crate::{ConnectPath, Ingress, Peer, Tailnet};
 
@@ -292,7 +293,7 @@ mod tests {
     }
 
     #[test_case(Principal::Cli ; "command_line")]
-    #[test_case(Principal::Node(String::from("node")) ; "node")]
+    #[test_case(Principal::Hub(HubCaller { hub: String::from("hub"), on_behalf_of: None }) ; "hub")]
     fn routes_of_no_device_are_not_kept(principal: Principal) {
         let fixture = Fixture::new();
         fixture.routes.seen(&principal, lan(EARLIER));

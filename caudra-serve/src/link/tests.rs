@@ -22,7 +22,7 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
-    AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
+    Acting, AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
     LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
@@ -61,7 +61,7 @@ use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
-use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
 use super::registry::node_id;
@@ -72,7 +72,7 @@ use super::{
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
-use crate::auth::{Auth, Secret};
+use crate::auth::{Auth, Principal, Secret};
 use crate::browser::status_path;
 use crate::connect::DirectCandidate;
 use crate::devices::{DEVICES_PATH, Devices};
@@ -82,7 +82,9 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
-use crate::node::{AcpClient, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
+use crate::node::{
+    AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
+};
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
@@ -135,6 +137,7 @@ const REPLY: &str = "an answer from the node's model";
 const AGENT_SESSION: &str = "agent-session";
 const PROBED_PATH: &str = "/probed";
 const SPOOFED: &str = "spoofed";
+const SPOOFED_HEADER: &str = "caudra-spoofed";
 const SOME_COOKIE: &str = "session=browser";
 const UNPAIRED_NODE: &str = "unpaired";
 const SHARING_NODE: &str = "sharing";
@@ -836,12 +839,19 @@ struct Probe(Mutex<Probed>);
 #[derive(Default)]
 struct Probed {
     headers: Option<HeaderMap>,
+    acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
 }
 
 impl Probe {
     fn heard(&self) -> HeaderMap {
         self.probed().headers.clone().unwrap_or_default()
+    }
+
+    /// Whom the hub said it acted for in the last request for the probed
+    /// path.
+    fn acting(&self) -> Option<Acting> {
+        self.probed().acting.clone()
     }
 
     /// How many requests for `path` the node answered.
@@ -864,6 +874,11 @@ impl Node for Probe {
         let mut probed = self.probed();
         if path == PROBED_PATH {
             probed.headers = Some(request.headers().clone());
+            probed.acting = request
+                .extensions()
+                .get::<Caller>()
+                .and_then(|caller| caller.principal.as_ref())
+                .and_then(Principal::acting);
         }
         *probed.asked.entry(path).or_default() += 1;
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
@@ -1174,15 +1189,15 @@ fn paired_node_answers_a_prompt_over_the_hubs_acp_socket() {
 }
 
 #[test]
-fn browser_credentials_never_reach_a_node_and_its_controller_does() {
+fn browser_credentials_never_reach_a_node_and_whom_the_hub_acts_for_does() {
     let probe = Arc::new(Probe::default());
     let linked = Linked::start_with(TestNode::probing(Arc::clone(&probe)));
     let devices = linked.rig.send(Method::GET, DEVICES_PATH, None);
     let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
-    let label = devices
+    let device = devices
         .iter()
         .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
-        .and_then(|device| device[LABEL_FIELD].as_str())
+        .and_then(|device| device[ID_FIELD].as_str())
         .unwrap()
         .to_owned();
 
@@ -1193,16 +1208,16 @@ fn browser_credentials_never_reach_a_node_and_its_controller_does() {
             request
                 .bearer_auth(&linked.rig.token)
                 .header(COOKIE, SOME_COOKIE)
-                .header(CONTROLLER_HEADER, SPOOFED)
+                .header(SPOOFED_HEADER, SPOOFED)
         });
 
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     let heard = probe.heard();
     assert!(!heard.contains_key(AUTHORIZATION));
     assert!(!heard.contains_key(COOKIE));
-    let controller: String = form_urlencoded::byte_serialize(label.as_bytes()).collect();
-    assert_eq!(heard[CONTROLLER_HEADER], controller.as_str());
+    assert!(!heard.contains_key(SPOOFED_HEADER));
     assert_eq!(heard[SAME_ORIGIN_HEADER], SAME_ORIGIN);
+    assert_eq!(probe.acting(), Some(Acting::Device { id: device }));
 }
 
 /// Who asks without a credential learns nothing of which ids are paired;

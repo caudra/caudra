@@ -314,6 +314,7 @@ async fn open(node: &dyn Node, controller: String, request: Value) -> Result<(),
         output: Box::new(output),
         max_line: SOCKET_LIMITS.max_frame_bytes,
         controller,
+        on_behalf_of: None,
     };
     if !node.connect_agent(client) {
         return Err(refused(NO_AGENT_HOST));

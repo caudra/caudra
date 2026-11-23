@@ -29,6 +29,7 @@ use crate::{
         write_bytes, write_json,
     },
     handshake::{Permit, deadline},
+    identity::Locator,
     secure::SecureIo,
 };
 
@@ -79,6 +80,23 @@ pub struct OpenHeader {
     /// writable.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub read_only: bool,
+    /// Whom the hub opens the channel for, as the hub asserts it. `None` is the hub's own
+    /// work, which a node admits only where it needs no one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<Acting>,
+}
+
+/// Who a hub acts for when it opens a channel toward a node. A tagged object, so it can
+/// carry a proof of its own later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Acting {
+    /// The hub's command line, which holds its secret.
+    Cli,
+    /// A device signed in to the hub, by the hub's id for it.
+    Device { id: String },
+    /// A process sharing the hub's state, by its instance.
+    Local { instance: Locator },
 }
 
 impl OpenHeader {
@@ -91,6 +109,14 @@ impl OpenHeader {
             session: None,
             native_version: None,
             read_only: false,
+            on_behalf_of: None,
+        }
+    }
+
+    pub fn on_behalf_of(self, acting: Option<Acting>) -> Self {
+        Self {
+            on_behalf_of: acting,
+            ..self
         }
     }
 

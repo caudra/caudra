@@ -233,7 +233,7 @@ async fn tickets(
     let device = match holder {
         Principal::Cli => None,
         Principal::Device(id) => Some(id),
-        Principal::Node(_) => return StatusCode::FORBIDDEN.into_response(),
+        Principal::Hub(_) => return StatusCode::FORBIDDEN.into_response(),
     };
     let Json(request) = match body {
         Ok(body) => body,

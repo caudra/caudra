@@ -8,15 +8,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::Request;
+use axum::extract::{MatchedPath, Request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use caudra_config::LinkService;
-use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
+use caudra_link::{Acting, CloseCode};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
@@ -73,6 +73,13 @@ const NAMES_READ_WAIT: Duration = Duration::from_millis(250);
 const PAUSED_KIND: &str = "paused";
 const SERVICE_DENIED_KIND: &str = "service_denied";
 const LINK_DISABLED_KIND: &str = "link_disabled";
+/// The reads a hub makes of a node for no one, to keep the lists it shows
+/// every page: its projects, terminals and browsers.
+pub(crate) const HUB_OWN_READS: [&str; 3] = [
+    projects::PROJECTS_PATH,
+    TERMINALS_PATH,
+    browser::STATUS_PATH,
+];
 
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
@@ -116,12 +123,14 @@ pub(crate) struct Caller {
 
 /// One ACP client: requests in on `input`, frames out on `output`, each a
 /// line of at most `max_line` bytes, for `controller`, as the hub names who
-/// holds the socket.
+/// holds the socket, acting for `on_behalf_of`, `None` for the hub's own
+/// agent host.
 pub(crate) struct AcpClient {
     pub input: AcpInput,
     pub output: AcpOutput,
     pub max_line: usize,
     pub controller: String,
+    pub on_behalf_of: Option<Acting>,
 }
 
 /// What the hub knows of a node id.
@@ -509,6 +518,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(media::routes())
         .merge(interfaces)
         .nest(FRAME_ROUTES, frames)
+        .route_layer(middleware::from_fn(audit))
         .layer(middleware::from_fn(move |mut request: Request, next: Next| {
             let admitted = policy.as_ref().map(LiveNodePolicy::admit);
             async move {
@@ -539,6 +549,36 @@ fn services(state: Arc<NodeState>) -> Router {
             }
         }))
         .with_state(state)
+}
+
+/// Logs each request a hub sends across a link, with whom it acts for, so
+/// the node's owner can audit what the hub did.
+async fn audit(request: Request, next: Next) -> Response {
+    let caller = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| match &caller.principal {
+            Some(Principal::Hub(caller)) => Some(caller.clone()),
+            _ => None,
+        });
+    let Some(caller) = caller else {
+        return next.run(request).await;
+    };
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|route| route.as_str().to_owned());
+    let response = next.run(request).await;
+    tracing::info!(
+        hub = %caller.hub,
+        on_behalf_of = ?caller.on_behalf_of,
+        %method,
+        route,
+        status = response.status().as_u16(),
+        "served a request from the hub"
+    );
+    response
 }
 
 /// The node's large reads, [`compressed`]: session lists and search,

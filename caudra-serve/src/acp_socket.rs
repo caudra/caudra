@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_link::Acting;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId};
@@ -359,6 +360,7 @@ pub(crate) async fn upgrade(
         .as_ref()
         .zip(Route::of(&request))
         .and_then(|(holder, route)| state.auth.devices().routes().open(holder, route));
+    let on_behalf_of = holder.as_ref().and_then(Principal::acting);
     let controller = holder.map(|holder| state.auth.attribution(&holder));
     let limits = sockets.limits();
     let closed = accepted.closed;
@@ -366,7 +368,15 @@ pub(crate) async fn upgrade(
         match accepted.upgrading.opened().await {
             Ok(socket) => {
                 let controller = controller.unwrap_or_default();
-                serve(socket, node.as_ref(), controller, &limits, closed).await;
+                serve(
+                    socket,
+                    node.as_ref(),
+                    controller,
+                    on_behalf_of,
+                    &limits,
+                    closed,
+                )
+                .await;
             }
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
@@ -436,11 +446,12 @@ async fn serve(
     socket: Socket,
     node: &dyn Node,
     controller: String,
+    on_behalf_of: Option<Acting>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
     let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config(limits))).await;
-    bridge(socket, node, controller, limits, stop).await;
+    bridge(socket, node, controller, on_behalf_of, limits, stop).await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,
@@ -464,6 +475,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     socket: WebSocketStream<S>,
     node: &dyn Node,
     controller: String,
+    on_behalf_of: Option<Acting>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
@@ -474,6 +486,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
         output: Box::new(output_writer),
         max_line: limits.max_frame_bytes,
         controller,
+        on_behalf_of,
     });
     let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
     let room = Arc::new(Semaphore::new(limits.queued_bytes));
@@ -996,7 +1009,15 @@ mod tests {
                 let socket =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config(&limits)))
                         .await;
-                bridge(socket, &AcpOnly(host), String::new(), &limits, stopped).await;
+                bridge(
+                    socket,
+                    &AcpOnly(host),
+                    String::new(),
+                    None,
+                    &limits,
+                    stopped,
+                )
+                .await;
             });
             (page, served)
         });
@@ -1814,6 +1835,7 @@ mod tests {
                     socket,
                     &LinkEnded(ended),
                     String::new(),
+                    None,
                     &SOCKET_LIMITS,
                     stop,
                 )

@@ -587,7 +587,7 @@ impl Devices {
     /// signed out or has expired.
     pub(crate) fn closer(&self, holder: &Principal, now: Timestamp) -> Option<CancellationToken> {
         match holder {
-            Principal::Cli | Principal::Node(_) => Some(self.stop.clone()),
+            Principal::Cli | Principal::Hub(_) => Some(self.stop.clone()),
             Principal::Device(id) => self
                 .held()
                 .devices
@@ -1055,7 +1055,7 @@ pub(crate) async fn list(
 ) -> Json<Vec<DeviceView>> {
     let current = match &principal {
         Principal::Device(id) => Some(id),
-        Principal::Cli | Principal::Node(_) => None,
+        Principal::Cli | Principal::Hub(_) => None,
     };
     Json(state.auth.devices().list(current, Timestamp::now()))
 }

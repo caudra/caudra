@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_link::identity::random_id;
-use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader};
+use caudra_link::{Acting, Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader};
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
 use futures_util::future::BoxFuture;
@@ -27,10 +27,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as SocketError;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use url::form_urlencoded;
 
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
-use crate::auth::Auth;
+use crate::auth::{Auth, Principal};
 use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
 use crate::route::Route;
@@ -39,9 +38,6 @@ use crate::websocket::{self, Upgrade};
 /// What starts every header only the hub sets on a request for a node, and
 /// so strips from what a browser sent.
 pub(crate) const HUB_HEADER_PREFIX: &str = "caudra-";
-/// Who the hub admitted a request from, form-urlencoded, present only when
-/// the request carried a credential.
-pub(crate) const CONTROLLER_HEADER: &str = "caudra-controller";
 /// Present when the request came from a page the hub served.
 pub(crate) const SAME_ORIGIN_HEADER: &str = "caudra-same-origin";
 pub(crate) const SAME_ORIGIN: &str = "true";
@@ -109,9 +105,11 @@ impl LinkedNode {
                 input,
                 mut output,
                 controller,
+                on_behalf_of,
                 ..
             } = client;
-            let code = match relay_acp(&link.link, kind, controller, input, &mut output).await {
+            let opened = open(&link.link, kind, controller, on_behalf_of);
+            let code = match relay_acp(opened, input, &mut output).await {
                 CloseCode::Normal => CloseCode::Normal,
                 seen => link.ended(seen),
             };
@@ -134,20 +132,28 @@ impl Node for LinkedNode {
         true
     }
 
+    /// Sends `request` on a channel that names whom the hub acts for, and
+    /// tells the node in a header only the hub sets whether it came from a
+    /// page the hub served.
     fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
         let caller = request.extensions_mut().remove::<Caller>();
-        let controller = caller
-            .as_ref()
-            .and_then(|caller| caller.principal.as_ref())
-            .map(|principal| self.auth.attribution(principal));
-        attribute(&mut request, controller.as_deref(), caller.as_ref());
+        let principal = caller.as_ref().and_then(|caller| caller.principal.as_ref());
+        let controller = principal.map_or_else(
+            || ANONYMOUS.to_owned(),
+            |principal| self.auth.attribution(principal),
+        );
+        let on_behalf_of = principal.and_then(Principal::acting);
+        if caller.is_some_and(|caller| caller.same_origin) {
+            request
+                .headers_mut()
+                .insert(SAME_ORIGIN_HEADER, HeaderValue::from_static(SAME_ORIGIN));
+        }
         let socket_held = websocket::held(&request);
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
-            let controller = controller.unwrap_or_else(|| ANONYMOUS.to_owned());
-            match open(&link.link, ChannelKind::Http, controller).await {
+            match open(&link.link, ChannelKind::Http, controller, on_behalf_of).await {
                 Ok(channel) => exchange(channel, request, link, socket_held).await,
                 Err(error) => refused(&link.ended(error.close_code())),
             }
@@ -156,25 +162,15 @@ impl Node for LinkedNode {
     }
 }
 
-/// Tells the node who sent `request` and from where, in the headers only the
-/// hub sets.
-fn attribute(request: &mut Request, controller: Option<&str>, caller: Option<&Caller>) {
-    let headers = request.headers_mut();
-    if let Some(controller) = controller
-        && let Ok(value) = HeaderValue::from_str(
-            &form_urlencoded::byte_serialize(controller.as_bytes()).collect::<String>(),
-        )
-    {
-        headers.insert(CONTROLLER_HEADER, value);
-    }
-    if caller.is_some_and(|caller| caller.same_origin) {
-        headers.insert(SAME_ORIGIN_HEADER, HeaderValue::from_static(SAME_ORIGIN));
-    }
-}
-
-async fn open(link: &Link, kind: ChannelKind, controller: String) -> Result<Channel, LinkError> {
+/// Opens a channel of `kind` for `controller`, acting for `on_behalf_of`.
+async fn open(
+    link: &Link,
+    kind: ChannelKind,
+    controller: String,
+    on_behalf_of: Option<Acting>,
+) -> Result<Channel, LinkError> {
     let request_id = random_id()?.to_string();
-    link.open(OpenHeader::new(kind, request_id, controller))
+    link.open(OpenHeader::new(kind, request_id, controller).on_behalf_of(on_behalf_of))
         .await
 }
 
@@ -299,17 +295,14 @@ where
     .await;
 }
 
-/// Relays one ACP client over a channel of its own, of `kind`, until the
-/// node's side ends, and answers why: [`CloseCode::Normal`] when the node
-/// ended it.
+/// Relays one ACP client over the channel `opened` opens, until the node's
+/// side ends, and answers why: [`CloseCode::Normal`] when the node ended it.
 async fn relay_acp(
-    link: &Link,
-    kind: ChannelKind,
-    controller: String,
+    opened: impl Future<Output = Result<Channel, LinkError>>,
     input: impl futures_lite::AsyncRead + Unpin,
     output: &mut (impl futures_lite::AsyncWrite + Unpin),
 ) -> CloseCode {
-    let channel = match open(link, kind, controller).await {
+    let channel = match opened.await {
         Ok(channel) => channel,
         Err(error) => return error.close_code(),
     };

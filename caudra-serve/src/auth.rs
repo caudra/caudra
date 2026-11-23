@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::label::redact;
+use caudra_link::Acting;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -29,7 +30,7 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
-use crate::node::Caller;
+use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
@@ -75,6 +76,10 @@ pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another 
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
+pub(crate) const HUB_OWN_WORK_REFUSED: &str =
+    "refused the hub a request it made for no one outside the lists it reads";
+pub(crate) const HUB_OWN_WORK: &str =
+    "The hub may read this machine's lists on its own, and do anything else only for someone\n";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
@@ -261,7 +266,7 @@ impl Pairing {
         match asker {
             Principal::Cli => true,
             Principal::Device(id) => self.minter.as_ref() == Some(id),
-            Principal::Node(_) => false,
+            Principal::Hub(_) => false,
         }
     }
 }
@@ -395,10 +400,29 @@ impl SignIn {
 pub(crate) enum Principal {
     Cli,
     Device(DeviceId),
-    /// The process at the other end of an authenticated link, by its key's
-    /// fingerprint. No bearer token names one, so it reaches only what
-    /// comes over its link, never `/api`.
-    Node(String),
+    /// The hub at the other end of an authenticated link. No bearer token
+    /// names one, so it reaches only what comes over its link, never `/api`.
+    Hub(HubCaller),
+}
+
+/// A hub calling a node: its key's fingerprint, and whom it says it acts
+/// for, `None` for its own work.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct HubCaller {
+    pub hub: String,
+    pub on_behalf_of: Option<Acting>,
+}
+
+impl Principal {
+    /// Whom a request from `self` acts for, as a node sees it: the hub's
+    /// own work names no one.
+    pub(crate) fn acting(&self) -> Option<Acting> {
+        match self {
+            Self::Cli => Some(Acting::Cli),
+            Self::Device(id) => Some(Acting::Device { id: id.to_string() }),
+            Self::Hub(caller) => caller.on_behalf_of.clone(),
+        }
+    }
 }
 
 /// Who may call `/api`: the command line with the secret, or a browser with
@@ -642,7 +666,7 @@ impl Auth {
                 .devices()
                 .label(id)
                 .unwrap_or_else(|| SIGNED_OUT_DEVICE.to_owned()),
-            Principal::Node(id) => id.clone(),
+            Principal::Hub(caller) => caller.hub.clone(),
         }
     }
 
@@ -1108,8 +1132,18 @@ pub(crate) async fn require_principal(mut request: Request, next: Next) -> Respo
         tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
         return unauthorized();
     };
+    if principal.acting().is_none() && !hub_reads_on_its_own(&request) {
+        tracing::debug!(route = route(&request), "{HUB_OWN_WORK_REFUSED}");
+        return (StatusCode::FORBIDDEN, HUB_OWN_WORK).into_response();
+    }
     request.extensions_mut().insert(principal);
     next.run(request).await
+}
+
+/// Whether `request` is one of the reads the hub makes for no one.
+fn hub_reads_on_its_own(request: &Request) -> bool {
+    request.method() == Method::GET
+        && route(request).is_some_and(|route| HUB_OWN_READS.contains(&route))
 }
 
 pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
@@ -1126,8 +1160,15 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
 
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware;
+    use axum::routing::any;
     use caudra_connect::label::{Label, REDACTED_LABEL};
+    use futures_lite::future;
     use http::{HeaderName, Method, StatusCode};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
     use tempfile::TempDir;
     use test_case::test_case;
     use tracing::Level;
@@ -1138,6 +1179,7 @@ pub(crate) mod tests {
     use crate::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
+    use crate::browser::STATUS_PATH as BROWSER_STATUS_PATH;
     use crate::connect::{
         CONNECT_DISABLE_PATH, CONNECT_PATH, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH,
     };
@@ -1176,6 +1218,8 @@ pub(crate) mod tests {
     use crate::workbench::{OVERVIEW_PATH, PUBLISH_PATH, TEMPLATES_PATH};
 
     const WRONG_TOKEN: &str = "not-a-credential";
+    const BROWSER_STATUS: &str = "/browser/project/status";
+    const TERMINAL_TICKET: &str = "/terminals/1/ticket";
     const SEARCHED_WORD: &str = "deploy";
     const ID_SEGMENT: &str = "{id}";
     const ANY_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -1921,7 +1965,10 @@ pub(crate) mod tests {
             Watcher::CommandLine => Principal::Cli,
             Watcher::Minter => minter,
             Watcher::AnotherBrowser => signed_in(&auth, now),
-            Watcher::Node => Principal::Node(LABEL.to_owned()),
+            Watcher::Node => Principal::Hub(HubCaller {
+                hub: LABEL.to_owned(),
+                on_behalf_of: None,
+            }),
         };
 
         let heard = told(&auth, &minted.pairing, &asker, Duration::ZERO);
@@ -2433,5 +2480,42 @@ pub(crate) mod tests {
             );
         }
         assert!(!logs.contains(label.as_str()), "{logs}");
+    }
+
+    /// A hub that acts for no one reaches only the lists it reads on its
+    /// own; acting for someone, it reaches the rest.
+    #[test_case(Method::GET, projects::PROJECTS_PATH, projects::PROJECTS_PATH, None, StatusCode::OK ; "its_projects_list")]
+    #[test_case(Method::GET, TERMINALS_PATH, TERMINALS_PATH, None, StatusCode::OK ; "its_terminals_list")]
+    #[test_case(Method::GET, BROWSER_STATUS_PATH, BROWSER_STATUS, None, StatusCode::OK ; "its_browser_status")]
+    #[test_case(Method::POST, TERMINALS_PATH, TERMINALS_PATH, None, StatusCode::FORBIDDEN ; "opening_a_terminal_for_no_one")]
+    #[test_case(Method::GET, TERMINAL_TICKET_PATH, TERMINAL_TICKET, None, StatusCode::FORBIDDEN ; "another_read_for_no_one")]
+    #[test_case(Method::POST, TERMINALS_PATH, TERMINALS_PATH, Some(Acting::Cli), StatusCode::OK ; "opening_a_terminal_for_someone")]
+    fn a_hub_acting_for_no_one_reaches_only_its_own_reads(
+        method: Method,
+        route: &str,
+        path: &str,
+        on_behalf_of: Option<Acting>,
+        expected: StatusCode,
+    ) {
+        let router = Router::new()
+            .route(route, any(|| async { StatusCode::OK }))
+            .route_layer(middleware::from_fn(require_principal));
+        let caller = Caller {
+            principal: Some(Principal::Hub(HubCaller {
+                hub: LABEL.to_owned(),
+                on_behalf_of,
+            })),
+            same_origin: true,
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(caller)
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = future::block_on(TowerToHyperService::new(router).call(request)).unwrap();
+
+        assert_eq!(reply.status(), expected);
     }
 }

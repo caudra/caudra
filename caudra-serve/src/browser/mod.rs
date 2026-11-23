@@ -53,7 +53,7 @@ use reach::{AGENT_CALL_TIMEOUT, InProcess};
 
 const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
-const STATUS_PATH: &str = "/browser/{project}/status";
+pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
 const PROJECT_PARAMETER: &str = "{project}";
 const TICKET_PATH: &str = "/browser/{project}/ticket";
 const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";

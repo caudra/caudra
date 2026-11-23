@@ -384,9 +384,7 @@ pub(crate) async fn pairing(
     };
     match principal {
         Principal::Device(device) => Json(key.pairing(&device)).into_response(),
-        Principal::Cli | Principal::Node(_) => {
-            (StatusCode::NOT_FOUND, ONLY_DEVICES).into_response()
-        }
+        Principal::Cli | Principal::Hub(_) => (StatusCode::NOT_FOUND, ONLY_DEVICES).into_response(),
     }
 }
 

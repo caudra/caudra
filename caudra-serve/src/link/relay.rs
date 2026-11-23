@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 
 use caudra_link::control::{Control, Message};
 use caudra_link::identity::Locator;
-use caudra_link::{ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
+use caudra_link::{Acting, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::id::SessionId;
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
@@ -98,6 +98,8 @@ impl LinkHub {
         }
     }
 
+    /// Serves a native channel process `instance` opened, as the hub acting
+    /// for that process, whatever the process said it acts for.
     async fn open_channel(
         self: Arc<Self>,
         id: String,
@@ -106,6 +108,9 @@ impl LinkHub {
         responder: Responder,
         control: Control,
     ) {
+        let header = header.on_behalf_of(Some(Acting::Local {
+            instance: instance.clone(),
+        }));
         let Some(address) = header.session.as_deref() else {
             return self.serve_directory(&id, &instance, responder).await;
         };

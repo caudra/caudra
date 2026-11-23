@@ -22,7 +22,7 @@ use tokio::time;
 
 use super::registry::node_id;
 use super::{Announced, LinkHub, Selection};
-use crate::auth::Principal;
+use crate::auth::{HubCaller, Principal};
 use crate::browser::{BrowserState, status_path};
 use crate::events::{Lists, told_projects, told_terminals};
 use crate::node::{Caller, NodeLookup};
@@ -344,7 +344,10 @@ impl LinkHub {
             let mut request = Request::new(Body::empty());
             *request.uri_mut() = path.parse().ok()?;
             request.extensions_mut().insert(Caller {
-                principal: Some(Principal::Node(node_id(self.acceptor.identity()))),
+                principal: Some(Principal::Hub(HubCaller {
+                    hub: node_id(self.acceptor.identity()),
+                    on_behalf_of: None,
+                })),
                 same_origin: true,
             });
             let response = node.http(request).await;
