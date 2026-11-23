@@ -596,6 +596,11 @@ try {
     await liveFlows(maestroArgs)
     // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
     await openApp("/")
+    await maestro("push-channel")
+    await maestro("notification-check")
+    await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
+    await maestro("notification-check-shade")
+    await openApp("/")
     await maestro("new-session")
     await mkdir(join(PROJECT, dirname(CHART_FILE)))
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))
