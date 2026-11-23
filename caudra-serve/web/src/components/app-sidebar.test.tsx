@@ -320,6 +320,19 @@ test("the rail marks what needs you, the pins, what works and what finished unse
   expect(open).toHaveBeenCalledWith(done)
 })
 
+test("the rail marks the open session last when it rests in Recent, so it always shows where the page is", async () => {
+  const resting = listedIn("resting", 0)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED, resting]), activeSessionId: resting.id })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.closest<HTMLElement>("[data-section]")?.dataset.section])).toEqual([
+    [resting.id, "open"],
+  ])
+})
+
 test("the rail marks a session that works outside the listed rows, and not one that rests there", async () => {
   const busy = listedIn("busy", 0)
   const resting = listedIn("resting", 0)

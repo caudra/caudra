@@ -1,4 +1,5 @@
 import { cn } from "cn"
+import { MessageSquareIcon } from "lucide-react"
 import { useRef } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -20,6 +21,7 @@ const PART_SEPARATOR = ", "
 export const MAX_BADGE = 9
 /** How long a pointer rests on a marker before its card opens. */
 export const CARD_DELAY_MS = 300
+const GROUP = "gap-1 not-first:border-t not-first:pt-1"
 /** Rings a mark in the marker's own background, so it cuts out of the icon. */
 const CUTOUT = "ring-2 ring-sidebar group-hover/menu-button:ring-sidebar-accent group-data-active/menu-button:ring-sidebar-accent"
 
@@ -69,7 +71,11 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
             data-shells={shells || undefined}
           >
             <span className="relative flex overflow-visible!">
-              <Glyph pill={pill} pinned={session.pinned === true} />
+              {pill === null && !session.pinned ? (
+                <MessageSquareIcon aria-hidden className="text-muted-foreground" />
+              ) : (
+                <Glyph pill={pill} pinned={session.pinned === true} />
+              )}
               {shells !== null && shells > 0 && (
                 <span
                   aria-hidden
@@ -98,9 +104,15 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
 }
 
 /** The collapsed sidebar's sessions in the list's sections, one status mark
- * each: what needs the user, the pins, and what works or finished unseen. */
+ * each: what needs the user, the pins, what works, and what finished unseen.
+ * The open session gets a mark of its own when none of them holds it. */
 export function SessionRail() {
   const organized = useOrganized()
+  const activeId = useApp((state) => state.activeSessionId)
+  const groups = railRows(organized)
+  const openRow = groups.some((group) => group.rows.some((row) => row.id === activeId))
+    ? null
+    : organized.recent.find((row) => row.id === activeId)
   const pills = useApp(
     useShallow((state) =>
       Object.fromEntries(shownOrder(organized).map((row) => [row.id, sessionAttention(state, row.id)]))
@@ -113,13 +125,18 @@ export function SessionRail() {
       className="no-scrollbar absolute inset-0 flex flex-col gap-1 overflow-y-auto px-2 py-1"
       data-testid="session-rail"
     >
-      {railRows(organized).map((group) => (
-        <SidebarMenu key={group.section} data-section={group.section} className="gap-1 not-first:border-t not-first:pt-1">
+      {groups.map((group) => (
+        <SidebarMenu key={group.section} data-section={group.section} className={GROUP}>
           {group.rows.map((row) => (
             <Marker key={row.id} session={row} pill={pill(row.id)} />
           ))}
         </SidebarMenu>
       ))}
+      {openRow && (
+        <SidebarMenu data-section="open" className={GROUP}>
+          <Marker session={openRow} pill={pill(openRow.id)} />
+        </SidebarMenu>
+      )}
     </nav>
   )
 }
