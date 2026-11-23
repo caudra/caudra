@@ -15,6 +15,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, RelayChoice};
+use caudra_connect::RelayClient;
 use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
 use caudra_relay::testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology};
 use caudra_relay::{Limits, RelayConfig};
@@ -116,7 +117,7 @@ pub(crate) const DEVTOOLS_SOCKET: &str =
 pub(crate) const NO_PROTOCOL: &str = "";
 
 #[test_case((); "two_local_relays")]
-fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
+fn moving_location_keeps_the_old_device_and_auto_keeps_the_new_one(_: ()) {
     let eu = LocalRelay::at_location(EU_LOCATION_ID);
     let us = LocalRelay::at_location(US_LOCATION_ID);
     let state = private_state();
@@ -158,6 +159,11 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         connect.serve(Router::new(), CancellationToken::new(), Handle::current());
         let online = connect.enable().await.unwrap();
         assert_eq!(online.state, ConnectState::Online);
+        let certified = polled(
+            NEVER_CERTIFIED,
+            || connect.status(),
+            |status| status.certificate_valid_until.is_some(),
+        );
         let moved = connect
             .enable_at(Some(LocationChoice::Us), online.device_id)
             .await
@@ -173,8 +179,10 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
             first.key.public_key(),
             connect.store.device_key().unwrap().public_key()
         );
-        connect.retry_retirements().await.unwrap();
-        assert!(first.client.device().await.is_err());
+        assert!(!connect.retry_retirements().await.unwrap());
+        first.client.device().await.unwrap();
+        assert_eq!(moved.kept.len(), 1);
+        assert_eq!(moved.kept[0].location, EU_LOCATION_ID);
         let running = Arc::clone(connect.running().as_ref().unwrap());
         let kept = connect
             .enable_at(Some(LocationChoice::Auto), moved.device_id)
@@ -185,6 +193,39 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         assert_eq!(kept.location.unwrap().id, US_LOCATION_ID);
         assert!(kept.location_auto);
         assert_eq!(kept.state, ConnectState::Online);
+        eu.relay.issuer().hold_orders();
+        let back = connect
+            .enable_at(Some(LocationChoice::Eu), kept.device_id)
+            .await
+            .unwrap();
+        assert_eq!(back.state, ConnectState::Online);
+        assert_eq!(back.host, certified.host);
+        assert_eq!(connect.store.device().unwrap().unwrap(), first.device);
+        assert_eq!(back.kept.len(), 1);
+        assert_eq!(back.kept[0].location, US_LOCATION_ID);
+        let restored = polled(
+            NEVER_CERTIFIED,
+            || connect.status(),
+            |status| status.certificate_valid_until.is_some(),
+        );
+        assert_eq!(
+            restored.certificate_valid_until,
+            certified.certificate_valid_until
+        );
+        let left = connect.store.kept(US_LOCATION_ID);
+        let left_key = Arc::new(left.saved_device_key().unwrap().unwrap());
+        let left_client = RelayClient::new(
+            connect.http_client(&second.relay, false).await.unwrap(),
+            second.relay.clone(),
+            left_key,
+        );
+        left_client.device().await.unwrap();
+        let rotated = connect.rotate().await.unwrap();
+        assert!(rotated.kept.is_empty());
+        assert!(connect.store.kept_locations().unwrap().is_empty());
+        assert!(!connect.retry_retirements().await.unwrap());
+        assert!(left_client.device().await.is_err());
+        assert_eq!(connect.store.device().unwrap().unwrap().id, first.device.id);
         connect.disable().await.unwrap();
     });
 }

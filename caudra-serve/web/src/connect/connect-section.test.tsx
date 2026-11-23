@@ -4,13 +4,15 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, DIRECT_MISSING, DIRECT_NONE, DIRECT_OFF, DIRECT_WAITING, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
 import { FOREIGN_HOLD, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
-import { ConnectSection, CONNECT_UNAVAILABLE } from "#web/connect/connect-section"
+import { ConnectSection, CONNECT_UNAVAILABLE, KEEPS_CURRENT, MOVE_BACK_CONNECT, MOVE_CONNECT } from "#web/connect/connect-section"
 import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
 import { DIRECT_VIA, ROUTE_PATHS } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
 const ROTATED_HOST = "q3v7xk2mnd4rw5tbj6hc2pegaa.device.eu.d.example.test"
+const DEVICE_HOST = "device.us.d.example.test"
+const KEPT_HOST = "m4r7xk2qnd5vw3tbj6hc2pegaa.device.eu.d.example.test"
 const PAGE_HOST = "p5w2nk7xmd3rv4tbq6hj2cgeaa.device.eu.d.example.test"
 const ROTATION_REFUSED = "The relay refused the new address: relay answered 400 (InvalidRequest): malformed. Rotate again."
 const SIGN_IN_URL = `https://${ROTATED_HOST}/#code=one-time`
@@ -25,7 +27,7 @@ const PEERS_COUNTED = "1 direct, 2 through the relay"
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
 const BUSY = "caudra connect is busy with another change. Try again in a moment."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], direct_missing: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, device_host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], direct_missing: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 }, kept: [] }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 const CONTACT = "abuse@caudra.ai"
@@ -422,6 +424,21 @@ test("a fixed hosted mismatch confirms, refreshes a stale device and asks again"
   expect(container.textContent).toContain(STALE)
   await act(async () => (document.querySelector('[data-testid="confirm-move-connect"]') as HTMLElement).click())
   expect(bodies).toEqual([{ expected_device_id: "old" }, { expected_device_id: "new" }])
+})
+
+test.each<[string, ConnectStatus["kept"], string | null]>([
+  ["back to the address kept there", [{ location: "eu", host: KEPT_HOST }], DEVICE_HOST],
+  ["to a new address", [], DEVICE_HOST],
+  ["from a pending registration", [], null],
+])("moving to a fixed hosted location says it moves %s", async (_, kept, deviceHost) => {
+  const { store } = server({ ...OFF, host: deviceHost && HOST, device_host: deviceHost, device_id: "old", device_location: "us", move_required: true, location_auto: false, location: { id: "eu", name: "Europe" }, kept })
+  const container = await mount(store)
+  await click("Enable", container)
+  const dialog = document.querySelector('[role="alertdialog"]')?.textContent
+  expect(dialog?.includes(KEEPS_CURRENT)).toBe(deviceHost !== null)
+  expect(dialog?.includes(`https://${KEPT_HOST}`)).toBe(kept.length > 0)
+  expect(dialog?.includes(MOVE_BACK_CONNECT)).toBe(kept.length > 0)
+  expect(dialog?.includes(MOVE_CONNECT)).toBe(kept.length === 0)
 })
 
 test("every stale confirmation asks again even when refreshed status does not need a move", async () => {

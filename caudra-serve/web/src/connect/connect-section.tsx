@@ -14,6 +14,8 @@ import { useApp } from "@/store"
 
 export const CONNECT_UNAVAILABLE = "caudra connect is experimental and off on this server. Set connect = true under [experimental] in the global caudra.toml, then restart caudra serve."
 export const MOVE_CONNECT = "Moving gives this device a new address. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working."
+export const MOVE_BACK_CONNECT = "If the relay still knows the device this server kept at that location, the server returns to that address and its certificate, with no wait for a new certificate. Bookmarks and QR codes for that address then work again. Otherwise the server registers a new name there. Nodes that still reach this server over LAN or a tailnet learn the address automatically."
+export const KEEPS_CURRENT = "This server keeps its current address and certificate, and gets both back if it moves back."
 export const DETAILS_LABEL = "Details"
 export const OFF_HOLD = "This address works again once connect is on."
 const ERROR_LABEL = "Error"
@@ -21,6 +23,16 @@ const ERROR_LABEL = "Error"
 function needsMove(status: ConnectStatus, location?: LocationChoice): boolean {
   if (location === undefined) return status.move_required
   return Boolean((status.host || status.device_id) && (!status.device_location || (location !== "auto" && location !== status.device_location)))
+}
+
+/** What the move dialog tells about `location`: a move back to an address the server kept there, or a move to a new one. */
+function moveDetail(status: ConnectStatus, location?: LocationChoice): string {
+  const effective = location ?? (status.location_auto ? "auto" : status.location?.id)
+  const back = status.hosted ? status.kept.find((kept) => kept.location === effective) : undefined
+  const parks = status.hosted && status.device_location !== null && status.device_host !== null
+  const current = status.host ? `Current address: https://${status.host}. ` : ""
+  const move = back ? `Moves back to https://${back.host}. ${MOVE_BACK_CONNECT}` : MOVE_CONNECT
+  return `${current}${move}${parks ? ` ${KEEPS_CURRENT}` : ""}`
 }
 
 /** Why a browser cannot open the address yet, or null when it can. */
@@ -141,7 +153,7 @@ export function ConnectSection() {
         open={pending !== null}
         onOpenChange={(open) => { if (!open) setPending(null) }}
         title="Move caudra connect?"
-        detail={<>{status?.host && `Current address: https://${status.host}. `}{MOVE_CONNECT}</>}
+        detail={status ? moveDetail(status, pending?.location) : MOVE_CONNECT}
         confirm="Move"
         destructive={false}
         testId="confirm-move-connect"

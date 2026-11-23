@@ -66,6 +66,8 @@ export const connectStatusSchema = z.object({
   location: z.object({ id: z.string(), name: z.string() }).nullable(),
   location_auto: z.boolean(),
   host: z.string().nullable(),
+  /** The registered device's name, without its label. */
+  device_host: z.string().nullable().default(null),
   certificate_valid_until: z.number().int().nonnegative().nullable(),
   tunnel_error: z.string().nullable(),
   certificate_error: z.string().nullable(),
@@ -114,6 +116,9 @@ export const connectStatusSchema = z.object({
      * later than any in `foreign`. */
     omitted: z.number().int().nonnegative().default(0),
   }).default({ checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 }),
+  /** The addresses this server kept at the hosted locations it moved away
+   * from, which it returns to when it moves back. */
+  kept: z.array(z.object({ location: z.string(), host: z.string() })).default([]),
   /** Only in a rotation's answer to a browser that asked through the old
    * address: a one-time link that signs it in at the new one. */
   sign_in_url: z.string().optional(),
