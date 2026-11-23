@@ -40,6 +40,8 @@ use crate::auth::{
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
 use crate::commissions;
+#[cfg(test)]
+use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
@@ -346,7 +348,7 @@ impl NodeClass {
     /// Whether a node's reply of `status` keeps the header `name`.
     fn keeps(self, status: StatusCode, name: &HeaderName) -> bool {
         #[cfg(test)]
-        if name == crate::compression::COMPRESSIBLE_ROUTE {
+        if name == COMPRESSIBLE_ROUTE {
             return true;
         }
         NODE_REPLY_HEADERS.contains(name)
@@ -480,8 +482,7 @@ async fn addressed(
         .unwrap_or_default();
     let Query(selection) = Query::<Selection>::try_from_uri(request.uri())
         .map_err(|error| Box::new(error.into_response()))?;
-    let mutation =
-        !request.method().is_safe() || request.headers().contains_key(http::header::UPGRADE);
+    let mutation = !request.method().is_safe() || request.headers().contains_key(UPGRADE);
     let mut selection = selection
         .for_http(&path, mutation)
         .ok_or_else(|| Box::new((StatusCode::NOT_FOUND, NO_NODE_ROUTE).into_response()))?;
@@ -776,6 +777,7 @@ mod tests {
         ACCESS_CONTROL_ALLOW_ORIGIN, LINK, LOCATION, ORIGIN, SEC_WEBSOCKET_KEY,
         SEC_WEBSOCKET_VERSION, SET_COOKIE, STRICT_TRANSPORT_SECURITY,
     };
+    use http::request::Builder;
     use test_case::test_case;
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
@@ -1258,7 +1260,7 @@ mod tests {
         class: NodeClass,
         node: &str,
         principal: Option<Principal>,
-        request: http::request::Builder,
+        request: Builder,
     ) -> Response {
         reply_of(Arc::new(Hostile), class, node, principal, request)
     }
@@ -1268,7 +1270,7 @@ mod tests {
         class: NodeClass,
         node: &str,
         principal: Option<Principal>,
-        request: http::request::Builder,
+        request: Builder,
     ) -> Response {
         let nodes = Nodes::of_self(answering);
         let request = request

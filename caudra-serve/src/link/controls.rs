@@ -335,11 +335,10 @@ impl LinkedControl {
     /// native channels from a paired node. It serves a session it holds itself, and relays
     /// any other to the node that holds it, byte for byte. The channel carries native frames
     /// both ways and ends when either side drops. Runs on the links' runtime, so any executor
-    /// may await it. Fails with
-    /// [`AttachError::NotOnHub`] while no link to that server is open, and with the code the
-    /// hub or node refused it with: `PolicyDenied` for an address it does not show,
-    /// `VersionMismatch` for another native protocol version. A `read_only` channel only
-    /// observes the session.
+    /// may await it. Fails with [`AttachError::NotOnHub`] while no link to that server is open,
+    /// and with the code the hub or node refused it with: `PolicyDenied` for an address it does
+    /// not show, `VersionMismatch` for another native protocol version. A `read_only` channel
+    /// only observes the session.
     pub fn open_native(
         &self,
         node_key: String,
