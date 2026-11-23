@@ -9,6 +9,7 @@ import { CHILD_STATES } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
 import { observationParts } from "@/chat/observation"
+import { isSecretAsk } from "@/chat/question"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
 import type { GroupRow, TimelineRow } from "@/chat/timeline"
@@ -44,6 +45,7 @@ const NOTICE_COLORS = {
   success: "text-emerald-700 dark:text-emerald-400", autopilot: "text-primary",
 }
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+const SECRET_ASK = "Secret"
 const ANSWER_ASK = "Answer"
 const ASK_CLOSED = "Closed"
 const COMPACTING = "Compacting context…"
@@ -243,7 +245,7 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   const attend = useContext(AttendAsk)
   return (
     <View testID="inline-ask" className="flex-row items-center gap-2 rounded-md border border-border px-3 py-2">
-      <Text className="text-sm font-medium text-foreground">{ASK_KINDS[ask.kind]}</Text>
+      <Text className="text-sm font-medium text-foreground">{isSecretAsk(ask) ? SECRET_ASK : ASK_KINDS[ask.kind]}</Text>
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {brief(askSubject(ask))}
       </Text>
