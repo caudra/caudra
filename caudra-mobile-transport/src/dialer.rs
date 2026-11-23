@@ -275,6 +275,12 @@ impl Dialer {
         &self.runtime
     }
 
+    /// The endpoint every connection sends from, with what each verifies
+    /// its server by.
+    pub(crate) fn endpoint(&self) -> (&Endpoint, ClientConfig) {
+        (&self.endpoint, self.client.clone())
+    }
+
     pub(crate) fn timing(&self) -> &Timing {
         &self.timing
     }
@@ -411,7 +417,7 @@ impl Dialer {
         self.pool.forget(lease);
     }
 
-    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         #[cfg(debug_assertions)]
         if let Some(addresses) = &self.reaching {
             return Ok(addresses.clone());
