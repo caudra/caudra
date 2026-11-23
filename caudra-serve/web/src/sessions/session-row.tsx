@@ -33,7 +33,7 @@ import { endDrag, startSessionDrag } from "#web/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "#web/components/ui/button"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
-import { useHoverCard } from "#web/hooks/use-hover-cards"
+import { useHeldCard, useHoverCard } from "#web/hooks/use-hover-cards"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "#web/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
 import { useCoarsePointer, useTouchTargets } from "#web/hooks/use-mobile"
@@ -306,6 +306,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
   const [card, setCard] = useHoverCard(session.id)
+  const cardHold = useHeldCard(button, card, () => setCard(false))
   const dismissed = useRef(false)
   const dismissCard = () => {
     dismissed.current = true
@@ -444,6 +445,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
     >
       <HoverCardTrigger
         asChild
+        {...cardHold}
         onPointerEnter={() => {
           dismissed.current = false
         }}

@@ -399,6 +399,41 @@ test("one row's card shows at a time, and scrolling, leaving the list or the win
   }
 })
 
+test("a row's card stays while the pointer moves over the row or the card, and closes once it moves anywhere else or the row loses the focus", async () => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]) })
+  const container = mountSidebar(store)
+  await settle()
+  const row = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${LISTED.id}"]`)!
+  const card = () => document.querySelector<HTMLElement>(RAIL_CARD)
+  const move = (target: Element, buttons = 0) =>
+    act(() => void target.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse", buttons })))
+  jest.useFakeTimers()
+  try {
+    act(() => {
+      row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+      jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+    })
+    move(row)
+    move(card()!)
+    move(document.body, 1)
+    expect(card()).not.toBeNull()
+
+    move(document.body)
+    expect(card()).toBeNull()
+
+    act(() => {
+      row.focus()
+      jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+    })
+    expect(card()).not.toBeNull()
+    act(() => row.blur())
+    expect(card()).toBeNull()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
 test.each([
   [1, "1"],
   [MAX_BADGE, String(MAX_BADGE)],

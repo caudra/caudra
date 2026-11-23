@@ -3,7 +3,7 @@ import { useRef } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
-import { useHoverCard } from "#web/hooks/use-hover-cards"
+import { useHeldCard, useHoverCard } from "#web/hooks/use-hover-cards"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "#web/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
@@ -46,11 +46,12 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells)
   const [card, setCard] = useHoverCard(session.id)
   const marker = useRef<HTMLButtonElement>(null)
+  const cardHold = useHeldCard(marker, card, () => setCard(false))
   useRevealedWhileActive(marker, active)
   return (
     <SidebarMenuItem>
       <HoverCard open={card} onOpenChange={setCard} openDelay={CARD_DELAY_MS} closeDelay={0}>
-        <HoverCardTrigger asChild>
+        <HoverCardTrigger asChild {...cardHold}>
           <SidebarMenuButton
             ref={marker}
             isActive={active}
