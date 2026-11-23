@@ -161,6 +161,7 @@ const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
 const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
+const LINKED_AT_FIELD: &str = "linked_at";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
 const SAVED_FIELD: &str = "saved";
@@ -2290,10 +2291,11 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        HEAD_END, ID_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND,
-        NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
-        TestNode, UNPAIRED_NODE, WAIT, now_ms,
+        HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH,
+        LINKED_AT_FIELD, LOCAL_KIND, NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE,
+        SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, WAIT, now_ms,
     };
+    use crate::access::Scope;
     use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
@@ -2500,6 +2502,9 @@ mod over_the_socket {
 
         let before = rig.send(Method::GET, &terminals, None).status;
         let changed = rig.send(Method::PATCH, &node_path(&id), Some(granted));
+        rig.until_online(&id, false);
+        let _relinked = node.reconnect(&rig.hub).unwrap();
+        rig.until_online(&id, true);
         let listed = rig.send(Method::GET, NODES_PATH, None);
         let refused = rig.send(Method::GET, &terminals, None);
         let kept = rig.send(Method::GET, &projects, None).status;
@@ -2518,6 +2523,37 @@ mod over_the_socket {
         let refused: Value = serde_json::from_str(&refused.body).unwrap();
         assert_eq!(refused[KIND_FIELD], NOT_GRANTED_KIND);
         assert_eq!(kept, StatusCode::OK);
+    }
+
+    /// A grant that takes no scope away keeps the node's links, and what
+    /// was opened through them.
+    #[test]
+    fn a_grant_that_keeps_every_scope_keeps_the_link() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let linked_at = linked_at(&rig, &id);
+        let every = Scope::ALL.map(Scope::name);
+
+        let changed = rig.send(
+            Method::PATCH,
+            &node_path(&id),
+            Some(json!({ SCOPES_FIELD: every })),
+        );
+
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        assert_eq!(linked_at_now(&rig, &id), Some(linked_at));
+    }
+
+    /// When the one process of node `id` linked.
+    fn linked_at(rig: &Rig, id: &str) -> u64 {
+        linked_at_now(rig, id).unwrap()
+    }
+
+    fn linked_at_now(rig: &Rig, id: &str) -> Option<u64> {
+        rig.node(id)?[INSTANCES_FIELD][0][LINKED_AT_FIELD].as_u64()
     }
 
     #[test]

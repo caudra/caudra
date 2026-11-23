@@ -4,6 +4,7 @@
 //! one more endpoint. Mail to an alias whose process is not linked waits at
 //! the hub until it links again.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,14 +175,34 @@ async fn a_link_opens_one_mail_channel_welcomed_as_its_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mail_channel_needs_the_scope_and_a_routing_hub(routes: bool, scopes: &[Scope]) {
     let (hub, _state) = mail_hub(routes);
-    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let paired = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
     let granted = scopes.iter().copied().collect();
-    hub.change(&process.key, None, Some(granted))
+    hub.change(&paired.key, None, Some(granted))
+        .await
+        .unwrap()
+        .unwrap();
+    let process = paired
+        .relinked(&hub, mail_policy(&[LinkService::Mail]))
+        .await;
+
+    assert_eq!(refusal(open_mail(&process).await), CloseCode::PolicyDenied);
+}
+
+/// A grant that takes a scope away ends the node's link, and the mail
+/// channel open on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrowed_grant_ends_the_open_mail_channel() {
+    let (hub, _state) = mail_hub(true);
+    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let mut channel = open_mail(&process).await.unwrap();
+    welcomed(&mut channel).await;
+
+    hub.change(&process.key, None, Some(BTreeSet::from([Scope::Sessions])))
         .await
         .unwrap()
         .unwrap();
 
-    assert_eq!(refusal(open_mail(&process).await), CloseCode::PolicyDenied);
+    assert!(ended(&mut channel).await.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

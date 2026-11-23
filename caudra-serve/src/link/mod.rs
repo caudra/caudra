@@ -363,6 +363,12 @@ pub(crate) struct LinkHub {
     punches: Arc<Punches>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
+    /// Held while one change of a node's grants is saved and published, so
+    /// changes publish in the order they were saved.
+    granting: Mutex<()>,
+    /// Counts the grants published, each under `linked`, so a link that read
+    /// its node's scopes before one was reads them again.
+    grants: AtomicU64,
     /// Each node that linked, unlinked, or was revoked since the server
     /// started, as it last did.
     presences: Mutex<BTreeMap<String, NodePresence>>,
@@ -416,6 +422,8 @@ impl LinkHub {
             punches: Arc::default(),
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
+            granting: Mutex::default(),
+            grants: AtomicU64::default(),
             presences: Mutex::default(),
             changed: Changes::default(),
             auth,
@@ -838,28 +846,44 @@ impl LinkHub {
 
     /// Names node `id` `label` and grants it `scopes`, each when given, and
     /// answers it as listed, or `None` when no node has that id. Scopes
-    /// granted hold for every request from then on.
+    /// granted hold for every request from then on, and a grant that takes
+    /// any scope away closes the node's links, and with them every channel
+    /// and socket opened under the old scopes, so the node links again under
+    /// the new ones. It runs to its end even when its caller is dropped.
     pub(crate) async fn change(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         label: Option<String>,
         scopes: Option<BTreeSet<Scope>>,
     ) -> Result<Option<NodeView>, LinkError> {
-        let (pairing, node) = (Arc::clone(&self.pairing), id.to_owned());
-        let Some(record) = blocking(move || {
-            pairing
-                .registry
-                .change(&node, label.as_deref(), scopes.as_ref())
-        })
-        .await??
-        else {
+        let (hub, id) = (Arc::clone(self), id.to_owned());
+        blocking(move || hub.change_now(&id, label.as_deref(), scopes.as_ref())).await?
+    }
+
+    fn change_now(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        scopes: Option<&BTreeSet<Scope>>,
+    ) -> Result<Option<NodeView>, LinkError> {
+        let _turn = self.granting.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(record) = self.pairing.registry.change(id, label, scopes)? else {
             return Ok(None);
         };
         let mut linked = self.linked();
+        self.grants.fetch_add(1, Ordering::Relaxed);
         if let Some(node) = linked.get_mut(id) {
+            let narrowed = !node.scopes.is_subset(&record.scopes);
             node.scopes.clone_from(&record.scopes);
+            if narrowed {
+                for attached in &node.instances {
+                    attached.link.close(CloseCode::LinkLost);
+                }
+            }
+            tracing::info!(node = %id, label = record.label(), scopes = ?record.scopes, narrowed, "changed a linked node");
+        } else {
+            tracing::info!(node = %id, label = record.label(), scopes = ?record.scopes, "changed a node");
         }
-        tracing::info!(node = %id, label = record.label(), scopes = ?record.scopes, "changed a node");
         Ok(Some(paired_view(record, linked.get(id))))
     }
 
@@ -1019,11 +1043,17 @@ impl LinkHub {
         link: &HubLink,
         carries: Carries,
     ) -> bool {
-        let admitted = match kind {
-            NodeKind::Local => Some(Scope::all()),
-            NodeKind::Remote => self.admit(id, hello.label.clone()).await,
+        let (admitted, mut linked) = loop {
+            let grants = self.grants.load(Ordering::Relaxed);
+            let admitted = match kind {
+                NodeKind::Local => Some(Scope::all()),
+                NodeKind::Remote => self.admit(id, hello.label.clone()).await,
+            };
+            let linked = self.linked();
+            if self.grants.load(Ordering::Relaxed) == grants {
+                break (admitted, linked);
+            }
         };
-        let mut linked = self.linked();
         let Some(scopes) = admitted.filter(|_| !self.noted_revoked(id)) else {
             link.close(CloseCode::Revoked);
             return false;

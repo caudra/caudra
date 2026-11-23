@@ -64,7 +64,7 @@ pub(super) struct Process {
     pub(super) instance: Locator,
     held: UnboundedReceiver<Held>,
     driven: JoinHandle<caudra_link::Result<()>>,
-    _state: Option<TempDir>,
+    state: Option<TempDir>,
 }
 
 impl Process {
@@ -97,6 +97,23 @@ impl Process {
             policy,
         )
         .await
+    }
+
+    /// Links a new process of this paired node, as one that dialed back after
+    /// the hub ended its link would.
+    pub(super) async fn relinked(&self, hub: &Arc<LinkHub>, policy: Policy) -> Self {
+        let state = self.state.as_ref().unwrap();
+        let root = state.path().canonicalize().unwrap();
+        let identity = NodeIdentity::load_or_create(&root).unwrap();
+        let pins = HubTrust::open(&root).unwrap();
+        let pin = pins.list().unwrap().pop().unwrap();
+        let (node_frames, hub_frames) = memory_pair();
+        let (node_session, hub_session) = futures_util::try_join!(
+            Session::reconnect(node_frames, &identity, &pins, &pin.id, now_ms()),
+            hub.accept(hub_frames),
+        )
+        .unwrap();
+        Self::started(hub, &identity, node_session, hub_session, None, policy).await
     }
 
     /// Links a process that shares the hub's state `state`, and so its key, as a TUI on
@@ -147,7 +164,7 @@ impl Process {
             instance,
             held,
             driven,
-            _state: state,
+            state,
         }
     }
 
