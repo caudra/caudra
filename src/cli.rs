@@ -1569,8 +1569,8 @@ pub enum ServeAction {
         #[arg(long, value_name = "NAME|IP")]
         interface: Option<String>,
     },
-    /// List the Caudra processes paired with the running server, revoke one, or let its TUI
-    /// open sessions here
+    /// List the Caudra processes paired with the running server, change what it grants one, or
+    /// revoke one
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
@@ -1617,6 +1617,14 @@ pub enum ConnectAction {
 pub enum NodesAction {
     /// List every paired node and each process of this machine linked now
     List,
+    /// Grant a node exactly the scopes named, among sessions, workbench, terminal, browser,
+    /// mail, and mail:wake
+    Grant {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+        #[arg(required = true, value_name = "SCOPE")]
+        scopes: Vec<String>,
+    },
     /// Close every link of a node and refuse it from then on
     Revoke {
         /// The node's id, as caudra serve nodes list prints it
@@ -2428,6 +2436,11 @@ mod tests {
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
         "revoke_node"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "grant", NODE_ID, "sessions", "mail:wake"],
+        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: vec!["sessions".to_owned(), "mail:wake".to_owned()] } } ;
+        "grant_node"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();

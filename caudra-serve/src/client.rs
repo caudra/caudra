@@ -30,7 +30,7 @@ use tokio::time;
 use crate::auth::{LOCALHOST, PairingId, PairingState};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
-use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeInvitation, NodeView, node_path};
+use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
 use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
 };
@@ -166,6 +166,25 @@ impl Client {
             timeout,
         )
         .map(drop)
+    }
+
+    pub(crate) fn change_node(
+        &self,
+        record: &ServeRecord,
+        id: &str,
+        change: &NodeChange,
+        timeout: Duration,
+    ) -> Result<NodeView, ServeError> {
+        let body = serde_json::to_vec(change).map_err(failed(record))?;
+        let reply = self.send(
+            record,
+            Method::PATCH,
+            &node_path(id),
+            Body::from(body),
+            MAX_NODES_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
     }
 
     /// Reads or changes the server's `caudra connect` with `method` on `path`.

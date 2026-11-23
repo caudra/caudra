@@ -11,16 +11,25 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use caudra_link::{CloseCode, LinkError, PublicIdentity, PublicKey};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSnapshot};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-pub(crate) const NODES_VERSION: u32 = 1;
+use crate::access::Scope;
+
+/// v2 types each node's scopes and grants `mail` and `mail:wake`, which a
+/// node paired under v1 gets on upgrade, as it messaged and woke then.
+pub(crate) const NODES_VERSION: u32 = 2;
+const UNSCOPED_NODES_VERSION: u32 = 1;
 const NODES_FILE: &str = "nodes.json";
 const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
-/// What a paired node may serve the hub until a node policy narrows it.
-pub(crate) const DEFAULT_SCOPES: [&str; 4] = ["sessions", "workbench", "terminal", "browser"];
+const VERSION_FIELD: &str = "version";
+const NODES_FIELD: &str = "nodes";
+const SCOPES_FIELD: &str = "scopes";
 /// The scope that once let a node's TUI open sessions through the hub, which
-/// a record saved before it was retired may still hold.
+/// a v1 record may still hold.
 const RETIRED_TUI_SCOPE: &str = "tui";
+/// What a v1 record never held, which its node did all the same.
+const UNSCOPED_GRANTS: [Scope; 2] = [Scope::Mail, Scope::MailWake];
 pub(super) const DEFAULT_LABEL: &str = "Linked node";
 
 /// One paired node. Its credential is the digest of the keys it proves at
@@ -35,7 +44,7 @@ pub(crate) struct NodeRecord {
     #[serde(flatten)]
     pub identity: PublicIdentity,
     pub credential_sha256: PublicKey,
-    pub scopes: BTreeSet<String>,
+    pub scopes: BTreeSet<Scope>,
     pub created_at: u64,
     pub last_seen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +127,7 @@ impl NodeRegistry {
                 label: None,
                 identity: identity.clone(),
                 credential_sha256: identity.credential_sha256(),
-                scopes: DEFAULT_SCOPES.map(str::to_owned).into(),
+                scopes: Scope::all(),
                 created_at: now_ms,
                 last_seen: now_ms,
                 expires_at: None,
@@ -158,12 +167,23 @@ impl NodeRegistry {
         })
     }
 
-    /// Names node `id` `label`, and answers its record, or `None` when no
-    /// node has that id.
-    pub(crate) fn relabel(&self, id: &str, label: &str) -> Result<Option<NodeRecord>, LinkError> {
+    /// Names node `id` `label` and grants it `scopes`, each when given, in
+    /// one write, and answers its record, or `None` when no node has that
+    /// id.
+    pub(crate) fn change(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        scopes: Option<&BTreeSet<Scope>>,
+    ) -> Result<Option<NodeRecord>, LinkError> {
         self.update(|nodes| {
             Ok(nodes.iter_mut().find(|node| node.id == id).map(|node| {
-                node.label = Some(label.to_owned());
+                if let Some(label) = label {
+                    node.label = Some(label.to_owned());
+                }
+                if let Some(scopes) = scopes {
+                    node.scopes.clone_from(scopes);
+                }
                 node.clone()
             }))
         })
@@ -264,21 +284,40 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
             nodes: Vec::new(),
         });
     };
-    let mut registry: Registry =
-        serde_json::from_slice(data).map_err(|_| LinkError::CorruptStore(NODES_FILE_NAME))?;
-    if registry.version != NODES_VERSION {
+    let mut stored: Value = serde_json::from_slice(data).map_err(corrupt)?;
+    let version = stored[VERSION_FIELD]
+        .as_u64()
+        .and_then(|version| u32::try_from(version).ok())
+        .ok_or_else(|| corrupt(()))?;
+    if version == UNSCOPED_NODES_VERSION {
+        upgrade_unscoped(&mut stored).ok_or_else(|| corrupt(()))?;
+    } else if version != NODES_VERSION {
         return Err(LinkError::StoreVersion {
             file: NODES_FILE_NAME,
-            version: registry.version,
+            version,
         });
     }
-    for node in &mut registry.nodes {
-        node.identity
-            .verify()
-            .map_err(|_| LinkError::CorruptStore(NODES_FILE_NAME))?;
-        node.scopes.remove(RETIRED_TUI_SCOPE);
+    let registry: Registry = serde_json::from_value(stored).map_err(corrupt)?;
+    for node in &registry.nodes {
+        node.identity.verify().map_err(corrupt)?;
     }
     Ok(registry)
+}
+
+fn corrupt<E>(_: E) -> LinkError {
+    LinkError::CorruptStore(NODES_FILE_NAME)
+}
+
+/// Brings a v1 registry to v2: each node drops the retired `tui` scope and
+/// gains the mail grants it acted under without a scope.
+fn upgrade_unscoped(stored: &mut Value) -> Option<()> {
+    for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
+        let scopes = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
+        scopes.retain(|scope| scope != RETIRED_TUI_SCOPE);
+        scopes.extend(UNSCOPED_GRANTS.map(|scope| Value::from(scope.name())));
+    }
+    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
+    Some(())
 }
 
 #[cfg(test)]
@@ -298,6 +337,7 @@ mod tests {
     const SELF_NAMED: &str = "gpu-01";
     const OTHER_NAME: &str = "gpu-02";
     const PRIVATE_MODE: u32 = 0o700;
+    const V1_SCOPES: [&str; 5] = ["sessions", "workbench", "terminal", "browser", "tui"];
 
     fn private_directory() -> TempDir {
         Builder::new()
@@ -363,7 +403,7 @@ mod tests {
         let unknown = node_id(&identity());
 
         assert!(!registry.revoke(&unknown, LATER).unwrap());
-        assert_eq!(registry.relabel(&unknown, LABEL).unwrap(), None);
+        assert_eq!(registry.change(&unknown, Some(LABEL), None).unwrap(), None);
     }
 
     #[test]
@@ -372,7 +412,7 @@ mod tests {
         let node = identity();
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
-        registry.relabel(&record.id, LABEL).unwrap();
+        registry.change(&record.id, Some(LABEL), None).unwrap();
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
@@ -398,26 +438,54 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
         registry.name(&record.id, SELF_NAMED).unwrap();
-        registry.relabel(&record.id, LABEL).unwrap();
+        registry.change(&record.id, Some(LABEL), None).unwrap();
         registry.name(&record.id, OTHER_NAME).unwrap();
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
 
     #[test]
-    fn a_saved_tui_grant_is_dropped_on_load() {
+    fn a_v1_node_keeps_its_mail_and_drops_its_tui_grant() {
         let (_directory, registry) = registry();
         registry.trust(&identity(), PAIRED_AT).unwrap();
+        let snapshot = registry.load().unwrap();
+        let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
+        stored[VERSION_FIELD] = Value::from(UNSCOPED_NODES_VERSION);
+        stored[NODES_FIELD][0][SCOPES_FIELD] = Value::from(V1_SCOPES.to_vec());
         registry
-            .update(|nodes| {
-                nodes[0].scopes.insert(RETIRED_TUI_SCOPE.to_owned());
-                Ok(())
-            })
+            .file
+            .compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&stored).unwrap()),
+            )
             .unwrap();
 
-        let scopes = registry.list().unwrap().remove(0).scopes;
+        registry
+            .seen(&registry.list().unwrap()[0].id, LATER)
+            .unwrap();
+        let saved: Value =
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap();
 
-        assert_eq!(scopes, DEFAULT_SCOPES.map(str::to_owned).into());
+        assert_eq!(registry.list().unwrap()[0].scopes, Scope::all());
+        assert_eq!(saved[VERSION_FIELD], Value::from(NODES_VERSION));
+    }
+
+    #[test]
+    fn a_node_keeps_the_scopes_it_was_granted() {
+        let (directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let granted = BTreeSet::from([Scope::Sessions, Scope::Mail]);
+
+        let changed = registry
+            .change(&record.id, None, Some(&granted))
+            .unwrap()
+            .unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+
+        assert_eq!(changed.scopes, granted);
+        assert_eq!(changed.label, None);
+        assert_eq!(reopened.authorize(&node, LATER).unwrap().scopes, granted);
     }
 
     #[test]

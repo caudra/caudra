@@ -25,6 +25,8 @@ kind = "record"
 name = "serve-nodes"
 path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"
+# v2 stores the scopes a hub grants each node, `mail` and `mail:wake` among
+# them. Loading a v1 file grants its nodes both mail scopes and drops `tui`.
 kind = "record"
 
 [[tracked]]
@@ -315,6 +317,11 @@ reason = "Version of the theme message posted to a page being screenshotted, the
 path = "caudra-serve/src/take_over.rs"
 const = "PROTOCOL_VERSION"
 reason = "ACP protocol version the server's own client announces, set by the ACP spec"
+
+[[exempt]]
+path = "caudra-serve/src/link/registry.rs"
+const = "UNSCOPED_NODES_VERSION"
+reason = "The nodes.json version before scopes, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

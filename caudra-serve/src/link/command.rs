@@ -1,11 +1,14 @@
 //! What `caudra serve pair --node` and `caudra serve nodes` ask the running
 //! server, and the lines they print.
 
+use std::collections::BTreeSet;
+
 use http::StatusCode;
 use jiff::Timestamp;
 
-use super::api::{NodeView, SessionCounts};
+use super::api::{NodeChange, NodeView, SessionCounts};
 use crate::ServeError;
+use crate::access::Scope;
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
 
@@ -24,6 +27,9 @@ const LINKED: &str = "linked";
 const OFFLINE: &str = "offline";
 const OFFLINE_SINCE: &str = "offline since";
 const REVOKED: &str = "revoked";
+const GRANTS: &str = "grants:";
+const NO_GRANTS: &str = "none";
+const GRANT_SEPARATOR: &str = ", ";
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 
 /// Mints an invitation on the running server and answers what `caudra serve
@@ -43,7 +49,7 @@ pub fn invite_node(running: &Running) -> Result<String, ServeError> {
 }
 
 /// What `caudra serve nodes list` prints: a line for each node the running
-/// server paired or has linked now.
+/// server paired or has linked now, with the scopes it grants each.
 pub fn node_lines(running: &Running) -> Result<String, ServeError> {
     let nodes = Client::new()?
         .nodes(&running.record, REQUEST_TIMEOUT)
@@ -61,6 +67,31 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
         Ok(()) => Ok(format!(
             "Revoked node {id}. Its links closed, and it cannot link again."
         )),
+        Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
+            Err(ServeError::NoSuchNode { id: id.to_owned() })
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+/// Grants node `id` exactly `scopes` on the running server, and answers
+/// what `caudra serve nodes grant` prints: the node's line as listed.
+pub fn grant_node(running: &Running, id: &str, scopes: &[String]) -> Result<String, ServeError> {
+    let scopes = scopes
+        .iter()
+        .map(|name| {
+            Scope::named(name).ok_or_else(|| ServeError::UnknownScope {
+                name: name.clone(),
+                known: grants(&Scope::all()),
+            })
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let change = NodeChange {
+        label: None,
+        scopes: Some(scopes),
+    };
+    match Client::new()?.change_node(&running.record, id, &change, REQUEST_TIMEOUT) {
+        Ok(view) => Ok(node_line(&view)),
         Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
             Err(ServeError::NoSuchNode { id: id.to_owned() })
         }
@@ -87,11 +118,23 @@ fn node_line(node: &NodeView) -> String {
         (None, false, None) => OFFLINE.to_owned(),
     };
     format!(
-        "{}  {}  {state}, {}",
+        "{}  {}  {state}, {}; {GRANTS} {}",
         node.id,
         node.label,
-        sessions(&node.sessions)
+        sessions(&node.sessions),
+        grants(&node.scopes)
     )
+}
+
+fn grants(scopes: &BTreeSet<Scope>) -> String {
+    if scopes.is_empty() {
+        return NO_GRANTS.to_owned();
+    }
+    scopes
+        .iter()
+        .map(|scope| scope.name())
+        .collect::<Vec<_>>()
+        .join(GRANT_SEPARATOR)
 }
 
 fn sessions(counts: &SessionCounts) -> String {

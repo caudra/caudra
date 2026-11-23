@@ -4,7 +4,7 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
@@ -140,7 +141,8 @@ pub(crate) struct AcpClient {
 
 /// What the hub knows of a node id.
 pub(crate) enum NodeLookup {
-    Found(Arc<dyn Node>),
+    /// Linked now, with the scopes the hub grants it.
+    Found(Arc<dyn Node>, BTreeSet<Scope>),
     /// Paired, and not linked now.
     Offline,
     Unknown,
@@ -172,7 +174,7 @@ impl Nodes {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
-            return NodeLookup::Found(Arc::clone(&self.own));
+            return NodeLookup::Found(Arc::clone(&self.own), Scope::all());
         }
         match &self.links {
             Ok(links) => links.lookup(id, selection).await,

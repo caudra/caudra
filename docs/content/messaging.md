@@ -49,7 +49,7 @@ The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 

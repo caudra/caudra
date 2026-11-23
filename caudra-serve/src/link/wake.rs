@@ -21,6 +21,7 @@ use tokio::runtime::Handle;
 use super::linked::LinkedNode;
 use super::routing::RoutingRefusal;
 use super::{LinkHub, NodeRecord, blocking, node_id, now_ms};
+use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::node::{AcpClient, Node};
 
@@ -100,14 +101,23 @@ impl LinkHub {
             .get(node)
             .filter(|linked| linked.serving().next().is_some())
             .map(|linked| {
+                let target = Target {
+                    id: node,
+                    scopes: &linked.scopes,
+                };
+                authorize(Requester::Hub, target, Resource::Wake, Action::Change)
+                    .map_err(|refusal| deferred(refusal.to_string()))?;
                 linked
                     .agent_host(cwd, new)
                     .map(|attached| attached.link.clone())
+                    .map_err(|refusal| match refusal {
+                        RoutingRefusal::AmbiguousInstance => deferred(AMBIGUOUS_HOST),
+                        refusal => deferred(refusal.to_string()),
+                    })
             });
         match placed {
             Some(Ok(link)) => return Ok(Arc::new(LinkedNode::new(link, Arc::clone(&self.auth)))),
-            Some(Err(RoutingRefusal::AmbiguousInstance)) => return Err(deferred(AMBIGUOUS_HOST)),
-            Some(Err(refusal)) => return Err(deferred(refusal.to_string())),
+            Some(Err(refusal)) => return Err(refusal),
             None => {}
         }
         let record = self

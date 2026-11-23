@@ -9,7 +9,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
-use caudra_config::LinkService;
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use http::header::InvalidHeaderValue;
@@ -24,6 +23,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::accounts::{self, Accounts};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH, TicketReply, offered_ticket};
 use crate::addresses;
@@ -32,8 +32,7 @@ use crate::agents;
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    Principal, request_host, require_cli, require_credential, require_known_host,
-    require_same_origin,
+    request_host, require_cli, require_credential, require_known_host, require_same_origin,
 };
 use crate::browser::VIEWER_TICKET_PATH;
 use crate::commissions;
@@ -439,8 +438,18 @@ async fn addressed(
         selection.cwd = directory.cwd.or(directory.path);
         *request.body_mut() = Body::from(body);
     }
-    let anonymous = class == NodeClass::Frame;
-    let node = reach(nodes, &id, &selection, caller.principal.as_ref(), anonymous).await?;
+    let requester = match (&caller.principal, class) {
+        (Some(principal), _) => Some(Requester::of(principal)),
+        (None, NodeClass::Frame) => Some(Requester::Capability),
+        (None, NodeClass::Interface) => None,
+    };
+    let action = if mutation {
+        Action::Change
+    } else {
+        Action::Read
+    };
+    let resource = Resource::Routes(selection.service);
+    let node = reach(nodes, &id, &selection, requester, resource, action).await?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
         Some(query) => format!("{routed}?{query}"),
@@ -478,47 +487,41 @@ async fn addressed(
     Ok((node, Request::from_parts(parts, body)))
 }
 
-/// The node `id` names, or what a request for one the hub cannot reach
+/// The node `id` names once [`authorize`] lets `requester` reach `resource`
+/// of it to `action` it, or what a request for one the hub cannot reach
 /// hears: only that it lacks a credential, unless it carries one, so no one
-/// learns which ids are paired. A request without one goes no further
-/// unless `anonymous` admits it: frame content, and the ACP socket, whose
-/// ticket the hub spends once the node is reached.
+/// learns which ids are paired. A request without a requester goes no
+/// further.
 pub(crate) async fn reach(
     nodes: &Nodes,
     id: &str,
     selection: &Selection,
-    principal: Option<&Principal>,
-    anonymous: bool,
+    requester: Option<Requester<'_>>,
+    resource: Resource,
+    action: Action,
 ) -> Result<Arc<dyn Node>, Box<Response>> {
-    match principal {
-        Some(principal) => authorize(principal, id, selection.service)?,
-        None if !anonymous => {
-            tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
-            return Err(Box::new(auth::unauthorized()));
+    let Some(requester) = requester else {
+        tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
+        return Err(Box::new(auth::unauthorized()));
+    };
+    let refusal = match (nodes.lookup(id, selection).await, requester.credentialed()) {
+        (NodeLookup::Found(node, scopes), _) => {
+            let target = Target {
+                id,
+                scopes: &scopes,
+            };
+            return authorize(requester, target, resource, action)
+                .map(|()| node)
+                .map_err(|refusal| Box::new(refusal.into_response()));
         }
-        None => (),
-    }
-    let refusal = match (nodes.lookup(id, selection).await, principal) {
-        (NodeLookup::Found(node), _) => return Ok(node),
-        (_, None) => auth::unauthorized(),
-        (NodeLookup::Offline, Some(_)) => {
+        (_, false) => auth::unauthorized(),
+        (NodeLookup::Offline, true) => {
             (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE).into_response()
         }
-        (NodeLookup::Unknown, Some(_)) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
-        (NodeLookup::Refused(refusal), Some(_)) => refusal.into_response(),
+        (NodeLookup::Unknown, true) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
+        (NodeLookup::Refused(refusal), true) => refusal.into_response(),
     };
     Err(Box::new(refusal))
-}
-
-/// Whether `principal` may use `service` of node `node`, `None` for its
-/// sessions. Every credential may until devices have roles: this is where
-/// the hub will decide.
-fn authorize(
-    _principal: &Principal,
-    _node: &str,
-    _service: Option<LinkService>,
-) -> Result<(), Box<Response>> {
-    Ok(())
 }
 
 /// Drops what proves who the browser is to the hub, which no node needs,

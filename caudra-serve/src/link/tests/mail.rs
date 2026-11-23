@@ -33,6 +33,7 @@ use tokio::time;
 use super::headless::{parts, state_dir};
 use super::relay::{Process, ended, refusal};
 use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, link_hub};
+use crate::access::Scope;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::registry::node_id;
@@ -168,15 +169,17 @@ async fn a_link_opens_one_mail_channel_welcomed_as_its_node() {
     assert_eq!(refusal(second), CloseCode::PolicyDenied);
 }
 
-#[test_case(true, &[]; "process_lacks_the_mail_service")]
-#[test_case(false, &[LinkService::Mail]; "hub_routes_no_mail")]
+#[test_case(true, &[Scope::Sessions, Scope::MailWake]; "node_lacks_the_mail_scope")]
+#[test_case(false, &Scope::ALL; "hub_routes_no_mail")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_mail_channel_needs_the_service_and_a_routing_hub(
-    routes: bool,
-    services: &[LinkService],
-) {
+async fn a_mail_channel_needs_the_scope_and_a_routing_hub(routes: bool, scopes: &[Scope]) {
     let (hub, _state) = mail_hub(routes);
-    let process = Process::link_under(&hub, mail_policy(services)).await;
+    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let granted = scopes.iter().copied().collect();
+    hub.change(&process.key, None, Some(granted))
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(refusal(open_mail(&process).await), CloseCode::PolicyDenied);
 }

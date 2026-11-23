@@ -32,7 +32,8 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::MobileSession;
-use crate::auth::{Auth, Principal, Ticket};
+use crate::access::{Action, Requester, Resource};
+use crate::auth::{self, Auth, Principal, Ticket};
 use crate::devices::DeviceId;
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
@@ -339,9 +340,23 @@ pub(crate) async fn upgrade(
     let Some(node) = &target.node else {
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
-    let holder = offered_ticket(request.headers())
-        .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
-    let node = match reach(&state.nodes, node, &target, holder.as_ref(), true).await {
+    let Some(holder) = offered_ticket(request.headers())
+        .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()))
+    else {
+        let refused = accept(&mut request, &ACP_HANDSHAKE, |_| None).err();
+        return refused.map_or_else(auth::unauthorized, |refusal| *refusal);
+    };
+    let requester = Some(Requester::of(&holder));
+    let node = match reach(
+        &state.nodes,
+        node,
+        &target,
+        requester,
+        Resource::Acp,
+        Action::Change,
+    )
+    .await
+    {
         Ok(node) => node,
         Err(refusal) => return *refusal,
     };
@@ -355,19 +370,16 @@ pub(crate) async fn upgrade(
     let Some(slot) = sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
-    let device_socket = sockets.held_by(holder.as_ref());
-    let open_route = holder
-        .as_ref()
-        .zip(Route::of(&request))
-        .and_then(|(holder, route)| state.auth.devices().routes().open(holder, route));
-    let on_behalf_of = holder.as_ref().and_then(Principal::acting);
-    let controller = holder.map(|holder| state.auth.attribution(&holder));
+    let device_socket = sockets.held_by(Some(&holder));
+    let open_route =
+        Route::of(&request).and_then(|route| state.auth.devices().routes().open(&holder, route));
+    let on_behalf_of = holder.acting();
+    let controller = state.auth.attribution(&holder);
     let limits = sockets.limits();
     let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.opened().await {
             Ok(socket) => {
-                let controller = controller.unwrap_or_default();
                 serve(
                     socket,
                     node.as_ref(),

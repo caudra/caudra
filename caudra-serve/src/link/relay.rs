@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
 use super::registry::node_id;
 use super::{HubLink, LinkHub, NodeKind, blocking};
+use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
 
 /// Admits only `native` and `mail` channels from a linked process.
@@ -126,10 +127,25 @@ impl LinkHub {
         let holder = target
             .filter(|_| !runs_here)
             .and_then(|(node, session)| self.holder(node, session));
+        let requester = Requester::Local;
         match (holder, own) {
-            (Some(holder), _) => relay(header, responder, control, holder).await,
+            (Some(Ok(holder)), _) => relay(header, responder, control, holder).await,
+            (Some(Err(refusal)), _) => {
+                let _ = responder.refuse(refusal.close_code());
+            }
             (None, Some(own)) => {
-                serve_native(header, responder, own.clone(), control, None, None).await
+                let target = Target {
+                    id: &own.node_key,
+                    scopes: &Scope::all(),
+                };
+                match authorize(requester, target, Resource::Native, Action::Change) {
+                    Ok(()) => {
+                        serve_native(header, responder, own.clone(), control, None, None).await
+                    }
+                    Err(refusal) => {
+                        let _ = responder.refuse(refusal.close_code());
+                    }
+                }
             }
             (None, None) => {
                 tracing::debug!(node = %id, "refused a native channel to a session no process shows");
@@ -139,12 +155,17 @@ impl LinkHub {
     }
 
     /// The link of the process of node `node` that announced `session`,
-    /// while it is linked.
-    fn holder(&self, node: &str, session: SessionId) -> Option<Link> {
-        self.linked()
-            .get(node)?
-            .holder(session)
-            .map(|attached| attached.link.link.clone())
+    /// while it is linked, once the hub lets a process of this machine
+    /// attach to the node's sessions.
+    fn holder(&self, node: &str, session: SessionId) -> Option<Result<Link, Refusal>> {
+        let linked = self.linked();
+        let holding = linked.get(node)?;
+        let link = holding.holder(session)?.link.link.clone();
+        let target = Target {
+            id: node,
+            scopes: &holding.scopes,
+        };
+        Some(authorize(Requester::Local, target, Resource::Native, Action::Change).map(|()| link))
     }
 }
 

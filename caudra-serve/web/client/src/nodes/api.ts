@@ -12,6 +12,9 @@ export const INVITATIONS_PATH = "/api/nodes/invitations"
 /** What the server answers while it links no process, with why in its body. */
 export const LINKING_UNAVAILABLE = 503
 export const NO_LINKING = "This server links no processes now."
+/** What a hub grants a paired node, in the order the hub lists them. */
+export const NODE_SCOPES = ["sessions", "workbench", "terminal", "browser", "mail", "mail:wake"] as const
+export type NodeScope = (typeof NODE_SCOPES)[number]
 
 const millis = z.number().int().nonnegative()
 
@@ -45,6 +48,7 @@ export const nodeSchema = z.object({
   online: z.boolean(),
   instances: z.array(instanceSchema),
   sessions: z.object({ total: z.number().int().nonnegative(), offline: z.number().int().nonnegative() }),
+  /** What the hub grants the node; every scope for a process of its own machine. */
   scopes: z.array(z.string()),
   created_at: millis.nullable(),
   last_seen: millis.nullable(),
@@ -88,6 +92,7 @@ export interface NodesApi {
   list: () => Promise<LinkedNode[]>
   invite: () => Promise<Invitation>
   rename: (id: NodeId, label: string) => Promise<LinkedNode>
+  grant: (id: NodeId, scopes: string[]) => Promise<LinkedNode>
   revoke: (id: NodeId) => Promise<void>
 }
 
@@ -113,17 +118,19 @@ export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
       throw error
     }
   }
+  async function change(id: NodeId, body: { label: string } | { scopes: string[] }): Promise<LinkedNode> {
+    const changed = await send(nodePath(id), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    return nodeSchema.parse(await changed.json())
+  }
   return {
     list: async () => z.array(nodeSchema).parse(await (await send(NODES_PATH)).json()),
     invite: async () => invitationSchema.parse(await (await send(INVITATIONS_PATH, { method: "POST" })).json()),
-    rename: async (id, label) => {
-      const changed = await send(nodePath(id), {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label }),
-      })
-      return nodeSchema.parse(await changed.json())
-    },
+    rename: (id, label) => change(id, { label }),
+    grant: (id, scopes) => change(id, { scopes }),
     revoke: async (id) => {
       await send(nodePath(id), { method: "DELETE" })
     },

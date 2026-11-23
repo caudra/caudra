@@ -15,7 +15,7 @@ import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { formatTime } from "@/devices/text"
-import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
+import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { routeDetail, routeLabel, type Route } from "@/lib/route"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
@@ -27,6 +27,15 @@ export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
+export const GRANTS_DETAIL = "What this server may use on the node. The node's own [link] settings can still narrow it."
+export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
+  sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
+  workbench: { label: "Workbench", detail: "Its files, changes and search" },
+  terminal: { label: "Terminals", detail: "Open and type into its terminals" },
+  browser: { label: "Browser", detail: "View and drive its browser" },
+  mail: { label: "Messaging", detail: "Its agents send and receive mail here" },
+  "mail:wake": { label: "Agent wake", detail: "Start its persistent agents when mail waits for them" },
+}
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */
 export function versionSkew(instance: Pick<NodeInstance, "app_version">, hubVersion: string | null): string | null {
@@ -125,6 +134,42 @@ function Rename({ node, done }: { node: LinkedNode; done: () => void }) {
   )
 }
 
+function Grants({ node }: { node: LinkedNode }) {
+  const grant = useApp((state) => state.grantNode)
+  const [busy, setBusy] = useState(false)
+  const toggle = async (scope: NodeScope, granted: boolean) => {
+    const scopes = granted ? [...node.scopes, scope] : node.scopes.filter((held) => held !== scope)
+    setBusy(true)
+    await grant(node.id, NODE_SCOPES.filter((known) => scopes.includes(known)))
+    setBusy(false)
+  }
+  return (
+    <DetailSection title="Grants">
+      <p className="text-sm text-muted-foreground">{GRANTS_DETAIL}</p>
+      <ul className="flex flex-col" data-testid="node-grants">
+        {NODE_SCOPES.map((scope) => (
+          <li key={scope}>
+            <label className="flex min-h-11 items-start gap-2 py-1 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={node.scopes.includes(scope)}
+                disabled={busy}
+                onChange={(event) => void toggle(scope, event.target.checked)}
+                data-scope={scope}
+              />
+              <span className="flex flex-col">
+                <span className="font-medium">{SCOPE_TEXT[scope].label}</span>
+                <span className="text-muted-foreground">{SCOPE_TEXT[scope].detail}</span>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+    </DetailSection>
+  )
+}
+
 function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActionProps, "open" | "onOpenChange" | "children">) {
   const revoke = useApp((state) => state.revokeNode)
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
@@ -174,7 +219,7 @@ function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void
   )
 }
 
-/** A node's processes with their policies, its TUI access, and its revocation. */
+/** A node's processes with their policies, what the hub grants it, and its revocation. */
 function NodeDetails({ node, onOpenChange }: { node: LinkedNode | undefined; onOpenChange: (open: boolean) => void }) {
   const returnFocus = useFocusReturn(node !== undefined)
   return (
@@ -190,6 +235,7 @@ function NodeDetails({ node, onOpenChange }: { node: LinkedNode | undefined; onO
               <DialogDescription>{history(node)}</DialogDescription>
             </DialogHeader>
             <DialogBody className="flex flex-col gap-5">
+              {paired(node) && <Grants node={node} />}
               {node.instances.length > 0 && (
                 <DetailSection title="Processes">
                   <ul className="flex flex-col gap-2">

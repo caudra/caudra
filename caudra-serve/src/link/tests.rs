@@ -69,6 +69,7 @@ use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
 };
+use crate::access::Scope;
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
@@ -1983,6 +1984,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         node.to_owned(),
         LinkedNode {
             kind,
+            scopes: Scope::all(),
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
@@ -2288,9 +2290,9 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        HEAD_END, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND, NODES_PATH,
-        NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
-        now_ms,
+        HEAD_END, ID_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND,
+        NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
+        TestNode, UNPAIRED_NODE, WAIT, now_ms,
     };
     use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
@@ -2298,15 +2300,23 @@ mod over_the_socket {
     };
     use crate::test_server::TestServer;
     use crate::{
-        Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
+        Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
+        revoke_node,
     };
 
     const RETIRED_TUI_FIELD: &str = "tui";
+    const SCOPES_FIELD: &str = "scopes";
+    const SESSIONS_SCOPE: &str = "sessions";
+    const NOT_GRANTED_KIND: &str = "not_granted";
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
     const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
-    const LISTED_LINKED: &str = "linked, 0 sessions";
+    const LISTED_LINKED: &str =
+        "linked, 0 sessions; grants: sessions, workbench, terminal, browser, mail, mail:wake";
     const LISTED_REVOKED: &str = "  revoked ";
+    const GRANTED_NAMES: [&str; 2] = ["mail", "sessions"];
+    const LISTED_GRANTED: &str = "linked, 0 sessions; grants: sessions, mail";
+    const UNKNOWN_SCOPE: &str = "tui";
     const NOT_RUNNING: &str = "the hub did not answer as running";
 
     /// The server's socket, switched to link records as a process of this
@@ -2413,7 +2423,7 @@ mod over_the_socket {
     }
 
     #[test]
-    fn command_line_pairs_lists_and_revokes_a_node() {
+    fn command_line_pairs_lists_grants_and_revokes_a_node() {
         let rig = Rig::around(TestServer::start_claimed());
         let running = running(&rig.hub);
         let node = TestNode::local(Arc::default());
@@ -2428,6 +2438,9 @@ mod over_the_socket {
         let _open = node.pair(url).unwrap();
         rig.until_online(&node.id(), true);
         let linked = node_lines(&running).unwrap();
+        let granted = grant_node(&running, &node.id(), &GRANTED_NAMES.map(str::to_owned)).unwrap();
+        let misnamed = grant_node(&running, &node.id(), &[UNKNOWN_SCOPE.to_owned()]);
+        let ungranted = grant_node(&running, UNPAIRED_NODE, &GRANTED_NAMES.map(str::to_owned));
         revoke_node(&running, &node.id()).unwrap();
         let unknown = revoke_node(&running, UNPAIRED_NODE);
 
@@ -2436,6 +2449,15 @@ mod over_the_socket {
         assert_eq!(lines.last(), Some(&SHELL_HISTORY_LINE));
         assert!(linked.starts_with(&node.id()), "{linked}");
         assert!(linked.ends_with(LISTED_LINKED), "{linked}");
+        assert!(granted.ends_with(LISTED_GRANTED), "{granted}");
+        assert!(
+            matches!(misnamed, Err(ServeError::UnknownScope { ref name, .. }) if name == UNKNOWN_SCOPE),
+            "{misnamed:?}"
+        );
+        assert!(
+            matches!(ungranted, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{ungranted:?}"
+        );
         let revoked = node_lines(&running).unwrap();
         assert!(revoked.contains(LISTED_REVOKED), "{revoked}");
         assert!(
@@ -2445,7 +2467,7 @@ mod over_the_socket {
     }
 
     #[test]
-    fn a_node_change_without_a_label_or_naming_the_retired_tui_grant_is_refused() {
+    fn a_node_change_without_a_label_or_scopes_or_naming_the_retired_tui_grant_is_refused() {
         let rig = Rig::around(TestServer::start_claimed());
         let node = TestNode::local(Arc::default());
         let _open = node.pair(&rig.invite()).unwrap();
@@ -2455,13 +2477,47 @@ mod over_the_socket {
             json!({}),
             json!({ RETIRED_TUI_FIELD: true }),
             json!({ LABEL_FIELD: NEW_LABEL, RETIRED_TUI_FIELD: true }),
+            json!({ SCOPES_FIELD: [RETIRED_TUI_FIELD] }),
         ]
         .map(|change| {
             rig.send(Method::PATCH, &node_path(&node.id()), Some(change))
                 .status
         });
 
-        assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 3]);
+        assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 4]);
+    }
+
+    #[test]
+    fn a_node_serves_devices_only_the_scopes_its_hub_grants() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let terminals = format!("{NODES_PREFIX}{id}{TERMINALS_PATH}");
+        let projects = format!("{NODES_PREFIX}{id}{PROJECTS_PATH}");
+        let granted = json!({ SCOPES_FIELD: [SESSIONS_SCOPE] });
+
+        let before = rig.send(Method::GET, &terminals, None).status;
+        let changed = rig.send(Method::PATCH, &node_path(&id), Some(granted));
+        let listed = rig.send(Method::GET, NODES_PATH, None);
+        let refused = rig.send(Method::GET, &terminals, None);
+        let kept = rig.send(Method::GET, &projects, None).status;
+
+        assert_eq!(before, StatusCode::OK);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[SCOPES_FIELD], json!([SESSIONS_SCOPE]));
+        let listed: Vec<Value> = serde_json::from_str(&listed.body).unwrap();
+        let node = listed
+            .iter()
+            .find(|node| node[ID_FIELD] == id.as_str())
+            .unwrap();
+        assert_eq!(node[SCOPES_FIELD], json!([SESSIONS_SCOPE]));
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let refused: Value = serde_json::from_str(&refused.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], NOT_GRANTED_KIND);
+        assert_eq!(kept, StatusCode::OK);
     }
 
     #[test]
@@ -2494,6 +2550,7 @@ mod over_the_socket {
             invite_node(&running),
             node_lines(&running),
             revoke_node(&running, UNPAIRED_NODE),
+            grant_node(&running, UNPAIRED_NODE, &GRANTED_NAMES.map(str::to_owned)),
         ];
 
         assert_eq!(projects.status, StatusCode::OK, "{}", projects.body);

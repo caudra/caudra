@@ -22,6 +22,7 @@ use tokio::time;
 
 use super::registry::node_id;
 use super::{Announced, LinkHub, Selection};
+use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::auth::{HubCaller, Principal};
 use crate::browser::{BrowserState, status_path};
 use crate::events::{Lists, told_projects, told_terminals};
@@ -338,9 +339,15 @@ impl LinkHub {
         let asked = async {
             let mut selection = Selection::default().for_http(path, false);
             selection.instance = instance.map(Locator::to_string);
-            let NodeLookup::Found(node) = self.lookup(id, &selection).await else {
+            let NodeLookup::Found(node, scopes) = self.lookup(id, &selection).await else {
                 return None;
             };
+            let target = Target {
+                id,
+                scopes: &scopes,
+            };
+            let resource = Resource::Routes(selection.service);
+            authorize(Requester::Hub, target, resource, Action::Read).ok()?;
             let mut request = Request::new(Body::empty());
             *request.uri_mut() = path.parse().ok()?;
             request.extensions_mut().insert(Caller {

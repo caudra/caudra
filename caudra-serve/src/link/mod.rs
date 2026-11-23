@@ -67,6 +67,7 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::VERSION;
+use crate::access::Scope;
 use crate::auth::Auth;
 use crate::connect::{
     DirectCandidate, PUNCH_IN, Punches, offered_candidates, punch_targets, told_candidates,
@@ -78,15 +79,16 @@ use crate::node::{Node, NodeLookup};
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
-    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
+    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
+    routes, upgrade,
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
 pub(crate) use channels::HostedSessions;
 use channels::NativeHost;
 pub use command::{
-    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
-    revoke_node,
+    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_node, invite_node,
+    node_lines, revoke_node,
 };
 pub use controls::{
     AttachError, LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, NOT_ON_HUB,
@@ -114,7 +116,7 @@ pub(crate) use policy::POLICY_CHANGED;
 pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
-use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
+use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 
 const IDLE: &str = "idle";
@@ -197,18 +199,26 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// Whether node `id` may link, saving the name `label` gives it when it
-    /// has none yet.
-    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> bool {
+    /// The scopes node `id` holds while it may link, saving the name `label`
+    /// gives it when it has none yet; `None` once it may not.
+    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> Option<BTreeSet<Scope>> {
         if self.registry.revoked(id) {
-            return false;
+            return None;
         }
         if let Some(label) = label
             && let Err(error) = self.registry.name(id, label.as_str())
         {
             tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
         }
-        true
+        self.registry
+            .list()
+            .inspect_err(
+                |error| tracing::warn!(node = %id, %error, "could not read a node's scopes"),
+            )
+            .ok()?
+            .into_iter()
+            .find(|record| record.id == id)
+            .map(|record| record.scopes)
     }
 }
 
@@ -323,6 +333,10 @@ struct Announced {
 /// goes.
 struct Linked {
     kind: NodeKind,
+    /// What the hub grants the node, as its record held when a process last
+    /// linked, or the owner last changed it: every scope for a process of
+    /// this machine.
+    scopes: BTreeSet<Scope>,
     instances: Vec<Attached>,
     sessions: BTreeMap<SessionId, Announced>,
     watched: Watched,
@@ -769,12 +783,12 @@ impl LinkHub {
 
     /// The node by `id`, while one of its processes has a link open.
     pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
-        if let Some(node) = self
+        if let Some(linked) = self
             .linked()
             .get(id)
-            .filter(|node| node.serving().next().is_some())
+            .filter(|linked| linked.serving().next().is_some())
         {
-            let attached = match node.select(selection) {
+            let attached = match linked.select(selection) {
                 Ok(attached) => attached,
                 Err(refusal) => return NodeLookup::Refused(refusal),
             };
@@ -782,7 +796,7 @@ impl LinkHub {
                 attached.link.clone(),
                 Arc::clone(&self.auth),
             ));
-            return NodeLookup::Found(node);
+            return NodeLookup::Found(node, linked.scopes.clone());
         }
         let pairing = Arc::clone(&self.pairing);
         match blocking(move || pairing.registry.list()).await {
@@ -822,18 +836,31 @@ impl LinkHub {
         revoked
     }
 
-    /// Names node `id` `label`, and answers it as listed, or `None` when no
-    /// node has that id.
-    pub(crate) async fn relabel(
+    /// Names node `id` `label` and grants it `scopes`, each when given, and
+    /// answers it as listed, or `None` when no node has that id. Scopes
+    /// granted hold for every request from then on.
+    pub(crate) async fn change(
         &self,
         id: &str,
-        label: &str,
+        label: Option<String>,
+        scopes: Option<BTreeSet<Scope>>,
     ) -> Result<Option<NodeView>, LinkError> {
-        let (pairing, node, label) = (Arc::clone(&self.pairing), id.to_owned(), label.to_owned());
-        let Some(record) = blocking(move || pairing.registry.relabel(&node, &label)).await?? else {
+        let (pairing, node) = (Arc::clone(&self.pairing), id.to_owned());
+        let Some(record) = blocking(move || {
+            pairing
+                .registry
+                .change(&node, label.as_deref(), scopes.as_ref())
+        })
+        .await??
+        else {
             return Ok(None);
         };
-        Ok(Some(paired_view(record, self.linked().get(id))))
+        let mut linked = self.linked();
+        if let Some(node) = linked.get_mut(id) {
+            node.scopes.clone_from(&record.scopes);
+        }
+        tracing::info!(node = %id, label = record.label(), scopes = ?record.scopes, "changed a node");
+        Ok(Some(paired_view(record, linked.get(id))))
     }
 
     /// Every node this hub paired, and each process of this machine linked
@@ -992,18 +1019,23 @@ impl LinkHub {
         link: &HubLink,
         carries: Carries,
     ) -> bool {
-        let admitted = kind == NodeKind::Local || self.admit(id, hello.label.clone()).await;
+        let admitted = match kind {
+            NodeKind::Local => Some(Scope::all()),
+            NodeKind::Remote => self.admit(id, hello.label.clone()).await,
+        };
         let mut linked = self.linked();
-        if !admitted || self.noted_revoked(id) {
+        let Some(scopes) = admitted.filter(|_| !self.noted_revoked(id)) else {
             link.close(CloseCode::Revoked);
             return false;
-        }
+        };
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
             kind,
+            scopes: BTreeSet::new(),
             instances: Vec::new(),
             sessions: BTreeMap::new(),
             watched: Watched::default(),
         });
+        node.scopes = scopes;
         if let Some(index) = node
             .instances
             .iter()
@@ -1040,11 +1072,12 @@ impl LinkHub {
     }
 
     /// [`Pairing::admit`], off the runtime's workers.
-    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> bool {
+    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> Option<BTreeSet<Scope>> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
         blocking(move || pairing.admit(&id, label.as_ref()))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     /// Takes the link of `epoch` off node `id`. Unless a later link of the
@@ -1376,7 +1409,7 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
 /// A process of this machine linked now, which pairs with nothing.
 fn local_view(id: String, linked: &Linked) -> NodeView {
     NodeView {
-        scopes: DEFAULT_SCOPES.map(str::to_owned).into(),
+        scopes: Scope::all(),
         ..linked_view(id, LOCAL_LABEL.to_owned(), NodeKind::Local, Some(linked))
     }
 }

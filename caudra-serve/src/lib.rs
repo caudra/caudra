@@ -1,6 +1,7 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+mod access;
 mod accounts;
 mod acp_socket;
 mod addresses;
@@ -165,9 +166,9 @@ pub use link::{
     MailLink, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE,
     NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN, NOT_ON_HUB, NOT_THE_HUB, NodeError, NodeLabel,
     NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
-    change_mail_token, create_mail_subscription, create_mail_token, hub_lines, hub_reach,
-    hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines, pair_hub,
-    pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
+    change_mail_token, create_mail_subscription, create_mail_token, grant_node, hub_lines,
+    hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines,
+    pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -411,6 +412,8 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
+    #[error("no scope is named {name}; the scopes are {known}")]
+    UnknownScope { name: String, known: String },
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },

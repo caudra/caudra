@@ -1,7 +1,7 @@
 //! The hub's routes for linked nodes: `GET /link`, where a node dials
 //! in, and `/api/nodes`, where the command line and any signed-in device list
-//! the paired nodes, invite one more, rename one, let its TUI open sessions
-//! here or stop it, and revoke one.
+//! the paired nodes, invite one more, rename one or change the scopes the
+//! hub grants it, and revoke one.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -23,6 +23,7 @@ use url::{Url, form_urlencoded};
 use super::registry::node_id;
 use super::{LinkHub, NodeKind};
 use crate::Peer;
+use crate::access::Scope;
 use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
 use crate::interfaces::PairInterface;
@@ -46,6 +47,7 @@ const NOT_SAVED: &str =
     "The node is denied until the server can save its revocation; see the server's log\n";
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
 const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
+const NO_CHANGE: &str = "Send a label, scopes, or both\n";
 
 /// An invitation that pairs one node within five minutes: one URL for each
 /// address the node may dial, all for the same single use.
@@ -77,7 +79,9 @@ pub(crate) struct NodeView {
     pub online: bool,
     pub instances: Vec<InstanceView>,
     pub sessions: SessionCounts,
-    pub scopes: BTreeSet<String>,
+    /// What the hub grants the node: every scope for a process of this
+    /// machine.
+    pub scopes: BTreeSet<Scope>,
     /// UTC milliseconds, as for every time below; `None` for a process of
     /// this machine, which pairs with nothing.
     pub created_at: Option<u64>,
@@ -132,11 +136,15 @@ impl From<Policy> for PolicyView {
     }
 }
 
-/// What `PATCH /api/nodes/{id}` changes of a paired node: its name.
-#[derive(Deserialize)]
+/// What `PATCH /api/nodes/{id}` changes of a paired node: its name, the
+/// scopes the hub grants it, or both.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NodeChange {
-    label: String,
+pub(crate) struct NodeChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<BTreeSet<Scope>>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -220,7 +228,7 @@ fn dial_url(address: SocketAddr) -> Option<Url> {
     Url::parse(&format!("{HTTP_SCHEME}{address}")).ok()
 }
 
-/// `PATCH /api/nodes/{id}` with `{"label": …}`.
+/// `PATCH /api/nodes/{id}` with `{"label": …}`, `{"scopes": […]}`, or both.
 async fn change(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -230,7 +238,10 @@ async fn change(
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.relabel(&id, &change.label).await {
+    if change.label.is_none() && change.scopes.is_none() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, NO_CHANGE).into_response();
+    }
+    match links.change(&id, change.label, change.scopes).await {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {

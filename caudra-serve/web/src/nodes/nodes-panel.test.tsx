@@ -121,8 +121,8 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, connect
       return new Response("No node with this id is paired with this server", { status: NOT_FOUND })
     }
     if (method === "PATCH") {
-      const change = JSON.parse(String(init!.body)) as { label: string }
-      const changed = { ...node, label: change.label }
+      const change = JSON.parse(String(init!.body)) as Partial<Pick<LinkedNode, "label" | "scopes">>
+      const changed = { ...node, ...change }
       paired.set(node.id, changed)
       return Response.json(changed)
     }
@@ -294,6 +294,25 @@ test("renaming a node saves the trimmed label and lists it", async () => {
   expect(hub.asked).toContainEqual({ method: "PATCH", path: nodePath(REMOTE.id), body: { label: RENAMED } })
   expect(cardOf(container, REMOTE).querySelector('[data-testid="node-label"]')?.textContent).toBe(RENAMED)
   expect(cardOf(container, REMOTE).querySelector("form")).toBeNull()
+})
+
+test("a paired node's details grant a scope as the whole set, in the hub's order, and this machine's offer none", async () => {
+  const hub = fakeHub([REMOTE, LOCAL])
+  const store = hubStore(hub.fetch)
+  const container = mount(store, <NodeList />)
+  await act(() => store.getState().refreshNodes())
+  const checked = () => [...document.querySelectorAll<HTMLInputElement>('[data-testid="node-grants"] input:checked')].map((input) => input.dataset.scope)
+
+  const details = await openDetails(cardOf(container, REMOTE))
+  const before = checked()
+  await click(details.querySelector('input[data-scope="mail"]'))
+  await act(async () => undefined)
+
+  expect(before).toEqual(REMOTE.scopes)
+  expect(hub.asked).toContainEqual({ method: "PATCH", path: nodePath(REMOTE.id), body: { scopes: ["sessions", "terminal", "mail"] } })
+  expect(checked()).toEqual(["sessions", "terminal", "mail"])
+  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  expect((await openDetails(cardOf(container, LOCAL))).querySelector('[data-testid="node-grants"]')).toBeNull()
 })
 
 test("revoking a node asks first, then lists it revoked without actions", async () => {

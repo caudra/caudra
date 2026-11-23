@@ -30,13 +30,14 @@ use super::dial::Hub;
 use super::headless::host_label;
 use super::registry::node_id;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
+use crate::access::{Action, Requester, Resource, Target, authorize};
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
 const MAX_MAIL_TASKS: usize = 256;
 const MAIL_OFF: &str = "agent messaging is off on this server";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
-const MAIL_NOT_SERVED: &str = "the process does not list the mail service";
+const MAIL_UNLINKED: &str = "the process is not linked";
 const MAIL_OPEN_ALREADY: &str = "the link has a mail channel already";
 pub(super) const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
 pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
@@ -100,10 +101,10 @@ impl LinkHub {
         control: Control,
         opened: Arc<AtomicBool>,
     ) {
-        let router = match self.admit_mail(&id, &instance, &opened) {
+        let router = match self.admit_mail(&id, kind, &instance, &opened) {
             Ok(router) => router,
             Err(reason) => {
-                tracing::debug!(node = %id, reason, "refused a mail channel");
+                tracing::debug!(node = %id, %reason, "refused a mail channel");
                 let _ = responder.refuse(CloseCode::PolicyDenied);
                 return;
             }
@@ -115,31 +116,43 @@ impl LinkHub {
         }
     }
 
+    /// The router for a mail channel `instance` of node `id` opens, while
+    /// the hub routes mail, grants the node `mail`, and the link opened none
+    /// before.
     fn admit_mail(
         &self,
         id: &str,
+        kind: NodeKind,
         instance: &Locator,
         opened: &AtomicBool,
-    ) -> Result<HubRouter, &'static str> {
+    ) -> Result<HubRouter, String> {
         let router = match self.mail.get() {
             Some(Ok(router)) => router.clone(),
-            Some(Err(_)) => return Err(MAIL_STORE_CLOSED),
-            None => return Err(MAIL_OFF),
+            Some(Err(_)) => return Err(MAIL_STORE_CLOSED.to_owned()),
+            None => return Err(MAIL_OFF.to_owned()),
         };
-        let serves = self
-            .linked()
-            .get(id)
-            .and_then(|node| {
+        {
+            let linked = self.linked();
+            let Some(node) = linked.get(id).filter(|node| {
                 node.instances
                     .iter()
-                    .find(|attached| attached.instance == *instance)
-            })
-            .is_some_and(|attached| attached.policy.services.contains(LinkService::Mail.name()));
-        if !serves {
-            return Err(MAIL_NOT_SERVED);
+                    .any(|attached| attached.instance == *instance)
+            }) else {
+                return Err(MAIL_UNLINKED.to_owned());
+            };
+            let requester = match kind {
+                NodeKind::Local => Requester::Local,
+                NodeKind::Remote => Requester::Node(id),
+            };
+            let target = Target {
+                id,
+                scopes: &node.scopes,
+            };
+            authorize(requester, target, Resource::Mail, Action::Change)
+                .map_err(|refusal| refusal.to_string())?;
         }
         if opened.swap(true, Ordering::SeqCst) {
-            return Err(MAIL_OPEN_ALREADY);
+            return Err(MAIL_OPEN_ALREADY.to_owned());
         }
         Ok(router)
     }

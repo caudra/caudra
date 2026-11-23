@@ -147,6 +147,9 @@ export interface NodesState {
   hearNodes: (presences: NodePresence[]) => void
   /** False when the hub refused, which `nodesError` then names. */
   renameNode: (id: NodeId, label: string) => Promise<boolean>
+  /** Grants the node exactly `scopes`; false when the hub refused, which
+   * `nodesError` then names. */
+  grantNode: (id: NodeId, scopes: string[]) => Promise<boolean>
   /** Closes every link and socket of the node; it cannot link again. */
   revokeNode: (id: NodeId) => Promise<void>
   /** Mints an invitation that pairs one node once; throws what the hub said. */
@@ -212,6 +215,16 @@ export function createNodesSlice(
       renameNode: async (id, label) => {
         try {
           await api.rename(id, label.trim())
+        } catch (error) {
+          refused(error)
+          return false
+        }
+        await refreshNodes()
+        return true
+      },
+      grantNode: async (id, scopes) => {
+        try {
+          await api.grant(id, scopes)
         } catch (error) {
           refused(error)
           return false

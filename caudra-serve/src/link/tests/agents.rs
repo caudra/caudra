@@ -39,6 +39,7 @@ use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
 use super::{
     HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
 };
+use crate::access::{Refusal, Scope};
 use crate::agents::{
     AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent,
     MESSAGING_STATUS_PATH, RECLAIM_MISMATCH, REVISION_CONFLICT, ReclaimAlias,
@@ -56,7 +57,7 @@ use crate::inbox::{
 use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
-use crate::link::{LinkStore, LiveNodePolicy, NodeParts, pair_hub};
+use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
@@ -71,6 +72,7 @@ const INITIALIZE: &str = "initialize";
 const AGENT_OPEN: &str = "_caudra/agent/open";
 const MAIL_CONTROLLER: &str = "mail:";
 const REASON_FIELD: &str = "reason";
+const SCOPES_FIELD: &str = "scopes";
 const CHANGED_MODEL: &str = "anthropic/claude-test";
 const NEVER_WOKEN: &str = "the hub never woke the agent";
 const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
@@ -519,11 +521,13 @@ enum Unavailable {
     Stopped,
     Revoked,
     Ambiguous,
+    WakeNotGranted,
 }
 
 #[test_case(Unavailable::Stopped, NODE_STOPPED; "stopped_node")]
 #[test_case(Unavailable::Revoked, NODE_REVOKED; "revoked_node")]
 #[test_case(Unavailable::Ambiguous, AMBIGUOUS_HOST; "ambiguous_node")]
+#[test_case(Unavailable::WakeNotGranted, &Refusal::NotGranted { scope: Scope::MailWake }.to_string(); "node_without_the_wake_scope")]
 fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     unavailable: Unavailable,
     expected: &str,
@@ -548,6 +552,14 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
                 })
             });
             nodes
+        }
+        Unavailable::WakeNotGranted => {
+            let node = machine.start(&host);
+            rig.until_online(&machine.id, true);
+            let granted = json!({ SCOPES_FIELD: [Scope::Sessions, Scope::Mail] });
+            let changed = rig.send(Method::PATCH, &node_path(&machine.id), Some(granted));
+            assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+            vec![node]
         }
     };
     let sender = Machine::linked(&rig);
