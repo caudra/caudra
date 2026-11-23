@@ -184,12 +184,20 @@ impl Punches {
         punched.insert(canonical(address), now + PUNCHED_FOR);
     }
 
+    /// Whether a connection from `address` came through a hole a punch
+    /// verified within [`PUNCHED_FOR`], or that a connection counted as
+    /// punched within it kept in use. If so, it counts connections from
+    /// `address` as punched for another [`PUNCHED_FOR`].
     fn punched(&self, address: SocketAddr) -> bool {
-        self.punched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&canonical(address))
-            .is_some_and(|until| *until > Instant::now())
+        let now = Instant::now();
+        let mut punched = self.punched.lock().unwrap_or_else(PoisonError::into_inner);
+        match punched.get_mut(&canonical(address)) {
+            Some(until) if *until > now => {
+                *until = now + PUNCHED_FOR;
+                true
+            }
+            Some(_) | None => false,
+        }
     }
 
     /// Listens for punch round `round` now and, once polled, [`PUNCH_IN`]
@@ -815,5 +823,23 @@ mod tests {
         time::advance(after).await;
 
         assert_eq!(punches.punched(address(from)), punched);
+    }
+
+    /// Connections that keep a punched hole in use count as punched well
+    /// past [`PUNCHED_FOR`] from the punch.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_through_a_hole_kept_in_use_counts_as_punched() {
+        let punches = Punches::default();
+        punches.verified(address(PUNCHED_V4));
+        let mut counted = Vec::new();
+
+        for _ in 0..3 {
+            time::advance(PUNCHED_FOR - Duration::from_secs(1)).await;
+            counted.push(punches.punched(address(PUNCHED_V4)));
+        }
+        time::advance(PUNCHED_FOR).await;
+        counted.push(punches.punched(address(PUNCHED_V4)));
+
+        assert_eq!(counted, [true, true, true, false]);
     }
 }
