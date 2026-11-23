@@ -77,8 +77,9 @@ use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
 use crate::decisions::{
     DecisionContext, DecisionFeature, DecisionOutcome, DecisionReceipt, Decisions, NoteAnchor,
-    NoteDraft, NoteOutcome, NoteSink, PendingNote, memory_nudge as memory_nudge_decision,
-    push_fitting, question_tool_nudge, redact_decision_text, redacted_excerpt,
+    NoteDraft, NoteOutcome, NoteSink, PendingNote, Relevance, Rerank, candidate_text,
+    memory_nudge as memory_nudge_decision, push_fitting, question_tool_nudge, redact_decision_text,
+    redacted_excerpt,
 };
 use crate::mcp::McpSession;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
@@ -193,6 +194,8 @@ pub(crate) enum Skip {
     Unmatched,
     Named,
     Covered,
+    /// Too many candidates, and the engine gave no ranking to narrow them by.
+    Unnarrowed,
 }
 
 pub(crate) struct SkipReasons {
@@ -207,6 +210,7 @@ impl SkipReasons {
             Skip::Unmatched => self.unmatched,
             Skip::Named => self.named,
             Skip::Covered => self.covered,
+            Skip::Unnarrowed => SKILLS_UNRANKED,
         }
     }
 }
@@ -252,6 +256,15 @@ const SKILL_SKIPS: SkipReasons = SkipReasons {
     named: "not asked: the request names a skill itself",
     covered: "not asked: the matching skills are already loaded",
 };
+/// Only skills reach [`Skip::Unnarrowed`]: the code modules are few enough to offer uncapped.
+const SKILLS_UNRANKED: &str = "not asked: too many skills to offer, and ranking them failed";
+const SKILL_RELEVANCE: Relevance = Relevance {
+    statement: "The skill's description covers the work the `request` asks for, in any language.",
+    relevant: "Its description covers the requested work.",
+    unrelated: "It covers other work, or only shares words with the request.",
+};
+const SKILL_NAME_KEY: &str = "name";
+const SKILL_DESCRIPTION_KEY: &str = "description";
 const QUESTION_NUDGED: &str = "asked the agent to use the question tool";
 const QUESTION_NUDGE_FALLBACK: &str = "left the reply without a question-tool reminder";
 const GOAL_SKIPPED: &str = "skipped the goal check";
@@ -4172,7 +4185,20 @@ impl<'h> Agent<'h> {
                     example: None,
                 })
                 .collect();
-            skill_shortlist(task, inventory, &loaded)
+            match skill_shortlist(task, inventory, &loaded) {
+                Ok(skills) => {
+                    narrow_skills(
+                        &decisions,
+                        task,
+                        skills,
+                        &self.decision_context(),
+                        Some(&self.permissions),
+                        &self.cancel,
+                    )
+                    .await
+                }
+                skipped => skipped,
+            }
         };
         let candidates = match candidates {
             Ok(candidates) => candidates,
@@ -5528,6 +5554,7 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     if all_module_docs().any(|doc| module_reference(task, doc).is_some()) {
         return Err(Skip::Named);
     }
+    let english = caudra_language::is_english(task);
     let words = module_words(task);
     let mentions_peer = task.split_whitespace().any(|token| {
         token
@@ -5562,7 +5589,7 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
                             .any(|m| m.name.split('_').any(|part| cue_form(part) == w))
                 })
                 .count();
-        if score == 0 {
+        if english && score == 0 {
             return None;
         }
         let example = members.iter().rev().max_by_key(|m| {
@@ -5582,12 +5609,14 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     });
     let (covered, offered): (Vec<_>, Vec<_>) =
         matches.partition(|(_, candidate)| used.contains(&candidate.name));
-    ranked_shortlist(offered, !covered.is_empty())
+    ranked_shortlist(offered, !covered.is_empty(), english)
 }
 
 /// The skills the suggestion offers, best lexical match first. A skill named
 /// like the `none` option, or whose name redaction would change, could not be
-/// told apart in the engine's answer, so it is never offered.
+/// told apart in the engine's answer, so it is never offered. Word matching
+/// only reads English, so another language offers every skill, uncapped, for
+/// [`narrow_skills`] to cut down.
 pub(crate) fn skill_shortlist(
     task: &str,
     inventory: Vec<SuggestionCandidate>,
@@ -5606,6 +5635,7 @@ pub(crate) fn skill_shortlist(
     {
         return Err(Skip::Named);
     }
+    let english = caudra_language::is_english(task);
     let words = significant_words(task);
     let (covered, offered): (Vec<_>, Vec<_>) = inventory
         .into_iter()
@@ -5618,16 +5648,68 @@ pub(crate) fn skill_shortlist(
                 .count();
             (score, skill)
         })
-        .filter(|(score, _)| *score > 0)
+        .filter(|(score, _)| !english || *score > 0)
         .partition(|(_, skill)| loaded.contains(&skill.name));
-    ranked_shortlist(offered, !covered.is_empty())
+    ranked_shortlist(offered, !covered.is_empty(), english)
 }
 
-/// `ranked`, best first and capped, or why it is empty: a match that `covered` already took
-/// care of, or none at all.
+/// `skills` cut to [`MAX_SUGGESTION_CANDIDATES`] by the engine's relevance
+/// ranking. A ranking shown in shadow still narrows them, because the
+/// suggestion that follows respects shadow itself.
+pub(crate) async fn narrow_skills(
+    decisions: &Decisions,
+    task: &str,
+    skills: Vec<SuggestionCandidate>,
+    context: &DecisionContext,
+    permissions: Option<&PermissionManager>,
+    cancel: &CancelToken,
+) -> Result<Vec<SuggestionCandidate>, Skip> {
+    if skills.len() <= MAX_SUGGESTION_CANDIDATES {
+        return Ok(skills);
+    }
+    let candidates: Vec<Value> = skills
+        .iter()
+        .map(|skill| {
+            json!({
+                SKILL_NAME_KEY: candidate_text(&skill.name, DESCRIPTION_EXCERPT_BYTES),
+                SKILL_DESCRIPTION_KEY: candidate_text(&skill.description, DESCRIPTION_EXCERPT_BYTES),
+            })
+        })
+        .collect();
+    let (reranked, _) = decisions
+        .rerank(
+            Rerank {
+                feature: DecisionFeature::SkillSuggestions,
+                relevance: &SKILL_RELEVANCE,
+                query: &suggestion_state(task),
+                candidates: &candidates,
+            },
+            context,
+            permissions,
+            cancel,
+        )
+        .await
+        .scored()
+        .map_err(|_| Skip::Unnarrowed)?;
+    Ok(most_relevant(skills, &reranked.order()))
+}
+
+/// The first [`MAX_SUGGESTION_CANDIDATES`] of `skills` in `order`, most relevant first.
+fn most_relevant(skills: Vec<SuggestionCandidate>, order: &[usize]) -> Vec<SuggestionCandidate> {
+    let mut skills: Vec<_> = skills.into_iter().map(Some).collect();
+    order
+        .iter()
+        .filter_map(|&index| skills.get_mut(index)?.take())
+        .take(MAX_SUGGESTION_CANDIDATES)
+        .collect()
+}
+
+/// `ranked`, best first and, when `capped`, cut to [`MAX_SUGGESTION_CANDIDATES`], or why it is
+/// empty: a match that `covered` already took care of, or none at all.
 fn ranked_shortlist(
     mut ranked: Vec<(usize, SuggestionCandidate)>,
     covered: bool,
+    capped: bool,
 ) -> Result<Vec<SuggestionCandidate>, Skip> {
     if ranked.is_empty() {
         return Err(if covered {
@@ -5644,7 +5726,11 @@ fn ranked_shortlist(
     Ok(ranked
         .into_iter()
         .map(|(_, skill)| skill)
-        .take(MAX_SUGGESTION_CANDIDATES)
+        .take(if capped {
+            MAX_SUGGESTION_CANDIDATES
+        } else {
+            usize::MAX
+        })
         .collect())
 }
 
@@ -6364,6 +6450,10 @@ mod tests {
     const CERTAIN_PROBABILITY: &str = "1.00";
     const NO_PROBABILITY: &str = "0.00";
     const BOARD_TASK: &str = "what's on the board";
+    const GERMAN_BOARD_TASK: &str = "Welche Aufgaben stehen noch offen auf unserer Tafel?";
+    const JAPANESE_BOARD_TASK: &str = "ボードにあるチケットを見せてください";
+    const JAPANESE_NAMED_TASK: &str = "board.list でチケットを一覧にしてください";
+    const FOREIGN_SKILL_TASK: &str = "Bitte korrigiere den fehlschlagenden Test in der Datei";
     const MESSAGE_TASK: &str = "message @lead that the build is green";
     const MESSAGE_REMINDER: &str = "<system-reminder>\nThe code tool's `messaging` module may help with this request, e.g. `messaging.send`. Run `await help(\"messaging\")` in a `code` snippet for its calls.\n</system-reminder>";
     const SKILL_TASK: &str = "testing ";
@@ -7549,6 +7639,84 @@ mod tests {
         );
     }
 
+    fn helper_skills(count: usize) -> Vec<SuggestionCandidate> {
+        (0..count)
+            .map(|index| decision_skill(&format!("helper-{index}")))
+            .collect()
+    }
+
+    #[test_case(MAX_SUGGESTION_CANDIDATES; "at_the_cap")]
+    #[test_case(MAX_SUGGESTION_CANDIDATES * 2; "over_the_cap")]
+    fn foreign_skill_shortlist_offers_every_offerable_skill(count: usize) {
+        let mut inventory = helper_skills(count);
+        inventory.push(decision_skill(SUGGESTION_NONE));
+        let loaded = BTreeSet::from(["helper-0".to_owned()]);
+        let offered = skill_shortlist(FOREIGN_SKILL_TASK, inventory, &loaded).unwrap();
+        assert_eq!(offered.len(), count - 1);
+        assert!(
+            offered
+                .iter()
+                .all(|skill| !matches!(skill.name.as_str(), "helper-0" | SUGGESTION_NONE))
+        );
+    }
+
+    #[test]
+    fn foreign_skill_shortlist_skips_when_every_skill_is_loaded() {
+        let loaded = BTreeSet::from([DECISION_SKILL.to_owned()]);
+        assert_eq!(
+            skill_shortlist(
+                FOREIGN_SKILL_TASK,
+                vec![decision_skill(DECISION_SKILL)],
+                &loaded
+            ),
+            Err(Skip::Covered)
+        );
+    }
+
+    #[test_case(MAX_SUGGESTION_CANDIDATES, false, Ok((0, 0)); "few_enough_need_no_engine")]
+    #[test_case(MAX_SUGGESTION_CANDIDATES + 1, false, Ok((MAX_SUGGESTION_CANDIDATES, 1)); "ranked_by_the_engine")]
+    #[test_case(MAX_SUGGESTION_CANDIDATES + 1, true, Err(Skip::Unnarrowed); "no_ranking")]
+    fn narrow_skills_keeps_the_most_relevant(
+        count: usize,
+        fail: bool,
+        expected: Result<(usize, usize), Skip>,
+    ) {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let engine = NoteEngine {
+                fail,
+                ..NoteEngine::scoring(&[(&format!("helper-{}", count - 1), RELEVANT)])
+            };
+            let calls = Arc::clone(&engine.calls);
+            let decisions = note_decisions(
+                directory.path(),
+                |features| features.skill_suggestions = FeatureMode::Advise,
+                engine,
+            );
+            let narrowed = narrow_skills(
+                &decisions,
+                FOREIGN_SKILL_TASK,
+                helper_skills(count),
+                &DecisionContext::default(),
+                None,
+                &CancelToken::none(),
+            )
+            .await;
+            let narrowed = narrowed.map(|skills| {
+                assert_eq!(skills.len(), MAX_SUGGESTION_CANDIDATES);
+                (
+                    skills[0]
+                        .name
+                        .trim_start_matches("helper-")
+                        .parse()
+                        .unwrap(),
+                    calls.load(Ordering::Relaxed),
+                )
+            });
+            assert_eq!(narrowed, expected);
+        });
+    }
+
     #[test]
     fn suggestion_state_is_a_bounded_request_excerpt() {
         let task = format!(
@@ -7678,6 +7846,58 @@ mod tests {
         assert_eq!(
             candidates.map(|candidates| candidates[0].name.clone()),
             expected.map(str::to_owned)
+        );
+    }
+
+    fn available_module_names() -> BTreeSet<String> {
+        all_module_docs()
+            .map(|doc| doc.namespace)
+            .filter(|ns| !matches!(*ns, MCP_MODULE | DECISIONS_MODULE))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test_case(GERMAN_BOARD_TASK; "german")]
+    #[test_case(JAPANESE_BOARD_TASK; "japanese")]
+    fn foreign_code_suggestion_offers_every_module(task: &str) {
+        let candidates = module_shortlist(
+            task,
+            all_module_docs().map(|doc| (doc, doc.members)),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let names: BTreeSet<_> = candidates.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, available_module_names());
+    }
+
+    #[test_case(true, Err(Skip::Covered); "every_module_used")]
+    #[test_case(false, Ok(true); "board_used")]
+    fn foreign_code_suggestion_skips_used_modules(all_used: bool, expected: Result<bool, Skip>) {
+        let used = if all_used {
+            available_module_names()
+        } else {
+            BTreeSet::from([BOARD_MODULE.to_owned()])
+        };
+        let shortlist = module_shortlist(
+            JAPANESE_BOARD_TASK,
+            all_module_docs().map(|doc| (doc, doc.members)),
+            &used,
+        );
+        assert_eq!(
+            shortlist.map(|candidates| candidates.iter().all(|c| c.name != BOARD_MODULE)),
+            expected
+        );
+    }
+
+    #[test]
+    fn foreign_code_suggestion_honours_a_named_module() {
+        assert_eq!(
+            module_shortlist(
+                JAPANESE_NAMED_TASK,
+                all_module_docs().map(|doc| (doc, doc.members)),
+                &BTreeSet::new()
+            ),
+            Err(Skip::Named)
         );
     }
 

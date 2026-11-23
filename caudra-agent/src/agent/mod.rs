@@ -83,8 +83,8 @@ pub use run::{
 #[cfg(test)]
 pub(crate) use run::{
     GOAL_MET_QUESTION, MODULES, SKILLS, SuggestionCandidate, SuggestionSpec, goal_prescreen_state,
-    module_shortlist, should_skip_goal, skill_shortlist, suggested_choice, suggestion_questions,
-    suggestion_state,
+    module_shortlist, narrow_skills, should_skip_goal, skill_shortlist, suggested_choice,
+    suggestion_questions, suggestion_state,
 };
 pub use steering::EMPTY_RULE as EMPTY_RESPONSE_RULE;
 pub use surface::{PrefixKey, Settled, Surface, SurfaceBaseline};

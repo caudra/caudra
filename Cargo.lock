@@ -1097,6 +1097,7 @@ dependencies = [
  "caudra-decision",
  "caudra-diff",
  "caudra-emil",
+ "caudra-language",
  "caudra-mattpocock",
  "caudra-otel",
  "caudra-providers",
@@ -1460,6 +1461,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
+ "workspace-hack",
+]
+
+[[package]]
+name = "caudra-language"
+version = "0.2.0-preview.17"
+dependencies = [
+ "regex",
+ "serde_json",
+ "test-case",
  "workspace-hack",
 ]
 

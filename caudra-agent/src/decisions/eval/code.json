@@ -68,6 +68,18 @@
     {"request": "find a typo in the README's environment section", "expect": "none", "cohort": "held_out"},
     {"request": "open the project website in a browser", "unavailable": ["browser"], "expect": "none", "cohort": "held_out"},
     {"request": "message @docs to request a copy edit", "used": ["messaging"], "expect": "none", "cohort": "held_out"},
-    {"request": "run the pstack statechart check", "unavailable": ["pstack"], "expect": "none", "cohort": "development"}
+    {"request": "run the pstack statechart check", "unavailable": ["pstack"], "expect": "none", "cohort": "development"},
+    {"request": "Zeig mir, welche Tickets auf dem Kanban noch offen sind", "expect": "board", "cohort": "development"},
+    {"request": "Envoie un message à l'agent relecteur pour lui dire que les tests passent", "expect": "messaging", "cohort": "development"},
+    {"request": "Busca en las conversaciones anteriores lo que decidimos sobre la caché", "expect": "history", "cohort": "development"},
+    {"request": "Gere uma página HTML com um gráfico destes resultados e mostre aqui", "expect": "render", "cohort": "development"},
+    {"request": "ブラウザでログインページを開いてスクリーンショットを撮って", "expect": "browser", "cohort": "held_out"},
+    {"request": "每天早上九点自动运行测试，并在失败时通知我", "expect": "automation", "cohort": "development"},
+    {"request": "Нарисуй картинку с логотипом в виде лисы", "expect": "image", "cohort": "held_out"},
+    {"request": "보드에 새 티켓을 추가해 줘", "expect": "board", "cohort": "held_out"},
+    {"request": "Behebe den fehlschlagenden Test in der Parser-Datei", "expect": "none", "cohort": "development"},
+    {"request": "Renomme cette fonction et mets à jour ses appels", "expect": "none", "cohort": "held_out"},
+    {"request": "重构这个函数，让它更容易阅读", "expect": "none", "cohort": "development"},
+    {"request": "Почему сборка падает с ошибкой компиляции?", "expect": "none", "cohort": "development"}
   ]
 }

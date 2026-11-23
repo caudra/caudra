@@ -57,6 +57,55 @@
         {"name": "pdf-reports", "description": "Create, fill and merge PDF documents: invoices, reports, forms. Use when the user asks to produce or edit a PDF file."}
       ],
       "expect": "brand-name-research"
+    },
+    {
+      "request": "Wie konfiguriere ich Berechtigungsregeln für Shell-Befehle in caudra.toml?",
+      "skills": [
+        {"name": "caudra-docs", "description": "Caudra's own user documentation for this build: caudra.toml configuration, permissions, tools, commands, keybindings, providers, sessions, MCP, skills, plugins, workflows. Load it before answering questions about using or configuring Caudra."},
+        {"name": "herdr", "description": "Control Herdr, the terminal multiplexer this session runs in: inspect and drive its workspaces, tabs, panes, commands, and the agents running in them. Use only when the user asks for Herdr."},
+        {"name": "pdf-reports", "description": "Create, fill and merge PDF documents: invoices, reports, forms. Use when the user asks to produce or edit a PDF file."}
+      ],
+      "expect": "caudra-docs"
+    },
+    {
+      "request": "Genera una factura en PDF por las horas de consultoría de marzo.",
+      "skills": [
+        {"name": "pdf-reports", "description": "Create, fill and merge PDF documents: invoices, reports, forms. Use when the user asks to produce or edit a PDF file."},
+        {"name": "brand-name-research", "description": "Research and compare brand, product, company, CLI, library, and domain names. Use when brainstorming names, checking domain or package availability, investigating naming clashes, grading candidates, or building a Pareto shortlist."}
+      ],
+      "expect": "pdf-reports"
+    },
+    {
+      "request": "Propose cinq noms pour un outil en ligne de commande qui synchronise les dotfiles, et vérifie si les noms de paquets npm sont libres.",
+      "skills": [
+        {"name": "brand-name-research", "description": "Research and compare brand, product, company, CLI, library, and domain names. Use when brainstorming names, checking domain or package availability, investigating naming clashes, grading candidates, or building a Pareto shortlist."},
+        {"name": "caudra-docs", "description": "Caudra's own user documentation for this build: caudra.toml configuration, permissions, tools, commands, keybindings, providers, sessions, MCP, skills, plugins, workflows. Load it before answering questions about using or configuring Caudra."}
+      ],
+      "expect": "brand-name-research"
+    },
+    {
+      "request": "把这三份 PDF 报告合并成一个文件",
+      "skills": [
+        {"name": "pdf-reports", "description": "Create, fill and merge PDF documents: invoices, reports, forms. Use when the user asks to produce or edit a PDF file."},
+        {"name": "herdr", "description": "Control Herdr, the terminal multiplexer this session runs in: inspect and drive its workspaces, tabs, panes, commands, and the agents running in them. Use only when the user asks for Herdr."}
+      ],
+      "expect": "pdf-reports"
+    },
+    {
+      "request": "ペインのレイアウトのコードを小さな関数に分割してください",
+      "skills": [
+        {"name": "herdr", "description": "Control Herdr, the terminal multiplexer this session runs in: inspect and drive its workspaces, tabs, panes, commands, and the agents running in them. Use only when the user asks for Herdr."},
+        {"name": "pdf-reports", "description": "Create, fill and merge PDF documents: invoices, reports, forms. Use when the user asks to produce or edit a PDF file."}
+      ],
+      "expect": "none"
+    },
+    {
+      "request": "把这个模块重命名为 actions 并更新文档注释",
+      "skills": [
+        {"name": "caudra-docs", "description": "Caudra's own user documentation for this build: caudra.toml configuration, permissions, tools, commands, keybindings, providers, sessions, MCP, skills, plugins, workflows. Load it before answering questions about using or configuring Caudra."},
+        {"name": "herdr", "description": "Control Herdr, the terminal multiplexer this session runs in: inspect and drive its workspaces, tabs, panes, commands, and the agents running in them. Use only when the user asks for Herdr."}
+      ],
+      "expect": "none"
     }
   ]
 }

@@ -46,6 +46,8 @@ The Android app's native library (`caudra-mobile-transport`) is built with [UniF
 
 The Android app loads that library through [JNA](https://github.com/java-native-access/jna) 5.19.1, licensed under the Apache License, Version 2.0, or the GNU Lesser General Public License, version 2.1 or later, at your option. Caudra uses it under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/JNA.txt`, which each attribution bundle in the APK carries.
 
+The `caudra-language` crate (`caudra-language/src/`) is adapted from Laya's `laya-rust/src/language_detection.rs` at commit `54c72865`, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Laya.txt`.
+
 The file, shell, web, and code tools are built on [Workcell](https://github.com/caudra/caudra/tree/main/workcell), copyright The Workcell MCP authors, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Workcell.txt`.
 
 The Workcell shell output filter includes declarative filter rules copied without modification from [RTK](https://github.com/rtk-ai/rtk) at revision `4ef8730cf3a0dea11c8d64a9b90bc0616fe52100` (tag `v1.0.1`), copyright 2026 RTK AI Labs, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/RTK.txt`.

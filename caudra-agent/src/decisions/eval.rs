@@ -45,8 +45,9 @@ use super::{
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
     GOAL_MET_QUESTION, MODULES, Retention, SKILLS, SuggestionCandidate, SuggestionSpec,
-    ToolResultView, goal_prescreen_state, module_shortlist, retention_query, select_tool_results,
-    should_skip_goal, skill_shortlist, suggested_choice, suggestion_questions, suggestion_state,
+    ToolResultView, goal_prescreen_state, module_shortlist, narrow_skills, retention_query,
+    select_tool_results, should_skip_goal, skill_shortlist, suggested_choice, suggestion_questions,
+    suggestion_state,
 };
 use crate::code::{MODULE_DOCS, pstack};
 use crate::history::{self, PoolJudgement};
@@ -1211,8 +1212,19 @@ async fn skill_case(decisions: &Decisions, case: SkillCase) -> Scored {
             example: None,
         })
         .collect();
-    let candidates =
-        skill_shortlist(&case.request, inventory, &BTreeSet::new()).unwrap_or_default();
+    let candidates = match skill_shortlist(&case.request, inventory, &BTreeSet::new()) {
+        Ok(skills) => narrow_skills(
+            decisions,
+            &case.request,
+            skills,
+            &DecisionContext::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     suggestion_case(decisions, &SKILLS, &case.request, &case.expect, &candidates).await
 }
 

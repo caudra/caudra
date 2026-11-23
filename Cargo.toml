@@ -112,6 +112,7 @@ members = [
   "caudra-h3",
   "caudra-highlight",
   "caudra-integrations",
+  "caudra-language",
   "caudra-link",
   "caudra-lua",
   "caudra-markdown",
@@ -204,6 +205,7 @@ caudra-grab = { path = "caudra-grab" }
 caudra-h3 = { path = "caudra-h3" }
 caudra-highlight = { path = "caudra-highlight" }
 caudra-integrations = { path = "caudra-integrations" }
+caudra-language = { path = "caudra-language" }
 caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
