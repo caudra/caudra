@@ -4,6 +4,7 @@ import type { ZodType } from "zod"
 
 import { structuredEventNotificationSchema } from "../acp/structured"
 import { GOAL_STATE_FEATURE, REVERT_AT_FEATURE } from "../acp/controls"
+import { shellBackgroundResultSchema, shellConflictSchema, shellControlRequestSchema } from "../acp/shell"
 import { taskOutputRequestSchema, taskOutputSchema } from "../acp/tasks"
 import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
@@ -44,6 +45,9 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/session-rename-result.json": renameResultSchema,
   "acp/session-rename.json": renameSchema,
   "acp/session-retry.json": retrySchema,
+  "acp/shell-background-result.json": shellBackgroundResultSchema,
+  "acp/shell-control-conflict.json": shellConflictSchema,
+  "acp/shell-control.json": shellControlRequestSchema,
   "acp/task-background.json": taskBackgroundSchema,
   "acp/task-background-cancelling.json": taskBackgroundResultSchema,
   "acp/task-background-moved.json": taskBackgroundResultSchema,

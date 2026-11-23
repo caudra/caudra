@@ -14,7 +14,9 @@ use tracing::{Instrument, debug, error, info_span, warn};
 use super::aside::ASIDE_TOOLS_SPENT;
 use super::change_recording;
 use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
-use crate::background::{JobScope, RunningShell, ShellJobMetadata, ShellLive, WaitNudge};
+use crate::background::{
+    JobScope, RunningShell, ShellJobMetadata, ShellLive, Unsettled, WaitNudge,
+};
 use crate::code::hosted::direct_call_refusal;
 use crate::decisions::output_pointers::{self, OmittedOutput};
 use crate::decisions::{
@@ -112,8 +114,12 @@ const SHELL_MODE_PLAN: &str = "plan";
 const SHELL_INVOCATION_LOST: &str = "shell execution was already consumed";
 const SHELL_BACKGROUND_FIELD: &str = "background";
 const SHELL_BACKGROUND_INVALID: &str = "background must be a boolean";
-const PROMOTION_NOTICE: &str = "This command was still running when it reached the {limit} foreground limit, so it moved to the background as task {task_id}. It was not restarted or stopped. It keeps running until it exits or reaches its timeoutSec deadline. Its terminal result arrives automatically, including after you end this turn. Continue independent work, or tell the user what is pending and return control. Do not re-run it, poll it, or sleep waiting for it.";
+const PROMOTION_NOTICE: &str = "This command was still running when it reached the {limit} foreground limit, so it moved to the background as task {task_id}.";
+const ASKED_PROMOTION_NOTICE: &str =
+    "The user moved this command to the background as task {task_id} while it was still running.";
+const PROMOTED_NOTICE: &str = "It was not restarted or stopped. It keeps running until it exits or reaches its timeoutSec deadline. Its terminal result arrives automatically, including after you end this turn. Continue independent work, or tell the user what is pending and return control. Do not re-run it, poll it, or sleep waiting for it.";
 const PROMOTED_ANNOTATION: &str = "moved to background after";
+const ASKED_ANNOTATION: &str = "moved to background";
 const SHELL_SLOT_WAIT: &str = "waiting for a shell slot";
 const LIMIT_PLACEHOLDER: &str = "{limit}";
 const TASK_ID_PLACEHOLDER: &str = "{task_id}";
@@ -1676,6 +1682,7 @@ async fn promote_at_limit(
         }
     };
     let live = tracked.live();
+    let mut promotion = tracked.offer_promotion();
     let reduce = invocation.partial_output_filter();
     let execution = tracked.context(&owned);
     let call_id = id.clone();
@@ -1722,57 +1729,64 @@ async fn promote_at_limit(
     let limit = Duration::from_secs(ctx.config.shell_foreground_limit_secs);
     let output_label = settlement.output_label.clone();
     let report = Arc::clone(&settlement.report);
-    let done = match running.wait(&ctx.cancel, limit).await {
-        Some(done) => done,
-        None => match scope
-            .adopt_shell(
-                metadata,
-                &ctx.subagent_history,
-                &ctx.cancel,
-                ctx.deadline,
-                wait_nudge(ctx, reduce.clone(), started),
-                running,
-                move |done| settlement.settle(done),
-            )
-            .await
-        {
-            Ok(card) => {
-                promote.cancel();
-                ctx.event_tx
-                    .try_send(AgentEvent::TaskAdmitted(card.clone()));
-                let notice = promotion_notice(limit, &card.task_id, &live, reduce.as_ref());
-                let mut receipt = finish_invocation(
-                    id,
-                    tool,
-                    &source,
-                    ToolExecResult::from(Ok(ToolOutput::Tasks(vec![card]))),
-                    started.elapsed(),
-                );
-                receipt.model_suffix = Some(notice);
-                receipt.annotation = Some(format!(
-                    "{PROMOTED_ANNOTATION} {}",
-                    humanize_duration(limit)
-                ));
-                return DispatchResult::ShellAdmission(receipt);
-            }
-            Err((reason, running)) => {
-                report
-                    .0
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take();
-                warn!(
-                    call_id = %id,
-                    %reason,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "shell stayed in the foreground: its job was refused"
-                );
-                match running {
-                    Some(mut running) => running.finish(&ctx.cancel).await,
-                    None => return refused(id, tool, &source, started, ctx, reason),
+    let done = match running.wait(&ctx.cancel, limit, promotion.asked()).await {
+        Ok(done) => done,
+        Err(unsettled) => {
+            let reached = matches!(unsettled, Unsettled::AtLimit).then_some(limit);
+            match scope
+                .adopt_shell(
+                    metadata,
+                    &ctx.subagent_history,
+                    &ctx.cancel,
+                    ctx.deadline,
+                    wait_nudge(ctx, reduce.clone(), started),
+                    running,
+                    move |done| settlement.settle(done),
+                )
+                .await
+            {
+                Ok(card) => {
+                    promote.cancel();
+                    promotion.settle(Ok(&card.task_id));
+                    ctx.event_tx
+                        .try_send(AgentEvent::TaskAdmitted(card.clone()));
+                    let notice = promotion_notice(reached, &card.task_id, &live, reduce.as_ref());
+                    let mut receipt = finish_invocation(
+                        id,
+                        tool,
+                        &source,
+                        ToolExecResult::from(Ok(ToolOutput::Tasks(vec![card]))),
+                        started.elapsed(),
+                    );
+                    receipt.model_suffix = Some(notice);
+                    receipt.annotation = Some(match reached {
+                        Some(limit) => {
+                            format!("{PROMOTED_ANNOTATION} {}", humanize_duration(limit))
+                        }
+                        None => ASKED_ANNOTATION.to_owned(),
+                    });
+                    return DispatchResult::ShellAdmission(receipt);
+                }
+                Err((reason, running)) => {
+                    promotion.settle(Err(&reason));
+                    report
+                        .0
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    warn!(
+                        call_id = %id,
+                        %reason,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "shell stayed in the foreground: its job was refused"
+                    );
+                    match running {
+                        Some(mut running) => running.finish(&ctx.cancel).await,
+                        None => return refused(id, tool, &source, started, ctx, reason),
+                    }
                 }
             }
-        },
+        }
     };
     if shows_eta {
         ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
@@ -1811,15 +1825,21 @@ fn wait_nudge(
     })
 }
 
+/// `reached` is the foreground limit the command reached, `None` when the user moved it first.
 fn promotion_notice(
-    limit: Duration,
+    reached: Option<Duration>,
     task_id: &str,
     live: &ShellLive,
     reduce: Option<&PartialOutputFilter>,
 ) -> String {
-    let notice = PROMOTION_NOTICE
-        .replace(LIMIT_PLACEHOLDER, &humanize_duration(limit))
-        .replace(TASK_ID_PLACEHOLDER, task_id);
+    let lead = match reached {
+        Some(limit) => PROMOTION_NOTICE.replace(LIMIT_PLACEHOLDER, &humanize_duration(limit)),
+        None => ASKED_PROMOTION_NOTICE.to_owned(),
+    };
+    let notice = format!(
+        "{} {PROMOTED_NOTICE}",
+        lead.replace(TASK_ID_PLACEHOLDER, task_id)
+    );
     let printed = output_so_far(&live.lines().unwrap_or_default(), |printed| match reduce {
         Some(reduce) => reduce(&printed),
         None => printed,
@@ -2509,7 +2529,7 @@ mod tests {
     use crate::agent::change_recording::fixture::{FakeChanges, Step, gaps};
     use crate::agent::history::History;
     use crate::agent::speculative::SpeculativeRuns;
-    use crate::background::BackgroundTasks;
+    use crate::background::{BackgroundTasks, ForegroundRefusal};
     use crate::cancel::CancelToken;
     use crate::decisions::{Decisions, Taint};
     use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
@@ -3985,7 +4005,7 @@ mod tests {
                 assert_eq!(record.call_id, SHELL_CALL);
                 assert_eq!(record.command, SHELL_COMMAND);
                 if stop {
-                    shells.cancel(&record.execution_id).unwrap();
+                    shells.stop_foreground(&record.execution_id).unwrap();
                 } else {
                     fixture
                         .results
@@ -4009,6 +4029,15 @@ mod tests {
                 }
             );
             assert!(snapshot.jobs.is_empty());
+            let settled = &snapshot.executions[0].record.execution_id;
+            assert_eq!(
+                shells.stop_foreground(settled),
+                Err(ForegroundRefusal::Settled)
+            );
+            assert_eq!(
+                shells.move_to_background(settled).await,
+                Err(ForegroundRefusal::Settled)
+            );
             fixture.tasks.shutdown().await.unwrap();
         });
     }
@@ -4277,6 +4306,90 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_moved_on_request_runs_on_in_the_background_once() {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            fixture.ctx.config.shell_max_concurrent = 1;
+            let shells = fixture.tasks.shells().clone();
+            let ask = async {
+                assert!(!fixture.started.recv_async().await.unwrap());
+                let id = shells.snapshot().executions[0].record.execution_id.clone();
+                let moved = shells.move_to_background(&id).await;
+                (id, moved)
+            };
+            let (done, (id, moved)) = future::zip(fixture.dispatch(), ask).await;
+            let ToolOutput::Tasks(cards) = &done.output else {
+                panic!("expected a promotion receipt: {}", done.output.as_text());
+            };
+            assert_eq!(moved, Ok(cards[0].task_id.clone()));
+            assert_eq!(done.annotation.as_deref(), Some(ASKED_ANNOTATION));
+            let notice = done.model_suffix.as_deref().unwrap();
+            let lead = ASKED_PROMOTION_NOTICE.replace(TASK_ID_PLACEHOLDER, &cards[0].task_id);
+            assert!(notice.starts_with(&lead), "{notice}");
+            assert!(notice.contains(PROMOTION_FORBIDS_RERUN), "{notice}");
+            assert_eq!(
+                shells.move_to_background(&id).await,
+                Err(ForegroundRefusal::InBackground)
+            );
+            assert_eq!(
+                shells.stop_foreground(&id),
+                Err(ForegroundRefusal::InBackground)
+            );
+            let next = shell_slots::slots()
+                .acquire(1, future::pending(), |_| {})
+                .await;
+            assert!(next.is_some());
+            fixture
+                .results
+                .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
+                .unwrap();
+            assert_eq!(fixture.settled(&cards[0]).await.state, SHELL_SUCCEEDED);
+            assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.tasks.list().len(), 1);
+            assert_eq!(
+                shells.move_to_background(&id).await,
+                Err(ForegroundRefusal::Settled)
+            );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_move_racing_completion_either_moves_or_finds_it_settled() {
+        smol::block_on(async {
+            let fixture = ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            let shells = fixture.tasks.shells().clone();
+            let race = async {
+                assert!(!fixture.started.recv_async().await.unwrap());
+                fixture
+                    .results
+                    .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
+                    .unwrap();
+                let id = shells.snapshot().executions[0].record.execution_id.clone();
+                shells.move_to_background(&id).await
+            };
+            let (done, moved) = future::zip(fixture.dispatch(), race).await;
+            match (moved, &done.output) {
+                (Ok(task_id), ToolOutput::Tasks(cards)) => {
+                    assert_eq!(task_id, cards[0].task_id);
+                    assert_eq!(fixture.settled(&cards[0]).await.state, SHELL_SUCCEEDED);
+                }
+                (Err(refusal), output) => {
+                    assert_eq!(refusal, ForegroundRefusal::Settled);
+                    assert!(!done.is_error, "{}", output.as_text());
+                    assert!(!matches!(output, ToolOutput::Tasks(_)));
+                }
+                (Ok(task_id), output) => {
+                    panic!("moved as {task_id} but answered {}", output.as_text())
+                }
+            }
+            assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 1);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn cancelling_a_promoted_shell_job_stops_its_command() {
         smol::block_on(async {
             let mut fixture =
@@ -4318,9 +4431,13 @@ mod tests {
             assert!(done.is_error);
             assert!(!matches!(done.output, ToolOutput::Tasks(_)));
             assert!(fixture.tasks.list().is_empty());
+            let shells = fixture.tasks.shells();
+            let snapshot = shells.snapshot();
+            let record = &snapshot.executions[0].record;
+            assert_eq!(record.state, ShellExecutionState::Cancelled);
             assert_eq!(
-                fixture.tasks.shells().snapshot().executions[0].record.state,
-                ShellExecutionState::Cancelled
+                shells.move_to_background(&record.execution_id).await,
+                Err(ForegroundRefusal::Settled)
             );
             fixture.tasks.shutdown().await.unwrap();
         });
@@ -4365,7 +4482,7 @@ mod tests {
         buffer.append(SnapshotLine::plain(SHELL_RESULT.into()));
         live.attach(&buffer);
         let reduce: PartialOutputFilter = Arc::new(|_: &str| FILTERED_TAIL.to_owned());
-        let notice = promotion_notice(Duration::ZERO, NAMED_SHELL_TASK, &live, Some(&reduce));
+        let notice = promotion_notice(Some(Duration::ZERO), NAMED_SHELL_TASK, &live, Some(&reduce));
         assert!(notice.contains(FILTERED_TAIL), "{notice}");
         assert!(!notice.contains(SHELL_RESULT), "{notice}");
     }

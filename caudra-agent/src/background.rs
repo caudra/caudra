@@ -181,10 +181,11 @@ mod wait_nudge;
 mod work;
 
 pub use caudra_storage::background::{QuestionJobMetadata, ShellJobMetadata};
-pub(crate) use jobs::RunningShell;
 pub use jobs::{JobScope, JobView, MAX_DEFERRED_QUESTIONS};
+pub(crate) use jobs::{RunningShell, Unsettled};
 pub use shells::{
-    ShellExecutions, ShellLive, ShellOutputView, ShellSnapshot, ShellView, job_subagent,
+    ForegroundRefusal, ShellExecutions, ShellLive, ShellOutputView, ShellSnapshot, ShellView,
+    job_subagent,
 };
 pub use snapshot::TaskSnapshot;
 pub use wait_nudge::WaitNudge;

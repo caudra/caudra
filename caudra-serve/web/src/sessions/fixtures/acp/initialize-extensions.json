@@ -31,6 +31,7 @@
     "task/background",
     "session/observe",
     "tokens/estimate",
-    "task/output"
+    "task/output",
+    "shell/control"
   ]
 }

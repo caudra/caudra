@@ -18,6 +18,7 @@ import {
   type RevertAnchor,
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { SHELL_CONTROL_FEATURE } from "@/acp/shell"
 import { TASK_OUTPUT_FEATURE } from "@/acp/tasks"
 import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
@@ -72,6 +73,10 @@ export interface ChatState {
   taskTranscript: AcpChannel["taskTranscript"]
   /** What a background shell printed so far, kept in its session's `taskOutputs` while it runs. */
   taskOutput: AcpChannel["taskOutput"]
+  /** Rejects with the server's error as sent, so `shellConflict` can read why a refusal changed nothing. */
+  stopShell: AcpChannel["stopShell"]
+  /** Answers the background task the command runs on. Rejects as `stopShell` does. */
+  backgroundShell: AcpChannel["backgroundShell"]
   btwAsk: AcpChannel["btwAsk"]
   btwCancel: AcpChannel["btwCancel"]
   sessionChanges: AcpChannel["sessionChanges"]
@@ -381,6 +386,16 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const output = await explained(through.taskOutput(sessionId, target))
         dispatch({ type: "TaskOutputRead", sessionId, output })
         return output
+      },
+      stopShell: async (sessionId, call) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, SHELL_CONTROL_FEATURE)) throw new Error(NEWER_SERVER)
+        return through.stopShell(sessionId, call)
+      },
+      backgroundShell: async (sessionId, call) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, SHELL_CONTROL_FEATURE)) throw new Error(NEWER_SERVER)
+        return through.backgroundShell(sessionId, call)
       },
       readyChannel: opened,
       composeChangeRequest: async (session, request, signal) => runtime.withChannel(selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd }), async through => {

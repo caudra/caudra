@@ -4,6 +4,7 @@
 //! started it, and a background shell by its job record.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +23,10 @@ use caudra_storage::{
 };
 use caudra_terminal_host::status::PaneShell;
 use event_listener::{Event, EventListener};
+use flume::{Receiver, Sender};
+use futures_lite::future;
 use serde_json::Value;
+use thiserror::Error;
 use tracing::warn;
 
 use super::jobs::JobScope;
@@ -44,6 +48,36 @@ const CANCELLED: &str = "cancelled";
 const OWNER_LEFT: &str = "the caller stopped waiting before the command settled";
 const SETTLED: &str = "the shell command has already settled";
 const UNKNOWN: &str = "unknown shell execution";
+const IN_BACKGROUND: &str = "the shell command already runs in the background";
+const UNMOVABLE: &str = "this shell command cannot move to the background";
+const STAYED: &str = "the shell command stayed in the foreground";
+
+/// Why a request to stop a foreground shell command, or to move it to the
+/// background, changed nothing.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ForegroundRefusal {
+    #[error("{UNKNOWN}")]
+    Unknown,
+    #[error("{SETTLED}")]
+    Settled,
+    #[error("{IN_BACKGROUND}")]
+    InBackground,
+    #[error("{UNMOVABLE}")]
+    Unmovable,
+    #[error("{STAYED}: {0}")]
+    Stayed(String),
+}
+
+/// Answers a request to move a command to the background.
+type MoveReply = Sender<Result<String, ForegroundRefusal>>;
+
+/// Whether, and how far, a running command was moved to the background.
+enum Moving {
+    Never,
+    Offered(Sender<MoveReply>),
+    Asked,
+    Moved,
+}
 
 /// Where an executor publishes one execution's live output.
 #[derive(Clone, Default)]
@@ -196,6 +230,7 @@ struct State {
 struct Active {
     view: ShellView,
     trigger: Option<CancelTrigger>,
+    moving: Moving,
 }
 
 /// Counts a write until its task ends, however it ends, so a drain never
@@ -279,15 +314,23 @@ impl ShellExecutions {
     /// Stops this execution and nothing else: its caller gets the ordinary
     /// cancelled result and carries on.
     pub fn cancel(&self, execution_id: &str) -> Result<(), String> {
+        self.stop(execution_id, false)
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// Stops this execution as [`Self::cancel`] does, while its caller still
+    /// waits on it.
+    pub fn stop_foreground(&self, execution_id: &str) -> Result<(), ForegroundRefusal> {
+        self.stop(execution_id, true)
+    }
+
+    fn stop(&self, execution_id: &str, foreground_only: bool) -> Result<(), ForegroundRefusal> {
         let trigger = {
             let mut state = self.lock();
-            let Some(active) = state.active.get_mut(execution_id) else {
-                let settled = state
-                    .settled
-                    .iter()
-                    .any(|view| view.record.execution_id == execution_id);
-                return Err(if settled { SETTLED } else { UNKNOWN }.into());
-            };
+            let active = Self::active(&mut state, execution_id)?;
+            if foreground_only && matches!(active.moving, Moving::Asked | Moving::Moved) {
+                return Err(ForegroundRefusal::InBackground);
+            }
             let trigger = active.trigger.take();
             active.view.record.state = ShellExecutionState::Cancelling;
             self.publish(&state);
@@ -295,6 +338,59 @@ impl ShellExecutions {
         };
         drop(trigger);
         Ok(())
+    }
+
+    /// Moves this execution, still running, out of the call that waits on
+    /// it into a background task, and answers that task's id once it has.
+    pub async fn move_to_background(
+        &self,
+        execution_id: &str,
+    ) -> Result<String, ForegroundRefusal> {
+        let answer = {
+            let mut state = self.lock();
+            let active = Self::active(&mut state, execution_id)?;
+            let (reply, answer) = flume::bounded(1);
+            match mem::replace(&mut active.moving, Moving::Asked) {
+                Moving::Offered(ask) => {
+                    if ask.send(reply).is_err() {
+                        active.moving = Moving::Never;
+                        return Err(ForegroundRefusal::Settled);
+                    }
+                }
+                Moving::Never => {
+                    active.moving = Moving::Never;
+                    return Err(ForegroundRefusal::Unmovable);
+                }
+                moving => {
+                    active.moving = moving;
+                    return Err(ForegroundRefusal::InBackground);
+                }
+            }
+            answer
+        };
+        answer
+            .recv_async()
+            .await
+            .unwrap_or(Err(ForegroundRefusal::Settled))
+    }
+
+    fn active<'state>(
+        state: &'state mut State,
+        execution_id: &str,
+    ) -> Result<&'state mut Active, ForegroundRefusal> {
+        let State {
+            active, settled, ..
+        } = state;
+        active.get_mut(execution_id).ok_or_else(|| {
+            if settled
+                .iter()
+                .any(|view| view.record.execution_id == execution_id)
+            {
+                ForegroundRefusal::Settled
+            } else {
+                ForegroundRefusal::Unknown
+            }
+        })
     }
 
     /// Reads what an earlier runtime kept of a settled execution, once.
@@ -399,6 +495,7 @@ impl ShellExecutions {
                         history_error: None,
                     },
                     trigger: Some(trigger),
+                    moving: Moving::Never,
                 },
             );
             self.publish(&state);
@@ -598,6 +695,21 @@ impl ShellExecution {
         self.live.clone()
     }
 
+    /// Lets [`ShellExecutions::move_to_background`] ask for this execution
+    /// to move, through the returned [`Promotion`].
+    pub(crate) fn offer_promotion(&self) -> Promotion {
+        let (ask, asks) = flume::bounded(1);
+        if let Some(active) = self.executions.lock().active.get_mut(&self.execution_id) {
+            active.moving = Moving::Offered(ask);
+        }
+        Promotion {
+            executions: self.executions.clone(),
+            execution_id: self.execution_id.clone(),
+            asks,
+            asked: None,
+        }
+    }
+
     pub(crate) fn finish(mut self, done: &ToolDoneEvent) {
         let state = if done.is_error && self.cancel.is_cancelled() {
             ShellExecutionState::Cancelled
@@ -676,6 +788,47 @@ impl Drop for ShellExecution {
                 ShellExecutionState::Interrupted,
                 Some(OWNER_LEFT.into()),
                 None,
+            );
+        }
+    }
+}
+
+/// The caller's side of an execution that may move to the background.
+/// It holds the request it brought until the move ends, so a command that
+/// settles meanwhile still answers how the move ended.
+pub(crate) struct Promotion {
+    executions: ShellExecutions,
+    execution_id: String,
+    asks: Receiver<MoveReply>,
+    asked: Option<MoveReply>,
+}
+
+impl Promotion {
+    /// Resolves once a request to move the execution to the background
+    /// arrives.
+    pub(crate) async fn asked(&mut self) {
+        match self.asks.recv_async().await {
+            Ok(reply) => self.asked = Some(reply),
+            Err(_) => future::pending().await,
+        }
+    }
+
+    /// Records how the move ended, `moved` naming the background task, and
+    /// answers a request for it, whether it arrived before or after the
+    /// move began.
+    pub(crate) fn settle(mut self, moved: Result<&str, &str>) {
+        if let Some(active) = self.executions.lock().active.get_mut(&self.execution_id) {
+            active.moving = if moved.is_ok() {
+                Moving::Moved
+            } else {
+                Moving::Never
+            };
+        }
+        if let Some(reply) = self.asked.take().or_else(|| self.asks.try_recv().ok()) {
+            let _ = reply.send(
+                moved
+                    .map(str::to_owned)
+                    .map_err(|reason| ForegroundRefusal::Stayed(reason.to_owned())),
             );
         }
     }
@@ -769,15 +922,15 @@ mod tests {
             ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState,
         },
     };
-    use futures_lite::future::poll_once;
+    use futures_lite::future::{poll_once, zip};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        CANCELLED, CLOSING, MILLIS_PER_SECOND, OWNER_LEFT, PaneShell, SETTLED, SHELL_INTERRUPTED,
-        ShellExecution, ShellExecutions, ShellOutputView, ShellSnapshot, ShellView, UNKNOWN,
-        UNRECORDED, fitted, history_output,
+        CANCELLED, CLOSING, ForegroundRefusal, MILLIS_PER_SECOND, OWNER_LEFT, PaneShell, SETTLED,
+        SHELL_INTERRUPTED, ShellExecution, ShellExecutions, ShellOutputView, ShellSnapshot,
+        ShellView, UNKNOWN, UNRECORDED, fitted, history_output,
     };
     use crate::{
         AgentMode, SharedBuf, SnapshotLine, StoredSession, TaskCard, ToolDoneEvent, ToolOutput,
@@ -793,6 +946,7 @@ mod tests {
     const ETA: &str = "~40s";
     const INVOCATION: &str = "observed-shell-job";
     const MISSING: &str = "no-such-execution";
+    const REFUSED: &str = "background work is stopped";
     const RUNNING_ID: &str = "left-running";
     const FINISHED_ID: &str = "finished-earlier";
     const TASK: &str = "tracked-shell-owner";
@@ -1046,6 +1200,72 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(kept, serde_json::to_value(&output).unwrap());
+        });
+    }
+
+    enum MoveEnd {
+        Moved,
+        Stayed,
+        Settled,
+    }
+
+    #[test_case(MoveEnd::Moved, Ok(JOB.into()); "moved")]
+    #[test_case(MoveEnd::Stayed, Err(ForegroundRefusal::Stayed(REFUSED.into())); "stayed")]
+    #[test_case(MoveEnd::Settled, Err(ForegroundRefusal::Settled); "settled_first")]
+    fn a_move_request_is_answered_by_how_the_move_ends(
+        end: MoveEnd,
+        expected: Result<String, ForegroundRefusal>,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let execution = fixture.track().await.unwrap();
+            let shells = fixture.shells();
+            let id = shells.snapshot().executions[0].record.execution_id.clone();
+            assert_eq!(
+                shells.move_to_background(&id).await,
+                Err(ForegroundRefusal::Unmovable)
+            );
+            let mut promotion = execution.offer_promotion();
+            let ending = async {
+                promotion.asked().await;
+                assert_eq!(
+                    shells.move_to_background(&id).await,
+                    Err(ForegroundRefusal::InBackground)
+                );
+                assert_eq!(
+                    shells.stop_foreground(&id),
+                    Err(ForegroundRefusal::InBackground)
+                );
+                match end {
+                    MoveEnd::Moved => promotion.settle(Ok(JOB)),
+                    MoveEnd::Stayed => promotion.settle(Err(REFUSED)),
+                    MoveEnd::Settled => {
+                        execution.finish(&done(shell_output(OUTPUT.into(), false), false));
+                        return None;
+                    }
+                }
+                Some(execution)
+            };
+            let (answer, running) = zip(shells.move_to_background(&id), ending).await;
+            assert_eq!(answer, expected);
+            if let Some(execution) = running {
+                let again = if answer.is_ok() {
+                    ForegroundRefusal::InBackground
+                } else {
+                    ForegroundRefusal::Unmovable
+                };
+                assert_eq!(shells.move_to_background(&id).await, Err(again));
+                execution.finish(&done(shell_output(OUTPUT.into(), false), false));
+            }
+            assert_eq!(
+                shells.move_to_background(&id).await,
+                Err(ForegroundRefusal::Settled)
+            );
+            assert_eq!(
+                shells.move_to_background(MISSING).await,
+                Err(ForegroundRefusal::Unknown)
+            );
+            fixture.tasks.shutdown().await.unwrap();
         });
     }
 

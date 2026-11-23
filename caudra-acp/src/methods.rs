@@ -23,6 +23,7 @@ use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::notices::NOTICES_FEATURE;
 use crate::observe::OBSERVE_FEATURE;
 use crate::session::SessionState;
+use crate::shell_control::SHELL_CONTROL_FEATURE;
 use crate::task_output::TASK_OUTPUT_FEATURE;
 use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
@@ -80,7 +81,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 30] = [
+pub(crate) const FEATURES: [&str; 31] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -111,6 +112,7 @@ pub(crate) const FEATURES: [&str; 30] = [
     OBSERVE_FEATURE,
     TOKENS_ESTIMATE_FEATURE,
     TASK_OUTPUT_FEATURE,
+    SHELL_CONTROL_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
@@ -216,6 +218,7 @@ fn session_features(
                 | "task/transcript/tail"
                 | TASK_BACKGROUND_FEATURE
                 | TASK_OUTPUT_FEATURE
+                | SHELL_CONTROL_FEATURE
                     if state.owner.background().is_none() =>
                 {
                     return false;

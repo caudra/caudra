@@ -70,7 +70,7 @@ use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
     agent_open, btw, changes, compose, controls, estimate, implement, locked, mcp_resources,
-    observe, rename, rewind, task_output, task_queue, tasks,
+    observe, rename, rewind, shell_control, task_output, task_queue, tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -443,6 +443,8 @@ impl Server {
             TASK_KILL => self.kill_task(caller, &raw),
             TASK_BACKGROUND => self.background_task(caller, &raw),
             task_output::TASK_OUTPUT => self.task_output(caller, &raw),
+            shell_control::SHELL_STOP => self.shell_stop(caller, &raw),
+            shell_control::SHELL_BACKGROUND => self.shell_background(caller, &raw),
             controls::WORKFLOW_CONTROL
             | controls::AUTOMATION_CONTROL
             | controls::GOAL_CONTROL
