@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::mpsc::{Receiver, channel};
 #[cfg(unix)]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 #[cfg(unix)]
 use std::thread::JoinHandle;
@@ -41,6 +41,8 @@ use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
+#[cfg(unix)]
+use caudra_terminal_holder::Writer as HolderWriter;
 use caudra_terminal_host::host_pane_variables;
 use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -70,6 +72,8 @@ use crate::roots::Roots;
 
 mod acks;
 mod boundary;
+#[cfg(unix)]
+mod held;
 mod open;
 mod screen;
 
@@ -77,6 +81,10 @@ use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
+#[cfg(unix)]
+pub use held::TerminalHolders;
+#[cfg(unix)]
+use held::{Held, Holding};
 use open::{Opens, QUEUED_ASKS, Scanner};
 pub(crate) use open::{TERMINALS_OFF, open_clicked};
 use screen::{Pixels, Poll, Screen, Syncing};
@@ -145,6 +153,20 @@ const COLORTERM_VALUE: &str = "truecolor";
 /// Tells Caudra's TUI it runs in a page, which draws iTerm2 inline images.
 const WEB_TERMINAL_VARIABLE: &str = "CAUDRA_WEB_TERMINAL";
 const WEB_TERMINAL_ON: &str = "1";
+/// What systemd tells the processes of the service the server runs in,
+/// which a terminal's programs are not.
+const SERVICE_VARIABLES: [&str; 10] = [
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
 #[cfg(unix)]
 const SHELL_VARIABLE: &str = "SHELL";
 #[cfg(unix)]
@@ -335,6 +357,12 @@ impl RingBuffer {
         self.end_offset
     }
 
+    /// Empties the ring, whose output goes on from `offset`.
+    fn restart_at(&mut self, offset: u64) {
+        self.bytes.clear();
+        self.end_offset = offset;
+    }
+
     /// Appends `len` bytes from `cursor` to `into`. The caller keeps them
     /// within the ring.
     fn copy(&self, cursor: u64, len: usize, into: &mut Vec<u8>) {
@@ -424,8 +452,8 @@ struct Shared {
     changes: watch::Sender<()>,
     /// Sync sockets: the screen changed, and whether the terminal exited.
     screen_changes: watch::Sender<bool>,
-    /// The pseudo terminal a redraw resizes, while the terminal holds it.
-    master: Weak<Master>,
+    /// What a redraw resizes, while the terminal holds it.
+    backend: OnceLock<Weak<Backend>>,
     redrawn: Mutex<Option<Instant>>,
     /// Told as the terminal exits.
     node: NodeChanges,
@@ -450,7 +478,7 @@ impl Shared {
             }),
             changes: watch::Sender::new(()),
             screen_changes: watch::Sender::new(false),
-            master: Weak::new(),
+            backend: OnceLock::new(),
             redrawn: Mutex::new(None),
             node: NodeChanges::default(),
         }
@@ -458,6 +486,12 @@ impl Shared {
 
     fn output(&self) -> MutexGuard<'_, Output> {
         lock(&self.output)
+    }
+
+    fn attach(&self, backend: &Arc<Backend>) {
+        if self.backend.set(Arc::downgrade(backend)).is_err() {
+            tracing::debug!("a terminal's output was attached to a backend twice");
+        }
     }
 
     fn screen(&self) -> MutexGuard<'_, Drawing> {
@@ -614,20 +648,56 @@ impl Shared {
     }
 
     /// Resizes the pseudo terminal to `size` of the screen's, under the
-    /// master's lock as [`Terminal::resize`] does, so a page's resize
+    /// backend's lock as [`Terminal::resize`] does, so a page's resize
     /// meanwhile is never undone.
     fn resize_master(&self, size: impl FnOnce(PtySize) -> PtySize) -> bool {
-        let Some(master) = self.master.upgrade() else {
+        let Some(backend) = self.backend.get().and_then(Weak::upgrade) else {
             return false;
         };
-        let master = lock(&master);
-        let Some(master) = master.as_ref() else {
+        let mut resizing = backend.resizing();
+        if !resizing.attached() {
             return false;
-        };
-        master
+        }
+        resizing
             .resize(size(self.screen().size))
             .inspect_err(|error| tracing::debug!(%error, "a terminal could not redraw"))
             .is_ok()
+    }
+
+    /// Adds output that starts at `offset` of all the terminal wrote,
+    /// leaving out what the ring has, and keeping it from `offset` on when
+    /// output before it is missing.
+    fn push_at(&self, offset: u64, output: &[u8]) {
+        let end = self.end_offset();
+        if offset > end {
+            self.restart_at(offset);
+        }
+        let had = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
+        if had < output.len() {
+            self.push(&output[had..]);
+        }
+    }
+
+    /// Forgets the output and the screen, keeping output from `offset` on.
+    fn restart_at(&self, offset: u64) {
+        {
+            let mut output = self.output();
+            output.ring.restart_at(offset);
+            output.boundaries = Boundaries::starting_at(offset);
+        }
+        let mut drawing = self.screen();
+        let Drawing {
+            drawn,
+            size,
+            pixels,
+            ..
+        } = &mut *drawing;
+        if let Some(drawn) = drawn {
+            *drawn = Drawn {
+                screen: Screen::new(size.rows, size.cols, pixels.clone()),
+                at: offset,
+            };
+        }
     }
 
     fn read(&self, cursor: u64, limit: u64) -> Reading {
@@ -714,9 +784,7 @@ pub(crate) struct Terminal {
     cwd: PathBuf,
     command: Option<String>,
     shared: Arc<Shared>,
-    /// Taken on Windows once the shell exited, which closes the pseudo
-    /// console so the reader gets what is left.
-    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    backend: Arc<Backend>,
     /// Taken as the terminal closes, so the thread that writes its input
     /// hears of no more.
     input: Mutex<Option<mpsc::Sender<Input>>>,
@@ -727,13 +795,72 @@ pub(crate) struct Terminal {
     /// The requests to open a file read from its output, taken by the task
     /// that resolves them.
     asks: Mutex<Option<mpsc::Receiver<OpenFile>>>,
+    closed: AtomicBool,
+}
+
+/// Where a terminal's pseudo terminal lives.
+enum Backend {
+    /// In this server, which started the shell.
+    Pty(Pty),
+    /// In a holder process, which outlives this server.
+    #[cfg(unix)]
+    Held(Held),
+}
+
+/// A pseudo terminal this server opened, and what runs on it.
+struct Pty {
+    /// Taken on Windows once the shell exited, which closes the pseudo
+    /// console so the reader gets what is left.
+    master: Master,
     process: Process,
     /// Taken as the terminal closes, which ends the threads that read its
     /// output and write its input: a process that left the terminal's
     /// session may hold it open, and never read.
     #[cfg(unix)]
     workers: Mutex<Option<Workers>>,
-    closed: AtomicBool,
+}
+
+/// A terminal's backend locked while its size changes, so a page's resize
+/// and a redraw never undo each other.
+enum Resizing<'a> {
+    Pty(MutexGuard<'a, Option<Box<dyn MasterPty + Send>>>),
+    #[cfg(unix)]
+    Held(MutexGuard<'a, Option<HolderWriter>>),
+}
+
+impl Backend {
+    fn resizing(&self) -> Resizing<'_> {
+        match self {
+            Self::Pty(pty) => Resizing::Pty(lock(&pty.master)),
+            #[cfg(unix)]
+            Self::Held(held) => Resizing::Held(held.writer()),
+        }
+    }
+}
+
+impl Resizing<'_> {
+    /// Whether the terminal still has a size to set.
+    fn attached(&self) -> bool {
+        match self {
+            Self::Pty(master) => master.is_some(),
+            #[cfg(unix)]
+            Self::Held(writer) => writer.is_some(),
+        }
+    }
+
+    fn resize(&mut self, size: PtySize) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Pty(master) => match master.as_ref() {
+                Some(master) => Ok(master.resize(size)?),
+                None => Ok(()),
+            },
+            #[cfg(unix)]
+            Self::Held(writer) => match writer.as_mut() {
+                Some(writer) => Ok(writer.resize(held::holder_size(size))?),
+                None => Ok(()),
+            },
+        }
+    }
 }
 
 impl Terminal {
@@ -762,17 +889,14 @@ impl Terminal {
             pair.master.take_writer().map_err(TerminalRefusal::start)?,
         );
         program.cwd(&cwd);
-        let token = random_token().map_err(TerminalRefusal::start)?;
-        for_a_page(&mut program, &token)?;
+        let token = for_a_page(&mut program)?;
         let shell = pair
             .slave
             .spawn_command(program)
             .map_err(TerminalRefusal::start)?;
         drop(pair.slave);
-        let master = Arc::new(Mutex::new(Some(pair.master)));
         let (asks, asked) = mpsc::channel(QUEUED_ASKS);
         let mut shared = Shared {
-            master: Arc::downgrade(&master),
             node,
             ..Shared::new()
         };
@@ -787,19 +911,23 @@ impl Terminal {
         let process = Process::of(shell.as_ref(), &shared);
         #[cfg(unix)]
         let process = Process::of(shell, reaper);
+        let backend = Arc::new(Backend::Pty(Pty {
+            master: Mutex::new(Some(pair.master)),
+            process,
+            #[cfg(unix)]
+            workers: Mutex::default(),
+        }));
+        shared.attach(&backend);
         let terminal = Self {
             id,
             cwd,
             command,
-            process,
             shared: Arc::clone(&shared),
-            master,
+            backend: Arc::clone(&backend),
             input: Mutex::new(Some(input)),
             sources: InputSources::default(),
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
-            #[cfg(unix)]
-            workers: Mutex::default(),
             closed: AtomicBool::new(false),
         };
         #[cfg(unix)]
@@ -810,10 +938,12 @@ impl Terminal {
             let input = spawn(INPUT_THREAD, left_running, move || {
                 write_input(&writer.master, || writer.ready(), inputs);
             })?;
-            *lock(&terminal.workers) = Some(Workers {
-                cancel,
-                threads: [output, input],
-            });
+            if let Some(pty) = terminal.pty() {
+                *lock(&pty.workers) = Some(Workers {
+                    cancel,
+                    threads: [output, input],
+                });
+            }
         }
         #[cfg(windows)]
         {
@@ -824,8 +954,10 @@ impl Terminal {
                 write_input(writer, || Ok(true), inputs)
             })?;
             let mut shell = shell;
-            let console = Arc::clone(&terminal.master);
-            spawn(WAIT_THREAD, move || close_console(shell.wait(), &console))?;
+            spawn(WAIT_THREAD, move || {
+                let Backend::Pty(pty) = &*backend;
+                close_console(shell.wait(), &pty.master);
+            })?;
         }
         tracing::info!(
             terminal = id.0,
@@ -854,10 +986,10 @@ impl Terminal {
         if !(valid.contains(&size.cols) && valid.contains(&size.rows) && size.pixels.valid()) {
             return Err(TerminalRefusal::BadSize);
         }
-        let master = lock(&self.master);
-        let Some(master) = master.as_ref() else {
+        let mut resizing = self.backend.resizing();
+        if !resizing.attached() {
             return Ok(());
-        };
+        }
         let pty_size = PtySize {
             rows: size.rows,
             cols: size.cols,
@@ -865,20 +997,42 @@ impl Terminal {
             pixel_height: size.pixels.pixel_height.round() as u16,
         };
         let (previous, previous_pixels) = self.shared.resize(pty_size, size.pixels.clone());
-        master.resize(pty_size).map_err(|error| {
+        resizing.resize(pty_size).map_err(|error| {
             self.shared.resize(previous, previous_pixels);
-            TerminalRefusal::Resize(error.into())
+            TerminalRefusal::Resize(error)
         })
+    }
+
+    fn pty(&self) -> Option<&Pty> {
+        match &*self.backend {
+            Backend::Pty(pty) => Some(pty),
+            #[cfg(unix)]
+            Backend::Held(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn held(&self) -> Option<&Held> {
+        match &*self.backend {
+            Backend::Held(held) => Some(held),
+            Backend::Pty(_) => None,
+        }
     }
 }
 
 impl Drop for Terminal {
     /// Kills what the terminal still runs when it goes without a close, as
-    /// when the server unwinds from a panic.
+    /// when the server unwinds from a panic. A holder's terminal runs on.
     fn drop(&mut self) {
-        if !*self.closed.get_mut() {
-            close_all(&[&*self]);
+        if *self.closed.get_mut() {
+            return;
         }
+        #[cfg(unix)]
+        if self.held().is_some() {
+            held::detach_all(&[&*self]);
+            return;
+        }
+        close_all(&[&*self]);
     }
 }
 
@@ -991,6 +1145,13 @@ impl Drop for Running {
 
 #[cfg(unix)]
 impl Worker {
+    /// Waits until the thread ended or `deadline` passed.
+    fn wait_by(&self, deadline: Instant) {
+        let _ = self
+            .ended
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+
     /// Joins the thread once it ends, or leaves it running once `deadline`
     /// passed and says so. Says whether it ended.
     fn join_by(self, deadline: Instant) -> bool {
@@ -1064,12 +1225,13 @@ fn caudra_resuming(caudra: &FsPath, session: SessionId) -> CommandBuilder {
     program
 }
 
-/// Sets the terminal type a page draws, the `token` its programs ask the
-/// page to open files with, and the namespace the server resolved, so a
-/// Caudra started there uses the server's directories, and drops what tells
-/// a program it runs in the terminal the server was started from, which a
-/// page is not.
-fn for_a_page(program: &mut CommandBuilder, token: &str) -> Result<(), TerminalRefusal> {
+/// Sets the terminal type a page draws, a fresh token its programs ask the
+/// page to open files with, which it answers, and the namespace the server
+/// resolved, so a Caudra started there uses the server's directories, and
+/// drops what tells a program it runs in the terminal the server was started
+/// from, or in the server's systemd service, which a page is not.
+fn for_a_page(program: &mut CommandBuilder) -> Result<String, TerminalRefusal> {
+    let token = random_token().map_err(TerminalRefusal::start)?;
     let environment: Vec<(OsString, OsString)> = env::vars_os()
         .map(|(name, _)| name)
         .chain(program.iter_full_env_as_str().map(|(name, _)| name.into()))
@@ -1081,15 +1243,18 @@ fn for_a_page(program: &mut CommandBuilder, token: &str) -> Result<(), TerminalR
     for variable in host_pane_variables(&environment) {
         program.env_remove(variable);
     }
+    for variable in SERVICE_VARIABLES {
+        program.env_remove(variable);
+    }
     program.env(TERM_VARIABLE, TERM_VALUE);
     program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
     program.env(WEB_TERMINAL_VARIABLE, WEB_TERMINAL_ON);
-    program.env(TOKEN_VARIABLE, token);
+    program.env(TOKEN_VARIABLE, &token);
     program.env(
         NAMESPACE_ENV,
         active_app_dir_name().map_err(TerminalRefusal::start)?,
     );
-    Ok(())
+    Ok(token)
 }
 
 /// Copies the terminal's output into its ring until every process that
@@ -1938,9 +2103,14 @@ impl Processes for Process {
 /// how many it left running.
 fn close_all(terminals: &[&Terminal]) -> usize {
     let started = Instant::now();
+    #[cfg(unix)]
+    let (held, holders_told) = held::close_held(terminals);
+    #[cfg(windows)]
+    let held = 0;
     let processes: Vec<&dyn Processes> = terminals
         .iter()
-        .map(|terminal| &terminal.process as &dyn Processes)
+        .filter_map(|terminal| terminal.pty())
+        .map(|pty| &pty.process as &dyn Processes)
         .collect();
     let Stopped { killed, survived } = stop(&processes);
     #[cfg(unix)]
@@ -1951,7 +2121,11 @@ fn close_all(terminals: &[&Terminal]) -> usize {
             terminal.closed.store(true, Ordering::Relaxed);
             drop(lock(&terminal.input).take());
             #[cfg(unix)]
-            if let Some(workers) = lock(&terminal.workers).take() {
+            if let Some(held) = terminal.held() {
+                return held.end(Some(holders_told));
+            }
+            #[cfg(unix)]
+            if let Some(workers) = terminal.pty().and_then(|pty| lock(&pty.workers).take()) {
                 return workers.end(deadline);
             }
             0
@@ -1962,6 +2136,7 @@ fn close_all(terminals: &[&Terminal]) -> usize {
     }
     tracing::info!(
         terminals = terminals.len(),
+        held,
         killed,
         survived,
         left_running,
@@ -1991,6 +2166,10 @@ pub(crate) struct Terminals {
     reaper: Reaper,
     #[cfg(unix)]
     left_running: &'static AtomicUsize,
+    /// The holder processes terminals start in, when the server keeps its
+    /// terminals across its restarts.
+    #[cfg(unix)]
+    holding: Option<Holding>,
     /// Runs once a start took what it needs, before it holds a place.
     #[cfg(test)]
     reserving: Option<Box<dyn Fn() + Send + Sync>>,
@@ -2012,6 +2191,8 @@ impl Default for Terminals {
             reaper: Reaper::default(),
             #[cfg(unix)]
             left_running: &LEFT_RUNNING,
+            #[cfg(unix)]
+            holding: None,
             #[cfg(test)]
             reserving: None,
             #[cfg(test)]
@@ -2087,8 +2268,87 @@ impl Terminals {
         }
     }
 
+    /// Starts terminals in holder processes in `holders`, which outlive the
+    /// server, once [`Self::adopt`] took those a server before left there.
+    #[cfg(unix)]
+    pub(crate) fn holding(self, holders: TerminalHolders) -> Self {
+        Self {
+            holding: Holding::new(holders),
+            ..self
+        }
+    }
+
+    /// Attaches to every holder a server before left running, each terminal
+    /// under the id it had, and starts the ids of new ones past every id
+    /// used before.
+    #[cfg(unix)]
+    pub(crate) fn adopt(&self) {
+        let Some(holding) = &self.holding else {
+            return;
+        };
+        let started = Instant::now();
+        let adoption = holding.adopt(self.changes.clone(), self.left_running);
+        self.last_id.fetch_max(adoption.last_id, Ordering::Relaxed);
+        let adopted = adoption.terminals.len();
+        {
+            let mut open = self.open();
+            for terminal in adoption.terminals {
+                open.places.insert(
+                    terminal.id,
+                    Place {
+                        working: Working::new(&terminal.cwd),
+                        terminal: Some(Arc::new(terminal)),
+                    },
+                );
+            }
+        }
+        if adopted > 0 {
+            self.changes.terminals();
+        }
+        tracing::info!(
+            dir = %holding.dir().display(),
+            found = adoption.found,
+            adopted,
+            removed = adoption.removed,
+            refused = adoption.refused,
+            stale_logs = adoption.stale_logs,
+            last_id = adoption.last_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            "adopted held terminals"
+        );
+    }
+
     fn open(&self) -> MutexGuard<'_, Open> {
         lock(&self.open)
+    }
+
+    /// Takes out the terminals whose holder another server attached to,
+    /// for the caller to drop once it let go of the lock.
+    fn take_replaced(open: &mut Open) -> Vec<Arc<Terminal>> {
+        #[cfg(unix)]
+        {
+            let replaced: Vec<TerminalId> = open
+                .places
+                .iter()
+                .filter(|(_, place)| {
+                    place
+                        .terminal
+                        .as_ref()
+                        .and_then(|terminal| terminal.held())
+                        .is_some_and(Held::replaced)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            replaced
+                .iter()
+                .filter_map(|id| open.places.remove(id)?.terminal)
+                .collect()
+        }
+        #[cfg(windows)]
+        {
+            let _ = open;
+            Vec::new()
+        }
     }
 
     /// Has no terminal start inside the worktree at `root` until the claim
@@ -2164,6 +2424,25 @@ impl Terminals {
         if !cwd.is_dir() {
             return reservation.settle(Err(TerminalRefusal::NoDirectory(cwd)));
         }
+        #[cfg(unix)]
+        if let Some(holding) = &self.holding {
+            match holding.start(
+                self.caudra.as_deref(),
+                reservation.id,
+                &cwd,
+                command.clone(),
+                program.clone(),
+                self.changes.clone(),
+                self.left_running,
+            ) {
+                Ok(terminal) => return reservation.settle(Ok(terminal)),
+                Err(error) => tracing::warn!(
+                    terminal = reservation.id.0,
+                    %error,
+                    "no holder started the terminal, so it runs in the server and ends with it"
+                ),
+            }
+        }
         let started = Terminal::start(
             reservation.id,
             cwd,
@@ -2226,11 +2505,18 @@ impl Terminals {
         if let Some(claimed) = open.claims.iter().find(|claimed| claimed.holds(&working)) {
             return Err(TerminalRefusal::BeingRemoved(claimed.roots[0].clone()));
         }
+        let replaced = Self::take_replaced(&mut open);
         if open.places.len() >= MAX_TERMINALS {
+            drop(open);
+            drop(replaced);
             tracing::warn!(max = MAX_TERMINALS, "refused a terminal beyond the limit");
             return Err(TerminalRefusal::TooMany);
         }
         let id = TerminalId(self.last_id.fetch_add(1, Ordering::Relaxed) + 1);
+        #[cfg(unix)]
+        if let Some(holding) = &self.holding {
+            holding.remember(id);
+        }
         open.places.insert(
             id,
             Place {
@@ -2238,6 +2524,8 @@ impl Terminals {
                 terminal: None,
             },
         );
+        drop(open);
+        drop(replaced);
         Ok(Reservation {
             terminals: self,
             id,
@@ -2245,12 +2533,17 @@ impl Terminals {
     }
 
     fn get(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRefusal> {
-        let terminal = self
-            .open()
-            .places
-            .get(&id)
-            .and_then(|place| place.terminal.clone())
-            .ok_or(TerminalRefusal::Unknown(id))?;
+        let (terminal, replaced) = {
+            let mut open = self.open();
+            let replaced = Self::take_replaced(&mut open);
+            let terminal = open
+                .places
+                .get(&id)
+                .and_then(|place| place.terminal.clone());
+            (terminal, replaced)
+        };
+        drop(replaced);
+        let terminal = terminal.ok_or(TerminalRefusal::Unknown(id))?;
         if self
             .roots
             .as_ref()
@@ -2262,17 +2555,22 @@ impl Terminals {
     }
 
     pub(crate) fn list(&self) -> Vec<TerminalInfo> {
-        let mut listed: Vec<TerminalInfo> = self
-            .open()
-            .places
-            .values()
-            .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
-            .filter(|info| {
-                self.roots
-                    .as_ref()
-                    .is_none_or(|roots| roots.holds(&info.cwd))
-            })
-            .collect();
+        let (mut listed, replaced): (Vec<TerminalInfo>, _) = {
+            let mut open = self.open();
+            let replaced = Self::take_replaced(&mut open);
+            let listed = open
+                .places
+                .values()
+                .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
+                .filter(|info| {
+                    self.roots
+                        .as_ref()
+                        .is_none_or(|roots| roots.holds(&info.cwd))
+                })
+                .collect();
+            (listed, replaced)
+        };
+        drop(replaced);
         listed.sort_by_key(|info| info.id.0);
         listed
     }
@@ -2333,7 +2631,8 @@ impl Terminals {
 
     /// Closes every terminal, as the server stops, and starts none from
     /// then on, then ends the reaper once it reaped what it holds. One still
-    /// starting is closed as its start ends.
+    /// starting is closed as its start ends. Terminals in holders run on for
+    /// the next server to adopt.
     pub(crate) fn close_every(&self) {
         let closing: Vec<Arc<Terminal>> = {
             let mut open = self.open();
@@ -2342,6 +2641,11 @@ impl Terminals {
                 .drain()
                 .filter_map(|(_, place)| place.terminal)
                 .collect()
+        };
+        #[cfg(unix)]
+        let closing = match &self.holding {
+            Some(holding) => holding.leave_running(closing),
+            None => closing,
         };
         if !closing.is_empty() {
             self.changes.terminals();
@@ -2408,13 +2712,23 @@ pub(crate) async fn open(
 ) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
     let info = spawn_blocking(move || terminals.start(request)).await??;
-    if let Ok(terminal) = state.terminals.get(info.id)
-        && let Some(asks) = lock(&terminal.asks).take()
-    {
-        let terminal = Arc::downgrade(&terminal);
-        task::spawn(open::serve(Arc::clone(&state), terminal, asks));
+    if let Ok(terminal) = state.terminals.get(info.id) {
+        serve_asks(&state, &terminal);
     }
     Ok((StatusCode::CREATED, Json(info)))
+}
+
+/// Resolves the requests to open a file that `terminal`'s programs print,
+/// from when it started, or for one a server before started, from its
+/// first socket on.
+fn serve_asks(state: &Arc<NodeState>, terminal: &Arc<Terminal>) {
+    if let Some(asks) = lock(&terminal.asks).take() {
+        task::spawn(open::serve(
+            Arc::clone(state),
+            Arc::downgrade(terminal),
+            asks,
+        ));
+    }
 }
 
 pub(crate) async fn list(State(state): State<Arc<NodeState>>) -> Json<Vec<TerminalInfo>> {
@@ -2470,6 +2784,7 @@ pub(crate) async fn connect(
     let Some(slot) = state.sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
+    serve_asks(&state, &terminal);
     let limits = state.sockets.limits();
     let policy = if let Some(policy) = &state.policy {
         let Some(admitted) = request.extensions().get::<PolicyAdmission>().cloned() else {
@@ -4785,10 +5100,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_hides_the_terminal_the_server_runs_in() {
+    fn terminal_hides_the_terminal_and_the_service_the_server_runs_in() {
         let dir = TempDir::new().unwrap();
         let mut program = program(Some(PRINTS_ITS_ENVIRONMENT));
-        for variable in PANE_ENVIRONMENT.iter().chain(HOST_SET_VARIABLES) {
+        for variable in PANE_ENVIRONMENT
+            .iter()
+            .chain(HOST_SET_VARIABLES)
+            .chain(&SERVICE_VARIABLES)
+        {
             program.env(variable, HOST_VALUE);
         }
         let terminal = start_in(dir.path(), program);
@@ -5381,7 +5700,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let terminal = start_in(dir.path(), program(Some(WAITS_FOR_INPUT)));
         drop(lock(&terminal.input).take());
-        lock(&terminal.workers)
+        lock(&terminal.pty().unwrap().workers)
             .take()
             .unwrap()
             .end(Instant::now() + JOIN_GRACE);
@@ -5396,7 +5715,7 @@ mod tests {
         };
         let pair = native_pty_system().openpty(START_SIZE).unwrap();
         let (cancel, _reader, _writer) = watched(&*pair.master).unwrap();
-        *lock(&terminal.workers) = Some(Workers {
+        *lock(&terminal.pty().unwrap().workers) = Some(Workers {
             cancel,
             threads: [blocked(), blocked()],
         });

@@ -15,11 +15,15 @@ mod setup;
 mod startup;
 mod update;
 
+#[cfg(unix)]
+use std::env;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use caudra_config::FeatureFlags;
+#[cfg(unix)]
+use caudra_terminal_holder::{HOLD_COMMAND, ZYGOTE_COMMAND, hold_main, zygote_main};
 use clap::error::ErrorKind;
 use mimalloc::MiMalloc;
 
@@ -46,10 +50,29 @@ const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    if let Some(code) = terminal_holder_command() {
+        return code;
+    }
     let code = run();
     #[cfg(unix)]
     let code = exit::skip_handlers(code);
     code
+}
+
+/// Runs a terminal holder or zygote before anything else starts a thread:
+/// both fork, and every holder is a fork of the zygote.
+#[cfg(unix)]
+fn terminal_holder_command() -> Option<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next()?;
+    if command == HOLD_COMMAND {
+        Some(hold_main(args))
+    } else if command == ZYGOTE_COMMAND {
+        Some(zygote_main())
+    } else {
+        None
+    }
 }
 
 /// Every exit runs through this return so command guards drop normally; a

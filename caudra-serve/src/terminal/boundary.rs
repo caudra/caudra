@@ -236,21 +236,27 @@ pub(super) struct Boundaries {
 
 impl Default for Boundaries {
     fn default() -> Self {
+        Self::starting_at(0)
+    }
+}
+
+impl Boundaries {
+    /// Output kept from `offset` on, which starts outside any sequence with
+    /// the modes a reset xterm has, as a holder cuts the output it keeps.
+    pub(super) fn starting_at(offset: u64) -> Self {
         Self {
             state: State::Ground,
             csi: Csi::default(),
             modes: Modes::default(),
             marks: VecDeque::from([Mark {
-                at: 0,
+                at: offset,
                 modes: Modes::default(),
             }]),
-            marked: 0,
-            fed: 0,
+            marked: offset,
+            fed: offset,
         }
     }
-}
 
-impl Boundaries {
     pub(super) fn feed(&mut self, bytes: &[u8]) {
         let mut index = 0;
         while index < bytes.len() {
@@ -479,6 +485,21 @@ mod tests {
             (PICTURE.len() + 3 * CHECKPOINT_BYTES as usize) as u64
         );
         assert_eq!(start.restore, [ESC, OSC_START]);
+    }
+
+    #[test_case(0 ; "at_the_start")]
+    #[test_case(CHECKPOINT_BYTES / 2 ; "inside_the_first_checkpoint")]
+    #[test_case(CHECKPOINT_BYTES ; "at_the_next_mark")]
+    fn output_kept_from_an_offset_marks_from_that_offset(from: u64) {
+        const KEPT_FROM: u64 = 3 * CHECKPOINT_BYTES + 7;
+        let mut boundaries = Boundaries::starting_at(KEPT_FROM);
+        boundaries.feed(&long(2 * CHECKPOINT_BYTES as usize));
+
+        let start = boundaries.start(KEPT_FROM + from);
+
+        let expected = KEPT_FROM + from.next_multiple_of(CHECKPOINT_BYTES);
+        assert_eq!(start.at, expected);
+        assert!(start.restore.is_empty());
     }
 
     #[test]

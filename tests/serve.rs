@@ -9,11 +9,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_config::{Feature, FeatureDisabled};
@@ -22,8 +22,21 @@ use caudra_serve::{
     READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
     STOPPED_LINE, no_interface_line, no_pair_line, pid_line,
 };
-use tempfile::TempDir;
+use caudra_terminal_holder::{close_all, running, socket_path};
+use futures_util::{SinkExt, StreamExt};
+use isahc::config::Configurable;
+use isahc::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use isahc::http::{Method, Request, StatusCode};
+use isahc::{HttpClient, ReadResponseExt};
+use serde_json::{Value, json};
+use tempfile::{Builder, TempDir};
 use test_case::test_case;
+use tokio::net::TcpStream as SocketStream;
+use tokio::runtime::Runtime;
+use tokio::time;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{WebSocketStream, client_async};
 use wait_timeout::ChildExt;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -59,6 +72,35 @@ const SIGNED_IN_FROM: &str = " from ";
 const STARTED_LINES: usize = 2;
 const LEGACY_CONNECT_DEVICE: &str = r#"{"id":"legacy-device","name":"legacy-device","host":"legacy-device.d.caudra.net","relay":"https://relay.caudra.net"}"#;
 const CONNECT_CONFIRMATION: &str = "Run with --yes to confirm without a terminal.";
+const SHORT_PARENT: &str = "/tmp";
+const SERVE_REPLACING: [&str; 4] = ["serve", "--port", "0", "--replace"];
+const HOLDERS_DIRECTORY: [&str; 2] = ["serve", "terminals"];
+const TERMINALS_PATH: &str = "/api/n/self/terminals";
+const BEARER: &str = "Bearer ";
+const JSON_TYPE: &str = "application/json";
+const TOKEN_FIELD: &str = "token";
+const TICKET_FIELD: &str = "ticket";
+const ID_FIELD: &str = "id";
+const EXITED_FIELD: &str = "exited";
+const WEBSOCKET_SCHEME: &str = "ws://";
+const TERMINAL_PROTOCOL: &str = "caudra.terminal";
+const TICKET_PROTOCOL_PREFIX: &str = "caudra.ticket.";
+const CONTROL_TAG: u8 = 0x00;
+const OUTPUT_TAG: u8 = 0x01;
+const TERMINAL_CLIENT: &str = "serve-it";
+const FIRST_INPUT: u64 = 1;
+const RAW_MODE: &str = "raw";
+const STARTED_MARKER: &str = "held-terminal-started";
+const TYPED: &str = "after-restart";
+const ANSWERED: &str = "answered-after-restart";
+/// Prints a marker, then answers each line typed until its input ends.
+const ANSWERING: &str =
+    "echo held-terminal-started; while read line; do echo \"answered-$line\"; done";
+const WAIT: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(20);
+const NEVER_PRINTED: &str = "the terminal never printed what was expected";
+const HOLDER_STAYED: &str = "the closed terminal's holder kept listening";
+const HOLDERS_LEFT: &str = "other holders than expected kept listening after the stop";
 
 #[test_case(false; "offline")]
 #[test_case(true; "running")]
@@ -110,8 +152,27 @@ impl Home {
     /// Owner-only, as the state directory a user's Caudra trusts must be,
     /// with the web server turned on.
     fn new() -> Self {
-        let home = Self::without_serve();
-        let config = home.0.path().join(CONFIG_HOME).join(NAMESPACE);
+        Self::without_serve().serving()
+    }
+
+    /// In `/tmp` rather than the temporary directory, whose longer path
+    /// could push a terminal holder's socket past its length limit.
+    fn in_short_dir() -> Self {
+        Self::owner_only(Builder::new().tempdir_in(SHORT_PARENT).expect("tempdir")).serving()
+    }
+
+    fn without_serve() -> Self {
+        Self::owner_only(TempDir::new().expect("tempdir"))
+    }
+
+    fn owner_only(home: TempDir) -> Self {
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(OWNER_ONLY))
+            .expect("owner-only home");
+        Self(home)
+    }
+
+    fn serving(self) -> Self {
+        let config = self.0.path().join(CONFIG_HOME).join(NAMESPACE);
         fs::create_dir_all(&config).expect("config directory");
         fs::write(
             config.join(CONFIG_FILE),
@@ -121,14 +182,7 @@ impl Home {
             ),
         )
         .expect("global config");
-        home
-    }
-
-    fn without_serve() -> Self {
-        let home = TempDir::new().expect("tempdir");
-        fs::set_permissions(home.path(), fs::Permissions::from_mode(OWNER_ONLY))
-            .expect("owner-only home");
-        Self(home)
+        self
     }
 
     fn serve(&self) -> Command {
@@ -476,4 +530,268 @@ fn pair_at_an_interface_the_server_lacks_names_the_ones_it_has_and_fails() {
     );
     let (status, _) = server.stop(libc::SIGTERM);
     assert!(status.success(), "{status}");
+}
+
+/// How a server makes way for the next on the same state directory.
+#[derive(Clone, Copy, Debug)]
+enum Restart {
+    Replace,
+    Kill,
+}
+
+impl Home {
+    fn holders(&self) -> PathBuf {
+        HOLDERS_DIRECTORY
+            .iter()
+            .fold(self.state(), |dir, part| dir.join(part))
+    }
+
+    /// A server started on this home, with the page signed in to it.
+    fn started(&self, command: Command, token: Option<&str>) -> (Server, Browser) {
+        let server = Self::spawn(command, None);
+        assert_eq!(server.next_line(), READY_LINE);
+        let login = server.next_line();
+        let browser = Browser::signed_in(&login, token);
+        (server, browser)
+    }
+}
+
+/// Closes every holder left in a home's directory as the test ends, passed
+/// or not, so none outlives it.
+struct HoldersClosed(PathBuf);
+
+impl Drop for HoldersClosed {
+    fn drop(&mut self) {
+        close_all(&self.0);
+    }
+}
+
+/// A page signed in to a server with its device token.
+struct Browser {
+    origin: String,
+    token: String,
+    http: HttpClient,
+}
+
+impl Browser {
+    /// Signs in through `login`, or carries `token` over from the server
+    /// before, which the state directory still knows.
+    fn signed_in(login: &str, token: Option<&str>) -> Self {
+        let (origin, code) = login.split_once(LOGIN_FRAGMENT).expect(login);
+        let http = HttpClient::builder()
+            .proxy(None)
+            .build()
+            .expect("http client");
+        let mut browser = Self {
+            origin: origin.to_owned(),
+            token: token.unwrap_or_default().to_owned(),
+            http,
+        };
+        if token.is_none() {
+            let signed_in = browser.json(
+                Method::POST,
+                LOGIN_PATH,
+                Some(json!({ LOGIN_CODE_FIELD: code })),
+            );
+            browser.token = signed_in[TOKEN_FIELD].as_str().expect("a token").to_owned();
+        }
+        browser
+    }
+
+    fn send(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.origin))
+            .header(AUTHORIZATION, format!("{BEARER}{}", self.token))
+            .header(ORIGIN, &self.origin)
+            .header(CONTENT_TYPE, JSON_TYPE)
+            .body(body.map(|body| body.to_string()).unwrap_or_default())
+            .expect("request");
+        let mut reply = self.http.send(request).expect("reply");
+        (reply.status(), reply.text().expect("reply text"))
+    }
+
+    fn json(&self, method: Method, path: &str, body: Option<Value>) -> Value {
+        let (status, body) = self.send(method, path, body);
+        assert!(status.is_success(), "{status}: {body}");
+        serde_json::from_str(&body).expect("json")
+    }
+
+    fn open_terminal(&self, cwd: &Path) -> u64 {
+        let opened = self.json(
+            Method::POST,
+            TERMINALS_PATH,
+            Some(json!({ "cwd": cwd, "command": ANSWERING })),
+        );
+        opened[ID_FIELD].as_u64().expect("a terminal id")
+    }
+
+    fn terminals(&self) -> Vec<Value> {
+        let listed = self.json(Method::GET, TERMINALS_PATH, None);
+        listed.as_array().expect("a list").clone()
+    }
+
+    fn close_terminal(&self, id: u64) {
+        let (status, body) = self.send(Method::DELETE, &format!("{TERMINALS_PATH}/{id}"), None);
+        assert!(status.is_success(), "{status}: {body}");
+    }
+
+    /// A raw socket to terminal `id` that replays its output from the start.
+    fn connect(&self, runtime: &Runtime, id: u64) -> TerminalSocket {
+        let ticket = self.json(Method::POST, &format!("{TERMINALS_PATH}/{id}/ticket"), None);
+        let protocols = format!(
+            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            ticket[TICKET_FIELD].as_str().expect("a ticket")
+        );
+        let address = self.origin.strip_prefix(HTTP_SCHEME).expect("http origin");
+        let mut request = format!("{WEBSOCKET_SCHEME}{address}{TERMINALS_PATH}/{id}/connect")
+            .into_client_request()
+            .expect("socket request");
+        let headers = request.headers_mut();
+        headers.insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            protocols.parse().expect("protocols"),
+        );
+        headers.insert(ORIGIN, self.origin.parse().expect("origin"));
+        runtime.block_on(async {
+            let stream = SocketStream::connect(address)
+                .await
+                .expect("connect to caudra serve");
+            let (mut socket, _) = client_async(request, stream)
+                .await
+                .expect("terminal socket");
+            let hello = json!({ "hello": {
+                "client": TERMINAL_CLIENT, "seq": FIRST_INPUT, "cursor": 0, "mode": RAW_MODE
+            } });
+            let frame = [&[CONTROL_TAG], hello.to_string().as_bytes()].concat();
+            socket
+                .send(Message::binary(frame))
+                .await
+                .expect("send the hello");
+            TerminalSocket {
+                socket,
+                output: String::new(),
+            }
+        })
+    }
+}
+
+struct TerminalSocket {
+    socket: WebSocketStream<SocketStream>,
+    output: String,
+}
+
+impl TerminalSocket {
+    /// Reads output until it holds `text`.
+    fn until_printed(&mut self, runtime: &Runtime, text: &str) {
+        runtime.block_on(async {
+            time::timeout(WAIT, async {
+                while !self.output.contains(text) {
+                    match self.socket.next().await {
+                        Some(Ok(Message::Binary(frame))) if frame.first() == Some(&OUTPUT_TAG) => {
+                            self.output.push_str(&String::from_utf8_lossy(&frame[1..]));
+                        }
+                        Some(Ok(_)) => {}
+                        ended => panic!("the terminal socket ended: {ended:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{NEVER_PRINTED}: {text}\n{}", self.output));
+        });
+    }
+
+    fn type_line(&mut self, runtime: &Runtime, line: &str) {
+        let frame = [&[OUTPUT_TAG], format!("{line}\n").as_bytes()].concat();
+        runtime
+            .block_on(self.socket.send(Message::binary(frame)))
+            .expect("type into the terminal");
+    }
+}
+
+/// Polls `done` until it holds, failing with `what` once [`WAIT`] passed.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(POLL);
+    }
+}
+
+/// A terminal outlives its server: the next server lists it under its id,
+/// replays what it printed and types into it; closing it ends its holder,
+/// and a new terminal never takes the id of one closed before the restart.
+#[test_case(Restart::Replace ; "replace")]
+#[test_case(Restart::Kill ; "kill")]
+fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
+    let runtime = Runtime::new().expect("runtime");
+    let home = Home::in_short_dir();
+    let _holders = HoldersClosed(home.holders());
+    let (mut first, browser) = home.started(home.serve(), None);
+    let kept = browser.open_terminal(home.0.path());
+    let closed = browser.open_terminal(home.0.path());
+    browser.close_terminal(closed);
+    browser
+        .connect(&runtime, kept)
+        .until_printed(&runtime, STARTED_MARKER);
+
+    let (_second, browser) = match restart {
+        Restart::Replace => {
+            let replacing = home.started(home.caudra(&SERVE_REPLACING), Some(&browser.token));
+            exit_status(&mut first.child);
+            replacing
+        }
+        Restart::Kill => {
+            first.stop(libc::SIGKILL);
+            home.started(home.serve(), Some(&browser.token))
+        }
+    };
+
+    let listed = browser.terminals();
+    let [terminal] = &listed[..] else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(terminal[ID_FIELD], kept);
+    assert_eq!(terminal[EXITED_FIELD], false);
+    let mut socket = browser.connect(&runtime, kept);
+    socket.until_printed(&runtime, STARTED_MARKER);
+    socket.type_line(&runtime, TYPED);
+    socket.until_printed(&runtime, ANSWERED);
+
+    let fresh = browser.open_terminal(home.0.path());
+    assert!(fresh > closed, "{fresh} reused an id up to {closed}");
+
+    browser.close_terminal(kept);
+    let socket = socket_path(&home.holders(), kept);
+    eventually(HOLDER_STAYED, || !socket.exists());
+    let ids: Vec<_> = browser
+        .terminals()
+        .iter()
+        .map(|terminal| terminal[ID_FIELD].clone())
+        .collect();
+    assert_eq!(ids, [fresh]);
+}
+
+/// Ctrl+C stops the server on purpose, and with no terminal to ask on, its
+/// terminals close with it. A service manager's SIGTERM keeps them for the
+/// next server.
+#[test_case(libc::SIGINT, 0 ; "interrupt_closes_them")]
+#[test_case(libc::SIGTERM, 1 ; "terminate_keeps_them")]
+fn a_stop_by_signal_closes_or_keeps_the_terminals(signal: libc::c_int, left_running: usize) {
+    let runtime = Runtime::new().expect("runtime");
+    let home = Home::in_short_dir();
+    let holders = home.holders();
+    let _holders = HoldersClosed(holders.clone());
+    let mut command = home.serve();
+    command.stdin(Stdio::null());
+    let (mut server, browser) = home.started(command, None);
+    let terminal = browser.open_terminal(home.0.path());
+    browser
+        .connect(&runtime, terminal)
+        .until_printed(&runtime, STARTED_MARKER);
+
+    let (status, _) = server.stop(signal);
+
+    assert!(status.success(), "{status}");
+    eventually(HOLDERS_LEFT, || running(&holders) == left_running);
 }

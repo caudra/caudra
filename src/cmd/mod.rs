@@ -5,6 +5,8 @@ mod commissions;
 mod config;
 mod connect;
 mod decisions;
+#[cfg(unix)]
+mod held_terminals;
 mod images;
 mod link;
 mod logs;
