@@ -7,7 +7,7 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS } from "@/sessions/organization"
+import { ATTENTION_LABELS, planLabel, planLine, planProgress, planSteps } from "@/sessions/organization"
 import { BLOCKERS } from "@/sessions/triage"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { savedCopyText } from "~/servers/saved-copy-note"
@@ -155,4 +155,42 @@ test("once the server links another machine, a row of its own names the server",
   await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [REMOTE] } }))
 
   expect(screen.getByTestId(`session-${LIVE.id}`)).toHaveTextContent(`repo · ${mockServerName}`, { exact: false })
+})
+
+const PLAN_STEPS = [
+  { text: "Read the parser", status: "completed" as const },
+  { text: "Fix the parser", status: "in_progress" as const },
+  { text: "Run the suite", status: "pending" as const },
+]
+const PLAN_DONE = 1
+
+function working(session: string): SessionStatus {
+  return {
+    session,
+    state: "working",
+    subagents: [],
+    more: 0,
+    holder: "server",
+    todos: { items: PLAN_STEPS, first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_STEPS.length, focus: PLAN_DONE },
+  }
+}
+
+test("a working session's row draws its plan as dots, and a tap on them lists the steps without opening the session", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE, OTHER], statuses: { [LIVE.id]: working(LIVE.id), [OTHER.id]: { ...working(OTHER.id), state: "idle" } } })
+  await show(store)
+  jest.mocked(router.push).mockClear()
+
+  const line = screen.getByTestId(`plan-line-${LIVE.id}`)
+  expect(line).toHaveTextContent(planSteps(PLAN_DONE, PLAN_STEPS.length))
+  expect(line).toHaveAccessibleName(planLabel(planLine(store.getState(), LIVE.id)!))
+  for (const step of PLAN_STEPS) expect(screen.getByTestId(`plan-line-${LIVE.id}-${step.status}`)).toBeOnTheScreen()
+  expect(screen.queryByTestId(`plan-line-${OTHER.id}`)).toBeNull()
+
+  await fireEvent.press(line)
+
+  expect(router.push).not.toHaveBeenCalled()
+  const sheet = screen.getByTestId("todo-sheet")
+  expect(sheet).toHaveTextContent(planProgress(PLAN_DONE, PLAN_STEPS.length), { exact: false })
+  for (const step of PLAN_STEPS) expect(sheet).toHaveTextContent(step.text, { exact: false })
 })

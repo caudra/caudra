@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { Alert, Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
 
@@ -6,7 +7,7 @@ import type { PillTone } from "@/lib/state-tone"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS, needsUser, sessionAttention, type Attention } from "@/sessions/organization"
+import { ATTENTION_LABELS, needsUser, planLine, planProgress, sessionAttention, type Attention, type PlanLine } from "@/sessions/organization"
 import { BLOCKERS, blockerDetail, finishedSinceLooked, waited, waitingSince } from "@/sessions/triage"
 import { nodeLabel, projectsOf, remoteMachines, useApp, type AppState } from "@/store"
 import { useServerName } from "~/servers/use-server-name"
@@ -14,6 +15,8 @@ import { chatHref } from "~/navigation/routes"
 import { receiptHref } from "~/receipt/link"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import { useSilence } from "~/push/session-notifications"
+import { TodoSheet } from "~/chat/todo-sheet"
+import { PlanDots } from "~/sessions/plan-line"
 import { SessionGlyph } from "~/sessions/session-glyph"
 import { SwipeRow } from "~/sessions/swipe-row"
 import { Icon } from "~/ui/icon"
@@ -48,9 +51,15 @@ export function placeLine(state: AppState, session: ListedSession, serverName: s
   return remoteMachines(state).length > 0 ? `${place}${PLACE_SEPARATOR}${serverName}` : place
 }
 
+/** The steps of `line` as the todo sheet lists them. */
+function planTodos(line: PlanLine) {
+  return line.steps.map(({ text, status }) => ({ content: text, status }))
+}
+
 /** One session in the home list: its title, whether its notifications are
  * muted or snoozed, how it stands, and one line of what it waits on and for
- * how long, else what it last came to, then where it works. A swipe archives
+ * how long, else what it last came to, then where it works, and the plan of
+ * one that works or waits, whose steps a tap lists. A swipe archives
  * or pins it, each with an Undo. */
 export function SessionRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
@@ -62,6 +71,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const changeSession = useApp((state) => state.changeSession)
   const silence = useSilence(session.id)
   const waiting = needsUser(pill)
+  const plan = useApp((state) => (waiting || pill === "working" ? planLine(state, session.id) : null))
+  const [planOpen, setPlanOpen] = useState(false)
   const finished = useApp(state => finishedSinceLooked(session, pill, state.looked)) || (pill === null && !!session.lastReply)
   const since = waiting ? waitingSince(session, heard) : null
   const blocker = waiting && pill !== null ? [BLOCKERS[pill], since === null ? null : waited(since, Date.now()), detail].filter(Boolean).join(PLACE_SEPARATOR) : null
@@ -104,7 +115,9 @@ export function SessionRow({ session }: { session: ListedSession }) {
             {lead !== null && <Text className={blocker === null ? undefined : "font-medium text-foreground"}>{lead}{PLACE_SEPARATOR}</Text>}
             {place}
           </Text>
+          {plan && <PlanDots line={plan} testID={`plan-line-${session.id}`} onOpen={() => setPlanOpen(true)} />}
         </Pressable>
+        {plan && planOpen && <TodoSheet items={planTodos(plan)} task={null} title={planProgress(plan.done, plan.total)} onClose={() => setPlanOpen(false)} />}
         {finished && <IconButton testID={`receipt-${session.id}`} icon={icons.diff} label={`${RECEIPT_LABEL}: ${title}`} onPress={() => router.push(receiptHref(nodeOf(session), session.id))} />}
       </View>
     </SwipeRow>
