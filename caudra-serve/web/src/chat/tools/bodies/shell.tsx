@@ -41,14 +41,14 @@ export function ShellBody({ value }: BodyProps<Shell>) {
         </p>
       )}
       {filtered ? (
-        <Text text={value.model_text} />
+        <Text text={value.model_text} numbered />
       ) : (
         <>
-          {value.stdout && <Text text={value.stdout} />}
+          {value.stdout && <Text text={value.stdout} numbered />}
           {value.stderr && (
             <section className="tool-stderr" aria-label={STDERR}>
               <Caption>{STDERR}</Caption>
-              <Text text={value.stderr} />
+              <Text text={value.stderr} numbered />
             </section>
           )}
         </>

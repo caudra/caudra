@@ -6,7 +6,7 @@ import { ChildCalls, ChildMenu } from "#web/chat/subagent-card"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { ServicesContext, useChildCalls, useShownItem } from "@/chat/transcript"
 import type { Subagent, ToolCallState } from "@/chat/types"
-import { useApp } from "@/store"
+import { openChildOf, useApp } from "@/store"
 
 import { CardTitle, ChildDetails, ChildFrame, ChildSummary, ChildTime, NESTED_DEPTH, OpenConversation, standingTone, StepLine, StepList, stepText, SummaryLine } from "../delegation-card"
 import { useDelegated, useParent, useSubagent } from "../source"
@@ -71,7 +71,7 @@ export function VendorCard({ subagent }: { subagent: Subagent }) {
   const standing = useMemo(() => childStanding(subagent, asking), [subagent, asking])
   const working = subagent.state === "working"
   const { sessionId } = useContext(ServicesContext)
-  const shown = useApp((state) => sessionId !== undefined && state.openChildren[sessionId] === subagent.id)
+  const shown = useApp((state) => sessionId !== undefined && openChildOf(state, sessionId) === subagent.id)
   const [said, say] = useState<string | null>(null)
   const activity = useVendorActivity(subagent)
   return (

@@ -1,0 +1,14 @@
+{
+  "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+  "runId": null,
+  "event": {
+    "taskId": "shell-cargo",
+    "invocationId": "invocation-1",
+    "toolCallId": "toolu_read",
+    "state": "running",
+    "tail": "Compiling caudra",
+    "bytes": 16,
+    "subagentId": "tsk_explore-1",
+    "type": "taskOutput"
+  }
+}

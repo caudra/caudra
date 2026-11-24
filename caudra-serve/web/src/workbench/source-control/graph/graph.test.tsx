@@ -3,6 +3,7 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import type { Repo } from "@/integrations/schema"
+import { stackLabel } from "#web/components/badge-stack"
 import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/testing"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { AppStore } from "@/store"
@@ -14,6 +15,7 @@ import { SYNC } from "../toolbar"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { originTarget } from "./origin"
+import { REFS_NOUN } from "./row"
 import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
@@ -161,6 +163,30 @@ test("the sessions at work in a branch's checkout mark its commit in their sideb
   expect(open.mock.calls).toEqual([[known.working, "tab"]])
 })
 
+test("several sessions at work on a commit's branches stack, and fan out into a mark each that opens its session", async () => {
+  const known = Object.fromEntries(["a", "b", "c", "d"].map(id => [id, { id, cwd: "/repo", title: `Session ${id}`, name: id }]))
+  const open = mock((_session: object, _placement?: unknown) => {})
+  await mount(WORKTREE_FILES, GRAPH, DETAIL, {}, {}, store => {
+    store.setState({
+      projectTree: [{ id: "p", root: "/repo", name: "repo", worktrees: [{ id: "w1", root: "/repo", branch: "main", main: true, sessions: [] }], sessions: [] }],
+      known,
+      statuses: Object.fromEntries(Object.keys(known).map(id => [id, { session: id, state: "working" as const, holder: "server" as const, subagents: [], more: 0 }])),
+      open,
+    })
+  })
+
+  const marks = () => [...row(MERGE).querySelectorAll<HTMLButtonElement>('[data-testid="graph-session"]')]
+  const stack = row(MERGE).querySelector<HTMLButtonElement>('[data-shape="dot"] .badge-stack-pile')!
+  expect(marks()).toEqual([])
+  expect(stack.textContent).toBe("+1")
+  await act(async () => stack.click())
+  expect(marks().map(mark => mark.dataset.attention)).toEqual(["working", "working", "working", "working"])
+  const last = marks().at(-1)!
+  await act(async () => last.click())
+
+  expect(open.mock.calls).toEqual([[known[last.title.split("\n")[0]!.replace("Session ", "")], "tab"]])
+})
+
 const ORIGIN = { session: "s1", title: "Fix the login flow", cwd: "/repo" }
 
 test("a commit a session made shows a chip that opens the session in a tab of its own, beside its author in the hover card", async () => {
@@ -288,13 +314,19 @@ test("a commit's ref labels mount no menu until one is asked for", async () => {
   expect(row(MERGE).querySelector('[aria-haspopup="menu"]')).toBeNull()
 })
 
-test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes it once confirmed", async () => {
+const MERGE_REFS = stackLabel(["main", "v2", "v2.1"], REFS_NOUN)
+const refStack = () => row(MERGE).querySelector<HTMLButtonElement>(`button[aria-label="${MERGE_REFS}"]`)!
+const fannedRef = (name: string) => [...row(MERGE).querySelectorAll<HTMLButtonElement>(`[role="group"][aria-label="${MERGE_REFS}"] button`)].find(button => button.textContent === name)!
+
+test("a commit's refs stack, a click fans them out, and a fanned tag's Delete Tag deletes it once confirmed", async () => {
   const { client } = await mount()
 
-  await act(async () => row(MERGE).querySelector<HTMLElement>('[aria-label="2 more refs"]')!.click())
+  await act(async () => refStack().click())
   expect(row(MERGE).getAttribute("aria-expanded")).toBe("false")
-  expect([...document.querySelectorAll('[role="menu"] [aria-haspopup="menu"]')].map(trigger => trigger.textContent)).toEqual(["main", "v2", "v2.1"])
-  await act(async () => menuItem("v2.1").click())
+  expect(refStack().getAttribute("aria-expanded")).toBe("true")
+  await act(async () => fannedRef("v2.1").click())
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain("v2.1")
+  expect(document.querySelector('[role="menu"] [aria-haspopup="menu"]')).toBeNull()
   expect(menuItem("Checkout (Detached)…")).toBeDefined()
   await act(async () => menuItem("Delete Tag…").click())
   await act(async () => dialogButton("Delete Tag").click())
@@ -302,9 +334,10 @@ test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes 
   expect(client.deleteTag).toHaveBeenCalledWith("v2.1")
 })
 
-test("the checked-out branch can be neither checked out nor deleted from its ref menu", async () => {
+test("a right-click on a commit's refs lists every one, and the checked-out branch can be neither checked out nor deleted from its menu", async () => {
   await mount()
   await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  expect([...document.querySelectorAll('[role="menu"] [aria-haspopup="menu"]')].map(trigger => trigger.textContent)).toEqual(["main", "v2", "v2.1"])
   await act(async () => menuItem("main").click())
 
   expect(menuItem("Checkout").hasAttribute("data-disabled")).toBe(true)

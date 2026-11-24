@@ -7139,6 +7139,7 @@ mod tests {
                 id: SUBAGENT_ID.into(),
                 name: SUBAGENT_NAME.into(),
                 started_at_ms: 0,
+                background: None,
             }],
             Vec::new(),
         )
@@ -7164,6 +7165,7 @@ mod tests {
                 call_id: index.to_string(),
                 subagent: None,
                 task: None,
+                started_at_ms: 0,
             })
             .collect()
     }
@@ -7213,6 +7215,7 @@ mod tests {
                 id: index.to_string(),
                 name: SUBAGENT_NAME.into(),
                 started_at_ms: 0,
+                background: None,
             })
             .collect();
 

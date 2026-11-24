@@ -1,0 +1,14 @@
+appId: ${APP_ID}
+---
+# Starts on the sessions list. The test emulator has Google Play services and no UnifiedPush distributor, so pairing
+# registered through Google push, and Settings offers it as the selected push service.
+- tapOn:
+    id: settings
+- extendedWaitUntil:
+    visible:
+      id: push-channel-google
+      checked: true
+    timeout: 10000
+- back
+- assertVisible:
+    id: sessions

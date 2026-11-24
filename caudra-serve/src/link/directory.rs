@@ -1,12 +1,12 @@
 //! What a linked process may attach to (R-6DISCOVER). A `native` channel that names no session
 //! asks the hub, which answers one [`WireDirectory`] frame and ends the channel. Only a process
-//! the hub would open sessions for asks: the channel is refused, as every native channel is,
-//! without the `tui` grant. The hub lists the sessions its own host shows, which leaves private
-//! ones out, and those a process of a node holding the grant announced, while that process
-//! stays linked and its remote control is not paused. It never lists a session under a
-//! private lease, or one the asking process holds.
+//! sharing the server's state asks: the channel is refused, as every native channel is, from a
+//! remote node. The hub lists the sessions its own host shows, which leaves private ones out,
+//! and those any linked process announced, while that process stays linked and its remote
+//! control is not paused. It never lists a session under a private lease, or one the asking
+//! process holds, or a session of a node the hub does not grant the `sessions` scope.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use caudra_agent::native::{
@@ -21,8 +21,9 @@ use caudra_terminal_host::status::PaneState;
 use futures_lite::io::AsyncWriteExt;
 use serde::Deserialize;
 
-use super::registry::{TUI_GRANT, node_id};
-use super::{LinkHub, NodeKind, blocking};
+use super::registry::node_id;
+use super::{LinkHub, blocking};
+use crate::access::{Action, Requester, Resource, Target, authorize};
 
 const NO_DIRECTORY: &str = "the hub ended the channel before it sent what it lists";
 
@@ -104,11 +105,6 @@ impl LinkHub {
         .await?;
         let records = records?;
         let private = private.map_err(|error| LinkError::Io(io::Error::other(error)))?;
-        let granted: HashSet<&str> = records
-            .iter()
-            .filter(|record| record.scopes.contains(TUI_GRANT))
-            .map(|record| record.id.as_str())
-            .collect();
         let mut labels: HashMap<&str, &str> = records
             .iter()
             .map(|record| (record.id.as_str(), record.label()))
@@ -129,7 +125,11 @@ impl LinkHub {
         }
         let mut announced_by_node = Vec::new();
         for (id, node) in self.linked().iter() {
-            if node.kind != NodeKind::Local && !granted.contains(id.as_str()) {
+            let target = Target {
+                id,
+                scopes: &node.scopes,
+            };
+            if authorize(Requester::Local, target, Resource::Native, Action::Read).is_err() {
                 continue;
             }
             let sessions: Vec<_> = node

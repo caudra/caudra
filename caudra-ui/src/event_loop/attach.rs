@@ -41,8 +41,7 @@ use crate::repaint::Dirty;
 
 const ADDRESS_SEPARATOR: char = '/';
 pub(crate) const ATTACH_USAGE: &str = "Usage: /attach <node>/<session>";
-pub(super) const NO_ATTACHER: &str =
-    "Attaching needs [experimental] serve and a link to the hub that reaches the session";
+pub(super) const NO_ATTACHER: &str = "Attaching needs [experimental] serve and this TUI on the hub's machine. From another machine, open the session in the web UI";
 const ATTACH_FAILED: &str = "Could not attach";
 const NO_LEASES: &str = "Remote tabs are unavailable";
 pub(super) const NOT_REMOTE: &str =

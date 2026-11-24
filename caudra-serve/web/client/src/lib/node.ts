@@ -10,10 +10,20 @@ export type NodeId = z.infer<typeof nodeIdSchema>
 /** The node the server holds in its own process. */
 export const SELF_NODE = nodeIdSchema.parse("self")
 
+const NODES_PREFIX = "/api/n/"
+const FRAMES_PREFIX = "/f/"
+
 /** Where the server serves a node's sessions, projects, files, terminals,
  * media and browser. */
 export function nodePrefix(node: NodeId = SELF_NODE): string {
-  return `/api/n/${node}`
+  return `${NODES_PREFIX}${node}`
+}
+
+/** Where the server serves the frame content at `path`, a path under a
+ * node's prefix: what a frame, a media element or a download opens with
+ * the ticket in its URL. */
+export function framePath(path: string): string {
+  return path.startsWith(NODES_PREFIX) ? `${FRAMES_PREFIX}${path.slice(NODES_PREFIX.length)}` : path
 }
 
 /** The node something listed belongs to: the server's own unless it names

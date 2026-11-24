@@ -1,0 +1,9 @@
+appId: ${APP_ID}
+---
+# End closes the shell terminal-compose.yaml opened and goes back to the chat for the flows after.
+- tapOn:
+    id: terminal-end
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000

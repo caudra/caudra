@@ -48,7 +48,10 @@ pub(super) fn verdict(
     if session.holds(now) {
         return Verdict::Withhold;
     }
-    if matches!(alert, Alert::Permission | Alert::Question | Alert::Plan) {
+    if matches!(
+        alert,
+        Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret
+    ) {
         return Verdict::Send { quiet: false };
     }
     if let Some(until) = policy.quiet_until(now) {
@@ -212,6 +215,7 @@ mod tests {
     #[test_case(policy(true, Completions::Digest), ANY, Alert::Permission, Verdict::Send { quiet: false } ; "permission_in_quiet_hours")]
     #[test_case(policy(true, Completions::Silent), ANY, Alert::Question, Verdict::Send { quiet: false } ; "question_in_quiet_hours")]
     #[test_case(policy(true, Completions::Digest), ANY, Alert::Plan, Verdict::Send { quiet: false } ; "plan_in_quiet_hours")]
+    #[test_case(policy(true, Completions::Digest), ANY, Alert::Secret, Verdict::Send { quiet: false } ; "secret_in_quiet_hours")]
     #[test_case(policy(true, Completions::Sound), ANY, Alert::Finished, Verdict::Collect { until: MORNING.parse().unwrap() } ; "finished_in_quiet_hours")]
     #[test_case(policy(true, Completions::Sound), ANY, Alert::Failed, Verdict::Collect { until: MORNING.parse().unwrap() } ; "failed_in_quiet_hours")]
     #[test_case(policy(false, Completions::Silent), ANY, Alert::Finished, Verdict::Send { quiet: true } ; "finished_silently")]
@@ -221,6 +225,7 @@ mod tests {
     #[test_case(policy(false, Completions::Sound), MUTED, Alert::Permission, Verdict::Withhold ; "muted_session")]
     #[test_case(policy(false, Completions::Sound), snoozed_for(1), Alert::Question, Verdict::Withhold ; "snoozed_session")]
     #[test_case(policy(false, Completions::Sound), snoozed_for(1), Alert::Plan, Verdict::Withhold ; "snoozed_plan")]
+    #[test_case(policy(false, Completions::Sound), snoozed_for(1), Alert::Secret, Verdict::Withhold ; "snoozed_secret")]
     #[test_case(policy(false, Completions::Sound), snoozed_for(0), Alert::Finished, Verdict::Send { quiet: false } ; "snooze_expired")]
     fn policy_decides_each_alert(
         policy: DevicePolicy,

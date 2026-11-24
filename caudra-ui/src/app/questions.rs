@@ -500,6 +500,11 @@ impl App {
             .is_some_and(|form| form.autopilot_note() != Some(&AutopilotNote::Deciding))
     }
 
+    /// Whether an agent is parked on the user's answer to a `request_secret` card.
+    pub(super) fn blocking_secret_waits(&self) -> bool {
+        self.blocking_question_waits() && self.blocking_form().is_some_and(QuestionForm::is_secret)
+    }
+
     /// The form waits on the user: one an agent is parked on, or a deferred
     /// one once the main agent has nothing left to do without it.
     pub(super) fn question_form_waits(&self) -> bool {

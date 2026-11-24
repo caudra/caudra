@@ -203,7 +203,6 @@ export const portSchema = z.strictObject({
   likelyDevServer: z.boolean(), cwd: z.string().nullable().optional(),
 })
 
-export const ticketRequestSchema = z.strictObject({ kind: viewerKindSchema.optional() })
 export const ticketReplySchema = z.strictObject({ ticket: z.string().min(1) })
 export const devtoolsTicketRequestSchema = z.strictObject({ tab: z.string() })
 export const devtoolsTicketReplySchema = z.strictObject({ frontend: z.string(), socket: z.string() })

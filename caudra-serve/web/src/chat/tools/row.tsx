@@ -13,6 +13,8 @@ import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
 import { STICKY_SCOPE } from "#web/chat/sticky"
 import { endsTimeline } from "@/chat/timeline"
+import { opensOutput } from "@/chat/shell-view"
+import { OpenShell, useShellOf } from "#web/chat/shells/open-shell"
 import { CallBody } from "#web/chat/tools/bodies/call"
 import { placeOf } from "#web/chat/tools/bodies/registry"
 import { ToolHeader } from "#web/chat/tools/header"
@@ -60,6 +62,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const output = call.structured?.output
   const place = open && output && !("deferred" in output) ? placeOf(output) : null
   const details = toolDetails(call, item.id)
+  const shows = useShellOf(item.id) !== null && depth === 0 && opensOutput(call)
   const detailsKey = useRowDetailsKey(details, true)
   return (
     <section
@@ -93,7 +96,12 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
               {REVIEW_APPROVAL}
             </Button>
           ) : (
-            place && <OpenFull place={place} />
+            (shows || place) && (
+              <>
+                {shows && <OpenShell callId={item.id} />}
+                {place && <OpenFull place={place} />}
+              </>
+            )
           )
         }
       />

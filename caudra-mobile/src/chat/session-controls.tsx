@@ -20,6 +20,7 @@ import { RetryWait } from "~/chat/activity"
 import type { ChatSheet } from "~/chat/sheets"
 import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
 import { icons } from "~/ui/icons"
+import { useKeepAwakeAction } from "~/ui/keep-awake"
 import { ListRow } from "~/ui/list-row"
 import { ChatActions } from "~/workbench/chat-actions"
 
@@ -98,6 +99,7 @@ export function SessionControlsSheet({
   const silence = useSilence(sessionId)
   const { said, pending, run } = useControl()
   const [renaming, setRenaming] = useState(false)
+  const keepAwake = useKeepAwakeAction("chat")
   if (session === undefined) return null
   const has = (feature: string) => features.includes(feature)
   const todos = todosOf(session, null)
@@ -128,6 +130,7 @@ export function SessionControlsSheet({
           onFullScreen()
         }}
       />
+      <ListRow testID="chat-keep-awake" icon={keepAwake.icon} title={keepAwake.label} onPress={keepAwake.toggle} />
       {listed.length > 0 && (
         <View testID="controls-prompts" className="gap-1">
           <Text className="text-sm font-medium text-foreground">{PROMPTS_LABEL}</Text>

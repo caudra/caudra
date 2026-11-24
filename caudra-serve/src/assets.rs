@@ -35,7 +35,7 @@ const HTTP3_OFFERED: &str = "on";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
-const SERVER_ROUTES: [&str; 2] = ["/api", "/auth"];
+const SERVER_ROUTES: [&str; 6] = ["/api", "/auth", "/f", "/link", "/mail", "/remote-media"];
 const HASHED: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "no-cache";
 const READS: &str = "GET, HEAD";
@@ -341,8 +341,8 @@ mod tests {
     use super::{
         BUILD_PLACEHOLDER, ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML,
         HTTP3_OFFERED, HTTP3_PLACEHOLDER, INDEX, INDEX_PAGE, INFLATIONS, JAVASCRIPT,
-        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset, page,
-        page_policy, serve, web_ui_build,
+        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset,
+        is_server_route, page, page_policy, serve, web_ui_build,
     };
     use crate::connect::OffersHttp3;
     use crate::stamp::STAMP_FILE;
@@ -394,6 +394,19 @@ mod tests {
                 .unwrap()
                 .trim_end_matches(GZIP_SUFFIX)
         )
+    }
+
+    #[test_case("/api/no-such-route", true ; "api")]
+    #[test_case("/auth", true ; "auth")]
+    #[test_case("/f/elsewhere/media/abc/frame", true ; "node_frame")]
+    #[test_case("/files", false ; "page_sharing_the_frame_prefix")]
+    #[test_case("/link/gather", true ; "link")]
+    #[test_case("/mail/send", true ; "mail")]
+    #[test_case("/remote-media/ticket", true ; "remote_media")]
+    #[test_case("/mailbox", false ; "page_sharing_a_prefix")]
+    #[test_case("/sessions", false ; "page")]
+    fn a_server_route_is_never_the_page(path: &str, server_route: bool) {
+        assert_eq!(is_server_route(path), server_route);
     }
 
     #[test_case(None, false ; "missing")]
@@ -788,6 +801,7 @@ mod tests {
     #[test_case("/api" ; "api")]
     #[test_case("/api/missing" ; "unknown_api_route")]
     #[test_case("/auth/missing" ; "unknown_auth_route")]
+    #[test_case("/link/missing" ; "unknown_link_route")]
     fn server_paths_never_fall_back_to_the_page(path: &str) {
         let server = TestServer::start();
 

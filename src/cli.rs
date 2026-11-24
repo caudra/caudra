@@ -220,7 +220,7 @@ pub struct Cli {
     #[arg(long, value_name = "HUB", conflicts_with = "print")]
     pub link: Vec<String>,
 
-    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a link to a hub that reaches the node
+    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a server running on this machine with this state directory
     #[arg(
         long,
         value_name = "NODE/SESSION",
@@ -1569,8 +1569,8 @@ pub enum ServeAction {
         #[arg(long, value_name = "NAME|IP")]
         interface: Option<String>,
     },
-    /// List the Caudra processes paired with the running server, revoke one, or let its TUI
-    /// open sessions here
+    /// List the Caudra processes paired with the running server, change what it grants one, or
+    /// revoke one
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
@@ -1617,27 +1617,22 @@ pub enum ConnectAction {
 pub enum NodesAction {
     /// List every paired node and each process of this machine linked now
     List,
+    /// Grant a node exactly the scopes named, among sessions, workbench, terminal, browser,
+    /// mail, and mail:wake
+    Grant {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+        #[arg(required_unless_present = "none", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Take every scope away. The node stays paired
+        #[arg(long, conflicts_with = "scopes")]
+        none: bool,
+    },
     /// Close every link of a node and refuse it from then on
     Revoke {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
     },
-    /// Let a node's TUI open sessions through the running server, or stop it.
-    /// Pairing never allows it
-    Tui {
-        /// The node's id, as caudra serve nodes list prints it
-        id: String,
-        #[arg(value_enum)]
-        grant: TuiGrant,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum TuiGrant {
-    /// Allow it
-    On,
-    /// Take it away
-    Off,
 }
 
 #[derive(Subcommand)]
@@ -2446,14 +2441,14 @@ mod tests {
         "revoke_node"
     )]
     #[test_case(
-        &["caudra", "serve", "nodes", "tui", NODE_ID, "on"],
-        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::On } } ;
-        "grant_a_nodes_tui"
+        &["caudra", "serve", "nodes", "grant", NODE_ID, "sessions", "mail:wake"],
+        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: vec!["sessions".to_owned(), "mail:wake".to_owned()], none: false } } ;
+        "grant_node"
     )]
     #[test_case(
-        &["caudra", "serve", "nodes", "tui", NODE_ID, "off"],
-        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::Off } } ;
-        "take_a_nodes_tui_grant_away"
+        &["caudra", "serve", "nodes", "grant", NODE_ID, "--none"],
+        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: Vec::new(), none: true } } ;
+        "grant_no_scope"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();
@@ -2490,6 +2485,12 @@ mod tests {
         assert!(
             matches!(cli.command, Some(Command::Connect { location: Some(location), yes: true, action: None }) if location.as_str() == choice)
         );
+    }
+
+    #[test_case(&["caudra", "serve", "nodes", "grant", NODE_ID]; "no_scope_without_none")]
+    #[test_case(&["caudra", "serve", "nodes", "grant", NODE_ID, "sessions", "--none"]; "scopes_and_none")]
+    fn grant_refuses_an_ambiguous_scope_list(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "connect", "--location", "asia"]; "unknown_location")]

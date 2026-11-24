@@ -1,6 +1,7 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+mod access;
 mod accounts;
 mod acp_socket;
 mod addresses;
@@ -133,7 +134,7 @@ use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
-use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
+use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
@@ -160,14 +161,14 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
-    HeadlessNode, LinkPath, LinkPhase, LinkStore, LinkTransport, LinkWatch, LinkedControl,
-    LinkedHubStatus, LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE,
-    NO_NODES_LINE, NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE,
-    NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy,
-    PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_mail_token,
-    create_mail_subscription, create_mail_token, grant_tui, hub_lines, hub_reach, hub_status,
-    invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines, pair_hub, pause_mail,
-    remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
+    AttachError, HeadlessNode, LinkPath, LinkPhase, LinkStore, LinkTransport, LinkWatch,
+    LinkedControl, LinkedHubStatus, LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError,
+    MailLink, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE,
+    NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN, NOT_ON_HUB, NOT_THE_HUB, NodeError, NodeLabel,
+    NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
+    change_mail_token, create_mail_subscription, create_mail_token, grant_node, hub_lines,
+    hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines,
+    pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -411,6 +412,8 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
+    #[error("{name} is not a scope. The scopes are {known}")]
+    UnknownScope { name: String, known: String },
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },
@@ -670,6 +673,7 @@ impl Server {
             started_at: Timestamp::now(),
             ephemeral: state_dir.is_ephemeral(),
             web_ui: web_ui_build(),
+            host: link::machine_name(),
         };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
@@ -756,7 +760,7 @@ impl Server {
             state_dir: state_dir.clone(),
             projects,
             take_overs,
-            prefix: SELF_PREFIX.to_owned(),
+            frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
         }));

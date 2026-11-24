@@ -1026,7 +1026,7 @@ impl QuestionForm {
 
     /// The `request_secret` card: one masked field, whose text only ever
     /// leaves the form as a [`SecretReply`].
-    fn is_secret(&self) -> bool {
+    pub(crate) fn is_secret(&self) -> bool {
         self.questions
             .first()
             .is_some_and(|question| question.answer.is_secret())

@@ -26,7 +26,8 @@ import { createHolePunch } from "~/servers/hole-punch"
 import { socketOrigin } from "~/servers/nearby"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
-import { quicSockets, socketTransports } from "~/servers/quic"
+import { hearOpenings, quicSockets, socketTransports } from "~/servers/quic"
+import type { SocketTransport } from "~/servers/quic-sockets"
 import type { ServerRecord } from "~/servers/registry"
 import type { Route } from "~/servers/route"
 import { createUpgrade } from "~/servers/upgrade"
@@ -54,7 +55,7 @@ const IMAGES_KEPT = 16
 /** The close code a terminal socket that never dialled reports, as a dropped connection does. */
 const NEVER_DIALLED = 1006
 
-export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline">>
+export type RecordChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline" | "hostName">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
 export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
@@ -69,6 +70,8 @@ export interface MediaAccess {
 export interface ServerConnection {
   readonly id: string
   readonly store: AppStore
+  /** What the web keeps in `localStorage` for this server, which the app's screens keep their own state in too. */
+  readonly storage: TokenStorage
   readonly probeFailure: StoreApi<ConnectionFailure | null>
   /** How the last probe of each kind of address ended, for diagnostics. */
   readonly probes: StoreApi<ProbeOutcomes>
@@ -97,8 +100,8 @@ export interface ServerConnection {
 export interface ConnectionDeps {
   storage: TokenStorage
   notify: Notifier
-  /** Hears the addresses the server listed, and the one that last answered. */
-  changed: (change: AddressChange) => void
+  /** Hears the addresses the server listed, the one that last answered, and the machine's name. */
+  changed: (change: RecordChange) => void
   files: ServerFiles
   /** Follows the turn a prompt to `sessionId` on `node` starts, as the prompt goes out. */
   followTurn: (node: NodeId, sessionId: string) => Promise<void>
@@ -136,6 +139,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let origin = new URL(initial)
   let addresses: Address[] = server.addresses
   let lastWorking = server.lastWorking
+  let hostName = server.hostName
   let routed: string | null = null
   let routedNode: NodeId | undefined
   let awake = true
@@ -188,6 +192,11 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       return awake && token && trust.admits(at) ? { [AUTHORIZATION]: `${BEARER}${token}`, [USER_AGENT_HEADER]: USER_AGENT } : null
     },
     later,
+    begun: quicSockets.begun,
+    punched: () => {
+      store.getState().moveChatSockets()
+      store.getState().moveTerminalSockets()
+    },
   })
 
   /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
@@ -362,6 +371,12 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     refreshMedia()
   }
 
+  store.subscribe(({ info }) => {
+    if (info?.host === undefined || info.host === hostName || cancelled()) return
+    hostName = info.host
+    changed({ hostName })
+  })
+
   store.subscribe((state, previous) => {
     if (state.connection === previous.connection) return
     signingIn = undefined
@@ -437,16 +452,27 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
   }
 
-  /** Punches past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Never while sockets open over QUIC on a nearby route. */
-  function considerPunch() {
+  /** The origin to punch toward past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Else null, and punching stops. Never while sockets open over QUIC on a nearby route. */
+  function punchOrigin(): string | null {
     const at = origin.origin
     const paths = direct.getState()
     if (!awake || cancelled() || kindOf(at) !== "connect" || paths?.host !== origin.hostname || !paths.candidates.some(punchable)) {
       holePunch.stop()
-      return
+      return null
     }
     dropNearby()
-    holePunch.heard(at, socketTransports.getState()[origin.host])
+    return at
+  }
+
+  function considerPunch() {
+    const at = punchOrigin()
+    if (at !== null) holePunch.heard(at, socketTransports.getState()[origin.host])
+  }
+
+  function socketOpened(host: string, transport: SocketTransport, socket: number) {
+    if (host !== origin.host) return
+    const at = punchOrigin()
+    if (at !== null) holePunch.opened(at, transport, socket)
   }
 
   /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
@@ -626,6 +652,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   return {
     id: server.id,
     store,
+    storage,
     probeFailure,
     probes,
     media,
@@ -650,7 +677,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
     wake: async () => {
       stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
-      stopHearingSockets ??= socketTransports.subscribe(considerPunch)
+      stopHearingSockets ??= hearOpenings(socketOpened)
       await resume()
     },
     suspend: () => {

@@ -4,6 +4,13 @@ import type { ComponentProps, ReactNode } from "react"
 
 export const OPEN_IN_TASKS = "Open in Tasks"
 
+declare module "@tanstack/history" {
+  interface HistoryState {
+    /** A link to a task asked for its conversation, which the Tasks panel opens once. */
+    openTask?: boolean
+  }
+}
+
 export function TaskLink({
   taskId,
   sessionId,
@@ -40,9 +47,10 @@ export function TaskLink({
         )
           return
         event.preventDefault()
+        const state = { openTask: true }
         if (sessionId)
-          void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search })
-        else void router.navigate({ to: ".", search })
+          void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search, state })
+        else void router.navigate({ to: ".", search, state })
       }}
     >
       {children}

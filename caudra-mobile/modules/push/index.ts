@@ -1,10 +1,13 @@
 import { requireOptionalNativeModule, type EventSubscription } from "expo-modules-core"
 
-export interface Distributor {
+/** `google` is the FCM distributor built into this app; `unifiedpush` is a distributor app installed on the phone. */
+export type PushChannelKind = "google" | "unifiedpush"
+
+/** A push service the phone can deliver through now. */
+export interface PushChannel {
   id: string
   name: string
-  /** The FCM distributor built into this app, used when no other is installed. */
-  embedded: boolean
+  kind: PushChannelKind
   saved: boolean
 }
 
@@ -49,6 +52,7 @@ export type PushEvent = { instance: string } & (
   | ({ type: "opened" } & OpenedNotification)
   | { type: "unfollowed"; node: string; session: string; gen: number }
   | { type: "followEnded"; node: string; session: string; gen: number }
+  | { type: "probe"; probe: string }
 )
 
 /** This install's Web Push keys for one server, base64url: its P-256 public key, uncompressed, and that server's auth secret. */
@@ -65,14 +69,22 @@ interface NotificationEvents {
 
 interface PushModule extends NotificationEvents {
   bindAnswers(instance: string, binding: string | null): void
-  distributors(): Distributor[]
-  useDistributor(id: string | null): void
-  useCurrentOrDefaultDistributor(): Promise<string | null>
+  /** Google only with Play services and a build that holds it, then each installed distributor. */
+  channels(): PushChannel[]
+  useChannel(id: string | null): void
+  /** Whether Android lets distributor `id` run unrestricted in the background; null for Google, which Play services runs. */
+  channelBackground(id: string): boolean | null
+  /** Opens Android's app info page of package `id`, where its battery use can be unrestricted. */
+  openAppInfo(id: string): void
+  /** Whether the user turned off the Sessions notification category. */
+  sessionsChannelBlocked(): boolean
+  openSessionsChannelSettings(): void
   registerInstance(vapid: string, instance: string): void
   unregisterInstance(instance: string): void
   subscriptionFor(instance: string): Subscription | null
   takeUnregistered(): string[]
-  pickDistributor(): Promise<string | null>
+  /** The probe of the last test push server `instance` sent that arrived, once. */
+  takeProbe(instance: string): string | null
   notificationsAllowed(): boolean
   /** Lets live pushes of follow `gen` (or a newer one) show a card. */
   armFollow(instance: string, node: string, session: string, gen: number): void

@@ -241,6 +241,15 @@ test("a new terminal asks the server for a shell in the directory, and answers t
   expect(started).toEqual(terminal(SHOWN))
 })
 
+test("a new terminal the event stream told of before the server answered lists once", async () => {
+  const { store, hear } = rig([terminal(SHOWN)])
+  const started = store.getState().openTerminal(DIR)
+  hear()
+  await started
+
+  expect(store.getState().terminals).toEqual([terminal(SHOWN)])
+})
+
 test("a terminal the server refused answers why, and keeps it as the terminal error", async () => {
   const { store } = rig([], memoryStorage(), null, REFUSAL)
 

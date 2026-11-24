@@ -3,10 +3,11 @@ import { fireEvent, render, screen, within } from "@testing-library/react-native
 import type { ReactElement } from "react"
 
 import { NEEDS_ANSWER } from "@/chat/children/words"
+import { ownerText, SHELL_COMMAND } from "@/chat/shell-view"
 import type { Ask, Subagent } from "@/chat/types"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import type { SessionStatus } from "@/events/stream"
-import { LIST_FEATURE, type Task, type TaskList } from "@/orchestration/model"
+import { BACKGROUND, FOREGROUND_TIP, LIST_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { ActivityChip, ActivitySheet, armedText, failedText, moreText, RUNNING_AGENTS, runningText, SHELLS, WAITING_FOR_YOU, waitingText } from "~/chat/activity-sheet"
 import type { ChatSheet } from "~/chat/sheets"
@@ -21,7 +22,11 @@ const AGENT_TASK: Task = {
 }
 const SHELL_TASK: Task = { ...AGENT_TASK, kind: "shell", task_id: "shell-1", invocation_id: "invocation-2", call_id: "call-2", label: "bun run dev" }
 const LIST: TaskList = { tasks: [AGENT_TASK, SHELL_TASK], workflows: [] }
-const TOLD: SessionStatus = { session: SESSION, state: null, subagents: [{ id: WORKER.id, name: WORKER.label, started_at_ms: 1000 }], more: 2, holder: null, shells: 1 }
+const FOREGROUND_CALL = "call-3"
+const TOLD: SessionStatus = {
+  session: SESSION, state: null, subagents: [{ id: WORKER.id, name: WORKER.label, started_at_ms: 1000 }], more: 2, holder: null, shells: 2,
+  running_shells: [{ call_id: FOREGROUND_CALL, subagent: WORKER.id, started_at_ms: 1000 }],
+}
 const AGENT_ROWS = [WORKER, ASKER].length
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
@@ -54,7 +59,7 @@ test("the chip counts what runs, badges what waits and failed, and opens the act
   expect(open).toHaveBeenCalledWith({ kind: "activity" })
 })
 
-test("the sheet lists each group and opens each row where it lives", async () => {
+test("the sheet lists each group with how each runs and opens each row where it lives", async () => {
   const open = await renderWith(busyStore(), (open) => <ActivitySheet sessionId={SESSION} open={open} onClose={jest.fn()} />)
   const agents = within(await screen.findByLabelText(RUNNING_AGENTS))
   expect(agents.getByText(moreText(TOLD.subagents.length + TOLD.more - AGENT_ROWS))).toBeOnTheScreen()
@@ -63,8 +68,19 @@ test("the sheet lists each group and opens each row where it lives", async () =>
   const worker: ChatSheet = { kind: "child", subagentId: WORKER.id, task: AGENT_TASK }
   expect(open.mock.lastCall).toEqual([worker])
 
-  await fireEvent.press(within(screen.getByLabelText(SHELLS)).getByRole("button", { name: new RegExp(SHELL_TASK.label) }))
-  expect(open).toHaveBeenLastCalledWith({ kind: "background", at: { kind: "task", taskId: SHELL_TASK.task_id } })
+  expect(agents.getByLabelText(BACKGROUND)).toBeOnTheScreen()
+
+  const shells = within(screen.getByLabelText(SHELLS))
+  const foreground = within(shells.getByRole("button", { name: new RegExp(SHELL_COMMAND) }))
+  expect(foreground.getByLabelText(FOREGROUND_TIP)).toBeOnTheScreen()
+  expect(foreground.getByText(ownerText(WORKER.label))).toBeOnTheScreen()
+  expect(foreground.getByTestId("activity-shell-clock")).toBeOnTheScreen()
+  await fireEvent.press(shells.getByRole("button", { name: new RegExp(SHELL_COMMAND) }))
+  expect(open).toHaveBeenLastCalledWith({ kind: "shell", shell: { callId: FOREGROUND_CALL, lane: WORKER.id } })
+  const background = shells.getByRole("button", { name: new RegExp(SHELL_TASK.label) })
+  expect(within(background).getByLabelText(BACKGROUND)).toBeOnTheScreen()
+  await fireEvent.press(background)
+  expect(open).toHaveBeenLastCalledWith({ kind: "shell", shell: { callId: SHELL_TASK.call_id, lane: null, taskId: SHELL_TASK.task_id } })
 
   const waiting = within(screen.getByLabelText(WAITING_FOR_YOU))
   expect(waiting.getByText(NEEDS_ANSWER)).toBeOnTheScreen()

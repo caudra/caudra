@@ -2,6 +2,7 @@ import type { ReactNode } from "react"
 import { cn } from "cn"
 import { CopyIcon, ExternalLinkIcon, GitCommitVerticalIcon, MoreHorizontalIcon } from "lucide-react"
 
+import { BadgeStack, stackLabel } from "#web/components/badge-stack"
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
@@ -10,7 +11,7 @@ import { OriginChip, type OriginTarget } from "#web/sessions/origin-chip"
 import { SHORT_HASH } from "@/workbench/model"
 import { openOnHost, openOnLabel } from "./commit-detail"
 import { relativeTime, type Ref } from "./graph/format"
-import { Badge } from "./graph/row"
+import { Badge, FRONT_WIDTH, PillLayer, REFS_NOUN } from "./graph/row"
 import { SessionLines } from "./graph/session-marks"
 import type { BranchSession } from "./graph/sessions"
 
@@ -62,13 +63,15 @@ export function CommitSummary({ commit, color, actions, page = false }: { commit
   </div>
 }
 
-/** The first of `refs` as a pill, counting the rest, which its title names. */
+/** The first of `refs` as a pill, with the rest stacked behind it. */
 function RefPill({ refs, color }: { refs: readonly Ref[]; color: string }) {
   const [first, ...rest] = refs
   if (!first) return null
-  return <Badge reference={first} color={color} title={refs.map(ref => ref.name).join(", ")} className="max-w-40 shrink-0">
-    {rest.length > 0 && <span className="shrink-0 tabular-nums">+{rest.length}</span>}
-  </Badge>
+  const badge = (ref: Ref, className?: string) => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} className={className} />
+  if (rest.length === 0) return badge(first, cn(FRONT_WIDTH, "shrink-0"))
+  return <BadgeStack label={stackLabel(refs.map(ref => ref.name), REFS_NOUN)} shape="pill" className="shrink-0" front={badge(first, cn(FRONT_WIDTH, "shrink-0"))} back={rest.map(() => <PillLayer color={color} />)} more={rest.length}>
+    {() => refs.map(ref => badge(ref))}
+  </BadgeStack>
 }
 
 /** A commit's page on its code host, its hash to copy, and its parents, in a menu. */

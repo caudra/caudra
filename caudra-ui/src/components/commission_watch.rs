@@ -33,8 +33,7 @@ pub const LIVE_VIEW_PRIVATE: &str = "the assignee's session is private, paused o
 pub const LIVE_VIEW_READ_ONLY_UNSUPPORTED: &str =
     "the assignee's machine runs a Caudra that cannot open a session read-only";
 const NOT_LIVE: &str = "no attempt has claimed the commission yet";
-const NO_LINK: &str =
-    "watching needs [experimental] serve and this TUI linked to the hub that runs the commission";
+const NO_LINK: &str = "watching needs [experimental] serve and this TUI on the hub's machine. From another machine, watch it in the web UI";
 const UNKNOWN_SESSION: &str = "the hub names a session this TUI cannot read";
 /// The commission call's argument naming the assignee of a request.
 const TARGET_FIELD: &str = "target";

@@ -24,6 +24,8 @@ export interface ChatServices {
   sessionId?: string
   rootSessionId?: string
   childConversation?: boolean
+  /** The child whose conversation the rows are, by the key the root session keeps it under. */
+  lane?: string
   /** The rows are a side thread's, which the session's history never holds. */
   sideThread?: boolean
   outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>

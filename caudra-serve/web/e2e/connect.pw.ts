@@ -14,7 +14,7 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], direct_missing: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, device_host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], direct_missing: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 }, kept: [] }
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION_MESSAGE = "This device was reported for phishing."
 const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
@@ -279,8 +279,8 @@ test("Auto confirms a legacy address move while connect is off", async ({ page }
 })
 
 test("Nodes pairs through connect and remembers a direct interface", async ({ page }) => {
-  const direct = "ws://192.0.2.7:4610/api/link#v=1&id=a&secret=s&hub=h"
-  const connect = `wss://${HOST}/api/link#v=1&id=a&secret=s&hub=h&via=connect`
+  const direct = "ws://192.0.2.7:4610/link#v=1&id=a&secret=s&hub=h"
+  const connect = `wss://${HOST}/link#v=1&id=a&secret=s&hub=h&via=connect`
   await page.route("**/api/nodes/invitations", (route) => route.fulfill({ json: {
     urls: [direct, connect], interfaces: [DIRECT], qr_codes: [DIRECT_QR, QR], expires_at: Date.now() + 300_000,
   } }))

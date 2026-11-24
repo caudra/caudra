@@ -33,7 +33,7 @@ private const val OPENED = "opened"
 private const val OPENED_INSTANCE = "opened.instance"
 private const val UNREGISTERED = "unregistered"
 private const val ALLOWED = "allowed."
-private const val CHANNEL = "caudra.sessions"
+internal const val SESSIONS_CHANNEL = "caudra.sessions"
 private const val CHANNEL_NAME = "Sessions"
 private const val QUIET_CHANNEL = "caudra.quiet"
 private const val QUIET_CHANNEL_NAME = "Quiet session updates"
@@ -41,6 +41,7 @@ private const val NOTIFICATION_ID = 0
 private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
 private const val TEST_ID = "push-test"
 private const val DIGEST_ID = "digest"
+private const val PROBE = "probe"
 
 /** Hands push events to the module while JavaScript runs; drops them otherwise. */
 internal object PushEvents {
@@ -97,10 +98,29 @@ internal class PushStore(context: Context) {
     preferences.edit().remove(key(ENDPOINT, instance)).remove(key(P256DH, instance)).remove(key(AUTH, instance)).apply()
   }
 
+  /** Drops every server's endpoint, which belonged to the distributor the phone no longer uses. */
+  fun clearSubscriptions() {
+    val fields = listOf(ENDPOINT, P256DH, AUTH).map { ".$it" }
+    val editor = preferences.edit()
+    preferences.all.keys.filter { key -> fields.any(key::endsWith) }.forEach(editor::remove)
+    editor.apply()
+  }
+
   fun unregistered(instance: String) {
     clear(instance)
     val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty() + instance
     preferences.edit().putStringSet(UNREGISTERED, pending).apply()
+  }
+
+  /** Keeps the probe of a test push that arrived, so a check that resumes after JavaScript paused still sees it. */
+  fun saveProbe(instance: String, probe: String) {
+    preferences.edit().putString(key(PROBE, instance), probe).apply()
+  }
+
+  fun takeProbe(instance: String): String? {
+    val probe = preferences.getString(key(PROBE, instance), null) ?: return null
+    preferences.edit().remove(key(PROBE, instance)).apply()
+    return probe
   }
 
   fun takeUnregistered(): List<String> {
@@ -135,6 +155,10 @@ class PushReceiver : PushService() {
     }
     runCatching {
       val payload = JSONObject(String(message.content))
+      testProbe(payload)?.let { probe ->
+        PushStore(this).saveProbe(instance, probe)
+        PushEvents.emit(PROBE, bundleOf("instance" to instance, PROBE to probe))
+      }
       when (delivery(payload, inForeground())) {
         Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
         Delivery.ALERT -> PushNotifications.notify(this, payload, instance)
@@ -151,7 +175,7 @@ internal data class AlertChannel(val id: String, val name: String, val importanc
 /** A quiet alert, such as a routine finished turn, goes to a low-importance channel: no sound and no heads-up banner. */
 internal fun alertChannel(payload: JSONObject): AlertChannel =
   if (payload.optBoolean("quiet")) AlertChannel(QUIET_CHANNEL, QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW)
-  else AlertChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
+  else AlertChannel(SESSIONS_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
 
 internal data class AlertText(val title: String, val body: String)
 
@@ -170,6 +194,10 @@ internal fun alertTexts(payload: JSONObject): AlertTexts {
   }
   return AlertTexts(AlertText(payload.optString("name", title), body), AlertText(title, body))
 }
+
+/** The probe a test push carries, which tells the app's notification check that its own test arrived. */
+internal fun testProbe(payload: JSONObject): String? =
+  payload.optString(PROBE).takeIf { payload.optString("id") == TEST_ID && it.isNotEmpty() }
 
 /** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
 internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {

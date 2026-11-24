@@ -38,6 +38,7 @@ const TERMINAL = 3
 const TICKET = "ticket"
 const EARLIER = "earlier"
 const LIVE = "live"
+const STALE = "stale"
 /** A close that is not the server's exit: the page went away. */
 const DROPPED = 1006
 const TRUNCATED_AT = 4096
@@ -354,6 +355,39 @@ test("a dropped socket reconnects from what the screen shows, with a fresh ticke
   expect(delays).toEqual([RETRY_FIRST_MS])
   expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, LIVE.length])
   expect(tickets).toHaveLength(2)
+})
+
+test("a route that opened takes the open socket's place once its own socket opened, from what the screen shows", async () => {
+  const { link, shown, opened, timers, settled } = rig()
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(EARLIER))
+
+  await link.supersede()
+  await settled()
+  opened[0]!.events.frame(output(STALE))
+  opened[1]!.events.frame(control(EARLIER.length, false))
+  opened[1]!.events.frame(output(LIVE))
+
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, EARLIER.length])
+  expect(opened.map((socket) => socket.closed)).toEqual([true, false])
+  expect(shown).toEqual([EARLIER, LIVE])
+  expect(timers.map((timer) => timer.ms)).not.toContain(RETRY_FIRST_MS)
+})
+
+test("a socket that closed before it could take the open one's place leaves it carrying the terminal", async () => {
+  const { link, shown, opened, settled } = rig(undefined, false, undefined, true)
+  await settled()
+  opened[0]!.events.opened()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  await link.supersede()
+  opened[1]!.events.closed(DROPPED)
+  opened[0]!.events.frame(output(LIVE))
+
+  expect(opened).toHaveLength(2)
+  expect(opened[0]!.closed).toBe(false)
+  expect(shown).toEqual([LIVE])
 })
 
 test("a socket that fell behind reconnects at once, from what the screen shows", async () => {

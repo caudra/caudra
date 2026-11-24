@@ -69,13 +69,15 @@ export function keptOf(group: readonly ServerRecord[], storageFor: (id: string) 
   })[0]!
 }
 
-/** `kept` with the addresses of `dropped` it lacks after its own, and its own last working address. */
+/** `kept` with the addresses of `dropped` it lacks after its own, its own last working address, and its own name, else the first one chosen for `dropped`. */
 export function mergedRecord(kept: ServerRecord, dropped: readonly ServerRecord[]): ServerRecord {
   const addresses = [...kept.addresses]
   for (const address of dropped.flatMap((server) => server.addresses)) {
     if (!addresses.some(({ url }) => url === address.url)) addresses.push(address)
   }
-  return { ...kept, addresses }
+  const label = kept.label ?? dropped.find((server) => server.label !== undefined)?.label
+  const hostName = kept.hostName ?? dropped.find((server) => server.hostName !== undefined)?.hostName
+  return { ...kept, addresses, ...(label !== undefined && { label }), ...(hostName !== undefined && { hostName }) }
 }
 
 /** Copies what `from` keeps on the phone and `to` does not hold yet, such as drafts, layouts and whether notifications are on, but no sign-in. */

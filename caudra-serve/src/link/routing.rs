@@ -19,6 +19,15 @@ const SESSION_OUTSIDE_ROOTS: &str =
 const SESSION_NOT_SERVED: &str = "session is not served by this process";
 const MISSING_DIRECTORY: &str = "Choose the new session's directory";
 const NO_INSTANCE: &str = "No linked instance admits this request";
+/// The first segment of each node route, relative to the node's prefix.
+const TERMINALS_SEGMENT: &str = "terminals";
+const BROWSER_SEGMENT: &str = "browser";
+const OVERVIEW_SEGMENT: &str = "overview";
+const WORKTREES_SEGMENT: &str = "worktrees";
+const SESSIONS_SEGMENT: &str = "sessions";
+const PROJECTS_SEGMENT: &str = "projects";
+const FOLDERS_SEGMENT: &str = "folders";
+const MEDIA_SEGMENT: &str = "media";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Selection {
@@ -114,26 +123,31 @@ impl IntoResponse for RoutingRefusal {
 }
 
 impl Selection {
-    pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Self {
+    /// The selection for an HTTP request for `path`, relative to a node's
+    /// prefix, with the service it reaches, `None` for its sessions and
+    /// projects. A path whose first segment no node route starts with
+    /// reaches nothing, so no scope covers it.
+    pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Option<Self> {
         self.http = true;
         self.mutation = mutation;
         let mut parts = path.trim_start_matches('/').split('/');
-        self.service = match parts.next() {
-            Some("terminals") => Some(LinkService::Terminal),
-            Some("browser") => Some(LinkService::Browser),
-            Some("overview") => Some(LinkService::Workbench),
-            Some("worktrees") if parts.nth(1).is_some_and(|part| part != "sessions") => {
+        self.service = match parts.next()? {
+            TERMINALS_SEGMENT => Some(LinkService::Terminal),
+            BROWSER_SEGMENT => Some(LinkService::Browser),
+            OVERVIEW_SEGMENT => Some(LinkService::Workbench),
+            WORKTREES_SEGMENT if parts.nth(1).is_some_and(|part| part != SESSIONS_SEGMENT) => {
                 Some(LinkService::Workbench)
             }
-            Some("sessions") => {
+            SESSIONS_SEGMENT => {
                 if let Some(session) = parts.next().filter(|id| id.parse::<SessionRef>().is_ok()) {
                     self.session = Some(session.to_owned());
                 }
                 None
             }
-            _ => None,
+            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT => None,
+            _ => return None,
         };
-        self
+        Some(self)
     }
 
     fn reason(&self, policy: &PolicyView) -> Option<String> {
@@ -332,8 +346,9 @@ mod tests {
     #[test_case("ticket", true; "intel_ticket_mutation")]
     #[test_case("connect", true; "intel_upgrade_mutation")]
     fn intel_is_a_workbench_service_and_respects_pause(operation: &str, mutation: bool) {
-        let selection =
-            Selection::default().for_http(&format!("/worktrees/tree/intel/{operation}"), mutation);
+        let selection = Selection::default()
+            .for_http(&format!("/worktrees/tree/intel/{operation}"), mutation)
+            .unwrap();
         assert_eq!(selection.service, Some(LinkService::Workbench));
         let policy = PolicyView {
             revision: 1,
@@ -359,8 +374,31 @@ mod tests {
     #[test_case("/worktrees/tree/git/graph"; "worktree_route")]
     fn workbench_routes_need_the_workbench_service(path: &str) {
         assert_eq!(
-            Selection::default().for_http(path, false).service,
-            Some(LinkService::Workbench)
+            Selection::default()
+                .for_http(path, false)
+                .map(|selection| selection.service),
+            Some(Some(LinkService::Workbench))
+        );
+    }
+
+    #[test_case("/sessions/search", Some(None); "sessions")]
+    #[test_case("/projects", Some(None); "projects")]
+    #[test_case("/worktrees/tree/sessions", Some(None); "worktree_sessions")]
+    #[test_case("/media/hash/frame-ticket", Some(None); "media")]
+    #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
+    #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
+    #[test_case("/f/media/hash/frame", None; "frame_segment")]
+    #[test_case("/unknown", None; "unknown_segment")]
+    #[test_case("", None; "empty")]
+    fn a_route_reaches_its_service_and_an_unknown_one_nothing(
+        path: &str,
+        expected: Option<Option<LinkService>>,
+    ) {
+        assert_eq!(
+            Selection::default()
+                .for_http(path, false)
+                .map(|selection| selection.service),
+            expected
         );
     }
 

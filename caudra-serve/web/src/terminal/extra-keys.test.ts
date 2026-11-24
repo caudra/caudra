@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { extraKeyBytes, withAlt, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { APP_FN_KEY, APP_KEY_ROWS, extraKeyBytes, KEY_ROW, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
 
 const NORMAL = { applicationCursor: false, control: false, alt: false }
 const APPLICATION = { ...NORMAL, applicationCursor: true }
@@ -64,4 +64,58 @@ test.each([
   ["\x1b[A", "\x1b[A"]
 ])("Ctrl with %j sends %j", (typed, bytes) => {
   expect(withControl(typed)).toBe(bytes)
+})
+
+test.each<[string, boolean, string]>([
+  ["w", false, "\x1b[A"],
+  ["W", false, "\x1b[A"],
+  ["a", false, "\x1b[D"],
+  ["s", true, "\x1bOB"],
+  ["d", true, "\x1bOC"],
+  ["p", false, "\x1b[5~"],
+  ["n", true, "\x1b[6~"],
+  ["t", false, "\t"],
+  ["e", false, "\x1b"],
+  ["i", false, "\x1b[2~"],
+  ["h", false, "~"],
+  ["u", false, "_"],
+  ["l", false, "|"],
+  [".", false, "\x1c"],
+  ["b", false, "\x1bb"],
+  ["F", false, "\x1bf"],
+  ["x", false, "\x1bx"],
+  ["1", false, "\x1bOP"],
+  ["4", false, "\x1bOS"],
+  ["5", false, "\x1b[15~"],
+  ["6", false, "\x1b[17~"],
+  ["9", false, "\x1b[20~"],
+  ["0", false, "\x1b[21~"],
+  ["c", false, "c"],
+  ["ws", false, "ws"],
+  ["\x1b[A", false, "\x1b[A"]
+])("Fn with %j, application cursor %p, sends %j", (typed, applicationCursor, bytes) => {
+  expect(withFn(typed, { applicationCursor })).toBe(bytes)
+})
+
+test("the page's row keeps its keys, labels and names", () => {
+  expect(KEY_ROW.map(({ key, label, name }) => [key, label, name])).toEqual([
+    ["Escape", "Esc", "Escape"],
+    ["Control", "Ctrl", "Control"],
+    ["Tab", "Tab", "Tab"],
+    ["ArrowLeft", "←", "Left arrow"],
+    ["ArrowUp", "↑", "Up arrow"],
+    ["ArrowDown", "↓", "Down arrow"],
+    ["ArrowRight", "→", "Right arrow"],
+  ])
+})
+
+test("the app's rows are even and name every key and swipe once", () => {
+  const faces = [APP_FN_KEY, ...APP_KEY_ROWS.flat().flatMap((key) => (key.popup ? [key, key.popup] : [key]))]
+  expect(new Set(APP_KEY_ROWS.map((row) => row.length)).size).toBe(1)
+  expect(new Set(faces.map(({ name }) => name)).size).toBe(faces.length)
+})
+
+test("Shift Tab, a swipe up from Tab, types back tab", () => {
+  const tab = APP_KEY_ROWS.flat().find(({ name }) => name === "Tab")
+  expect(tab?.popup?.press).toEqual({ text: "\x1b[Z" })
 })

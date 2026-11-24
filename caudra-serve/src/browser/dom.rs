@@ -32,7 +32,7 @@ const HTML: &str = "text/html; charset=utf-8";
 /// A resource is the page's own sub-resource and runs nothing when opened by itself.
 pub(super) const RESOURCE_CSP: &str = "sandbox; default-src 'none'";
 const RESOURCE_CACHE: &str = "private, max-age=300";
-pub(super) const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
+pub(crate) const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
 pub(super) const CROSS_ORIGIN: &str = "cross-origin";
 const NO_SUCH_COPY: &str = "No DOM view with that capability is open in this project's browser";
@@ -42,7 +42,7 @@ pub(super) struct FrameQuery {
     ticket: Option<String>,
 }
 
-/// Where the node under `prefix` serves the resources of `project`'s DOM views.
+/// Where the node whose frames sit under `prefix` serves the resources of `project`'s DOM views.
 pub(super) fn resources(prefix: &str, project: &str) -> String {
     format!("{prefix}/browser/{project}/dom/res")
 }
@@ -104,7 +104,7 @@ pub(super) async fn frame_ticket(
     Ok(Json(DomFrameTicketReply {
         url: format!(
             "{}/browser/{project}/dom/frame/{}?ticket={}",
-            state.prefix,
+            state.frame_prefix,
             request.capability,
             ticket.expose()
         ),
@@ -132,7 +132,7 @@ pub(super) async fn frame(
     let nonce = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let policy = HeaderValue::from_str(&frame_policy(
         host,
-        &resources(&state.prefix, &project),
+        &resources(&state.frame_prefix, &project),
         &id,
         &nonce,
     ))

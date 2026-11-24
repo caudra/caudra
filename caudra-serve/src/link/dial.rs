@@ -44,7 +44,7 @@ use url::{Host, Url};
 
 #[cfg(unix)]
 use super::channels::serve_control;
-use super::channels::{Served, serve_link};
+use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
@@ -514,7 +514,7 @@ impl Dialer {
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
-            authorize: Arc::new(|_| Ok(())),
+            authorize: Arc::new(admit_from_hub),
         };
         match Link::start(session, options) {
             Ok((link, driver)) => Some(Live {
@@ -833,7 +833,7 @@ impl Dialer {
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
-            authorize: Arc::new(|_| Ok(())),
+            authorize: Arc::new(|_| Err(LinkError::Closed(CloseCode::PolicyDenied))),
         };
         let (link, driver) = match Link::start(session, options) {
             Ok(started) => started,
@@ -1478,10 +1478,10 @@ mod tests {
     const UNAVAILABLE: u16 = 503;
     const OVER_TCP: &[u8] = b"tcp";
     const OVER_QUIC: &[u8] = b"quic";
-    const DIRECT: &str = "ws://192.168.1.2/api/link";
-    const TAILNET: &str = "ws://100.64.0.1/api/link";
-    const CONNECT: &str = "wss://hub.example/api/link";
-    const REMOVED: &str = "ws://192.168.1.3/api/link";
+    const DIRECT: &str = "ws://192.168.1.2/link";
+    const TAILNET: &str = "ws://100.64.0.1/link";
+    const CONNECT: &str = "wss://hub.example/link";
+    const REMOVED: &str = "ws://192.168.1.3/link";
 
     #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
     #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]

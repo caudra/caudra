@@ -6,6 +6,7 @@ import { automationsKey, chatOpenFor, sessionFeatures, useApp, type AppState } f
 
 import { activityOf, type Activity } from "./activity"
 import { LIST_FEATURE } from "./model"
+import { useTaskList } from "./use-task-list"
 
 /** Whether `sessionId` answers `feature` now: its chat is open and loaded, and it lists the feature. */
 function answers(state: AppState, sessionId: string, feature: string): boolean {
@@ -16,13 +17,9 @@ function answers(state: AppState, sessionId: string, feature: string): boolean {
  * tasks change and its automations once each turn settles. */
 export function useActivity(sessionId: string): Activity {
   const lists = useApp((state) => answers(state, sessionId, LIST_FEATURE))
-  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
+  useTaskList(sessionId, lists)
   const automations = useApp((state) => (answers(state, sessionId, AUTOMATION_FEATURE) ? automationsKey(state, sessionId) : null))
-  const readTaskList = useApp((state) => state.readTaskList)
   const readAutomations = useApp((state) => state.readAutomations)
-  useEffect(() => {
-    if (lists) void readTaskList(sessionId)
-  }, [lists, revision, readTaskList, sessionId])
   useEffect(() => {
     if (automations !== null) void readAutomations(sessionId)
   }, [automations, readAutomations, sessionId])

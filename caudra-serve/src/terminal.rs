@@ -59,7 +59,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{
-    Handshake, SocketLimits, TOO_MANY_SOCKETS, TicketReply, accept, close_with, refusal_code, send,
+    Handshake, SocketLimits, TOO_MANY_SOCKETS, accept_held, close_with, refusal_code, send,
     unless_stopped,
 };
 use crate::auth::{Principal, random_token};
@@ -89,7 +89,6 @@ pub(crate) const TERMINAL_OPEN_PATH: &str = "/terminals/{id}/open";
 pub(crate) const TERMINAL_PROTOCOL: &str = "caudra.terminal";
 const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal subprotocol\n";
 const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/n/<node>/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
-const NO_TICKET: &str = "No secure random source\n";
 /// The cursor a page sends for output from now on.
 const END_CURSOR: i64 = -1;
 /// The output the server keeps of each terminal for pages to replay.
@@ -211,13 +210,6 @@ type Shell = Box<dyn Child + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct TerminalId(u64);
-
-#[cfg(test)]
-impl TerminalId {
-    pub(crate) const fn new(id: u64) -> Self {
-        Self(id)
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TerminalRefusal {
@@ -2448,35 +2440,26 @@ pub(crate) async fn close(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Admits a socket to terminal `id` while it runs, for which the hub hands
+/// the page a ticket of its own.
 pub(crate) async fn ticket(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
-    Extension(holder): Extension<Principal>,
-) -> Response {
-    if let Err(refusal) = state.terminals.get(id) {
-        return refusal.into_response();
-    }
-    match state.auth.mint_terminal_ticket(id, holder, Instant::now()) {
-        Ok(ticket) => Json(TicketReply { ticket }).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "no terminal ticket");
-            (StatusCode::INTERNAL_SERVER_ERROR, NO_TICKET).into_response()
-        }
-    }
+) -> Result<StatusCode, TerminalRefusal> {
+    state.terminals.get(id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-/// Upgrades a request with a fresh ticket for terminal `id`, then streams
-/// its output from the cursor the page's hello names and takes its input.
+/// Upgrades a request the hub admitted with its ticket for terminal `id`,
+/// then streams its output from the cursor the page's hello names and
+/// takes its input.
 pub(crate) async fn connect(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
+    Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
-    let accepted = match accept(&mut request, &TERMINAL_HANDSHAKE, |ticket| {
-        state
-            .auth
-            .redeem_terminal_ticket(ticket, id, Instant::now())
-    }) {
+    let accepted = match accept_held(&mut request, &TERMINAL_HANDSHAKE, &state.auth, &holder) {
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
     };
@@ -3358,6 +3341,7 @@ mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::{ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+    use crate::auth::UNAUTHORIZED;
     use crate::events::EVENTS_PATH;
     use crate::slow_link::{LinkSpec, SlowLink};
     use crate::test_server::{
@@ -5840,10 +5824,7 @@ mod tests {
         };
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            response.body().as_deref(),
-            Some(TERMINAL_TICKET_REFUSED.as_bytes())
-        );
+        assert_eq!(response.body().as_deref(), Some(UNAUTHORIZED.as_bytes()));
     }
 
     #[test]

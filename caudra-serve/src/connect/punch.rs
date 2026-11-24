@@ -26,9 +26,11 @@
 //! A round then punches toward `seen` and the addresses the device
 //! gathered within [`GATHERED_FOR`], those of a family the hub has a
 //! public candidate in, which `targets` lists. A linked node, which has no
-//! bearer token, gathers at `POST /api/link/gather` naming in the
+//! bearer token, gathers at `POST /link/gather` naming in the
 //! `caudra-punch-round` field the round it is about to ask for over its
-//! link, whose number only it and the hub know.
+//! link, whose number only it and the hub know. A device's round request
+//! tells in the `caudra-punch-gather` field how its gather went, which the
+//! hub only logs.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -41,7 +43,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use caudra_h3::PUNCH_WITHIN;
+use caudra_h3::{MAX_PUNCH_GATHER, PUNCH_GATHER_HEADER, PUNCH_WITHIN};
 use caudra_link::control::{Counter, DirectCandidate as OfferedCandidate, PunchKey};
 use http::{HeaderMap, StatusCode, Version};
 use serde::Serialize;
@@ -55,7 +57,7 @@ use crate::{ConnectPath, Peer};
 
 pub(crate) const DIRECT_PUNCH_PATH: &str = "/api/direct/punch";
 pub(crate) const DIRECT_GATHER_PATH: &str = "/api/direct/punch/gather";
-pub(crate) const LINK_GATHER_PATH: &str = "/api/link/gather";
+pub(crate) const LINK_GATHER_PATH: &str = "/link/gather";
 /// The field of a linked node's gather request that names its round.
 pub(crate) const PUNCH_ROUND_HEADER: &str = "caudra-punch-round";
 pub(crate) const NO_PUNCH: &str = "Direct connections are off on this server, or this request did not come over HTTP/3 through the relay";
@@ -83,6 +85,28 @@ const ROUND_GATHERS: usize = 2;
 /// a node's gather request, so past this the hub keeps no more until the
 /// ones it holds expire, and rounds punch as they did before gathering.
 const MAX_GATHERING_ROUNDS: usize = 64;
+
+/// Why the hub refused a gather request, as its log tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherRefusal {
+    DirectOff,
+    NoCandidate,
+    NotRelayedHttp3,
+    NotADevice,
+    OverTheLimit,
+}
+
+impl GatherRefusal {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectOff => "direct off",
+            Self::NoCandidate => "no punchable candidate",
+            Self::NotRelayedHttp3 => "not relayed HTTP/3",
+            Self::NotADevice => "not a device",
+            Self::OverTheLimit => "over the limit",
+        }
+    }
+}
 
 /// The round a device may punch, as [`caudra_link::control::Message::PunchOffer`]
 /// tells a linked node, and the addresses the hub punches toward.
@@ -237,10 +261,30 @@ fn punchable_sender(
     peer: &Peer,
     path: Option<Extension<ConnectPath>>,
     version: Version,
-) -> Option<SocketAddr> {
+) -> Result<SocketAddr, GatherRefusal> {
     let status = connect.status();
-    let punches = status.direct && !offered_candidates(&status.direct_candidates).is_empty();
-    punch_target(peer, path.map(|Extension(path)| path), version).filter(|_| punches)
+    if !status.direct {
+        return Err(GatherRefusal::DirectOff);
+    }
+    if offered_candidates(&status.direct_candidates).is_empty() {
+        return Err(GatherRefusal::NoCandidate);
+    }
+    punch_target(peer, path.map(|Extension(path)| path), version)
+        .ok_or(GatherRefusal::NotRelayedHttp3)
+}
+
+/// What a device's punch request told of the gather before it, if that is
+/// at most [`MAX_PUNCH_GATHER`] bytes of visible ASCII. The device chose
+/// it, so the hub only logs it.
+fn told_gather(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(PUNCH_GATHER_HEADER)
+        .filter(|told| told.len() <= MAX_PUNCH_GATHER)
+        .and_then(|told| told.to_str().ok())
+        .filter(|told| {
+            told.bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        })
 }
 
 async fn punch(
@@ -249,6 +293,7 @@ async fn punch(
     Extension(peer): Extension<Peer>,
     path: Option<Extension<ConnectPath>>,
     version: Version,
+    headers: HeaderMap,
 ) -> Response {
     let connect = &state.connect;
     let status = connect.status();
@@ -280,7 +325,15 @@ async fn punch(
         return (StatusCode::CONFLICT, NO_PUNCH).into_response();
     };
     tokio::spawn(punched);
-    tracing::info!(%device, %seen, ?gathered, ?targets, "offered a device a punch round");
+    let phone_gather = told_gather(&headers);
+    tracing::info!(
+        %device,
+        %seen,
+        ?gathered,
+        ?phone_gather,
+        ?targets,
+        "offered a device a punch round"
+    );
     Json(PunchOffer {
         round: Counter(round),
         key,
@@ -302,20 +355,27 @@ async fn gather(
     version: Version,
 ) -> Response {
     let connect = &state.connect;
-    let (Principal::Device(device), Some(seen)) =
-        (principal, punchable_sender(connect, &peer, path, version))
-    else {
-        return (StatusCode::CONFLICT, NO_PUNCH).into_response();
+    let refused = |reason: GatherRefusal| {
+        tracing::info!(%peer, reason = reason.as_str(), "refused a device's gather");
+        (StatusCode::CONFLICT, NO_PUNCH).into_response()
+    };
+    let seen = match punchable_sender(connect, &peer, path, version) {
+        Ok(seen) => seen,
+        Err(reason) => return refused(reason),
+    };
+    let Principal::Device(device) = principal else {
+        return refused(GatherRefusal::NotADevice);
     };
     if !connect.punch_gathers.admit(&device, seen, Instant::now()) {
-        tracing::debug!(%device, "refused a gather past the device's limit");
+        let reason = GatherRefusal::OverTheLimit.as_str();
+        tracing::info!(%device, %seen, reason, "refused a device's gather");
         return (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_GATHERS).into_response();
     }
     tracing::debug!(%device, %seen, "a device gathered an address for its next punch round");
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `POST /api/link/gather`: keeps where the relay saw the request arrive
+/// `POST /link/gather`: keeps where the relay saw the request arrive
 /// from for the round its [`PUNCH_ROUND_HEADER`] names, which a linked node
 /// asks for over its link next.
 async fn gather_for_round(
@@ -332,15 +392,20 @@ async fn gather_for_round(
         return (StatusCode::BAD_REQUEST, NO_ROUND_NAMED).into_response();
     };
     let connect = &state.connect;
-    let Some(seen) = punchable_sender(connect, &peer, path, version) else {
-        return (StatusCode::CONFLICT, NO_PUNCH).into_response();
+    let seen = match punchable_sender(connect, &peer, path, version) {
+        Ok(seen) => seen,
+        Err(reason) => {
+            tracing::debug!(%peer, reason = reason.as_str(), "refused a node's gather");
+            return (StatusCode::CONFLICT, NO_PUNCH).into_response();
+        }
     };
     if !connect
         .punches
         .round_gathers
         .admit(&round, seen, Instant::now())
     {
-        tracing::debug!(%seen, "refused a gather past the rounds held");
+        let reason = GatherRefusal::OverTheLimit.as_str();
+        tracing::debug!(%seen, reason, "refused a node's gather");
         return (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_GATHERS).into_response();
     }
     tracing::debug!(%seen, "a node gathered an address for its next punch round");
@@ -352,13 +417,14 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Instant;
 
-    use http::{Method, StatusCode, Version};
+    use caudra_h3::PUNCH_GATHER_HEADER;
+    use http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
     use test_case::test_case;
 
     use super::{
         DEVICE_GATHERS, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, GATHERED_FOR, Gathered,
         LINK_GATHER_PATH, MAX_GATHERING_ROUNDS, NO_PUNCH, NO_ROUND_NAMED, PUNCH_ROUND_HEADER,
-        PunchRounds, ROUND_RUNS, ROUNDS_PER_WINDOW, ROUNDS_WINDOW, punch_target,
+        PunchRounds, ROUND_RUNS, ROUNDS_PER_WINDOW, ROUNDS_WINDOW, punch_target, told_gather,
     };
     use crate::devices::DeviceId;
     use crate::route::{DirectVia, RoutePath};
@@ -398,6 +464,23 @@ mod tests {
         let target = punch_target(&Peer::Network(seen()), path, version);
 
         assert_eq!(target, punched.then(seen));
+    }
+
+    /// What a device tells of its gather is only logged, so the hub keeps
+    /// no more than a short line of visible ASCII.
+    #[test_case(Some(b"gathered v4"), Some("gathered v4") ; "a_token")]
+    #[test_case(Some(&[b'a'; 64]), Some(str::from_utf8(&[b'a'; 64]).unwrap()) ; "the_longest")]
+    #[test_case(Some(&[b'a'; 65]), None ; "an_oversized_one")]
+    #[test_case(Some("gathered v\u{e4}".as_bytes()), None ; "non_ascii")]
+    #[test_case(Some(b"gathered\tv4"), None ; "a_tab")]
+    #[test_case(None, None ; "none_from_an_older_app")]
+    fn a_device_tells_the_hub_a_bounded_gather_outcome(told: Option<&[u8]>, read: Option<&str>) {
+        let mut headers = HeaderMap::new();
+        if let Some(told) = told {
+            headers.insert(PUNCH_GATHER_HEADER, HeaderValue::from_bytes(told).unwrap());
+        }
+
+        assert_eq!(told_gather(&headers), read);
     }
 
     #[test]

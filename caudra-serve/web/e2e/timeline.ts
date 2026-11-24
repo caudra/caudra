@@ -3,6 +3,7 @@ import { join } from "node:path"
 
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
+import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -73,6 +74,12 @@ export async function stopFromView(view: Locator) {
 /** Back to the parent alone, from a conversation in any of its places. */
 export async function closeConversation(view: Locator) {
   await view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true })).click()
+  await expect(view).toHaveCount(0)
+}
+
+/** Back to the conversation alone, from a shell command's view in any of its places. */
+export async function closeShellView(view: Locator) {
+  await view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_OUTPUT, exact: true })).click()
   await expect(view).toHaveCount(0)
 }
 

@@ -60,6 +60,7 @@ pub(super) const PERMISSION_BODY: &str = "Asks for permission";
 const QUESTION_BODY: &str = "Waits for your answer";
 /// The phone home's label for a session whose plan waits, in `triage.ts`.
 const PLAN_BODY: &str = "Plan ready for review";
+const SECRET_BODY: &str = "Asks for a secret";
 pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
@@ -78,6 +79,8 @@ pub(crate) enum Alert {
     Question,
     /// A finished plan waits for the user to build it or change it.
     Plan,
+    /// The agent's `request_secret` card waits for a token, key or password.
+    Secret,
     Finished,
     Failed,
     /// Something waits in the hub's inbox for the owner's review.
@@ -97,6 +100,7 @@ impl Alert {
             PaneState::Blocked(Some(BlockKind::Permission)) => Some(Self::Permission),
             PaneState::Blocked(Some(BlockKind::Question) | None) => Some(Self::Question),
             PaneState::Blocked(Some(BlockKind::Plan)) => Some(Self::Plan),
+            PaneState::Blocked(Some(BlockKind::Secret)) => Some(Self::Secret),
             PaneState::Done | PaneState::Idle if turn_ended => Some(Self::Finished),
             PaneState::Error if turn_ended => Some(Self::Failed),
             PaneState::Blocked(Some(BlockKind::Auth))
@@ -112,6 +116,7 @@ impl Alert {
             Self::Permission => PERMISSION_BODY,
             Self::Question => QUESTION_BODY,
             Self::Plan => PLAN_BODY,
+            Self::Secret => SECRET_BODY,
             Self::Finished => FINISHED_BODY,
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
@@ -185,7 +190,9 @@ enum Budget {
 impl Budget {
     fn of(alert: Alert) -> Self {
         match alert {
-            Alert::Permission | Alert::Question | Alert::Plan | Alert::Review => Self::Ask,
+            Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Review => {
+                Self::Ask
+            }
             Alert::Finished | Alert::Failed => Self::Routine,
         }
     }
@@ -1141,8 +1148,8 @@ mod tests {
         APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, Budget, Channel, Collected, DIGEST_ID,
         DIGEST_URL, Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS,
         MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, TITLE_SEPARATOR,
-        Timing, UNTITLED, backoff, deliver, digest_payload, payload,
+        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject,
+        TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
@@ -1158,6 +1165,7 @@ mod tests {
     const WAITING: PaneState = PaneState::Blocked(None);
     const SIGN_IN: PaneState = PaneState::Blocked(Some(BlockKind::Auth));
     const PLAN: PaneState = PaneState::Blocked(Some(BlockKind::Plan));
+    const SECRET: PaneState = PaneState::Blocked(Some(BlockKind::Secret));
     const NODE: &str = "self";
     const LINKED_NODE: &str = "laptop";
     const TITLE: &str = "Fix the flaky test";
@@ -1399,6 +1407,8 @@ mod tests {
     #[test_case(Some(PaneState::Working), PERMISSION, Some(Alert::Permission) ; "permission_asked")]
     #[test_case(Some(PaneState::Working), QUESTION, Some(Alert::Question) ; "question_asked")]
     #[test_case(Some(PaneState::Working), WAITING, Some(Alert::Question) ; "input_awaited")]
+    #[test_case(Some(PaneState::Working), SECRET, Some(Alert::Secret) ; "secret_asked")]
+    #[test_case(Some(QUESTION), SECRET, Some(Alert::Secret) ; "secret_after_question")]
     #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Plan) ; "plan_ready")]
     #[test_case(Some(PERMISSION), QUESTION, Some(Alert::Question) ; "question_after_permission")]
     #[test_case(Some(PaneState::Working), PaneState::Done, Some(Alert::Finished) ; "turn_finished")]
@@ -1546,6 +1556,7 @@ mod tests {
     #[test_case(PERMISSION, Alert::Permission ; "permission")]
     #[test_case(QUESTION, Alert::Question ; "question")]
     #[test_case(PLAN, Alert::Plan ; "plan")]
+    #[test_case(SECRET, Alert::Secret ; "secret")]
     fn alerts_other_than_finished_never_wait(now: PaneState, expected: Alert) {
         let mut deferred = Deferred::default();
 
@@ -1631,6 +1642,7 @@ mod tests {
 
     #[test_case(Alert::Permission, PERMISSION_BODY, false ; "permission")]
     #[test_case(Alert::Plan, PLAN_BODY, false ; "plan")]
+    #[test_case(Alert::Secret, SECRET_BODY, false ; "secret")]
     #[test_case(Alert::Failed, FAILED_BODY, false ; "failure")]
     #[test_case(Alert::Finished, FINISHED_BODY, true ; "quiet_finish")]
     fn payload_names_the_session(alert: Alert, body: &str, quiet: bool) {

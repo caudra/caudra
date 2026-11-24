@@ -47,7 +47,7 @@ https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/#code=Vb2…
 █▀▀▀▀▀█ ▄▀ █ █▀▀▀▀▀█
 …
 Run this command where another Caudra process runs to link it, once, within 5 minutes:
-caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/api/link#v=1&id=…&secret=…&hub=…&via=connect'
+caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/link#v=1&id=…&secret=…&hub=…&via=connect'
 ```
 
 The QR code appears only in a terminal. Until the address has its [certificate](#certificates), a line saying that it waits stands in for the sign-in link.
@@ -65,12 +65,12 @@ Right after you turn connect off, turning it on again can fail as busy for a cou
 | `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
 | `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, whether QUIC or a WebSocket carries the tunnel, whether browsers reach it over HTTP/3, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
-| `caudra connect forget` | Forget this device locally and queue revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
-| `caudra connect rotate` | Give the server a new secret label, and with it a new address. See [Rotate the address](#rotate-the-address) |
+| `caudra connect forget` | Forget this device, and the devices kept at other locations, locally and queue their revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
+| `caudra connect rotate` | Give the server a new secret label, and with it a new address, and revoke the devices kept at other locations. See [Rotate the address](#rotate-the-address) |
 
 The server keeps its keys and certificates in `connect/` in the [state directory](/docs/configuration/#directory-layout), in files only your user can read.
 
-When moving or forgetting a device, Caudra first saves its old identity in owner-only files under `connect-retiring/`, then clears the active device. It never reuses a retiring device. An unreachable old relay does not block a move or `forget`.
+When forgetting a device, or moving it to or from a self-hosted relay, Caudra first saves its old identity in owner-only files under `connect-retiring/`, then clears the active device. It never reuses a retiring device. A move between hosted locations keeps the old device instead, under `connect-kept/`, as [Locations](#locations) describes. An unreachable old relay does not block a move or `forget`.
 
 `caudra serve` retries revocation with backoff, at most an hour between attempts, even while connect is off. It keeps retrying until the relay confirms that the device is revoked or that a previously registered device is gone. Retirement records do not expire. Repeated failures are logged at most daily for each retirement. Offline `forget` tries once and reports if a later server run must finish revocation.
 
@@ -101,7 +101,9 @@ The choice is saved as `location = "auto"`, `"eu"`, or `"us"` under `[connect]` 
 
 Choosing a location in Devices also enables connect, even when it is Off. Auto is the default, so a legacy device whose relay is not one of the hosted locations moves at the next server start or enable.
 
-Moving to another location checks that the destination answers, queues the old device for revocation, and registers a new one with a new random name without waiting for revocation. The CLI and Devices panel ask for confirmation first, including plain `caudra connect` when enabling would move the device. The CLI shows the old address and the destination address pattern because the new name is assigned at registration. For scripts, pass `--yes`. If another client changes the device before confirmation is applied, refresh its status and confirm again.
+Moving to another location checks that the destination answers and keeps the old device, with its name, secret label, and certificate, in owner-only files under `connect-kept/` in the state directory. The first move to a location registers a new device there with a new random name. Moving back asks the relay whether it still knows the kept device. If it does, the server returns to that address and certificate without a new registration or certificate order, and bookmarks and QR codes for that address work again. If the kept certificate expired while the server was away, the server renews it under the same name. If the relay no longer knows the kept device, for example after 90 days without contact, Caudra queues it for revocation and registers a new device. A kept device has no tunnel, so its address does not answer while the server is at the other location. The [certificate watch](#trust-model) covers only the active device. [Rotating the address](#rotate-the-address) and `caudra connect forget` revoke the kept devices.
+
+The CLI and Devices panel ask for confirmation first, including plain `caudra connect` when enabling would move the device. The CLI shows the old address and the destination address, or the destination address pattern when the new name is assigned at registration. For scripts, pass `--yes`. If another client changes the device before confirmation is applied, refresh its status and confirm again.
 
 Editing `location` by hand moves a non-fitting device at the next server start without asking.
 
@@ -164,7 +166,7 @@ A direct connection gets the same checks as one through the relay. The server cl
 
 Most home routers and firewalls drop QUIC that the server did not start. When no offered address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends then send small signed packets at each other's public address for up to 3 seconds, from the sockets that carry their QUIC, so each router sees outgoing traffic and lets the other end's packets in. The node then dials again. The server counts a connection from an address whose punch it verified in the last 60 seconds as hole-punched. A node asks at most 3 times per link, a device at most 3 times a minute, and the server runs one round at a time for each.
 
-A client may reach the relay over IPv6 while the server offers only IPv4 addresses, as a phone on mobile data often does. Before each round, the client sends one small request to the relay over each address family it has, from the same socket, so the server learns the client's public address in both. The server punches only toward client addresses in a family it offers an address in. The client punches only toward offered addresses in a family it reached the relay over. Both ends log at the `info` level whether a round got through.
+A client may reach the relay over IPv6 while the server offers only IPv4 addresses, as a phone on mobile data often does. Before each round, the client sends one small request to the relay over each address family it has, from the same socket, so the server learns the client's public address in both. A device sends it to `POST /api/direct/punch/gather` with its device token. A node has no device token, so it sends the request to `POST /link/gather` with the number of the round it is about to ask for over its link. Only the node and the server know that number. The server punches only toward client addresses in a family it offers an address in. The client punches only toward offered addresses in a family it reached the relay over. Both ends log at the `info` level whether a round got through.
 
 Punching fails when both routers give each new destination a different public port, as many mobile networks and some corporate firewalls do, and when UDP to the relay is blocked. The node then stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port needs no punching.
 
@@ -218,7 +220,7 @@ To avoid trusting a relay operator with your browser traffic, [run your own rela
 
 ## Rotate the address
 
-Rotate the address when it reached someone who should not have it, such as through a shared screenshot or a forwarded link. The server keeps its name and certificate and makes a new secret label, so only the label part of the address changes. Run:
+Rotate the address when it reached someone who should not have it, such as through a shared screenshot or a forwarded link. The server keeps its name and certificate and makes a new secret label, so only the label part of the address changes. It also revokes the devices it kept at other hosted locations, so their addresses stop working for good, and a later move there registers a new name. Run:
 
 ```bash
 caudra connect rotate

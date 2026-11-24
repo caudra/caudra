@@ -1,8 +1,7 @@
 import { Pressable, Text, View } from "react-native"
 
 import { NEEDS_ANSWER } from "@/chat/children/words"
-import { toolKey } from "@/chat/draft"
-import type { ChatSession } from "@/chat/types"
+import { ownerText, shellTitle } from "@/chat/shell-view"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import { type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
 import type { TaskList } from "@/orchestration/model"
@@ -11,6 +10,7 @@ import { useApp } from "@/store"
 import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { Section } from "~/chat/background-sheet"
 import { Clock } from "~/chat/clock"
+import { ModeMark } from "~/chat/mode-mark"
 import type { ChatSheet } from "~/chat/sheets"
 import { TaskState } from "~/chat/task-state"
 import { Icon } from "~/ui/icon"
@@ -22,7 +22,6 @@ export const ACTIVITY = "Activity"
 export const RUNNING_AGENTS = "Running subagents"
 export const SHELLS = "Shells"
 export const WAITING_FOR_YOU = "Subagents waiting for you"
-export const SHELL_COMMAND = "Shell command"
 export const NOTHING_RUNS = "Nothing runs or waits for you now."
 const SHOW_ACTIVITY = "Shows what runs and waits beside this conversation."
 const LABEL_SEPARATOR = ", "
@@ -102,6 +101,7 @@ function AgentRow({ agent, task, open }: { agent: RunningAgent; task: TaskList["
       title={agent.label}
       pills={<>
         <TaskState state={agent.state} />
+        {agent.background !== null && <ModeMark background={agent.background} />}
         {agent.startedAt !== null && <Clock since={agent.startedAt} testID="activity-agent-clock" />}
       </>}
       meta={agent.activity ?? undefined}
@@ -111,26 +111,31 @@ function AgentRow({ agent, task, open }: { agent: RunningAgent; task: TaskList["
   )
 }
 
-/** The label of a running shell: its task's, else its call's title, as the conversation that ran it holds it. */
-function shellLabel(session: ChatSession | undefined, shell: RunningShell): string {
-  if (shell.label !== null) return shell.label
-  const call = shell.callId === null ? undefined : session?.entities[toolKey(shell.callId)]
-  return call?.type === "tool" && call.call.title ? call.call.title : SHELL_COMMAND
-}
-
-function shellTarget(shell: RunningShell): ChatSheet {
-  if (shell.taskId !== null) return { kind: "background", at: { kind: "task", taskId: shell.taskId } }
-  if (shell.subagentId !== null) return { kind: "child", subagentId: shell.subagentId }
-  return { kind: "background" }
+function ShellRow({ shell, open }: { shell: RunningShell; open: (sheet: ChatSheet) => void }) {
+  const target = { callId: shell.callId, lane: shell.subagentId, ...(shell.taskId !== null && { taskId: shell.taskId }) }
+  return (
+    <ListRow
+      testID="activity-shell"
+      icon={icons.shell}
+      title={shellTitle(shell.command ?? shell.label)}
+      pills={<>
+        <TaskState state={shell.state} />
+        <ModeMark background={shell.background} />
+        {shell.startedAt !== null && <Clock since={shell.startedAt} testID="activity-shell-clock" />}
+      </>}
+      meta={shell.owner === null ? undefined : ownerText(shell.owner)}
+      chevron
+      onPress={() => open({ kind: "shell", shell: target })}
+    />
+  )
 }
 
 /** What runs and waits beside the conversation of `sessionId`, a group each:
- * running agents, which open their conversation; shells, which open in Tasks;
+ * running agents, which open their conversation; shells, which open what they print;
  * the subagents waiting for an answer, which open the one asking; and the
  * automations, which open where Tasks lists them. */
 export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const { activity, list } = useSessionActivity(sessionId)
-  const session = useApp((state) => state.sessions[sessionId])
   const { agents, shells, waiting, automations } = activity
   const armed = automations.armed ?? 0
   const showsAutomations = armed > 0 || automations.unseenFailures > 0
@@ -148,8 +153,8 @@ export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string;
       )}
       {shells.count > 0 && (
         <Section title={SHELLS} icon={icons.shell}>
-          {shells.rows.map((shell, index) => (
-            <ListRow key={shell.taskId ?? shell.callId ?? index} testID="activity-shell" icon={icons.shell} title={shellLabel(session, shell)} chevron onPress={() => open(shellTarget(shell))} />
+          {shells.rows.map((shell) => (
+            <ShellRow key={`${shell.subagentId ?? ""}:${shell.callId}`} shell={shell} open={open} />
           ))}
           <More count={shells.count} shown={shells.rows.length} />
         </Section>

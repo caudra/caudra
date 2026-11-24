@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+# Opens a shell from the chat terminal-restore-finish.yaml left, taps its screen and an extra key. The runner then checks
+# that neither raised the on-screen keyboard.
+- tapOn:
+    id: chat-controls
+- tapOn:
+    id: chat-terminal
+- extendedWaitUntil:
+    visible: "Show keyboard"
+    timeout: 30000
+- runFlow: dismiss-warning.yaml
+- tapOn:
+    point: "50%,40%"
+- tapOn: "Escape"

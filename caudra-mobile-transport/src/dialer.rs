@@ -248,8 +248,8 @@ impl Dialer {
     /// Dials later sockets to `host` at `port` only at `candidates`,
     /// addresses on the device's tailnet or local network, under the host's
     /// name, until the network changes: a dial there that fails leaves the
-    /// socket unanswered, never dialled through the relay. None dials them
-    /// through the relay again.
+    /// socket unanswered, never dialled through the relay. None unpins
+    /// them, which leaves a hole a punch opened, as [`Self::prefer`] set it.
     pub fn pin(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
         self.choose(host, port, candidates, true);
     }
@@ -257,11 +257,14 @@ impl Dialer {
     /// Sets where later sockets to `host` at `port` dial, in place of what
     /// [`Self::prefer`] or [`Self::pin`] set before. Setting the same
     /// candidates the same way again keeps the session they share, and so
-    /// does setting none where none were set.
+    /// does setting none where none were set. Pinning none takes back a
+    /// pin alone.
     fn choose(&self, host: &str, port: u16, candidates: Vec<SocketAddr>, only: bool) {
         let origin = Origin::new(host, port);
         let unchanged = if candidates.is_empty() {
-            self.preferred().remove(&origin).is_none()
+            let mut preferred = self.preferred();
+            let pinned = preferred.get(&origin).is_some_and(|chosen| chosen.only);
+            (only && !pinned) || preferred.remove(&origin).is_none()
         } else {
             let chosen = Preferred { candidates, only };
             self.preferred().insert(origin.clone(), chosen.clone()) == Some(chosen)
@@ -269,6 +272,12 @@ impl Dialer {
         if !unchanged {
             self.pool.renew(&origin);
         }
+    }
+
+    /// Whether later sockets to `host` at `port` dial past the relay first,
+    /// as a punch preferred or the app pinned them there.
+    pub(crate) fn goes_past_the_relay(&self, host: &str, port: u16) -> bool {
+        self.preferred().contains_key(&Origin::new(host, port))
     }
 
     pub(crate) fn runtime(&self) -> &Handle {
@@ -384,18 +393,7 @@ impl Dialer {
         origin: &Origin,
         preferred: Preferred,
     ) -> Option<Session> {
-        let dialed = time::timeout(self.timing.direct_within, async {
-            let connection = connect(
-                &self.endpoint,
-                self.client.clone(),
-                &preferred.candidates,
-                host,
-            )
-            .await?;
-            Session::new(connection, MAX_FIELD_SECTION).await
-        })
-        .await;
-        if let Ok(Ok(session)) = dialed {
+        if let Some(session) = self.dial_direct(host, &preferred.candidates).await {
             return Some(session);
         }
         let mut kept = self.preferred();
@@ -403,6 +401,62 @@ impl Dialer {
             kept.remove(origin);
         }
         None
+    }
+
+    /// A session to `host` at `candidates`, past the relay, if it starts
+    /// within the direct time.
+    async fn dial_direct(&self, host: &str, candidates: &[SocketAddr]) -> Option<Session> {
+        let dialed = time::timeout(self.timing.direct_within, async {
+            let connection = connect(&self.endpoint, self.client.clone(), candidates, host).await?;
+            Session::new(connection, MAX_FIELD_SECTION).await
+        })
+        .await;
+        match dialed {
+            Ok(Ok(session)) => Some(session),
+            Ok(Err(error)) => {
+                tracing::debug!(%host, ?candidates, %error, "no session started past the relay");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(%host, ?candidates, "no session started past the relay in time");
+                None
+            }
+        }
+    }
+
+    /// How many times the endpoint moved to a new socket, for
+    /// [`Self::open_through`].
+    pub(crate) fn moves(&self) -> u64 {
+        self.pool.moves()
+    }
+
+    /// Dials `host` at `through`, where a punch just got through, so the
+    /// hole carries a connection at once, before the NAT on either side
+    /// forgets it. A session that starts there within the direct time
+    /// becomes the one later sockets to `host` at `port` share, in place of
+    /// the one through the relay, which carries its own sockets until they
+    /// close, and later sessions dial `through` first. Unless the endpoint
+    /// moved since `moves`, when the hole leads nowhere. Whether the session
+    /// started and was taken.
+    pub(crate) async fn open_through(
+        &self,
+        host: &str,
+        port: u16,
+        through: SocketAddr,
+        moves: u64,
+    ) -> bool {
+        let Some(session) = self.dial_direct(host, &[through]).await else {
+            return false;
+        };
+        let origin = Origin::new(host, port);
+        let chosen = Preferred {
+            candidates: vec![through],
+            only: false,
+        };
+        self.pool
+            .adopt(origin.clone(), session, moves, self.timing.linger, || {
+                self.preferred().insert(origin, chosen);
+            })
     }
 
     /// The session sockets to `host` at `port` share.

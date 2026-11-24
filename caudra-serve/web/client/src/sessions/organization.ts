@@ -1,12 +1,14 @@
+import { isSecretAsk } from "@/chat/question"
 import { doneCount, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
-export type Attention = "approval" | "input" | "plan" | "failed" | "working" | "unseen"
+export type Attention = "approval" | "secret" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
   approval: "Approval",
+  secret: "Secret",
   input: "Input",
   plan: "Plan",
   failed: "Failed",
@@ -15,7 +17,8 @@ export const ATTENTION_LABELS: Record<Attention, string> = {
 }
 
 /** What a session wants of the user, the most pressing first. A holder that
- * went offline says nothing of what its session does now. */
+ * went offline says nothing of what its session does now. A wait of a kind
+ * this page does not know yet asks for input. */
 export function attention(
   status?: SessionStatus,
   session?: ChatSession,
@@ -25,12 +28,8 @@ export function attention(
   const blocked = state && typeof state === "object" ? state.blocked : null
   if (blocked === "permission" || session?.asks.some((ask) => ask.kind === "permission"))
     return "approval"
-  if (
-    blocked === "question" ||
-    blocked === "auth" ||
-    session?.asks.some((ask) => ask.kind !== "permission")
-  )
-    return "input"
+  if (blocked === "secret" || session?.asks.some(isSecretAsk)) return "secret"
+  if ((blocked !== null && blocked !== "plan") || session?.asks.some((ask) => ask.kind !== "permission")) return "input"
   if (blocked === "plan" && !session?.turn) return "plan"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
@@ -50,26 +49,31 @@ export function planProgress(done: number, total: number): string {
   return `${done} of ${total} ${total === 1 ? "step" : "steps"}`
 }
 
-/** How far along the plan of the session `id` is: its loaded transcript's
- * list, else the list its status tells while its holder is online. Null
- * without a list. */
-export function planProgressOf(state: Pick<AppState, "statuses" | "sessions">, id: string): string | null {
+/** A plan's progress in short, such as "3/7". */
+export function planSteps(done: number, total: number): string {
+  return `${done}/${total}`
+}
+
+/** How many steps of the plan of the session `id` are done, and how many it
+ * has: its loaded transcript's list, else the list its status tells while its
+ * holder is online. Null without a list. */
+export function planOf(state: Pick<AppState, "statuses" | "sessions">, id: string): { done: number; total: number } | null {
   if (Object.hasOwn(state.sessions, id)) {
     const plan = todosOf(state.sessions[id], null)
-    return plan.length === 0 ? null : planProgress(doneCount(plan), plan.length)
+    return plan.length === 0 ? null : { done: doneCount(plan), total: plan.length }
   }
   const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
   const todos = status?.offline ? undefined : status?.todos
-  return todos === undefined || todos.total === 0 ? null : planProgress(todos.done, todos.total)
+  return todos === undefined || todos.total === 0 ? null : { done: todos.done, total: todos.total }
 }
 
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
-  return pill === "approval" || pill === "input" || pill === "plan" || pill === "failed"
+  return pill === "approval" || pill === "secret" || pill === "input" || pill === "plan" || pill === "failed"
 }
 
 /** Every attention, what waits on the user before what only informs. */
-export const ROLL_UP: Attention[] = ["approval", "input", "plan", "failed", "unseen", "working"]
+export const ROLL_UP: Attention[] = ["approval", "secret", "input", "plan", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */
@@ -102,20 +106,21 @@ export function activity(state: Pick<AppState, "statuses" | "sessions" | "unseen
   return { pill, count: pill === null ? 0 : pills.filter((each) => each === pill).length, subagents, shells }
 }
 
-export type Section = "needs" | "pinned" | "recent" | "working" | "archived"
-/** Where a row lists. A pin keeps its place while its session works. */
+export type Section = "needs" | "pinned" | "working" | "done" | "recent" | "archived"
+/** Where a row lists. A pin keeps its place while its session works or once it finished unseen. */
 export function section(row: ListedSession, pill: Attention | null): Section {
   if (row.archivedAt != null) return "archived"
   if (needsUser(pill)) return "needs"
   if (row.pinned) return "pinned"
-  return pill === "working" ? "working" : "recent"
+  if (pill === "working") return "working"
+  return pill === "unseen" ? "done" : "recent"
 }
 
 export type Organized = Record<Section, ListedSession[]>
 
 /** `rows` by where each lists, pins in their order. */
 export function organize(rows: ListedSession[], pill: (id: string) => Attention | null): Organized {
-  const organized: Organized = { needs: [], pinned: [], recent: [], working: [], archived: [] }
+  const organized: Organized = { needs: [], pinned: [], working: [], done: [], recent: [], archived: [] }
   for (const row of rows) organized[section(row, pill(row.id))].push(row)
   organized.pinned.sort(pinOrder)
   return organized
@@ -141,7 +146,7 @@ export function byWorkingOrder(rows: ListedSession[], order: readonly string[]):
 
 /** The listed rows from the top of the sidebar down. */
 export function shownOrder(organized: Organized): ListedSession[] {
-  return [...organized.needs, ...organized.pinned, ...organized.working, ...organized.recent]
+  return [...organized.needs, ...organized.pinned, ...organized.working, ...organized.done, ...organized.recent]
 }
 
 export interface RailGroup {
@@ -151,12 +156,12 @@ export interface RailGroup {
 
 /** What a collapsed sidebar marks, section by section: every listed row
  * but those that rest unpinned and seen. */
-export function railRows(organized: Organized, pill: (id: string) => Attention | null): RailGroup[] {
+export function railRows(organized: Organized): RailGroup[] {
   const groups: RailGroup[] = [
     { section: "needs", rows: organized.needs },
     { section: "pinned", rows: organized.pinned },
     { section: "working", rows: organized.working },
-    { section: "recent", rows: organized.recent.filter((row) => pill(row.id) === "unseen") },
+    { section: "done", rows: organized.done },
   ]
   return groups.filter((group) => group.rows.length > 0)
 }

@@ -134,7 +134,7 @@ const itemSchema = z.object({
   attempts: z.number().int().nonnegative(),
   session: z.string().nullable(),
   node: z.string().nullable(),
-  block: z.enum(["permission", "question", "auth"]).nullable(),
+  block: z.enum(["permission", "question", "auth", "plan", "secret"]).nullable(),
   commission: commissionSchema.nullable(),
   work: pausedWorkSchema.nullable(),
 })

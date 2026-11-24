@@ -49,7 +49,7 @@ The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 
@@ -362,7 +362,7 @@ In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commissio
 
 #### Watch from the TUI
 
-In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and the TUI linked to the hub that runs the commission.
+In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and this TUI on the hub's machine, sharing the server's state directory. From another machine, watch the commission in the web UI.
 
 A fixed header above the transcript names the assignee, its machine, and the commission, and marks what follows as untrusted agent output. The TUI shows the assignee's whole session, so the header says so, and dividers mark where work on the commission starts and stops. When the view cannot open, the tab that asked says why: no attempt claimed the commission yet, the assignee's machine is offline, the session is private, paused, or closed, or the assignee's machine runs a Caudra that cannot open a session read-only. Closing the view leaves the work running.
 
@@ -437,10 +437,10 @@ caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 
 In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub has messaging on.
 
-The token reaches only the messaging names and topic patterns it lists. `POST /api/mail/send` sends to one name, and `POST /api/mail/publish` publishes on one topic:
+The token reaches only the messaging names and topic patterns it lists. `POST /mail/send` sends to one name, and `POST /mail/publish` publishes on one topic:
 
 ```sh
-curl http://localhost:22837/api/mail/send \
+curl http://localhost:22837/mail/send \
   -H "Authorization: Bearer $CAUDRA_MAIL_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "{\"alias\": \"@ci-watcher\", \"text\": \"Build 1042 failed\", \"request_id\": \"build-1042\", \"timestamp_ms\": $(date +%s000)}"
@@ -501,7 +501,7 @@ Each `--kind` narrows the subscription to those kinds. `--topic` patterns and `-
 Open the stream with the subscription's id:
 
 ```sh
-curl -N "http://localhost:22837/api/mail/stream?subscription=sub_01m74j70wseejvse8rx38arjz7" \
+curl -N "http://localhost:22837/mail/stream?subscription=sub_01m74j70wseejvse8rx38arjz7" \
   -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN"
 ```
 
@@ -510,7 +510,7 @@ The stream starts with a `subscribed` event that gives the `generation` and the 
 After it handles an event, the program acknowledges it and every event before it:
 
 ```sh
-curl http://localhost:22837/api/mail/subscriptions/sub_01m74j70wseejvse8rx38arjz7/ack \
+curl http://localhost:22837/mail/subscriptions/sub_01m74j70wseejvse8rx38arjz7/ack \
   -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"seq": 42, "generation": 3}'

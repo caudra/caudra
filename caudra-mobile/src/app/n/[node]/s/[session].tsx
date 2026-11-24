@@ -25,12 +25,14 @@ import { MessageList } from "~/chat/message-list"
 import { PlanReady } from "~/chat/plan-ready"
 import { useSavedTranscript } from "~/chat/saved-transcript"
 import { RowServices } from "~/chat/services"
-import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
+import { OpenSheet, RowScopeContext, ShowCallInChat, type ChatSheet, type RowScope } from "~/chat/sheets"
+import { useChatReveal, useShowCall } from "~/chat/show-in-chat"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
 import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
+import { useLastScreen } from "~/navigation/remember-screen"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
@@ -38,12 +40,13 @@ import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
+import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
 
 const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
-const FULL_SCREEN_KIND = "chat"
+const SCREEN_KIND = "chat"
 
 function Conversation({
   session,
@@ -69,6 +72,8 @@ function Conversation({
     tree: selectedWorktree(projects?.filter(p => p.instance === session.instance) ?? null, session.id, session.cwd),
   }), [projects, session.id, session.node, session.instance, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
+  const reveal = useChatReveal(session.id, null)
+  const showCall = useShowCall(session.id, setSheet)
   return (
     <MediaScopeContext value={media}>
       <OpenSheet value={setSheet}>
@@ -76,7 +81,7 @@ function Conversation({
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
               <RowServices rootSessionId={session.id} sessionId={session.id}>
-                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers />
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers reveal={reveal.site} onRevealed={reveal.revealed} />
               </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>
@@ -87,7 +92,9 @@ function Conversation({
             <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
-          <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={onFullScreen} />
+          <ShowCallInChat value={showCall}>
+            <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={onFullScreen} />
+          </ShowCallInChat>
         </RowScopeContext>
       </OpenSheet>
     </MediaScopeContext>
@@ -100,6 +107,7 @@ function loadFailure(state: AppState, sessionId: string): string | null {
 
 function SessionChat({ connection, node, sessionId, prompt }: { connection: ServerConnection; node: NodeId; sessionId: string; prompt: string }) {
   useLinkedPrompt(sessionId, prompt)
+  useLastScreen({ server: connection.id, kind: "chat", node, session: sessionId })
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))
@@ -110,7 +118,8 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
   const [finding, setFinding] = useState(false)
   const closeFind = useCallback(() => setFinding(false), [])
-  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
+  const fullScreen = useFullScreen(SCREEN_KIND)
+  const keepAwake = useKeepScreenOn(SCREEN_KIND)
 
   useFocusEffect(
     useCallback(() => {
@@ -150,7 +159,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
           </View>
         )
       )}
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
     </KeyboardAvoidingView>
   )
 }

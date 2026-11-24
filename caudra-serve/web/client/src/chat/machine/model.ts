@@ -5,6 +5,7 @@ import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
 import type { OutboxEntry } from "@/chat/outbox"
 import type { AskDraft } from "@/chat/question"
+import type { SideView } from "@/chat/side-view"
 import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import type { ModelCatalog } from "@/composer/catalog"
@@ -45,8 +46,8 @@ export interface ChatView {
   nodeChats: Record<string, NodeChat>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
-  /** The child conversation each session shows beside or over its own, by session id. */
-  openChildren: Record<string, string>
+  /** What each session shows beside or over its own conversation, by session id. */
+  sideViews: Record<string, SideView>
   /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
   planChoices: Record<string, HeldPrompt[]>
   /** What the person holds on each session's open asks, by `askDraftKey`. */
@@ -92,6 +93,9 @@ export interface LinkModel {
   /** The channel opening or open, or null while there is none. */
   channel: number | null
   open: boolean
+  /** A channel opening over a better route, which takes over from the open
+   * one once it opened, or null while none does. */
+  superseding: number | null
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
@@ -157,6 +161,9 @@ export interface Held {
 export interface PendingAsk {
   sessionId: string
   ask: Ask
+  /** Its socket handed over to another, which takes no answer to it. It
+   * shows until the next load of its session shows what is still open. */
+  handedOver?: true
 }
 
 export interface ChatModel extends ChatView {
@@ -197,7 +204,7 @@ export function initialView(): ChatView {
     nodeChats: {},
     orchestrationRevision: {},
     taskTranscriptSaves: {},
-    openChildren: {},
+    sideViews: {},
     planChoices: {},
     askDrafts: {},
     outbox: [],
@@ -238,7 +245,7 @@ export function viewOf(state: ChatView): ChatView {
     nodeChats: state.nodeChats,
     orchestrationRevision: state.orchestrationRevision,
     taskTranscriptSaves: state.taskTranscriptSaves,
-    openChildren: state.openChildren,
+    sideViews: state.sideViews,
     planChoices: state.planChoices,
     askDrafts: state.askDrafts,
     outbox: state.outbox,
@@ -258,7 +265,7 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
   note("nodeChats")
   note("orchestrationRevision")
   note("taskTranscriptSaves")
-  note("openChildren")
+  note("sideViews")
   note("planChoices")
   note("askDrafts")
   note("outbox")

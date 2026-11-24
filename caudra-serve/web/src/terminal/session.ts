@@ -9,13 +9,14 @@ import type { TerminalSize } from "@/terminal/api"
 import type { PlacedMark, ScreenMark } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { extraKeyBytes, withAlt, withControl, type KeyRowKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
-import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
+import { attachOsc, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
-import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "#web/terminal/touch"
+import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
+import { attachTouch, REDUCED_MOTION, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000
@@ -71,6 +72,12 @@ const SETTING_QUERY: IFunctionIdentifier = { intermediates: "$", final: "q" }
 /** The palette, foreground, background and cursor colours. */
 const COLOUR_OSCS = [4, 10, 11, 12]
 const QUERY_MARK = "?"
+const OFF_LATCH = "off"
+/** Held for the next key only. */
+const ONCE_LATCH = "once"
+const LOCKED_LATCH = "locked"
+
+type LatchState = typeof OFF_LATCH | typeof ONCE_LATCH | typeof LOCKED_LATCH
 
 interface SessionOptions {
   appearance?: keyof typeof THEMES
@@ -79,19 +86,32 @@ interface SessionOptions {
   predict?: PredictSetting
   /** Types a keyboard app's keys from their input events instead of xterm's field timer. */
   keyboardAppKeys?: boolean
+  /** A long press selects the word under the finger, and a tap clears the selection. */
+  touchSelects?: boolean
 }
 
 type InputSequence = number | null | void
 
-export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard"> {
+/** Which end of the selection a handle holds. */
+export type SelectionEnd = "start" | "end"
+
+export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard" | "clipboardQuery"> {
   /** The link's sequence for this input, if accepted. A WebView gets it back asynchronously. */
   input: (data: string, binary: boolean) => InputSequence | Promise<InputSequence>
   resize: (size: TerminalSize) => void
   fontSizeSettled: (size: number) => void
-  controlHeld: (held: boolean) => void
+  /** Whether Ctrl is held, and whether locked, past the next key, as only the app's key row locks it. */
+  controlHeld: (held: boolean, locked: boolean) => void
   /** Only a key row with Alt says it. */
-  altHeld?: (held: boolean) => void
+  altHeld?: (held: boolean, locked: boolean) => void
+  /** Only the app, which holds Fn from its volume up key, says it. */
+  fnHeld?: (held: boolean, locked: boolean) => void
+  /** A long press selected a word, where `touchSelects`. */
+  selectionStarted?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
+  /** The clipboard's text for a program that asked to read `targets`, or `null` to leave it unanswered.
+   * Only the app reads it for programs. */
+  clipboardRead?: (targets: string) => Promise<string | null>
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
   rtt: () => number | null
@@ -283,21 +303,21 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       if (generationSent === generation && seq > Math.max(predictor.echoed, predictor.typed)) predictTyped(data, seq)
     })
   }
-  let control = false
-  const setControl = (held: boolean) => {
-    control = held
-    host.controlHeld(held)
+  const latches: Record<Latch, LatchState> = { Control: OFF_LATCH, Alt: OFF_LATCH, Fn: OFF_LATCH }
+  const told = { Control: host.controlHeld, Alt: host.altHeld, Fn: host.fnHeld }
+  const setLatch = (latch: Latch, state: LatchState) => {
+    latches[latch] = state
+    told[latch]?.(state !== OFF_LATCH, state === LOCKED_LATCH)
   }
-  let alt = false
-  const setAlt = (held: boolean) => {
-    alt = held
-    host.altHeld?.(held)
+  const held = (latch: Latch) => latches[latch] !== OFF_LATCH
+  const releaseAll = () => {
+    for (const latch of LATCHES) setLatch(latch, OFF_LATCH)
   }
   const keyed = xterm.onData((data) => {
-    const controlled = control ? withControl(data) : data
-    send(alt ? withAlt(controlled) : controlled, false)
-    setControl(false)
-    setAlt(false)
+    const typed = held("Fn") ? withFn(data, { applicationCursor: xterm.modes.applicationCursorKeysMode }) : data
+    const controlled = held("Control") ? withControl(typed) : typed
+    send(held("Alt") ? withAlt(controlled) : controlled, false)
+    for (const latch of LATCHES) if (latches[latch] === ONCE_LATCH) setLatch(latch, OFF_LATCH)
   })
   const binary = xterm.onBinary((data) => send(data, true))
   const copied = xterm.onSelectionChange(() => {
@@ -326,11 +346,26 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     ...quietQueries(xterm, () => !live),
   ]
   const prompts = new PromptMarks()
+  /** Answers a live query into the stream that asked, as the host reads the clipboard for it. */
+  const answerClipboard = async (read: (targets: string) => Promise<string | null>, targets: string, terminator: Promise<OscTerminator>) => {
+    const generationAsked = generation
+    const [text, ending] = await Promise.all([read(targets), terminator])
+    const answer = text === null ? null : clipboardAnswer(targets, text, ending)
+    if (answer !== null && generationAsked === generation) void host.input(answer, false)
+  }
+  const readClipboard = host.clipboardRead
   const osc = attachOsc(xterm, {
     ...host,
     bell: () => live && host.bell(),
     notify: (notification) => live && host.notify(notification),
     clipboard: (text) => live && host.clipboard(text, "osc"),
+    ...(readClipboard
+      ? {
+          clipboardQuery: (targets: string, terminator: Promise<OscTerminator>) => {
+            if (live) answerClipboard(readClipboard, targets, terminator).catch((error: unknown) => console.debug("Caudra could not answer a clipboard query", error))
+          },
+        }
+      : {}),
     prompt: (state) => predict({ kind: "prompt", state }),
   }, prompts)
   const switched = xterm.buffer.onBufferChange((buffer) => predict({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
@@ -363,6 +398,45 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     element.style.setProperty("--terminal-font-size", `${size}px`)
     refit()
   }
+  const screenGeometry = (): ScreenGeometry | null => {
+    const cell = renderService(xterm).dimensions?.css.cell
+    const screen = xterm.element?.querySelector(SCREEN)
+    if (!cell || !screen || cell.width <= 0 || cell.height <= 0) return null
+    const { left, top } = screen.getBoundingClientRect()
+    return { left, top, cellWidth: cell.width, cellHeight: cell.height, cols: xterm.cols, rows: xterm.rows }
+  }
+  const selectedSpan = (): Span | null => {
+    const range = xterm.getSelectionPosition()
+    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
+  }
+  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
+  // The cells a drag keeps selected wherever the finger goes: the word a long press chose, or the end a handle did not hold.
+  let anchor: Span | null = null
+  const dragSelection = (at: Point) => {
+    const screen = screenGeometry()
+    if (anchor === null || screen === null) return
+    const { col, row } = cellAt(at, screen)
+    selectSpan(spanning(anchor, (xterm.buffer.active.viewportY + row) * screen.cols + col))
+  }
+  const touchSelection: TouchSelection = {
+    start: (at) => {
+      const screen = screenGeometry()
+      if (screen === null) return
+      const cell = cellAt(at, screen)
+      const row = xterm.buffer.active.viewportY + cell.row
+      const line = xterm.buffer.active.getLine(row)
+      if (line === undefined) return
+      const word = wordAt(line, screen.cols, cell.col, xterm.options.wordSeparator ?? "")
+      anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
+      selectSpan(anchor)
+      host.selectionStarted?.()
+    },
+    extend: dragSelection,
+    clear: () => {
+      anchor = null
+      xterm.clearSelection()
+    },
+  }
   const touches = attachTouch(element, {
     cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
     fontSize: () => xterm.options.fontSize ?? options.fontSize,
@@ -372,6 +446,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     },
     resize: setFontSize,
     resized: host.fontSizeSettled,
+    ...(options.touchSelects ? { selection: touchSelection } : {}),
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
@@ -406,8 +481,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       live = false
       predictor = startPredictor(predictor.setting)
       overlay.draw([])
-      setControl(false)
-      setAlt(false)
+      releaseAll()
       xterm.write(NOTHING, () => {
         prompts.dispose()
         reportsChanges = false
@@ -427,10 +501,31 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const line = prompts.next(xterm.buffer.active.viewportY, direction)
       if (line !== null) xterm.scrollToLine(line)
     },
+    /** Sends `key`, or holds a latch for the next key, or lets a held or locked one go. */
     press: (key: KeyRowKey) => {
-      if (key === "Control") setControl(!control)
-      else if (key === "Alt") setAlt(!alt)
-      else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control, alt }), true)
+      if (isLatch(key)) setLatch(key, held(key) ? OFF_LATCH : ONCE_LATCH)
+      else {
+        const modes = { applicationCursor: xterm.modes.applicationCursorKeysMode, control: held("Control"), alt: held("Alt") }
+        xterm.input(extraKeyBytes(key, modes), true)
+      }
+    },
+    /** Holds `latch` until it is pressed again, or lets it go if locked. */
+    lock: (latch: Latch) => setLatch(latch, latches[latch] === LOCKED_LATCH ? OFF_LATCH : LOCKED_LATCH),
+    /** Types `text` as the keyboard does, under the latches. */
+    type: (text: string) => xterm.input(text, true),
+    /** Holds the selection's `end` for a handle: `dragSelection` then moves it, keeping the cell at the other end. */
+    grabSelection: (end: SelectionEnd) => {
+      const span = selectedSpan()
+      anchor = span && (end === "end" ? { start: span.start, end: span.start + 1 } : { start: span.end - 1, end: span.end })
+    },
+    dragSelection,
+    /** The first and last selected cells on the page, or null with nothing selected. */
+    selectionCells: (): { first: CellBox; last: CellBox } | null => {
+      const span = selectedSpan()
+      const screen = screenGeometry()
+      if (span === null || screen === null || span.end <= span.start) return null
+      const { viewportY } = xterm.buffer.active
+      return { first: cellBox(span.start, viewportY, screen), last: cellBox(span.end - 1, viewportY, screen) }
     },
     dispose: () => {
       generation++

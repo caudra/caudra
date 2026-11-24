@@ -1,4 +1,4 @@
-import { GripVerticalIcon, MoreHorizontalIcon, XIcon } from "lucide-react"
+import { CheckIcon, GripVerticalIcon, LayersIcon, MoreHorizontalIcon, XIcon } from "lucide-react"
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { toast } from "sonner"
 
@@ -251,6 +251,7 @@ function TrayBody({
             title={TASK_DELIVERY_TIPS[queue.delivery]}
             onClick={() => void change({ kind: "delivery", delivery: otherDelivery(queue.delivery) })}
           >
+            <LayersIcon />
             {TOGETHER_LABEL}
           </Button>
         )}
@@ -367,9 +368,11 @@ function EditRow({ sessionId, row }: { sessionId: string; row: number }) {
       />
       <div className="flex gap-2">
         <Button type="button" size="sm" className="min-h-11 md:min-h-8" disabled={saving || !text.trim()} onClick={() => void save()}>
+          <CheckIcon />
           {EDIT_SAVE}
         </Button>
         <Button type="button" size="sm" variant="outline" className="min-h-11 md:min-h-8" onClick={() => cancelTaskEdit(sessionId)}>
+          <XIcon />
           {EDIT_CANCEL}
         </Button>
       </div>

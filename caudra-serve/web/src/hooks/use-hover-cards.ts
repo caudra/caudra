@@ -1,4 +1,14 @@
-import { createContext, useContext, useEffect, useState, useSyncExternalStore, type FocusEvent, type PointerEvent } from "react"
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useState,
+  useSyncExternalStore,
+  type FocusEvent,
+  type PointerEvent,
+  type RefObject,
+} from "react"
 
 /** The one open hover card of a list, which a row reads without the rest of the list drawing again. */
 export type HoverCards = {
@@ -62,6 +72,33 @@ export function useHoverCards() {
 /** The row whose card `cards` shows. */
 export function useShownCard(cards: HoverCards): string | null {
   return useSyncExternalStore(cards.subscribe, cards.card, cards.card)
+}
+
+/** Keeps an open hover card only while something holds it: the pointer on
+ * `trigger` or on the card, or the keyboard focus on `trigger`. A pointer
+ * that moves anywhere else closes it, unless a button is held down, as while
+ * selecting the card's text. A focus the pointer gave opens no card. The
+ * handlers go on the card's trigger. */
+export function useHeldCard(trigger: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+  const closed = useEffectEvent(close)
+  useEffect(() => {
+    if (!open) return
+    const moved = (event: globalThis.PointerEvent) => {
+      if (event.buttons !== 0 || event.pointerType === "touch" || inHoverCard(event.target)) return
+      if (event.target instanceof Node && trigger.current?.contains(event.target)) return
+      closed()
+    }
+    document.addEventListener("pointermove", moved, true)
+    return () => document.removeEventListener("pointermove", moved, true)
+  }, [open, trigger])
+  return {
+    onFocus: (event: FocusEvent<HTMLElement>) => {
+      if (!event.currentTarget.matches(":focus-visible")) event.preventDefault()
+    },
+    onBlur: (event: FocusEvent<HTMLElement>) => {
+      if (!inHoverCard(event.relatedTarget)) close()
+    },
+  }
 }
 
 /** Whether the hover card of row `id` is open, and the way to open or close

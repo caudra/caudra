@@ -4,7 +4,7 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpat
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
-import { BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, DECISION_PROMPT, DECISION_REPLY, DIFF_AFTER, DIFF_BEFORE, DIFF_PROMPT, DIFF_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PHONE_MARKDOWN_PROMPT, PLAN_READY_REPLY, QUEUE_HOLD_DONE, QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_PROMPT, QUEUE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY, W8B_REPLY } from "../../caudra-serve/web/e2e/model"
+import { BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, DECISION_PROMPT, DECISION_REPLY, DIFF_AFTER, DIFF_BEFORE, DIFF_PROMPT, DIFF_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PHONE_MARKDOWN_PROMPT, PLAN_READY_REPLY, QUEUE_HOLD_DONE, QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_PROMPT, QUEUE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SHELL_CHILD_DONE, SHELL_CHILD_LABEL, SHELL_CHILD_OUTPUT, SHELL_CHILD_PROMPT, SHELL_CHILD_REPLY, SHELL_MOVE_PROMPT, SHELL_MOVE_REPLY, SHELL_MOVE_STARTED, SHELL_VIEW_FIRST, SHELL_VIEW_PROMPT, SHELL_VIEW_REPLY, SHELL_VIEW_SECOND, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY, W8B_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { systemBars } from "./system-bars"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
@@ -34,6 +34,8 @@ const LOGCAT_FILE = "logcat.txt"
 const FIXTURE_HEAD = "c0ffee0000000000000000000000000000000007"
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
+/** The name server-name.yaml gives the paired server on the phone. */
+const SERVER_LABEL = "Test bench"
 /** What queue-edit.yaml queues first. It names no scripted prompt, so only the edit that adds one gets its reply. */
 const QUEUE_DRAFT = "Wait in the queue until the phone edits this."
 /** The worktree image the markdown reply shows, and the picture the runner puts there. */
@@ -50,6 +52,15 @@ const AM_KILL_WAIT_MS = 5_000
 const RESUME_WAIT_MS = 10_000
 const BARS_WAIT_MS = 10_000
 const LAUNCHER = "android.intent.category.LAUNCHER"
+/** Whether Gboard shows beside the emulator's hardware keyboard, which the terminal keyboard checks need. */
+const SHOW_IME_SETTING = ["secure", "show_ime_with_hard_keyboard"]
+const UNSET = "null"
+const IME_SHOWN = "mInputShown=true"
+/** How long the on-screen keyboard must stay down for a check that nothing raised it. */
+const IME_SETTLE_MS = 3_000
+const IME_WAIT_MS = 10_000
+/** What the runner types on the hardware keyboard, with `input text`'s %s for a space; terminal-keyboard-finish.yaml waits for its output. */
+const HARDWARE_LINE = "echo%shardkeys"
 /** How long pairing may take to hand the server the app's push subscription. */
 const PUSH_WAIT_MS = 60_000
 const PROGRESS_STYLE = "ProgressStyle"
@@ -380,6 +391,60 @@ async function fullScreenBars() {
   await barsShown(false, "once the app comes back")
 }
 
+async function keyboardShown(): Promise<boolean> {
+  return (await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "input_method"])).includes(IME_SHOWN)
+}
+
+/** Fails when the on-screen keyboard shows at any time in the next `IME_SETTLE_MS`. */
+async function keyboardStaysDown(when: string) {
+  const deadline = Date.now() + IME_SETTLE_MS
+  while (Date.now() < deadline) {
+    if (await keyboardShown()) throw new Error(`The on-screen keyboard showed ${when}; artifacts: ${ROOT}`)
+    await Bun.sleep(POLL_MS)
+  }
+}
+
+/**
+ * Checks that a terminal raises the on-screen keyboard only from its keyboard button: never for a tap on its screen or
+ * an extra key, nor when the app comes back, and that a tap still lets a hardware keyboard type. The compose field then
+ * types into a shell, and its keyboard goes down as the field closes. A long press that selects text raises none either.
+ * Maestro cannot see the keyboard, so `dumpsys input_method` does. Gboard stays down beside a hardware keyboard unless
+ * the setting allows it, and then raises itself as the hardware keyboard types, so those checks come last.
+ */
+async function terminalKeyboard(maestro: (name: string) => Promise<string>) {
+  const setting = (await run(ADB, ["-s", SERIAL, "shell", "settings", "get", ...SHOW_IME_SETTING])).trim()
+  await run(ADB, ["-s", SERIAL, "shell", "settings", "put", ...SHOW_IME_SETTING, "1"])
+  try {
+    await maestro("terminal-keyboard-tap")
+    await keyboardStaysDown("for a tap on the terminal or an extra key")
+    await maestro("terminal-keyboard-show")
+    await until("the keyboard the button raised", keyboardShown, IME_WAIT_MS)
+    await maestro("terminal-keyboard-back")
+    await keyboardStaysDown("after Back lowered it")
+    await maestro("terminal-keyboard-show")
+    await until("the keyboard the button raised again", keyboardShown, IME_WAIT_MS)
+    await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_HOME"])
+    await run(ADB, ["-s", SERIAL, "shell", "monkey", "-p", APP, "-c", LAUNCHER, "1"])
+    await until("the app's activity to resume", resumed, RESUME_WAIT_MS)
+    await keyboardStaysDown("as the app came back")
+    await maestro("terminal-keyboard-type")
+    // The field takes keys only once the tap's focus settled, else the line's first keys go missing.
+    await keyboardStaysDown("for the tap that hands the screen the hardware keyboard")
+    await run(ADB, ["-s", SERIAL, "shell", "input", "text", HARDWARE_LINE])
+    await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_ENTER"])
+    await maestro("terminal-keyboard-finish")
+    await maestro("terminal-compose")
+    await keyboardStaysDown("once the compose field closed")
+    await maestro("terminal-select")
+    await keyboardStaysDown("for a long press that selected text")
+    await maestro("terminal-select-copy")
+    await maestro("terminal-compose-finish")
+  } finally {
+    const restore = setting === UNSET ? ["delete", ...SHOW_IME_SETTING] : ["put", ...SHOW_IME_SETTING, setting]
+    await run(ADB, ["-s", SERIAL, "shell", "settings", ...restore])
+  }
+}
+
 /**
  * Streams the app's log, across every restart of its process, into the run's artifacts until `cleanup` stops it.
  * Reads from now on, so it holds this run's lines alone.
@@ -547,10 +612,12 @@ try {
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY, TWO_LINE_PROMPT, TWO_LINE_FIRST, TWO_LINE_SECOND, TWO_LINE_REPLY, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_DONE,
     CHILDREN_PROMPT, CHILDREN_REPLY, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_B_DONE, CHILD_GUIDE, CHILD_GUIDED_REPLY, GUIDANCE_SENT,
     BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL, BATCH_CHILD_B_DONE,
+    SHELL_VIEW_PROMPT, SHELL_VIEW_REPLY, SHELL_VIEW_FIRST, SHELL_VIEW_SECOND, SHELL_MOVE_PROMPT, SHELL_MOVE_STARTED, SHELL_MOVE_REPLY,
+    SHELL_CHILD_PROMPT, SHELL_CHILD_REPLY, SHELL_CHILD_LABEL, SHELL_CHILD_OUTPUT, SHELL_CHILD_DONE,
     QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_HOLD_DONE, QUEUE_DRAFT, QUEUE_PROMPT, QUEUE_REPLY, DIFF_PROMPT, DIFF_BEFORE, DIFF_AFTER, DIFF_REPLY,
     DECISION_PROMPT, DECISION_REPLY, MARKDOWN_PROMPT: PHONE_MARKDOWN_PROMPT, MARKDOWN_REPLY: W8B_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
-    SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
+    SHARE_TEXT, LINK_PROMPT, SERVER_LABEL, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
   await openApp("/pair")
@@ -582,6 +649,14 @@ try {
     await killApp()
     await launch("/")
     await maestro("process-death-finish")
+    await maestro("terminal-restore-start")
+    await killApp()
+    await launch("/")
+    await maestro("terminal-restore-finish")
+    await maestro("terminal-switch")
+    await maestro("terminal-osc")
+    await maestro("home-terminal")
+    await terminalKeyboard(maestro)
     await maestro("handoff-start")
     const restore = await goOffline(port)
     try {
@@ -594,6 +669,12 @@ try {
     await liveFlows(maestroArgs)
     // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
     await openApp("/")
+    await maestro("push-channel")
+    await maestro("notification-check")
+    await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
+    await maestro("notification-check-shade")
+    await openApp("/")
+    await maestro("server-name")
     await maestro("new-session")
     await mkdir(join(PROJECT, dirname(CHART_FILE)))
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))

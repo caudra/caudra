@@ -418,6 +418,9 @@ pub(crate) struct ConnectStatus {
     /// online.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<PeerPaths>,
+    /// The devices kept at the hosted locations the server moved away from.
+    #[serde(default)]
+    pub kept: Vec<ConnectKept>,
 }
 
 /// How many peers reach the server past the relay and through it, each
@@ -505,6 +508,14 @@ impl Serialize for Suspension {
 pub(crate) struct ConnectLocation {
     pub id: String,
     pub name: String,
+}
+
+/// A device kept at a hosted location the server moved away from, and the
+/// host it answers at again once the server moves back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConnectKept {
+    pub location: String,
+    pub host: String,
 }
 
 impl ConnectStatus {
@@ -893,6 +904,16 @@ pub(crate) struct Connect {
     punch_gathers: Gathered<DeviceId>,
 }
 
+/// What a hosted location keeps of a device the server moved away from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Absent,
+    /// The relay still knows the device, so the server moves back to it.
+    Known,
+    /// The relay no longer serves the device, so the server retires it.
+    Stale,
+}
+
 struct RunningConnect {
     stop: CancellationToken,
     finished: Shared<BoxFuture<'static, ()>>,
@@ -965,8 +986,10 @@ impl Connect {
             direct_candidates: Vec::new(),
             direct_missing: Vec::new(),
             peers: None,
+            kept: Vec::new(),
         };
         if let Some(config) = &config {
+            status.kept = kept_devices(&store, &locations);
             if let Err(error) = certificate::record_keys(&store, now()) {
                 tracing::warn!(%error, "could not add the kept TLS keys to the key history");
             }
@@ -1329,6 +1352,11 @@ impl Connect {
             return Err(ConnectRefusal::Unavailable);
         }
         let control = self.stopped_under_control().await;
+        let locations = self.locations.clone();
+        let (control, kept) = self
+            .store_work(control, move |store| Ok(kept_devices(&store, &locations)))
+            .await?;
+        self.status.send_modify(|status| status.kept = kept);
         let _control = self.persist_enabled(control, false).await?;
         Ok(self.status())
     }
@@ -1341,12 +1369,16 @@ impl Connect {
         let control = self.stopped_under_control().await;
         let control = self.persist_enabled(control, false).await?;
         let (_control, retired) = self
-            .store_work(control, |store| store.retire(now()))
+            .store_work(control, |store| {
+                let now = now();
+                Ok(store.retire_kept(now)? | store.retire(now)?)
+            })
             .await?;
         self.retirement_wake.notify_one();
         self.certificates.clear();
         let choice = self.choice.lock().unwrap_or_else(PoisonError::into_inner);
         self.status.send_modify(|status| {
+            status.kept.clear();
             status.host = None;
             status.device_host = None;
             status.label_pending = false;
@@ -1388,15 +1420,20 @@ impl Connect {
                 if store.device()?.is_none_or(|kept| kept.id != device_id) {
                     return Ok(None);
                 }
+                let retired = store.retire_kept(now())?;
                 let made = store.saved_next_label()?.is_none();
                 store.next_label()?;
                 store.save_rotation_refusal(None)?;
-                Ok(Some(made))
+                Ok(Some((made, retired)))
             })
             .await?;
-        let Some(made) = made else {
+        let Some((made, retired)) = made else {
             return Err(ConnectRefusal::Off);
         };
+        if retired {
+            self.retirement_wake.notify_one();
+        }
+        self.status.send_modify(|status| status.kept.clear());
         let pending = self.while_current(&session, || {
             self.status.send_modify(|status| {
                 status
@@ -2032,17 +2069,35 @@ impl Connect {
             _ => self.destination(choice).await?,
         };
         let http = self.http_client(&destination.relay, false).await?;
-        if let Some(previous) = &previous
+        let moving = previous.is_some() && !fits;
+        if moving && !matches!(choice, RelayChoice::Hosted(LocationChoice::Auto)) {
+            let client = self.http_client(&destination.relay, true).await?;
+            probe(destination.relay.as_str(), &client).await?;
+        }
+        let mut slot = Slot::Absent;
+        if let Some(location) = &destination.location
             && !fits
         {
+            (control, slot) = self
+                .check_kept(control, location, &http, &destination.relay)
+                .await?;
+        }
+        if let Some(previous) = &previous
+            && moving
+        {
+            let parked = kept
+                .as_ref()
+                .filter(|_| matches!(choice, RelayChoice::Hosted(_)))
+                .and_then(|device| device.location.clone())
+                .filter(|location| self.locations.iter().any(|known| known.id == location));
             tracing::warn!(relay = %previous.relay, location = ?previous.location,
-                destination = %destination.relay, "moving connect retires its previous address");
-            if !matches!(choice, RelayChoice::Hosted(LocationChoice::Auto)) {
-                let client = self.http_client(&destination.relay, true).await?;
-                probe(destination.relay.as_str(), &client).await?;
-            }
-            (control, _) = self
-                .store_work(control, |store| store.retire(now()))
+                destination = %destination.relay, kept = parked.is_some(),
+                "moving connect leaves its previous address");
+            (control, ()) = self
+                .store_work(control, move |store| match parked {
+                    Some(location) => store.park(&location, now()),
+                    None => store.retire(now()).map(drop),
+                })
                 .await?;
             self.retirement_wake.notify_one();
             self.certificates.clear();
@@ -2061,6 +2116,44 @@ impl Connect {
                 status.transparency = TransparencyStatus::default();
             });
             kept = None;
+        }
+        if moving || slot != Slot::Absent {
+            let location = destination.location.clone();
+            let locations = self.locations.clone();
+            let (next_control, (restored, kept_now)) = self
+                .store_work(control, move |store| {
+                    let restored = match (slot, location) {
+                        (Slot::Known, Some(location)) => {
+                            store.restore(&location, now())?;
+                            let refusal = store.rotation_refusal()?;
+                            store.device()?.map(|device| {
+                                let transparency = transparency::kept_status(&store, &device.host);
+                                (refusal, transparency, device)
+                            })
+                        }
+                        (Slot::Stale, Some(location)) => {
+                            store.kept(&location).discard(now())?;
+                            None
+                        }
+                        _ => None,
+                    };
+                    Ok((restored, kept_devices(&store, &locations)))
+                })
+                .await?;
+            control = next_control;
+            self.retirement_wake.notify_one();
+            self.status.send_modify(|status| {
+                status.kept = kept_now;
+                if let Some((refusal, transparency, _)) = &restored {
+                    status.rotation_refused.clone_from(refusal);
+                    status.transparency = transparency.clone();
+                }
+            });
+            if let Some((_, _, device)) = restored {
+                tracing::info!(host = %device.host, relay = %device.relay,
+                    "connect moved back to the device it kept at this location");
+                kept = Some(device);
+            }
         }
         let accepted = kept.as_ref().and_then(|device| device.label_hash.clone());
         let (next_control, (key, next, label)) = self
@@ -2226,6 +2319,68 @@ impl Connect {
             location: Some(location.id.to_owned()),
             sent: false,
         })
+    }
+
+    /// Whether `relay` still knows the device kept at `location`. A device
+    /// it revoked, suspended, or forgot after a long time without contact is
+    /// stale, so the server registers afresh rather than end up suspended.
+    async fn check_kept(
+        &self,
+        control: OwnedMutexGuard<()>,
+        location: &str,
+        http: &HttpClient,
+        relay: &Url,
+    ) -> Result<(OwnedMutexGuard<()>, Slot), ConnectFailure> {
+        let location = location.to_owned();
+        let zone = self
+            .config
+            .as_ref()
+            .map_or(DEFAULT_DEVICE_ZONE, |config| &config.device_zone)
+            .to_owned();
+        let (control, kept) = self
+            .store_work(control, move |store| {
+                let slot = store.kept(&location);
+                match slot.finish_retirement() {
+                    Err(ConnectFailure::Corrupt(_)) => {}
+                    finished => finished?,
+                }
+                let Some(device) = slot.device()? else {
+                    return Ok(None);
+                };
+                let key = match slot.saved_device_key() {
+                    Err(ConnectFailure::Corrupt(_)) => None,
+                    saved => saved?,
+                }
+                .filter(|_| validate_device(&device, &zone).is_ok());
+                Ok(Some((device, key)))
+            })
+            .await?;
+        let Some((device, key)) = kept else {
+            return Ok((control, Slot::Absent));
+        };
+        let Some(key) = key else {
+            return Ok((control, Slot::Stale));
+        };
+        let client = RelayClient::new(http.clone(), relay.clone(), Arc::new(key));
+        let slot = match client.known_device().await {
+            Ok(known) => {
+                if known.id == device.id && known.name == device.name && known.host == device.host {
+                    Slot::Known
+                } else {
+                    Slot::Stale
+                }
+            }
+            Err(
+                ConnectError::Api { status: GONE, .. }
+                | ConnectError::Api {
+                    code: ErrorCode::WorkRequired | ErrorCode::LabelRequired,
+                    ..
+                }
+                | ConnectError::Suspended { .. },
+            ) => Slot::Stale,
+            Err(error) => return Err(error.into()),
+        };
+        Ok((control, slot))
     }
 
     async fn http_client(&self, relay: &Url, probing: bool) -> Result<HttpClient, ConnectFailure> {
@@ -2498,6 +2653,32 @@ fn adopt_location(device: &mut StoredDevice, locations: &[Location]) -> bool {
     false
 }
 
+/// The devices kept at hosted locations, each with the host the relay holds
+/// its label for.
+fn kept_devices(store: &Store, locations: &[Location]) -> Vec<ConnectKept> {
+    let read = || -> Result<Vec<ConnectKept>, ConnectFailure> {
+        let mut kept = Vec::new();
+        for location in store.kept_locations()? {
+            if !locations.iter().any(|known| known.id == location) {
+                continue;
+            }
+            let slot = store.kept(&location);
+            let (Some(device), Some(label)) = (slot.device()?, slot.saved_label()?) else {
+                continue;
+            };
+            kept.push(ConnectKept {
+                host: label.address(&device.host),
+                location,
+            });
+        }
+        Ok(kept)
+    };
+    read().unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read the devices kept at other locations");
+        Vec::new()
+    })
+}
+
 fn location_status(device: &StoredDevice, locations: &[Location]) -> Option<ConnectLocation> {
     let location = locations
         .iter()
@@ -2572,6 +2753,7 @@ mod tests {
     use std::path::Path;
     use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::PoisonError;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
@@ -2609,9 +2791,9 @@ mod tests {
 
     use super::{
         APPEAL, Backoff, CERTIFICATE_RETRY_FIRST, CONNECT_BUSY, CONTACT_LABEL, CORRUPT_SUSPENSION,
-        CertificateWaits, Connect, ConnectFailure, ConnectLink, ConnectRefusal, ConnectState,
-        ConnectStatus, ENABLE_WAIT, GONE, MISMATCH_RETRY, NOT_FOUND, POLL_FIRST, POLL_LAST,
-        PendingRegistration, RECHECK_AT_MOST, REGISTRATION_BANNED, REGISTRATION_CLOSED,
+        CertificateWaits, Connect, ConnectFailure, ConnectKept, ConnectLink, ConnectRefusal,
+        ConnectState, ConnectStatus, ENABLE_WAIT, GONE, MISMATCH_RETRY, NOT_FOUND, POLL_FIRST,
+        POLL_LAST, PendingRegistration, RECHECK_AT_MOST, REGISTRATION_BANNED, REGISTRATION_CLOSED,
         RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, ROTATE_AGAIN, ROTATE_CONTROL_WAIT,
         ROTATION_LIMIT, ROTATION_REFUSED, ROTATION_WAITING, RelayNetwork, RunningConnect, Serving,
         Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits,
@@ -4351,6 +4533,7 @@ mod tests {
             let relay: Url = format!("http://{}", listener.local_addr().unwrap())
                 .parse()
                 .unwrap();
+            connect.store.device_key().unwrap();
             connect
                 .store
                 .save_registration(Some(&PendingRegistration {
@@ -4542,6 +4725,9 @@ mod tests {
         location: Location,
         healthy: Arc<AtomicBool>,
         lose_revoke_response: Arc<AtomicBool>,
+        /// How the relay answers a known key that sends neither work nor a
+        /// label, in place of its device.
+        refuse_checks: Arc<Mutex<Option<StatusCode>>>,
         registrations: mpsc::UnboundedReceiver<PublicKey>,
         task: JoinHandle<()>,
     }
@@ -4558,6 +4744,8 @@ mod tests {
             let lose_revoke = Arc::clone(&lose_revoke_response);
             let (registered, registrations) = mpsc::unbounded_channel();
             let health = Arc::clone(&healthy);
+            let refuse_checks = Arc::new(Mutex::new(None));
+            let refusing = Arc::clone(&refuse_checks);
             let id = location.id;
             let task = tokio::spawn(async move {
                 let mut device: Option<Device> = None;
@@ -4579,6 +4767,25 @@ mod tests {
                     } else if headers.starts_with("POST ") {
                         let registration: RegisterRequest = serde_json::from_slice(&body).unwrap();
                         registered.send(registration.public_key.clone()).unwrap();
+                        let refusal = *refusing.lock().unwrap();
+                        if let Some(status) = refusal
+                            && registration.work.is_none()
+                            && registration.label_hash.is_none()
+                        {
+                            let body = if status == StatusCode::BAD_REQUEST {
+                                serde_json::to_vec(&ErrorBody {
+                                    code: ErrorCode::WorkRequired,
+                                    reason: None,
+                                    contact: None,
+                                    message: NEW_KEY_REFUSED.into(),
+                                })
+                                .unwrap()
+                            } else {
+                                Vec::new()
+                            };
+                            respond(&mut stream, status, &body).await;
+                            continue;
+                        }
                         if revoked.contains(&registration.public_key.device_id()) {
                             respond(&mut stream, StatusCode::GONE, &[]).await;
                             continue;
@@ -4647,6 +4854,7 @@ mod tests {
                 location,
                 healthy,
                 lose_revoke_response,
+                refuse_checks,
                 registrations,
                 task,
             }
@@ -4737,6 +4945,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_ne!(first.device.id, moved.device.id);
+            assert!(!connect.retry_retirements().await.unwrap());
+            first.client.device().await.unwrap();
+            connect.store.retire_kept(NOW).unwrap();
             assert!(connect.retry_retirements().await.unwrap());
             assert!(first.client.device().await.is_err());
             let selected = connect
@@ -4754,6 +4965,226 @@ mod tests {
             assert_ne!(active.device.id, first.device.id);
             assert!(!restarted.retry_retirements().await.unwrap());
             assert!(restarted.store.retirements().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Hosted connect over `state`, at the locations `eu` and `us` serve.
+    fn hosted(state: &Path, eu: &RegistrationRelay, us: &RegistrationRelay) -> Connect {
+        Connect::with_locations(
+            Some(ConnectConfig {
+                enabled: false,
+                relay: RelayChoice::Hosted(LocationChoice::Auto),
+                device_zone: DEFAULT_DEVICE_ZONE.into(),
+                http3: true,
+                direct: false,
+            }),
+            RelayNetwork::default(),
+            state,
+            None,
+            vec![eu.location.clone(), us.location.clone()],
+        )
+    }
+
+    fn kept_locations(connect: &Connect) -> Vec<String> {
+        connect
+            .status()
+            .kept
+            .into_iter()
+            .map(|kept| kept.location)
+            .collect()
+    }
+
+    #[test_case(false; "while_running")]
+    #[test_case(true; "after_a_restart_between_the_two_moves")]
+    #[tokio::test]
+    async fn moving_back_restores_the_kept_device(restart: bool) {
+        timeout(TEST_BUDGET, async {
+            let mut eu = RegistrationRelay::start(&HOSTED_LOCATIONS[0], true, false).await;
+            let us = RegistrationRelay::start(&HOSTED_LOCATIONS[1], true, false).await;
+            let state = private_state();
+            let connect = hosted(state.path(), &eu, &us);
+            let first = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            let label = connect.store.label().unwrap();
+            let moved = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Us))
+                .await
+                .unwrap();
+            assert_ne!(moved.device.id, first.device.id);
+            assert_eq!(
+                connect.status().kept,
+                [ConnectKept {
+                    location: EU_LOCATION_ID.into(),
+                    host: label.address(&first.device.host),
+                }]
+            );
+            assert!(!connect.retry_retirements().await.unwrap());
+            let connect = if restart {
+                hosted(state.path(), &eu, &us)
+            } else {
+                connect
+            };
+            assert_eq!(kept_locations(&connect), [EU_LOCATION_ID]);
+            while eu.registrations.try_recv().is_ok() {}
+
+            let back = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+
+            assert_eq!(back.device, first.device);
+            assert_eq!(back.key.public_key(), first.key.public_key());
+            assert_eq!(connect.store.label().unwrap(), label);
+            assert_eq!(eu.registrations.try_recv().unwrap(), first.key.public_key());
+            assert!(eu.registrations.try_recv().is_err());
+            assert_eq!(kept_locations(&connect), [US_LOCATION_ID]);
+            assert!(!connect.retry_retirements().await.unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case(StatusCode::GONE; "revoked")]
+    #[test_case(StatusCode::BAD_REQUEST; "forgotten")]
+    #[tokio::test]
+    async fn a_kept_device_the_relay_lost_is_retired_and_replaced(answer: StatusCode) {
+        timeout(TEST_BUDGET, async {
+            let eu = RegistrationRelay::start(&HOSTED_LOCATIONS[0], true, false).await;
+            let us = RegistrationRelay::start(&HOSTED_LOCATIONS[1], true, false).await;
+            let state = private_state();
+            let connect = hosted(state.path(), &eu, &us);
+            let first = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            connect
+                .register(&RelayChoice::Hosted(LocationChoice::Us))
+                .await
+                .unwrap();
+            *eu.refuse_checks.lock().unwrap() = Some(answer);
+
+            let back = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+
+            assert_ne!(back.device.id, first.device.id);
+            assert!(connect.status().suspended.is_none());
+            assert!(connect.store.suspension().is_none());
+            let retiring = connect.store.retirements().unwrap();
+            assert_eq!(retiring.len(), 1);
+            assert_eq!(retiring[0].id, first.device.id);
+            assert_eq!(kept_locations(&connect), [US_LOCATION_ID]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case((); "relay_unavailable")]
+    #[tokio::test]
+    async fn a_failed_check_of_the_kept_device_changes_nothing(_: ()) {
+        timeout(TEST_BUDGET, async {
+            let eu = RegistrationRelay::start(&HOSTED_LOCATIONS[0], true, false).await;
+            let us = RegistrationRelay::start(&HOSTED_LOCATIONS[1], true, false).await;
+            let state = private_state();
+            let connect = hosted(state.path(), &eu, &us);
+            let first = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            let moved = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Us))
+                .await
+                .unwrap();
+            *eu.refuse_checks.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+            assert!(
+                connect
+                    .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                    .await
+                    .is_err()
+            );
+
+            assert_eq!(connect.store.device().unwrap().unwrap(), moved.device);
+            assert_eq!(connect.store.kept_locations().unwrap(), [EU_LOCATION_ID]);
+            assert!(connect.store.retirements().unwrap().is_empty());
+            *eu.refuse_checks.lock().unwrap() = None;
+            let back = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            assert_eq!(back.device, first.device);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case((); "hosted_device")]
+    #[tokio::test]
+    async fn forgetting_retires_the_kept_devices_too(_: ()) {
+        timeout(TEST_BUDGET, async {
+            let eu = RegistrationRelay::start(&HOSTED_LOCATIONS[0], true, false).await;
+            let us = RegistrationRelay::start(&HOSTED_LOCATIONS[1], true, false).await;
+            let state = private_state();
+            let connect = hosted(state.path(), &eu, &us);
+            let first = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            let moved = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Us))
+                .await
+                .unwrap();
+
+            let forgotten = connect.forget().await.unwrap();
+
+            assert!(forgotten.retirement_queued);
+            assert!(forgotten.kept.is_empty());
+            let mut retiring: Vec<_> = connect
+                .store
+                .retirements()
+                .unwrap()
+                .into_iter()
+                .map(|device| device.id)
+                .collect();
+            retiring.sort();
+            let mut expected = vec![first.device.id, moved.device.id];
+            expected.sort();
+            assert_eq!(retiring, expected);
+            assert!(connect.store.kept_locations().unwrap().is_empty());
+            assert!(!connect.retry_retirements().await.unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case((); "hosted_to_own")]
+    #[tokio::test]
+    async fn moving_to_an_own_relay_retires_the_hosted_device(_: ()) {
+        timeout(TEST_BUDGET, async {
+            let eu = RegistrationRelay::start(&HOSTED_LOCATIONS[0], true, false).await;
+            let us = RegistrationRelay::start(&HOSTED_LOCATIONS[1], true, false).await;
+            let state = private_state();
+            let connect = hosted(state.path(), &eu, &us);
+            let first = connect
+                .register(&RelayChoice::Hosted(LocationChoice::Eu))
+                .await
+                .unwrap();
+            let own = connect
+                .register(&RelayChoice::Own(us.location.relay.parse().unwrap()))
+                .await;
+
+            // The fake relay names a hosted host, which an own relay's zone refuses.
+            assert!(own.is_err_and(|error| matches!(error, ConnectFailure::DeviceHost)));
+
+            assert!(connect.store.kept_locations().unwrap().is_empty());
+            let retiring = connect.store.retirements().unwrap();
+            assert_eq!(retiring.len(), 1);
+            assert_eq!(retiring[0].id, first.device.id);
         })
         .await
         .unwrap();

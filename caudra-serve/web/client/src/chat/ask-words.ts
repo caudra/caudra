@@ -51,6 +51,7 @@ export const TIP_SEND_ANYWAY = "Check what the agent gets, then send it with que
 export const SEAT_LABEL = "Waiting for you"
 export const APPROVAL_NEEDED = "Approval needed"
 export const QUESTION = "Question"
+export const SECRET_REQUESTED = "Secret requested"
 export const PREVIOUS_ASK = "Previous request"
 export const NEXT_ASK = "Next request"
 

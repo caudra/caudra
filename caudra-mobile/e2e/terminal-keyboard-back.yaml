@@ -1,0 +1,9 @@
+appId: ${APP_ID}
+---
+# Back lowers the keyboard the button raised, stays on the terminal, and the button offers the keyboard again.
+- back
+- extendedWaitUntil:
+    visible: "Show keyboard"
+    timeout: 10000
+- assertVisible:
+    id: terminal

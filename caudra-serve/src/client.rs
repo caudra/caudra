@@ -168,28 +168,23 @@ impl Client {
         .map(drop)
     }
 
-    /// Lets the processes of node `id` open sessions through the server, or stops them.
-    pub(crate) fn grant_tui(
+    pub(crate) fn change_node(
         &self,
         record: &ServeRecord,
         id: &str,
-        granted: bool,
+        change: &NodeChange,
         timeout: Duration,
-    ) -> Result<(), ServeError> {
-        let change = NodeChange {
-            label: None,
-            tui: Some(granted),
-        };
-        let body = serde_json::to_vec(&change).map_err(failed(record))?;
-        self.send(
+    ) -> Result<NodeView, ServeError> {
+        let body = serde_json::to_vec(change).map_err(failed(record))?;
+        let reply = self.send(
             record,
             Method::PATCH,
             &node_path(id),
             Body::from(body),
             MAX_NODES_REPLY_BYTES,
             timeout,
-        )
-        .map(drop)
+        )?;
+        parse(record, &reply)
     }
 
     /// Reads or changes the server's `caudra connect` with `method` on `path`.

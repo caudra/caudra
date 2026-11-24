@@ -14,8 +14,12 @@ const PERSIST_DELAY_MS = 250
 
 const serverSchema = z.object({
   id: z.string(),
-  /** What the app calls the server: the host it was paired at. */
+  /** The host the server was paired at, which matches a server too old to send its ID. */
   name: z.string(),
+  /** The name chosen on this phone, which no server sees. */
+  label: z.string().optional(),
+  /** The machine's host name, as the server reports it. */
+  hostName: z.string().optional(),
   addresses: z.array(addressSchema),
   /** The origin that answered last, which the app tries first. */
   lastWorking: z.string().nullable(),

@@ -52,7 +52,7 @@ function textOf(item: ChatItem | undefined): string {
 
 /** Each row the transcript shows, as its kind and what it says. */
 function shown(transcript: BtwTranscript): [string, string][] {
-  return rowDeriver()(transcript).map((row) => [row.kind, row.kind === "work-group" ? row.ids.join() : textOf(transcript.entities[row.id])])
+  return rowDeriver()(transcript).map((row) => [row.kind, "ids" in row ? row.ids.join() : textOf(transcript.entities[row.id])])
 }
 
 const answeredTwice = run([

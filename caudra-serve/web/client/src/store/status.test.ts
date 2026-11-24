@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { TEST_PAGE } from "@/test/page"
-import { browserProjectKey } from "@/center/model"
+import { browserProjectKey, chatTab, HOME_TAB } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
 import type { Project } from "@/projects/api"
@@ -30,6 +30,7 @@ import {
   STATUS_RETRY_MAX_MS,
   STREAM_SILENCE_MS,
   UNAUTHORIZED,
+  UNSEEN_KEY,
   WORKING_GRACE_MS,
   type ServerInfo,
   type Update,
@@ -530,6 +531,24 @@ test("a session seen to finish stays unseen across page loads, until it is opene
   expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({ s1: true })
 })
 
+test("marking sessions read clears their done marks in one write and looks at each", () => {
+  const saved = new Map<string, string>([[UNSEEN_KEY, JSON.stringify(["s1", "s2", "s3"])]])
+  const storage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => void saved.set(key, value),
+    removeItem: (key: string) => void saved.delete(key),
+  }
+  const { store } = statusStore([], { storage })
+  const looked: string[] = []
+  store.setState({ markLooked: (id: string) => void looked.push(id) })
+
+  store.getState().seeSessions(["s1", "s3", "s4"])
+
+  expect(store.getState().unseenSessions).toEqual({ s2: true })
+  expect(JSON.parse(saved.get(UNSEEN_KEY)!)).toEqual(["s2"])
+  expect(looked).toEqual(["s1", "s3", "s4"])
+})
+
 test("a stored list of unseen sessions that is not one is read as empty", () => {
   const storage = { getItem: () => "{", setItem: () => undefined, removeItem: () => undefined }
 
@@ -571,6 +590,19 @@ test("a session that rests past the grace reads as what it last said, and is mar
 
   expect(store.getState().statuses.s1?.state).toBe("done")
   expect(store.getState().unseenSessions).toEqual({ s1: true })
+})
+
+test("a session the page showed when it stopped is not marked done, though the page left it before the grace ended", async () => {
+  const { store, graces, send } = await workingStore()
+  store.getState().openCenterTab(chatTab("s1", SELF_NODE), { focus: true })
+
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => graces().length === 1)
+  store.getState().focusCenterTab(HOME_TAB)
+  graces()[0]!.run()
+
+  expect(store.getState().statuses.s1?.state).toBe("idle")
+  expect(store.getState().unseenSessions).toEqual({})
 })
 
 test("a session that starts working goes first in the working order, and one that rests past the grace leaves it", async () => {

@@ -1,0 +1,9 @@
+appId: ${APP_ID}
+---
+# The app came back without the keyboard it left with, and the button offers it again. A tap on the screen hands it
+# the hardware keyboard the runner types on next.
+- extendedWaitUntil:
+    visible: "Show keyboard"
+    timeout: 30000
+- tapOn:
+    point: "50%,40%"

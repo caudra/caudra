@@ -12,7 +12,7 @@ import { refLabels, relativeTime, type RefStates } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
 import { CommitMenuItems, Lanes, RefBadges, RequestPills, SELECTED, Summary } from "../graph/row"
 import { OriginChip } from "#web/sessions/origin-chip"
-import { markCount, SessionMarks } from "../graph/session-marks"
+import { markRoom, SessionMarks } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { OVERSCAN, type GraphCommit, type GraphItem } from "../graph/use-graph"
 import { useVirtualRows } from "../../virtual-rows"
@@ -174,7 +174,7 @@ const CommitTableRow = memo(function CommitTableRow({ index, item, graph, top, t
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
       case "message": return <div key={id} role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2">
-        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><OriginChip origin={item.origin} /><SessionMarks sessions={working} /><Summary labels={labels} requests={requests?.length} marks={markCount(working, !!item.origin)}>{text(commit.summary)}</Summary></>
+        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><OriginChip origin={item.origin} /><SessionMarks sessions={working} /><Summary labels={labels} requests={requests?.length} markRoom={markRoom(working, !!item.origin)}>{text(commit.summary)}</Summary></>
           : <span className="truncate text-muted-foreground italic">{markerLabel(item)}</span>}
       </div>
       case "author": return <div key={id} role="gridcell" className={cn(CELL, !current && "text-muted-foreground")}>{commit && text(commit.author)}</div>

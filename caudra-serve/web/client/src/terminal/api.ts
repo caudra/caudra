@@ -62,6 +62,7 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
     const token = storage.getItem(DEVICE_TOKEN)
     const response = await fetch(path, {
       method,
+      redirect: "error",
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),

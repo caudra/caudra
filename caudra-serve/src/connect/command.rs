@@ -32,6 +32,9 @@ const FORGOTTEN_LINE: &str = "This device is forgotten. Its relay registration w
 const NO_REGISTRATION_LINE: &str = "This device is forgotten. No relay registration was kept.";
 const RETIRING_LINE: &str = "This device is forgotten locally. Revocation is pending and caudra serve will retry it, even while connect is off.";
 const MOVE_CONSEQUENCES: &str = "The relay assigns the new name after registration. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working.";
+const MOVE_BACK_CONSEQUENCES: &str = "If the relay still knows the device this server kept at that location, the server returns to that address and its certificate, with no wait for a new certificate. Bookmarks and QR codes for that address then work again. Otherwise the server registers a new name there. Nodes that still reach this server over LAN or a tailnet learn the address automatically.";
+const KEEPS_CURRENT: &str =
+    "This server keeps its current address and certificate, and gets both back if it moves back.";
 const AUTO_DESTINATION: &str = "<closest-location>";
 const CAP_NOTICE: &str = "New client networks are refused until";
 const KNOWN_NETWORKS: &str = "Networks already seen keep working.";
@@ -168,6 +171,7 @@ pub fn connect_location_change(
     if !moves {
         return Ok(preview);
     }
+    let parks = status.hosted && status.device_location.is_some() && status.device_host.is_some();
     let current = match (status.host, status.device_host) {
         (Some(host), _) => format!("https://{host}"),
         (None, Some(device_host)) => device_host,
@@ -202,9 +206,21 @@ pub fn connect_location_change(
             )
         )
     };
-    preview.message = Some(format!(
-        "Move from {current} to {destination}?\n{MOVE_CONSEQUENCES}"
-    ));
+    let back = status
+        .kept
+        .iter()
+        .find(|kept| status.hosted && kept.location == effective);
+    let mut message = match back {
+        Some(kept) => format!(
+            "Move from {current} back to {HTTPS_SCHEME}{}?\n{MOVE_BACK_CONSEQUENCES}",
+            kept.host
+        ),
+        None => format!("Move from {current} to {destination}?\n{MOVE_CONSEQUENCES}"),
+    };
+    if parks {
+        message.push_str(&format!(" {KEEPS_CURRENT}"));
+    }
+    preview.message = Some(message);
     Ok(preview)
 }
 
@@ -309,7 +325,17 @@ pub fn connect_forget(
         .enable_all()
         .build()?
         .block_on(async {
-            let id = connect.status().device_id;
+            let control = Arc::clone(&connect.control).lock_owned().await;
+            let (control, earlier) = connect
+                .store_work(control, |store| {
+                    Ok(store
+                        .retirements()?
+                        .into_iter()
+                        .map(|device| device.id)
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            drop(control);
             let queued = connect.forget().await?.retirement_queued;
             if !queued {
                 return Ok((false, false));
@@ -320,20 +346,18 @@ pub fn connect_forget(
                     Ok(store
                         .retirements()?
                         .into_iter()
-                        .find(|device| Some(&device.id) == id.as_ref()))
+                        .filter(|device| !earlier.contains(&device.id))
+                        .collect::<Vec<_>>())
                 })
                 .await?;
             drop(control);
-            let pending = match retiring {
-                Some(mut device) => match connect.retry_retirement(&mut device).await {
-                    Ok(()) => false,
-                    Err(error) => {
-                        connect.store.warn_retirement(&device.path, &error);
-                        true
-                    }
-                },
-                None => true,
-            };
+            let mut pending = retiring.is_empty();
+            for mut device in retiring {
+                if let Err(error) = connect.retry_retirement(&mut device).await {
+                    connect.store.warn_retirement(&device.path, &error);
+                    pending = true;
+                }
+            }
             Ok::<_, ConnectRefusal>((true, pending))
         })
         .map(|(registered, pending)| {
@@ -562,7 +586,7 @@ mod tests {
         LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice, set_connect_enabled,
     };
     use caudra_connect::api::{DEFAULT_DEVICE_ZONE, SuspensionReason};
-    use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS};
+    use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
     use http::StatusCode;
     use jiff::Timestamp;
     use test_case::test_case;
@@ -571,11 +595,12 @@ mod tests {
 
     use super::{
         AUTO_DESTINATION, CAP_NOTICE, CHECKED_AT, Connect, ConnectState, ConnectStatus,
-        FLOODED_LOG, FOREIGN_CERTIFICATE, FORGOTTEN_LINE, KNOWN_NETWORKS, MORE_FOREIGN,
-        MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
-        ROTATION_PENDING_LABEL, Refusal, RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL,
-        TRUST_MODEL_URL, TransparencyStatus, connect_forget, connect_location_change,
-        label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
+        FLOODED_LOG, FOREIGN_CERTIFICATE, FORGOTTEN_LINE, HTTPS_SCHEME, KEEPS_CURRENT,
+        KNOWN_NETWORKS, MORE_FOREIGN, MOVE_BACK_CONSEQUENCES, MOVE_CONSEQUENCES,
+        NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE, ROTATION_PENDING_LABEL, Refusal,
+        RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL, TRUST_MODEL_URL, TransparencyStatus,
+        connect_forget, connect_location_change, label_pending_line, phone_ready, refused,
+        rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
     use crate::connect::direct::{
@@ -684,6 +709,7 @@ mod tests {
     fn offline_forget_does_not_claim_to_revoke_an_unrelated_retirement(_: ()) {
         let state = private_state();
         let store = Store::new(state.path());
+        store.device_key().unwrap();
         store
             .save_registration(Some(&PendingRegistration {
                 relay: RELAY.parse().unwrap(),
@@ -753,7 +779,52 @@ mod tests {
             } else {
                 choice.as_str()
             }));
+            assert_eq!(
+                preview.contains(KEEPS_CURRENT),
+                kept == Some(EU_LOCATION_ID)
+            );
         }
+    }
+
+    #[test]
+    fn moving_back_previews_the_kept_address() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let device_at = |location: &Location| {
+            let device = StoredDevice {
+                id: store.device_key().unwrap().device_id(),
+                name: DEVICE_NAME.into(),
+                host: format!("{DEVICE_NAME}.{}.{DEFAULT_DEVICE_ZONE}", location.id),
+                relay: location.relay.parse().unwrap(),
+                location: Some(location.id.into()),
+                label_hash: Some(store.label().unwrap().hash()),
+            };
+            store.save_device(&device).unwrap();
+            store.label().unwrap().address(&device.host)
+        };
+        let kept = device_at(&HOSTED_LOCATIONS[1]);
+        store.park(US_LOCATION_ID, 0).unwrap();
+        let current = device_at(&HOSTED_LOCATIONS[0]);
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Hosted(LocationChoice::Eu),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
+            direct: false,
+        };
+
+        let message =
+            connect_location_change(None, state.path(), config, Some(&LocationChoice::Us))
+                .unwrap()
+                .message
+                .unwrap();
+
+        assert!(message.contains(&format!(
+            "{HTTPS_SCHEME}{current} back to {HTTPS_SCHEME}{kept}?"
+        )));
+        assert!(message.contains(MOVE_BACK_CONSEQUENCES));
+        assert!(message.contains(KEEPS_CURRENT));
+        assert!(!message.contains(MOVE_CONSEQUENCES));
     }
 
     #[test_case(LocationChoice::Auto, false; "own_auto")]
@@ -851,6 +922,7 @@ mod tests {
             direct_candidates: Vec::new(),
             direct_missing: Vec::new(),
             peers: None,
+            kept: Vec::new(),
         }
     }
 
@@ -1143,6 +1215,7 @@ mod tests {
         let state = private_state();
         let store = Store::new(state.path());
         if unrelated {
+            store.device_key().unwrap();
             store
                 .save_registration(Some(&PendingRegistration {
                     relay: RELAY.parse().unwrap(),

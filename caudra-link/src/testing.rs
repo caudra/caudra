@@ -9,6 +9,7 @@ use futures::channel::oneshot;
 use futures::future::{self, BoxFuture};
 
 use crate::clock::Clock;
+use crate::transport::{Frames, VerifiedLocalFrames};
 use crate::{Driver, Link, LinkOptions, Result, Session};
 
 type Watch = (u32, Box<dyn FnOnce() + Send>);
@@ -32,6 +33,12 @@ impl Clock for StillClock {
 /// a read awaiting a close advisory waits until the link closes.
 pub fn start_with_still_clock(session: Session, options: LinkOptions) -> Result<(Link, Driver)> {
     Link::start_with_clock(session, options, Box::new(StillClock(Instant::now())))
+}
+
+/// `frames` as though a local transport verified they come from this user on this machine, so
+/// a test links a process sharing a hub's state over memory.
+pub fn verified_local(frames: Frames) -> VerifiedLocalFrames {
+    VerifiedLocalFrames(frames)
 }
 
 /// Hears once a read of channel `channel`, on any link, saw its stream end

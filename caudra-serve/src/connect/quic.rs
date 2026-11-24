@@ -384,7 +384,7 @@ async fn serve(
     slot: OwnedSemaphorePermit,
 ) {
     let client = incoming.remote_address();
-    let Some(connection) = handshake(incoming, client, &stop).await else {
+    let Some(connection) = handshake(incoming, client, false, &stop).await else {
         return;
     };
     serve_http3(
@@ -401,10 +401,12 @@ async fn serve(
 }
 
 /// The connection `incoming` becomes once its handshake completes within
-/// [`HANDSHAKE_DEADLINE`], unless a stop comes first.
+/// [`HANDSHAKE_DEADLINE`], unless a stop comes first. `direct` when it
+/// came to the direct endpoint, past the relay.
 pub(super) async fn handshake(
     incoming: Incoming,
     client: SocketAddr,
+    direct: bool,
     stop: &CancellationToken,
 ) -> Option<Connection> {
     let handshake = tokio::select! {
@@ -414,11 +416,11 @@ pub(super) async fn handshake(
     match handshake {
         Ok(Ok(connection)) => Some(connection),
         Ok(Err(error)) => {
-            tracing::debug!(%error, %client, "a connect client failed its QUIC handshake");
+            tracing::debug!(%error, %client, direct, "a connect client failed its QUIC handshake");
             None
         }
         Err(_) => {
-            tracing::debug!(%client, "a connect client timed out in its QUIC handshake");
+            tracing::debug!(%client, direct, "a connect client timed out in its QUIC handshake");
             None
         }
     }

@@ -4,16 +4,22 @@
 //! registered, the self-signed certificate, the CA certificate, an order
 //! the relay may still be working on, the hashes of every TLS key the device
 //! made with when that record last lost some, and what the Certificate
-//! Transparency watch read.
+//! Transparency watch read. A hosted device the server moved away from
+//! keeps the same files in `<state>/connect-kept/<location>/`, until the
+//! server moves back, rotates its address, or forgets the device.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
-#[cfg(unix)]
-use std::fs::File;
 #[cfg(all(test, unix))]
 use std::fs::Permissions;
+#[cfg(unix)]
+use std::fs::{DirBuilder, File};
 use std::io;
+use std::iter;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,12 +57,13 @@ pub(super) const KEYS_FILE: &str = "keys.json";
 pub(super) const KEYS_LOST_FILE: &str = "keys-lost.json";
 const TRANSPARENCY_FILE: &str = "transparency.json";
 const FORGOTTEN_DIRECTORY: &str = "connect-forgotten";
+pub(super) const KEPT_DIRECTORY: &str = "connect-kept";
 const FILE_LIMIT: usize = 64 * 1024;
 /// The watch keeps an ID for each entry logged for the device's names, and
 /// the details of each foreign certificate.
 const TRANSPARENCY_FILE_LIMIT: usize = 1024 * 1024;
 const WARNING_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 const PRIVATE_MODE: u32 = 0o700;
 #[cfg(test)]
 pub(super) const SAVE_FAILED: &str = "the test made this save fail";
@@ -154,6 +161,7 @@ pub(crate) struct PendingOrder {
 
 #[derive(Clone)]
 pub(crate) struct Store {
+    state: PathBuf,
     directory: PathBuf,
     warnings: Arc<Mutex<HashMap<PathBuf, Instant>>>,
     /// The files whose saves fail, for tests of what a failed write leaves.
@@ -164,11 +172,138 @@ pub(crate) struct Store {
 impl Store {
     pub(crate) fn new(state: &Path) -> Self {
         Self {
+            state: state.to_owned(),
             directory: state.join(CONNECT_DIRECTORY),
             warnings: Arc::default(),
             #[cfg(test)]
             failing: Arc::default(),
         }
+    }
+
+    /// The store over `directory`, sharing this one's state, retirements and warnings.
+    fn beside(&self, directory: PathBuf) -> Self {
+        Self {
+            state: self.state.clone(),
+            directory,
+            warnings: Arc::clone(&self.warnings),
+            #[cfg(test)]
+            failing: Arc::clone(&self.failing),
+        }
+    }
+
+    /// The device kept at `location`, a hosted location id, while the server
+    /// is registered elsewhere.
+    pub(crate) fn kept(&self, location: &str) -> Self {
+        self.kept_slot(OsStr::new(location))
+    }
+
+    fn kept_slot(&self, name: &OsStr) -> Self {
+        self.beside(self.state.join(KEPT_DIRECTORY).join(name))
+    }
+
+    /// Moves the active device aside as the one kept at `location`,
+    /// retiring a device kept there before.
+    pub(crate) fn park(&self, location: &str, now: u64) -> Result<(), ConnectFailure> {
+        let kept = self.kept(location);
+        let directory = self.state.join(KEPT_DIRECTORY);
+        #[cfg(unix)]
+        let created = DirBuilder::new().mode(PRIVATE_MODE).create(&directory);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&directory);
+        match created {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
+            _ => {}
+        }
+        kept.discard(now)?;
+        match fs::rename(&self.directory, &kept.directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            renamed => renamed?,
+        }
+        Ok(kept.sync_state()?)
+    }
+
+    /// Makes the device kept at `location` the active one, retiring whatever
+    /// the active slot still held.
+    pub(crate) fn restore(&self, location: &str, now: u64) -> Result<(), ConnectFailure> {
+        let kept = self.kept(location);
+        kept.finish_retirement()?;
+        if kept.device()?.is_none() {
+            return Ok(());
+        }
+        self.retire(now)?;
+        fs::rename(&kept.directory, &self.directory)?;
+        Ok(kept.sync_state()?)
+    }
+
+    /// Retires this kept device, and answers whether it was registered. A
+    /// device whose key no longer loads is only wiped, as nothing can
+    /// revoke it.
+    pub(crate) fn discard(&self, now: u64) -> Result<bool, ConnectFailure> {
+        match self.retire(now) {
+            Err(ConnectFailure::Corrupt(KEY_FILE)) => {
+                tracing::warn!(path = %self.directory.display(), "kept connect device has a corrupt key; wiping it");
+                self.wipe()?;
+                Ok(false)
+            }
+            retired => retired,
+        }
+    }
+
+    /// The locations that keep a device not yet retired, in name order.
+    pub(crate) fn kept_locations(&self) -> Result<Vec<String>, ConnectFailure> {
+        let mut locations = Vec::new();
+        for name in self.kept_names()? {
+            let slot = self.kept_slot(&name);
+            let retiring = match slot.retiring() {
+                Err(ConnectFailure::Corrupt(KEY_FILE)) => false,
+                retiring => retiring?,
+            };
+            if let Some(location) = name.to_str()
+                && slot.device()?.is_some()
+                && !retiring
+            {
+                locations.push(location.to_owned());
+            }
+        }
+        locations.sort();
+        Ok(locations)
+    }
+
+    /// Retires every kept device, and answers whether any was registered.
+    pub(crate) fn retire_kept(&self, now: u64) -> Result<bool, ConnectFailure> {
+        let mut retired = false;
+        for name in self.kept_names()? {
+            retired |= self.kept_slot(&name).discard(now)?;
+        }
+        match fs::remove_dir(self.state.join(KEPT_DIRECTORY)) {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        self.sync_state()?;
+        Ok(retired)
+    }
+
+    fn kept_names(&self) -> Result<Vec<OsString>, ConnectFailure> {
+        let entries = match fs::read_dir(self.state.join(KEPT_DIRECTORY)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                names.push(entry.file_name());
+            }
+        }
+        Ok(names)
     }
 
     /// Makes every later save of `name` fail, or succeed again.
@@ -183,12 +318,21 @@ impl Store {
 
     /// The device key, made and saved the first time.
     pub(crate) fn device_key(&self) -> Result<DeviceKey, ConnectFailure> {
-        if let Some(pkcs8) = self.load(KEY_FILE)? {
-            return DeviceKey::from_pkcs8(&pkcs8).map_err(|_| ConnectFailure::Corrupt(KEY_FILE));
+        if let Some(key) = self.saved_device_key()? {
+            return Ok(key);
         }
         let key = DeviceKey::generate()?;
         self.save(KEY_FILE, Some(key.pkcs8()))?;
         Ok(key)
+    }
+
+    /// The kept device key, if any, never making one.
+    pub(crate) fn saved_device_key(&self) -> Result<Option<DeviceKey>, ConnectFailure> {
+        self.load(KEY_FILE)?
+            .map(|pkcs8| {
+                DeviceKey::from_pkcs8(&pkcs8).map_err(|_| ConnectFailure::Corrupt(KEY_FILE))
+            })
+            .transpose()
     }
 
     /// The secret label clients reach this server under, made and saved the
@@ -349,9 +493,9 @@ impl Store {
                 sent: true,
             })
             .or(self.registration()?);
-        let retired = registration.is_some();
-        if let Some(registration) = registration {
-            let key = self.device_key()?;
+        let key = self.saved_device_key()?;
+        let retired = registration.is_some() && key.is_some();
+        if let (Some(registration), Some(key)) = (registration, key) {
             let retiring = RetiringDevice {
                 path: self.retirement_path(&key.device_id()),
                 id: key.device_id(),
@@ -370,17 +514,21 @@ impl Store {
 
     /// Finishes a retirement interrupted between its durable record and clearing the active slot.
     pub(crate) fn finish_retirement(&self) -> Result<(), ConnectFailure> {
-        if let Some(bytes) = self.load(KEY_FILE)? {
-            let key = DeviceKey::from_pkcs8(&bytes)?;
-            if self
-                .retiring_store()
-                .load(&format!("{}.{RETIRING_EXTENSION}", key.device_id()))?
-                .is_some()
-            {
-                self.wipe()?;
-            }
+        if self.retiring()? {
+            self.wipe()?;
         }
         Ok(())
+    }
+
+    /// Whether a retirement record holds this slot's device key.
+    fn retiring(&self) -> Result<bool, ConnectFailure> {
+        let Some(key) = self.saved_device_key()? else {
+            return Ok(false);
+        };
+        Ok(self
+            .retiring_store()
+            .load(&format!("{}.{RETIRING_EXTENSION}", key.device_id()))?
+            .is_some())
     }
 
     pub(crate) fn retirements(&self) -> Result<Vec<RetiringDevice>, ConnectFailure> {
@@ -456,8 +604,12 @@ impl Store {
     }
 
     pub(crate) fn finish_revoke(&self, device: &RetiringDevice) -> Result<(), ConnectFailure> {
-        if self.load(KEY_FILE)?.as_deref() == Some(device.key.as_slice()) {
-            self.wipe()?;
+        for slot in iter::once(self.clone())
+            .chain(self.kept_names()?.iter().map(|name| self.kept_slot(name)))
+        {
+            if slot.load(KEY_FILE)?.as_deref() == Some(device.key.as_slice()) {
+                slot.wipe()?;
+            }
         }
         self.sync_state()?;
         Self::save_file(PrivateFile::new(device.path.clone(), FILE_LIMIT)?, None)?;
@@ -490,12 +642,7 @@ impl Store {
     }
 
     fn retiring_store(&self) -> Self {
-        Self {
-            directory: self.directory.with_file_name(RETIRING_DIRECTORY),
-            warnings: Arc::clone(&self.warnings),
-            #[cfg(test)]
-            failing: Arc::clone(&self.failing),
-        }
+        self.beside(self.state.join(RETIRING_DIRECTORY))
     }
 
     pub(crate) fn self_signed(&self) -> Result<Option<SelfSigned>, ConnectFailure> {
@@ -576,7 +723,7 @@ impl Store {
     }
 
     fn wipe_with(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        let forgotten = self.directory.with_file_name(FORGOTTEN_DIRECTORY);
+        let forgotten = self.state.join(FORGOTTEN_DIRECTORY);
         match fs::remove_dir_all(&forgotten) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -592,10 +739,17 @@ impl Store {
         sync()
     }
 
+    /// Syncs the state directory, and the directory of kept devices when
+    /// this store is one of them.
     fn sync_state(&self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Some(state) = self.directory.parent() {
-            File::open(state)?.sync_all()?;
+        {
+            File::open(&self.state)?.sync_all()?;
+            if let Some(parent) = self.directory.parent()
+                && parent != self.state
+            {
+                File::open(parent)?.sync_all()?;
+            }
         }
         Ok(())
     }
@@ -691,15 +845,21 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
+    #[cfg(unix)]
+    use super::PRIVATE_MODE;
     use super::{
         CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FILE_LIMIT, FORGOTTEN_DIRECTORY,
-        KEY_FILE, KEYS_FILE, LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration, RETIRING_EXTENSION,
-        RetiringDevice, Store, StoredDevice, WARNING_INTERVAL, private_state, warning_due,
+        KEPT_DIRECTORY, KEY_FILE, KEYS_FILE, LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration,
+        RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice, WARNING_INTERVAL, private_state,
+        warning_due,
     };
     use crate::connect::ConnectFailure;
+    use caudra_connect::label::Label;
     use test_case::test_case;
 
     const BLOCKED: &[u8] = b"blocked";
+    const KEPT_LOCATION: &str = "eu";
+    const EMPTY_SLOT: &str = "us";
     const KEY_HASH: &str = "5d41402abc4b2a76b9719d911017c592";
     const SYNC_FAILED: &str = "state directory sync failed";
     const OTHER_RECORD: &str = "renamed.json";
@@ -938,6 +1098,7 @@ mod tests {
     fn malformed_retirement_does_not_hide_valid_records(_: ()) {
         let state = private_state();
         let store = Store::new(state.path());
+        store.device_key().unwrap();
         store
             .save_device(&serde_json::from_str::<StoredDevice>(LEGACY_DEVICE).unwrap())
             .unwrap();
@@ -972,6 +1133,7 @@ mod tests {
     fn retirement_removes_the_loaded_path_not_the_device_id(_: ()) {
         let state = private_state();
         let store = Store::new(state.path());
+        store.device_key().unwrap();
         store
             .save_device(&serde_json::from_str::<StoredDevice>(LEGACY_DEVICE).unwrap())
             .unwrap();
@@ -1050,5 +1212,145 @@ mod tests {
         store.wipe().unwrap();
         assert!(!forgotten.exists());
         assert!(!store.directory.exists());
+    }
+
+    /// Registers a device in `store`, answering its id and label.
+    fn registered(store: &Store) -> (String, Label) {
+        let id = store.device_key().unwrap().device_id();
+        store
+            .save_device(&serde_json::from_str::<StoredDevice>(LEGACY_DEVICE).unwrap())
+            .unwrap();
+        (id, store.label().unwrap())
+    }
+
+    #[test]
+    fn a_parked_device_comes_back_whole() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let (id, label) = registered(&store);
+        let device = store.device().unwrap();
+
+        store.park(KEPT_LOCATION, 0).unwrap();
+
+        assert!(!store.directory.exists());
+        assert_eq!(store.kept_locations().unwrap(), [KEPT_LOCATION]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(state.path().join(KEPT_DIRECTORY))
+                .unwrap()
+                .permissions()
+                .mode()
+                & MODE_BITS,
+            PRIVATE_MODE
+        );
+        store.restore(KEPT_LOCATION, 0).unwrap();
+        assert_eq!(store.device_key().unwrap().device_id(), id);
+        assert_eq!(store.saved_label().unwrap(), Some(label));
+        assert_eq!(store.device().unwrap(), device);
+        assert!(store.kept_locations().unwrap().is_empty());
+        store.restore(KEPT_LOCATION, 0).unwrap();
+        assert_eq!(store.device().unwrap(), device);
+        assert!(store.retirements().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retiring_kept_devices_queues_them_with_the_others() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let (id, _) = registered(&store);
+        store.park(KEPT_LOCATION, 0).unwrap();
+
+        assert!(store.retire_kept(0).unwrap());
+
+        let retiring = store.retirements().unwrap();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].id, id);
+        assert!(!state.path().join(KEPT_DIRECTORY).exists());
+        assert!(!store.retire_kept(0).unwrap());
+    }
+
+    #[test]
+    fn parking_over_a_kept_device_retires_it() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let (first, _) = registered(&store);
+        store.park(KEPT_LOCATION, 0).unwrap();
+        let (second, _) = registered(&store);
+
+        store.park(KEPT_LOCATION, 0).unwrap();
+
+        let retiring = store.retirements().unwrap();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].id, first);
+        store.restore(KEPT_LOCATION, 0).unwrap();
+        assert_eq!(store.device_key().unwrap().device_id(), second);
+    }
+
+    #[test]
+    fn restoring_retires_what_the_active_slot_held() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let (kept, _) = registered(&store);
+        store.park(KEPT_LOCATION, 0).unwrap();
+        let (active, _) = registered(&store);
+
+        store.restore(KEPT_LOCATION, 0).unwrap();
+
+        assert_eq!(store.device_key().unwrap().device_id(), kept);
+        let retiring = store.retirements().unwrap();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].id, active);
+    }
+
+    #[test]
+    fn kept_locations_skip_what_keeps_no_device() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        registered(&store);
+        store.park(KEPT_LOCATION, 0).unwrap();
+        let kept = state.path().join(KEPT_DIRECTORY);
+        store.kept(EMPTY_SLOT).save_key_history(&[]).unwrap();
+        fs::write(kept.join(DEVICE_FILE), BLOCKED).unwrap();
+
+        assert_eq!(store.kept_locations().unwrap(), [KEPT_LOCATION]);
+        store.retire_kept(0).unwrap();
+        assert!(!kept.join(EMPTY_SLOT).exists());
+        assert!(kept.join(DEVICE_FILE).exists());
+    }
+
+    #[test]
+    fn a_kept_device_whose_key_does_not_load_is_wiped_unrevoked() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        registered(&store);
+        store.park(KEPT_LOCATION, 0).unwrap();
+        let kept = store.kept(KEPT_LOCATION);
+        kept.save(KEY_FILE, Some(BLOCKED)).unwrap();
+
+        assert!(!store.retire_kept(0).unwrap());
+
+        assert!(store.retirements().unwrap().is_empty());
+        assert!(kept.device().unwrap().is_none());
+    }
+
+    #[test]
+    fn revoking_a_kept_device_wipes_a_slot_its_retirement_left_behind() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        registered(&store);
+        let device = store.device().unwrap().unwrap();
+        store.park(KEPT_LOCATION, 0).unwrap();
+        let kept = store.kept(KEPT_LOCATION);
+        let key = kept.saved_device_key().unwrap().unwrap();
+        kept.retire(0).unwrap();
+        kept.save(KEY_FILE, Some(key.pkcs8())).unwrap();
+        kept.save_device(&device).unwrap();
+
+        assert!(store.kept_locations().unwrap().is_empty());
+        let retiring = store.retirements().unwrap();
+        store.finish_revoke(&retiring[0]).unwrap();
+
+        assert!(kept.device().unwrap().is_none());
+        assert!(store.retirements().unwrap().is_empty());
     }
 }

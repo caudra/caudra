@@ -11,6 +11,8 @@ import { createPushManager, PushProvider } from "~/push/provider"
 import { SAME_SERVER } from "~/servers/merge"
 import type { Registry, RegistryState, ServerRecord } from "~/servers/registry"
 import { PAIRING } from "~/servers/trust"
+import { clipboardAccess, DEFAULT_CLIPBOARD_ACCESS } from "~/terminal/clipboard-access"
+import { DEFAULT_PREFERENCES, PREFERENCES_KEY } from "~/terminal/preferences"
 import { CHOICES_KEY } from "~/ui/full-screen"
 import { applePush } from "../../modules/push"
 
@@ -22,7 +24,7 @@ const TAILNET_ENTRY = "tailnet"
 const CONNECT_ENTRY = "connect"
 const OLD_ENTRY = "old-server"
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useFocusEffect: (effect: () => void) => jest.requireActual<typeof import("react")>("react").useEffect(effect, [effect]), useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
   push: null,
   applePush: {
@@ -32,6 +34,7 @@ jest.mock("../../modules/push", () => ({
     takeOpenedNotification: () => null,
   },
 }))
+jest.mock("../../modules/terminal-keys", () => ({ terminalKeys: { tap: jest.fn(), setVolumeKeys: jest.fn(), addListener: jest.fn() } }))
 jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}) }))
 const mockStore = createStore(() => ({ connection: "online", notifications: null, refreshNotifications: async () => undefined }))
 const mockMerge = jest.fn(async (_ids: readonly string[]) => undefined)
@@ -89,7 +92,7 @@ beforeEach(() => {
 
 test("iOS settings have no push service to choose, and link to iOS Settings while notifications are blocked", async () => {
   await renderSettings()
-  expect(screen.queryByTestId("push-change-service")).toBeNull()
+  expect(screen.queryByTestId("push-no-channel")).toBeNull()
   expect(screen.getByTestId("push-open-settings")).toHaveTextContent(OPEN_SETTINGS)
   expect(screen.getByTestId(`push-enabled-${SERVER}`)).toBeEnabled()
 })
@@ -123,6 +126,30 @@ test("the full screen switches keep a choice for terminals and one for chats on 
   expect(screen.getByTestId("full-screen-terminals")).toHaveProp("value", true)
   expect(screen.getByTestId("full-screen-chats")).toHaveProp("value", false)
   expect(jest.mocked(SecureStore.setItemAsync).mock.calls).toEqual([[CHOICES_KEY, JSON.stringify({ terminal: true, chat: false })]])
+})
+
+test("the terminal's key switches start with only haptic feedback on, and keep their choices on the device", async () => {
+  await renderSettings()
+  expect(["terminal-volume-keys", "terminal-back-escape", "terminal-haptics"].map((id) => screen.getByTestId(id).props.value)).toEqual([false, false, true])
+  await fireEvent(screen.getByTestId("terminal-volume-keys"), "valueChange", true)
+  await fireEvent(screen.getByTestId("terminal-haptics"), "valueChange", false)
+  expect(screen.getByTestId("terminal-volume-keys")).toHaveProp("value", true)
+  expect(jest.mocked(SecureStore.setItemAsync).mock.calls.slice(-2)).toEqual([
+    [PREFERENCES_KEY, JSON.stringify({ ...DEFAULT_PREFERENCES, volumeKeys: true })],
+    [PREFERENCES_KEY, JSON.stringify({ ...DEFAULT_PREFERENCES, volumeKeys: true, haptics: false })],
+  ])
+})
+
+test("the shown server's terminals ask before copying and never read the clipboard until chosen otherwise, which its own storage keeps", async () => {
+  const shown = memoryStorage()
+  storages.set(SERVER, shown)
+  await renderSettings()
+  expect(screen.getByTestId("terminal-clipboard-write-ask")).toHaveProp("accessibilityState", { checked: true })
+  expect(screen.getByTestId("terminal-clipboard-read-never")).toHaveProp("accessibilityState", { checked: true })
+  await fireEvent.press(screen.getByTestId("terminal-clipboard-read-ask"))
+  expect(screen.getByTestId("terminal-clipboard-read-ask")).toHaveProp("accessibilityState", { checked: true })
+  expect(clipboardAccess(shown)).toEqual({ write: "ask", read: "ask" })
+  expect(clipboardAccess(storage)).toEqual(DEFAULT_CLIPBOARD_ACCESS)
 })
 
 test("paired servers that reach one hub show one notice whose Merge folds them", async () => {

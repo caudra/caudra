@@ -158,6 +158,16 @@ pub(crate) enum AskKind {
     },
 }
 
+impl AskKind {
+    fn block(&self) -> BlockKind {
+        match self {
+            Self::Permission { .. } | Self::ResolvedPermission => BlockKind::Permission,
+            Self::Elicitation { reply, .. } if reply.asks_secret() => BlockKind::Secret,
+            Self::Elicitation { .. } => BlockKind::Question,
+        }
+    }
+}
+
 pub(crate) type PendingState = Arc<Mutex<Pending>>;
 
 /// What a connection must render to be asked something.
@@ -201,6 +211,8 @@ pub(crate) enum Ask {
     /// and again to each such connection that attaches before it is answered.
     Open {
         rendering: Rendering,
+        /// What the session reads as waiting on while it is open.
+        block: BlockKind,
         sent_to: BTreeSet<ConnectionId>,
         /// The connections among `sent_to` sent it as a stand-in, whose
         /// acceptance of it accepts nothing.
@@ -502,17 +514,6 @@ pub(crate) enum QueueReach {
     Structured,
 }
 
-impl Rendering {
-    fn block(self) -> BlockKind {
-        match self {
-            Self::Permission => BlockKind::Permission,
-            Self::Form | Self::Url | Self::QuestionAsPermission | Self::NativeQuestion => {
-                BlockKind::Question
-            }
-        }
-    }
-}
-
 impl Audience {
     fn clear_session_children(&mut self) {
         self.session_children.clear();
@@ -562,7 +563,7 @@ impl Audience {
             return;
         };
         let waiting = self.asks.values().filter_map(|ask| match ask {
-            Ask::Open { rendering, .. } => Some(rendering.block()),
+            Ask::Open { block, .. } => Some(*block),
             Ask::Answered => None,
         });
         let busy = self.turn.is_some()
@@ -997,6 +998,7 @@ impl Outbound {
             id,
             Ask::Open {
                 rendering: Rendering::Permission,
+                block: BlockKind::Permission,
                 sent_to,
                 replaced: BTreeSet::new(),
                 request,
@@ -1166,10 +1168,14 @@ impl Outbound {
     }
 
     /// The session runs `shells`, background jobs included, which keep it
-    /// working.
-    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>) {
+    /// working, and its runtime lists each agent task in the background or
+    /// not as `modes` says.
+    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>, modes: HashMap<String, bool>) {
         let mut audience = locked(&self.0);
         audience.shells = shells;
+        if let Some(activity) = audience.activity.as_mut() {
+            activity.subagent_modes(modes);
+        }
         audience.tell_activity();
     }
 
@@ -2377,6 +2383,7 @@ impl Outbound {
             id,
             Ask::Open {
                 rendering,
+                block: kind.block(),
                 sent_to,
                 replaced,
                 request: line,
@@ -2507,6 +2514,7 @@ fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i
             request,
             subagent,
             stand_in_only,
+            ..
         } = ask
             && member.observer.is_none()
             && member.asks.renders(*rendering)
@@ -2659,6 +2667,7 @@ mod tests {
     use super::run_buffer::RUN_BUFFER_BYTES;
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
+    use crate::elicitation::ReplyFormat;
     use crate::errors::{NOT_SERVED, session_ended};
     use crate::test_support::{guidance_input, hold_task, logged};
     use crate::{permissions, translate};
@@ -4034,21 +4043,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_question_blocks_until_it_is_withdrawn() {
+    #[test_case(crate::test_support::elicitation_ask(), Rendering::Form, BlockKind::Question ; "question")]
+    #[test_case(native_ask(false), Rendering::NativeQuestion, BlockKind::Question ; "native_question")]
+    #[test_case(elicitation(ReplyFormat::Secret), Rendering::Form, BlockKind::Secret ; "secret_form")]
+    #[test_case(native_ask(true), Rendering::NativeQuestion, BlockKind::Secret ; "native_secret")]
+    fn an_ask_blocks_on_its_kind_until_it_is_withdrawn(
+        kind: AskKind,
+        rendering: Rendering,
+        block: BlockKind,
+    ) {
         let (_, opener, _frames) = connection(&FORMS);
         let session = opener.session();
         let told = watched(&session);
         let pending = PendingState::default();
 
         let id = session
-            .ask(
-                &pending,
-                crate::test_support::elicitation_ask(),
-                Rendering::Form,
-                request(),
-                None,
-            )
+            .ask(&pending, kind, rendering, request(), None)
             .unwrap();
         session.forget(&pending, id);
 
@@ -4056,10 +4066,21 @@ mod tests {
             states(&told),
             [
                 PaneState::Idle,
-                PaneState::Blocked(Some(BlockKind::Question)),
+                PaneState::Blocked(Some(block)),
                 PaneState::Idle,
             ]
         );
+    }
+
+    fn elicitation(reply: ReplyFormat) -> AskKind {
+        AskKind::Elicitation {
+            request_id: String::new(),
+            reply,
+        }
+    }
+
+    fn native_ask(secret: bool) -> AskKind {
+        elicitation(ReplyFormat::Native { secret })
     }
 
     #[test]
@@ -4097,6 +4118,7 @@ mod tests {
             call_id: SHELL_CALL.into(),
             subagent: None,
             task: None,
+            started_at_ms: 0,
         }
     }
 
@@ -4105,6 +4127,7 @@ mod tests {
             call_id: BACKGROUND_CALL.into(),
             subagent: None,
             task: Some(BACKGROUND_TASK.into()),
+            started_at_ms: 0,
         }
     }
 
@@ -4121,9 +4144,9 @@ mod tests {
         let told = watched(&session);
         let both = vec![foreground_shell(), background_shell()];
 
-        session.shells_running(both.clone());
-        session.shells_running(both.clone());
-        session.shells_running(Vec::new());
+        session.shells_running(both.clone(), HashMap::new());
+        session.shells_running(both.clone(), HashMap::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(told_shells(&told), [Vec::new(), both, Vec::new()]);
     }
@@ -4134,9 +4157,9 @@ mod tests {
         let told = watched(&session);
 
         session.turn_started(&sid(), Some(opener), PROMPT_ID);
-        session.shells_running(vec![background_shell()]);
+        session.shells_running(vec![background_shell()], HashMap::new());
         session.turn_ended(&Ok(StopReason::EndTurn));
-        session.shells_running(Vec::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(
             states(&told),
@@ -4234,7 +4257,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.shells_running(vec![foreground_shell()]);
+        session.shells_running(vec![foreground_shell()], HashMap::new());
         let id = session
             .ask(
                 &pending,
@@ -4245,7 +4268,7 @@ mod tests {
             )
             .unwrap();
         session.forget(&pending, id);
-        session.shells_running(Vec::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(
             states(&told),
@@ -4262,7 +4285,7 @@ mod tests {
     #[test]
     fn a_sink_reported_to_later_hears_the_shells_already_running() {
         let (_, session, _frames) = opened();
-        session.shells_running(vec![foreground_shell()]);
+        session.shells_running(vec![foreground_shell()], HashMap::new());
 
         let told = watched(&session);
 

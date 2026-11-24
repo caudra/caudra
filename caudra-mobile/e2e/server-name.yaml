@@ -1,0 +1,52 @@
+appId: ${APP_ID}
+---
+# Starts on the sessions list. Names the paired server on the phone, checks the home title and the card's addresses,
+# then goes back to the host name.
+- tapOn:
+    id: settings
+- scrollUntilVisible:
+    element:
+      id: server-address-.*-0
+- tapOn:
+    id: settings-server-more-.*
+- extendedWaitUntil:
+    visible:
+      id: settings-rename-.*
+    timeout: 10000
+- waitForAnimationToEnd
+- tapOn:
+    id: settings-rename-.*
+- tapOn:
+    id: server-name-input
+- eraseText
+- inputText: ${SERVER_LABEL}
+# The sheet sits above the keyboard. hideKeyboard would send Back, which closes the sheet.
+- tapOn:
+    id: server-name-save
+- extendedWaitUntil:
+    visible: ${SERVER_LABEL}
+    timeout: 10000
+- back
+- assertVisible:
+    id: server-switcher
+    text: .*${SERVER_LABEL}.*
+- tapOn:
+    id: settings
+- scrollUntilVisible:
+    element:
+      id: settings-server-more-.*
+- tapOn:
+    id: settings-server-more-.*
+- extendedWaitUntil:
+    visible:
+      id: settings-rename-.*
+    timeout: 10000
+- waitForAnimationToEnd
+- tapOn:
+    id: settings-rename-.*
+- tapOn:
+    id: server-name-reset
+- assertNotVisible: ${SERVER_LABEL}
+- back
+- assertVisible:
+    id: sessions

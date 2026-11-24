@@ -4,6 +4,7 @@ import {
   FLING_DECAY_MS,
   FLING_MIN_PX_PER_MS,
   IDLE,
+  LONG_PRESS_MS,
   scrollsBack,
   SLOP_PX,
   step,
@@ -144,6 +145,44 @@ test("a second finger turns a scroll into a pinch, and the last finger left does
 
   expect(gesture.kind).toBe("spent")
   expect(lines(effects.slice(2))).toBe(0)
+})
+
+const hold = (now = LONG_PRESS_MS): TouchInput => ({ kind: "hold", now })
+const selects = (effects: Effect[]) => effects.flatMap((effect) => (effect.select ? [effect.select] : []))
+const extensions = (effects: Effect[]) => effects.flatMap((effect) => (effect.extend ? [effect.extend] : []))
+
+test("a finger held still selects the word where it went down, and its drag extends the selection", () => {
+  const { gesture, effects } = run(down([START]), move([at(2)], 100), hold(), move([at(3 * CELL)], 600), move([at(5 * CELL, 40)], 700), up([], 800))
+
+  expect(selects(effects)).toEqual([START])
+  expect(extensions(effects)).toEqual([at(3 * CELL), at(5 * CELL, 40)])
+  expect(lines(effects)).toBe(0)
+  expect(effects.slice(3).every((effect) => effect.claimed)).toBe(true)
+  expect(effects.some((effect) => effect.tapped)).toBe(false)
+  expect(gesture).toEqual(IDLE)
+})
+
+test.each([
+  ["comes early", [down([START], 100), hold(100 + LONG_PRESS_MS - 1)]],
+  ["follows a drag", [down([START]), move([at(-2 * CELL)], 10), hold()]],
+  ["follows a pinch", [down(apart(100)), hold()]],
+  ["follows a lift", [down([START]), up([], 10), hold()]],
+])("a hold that %s selects nothing", (_, inputs) => {
+  expect(selects(run(...inputs).effects)).toEqual([])
+})
+
+test("a tap says so as it lifts, and a drag or a selection does not", () => {
+  expect(run(down([START]), up([], 10)).effects.at(-1)!.tapped).toBe(true)
+  expect(run(down([START]), move([at(-2 * CELL)], 10), up([], RESTED_MS)).effects.at(-1)!.tapped).toBe(false)
+  expect(run(down([START]), hold(), up([], RESTED_MS)).effects.at(-1)!.tapped).toBe(false)
+})
+
+test("a second finger turns a selection into a pinch", () => {
+  const { gesture, effects } = run(down([START]), hold(), down(apart(100), 500), move(apart(200), 510))
+
+  expect(gesture.kind).toBe("pinching")
+  expect(extensions(effects)).toEqual([])
+  expect(effects.at(-1)!.resize).toBe(2 * FONT)
 })
 
 test.each<[Parameters<typeof scrollsBack>[0], Parameters<typeof scrollsBack>[1], boolean]>([

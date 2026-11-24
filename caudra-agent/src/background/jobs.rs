@@ -86,24 +86,46 @@ impl RunningShell {
         task.await
     }
 
-    /// `None` when `limit` passes first, with the command still running.
+    /// The command's result, unless `limit` passes or `asked` resolves
+    /// first, with the command still running. A command that settled by then
+    /// is never moved.
     pub(crate) async fn wait(
         &mut self,
         cancel: &CancelToken,
         limit: Duration,
-    ) -> Option<ToolDoneEvent> {
-        let task = self.task.as_mut()?;
-        let settled = future::race(async { Some(cancel.race(task).await) }, async {
-            smol::Timer::after(limit).await;
-            None
+        asked: impl Future<Output = ()>,
+    ) -> Result<ToolDoneEvent, Unsettled> {
+        let Some(task) = self.task.as_mut() else {
+            return Err(Unsettled::AtLimit);
+        };
+        let settled = future::or(async { Ok(cancel.race(task).await) }, async {
+            Err(future::or(
+                async {
+                    smol::Timer::after(limit).await;
+                    Unsettled::AtLimit
+                },
+                async {
+                    asked.await;
+                    Unsettled::Asked
+                },
+            )
+            .await)
         })
         .await;
         match settled {
-            Some(Ok(done)) => Some(done),
-            Some(Err(_)) => Some(self.finish(cancel).await),
-            None => None,
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(_)) => Ok(self.finish(cancel).await),
+            Err(unsettled) => Err(unsettled),
         }
     }
+}
+
+/// Why waiting on a [`RunningShell`] in the foreground ended before it settled.
+pub(crate) enum Unsettled {
+    /// The foreground limit passed.
+    AtLimit,
+    /// Someone asked to move the command to the background.
+    Asked,
 }
 
 impl Drop for RunningShell {

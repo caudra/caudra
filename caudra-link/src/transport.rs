@@ -524,11 +524,8 @@ mod tests {
             )
             .unwrap();
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        let address = Url::parse(&format!(
-            "wss://{}/api/link",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address =
+            Url::parse(&format!("wss://{}/link", listener.local_addr().unwrap())).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
             let Ok(stream) = TlsAcceptor::from(Arc::new(config)).accept(stream).await else {

@@ -4,31 +4,34 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::Request;
+use axum::extract::{MatchedPath, Request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use caudra_config::LinkService;
-use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
+use caudra_link::{Acting, CloseCode};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use http::StatusCode;
+use http::header::UPGRADE;
+use http::{Method, StatusCode};
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
 
+use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
@@ -51,10 +54,20 @@ use crate::{browser, media};
 
 /// The node `caudra serve` holds in its own process.
 pub(crate) const SELF_NODE: &str = "self";
+const SERVED_FROM_HUB: &str = "served a request from the hub";
 /// What every node's paths sit under, followed by the node's id.
 pub(crate) const NODES_PREFIX: &str = "/api/n/";
 /// Where the hub serves the node services of [`SELF_NODE`].
 pub(crate) const SELF_PREFIX: &str = "/api/n/self";
+/// What every node's frame content sits under, followed by the node's id:
+/// what frames, media elements and navigations load by a ticket or a
+/// capability in their URL.
+pub(crate) const FRAMES_PREFIX: &str = "/f/";
+/// Where the hub serves the frame content of [`SELF_NODE`].
+pub(crate) const SELF_FRAME_PREFIX: &str = "/f/self";
+/// Where a node mounts its frame routes, which the hub keeps ahead of a
+/// frame request's path, so no route answers outside its class.
+pub(crate) const FRAME_ROUTES: &str = "/f";
 pub(crate) const NOT_SERVED: &str =
     "This machine does not serve it to hubs: [link] services leaves out";
 const ERROR_FIELD: &str = "error";
@@ -64,6 +77,13 @@ const NAMES_READ_WAIT: Duration = Duration::from_millis(250);
 const PAUSED_KIND: &str = "paused";
 const SERVICE_DENIED_KIND: &str = "service_denied";
 const LINK_DISABLED_KIND: &str = "link_disabled";
+/// The reads a hub makes of a node for no one, to keep the lists it shows
+/// every page: its projects, terminals and browsers.
+pub(crate) const HUB_OWN_READS: [&str; 3] = [
+    projects::PROJECTS_PATH,
+    TERMINALS_PATH,
+    browser::STATUS_PATH,
+];
 
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
@@ -94,6 +114,10 @@ pub(crate) trait Node: Send + Sync {
     fn connect_agent(&self, _client: AcpClient) -> bool {
         false
     }
+
+    /// Notes that `devices` are signed in to the hub `hub` now, as it told
+    /// across a link, so what any other device of the hub opened here ends.
+    fn hub_signed_in(&self, _hub: &str, _devices: Vec<String>) {}
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -107,17 +131,20 @@ pub(crate) struct Caller {
 
 /// One ACP client: requests in on `input`, frames out on `output`, each a
 /// line of at most `max_line` bytes, for `controller`, as the hub names who
-/// holds the socket.
+/// holds the socket, acting for `on_behalf_of`, `None` for the hub's own
+/// agent host.
 pub(crate) struct AcpClient {
     pub input: AcpInput,
     pub output: AcpOutput,
     pub max_line: usize,
     pub controller: String,
+    pub on_behalf_of: Option<Acting>,
 }
 
 /// What the hub knows of a node id.
 pub(crate) enum NodeLookup {
-    Found(Arc<dyn Node>),
+    /// Linked now, with the scopes the hub grants it.
+    Found(Arc<dyn Node>, BTreeSet<Scope>),
     /// Paired, and not linked now.
     Offline,
     Unknown,
@@ -149,7 +176,7 @@ impl Nodes {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
-            return NodeLookup::Found(Arc::clone(&self.own));
+            return NodeLookup::Found(Arc::clone(&self.own), Scope::all());
         }
         match &self.links {
             Ok(links) => links.lookup(id, selection).await,
@@ -359,8 +386,9 @@ fn name_at(
     Ok((write_version, name))
 }
 
-/// What the node services of an in-process node share. `prefix` is where
-/// the hub serves them, which the URLs they hand out start with.
+/// What the node services of an in-process node share. `frame_prefix` is
+/// where the hub serves its frame content, which the ticketed URLs it hands
+/// out start with.
 pub(crate) struct NodeState {
     pub auth: Arc<Auth>,
     pub stop: CancellationToken,
@@ -370,7 +398,7 @@ pub(crate) struct NodeState {
     pub state_dir: StateDir,
     pub projects: Arc<Projects>,
     pub take_overs: TakeOvers,
-    pub prefix: String,
+    pub frame_prefix: String,
     /// What a hub across a link may use besides sessions, `None` for all.
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
@@ -391,6 +419,7 @@ fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
 /// A node in the hub's process: its ACP host and the services over it.
 pub(crate) struct LocalNode {
     host: Arc<dyn AcpConnector>,
+    auth: Arc<Auth>,
     services: Router,
 }
 
@@ -398,6 +427,7 @@ impl LocalNode {
     pub(crate) fn new(state: NodeState) -> Self {
         Self {
             host: Arc::clone(&state.host),
+            auth: Arc::clone(&state.auth),
             services: services(Arc::new(state)),
         }
     }
@@ -440,12 +470,20 @@ impl Node for LocalNode {
             )
             .is_some()
     }
+
+    fn hub_signed_in(&self, hub: &str, devices: Vec<String>) {
+        self.auth
+            .devices()
+            .hub_signed_in(hub, devices.into_iter().collect());
+    }
 }
 
-/// Every node route. Most need a [`Principal`] and a request from a page the
-/// hub served; the ticketed ones need only the latter, and the ones that
-/// sandboxed frames reach need neither. A service the node does not serve
-/// refuses each of its routes.
+/// Every node route, in two classes. The interfaces need a request from a
+/// page the hub served and a [`Principal`]: their sockets' tickets are the
+/// hub's, which names the principal once it spends one.
+/// What frames, media elements and navigations load sits under
+/// [`FRAME_ROUTES`] and needs neither: a ticket or a capability in its URL
+/// opens it. A service the node does not serve refuses each of its routes.
 fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
@@ -458,6 +496,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
@@ -478,25 +517,21 @@ fn services(state: Arc<NodeState>) -> Router {
         )
         .route(TAKE_OVER_PATH, post(take_over::take_over))
         .merge(serving(LinkService::Terminal, terminals))
+        .merge(serving(LinkService::Workbench, workbench::socket_routes()))
+        .merge(serving(LinkService::Browser, browser::socket_routes()))
         .merge(command_line)
         .route_layer(middleware::from_fn(require_principal));
-    let same_origin = Router::new()
-        .merge(serving(
-            LinkService::Workbench,
-            workbench::ticketed_routes(),
-        ))
-        .merge(serving(LinkService::Browser, browser::socket_routes()))
-        .merge(serving(
-            LinkService::Terminal,
-            Router::new().route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect)),
-        ))
-        .merge(credentialed)
-        .route_layer(middleware::from_fn(require_admitted_origin));
+    let interfaces = credentialed.route_layer(middleware::from_fn(require_admitted_origin));
+    let frames = Router::new()
+        .merge(serving(LinkService::Browser, browser::frame_routes()))
+        .merge(serving(LinkService::Workbench, workbench::frame_routes()))
+        .merge(media::frame_routes());
     let policy = state.policy.clone();
     Router::new()
-        .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(media::routes())
-        .merge(same_origin)
+        .merge(interfaces)
+        .nest(FRAME_ROUTES, frames)
+        .route_layer(middleware::from_fn(audit))
         .layer(middleware::from_fn(move |mut request: Request, next: Next| {
             let admitted = policy.as_ref().map(LiveNodePolicy::admit);
             async move {
@@ -512,7 +547,7 @@ fn services(state: Arc<NodeState>) -> Router {
                 }
                 if policy.paused
                     && (!request.method().is_safe()
-                        || request.headers().contains_key(http::header::UPGRADE))
+                        || request.headers().contains_key(UPGRADE))
                 {
                     return (
                         StatusCode::FORBIDDEN,
@@ -527,6 +562,51 @@ fn services(state: Arc<NodeState>) -> Router {
             }
         }))
         .with_state(state)
+}
+
+/// Logs each request a hub sends across a link, with whom it acts for, so
+/// the node's owner can audit what the hub did: what opens a socket or may
+/// change something at `info`, and every read at `debug`.
+async fn audit(request: Request, next: Next) -> Response {
+    let caller = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| match &caller.principal {
+            Some(Principal::Hub(caller)) => Some(caller.clone()),
+            _ => None,
+        });
+    let Some(caller) = caller else {
+        return next.run(request).await;
+    };
+    let method = request.method().clone();
+    let socket = request.headers().contains_key(UPGRADE) || method == Method::CONNECT;
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|route| route.as_str().to_owned());
+    let started = Instant::now();
+    let response = next.run(request).await;
+    macro_rules! served {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                hub = %caller.hub,
+                on_behalf_of = ?caller.on_behalf_of,
+                %method,
+                route,
+                socket,
+                status = response.status().as_u16(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "{SERVED_FROM_HUB}"
+            )
+        };
+    }
+    if socket || !method.is_safe() {
+        served!(Level::INFO);
+    } else {
+        served!(Level::DEBUG);
+    }
+    response
 }
 
 /// The node's large reads, [`compressed`]: session lists and search,
@@ -563,15 +643,29 @@ async fn served_only(served: bool, service: LinkService, request: Request, next:
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::middleware;
+    use axum::routing::any;
     use caudra_storage::StateDir;
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, SessionName};
+    use futures_lite::future;
+    use http::header::UPGRADE;
+    use http::{Method, StatusCode};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
 
-    use super::SessionNames;
+    use super::{Caller, SERVED_FROM_HUB, SessionNames, audit};
+    use crate::auth::{HubCaller, Principal};
     use crate::sessions::tests::Message;
 
     const MODEL: &str = "anthropic/claude-test";
@@ -580,8 +674,58 @@ mod tests {
     const SECOND_TITLE: &str = "Ship the release";
     const RENAMED: &str = "Ship the release notes";
     const PROMPT: &str = "why does the test fail";
+    const AUDITED_ROUTE: &str = "/audited";
+    const HUB: &str = "hub-a";
+    const WEBSOCKET: &str = "websocket";
 
     type StoredSession = Session<Message, Value, Value>;
+
+    /// What a hub opens or may change shows in the node's log by default,
+    /// and what it only reads shows below that.
+    #[test_case(Method::GET, false, Level::DEBUG ; "read")]
+    #[test_case(Method::POST, false, Level::INFO ; "change")]
+    #[test_case(Method::GET, true, Level::INFO ; "socket_opening")]
+    fn the_audit_logs_what_a_hub_changes_above_what_it_reads(
+        method: Method,
+        socket: bool,
+        expected: Level,
+    ) {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+        let audited = TowerToHyperService::new(
+            Router::new()
+                .route(AUDITED_ROUTE, any(|| async { StatusCode::NO_CONTENT }))
+                .route_layer(middleware::from_fn(audit)),
+        );
+        let mut request = Request::builder().method(method).uri(AUDITED_ROUTE);
+        if socket {
+            request = request.header(UPGRADE, WEBSOCKET);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(Caller {
+            principal: Some(Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: None,
+            })),
+            same_origin: false,
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            future::block_on(audited.call(request)).unwrap();
+        });
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(SERVED_FROM_HUB))
+            .unwrap();
+        assert!(line.contains(expected.as_str()), "{line}");
+        assert!(line.contains(&format!("socket={socket}")), "{line}");
+    }
 
     /// A store held open as a running node holds it, so the names are read
     /// on a kept connection.

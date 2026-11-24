@@ -289,6 +289,9 @@ pub struct StatusSubagent {
     pub id: String,
     pub name: String,
     pub started_at_ms: Counter,
+    /// Absent where the node does not know, as one too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 /// A shell command a session runs, by the tool call that started it, as a
@@ -300,6 +303,9 @@ pub struct StatusShell {
     pub subagent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// Absent where the node does not know, as one too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<Counter>,
 }
 
 /// What a session runs beside its state: the subagents it lists, oldest
@@ -540,6 +546,13 @@ pub enum Message {
         seen: Option<SocketAddr>,
         candidates: Vec<DirectCandidate>,
         in_ms: Counter,
+    },
+    /// The devices signed in to the hub, by the hub's id for each, told
+    /// when a link opens and each time the list changes. The node ends
+    /// what a device it no longer lists opened there and opens nothing more
+    /// for it.
+    SignedIn {
+        devices: Vec<String>,
     },
 }
 
@@ -1128,6 +1141,7 @@ mod tests {
     #[test_case(Message::Addresses { addresses: Vec::new() }; "addresses")]
     #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
     #[test_case(Message::PunchRequest { round: ROUND, local: Vec::new() }; "punch_request")]
+    #[test_case(Message::SignedIn { devices: Vec::new() }; "signed_in")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]

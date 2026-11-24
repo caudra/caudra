@@ -1,62 +1,34 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { BackHandler, Platform, View, type ViewStyle } from "react-native"
 import { NavigationBar } from "expo-navigation-bar"
 import { useIsFocused } from "expo-router"
-import * as SecureStore from "expo-secure-store"
 import { StatusBar } from "expo-status-bar"
 import { useSafeAreaInsets, type EdgeInsets } from "react-native-safe-area-context"
-import { z } from "zod"
-import { useStore } from "zustand"
-import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { EXIT_FULL_SCREEN } from "@/navigation/full-screen"
 import { useForeground } from "~/terminal/use-foreground"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { screenChoices, useScreenChoice, type ScreenKind } from "~/ui/screen-choices"
 
 export const CHOICES_KEY = "caudra.full-screen"
 const EXIT_MARGIN_DP = 8
-const choicesSchema = z.object({ terminal: z.boolean(), chat: z.boolean() })
-const WINDOWED: FullScreenChoices = { terminal: false, chat: false }
 
+const choices = screenChoices(CHOICES_KEY, "full screen")
 /** Whether each kind of screen opens in full screen on this device. */
-export type FullScreenChoices = z.output<typeof choicesSchema>
-export type FullScreenKind = keyof FullScreenChoices
+export const fullScreenChoices = choices.store
+export const chooseFullScreen = choices.choose
 
-let choices: StoreApi<FullScreenChoices> | null = null
 let barHolders = 0
 let barsHidden = false
 
-function storedChoices(): FullScreenChoices {
-  try {
-    const text = SecureStore.getItem(CHOICES_KEY)
-    return text === null ? WINDOWED : choicesSchema.parse(JSON.parse(text))
-  } catch (error) {
-    console.warn("Caudra could not read the full screen choices", error)
-    return WINDOWED
-  }
-}
-
-/** The device's full screen choices, read once on first use. */
-export function fullScreenChoices(): StoreApi<FullScreenChoices> {
-  choices ??= createStore(storedChoices)
-  return choices
-}
-
-export function chooseFullScreen(kind: FullScreenKind, full: boolean) {
-  const store = fullScreenChoices()
-  store.setState({ [kind]: full })
-  SecureStore.setItemAsync(CHOICES_KEY, JSON.stringify(store.getState())).catch((error: unknown) =>
-    console.warn("Caudra could not save the full screen choices", error)
-  )
-}
-
-export function useFullScreenChoice(kind: FullScreenKind): boolean {
-  return useStore(fullScreenChoices(), (state) => state[kind])
+export function useFullScreenChoice(kind: ScreenKind): boolean {
+  return useScreenChoice(fullScreenChoices(), kind)
 }
 
 /** Hides the system bars while any shown full screen holds them, once the effects of a navigation settle, so a
- * full screen that opens over another keeps them hidden. A swipe from the edge shows them for a moment. */
+ * full screen that opens over another keeps them hidden. A swipe from the edge shows them for a moment, over the
+ * content and without changing the insets. */
 function holdBars(): () => void {
   barHolders++
   queueMicrotask(applyBars)
@@ -78,7 +50,7 @@ function applyBars() {
  * A screen of `kind` in full screen or not. It opens as the device last chose for the kind, and `enter` and
  * `exit` change that choice. `leave` takes only this screen out of full screen, as Back does.
  */
-export function useFullScreen(kind: FullScreenKind) {
+export function useFullScreen(kind: ScreenKind) {
   const [full, setFull] = useState(() => fullScreenChoices().getState()[kind])
   const choose = useCallback(
     (next: boolean) => {
@@ -95,16 +67,18 @@ export function useFullScreen(kind: FullScreenKind) {
   }
 }
 
-/** Keeps a full screen's content clear of the display cutouts at its top and sides, which the header covers otherwise. */
+/** Keeps a full screen's content clear of side display cutouts, which cut through every row in landscape. Its top
+ * reaches the screen's edge, under a camera there. */
 export function fullScreenPadding(full: boolean, insets: EdgeInsets): ViewStyle | null {
-  return full ? { paddingTop: insets.top, paddingLeft: insets.left, paddingRight: insets.right } : null
+  return full ? { paddingLeft: insets.left, paddingRight: insets.right } : null
 }
 
 /**
  * What a screen in full screen adds: the system bars hidden while it shows, Back taking it out of full screen
- * before it leaves the screen, and a button in the top corner, clear of display cutouts, to exit.
+ * before it leaves the screen, unless the screen takes Back itself and passes no `onBack`, and a button in the top
+ * corner, clear of display cutouts, to exit, after the screen's own `actions` that its hidden header would show.
  */
-export function FullScreenExit({ onExit, onBack }: { onExit: () => void; onBack: () => void }) {
+export function FullScreenExit({ onExit, onBack, actions }: { onExit: () => void; onBack?: () => void; actions?: ReactNode }) {
   const foreground = useForeground()
   const shown = useIsFocused() && foreground
   const insets = useSafeAreaInsets()
@@ -112,7 +86,7 @@ export function FullScreenExit({ onExit, onBack }: { onExit: () => void; onBack:
   useEffect(() => (shown ? holdBars() : undefined), [shown])
 
   useEffect(() => {
-    if (!shown) return
+    if (!shown || onBack === undefined) return
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       onBack()
       return true
@@ -122,7 +96,8 @@ export function FullScreenExit({ onExit, onBack }: { onExit: () => void; onBack:
 
   // An absolute view ignores the parent's padding, so it takes the insets itself.
   return (
-    <View className="absolute rounded-md bg-background/80" style={{ top: insets.top + EXIT_MARGIN_DP, right: insets.right + EXIT_MARGIN_DP }}>
+    <View className="absolute flex-row rounded-md bg-background/80" style={{ top: insets.top + EXIT_MARGIN_DP, right: insets.right + EXIT_MARGIN_DP }}>
+      {actions}
       <IconButton testID="full-screen-exit" icon={icons.exitFullScreen} label={EXIT_FULL_SCREEN} onPress={onExit} />
     </View>
   )

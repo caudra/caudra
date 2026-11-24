@@ -1,12 +1,10 @@
 appId: ${APP_ID}
 ---
-# The relaunched app finds the turn still running, then shows it finish once the model goes on.
+# The relaunched app reopens the chat it showed, finds the turn still running, then shows it finish once the model goes on.
 - extendedWaitUntil:
     visible:
-      id: session-${SESSION_ID}
+      id: chat
     timeout: 60000
-- tapOn:
-    id: session-${SESSION_ID}
 - extendedWaitUntil:
     visible: ${RESUME_STATUS}
     timeout: 30000

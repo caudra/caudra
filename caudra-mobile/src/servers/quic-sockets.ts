@@ -25,8 +25,8 @@ export type OpenWebSocket = (url: URL, protocols: readonly string[]) => Socket
 /** What a socket to a `caudra connect` host runs over: HTTP/3 through the relay, HTTP/3 through a hole a punch made past it, or a platform WebSocket. */
 export type SocketTransport = "quic" | "punched" | "websocket"
 
-/** Hears what the last socket to `host` opened over. */
-export type TransportHeard = (host: string, transport: SocketTransport) => void
+/** Hears what socket number `socket` to `host`, counted as `QuicSockets.begun` counts, opened over. */
+export type TransportHeard = (host: string, transport: SocketTransport, socket: number) => void
 
 /**
  * Sockets to a `caudra connect` host that open over QUIC at the server's address on the phone's tailnet or LAN, and the
@@ -47,6 +47,8 @@ export interface QuicSockets {
    * `host` on this network. A socket whose opening never went out opens as a WebSocket at `route`'s origin.
    */
   nearby: (host: string, route: NearbyRoute | null) => boolean
+  /** How many sockets to `caudra connect` hosts began opening so far, which numbers the next one. */
+  begun: () => number
 }
 
 /** `url`'s path and query at `origin`, as a socket URL. */
@@ -103,9 +105,9 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
   }
 
   /**
-   * Opens later sockets to `host` through the relay again. It unpins even a host whose route a network change already
-   * forgot here, as a pin made after the module moved but before it said so outlives that move, and the module keeps
-   * the connection when nothing was pinned.
+   * Opens later sockets to `host` on no nearby route again, through the relay or a hole a punch opened. It unpins even
+   * a host whose route a network change already forgot here, as a pin made after the module moved but before it said
+   * so outlives that move, and the module keeps the connection when nothing was pinned.
    */
   function unpin(host: string) {
     routes.delete(host)
@@ -132,15 +134,15 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
 
   function open(url: URL, protocols: readonly string[]): Socket | null {
     if (!connectHost(url)) return null
+    const id = nextId++
     const route = routes.get(url.host)
     const webSocket = () => openWebSocket(route === undefined ? url : atOrigin(url, route.origin), protocols)
     if (native === null || unavailable || failedHosts.has(url.host)) {
-      heard(url.host, "websocket")
+      heard(url.host, "websocket", id)
       return route === undefined ? null : webSocket()
     }
-    const id = nextId++
     const openedOn = network
-    const socket = new QuicSocket(id, native, (direct) => heard(url.host, direct && route === undefined ? "punched" : "quic"), () => {
+    const socket = new QuicSocket(id, native, (direct) => heard(url.host, direct && route === undefined ? "punched" : "quic", id), () => {
       sockets.delete(id)
       try {
         native.release(id)
@@ -151,7 +153,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
       // An opening that began on the network before marks no host failed on this one, so at worst a host blocked here
       // costs one more try of a few seconds.
       if (openedOn === network) failedHosts.add(url.host)
-      heard(url.host, "websocket")
+      heard(url.host, "websocket", id)
       return webSocket()
     })
     sockets.set(id, socket)
@@ -161,7 +163,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
       sockets.delete(id)
       if (errorCode(error) === UNAVAILABLE) {
         unavailable = true
-        heard(url.host, "websocket")
+        heard(url.host, "websocket", id)
         return route === undefined ? null : webSocket()
       }
       socket.failSoon()
@@ -169,7 +171,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
     return socket
   }
 
-  return { open, nearby }
+  return { open, nearby, begun: () => nextId }
 }
 
 /**

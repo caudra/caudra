@@ -11,6 +11,7 @@ import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { mediaKey, outputMedia } from "@/media/model"
 import { CallDecisions, DecisionChips } from "~/chat/decisions"
+import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { RowActions } from "~/chat/row-sheet"
 import { useFoldKey } from "~/chat/services"
 import { DecisionAnswerBody } from "~/chat/tools/decision-answer"
@@ -94,11 +95,12 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
   const [open, setOpen] = useOpen(useFoldKey(call.ranBy?.id ?? scope), nestedOpened(call, output))
   const ended = !isOpen(call.execution) && call.execution !== "unknown"
   const parts = nestedHeader(call, output)
+  const openOutput = useOpenOutput(call.ranBy && { id: call.ranBy.id, call: { toolName: call.tool, execution: call.execution } })
   return (
     <RowActions target={{ kind: "nested", call }} label={rowName(parts)}>
       {(actions) => (
         <View testID="nested-call" className="gap-1">
-          <Fold line={<ToolLine parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions}>
+          <Fold line={<ToolLine parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <BodyFold value={scope}>
               <View className="ml-5 gap-1">
                 {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}

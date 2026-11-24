@@ -15,13 +15,15 @@ export type ListRowProps = {
   meta?: string
   aside?: ReactNode
   chevron?: boolean
+  /** The row names what shows now, which a check marks. */
+  selected?: boolean
   onPress?: () => void
   disabled?: boolean
   testID?: string
   menu?: { label: string; onPress: () => void; testID?: string }
 }
 
-export function ListRow({ title, icon, pills, meta, aside, chevron = false, onPress, disabled, testID, menu }: ListRowProps) {
+export function ListRow({ title, icon, pills, meta, aside, chevron = false, selected, onPress, disabled, testID, menu }: ListRowProps) {
   const content = <>
     <Icon icon={icon} size="sm" className="text-muted-foreground" />
     <View className="min-w-0 flex-1 gap-0.5">
@@ -31,10 +33,10 @@ export function ListRow({ title, icon, pills, meta, aside, chevron = false, onPr
       </View>
       {meta ? <Text numberOfLines={1} className="text-xs text-muted-foreground">{meta}</Text> : null}
     </View>
-    {aside ?? (chevron && <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />)}
+    {aside ?? (selected ? <Icon icon={icons.check} size="sm" className="text-primary" /> : chevron && <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />)}
   </>
   return <View className="flex-row items-center">
-    {onPress ? <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
+    {onPress ? <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled, selected }} disabled={disabled} onPress={onPress}
       className={`${ROW} ${disabled ? "opacity-50" : "active:bg-accent"}`}>{content}</Pressable>
       : <View testID={testID} className={ROW}>{content}</View>}
     {menu && <IconButton icon={icons.more} {...menu} />}

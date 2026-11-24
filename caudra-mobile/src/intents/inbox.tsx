@@ -12,6 +12,7 @@ import type { ListedSession } from "@/sessions/api"
 import { sessionFeatures, StoreContext, useApp, type AppStore } from "@/store"
 import { fileAttachment } from "~/composer/pick-attachment"
 import { handOff } from "~/intents/handoff"
+import { tookLaunchShare } from "~/intents/launch-share"
 import { SendToSheet, type ShareTarget } from "~/intents/send-to"
 import { createShareQueue, type ShareQueue } from "~/intents/share-queue"
 import { SHARE_LIMITS, sharedDraft } from "~/intents/shared-draft"
@@ -101,9 +102,12 @@ export function IntentsInbox() {
   useAppShortcuts(useServers().active)
 
   useEffect(() => {
-    if (!intents || !queue) return
-    queue.take()
-    const subscription = intents.addListener("shared", queue.take)
+    if (!intents || !queue) {
+      tookLaunchShare(false)
+      return
+    }
+    void queue.take().then(tookLaunchShare)
+    const subscription = intents.addListener("shared", () => void queue.take())
     return () => subscription.remove()
   }, [queue])
 

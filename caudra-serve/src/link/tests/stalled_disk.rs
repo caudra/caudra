@@ -113,7 +113,11 @@ impl Call {
                 .await
                 .unwrap(),
             Self::Admit => {
-                assert!(hub.admit(&id, SELF_NAMED.parse::<NodeLabel>().ok()).await);
+                assert!(
+                    hub.admit(&id, SELF_NAMED.parse::<NodeLabel>().ok())
+                        .await
+                        .is_some()
+                );
                 assert_eq!(registry.list().unwrap()[0].label(), SELF_NAMED);
             }
             Self::LinkEnded => {
@@ -126,7 +130,11 @@ impl Call {
                 assert_eq!(refused.close_code(), CloseCode::Revoked);
             }
             Self::Relabel => {
-                let view = hub.relabel(&id, RENAMED).await.unwrap().unwrap();
+                let view = hub
+                    .change(&id, Some(RENAMED.to_owned()), None)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(view.label, RENAMED);
             }
             Self::List => assert_eq!(hub.views().await.unwrap().len(), 1),

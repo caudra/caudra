@@ -8,6 +8,7 @@ import {
   ASK_LONG,
   ASK_REGION,
   ASK_RELEASE,
+  ASK_SECRET,
   WEB_ASK_ABOUT_PROMPT,
   WEB_ASK_LATER_PROMPT,
   WEB_ASK_LONG_PROMPT,
@@ -16,8 +17,11 @@ import {
   WEB_ASK_REPLY,
   WEB_ASK_SIDE_ANSWER,
   WEB_ASK_SIDE_QUESTION,
+  WEB_SECRET_PROMPT,
+  WEB_SECRET_REPLY,
 } from "./model"
-import { answeredCountText, DEFERRED_QUESTION, MORE_ASK_ACTIONS, nextUnansweredText } from "../client/src/chat/ask-words"
+import { answeredCountText, DEFERRED_QUESTION, MORE_ASK_ACTIONS, nextUnansweredText, SAVE } from "../client/src/chat/ask-words"
+import { ATTENTION_LABELS } from "../client/src/sessions/organization"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
@@ -122,6 +126,23 @@ test("Later lets a browser session's agent carry on, and the question put off is
   await expect(page.getByTestId("attention-seat")).toHaveCount(0)
   const answered = `${ASK_REGION.question}: ${US}`
   await expect.poll(async () => (await requestsAbout(WEB_ASK_LATER_PROMPT)).some((request) => JSON.stringify(request.userMessages).includes(answered))).toBe(true)
+})
+
+test("a session asking for a secret waits under Needs you with a key until the secret is saved", async ({ page }, info) => {
+  const shown = await ask(page, WEB_SECRET_PROMPT, ASK_SECRET.label)
+  const session = new URL(page.url()).pathname.split("/").at(-1)!
+  const row = page.locator(`[data-section="needs"] [data-testid="session-row"][data-session-id="${session}"]`)
+
+  if (info.project.name !== "phone") {
+    await expect(row).toHaveAttribute("data-attention", "secret")
+    await expect(row.getByTestId("attention-pill")).toHaveText(ATTENTION_LABELS.secret)
+    await expect(row.locator("svg.lucide-key-round")).toBeVisible()
+  }
+  await shown.getByLabel(ASK_SECRET.label).fill("canary-token")
+  await shown.getByRole("button", { name: SAVE, exact: true }).click()
+
+  await expect(page.getByText(WEB_SECRET_REPLY, { exact: true })).toBeVisible()
+  await expect(row).toHaveCount(0)
 })
 
 test("F2 and Ask about this open a side question that reads the browser session's question form", async ({ page }, info) => {

@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { errorMessage } from "@/lib/error-message"
 import type { TaskList } from "@/orchestration/model"
 import type { AppState } from "@/store"
 import { controlsOf } from "@/store/controls"
@@ -11,10 +12,12 @@ const NO_REVISION = -1
 export interface ActivitySourcesState {
   /** Each session's task list as last read, null where the read failed. */
   taskLists: Record<string, TaskList | null>
+  /** Why each session's last read failed, absent once one succeeds. */
+  taskListErrors: Record<string, string>
   /** Reads the task list of `sessionId` unless the one held is as new as its
-   * tasks' revision. Calls during a read share it, and a revision that
-   * moves while it runs reads once more after. */
-  readTaskList: (sessionId: string) => Promise<void>
+   * tasks' revision, or `again` asks anyway. Calls during a read share it,
+   * and a revision that moves while it runs reads once more after. */
+  readTaskList: (sessionId: string, again?: boolean) => Promise<void>
   /** Holds `list`, read just now, as the task list of `sessionId`. */
   holdTaskList: (sessionId: string, list: TaskList) => void
   /** Lists the automations of `sessionId`, which counts the armed ones,
@@ -39,21 +42,22 @@ export function createActivitySlice(): StateCreator<AppState, [], [], ActivitySo
     const readAt = new Map<string, number>()
     const reading = new Map<string, Promise<void>>()
     const automationsReadAt = new Map<string, string>()
-    const hold = (sessionId: string, list: TaskList | null, revision: number) => {
+    const hold = (sessionId: string, list: TaskList | null, revision: number, error?: string) => {
       if ((readAt.get(sessionId) ?? NO_REVISION) > revision) return
       readAt.set(sessionId, revision)
-      set({ taskLists: { ...get().taskLists, [sessionId]: list } })
+      const { [sessionId]: _failed, ...taskListErrors } = get().taskListErrors
+      set({ taskLists: { ...get().taskLists, [sessionId]: list }, taskListErrors: error === undefined ? taskListErrors : { ...taskListErrors, [sessionId]: error } })
     }
-    const readTaskList = (sessionId: string): Promise<void> => {
+    const readTaskList = (sessionId: string, again = false): Promise<void> => {
       const ongoing = reading.get(sessionId)
       if (ongoing !== undefined) return ongoing
       const revision = revisionOf(get(), sessionId)
-      if (readAt.get(sessionId) === revision) return Promise.resolve()
+      if (!again && readAt.get(sessionId) === revision) return Promise.resolve()
       const read = get()
         .listTasks(sessionId)
         .then(
           (list) => hold(sessionId, list, revision),
-          () => hold(sessionId, null, revision)
+          (failure: unknown) => hold(sessionId, null, revision, errorMessage(failure))
         )
         .finally(() => {
           reading.delete(sessionId)
@@ -64,6 +68,7 @@ export function createActivitySlice(): StateCreator<AppState, [], [], ActivitySo
     }
     return {
       taskLists: {},
+      taskListErrors: {},
       readTaskList,
       holdTaskList: (sessionId, list) => hold(sessionId, list, revisionOf(get(), sessionId)),
       readAutomations: async (sessionId) => {

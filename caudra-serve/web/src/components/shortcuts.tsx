@@ -49,7 +49,7 @@ import { InboxPanel } from "#web/inbox/inbox-panel"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { usePanel } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
-import { StoreContext, useApp, webhooksOn } from "@/store"
+import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
 import { recordVisit } from "#web/palette/ranking"
@@ -252,7 +252,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const tabIds = new Set(tabBindings.map((binding) => binding.id))
   const [wordWrap, setWordWrap] = useWordWrap()
   const [todoPanel, setTodoPanel] = useTodoPanel()
-  const shownChild = useApp((state) => (active === null ? null : (state.openChildren[active] ?? null)))
+  const shownChild = useApp((state) => (active === null ? null : openChildOf(state, active)))
   const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
   const phone = usePhoneLayout()
   useLeaveGuard()

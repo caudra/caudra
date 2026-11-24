@@ -10,7 +10,10 @@ import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_DETAILS, CHILD_STATES, conversationLabel } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
+import { toolKey } from "@/chat/draft"
+import { NOTICES_NOUN, TITLE_SEPARATOR } from "@/chat/observation"
 import { EMPTY_TRANSCRIPT, reduce } from "@/chat/reducer"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { TimelineRow } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChatEvent, ChatItem, ChatSession, Subagent, ToolItem } from "@/chat/types"
@@ -92,6 +95,28 @@ test.each(["observation", "stopped", "autopilot", "warning", "success", "error",
   const item = { type: "notice" as const, key: "n", text: "Notice", ...(kind === "stopped" ? { ended: kind } : kind === "observation" ? { observation: true } : { tone: kind }) }
   await renderRow(row("notice", item.key), ROOT, item)
   expect(screen.getByTestId(`notice-icon-${kind}`, { includeHiddenElements: true })).toBeDefined()
+})
+
+test("a run of quiet notices folds into one stack that names the first three, counts the rest, and opens to each", async () => {
+  const titles = ["Environment", "Model favorites", "MCP servers", "Build Mode"]
+  const notices: ChatItem[] = titles.map((title, index) => ({ type: "notice", key: `stack-${index}`, text: `# ${title}\n\nDetails`, tone: "info", observation: true }))
+  await render(
+    <StoreContext value={openStore(sessionWith([PROMPT]), [])}>
+      <TranscriptContext value={fixedTranscript({ ...EMPTY_TRANSCRIPT, entities: Object.fromEntries(notices.map((item) => [item.key, item])) })}>
+        <TimelineItem row={{ kind: "notice-group", key: "notices:stack-0", turn: "turn-0", size: "notice-group", footer: null, ids: notices.map((item) => item.key) }} />
+      </TranscriptContext>
+    </StoreContext>
+  )
+  const stack = screen.getByTestId("notice-group")
+  expect(within(stack).getByText(`${titles.length} ${NOTICES_NOUN} ·`)).toBeDefined()
+  expect(within(stack).getByText(titles.slice(0, 3).join(TITLE_SEPARATOR))).toBeDefined()
+  expect(within(stack).getByText("+1")).toBeDefined()
+  expect(within(stack).queryAllByTestId("notice")).toHaveLength(0)
+
+  await fireEvent.press(within(stack).getAllByRole("button")[0])
+
+  expect(within(stack).getAllByTestId("notice").map((notice) => notice.props.children)).toEqual(titles)
+  expect(within(stack).queryByTestId("notice-stack-layers")).toBeNull()
 })
 
 test("a collapsed tool header shows its live annotation and early provenance", async () => {
@@ -185,4 +210,19 @@ test("a child's status line opens its conversation", async () => {
   const open = await renderRow(row("subagent", SPAWNED.key))
   await fireEvent.press(screen.getByTestId("subagent-row"))
   expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+})
+
+test.each<[string, RowScope, string | null]>([
+  ["the session's own", ROOT, null],
+  ["a child's", { ...IN_CHILD, lane: CHILD.id }, CHILD.id],
+])("a running command in %s rows opens its output beside its line", async (_rows, scope, lane) => {
+  const shell: ToolItem = { ...DELEGATION, key: toolKey("call-shell"), id: "call-shell", call: { ...DELEGATION.call, title: "make", toolName: "shell", kind: "execute", rawInput: { command: "make" } } }
+  const open = await renderRow(row("tool", shell.key), scope, shell)
+  await fireEvent.press(screen.getByRole("button", { name: OPEN_OUTPUT }))
+  expect(open).toHaveBeenCalledWith({ kind: "shell", shell: { callId: shell.id, lane } })
+})
+
+test("a call that runs no command offers no output to open", async () => {
+  await renderRow(row("tool", DELEGATION.key))
+  expect(screen.queryByRole("button", { name: OPEN_OUTPUT })).toBeNull()
 })

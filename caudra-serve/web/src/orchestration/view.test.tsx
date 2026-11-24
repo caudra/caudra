@@ -30,10 +30,11 @@ afterEach(() => {
 
 test("workflow fixture shows its current phase and admitted budget, with usage and logs folded", () => {
   const markup = renderToStaticMarkup(<WorkflowDetails workflow={workflow} select={() => undefined} />)
-  expect(markup).toContain("Review the release")
-  expect(markup).toContain('aria-current="step"')
-  expect(markup).toContain("Review · current")
-  expect(markup).toContain("Plan · visited")
+  const view = document.body.appendChild(document.createElement("div"))
+  view.innerHTML = markup
+  const phases = [...view.querySelectorAll('[aria-label="Workflow phases"] li')]
+  expect(phases.find((phase) => phase.getAttribute("aria-current") === "step")?.textContent).toBe("Review (current)")
+  expect(phases.map((phase) => phase.textContent)).toContain("Plan (visited)")
   expect(markup).toContain("release-review · 3/8 agents")
   expect(markup).toContain(WORKFLOW_USAGE)
   expect(markup).toContain(`${WORKFLOW_LOGS} (1)`)
