@@ -363,6 +363,39 @@ impl MemoryStore {
             .append(&self.scope, change, origin, || self.source.remove(&name))?)
     }
 
+    /// Moves the note into `target` as one journaled step: its file is written
+    /// there and removed here, and both journals record it, or nothing
+    /// changes. `None` when this store holds no live note of that name.
+    pub fn move_to(
+        &self,
+        name: &str,
+        target: &MemoryStore,
+        origin: &EntryOrigin,
+    ) -> Result<Option<[u64; 2]>, MemoryError> {
+        let name = note_name(name)?;
+        target.source.admits(&name)?;
+        self.ensure_available()?;
+        target.ensure_available()?;
+        self.reconcile()?;
+        target.reconcile()?;
+        let content = self.source.read(&name)?;
+        let note = JournalChange::Note {
+            name: name.clone(),
+            body: journal_body(&content).to_owned(),
+            created_ms: now_ms(),
+        };
+        Ok(self
+            .journal()
+            .transfer(&self.scope, &target.scope, note, origin, || {
+                target.source.write(&name, &content)?;
+                self.source.remove(&name).inspect_err(|_| {
+                    if let Err(error) = target.source.remove(&name) {
+                        warn!(scope = %target.scope, note = %name, %error, "moved note copy not removed");
+                    }
+                })
+            })?)
+    }
+
     /// Purges every version of the note, its file, and every summary that
     /// could have read it. Only the user does this, to take a secret out.
     pub fn forget(&self, name: &str) -> Result<ForgetReport, MemoryError> {
@@ -925,6 +958,65 @@ mod tests {
                 Source::Documents(_) => unreachable!("a collection is a local folder"),
             }
         }
+
+        /// A project's store in the same state directory.
+        fn project(&self) -> MemoryStore {
+            let dir = self.state.path().join(MEMORIES_DIR);
+            MemoryStore::open(&self.state(), SCOPE.to_owned(), Source::Local(dir)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_move_writes_the_collection_and_deletes_the_project_note_in_one_step() {
+        let global = global();
+        let project = global.project();
+        let collection = global.open(None);
+        project.write(NOTE, TAGGED, &session()).unwrap();
+
+        let moved = project
+            .move_to(NOTE, &collection, &EntryOrigin::External)
+            .unwrap();
+
+        assert_eq!(moved, Some([0, 1]));
+        assert!(!global.state.path().join(MEMORIES_DIR).join(NOTE).exists());
+        assert_eq!(
+            fs::read_to_string(global.dir(&collection).join(NOTE)).unwrap(),
+            TAGGED
+        );
+        assert!(project.journal().live(SCOPE, NOTE).unwrap().is_none());
+        assert_eq!(
+            collection
+                .journal()
+                .live(collection.scope(), NOTE)
+                .unwrap()
+                .unwrap()
+                .body,
+            BODY
+        );
+        assert!(project.reconcile().unwrap().is_empty());
+        assert!(collection.reconcile().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_onto_a_note_of_the_same_name_changes_nothing() {
+        let global = global();
+        let project = global.project();
+        let collection = global.open(None);
+        project.write(NOTE, BODY, &session()).unwrap();
+        collection.write(NOTE, EDITED, &session()).unwrap();
+
+        assert!(matches!(
+            project.move_to(NOTE, &collection, &EntryOrigin::External),
+            Err(MemoryError::Journal(MemoryJournalError::Taken { .. }))
+        ));
+        assert_eq!(
+            fs::read_to_string(global.state.path().join(MEMORIES_DIR).join(NOTE)).unwrap(),
+            BODY
+        );
+        assert_eq!(
+            fs::read_to_string(global.dir(&collection).join(NOTE)).unwrap(),
+            EDITED
+        );
     }
 
     #[test]
