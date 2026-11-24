@@ -61,5 +61,8 @@
     "typecheck": "bun scripts/prepare-types.ts && uniwind generate-artifacts --css ./src/global.css --dts ./src/uniwind-types.d.ts && tsc --noEmit",
     "test:components": "jest"
   },
-  "private": true
+  "private": true,
+  "patchedDependencies": {
+    "expo@58.0.26": "patches/expo@58.0.26.patch"
+  }
 }

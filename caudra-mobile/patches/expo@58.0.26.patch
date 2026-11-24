@@ -1,0 +1,34 @@
+diff --git a/node_modules/expo/.bun-tag-a9c62f83e14e3b7c b/.bun-tag-a9c62f83e14e3b7c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/build/dom/webview-wrapper.js b/build/dom/webview-wrapper.js
+index 02f713b7592c68e3cb6db2013b2aee0600a602a8..ae574c67052b6aca4f19eacbff616035c238b566 100644
+--- a/build/dom/webview-wrapper.js
++++ b/build/dom/webview-wrapper.js
+@@ -43,6 +43,7 @@ const RawWebView = /*#__PURE__*/ React.forwardRef((props, ref)=>{
+     const webView = resolveWebView(useExpoDOMWebView);
+     const webviewRef = React.useRef(null);
+     const domImperativeHandlePropsRef = React.useRef([]);
++    const isDOMReadyRef = React.useRef(false);
+     const source = {
+         uri: overrideUri ?? `${getBaseURL()}/${filePath}`
+     };
+@@ -71,6 +72,10 @@ const RawWebView = /*#__PURE__*/ React.forwardRef((props, ref)=>{
+     const initialPropsRef = React.useRef(smartActions);
+     // When the `marshalProps` change, emit them to the webview.
+     React.useEffect(()=>{
++        // Wait for `$$dom_ready`, which re-sends the props. Android rejects an inject before its view mounts (expo/expo#49173).
++        if (!isDOMReadyRef.current) {
++            return;
++        }
+         emit({
+             type: '$$props',
+             data: smartActions
+@@ -154,6 +159,7 @@ const RawWebView = /*#__PURE__*/ React.forwardRef((props, ref)=>{
+                 return;
+             }
+             if (type === DOM_READY) {
++                isDOMReadyRef.current = true;
+                 // Re-send the props the DOM side missed while the WebView was loading.
+                 emit({
+                     type: '$$props',
