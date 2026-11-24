@@ -8,12 +8,14 @@
 
 use std::fmt::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_config::{CODE_TOOL_NAME, LearningTarget};
 use caudra_providers::ModelPurpose;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use serde_json::Value;
+use smol::Timer;
 use tracing::warn;
 
 use super::apply::{OUTPUT_SCHEMA, Report};
@@ -40,15 +42,21 @@ pub const MAX_TOKENS: u64 = 300_000;
 const BUDGET: RunBudget = RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS);
 /// The final turn may call `structured_output` and retry it once.
 const REPORT_BUDGET: RunBudget = RunBudget::new(2, MAX_TOKENS / 4);
+/// How long a run may take, its final report turn included.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// The part of [`RUN_TIMEOUT`] kept for the final report turn.
+const REPORT_TIME: Duration = Duration::from_secs(3 * 60);
 pub const TOO_MANY_CALLS: &str = "the learner made too many tool calls";
 pub const TOO_MANY_TOKENS: &str = "the learner spent too many tokens";
+pub const TOO_LONG: &str = "the learner ran out of time";
 pub const NO_REPORT: &str = "the learner sent no report";
 const LABEL: &str = "learner";
 const CALL_PREFIX: &str = "learn:";
 const REPORT_CALL_SUFFIX: &str = ":report";
 pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
 Report now through `structured_output` only what the references you already read support, and \
-leave out anything you did not check.";
+leave out anything you did not check. Set `reviewed_through` to the reference of the last digest \
+item you finished reviewing, counting in the digest's order: the next run starts after it.";
 const PROMPT: &str = include_str!("../prompts/learner.md");
 const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";
@@ -124,7 +132,8 @@ pub struct Ran {
     pub tokens: u64,
     /// The learner's conversation as JSON messages, when the child closed.
     pub transcript: Option<String>,
-    /// The cap that stopped the learner before it reported on its own.
+    /// The cap the learner reached, even when it reported on its own before
+    /// the stop took hold.
     pub stopped: Option<&'static str>,
 }
 
@@ -136,16 +145,18 @@ fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
 }
 
 /// Runs the learner on `host` with `prompt`, stopping it at the first cap it
-/// reaches and then asking it once, with no tools, for its report.
+/// reaches and then asking it once, with no tools and [`REPORT_TIME`] left,
+/// for its report.
 pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend: &Spend) -> Ran {
     let call_id = format!("{CALL_PREFIX}{run_id}");
     let first = request(Some(prompt), TaskIdentity::Derive, call_id.clone());
     let mut watched = Watched::new(spend, run_id, BUDGET);
-    let (outcome, stopped) = watched.run(Arc::clone(&host), first).await;
-    let stopped = stopped.filter(|_| !outcome.success);
+    let (outcome, stopped) = watched
+        .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
+        .await;
     let mut tokens = watched.budget.tokens().max(outcome.tokens_used);
-    let (outcome, transcript) = match (stopped, &outcome.task_id) {
-        (Some(_), Some(task_id)) => {
+    let (outcome, transcript) = match (stopped, outcome.success, &outcome.task_id) {
+        (Some(_), false, Some(task_id)) => {
             let last_turn = request(
                 Some(REPORT_NOW.to_owned()),
                 TaskIdentity::Continue(task_id.clone()),
@@ -153,7 +164,7 @@ pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend:
             );
             let mut reporting = Watched::new(spend, run_id, REPORT_BUDGET);
             let (last, over) = reporting
-                .run(Arc::new(reporting_host(&host)), last_turn)
+                .run(Arc::new(reporting_host(&host)), last_turn, REPORT_TIME)
                 .await;
             tokens += reporting.budget.tokens().max(last.tokens_used);
             let transcript = reporting.transcript.or(watched.transcript);
@@ -214,12 +225,13 @@ impl<'a> Watched<'a> {
         }
     }
 
-    /// Runs `request` on `host` until it ends or goes past the budget, and
-    /// says which cap stopped it.
+    /// Runs `request` on `host` until it ends, goes past the budget, or
+    /// takes longer than `time`, and says which cap stopped it.
     async fn run(
         &mut self,
         host: Arc<TaskHostContext>,
         request: TaskRequest,
+        time: Duration,
     ) -> (TaskOutcome, Option<&'static str>) {
         let (events_tx, events_rx) = flume::unbounded();
         let (trigger, cancel) = CancelToken::new();
@@ -229,9 +241,26 @@ impl<'a> Watched<'a> {
         let mut trigger = Some(trigger);
         let outcome = {
             let watch = async {
-                while let Ok(envelope) = events_rx.recv_async().await {
-                    self.take(envelope.event).await;
-                    if let Some(reason) = self.over()
+                let mut timer = Timer::after(time);
+                loop {
+                    let next =
+                        future::or(async { Some(events_rx.recv_async().await.ok()) }, async {
+                            (&mut timer).await;
+                            None
+                        })
+                        .await;
+                    let reason = match next {
+                        Some(Some(envelope)) => {
+                            self.take(envelope.event).await;
+                            self.over()
+                        }
+                        Some(None) => break,
+                        None => {
+                            timer = Timer::never();
+                            Some(TOO_LONG)
+                        }
+                    };
+                    if let Some(reason) = reason
                         && let Some(trigger) = trigger.take()
                     {
                         stopped = Some(reason);

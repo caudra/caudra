@@ -140,10 +140,16 @@ pub struct Spend {
 impl Spend {
     /// Files one request's spend under `purpose`, once.
     pub async fn report(&self, turn: &TurnCompleteEvent, purpose: LedgerPurpose) {
-        self.events.try_send(spend_event(turn, purpose));
+        self.file(spend_event(turn, purpose)).await;
+    }
+
+    /// Files `spent`, an [`AgentEvent::ModelUsage`], once: to the runtime,
+    /// and to the ledger when the runtime keeps none.
+    pub async fn file(&self, spent: AgentEvent) {
         if let Some(ledger) = &self.ledger {
-            record_spend(ledger, turn, purpose).await;
+            record_event(ledger, &spent).await;
         }
+        self.events.try_send(spent);
     }
 }
 
@@ -163,24 +169,42 @@ pub fn spend_event(turn: &TurnCompleteEvent, purpose: LedgerPurpose) -> AgentEve
 /// Writes `turn`'s row under `purpose` to the usage ledger, warning when it
 /// cannot.
 pub async fn record_spend(ledger: &Ledger, turn: &TurnCompleteEvent, purpose: LedgerPurpose) {
+    record_event(ledger, &spend_event(turn, purpose)).await;
+}
+
+/// Writes the row of `spent`, an [`AgentEvent::ModelUsage`], to the usage
+/// ledger, warning when it cannot.
+async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
+    let AgentEvent::ModelUsage {
+        usage,
+        cost,
+        billing,
+        provider,
+        model,
+        purpose,
+        account,
+    } = spent
+    else {
+        return;
+    };
     let state = ledger.state.clone();
     let row = TurnUsage {
-        provider: turn.provider.clone(),
-        account: turn.account.clone().unwrap_or_default(),
-        model: turn.model.clone(),
+        provider: provider.clone(),
+        account: account.clone().unwrap_or_default(),
+        model: model.clone(),
         cwd: ledger.cwd.clone(),
-        purpose,
-        input: turn.usage.input,
-        output: turn.usage.output,
-        cache_creation: turn.usage.cache_creation,
-        cache_read: turn.usage.cache_read,
-        cost: turn.cost,
-        subscription: turn.billing.is_subscription(),
+        purpose: *purpose,
+        input: usage.input,
+        output: usage.output,
+        cache_creation: usage.cache_creation,
+        cache_read: usage.cache_read,
+        cost: *cost,
+        subscription: billing.is_subscription(),
     };
     if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&row)).await {
         warn!(
             %error,
-            model = %turn.model,
+            %model,
             purpose = purpose.storage_name(),
             "spend not recorded in the usage ledger"
         );

@@ -527,8 +527,20 @@ fn a_forced_run_learns_from_two_sessions() {
 }
 
 /// The learner's first request spends past the token cap, then its final turn reports a note
-/// citing only the first session.
+/// citing only the first session and names the first item as the last one it reviewed.
 fn over_budget(evidence: &[String]) -> Script {
+    let mut script = over_budget_silent(evidence);
+    script.report_turn = reported(json!({
+        "memory": [{"name": NOTE, "content": NOTE_BODY, "evidence": &evidence[..1]}],
+        "summary": SUMMARY,
+        "reviewed_through": evidence[0],
+    }))
+    .into();
+    script
+}
+
+/// As [`over_budget`], with a report that names no reviewed item.
+fn over_budget_silent(evidence: &[String]) -> Script {
     let report = json!({
         "memory": [{"name": NOTE, "content": NOTE_BODY, "evidence": &evidence[..1]}],
         "summary": SUMMARY,
@@ -549,7 +561,7 @@ fn over_budget(evidence: &[String]) -> Script {
 }
 
 /// A learner stopped at its budget is asked once more for its report, with no tools: what it
-/// reports lands, and the cursor moves past the newest item it cited, not to the end.
+/// reports lands, and the cursor moves past the item it says it reviewed last, not to the end.
 #[test]
 fn a_run_stopped_at_its_budget_still_reports() {
     if env::var_os(ISOLATED_ENV).is_none() {
@@ -561,6 +573,33 @@ fn a_run_stopped_at_its_budget_still_reports() {
     }
     let fixture = Fixture::new(over_budget, None);
 
+    let (cursor, newest) = stopped_at_budget(&fixture);
+
+    assert!(cursor > 0 && cursor <= newest, "{cursor} past {newest}");
+}
+
+/// A report that names no reviewed item still moves the cursor past the items the digest always
+/// shows, which here are all of them.
+#[test]
+fn a_run_stopped_at_its_budget_without_a_reviewed_item_still_moves() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_run_stopped_at_its_budget_without_a_reviewed_item_still_moves",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(over_budget_silent, None);
+
+    let (cursor, newest) = stopped_at_budget(&fixture);
+
+    assert!(cursor > newest, "{cursor} within {newest}");
+}
+
+/// Runs `fixture`'s over-budget learner and checks what every budget stop shares: a partial run
+/// whose report landed after a final turn that asked for it, and a cursor the run recorded.
+/// Returns the cursor and the newest item's time.
+fn stopped_at_budget(fixture: &Fixture) -> (i64, i64) {
     let (run, _) = fixture.run();
 
     assert_eq!(run.outcome, PARTIAL, "{}", run.summary);
@@ -571,16 +610,16 @@ fn a_run_stopped_at_its_budget_still_reports() {
         .current(fixture.memory.scope())
         .unwrap();
     assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(run.id));
-    let newest = timeline(&fixture.state, &fixture.project)
-        .last()
-        .map(|item| i64::try_from(item.at_ms).unwrap())
-        .unwrap();
     let cursor = fixture.cursor();
-    assert!(cursor > 0 && cursor <= newest, "{cursor} past {newest}");
     assert_eq!(cursor, run.through_ms);
     let last_request = fixture.requests.lock().unwrap().last().cloned().unwrap();
     let asked: String = last_request.iter().filter_map(Message::user_text).collect();
     assert!(asked.contains(REPORT_NOW), "{asked}");
+    let newest = timeline(&fixture.state, &fixture.project)
+        .last()
+        .map(|item| i64::try_from(item.at_ms).unwrap())
+        .unwrap();
+    (cursor, newest)
 }
 
 /// When the enforced pre-screen judges every item routine, the run is recorded as skipped with

@@ -130,6 +130,11 @@ pub(crate) mod tests {
 
     /// A service that enforces the pre-screen and judges everything routine.
     pub(crate) fn routine_decisions(state: &StateDir) -> Decisions {
+        enforced(state, RoutineEngine)
+    }
+
+    /// A service that enforces the pre-screen and asks `engine`.
+    pub(crate) fn enforced(state: &StateDir, engine: impl DecisionEngine + 'static) -> Decisions {
         let mut config = DecisionsConfig {
             endpoint: Some(DecisionEndpoint::new(
                 DecisionProtocol::TypeSafe.as_str(),
@@ -140,7 +145,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         config.features.learning_salience = FeatureMode::Enforce;
-        Decisions::with_engine(config, state, RoutineEngine).unwrap()
+        Decisions::with_engine(config, state, engine).unwrap()
     }
 
     #[test]

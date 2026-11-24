@@ -36,6 +36,7 @@ pub const UNAVAILABLE: &str = "target not enabled here";
 pub const CONFLICT: &str = "the file changed while the run was learning";
 pub const BAD_NAME: &str = "not a valid note name";
 pub const DUPLICATE: &str = "repeats another bullet";
+pub const UNKNOWN_NOTE: &str = "names no memory note";
 const COMMENT_OPEN: &str = "<!--";
 
 /// The shape a learner reports in, given to it as its `output_schema`.
@@ -87,6 +88,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 },
             },
             "summary": {"type": "string"},
+            "reviewed_through": {"type": "string"},
         },
         "required": ["summary"],
     })
@@ -103,6 +105,9 @@ pub struct Report {
     pub contradicted: Vec<Contradiction>,
     #[serde(default)]
     pub summary: String,
+    /// The last digest item a learner stopped at its budget reviewed.
+    #[serde(default)]
+    pub reviewed_through: Option<String>,
 }
 
 /// A memory note later history contradicts, and the history that does.
@@ -261,14 +266,16 @@ impl RunCounts {
     }
 }
 
-/// Checks the report against the files the learner was shown and the
-/// targets enabled here. An invalid item is dropped and the rest stand.
+/// Checks the report against the files the learner was shown, the targets
+/// enabled here, and the names of the live memory notes, `None` when memory
+/// is not a target. An invalid item is dropped and the rest stand.
 pub fn validate(
     report: &Report,
     files: &[InstructionFile],
-    memory_enabled: bool,
+    notes: Option<&HashSet<String>>,
     evidence: &Evidence,
 ) -> Plan {
+    let memory_enabled = notes.is_some();
     let mut plan = Plan::default();
     for (target, block) in report.blocks() {
         let Some(file) = files.iter().find(|file| file.target == target) else {
@@ -319,9 +326,10 @@ pub fn validate(
     }
     for note in &report.contradicted {
         let (sessions, cited) = evidence.sessions(&note.evidence);
-        let reason = match () {
-            _ if !memory_enabled => Some(UNAVAILABLE),
-            _ if note_name(&note.name).is_err() => Some(BAD_NAME),
+        let reason = match (notes, note_name(&note.name)) {
+            (None, _) => Some(UNAVAILABLE),
+            (_, Err(_)) => Some(BAD_NAME),
+            (Some(notes), Ok(name)) if !notes.contains(&name) => Some(UNKNOWN_NOTE),
             _ if sessions == 0 => Some(NO_EVIDENCE),
             _ => None,
         };
@@ -533,6 +541,16 @@ pub fn revert(
     })
 }
 
+/// The names of `memory`'s live notes.
+pub fn note_names(memory: &MemoryStore) -> Result<HashSet<String>, MemoryError> {
+    Ok(memory
+        .journal()
+        .current(memory.scope())?
+        .into_iter()
+        .map(|entry| entry.meta.name)
+        .collect())
+}
+
 fn note_body(memory: &MemoryStore, name: &str) -> Result<Option<String>, MemoryError> {
     let name = note_name(name)?;
     let current = memory.journal().current(memory.scope())?;
@@ -623,7 +641,12 @@ mod tests {
         let (evidence, refs) = evidence();
         let report = block_report(target, RULE, refs[..2].to_vec());
 
-        let plan = validate(&report, &[file(&dir, target, None)], true, &evidence);
+        let plan = validate(
+            &report,
+            &[file(&dir, target, None)],
+            Some(&HashSet::new()),
+            &evidence,
+        );
 
         assert_eq!(plan.blocks[0].bullets.len(), usize::from(accepted));
         if !accepted {
@@ -642,7 +665,7 @@ mod tests {
         let report = block_report(LearningTarget::Project, text, cited);
         let files = [file(&dir, LearningTarget::Project, None)];
 
-        let plan = validate(&report, &files, true, &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
 
         assert!(plan.blocks[0].bullets.is_empty());
         assert_eq!(plan.dropped[0].reason, reason);
@@ -655,7 +678,7 @@ mod tests {
         let files = [file(&dir, LearningTarget::Project, Some(&existing))];
         let report = block_report(LearningTarget::Project, RULE, Vec::new());
 
-        let plan = validate(&report, &files, true, &Evidence::default());
+        let plan = validate(&report, &files, Some(&HashSet::new()), &Evidence::default());
 
         assert_eq!(plan.blocks[0].bullets, vec![RULE.to_owned()]);
     }
@@ -672,7 +695,7 @@ mod tests {
         report.instructions.local = block_report(LearningTarget::Local, OTHER_RULE, refs)
             .instructions
             .local;
-        let plan = validate(&report, &files, true, &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
         fs::write(&files[0].path, OTHER_RULE).unwrap();
 
         let applied = apply(&plan, &files, None, 1).unwrap();
@@ -694,7 +717,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (evidence, refs) = evidence();
         let files = [named(&dir, target)];
-        let plan = validate(&block_report(target, RULE, refs), &files, true, &evidence);
+        let plan = validate(
+            &block_report(target, RULE, refs),
+            &files,
+            Some(&HashSet::new()),
+            &evidence,
+        );
 
         let applied = apply(&plan, &files, None, 1).unwrap();
 
@@ -717,7 +745,7 @@ mod tests {
         let mut report = Report::default();
         report.instructions.project = Some(Block::default());
         report.instructions.local = Some(Block::default());
-        let plan = validate(&report, &files, true, &Evidence::default());
+        let plan = validate(&report, &files, Some(&HashSet::new()), &Evidence::default());
 
         let applied = apply(&plan, &files, None, 1).unwrap();
 
@@ -733,7 +761,7 @@ mod tests {
         let plan = validate(
             &block_report(LearningTarget::Local, RULE, refs),
             &files,
-            true,
+            Some(&HashSet::new()),
             &evidence,
         );
         let applied = apply(&plan, &files, None, 1).unwrap();
@@ -763,7 +791,7 @@ mod tests {
             }],
             ..Report::default()
         };
-        let plan = validate(&report, &[], true, &evidence);
+        let plan = validate(&report, &[], Some(&HashSet::new()), &evidence);
 
         let applied = apply(&plan, &[], Some(&memory), 7).unwrap();
 
@@ -805,7 +833,7 @@ mod tests {
             note(OTHER_NOTE, refs),
             note(UNSUPPORTED_NOTE, Vec::new()),
         ];
-        let plan = validate(&report, &files, true, &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
 
         let applied = apply(&plan, &files, Some(&memory), 1).unwrap();
 
@@ -821,17 +849,19 @@ mod tests {
         assert_eq!(plan.dropped[0].reason, NO_EVIDENCE);
     }
 
-    #[test_case(true, false, true ; "cited")]
-    #[test_case(false, false, false ; "uncited")]
-    #[test_case(true, true, false ; "a_bad_name")]
-    fn a_contradicted_note_needs_evidence(cited: bool, bad_name: bool, kept: bool) {
+    #[test_case(true, NOTE, None ; "cited")]
+    #[test_case(false, NOTE, Some(NO_EVIDENCE) ; "uncited")]
+    #[test_case(true, "../escape", Some(BAD_NAME) ; "a_bad_name")]
+    #[test_case(true, OTHER_NOTE, Some(UNKNOWN_NOTE) ; "a_note_that_does_not_exist")]
+    fn a_contradicted_note_needs_evidence_and_a_note(
+        cited: bool,
+        name: &str,
+        dropped: Option<&str>,
+    ) {
         let (evidence, refs) = evidence();
         let report = Report {
             contradicted: vec![Contradiction {
-                name: match bad_name {
-                    true => "../escape".to_owned(),
-                    false => NOTE.to_owned(),
-                },
+                name: name.to_owned(),
                 evidence: match cited {
                     true => refs[..1].to_vec(),
                     false => Vec::new(),
@@ -840,11 +870,17 @@ mod tests {
             }],
             ..Report::default()
         };
+        let notes = HashSet::from([NOTE.to_owned()]);
 
-        let plan = validate(&report, &[], true, &evidence);
+        let plan = validate(&report, &[], Some(&notes), &evidence);
 
-        assert_eq!(plan.contradicted.len(), usize::from(kept));
-        assert_eq!(plan.dropped.len(), usize::from(!kept));
+        let reasons: Vec<&str> = plan
+            .dropped
+            .iter()
+            .map(|item| item.reason.as_str())
+            .collect();
+        assert_eq!(reasons, Vec::from_iter(dropped));
+        assert_eq!(plan.contradicted.len(), usize::from(dropped.is_none()));
         assert_eq!(plan.proposed, 0);
     }
 }

@@ -17,7 +17,7 @@ Each interactive session (the TUI, the SDK and ACP) runs a learner for its proje
 
 While a project has no [memory notes](/docs/memory/), its first 2 runs of the day need only 3 typed messages and 10 minutes since the last run. The notes from these runs are available to later sessions.
 
-A project runs at most 8 times a day. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
+A project runs at most 8 times a day, not counting `skipped` runs. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
 
 The first run in a project reads the last 7 days. Each later run reads from where the last one stopped.
 
@@ -36,7 +36,7 @@ The main session already writes memory notes as it works, so the learner looks f
 
 ### The pre-screen
 
-While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `learning_salience` decision feature scores the first 128 items of each run before the learner starts, from routine to worth keeping. It sends redacted excerpts of each item. An item is routine when its probability of being routine is at or above `thresholds.routing_confidence`.
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `learning_salience` decision feature scores the first 128 items of each run before the learner starts, from routine to worth keeping. It sends redacted excerpts of each item. An item is routine when its probability of being routine is at or above `thresholds.routing_confidence`. The pre-screen stops after 3 minutes, or after 3 items in a row get no answer, and an item without a score always stays in the digest.
 
 In `enforce`, the default, Caudra leaves routine items out of the digest. When every item is routine, the run is recorded as `skipped` without a model call, and the next run starts after this history. In `advise`, Caudra keeps every item and only logs what it would have left out. The spend is recorded under the `decision` purpose in `/usage`.
 
@@ -44,7 +44,7 @@ In `enforce`, the default, Caudra leaves routine items out of the digest. When e
 
 The learner is a read-only subagent on the **Learn** model job. It checks each candidate against the project's history with `history.search` and `history.read` in [`code`](/docs/code/), looking for the same fact in another session and for later history that contradicts it. It also checks what memory and the instruction files already say. Its history access is held to the current project, so a fact from another project can never reach a committed file. Its own conversation is kept in memory only, and later runs never read it.
 
-A run has a budget of 40 tool calls and 300,000 tokens. When it runs out, the learner gets one more turn without tools to report what it found so far, and the next run starts after the last item that report cites. A run that lasts 20 minutes stops and changes nothing.
+A run has a budget of 40 tool calls, 300,000 tokens, and 20 minutes. When the calls or tokens run out, or 17 minutes pass, the learner gets one more turn without tools, and up to 3 minutes, to report what it found so far. The report names the last digest item the learner finished reviewing, and the next run starts after it. When the report names none, the next run starts after the items that fill the first half of the digest. A run still going after 20 minutes stops and changes nothing.
 
 ## Where it writes
 

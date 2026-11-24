@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_config::LearningTarget;
 use caudra_config::decisions::FeatureMode;
@@ -16,22 +16,23 @@ use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
+pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{FinishedRun, LearningProject, LearningRun, LearningStore};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
 use serde_json::json;
-use smol::Task;
+use smol::{Task, Timer};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use super::apply::{self, ApplyError, Evidence, Report, RunCounts};
 use super::digest::{self, Digest, Entry};
-use super::runner::{self, Shown, Spend};
+use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
-use crate::decisions::DecisionFeature;
+use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::session::control::LearnerControl;
@@ -53,29 +54,35 @@ pub const EMPTY_MEMORY_RUNS_PER_DAY: usize = 2;
 /// History this recent is left for the next run, so a turn still being
 /// written is never read half done.
 pub const SETTLE: Duration = Duration::from_secs(60);
-/// Longer than any run takes, so a lease outlives its run only when the
-/// process holding it died.
+/// Longer than any run takes, its pre-screen, its learner, and the learner's
+/// wind-down together, so a lease outlives its run only when the process
+/// holding it died.
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
-pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long a learner stopped at [`RUN_TIMEOUT`] gets to wind down before
+/// the run is given up.
+pub const STOP_GRACE: Duration = Duration::from_secs(60);
 pub const LEARNED: &str = "learned";
 /// Finished, with more history left than one digest holds.
 pub const PARTIAL: &str = "partial";
 /// Finished, but a file changed under it, so its history is read again.
 pub const CONFLICT: &str = "conflict";
 pub const FAILED: &str = "failed";
-/// The pre-screen judged every item routine, so no learner ran.
-pub const SKIPPED: &str = "skipped";
 pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
 pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
 pub const TIMED_OUT: &str = "the learner timed out";
+pub const LEASE_LOST: &str = "another process took over the project's lease";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Items one run reads, oldest first; the rest wait for the next.
 const TIMELINE_LIMIT: usize = 20_000;
 /// Items the pre-screen scores per run, oldest first; the rest keep their
 /// signal's priority.
 const MAX_SCREENED: usize = 128;
+/// How long the pre-screen may take in all.
+pub const SCREEN_TIME: Duration = Duration::from_secs(3 * 60);
+/// Unanswered decisions in a row after which the pre-screen gives up.
+pub const MAX_MISSES: usize = 3;
 
 /// Whether a project's learner takes the empty-memory pace.
 fn early(empty_memory: bool, runs_today: usize) -> bool {
@@ -398,10 +405,8 @@ impl Shared {
             .filter(|_| self.deps.targets.contains(&LearningTarget::Memory))
     }
 
-    /// Scores `entries` when the pre-screen is on. Enforced, it leaves out
-    /// the items judged routine and keeps the scores the digest packs by;
-    /// advised, it only logs what it would leave out.
-    async fn screen(&self, run_id: i64, mut entries: Vec<Entry>) -> Screened {
+    /// Runs the pre-screen on `entries` when it is on, and files its spend.
+    async fn screen(&self, run_id: i64, entries: Vec<Entry>) -> Screened {
         let feature = DecisionFeature::LearningSalience;
         let Some(decisions) = self
             .host
@@ -412,6 +417,7 @@ impl Shared {
             return Screened {
                 entries,
                 skipped: 0,
+                routine: 0,
             };
         };
         let decisions = decisions.apart();
@@ -419,42 +425,25 @@ impl Shared {
             .host
             .permissions
             .decision_context(json!({"learning_run": run_id}));
-        for entry in entries.iter_mut().take(MAX_SCREENED) {
-            entry.salience = decisions.learning_salience(entry, &context).await;
-        }
+        let screened = screen(&decisions, &context, entries, SCREEN_TIME).await;
         for ((provider, model), spent) in decisions.take_spend() {
-            self.deps.spend.events.try_send(AgentEvent::ModelUsage {
-                usage: spent.usage,
-                cost: spent.cost,
-                billing: Billing::Api,
-                provider,
-                model,
-                purpose: LedgerPurpose::Decision,
-                account: None,
-            });
+            self.deps
+                .spend
+                .file(AgentEvent::ModelUsage {
+                    usage: spent.usage,
+                    cost: spent.cost,
+                    billing: Billing::Api,
+                    provider,
+                    model,
+                    purpose: LedgerPurpose::Decision,
+                    account: None,
+                })
+                .await;
         }
-        let threshold = decisions.config().thresholds.routing_confidence;
-        let routine = |entry: &Entry| {
-            entry
-                .salience
-                .is_some_and(|salience| salience.routine >= threshold)
-        };
-        let skipped = entries.iter().filter(|entry| routine(entry)).count();
-        let mode = decisions.mode(&feature);
-        if *mode == FeatureMode::Enforce {
-            entries.retain(|entry| !routine(entry));
-            return Screened { entries, skipped };
+        if *decisions.mode(&feature) == FeatureMode::Advise {
+            info!(project = %self.project.label, run = run_id, would_skip = screened.routine, of = screened.entries.len(), would_skip_run = screened.routine == screened.entries.len(), "learning salience advice");
         }
-        if *mode == FeatureMode::Advise {
-            info!(project = %self.project.label, run = run_id, would_skip = skipped, of = entries.len(), would_skip_run = skipped == entries.len(), "learning salience advice");
-        }
-        for entry in &mut entries {
-            entry.salience = None;
-        }
-        Screened {
-            entries,
-            skipped: 0,
-        }
+        screened
     }
 
     /// Runs the learner on `digest` and applies what passes. `skipped` items
@@ -494,7 +483,7 @@ impl Shared {
                 Some(runner::run(Arc::clone(&self.host), run_id, prompt, &self.deps.spend).await)
             },
             async {
-                smol::Timer::after(RUN_TIMEOUT).await;
+                Timer::after(RUN_TIMEOUT + STOP_GRACE).await;
                 None
             },
         )
@@ -531,12 +520,16 @@ impl Shared {
             Err(error) => return failed(error, model, tokens, transcript),
         };
         let (through_ms, truncated) = match stopped {
-            None => (Some(digest.through_ms), digest.truncated),
+            None => (digest.through_ms, digest.truncated),
             Some(cap) => {
-                info!(project = %self.project.label, run = run_id, cap, "the learner reported after reaching its budget");
-                (digest.read_through(&report.cited()), true)
+                let through_ms = digest.read_through(report.reviewed_through.as_deref());
+                info!(project = %self.project.label, run = run_id, cap, through_ms, reviewed = report.reviewed_through.is_some(), "the learner reported after reaching its budget");
+                (through_ms, true)
             }
         };
+        if !self.holds_lease().await {
+            return failed(LEASE_LOST.to_owned(), model, tokens, transcript);
+        }
         match self.apply(run_id, &report, files, memory, scope).await {
             Ok(applied) => FinishedRun {
                 outcome: match (applied.applied.conflicts.is_empty(), truncated) {
@@ -555,9 +548,11 @@ impl Shared {
                 }
                 .json(),
                 contradicted: applied.contradicted,
-                through_ms: through_ms
-                    .filter(|_| applied.applied.conflicts.is_empty())
-                    .map(signed),
+                through_ms: applied
+                    .applied
+                    .conflicts
+                    .is_empty()
+                    .then_some(signed(through_ms)),
                 edits: applied.applied.edits,
                 transcript,
             },
@@ -574,7 +569,14 @@ impl Shared {
         scope: &HistoryScope,
     ) -> Result<Recorded, LearnError> {
         let evidence = self.evidence(report, scope).await?;
-        let plan = apply::validate(report, &files, memory.is_some(), &evidence);
+        let notes = match &memory {
+            Some(memory) => {
+                let memory = Arc::clone(memory);
+                Some(smol::unblock(move || apply::note_names(&memory)).await?)
+            }
+            None => None,
+        };
+        let plan = apply::validate(report, &files, notes.as_ref(), &evidence);
         let writes: Vec<LockKey> = files
             .iter()
             .map(|file| LockKey::Local(file.path.clone()))
@@ -591,7 +593,23 @@ impl Shared {
         })
     }
 
-    /// The cited references that name a stored session of this project.
+    /// Extends the lease for the rest of the run. False when another process
+    /// took it over or the store cannot say.
+    async fn holds_lease(&self) -> bool {
+        let Ok(store) = self.store().await else {
+            return false;
+        };
+        let (project, owner) = (self.project.label.clone(), self.owner.clone());
+        let until = now_ms() + millis(LEASE);
+        smol::unblock(move || store.renew(&project, &owner, until))
+            .await
+            .inspect_err(
+                |error| warn!(project = %self.project.label, %error, "learning lease not renewed"),
+            )
+            .unwrap_or(false)
+    }
+
+    /// The cited references that name a stored item of this project.
     async fn evidence(
         &self,
         report: &Report,
@@ -608,10 +626,7 @@ impl Shared {
             .read(move |database| {
                 let mut resolved = Vec::new();
                 for reference in cited {
-                    if database
-                        .history_session(&scope, reference.session)?
-                        .is_some()
-                    {
+                    if database.history_item_in(&scope, &reference)? {
                         resolved.push(reference);
                     }
                 }
@@ -662,6 +677,72 @@ struct Screened {
     entries: Vec<Entry>,
     /// Items left out as routine.
     skipped: usize,
+    /// Items the pre-screen judged routine, left out or not.
+    routine: usize,
+}
+
+/// Scores `entries` with `decisions` in up to `time`. Enforced, it leaves
+/// out the items judged routine and keeps the scores the digest packs by.
+/// Otherwise every item stays and keeps its signal's priority.
+async fn screen(
+    decisions: &Decisions,
+    context: &DecisionContext,
+    mut entries: Vec<Entry>,
+    time: Duration,
+) -> Screened {
+    score(decisions, context, &mut entries, time).await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let routine = |entry: &Entry| {
+        entry
+            .salience
+            .is_some_and(|salience| salience.routine >= threshold)
+    };
+    let judged_routine = entries.iter().filter(|entry| routine(entry)).count();
+    if *decisions.mode(&DecisionFeature::LearningSalience) == FeatureMode::Enforce {
+        entries.retain(|entry| !routine(entry));
+        return Screened {
+            entries,
+            skipped: judged_routine,
+            routine: judged_routine,
+        };
+    }
+    for entry in &mut entries {
+        entry.salience = None;
+    }
+    Screened {
+        entries,
+        skipped: 0,
+        routine: judged_routine,
+    }
+}
+
+/// Scores the first [`MAX_SCREENED`] of `entries` one by one, stopping once
+/// `time` is spent or the engine left [`MAX_MISSES`] in a row unanswered.
+/// An item without a score is never left out.
+async fn score(
+    decisions: &Decisions,
+    context: &DecisionContext,
+    entries: &mut [Entry],
+    time: Duration,
+) {
+    let deadline = Instant::now() + time;
+    let mut misses = 0;
+    for entry in entries.iter_mut().take(MAX_SCREENED) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || misses >= MAX_MISSES {
+            break;
+        }
+        let judged = future::or(decisions.learning_salience(entry, context), async {
+            Timer::after(left).await;
+            None
+        })
+        .await;
+        misses = match judged {
+            Some(_) => 0,
+            None => misses + 1,
+        };
+        entry.salience = judged;
+    }
 }
 
 /// What applying a report changed, with what it refused and the notes it
@@ -720,11 +801,109 @@ fn signed(ms: u64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
+    use caudra_storage::history_search::HistoryStream;
+    use caudra_storage::id::{ItemId, SessionId};
     use test_case::test_case;
 
     use super::*;
+    use crate::decisions::learning_salience::tests::enforced;
+    use crate::learning::digest::Signal;
 
     const NOW_MS: i64 = 1_767_225_600_000;
+    const ITEMS: usize = 2 * MAX_MISSES;
+    const SHORT_SCREEN: Duration = Duration::from_millis(20);
+
+    /// An engine nobody can reach, counting the calls it refused.
+    struct Unreachable(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl DecisionEngine for Unreachable {
+        async fn decide(
+            &self,
+            _request: &DecisionRequest,
+            _deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(DecisionError::Unreachable)
+        }
+    }
+
+    /// An engine that never answers.
+    struct Silent;
+
+    #[async_trait]
+    impl DecisionEngine for Silent {
+        async fn decide(
+            &self,
+            _request: &DecisionRequest,
+            _deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            future::pending().await
+        }
+    }
+
+    fn entries() -> Vec<Entry> {
+        (0..ITEMS)
+            .map(|index| Entry {
+                signal: Signal::Exchange,
+                reference: HistoryRef {
+                    session: SessionId::generate(),
+                    stream: HistoryStream::Main,
+                    item: ItemId::generate(),
+                },
+                session_title: String::new(),
+                start_ms: index as u64,
+                at_ms: index as u64,
+                body: format!("user: item {index}"),
+                salience: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unreachable_engine_skips_no_history_and_is_given_up() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decisions = enforced(
+            &StateDir::from_path(root.path().into()),
+            Unreachable(Arc::clone(&calls)),
+        );
+
+        let screened = smol::block_on(screen(
+            &decisions,
+            &DecisionContext::default(),
+            entries(),
+            SCREEN_TIME,
+        ));
+
+        assert_eq!((screened.entries.len(), screened.skipped), (ITEMS, 0));
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_MISSES);
+    }
+
+    #[test]
+    fn a_silent_engine_skips_no_history_once_the_screen_time_is_spent() {
+        let root = tempfile::tempdir().unwrap();
+        let decisions = enforced(&StateDir::from_path(root.path().into()), Silent);
+
+        let screened = smol::block_on(screen(
+            &decisions,
+            &DecisionContext::default(),
+            entries(),
+            SHORT_SCREEN,
+        ));
+
+        assert_eq!((screened.entries.len(), screened.skipped), (ITEMS, 0));
+        assert!(
+            screened
+                .entries
+                .iter()
+                .all(|entry| entry.salience.is_none())
+        );
+    }
 
     fn last(outcome: &str, ago: Duration) -> LearningRun {
         LearningRun {

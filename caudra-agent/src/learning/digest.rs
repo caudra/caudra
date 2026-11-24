@@ -12,10 +12,12 @@
 //!   worked later in the same turn, with excerpts of the error and the fix.
 //! - a compaction summary.
 //!
-//! The budget's first half takes items oldest first, so every run moves its
-//! cursor. The rest goes to corrections, then discoveries, then summaries and
-//! plain exchanges, or by salience once the pre-screen scored them. The cursor
-//! stops at the oldest item left out, so nothing goes unread.
+//! Items are ordered by the oldest history each covers. The budget's first
+//! half takes them in that order, so the oldest item is always read and
+//! every run moves its cursor. The rest goes to corrections, then
+//! discoveries, then summaries and plain exchanges, or by salience once the
+//! pre-screen scored them. The cursor stops at the oldest history an item
+//! left out covers, so nothing goes unread.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -24,9 +26,10 @@ use std::mem;
 
 use caudra_storage::history_search::{HistoryKind, HistoryRef, TimelineItem};
 use caudra_storage::id::SessionId;
+use serde_json::Value;
 
 use crate::history::iso_time;
-use crate::permissions::review::redact_text;
+use crate::permissions::review::{redact_text, secret_key};
 
 pub const DIGEST_BYTES: usize = 48 * 1024;
 /// Filled oldest first before anything is picked by signal.
@@ -36,7 +39,13 @@ pub const ASSISTANT_BYTES: usize = 1024;
 pub const SUMMARY_BYTES: usize = 2 * 1024;
 pub const ERROR_BYTES: usize = 768;
 pub const CALL_BYTES: usize = 384;
+pub const TITLE_BYTES: usize = 160;
+pub const TOOL_BYTES: usize = 64;
 pub const MAX_DISCOVERIES_PER_TURN: usize = 3;
+/// How much past its limit an excerpt's redaction reads, so a long text is
+/// never scanned whole and the words around the cut are redacted in context.
+const SCAN_FACTOR: usize = 4;
+const REDACTED: &str = "[redacted]";
 /// The kinds a digest is built from.
 pub const KINDS: [HistoryKind; 5] = [
     HistoryKind::User,
@@ -136,8 +145,12 @@ pub struct Digest {
     pub through_ms: u64,
     /// More history was left for the next run.
     pub truncated: bool,
-    /// Each item's reference, with when it ends.
-    shown: HashMap<String, u64>,
+    /// Each item's reference with the oldest history it covers, in the
+    /// order of the text.
+    shown: Vec<(String, u64)>,
+    /// How many of the first items [`HEAD_BYTES`] took whatever their
+    /// priority.
+    head: usize,
 }
 
 impl Digest {
@@ -146,18 +159,22 @@ impl Digest {
         Self::pack(entries(items), until_ms)
     }
 
-    /// Fits `entries`, oldest first, into [`DIGEST_BYTES`]: the oldest fill
-    /// [`HEAD_BYTES`], the rest go by priority. The text keeps time order.
-    pub fn pack(entries: Vec<Entry>, until_ms: u64) -> Self {
+    /// Fits `entries` into [`DIGEST_BYTES`]: ordered by the oldest history
+    /// each covers, the first fill [`HEAD_BYTES`] and the rest go by
+    /// priority. The text keeps that order.
+    pub fn pack(mut entries: Vec<Entry>, until_ms: u64) -> Self {
+        entries.sort_by_key(|entry| (entry.start_ms, entry.at_ms));
         let rendered: Vec<String> = entries.iter().map(Entry::render).collect();
         let mut chosen = vec![false; entries.len()];
         let mut used = 0;
-        for (index, text) in rendered.iter().enumerate() {
+        let mut head = 0;
+        for text in &rendered {
             if used + text.len() > HEAD_BYTES {
                 break;
             }
-            chosen[index] = true;
+            chosen[head] = true;
             used += text.len();
+            head += 1;
         }
         let mut rest: Vec<usize> = (0..entries.len()).filter(|index| !chosen[*index]).collect();
         rest.sort_by(|left, right| by_priority(&entries[*left], &entries[*right]));
@@ -191,21 +208,30 @@ impl Digest {
             truncated: left_out.is_some(),
             shown: kept
                 .iter()
-                .map(|(entry, _)| (entry.reference.to_string(), entry.at_ms))
+                .map(|(entry, _)| (entry.reference.to_string(), entry.start_ms))
                 .collect(),
+            head,
             text: kept.into_iter().map(|(_, text)| text).collect(),
         }
     }
 
-    /// Where the cursor goes when a run read only part of the digest: past
-    /// the newest item `cited` names, but never past [`Self::through_ms`].
-    /// `None` when it names none.
-    pub fn read_through(&self, cited: &HashSet<String>) -> Option<u64> {
-        cited
-            .iter()
-            .filter_map(|reference| self.shown.get(reference))
-            .max()
-            .map(|at_ms| (at_ms + 1).min(self.through_ms))
+    /// Where the cursor goes when a run read only part of the digest: up to
+    /// the item after the one `reviewed` names, so that item and every one
+    /// before it are done. When it names no item of the digest, the items
+    /// [`HEAD_BYTES`] took count as read. Never past [`Self::through_ms`].
+    pub fn read_through(&self, reviewed: Option<&str>) -> u64 {
+        let last = reviewed
+            .and_then(|reviewed| {
+                self.shown
+                    .iter()
+                    .position(|(reference, _)| reference == reviewed)
+            })
+            .unwrap_or(self.head.saturating_sub(1));
+        self.shown
+            .get(last + 1)
+            .map_or(self.through_ms, |(_, start_ms)| {
+                (*start_ms).min(self.through_ms)
+            })
     }
 }
 
@@ -230,7 +256,7 @@ pub fn entries(items: &[TimelineItem]) -> Vec<Entry> {
             HistoryKind::Summary => entries.push(Entry {
                 signal: Signal::Summary,
                 reference: item.reference.clone(),
-                session_title: item.session_title.clone(),
+                session_title: title(item),
                 start_ms: item.at_ms,
                 at_ms: item.at_ms,
                 body: excerpt(&item.text, SUMMARY_BYTES),
@@ -299,14 +325,17 @@ impl<'a> Turn<'a> {
             return None;
         }
         self.discoveries += 1;
-        let mut body = format!("`{tool}` failed, then worked later in the turn\n");
+        let mut body = format!(
+            "`{}` failed, then worked later in the turn\n",
+            excerpt(tool, TOOL_BYTES)
+        );
         if let Some(input) = failure.call.and_then(call_input) {
             let _ = writeln!(body, "failed call: {input}");
         }
         let _ = writeln!(
             body,
             "error: {}",
-            excerpt(&one_line(&failure.result.text), ERROR_BYTES)
+            one_line(&excerpt(&failure.result.text, ERROR_BYTES))
         );
         if let Some(input) = call.and_then(call_input) {
             let _ = writeln!(body, "worked: {input}");
@@ -314,8 +343,8 @@ impl<'a> Turn<'a> {
         Some(Entry {
             signal: Signal::Discovery,
             reference: failure.result.reference.clone(),
-            session_title: item.session_title.clone(),
-            start_ms: failure.result.at_ms,
+            session_title: title(item),
+            start_ms: failure.call.unwrap_or(failure.result).at_ms,
             at_ms: item.at_ms,
             body,
             salience: None,
@@ -349,7 +378,7 @@ impl<'a> Turn<'a> {
                 false => Signal::Exchange,
             },
             reference: user.reference.clone(),
-            session_title: user.session_title.clone(),
+            session_title: title(user),
             start_ms: self.start_ms.unwrap_or(user.at_ms),
             at_ms: user.at_ms,
             body,
@@ -358,10 +387,42 @@ impl<'a> Turn<'a> {
     }
 }
 
-/// The input of a tool call on one line, cut to [`CALL_BYTES`].
+/// The input of a tool call on one line, cut to [`CALL_BYTES`]. A JSON input
+/// has each string redacted on its own and each secret field's value
+/// replaced, so quoting cannot hide a secret from the word-based redaction.
 fn call_input(call: &TimelineItem) -> Option<String> {
     let (_, input) = call.text.split_once('\n')?;
-    Some(excerpt(&one_line(input), CALL_BYTES))
+    let input = match serde_json::from_str::<Value>(input) {
+        Ok(value) => redacted_leaves(value).to_string(),
+        Err(_) => input.to_owned(),
+    };
+    Some(one_line(&excerpt(&input, CALL_BYTES)))
+}
+
+fn redacted_leaves(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(key, value)| {
+                let value = match secret_key(&key) {
+                    true => Value::String(REDACTED.to_owned()),
+                    false => redacted_leaves(value),
+                };
+                (redact_text(&key), value)
+            })
+            .collect(),
+        Value::Array(values) => values.into_iter().map(redacted_leaves).collect(),
+        Value::String(text) => Value::String(redact_text(cut_on_space(
+            &text,
+            CALL_BYTES.saturating_mul(SCAN_FACTOR),
+        ))),
+        other => other,
+    }
+}
+
+/// The item's session title on one line, redacted and cut to [`TITLE_BYTES`].
+fn title(item: &TimelineItem) -> String {
+    one_line(&excerpt(&item.session_title, TITLE_BYTES))
 }
 
 /// Typed user messages in `items`, which is what a run waits for.
@@ -369,18 +430,26 @@ pub fn authored_messages(items: &[TimelineItem]) -> usize {
     items.iter().filter(|item| item.authored).count()
 }
 
-/// At most `limit` bytes of `text`, redacted, cut on whitespace.
+/// `text` redacted, then cut on whitespace to at most `limit` bytes with the
+/// cut marked. Only the first [`SCAN_FACTOR`] times `limit` bytes are read.
 fn excerpt(text: &str, limit: usize) -> String {
-    let trimmed = text.trim();
-    let cut = trimmed.floor_char_boundary(limit);
-    if cut >= trimmed.len() {
-        return redact_text(trimmed);
+    let redacted = redact_text(cut_on_space(text.trim(), limit.saturating_mul(SCAN_FACTOR)));
+    if redacted.len() <= limit {
+        return redacted;
     }
-    let head = &trimmed[..cut];
-    let head = head
-        .rsplit_once(char::is_whitespace)
-        .map_or(head, |(head, _)| head);
-    format!("{}{CUT_MARK}", redact_text(head))
+    let head = cut_on_space(&redacted, limit.saturating_sub(CUT_MARK.len()));
+    format!("{}{CUT_MARK}", head.trim_end())
+}
+
+/// The start of `text` up to `limit` bytes, ending before a word the limit
+/// splits.
+fn cut_on_space(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let head = &text[..text.floor_char_boundary(limit)];
+    head.rsplit_once(char::is_whitespace)
+        .map_or(head, |(head, _)| head)
 }
 
 fn one_line(text: &str) -> String {
@@ -393,9 +462,11 @@ mod tests {
 
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::ItemId;
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::decisions::learning_salience::state;
 
     const TITLE: &str = "fix the flaky test";
     const ASK: &str = "use nextest, never cargo test";
@@ -410,8 +481,18 @@ mod tests {
     const FAILING_COMMAND: &str = "cargo test -p caudra-storage";
     const WORKING_COMMAND: &str = "cargo nextest run -p caudra-storage";
     const ERROR: &str = "error: linking with cc failed: the js-guest wasm is missing";
+    const CURL_PASSWORD: &str = "hunter2-curl-password";
+    const CURL_WITH_PASSWORD: &str = "curl -u alice:hunter2-curl-password https://example.com/api";
     const UNTIL_MS: u64 = 1_000_000;
     static SESSION: LazyLock<SessionId> = LazyLock::new(SessionId::generate);
+
+    /// Where a secret sits around a discovery.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Leak {
+        CallInput,
+        Error,
+        Title,
+    }
 
     fn item(kind: HistoryKind, at_ms: u64, text: &str) -> TimelineItem {
         TimelineItem {
@@ -446,15 +527,26 @@ mod tests {
         result: &str,
         failed: bool,
     ) -> [TimelineItem; 2] {
-        let id = format!("{tool}-{at_ms}");
+        call_answered(tool, command, [at_ms, at_ms], result, failed)
+    }
+
+    /// A call of `tool` running `command` at `call_ms`, answered at `result_ms`.
+    fn call_answered(
+        tool: &str,
+        command: &str,
+        [call_ms, result_ms]: [u64; 2],
+        result: &str,
+        failed: bool,
+    ) -> [TimelineItem; 2] {
+        let id = format!("{tool}-{call_ms}");
         let mut call = item(
             HistoryKind::ToolCall,
-            at_ms,
-            &format!("{tool}\n{{\"command\": \"{command}\"}}"),
+            call_ms,
+            &format!("{tool}\n{}", json!({"command": command})),
         );
         call.call_id = Some(id.clone());
         call.tool = Some(tool.to_owned());
-        let mut answer = item(HistoryKind::ToolResult, at_ms, result);
+        let mut answer = item(HistoryKind::ToolResult, result_ms, result);
         answer.call_id = Some(id);
         answer.failed = failed;
         [call, answer]
@@ -521,6 +613,91 @@ mod tests {
         }
         assert_eq!(found[1].signal, Signal::Exchange);
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_discovery_rebuilds_from_where_it_starts() {
+        let mut items = Vec::new();
+        items.extend(call_answered(SHELL, FAILING_COMMAND, [10, 20], ERROR, true));
+        items.extend(call_answered(
+            SHELL,
+            WORKING_COMMAND,
+            [30, 40],
+            ANSWER,
+            false,
+        ));
+        let discovery = entries(&items).remove(0);
+
+        let rest: Vec<TimelineItem> = items
+            .into_iter()
+            .filter(|item| item.at_ms >= discovery.start_ms)
+            .collect();
+
+        assert_eq!(discovery.start_ms, 10);
+        assert_eq!(entries(&rest), vec![discovery]);
+    }
+
+    #[test_case(Leak::CallInput ; "in_a_failed_call_input")]
+    #[test_case(Leak::Error ; "in_its_error")]
+    #[test_case(Leak::Title ; "in_the_session_title")]
+    fn a_secret_around_a_discovery_never_leaves(leak: Leak) {
+        let input = match leak {
+            Leak::CallInput => CURL_WITH_PASSWORD.to_owned(),
+            _ => FAILING_COMMAND.to_owned(),
+        };
+        let error = match leak {
+            Leak::Error => format!("{ERROR}\n{SECRET}"),
+            _ => ERROR.to_owned(),
+        };
+        let mut items = Vec::new();
+        items.extend(call(SHELL, &input, 1, &error, true));
+        items.extend(call(SHELL, WORKING_COMMAND, 2, ANSWER, false));
+        if leak == Leak::Title {
+            for item in &mut items {
+                item.session_title = format!("{TITLE} {SECRET}");
+            }
+        }
+
+        let digest = Digest::build(&items, UNTIL_MS);
+        let discovery = entries(&items).remove(0);
+        let request = state(discovery.signal.as_str(), &discovery.body)
+            .unwrap()
+            .value()
+            .to_string();
+
+        assert_eq!(discovery.signal, Signal::Discovery);
+        for secret in [SECRET_VALUE, CURL_PASSWORD] {
+            assert!(!digest.text.contains(secret), "{}", digest.text);
+            assert!(!request.contains(secret), "{request}");
+        }
+    }
+
+    #[test]
+    fn a_long_title_and_tool_name_are_cut() {
+        let long = "word ".repeat(TITLE_BYTES);
+        let tool = "t".repeat(TOOL_BYTES * 2);
+        let mut items = Vec::new();
+        items.extend(call(&tool, FAILING_COMMAND, 1, ERROR, true));
+        items.extend(call(&tool, WORKING_COMMAND, 2, ANSWER, false));
+        for item in &mut items {
+            item.session_title = long.clone();
+        }
+
+        let discovery = entries(&items).remove(0);
+
+        assert!(discovery.session_title.len() <= TITLE_BYTES);
+        assert!(!discovery.body.contains(&tool), "{}", discovery.body);
+    }
+
+    #[test]
+    fn redaction_comes_before_the_cut() {
+        let padding = "word ".repeat(ERROR_BYTES / 5);
+        let text = format!("{padding}{SECRET}");
+
+        let cut = excerpt(&text, ERROR_BYTES);
+
+        assert!(cut.len() <= ERROR_BYTES, "{}", cut.len());
+        assert!(!cut.contains("sk-live"), "{cut}");
     }
 
     #[test_case(true ; "a_new_turn")]
@@ -675,21 +852,82 @@ mod tests {
         assert!(digest.through_ms > 1);
     }
 
-    #[test_case(&[0], Some(2) ; "the_first")]
-    #[test_case(&[0, 1], Some(3) ; "the_newest_cited")]
-    #[test_case(&[], None ; "none")]
-    fn a_partial_read_moves_past_the_newest_cited_item(cited: &[usize], expected: Option<u64>) {
-        let entries = vec![exchange(1, ASK), exchange(2, ANSWER)];
-        let references: Vec<String> = entries
+    /// A long turn of one session that a message ends at `UNTIL_MS - 1`,
+    /// and around it more short exchanges of another than a digest holds.
+    fn interleaved() -> Vec<TimelineItem> {
+        let (long, busy) = (SessionId::generate(), SessionId::generate());
+        let text = "word ".repeat(USER_BYTES / 5);
+        let mut items = vec![in_session(item(HistoryKind::Assistant, 1, ANSWER), long)];
+        let count = 3 * DIGEST_BYTES / USER_BYTES;
+        items.extend(
+            (0..count)
+                .map(|index| in_session(item(HistoryKind::User, index as u64 + 2, &text), busy)),
+        );
+        items.push(in_session(item(HistoryKind::User, UNTIL_MS - 1, ASK), long));
+        items
+    }
+
+    #[test]
+    fn interleaved_sessions_never_hold_the_cursor_back() {
+        let items = interleaved();
+        let mut from = 0;
+        for _ in 0..2 {
+            let window: Vec<TimelineItem> = items
+                .iter()
+                .filter(|item| item.at_ms >= from)
+                .cloned()
+                .collect();
+
+            let digest = Digest::build(&window, UNTIL_MS);
+
+            assert!(digest.truncated);
+            assert!(
+                digest.through_ms > from,
+                "{} after {from}",
+                digest.through_ms
+            );
+            from = digest.through_ms;
+        }
+    }
+
+    /// Three exchanges a millisecond apart, with their references.
+    fn three() -> (Digest, Vec<String>) {
+        let entries = vec![exchange(1, ASK), exchange(2, ANSWER), exchange(3, SUMMARY)];
+        let references = entries
             .iter()
             .map(|entry| entry.reference.to_string())
             .collect();
-        let digest = Digest::pack(entries, UNTIL_MS);
-        let cited: HashSet<String> = cited
-            .iter()
-            .map(|index| references[*index].clone())
-            .collect();
+        (Digest::pack(entries, UNTIL_MS), references)
+    }
 
-        assert_eq!(digest.read_through(&cited), expected);
+    #[test_case(Some(0), 2 ; "up_to_the_item_after_the_one_reviewed")]
+    #[test_case(Some(2), UNTIL_MS ; "to_the_end_after_the_last")]
+    #[test_case(None, UNTIL_MS ; "past_the_head_when_none_is_named")]
+    fn a_partial_read_moves_past_what_was_reviewed(reviewed: Option<usize>, expected: u64) {
+        let (digest, references) = three();
+        let reviewed = reviewed.map(|index| references[index].as_str());
+
+        assert_eq!(digest.read_through(reviewed), expected);
+    }
+
+    #[test]
+    fn an_unknown_reference_counts_as_naming_none() {
+        let (digest, _) = three();
+        let unknown = exchange(4, ASK).reference.to_string();
+
+        assert_eq!(
+            digest.read_through(Some(&unknown)),
+            digest.read_through(None)
+        );
+    }
+
+    #[test]
+    fn a_silent_partial_read_still_moves_past_the_oldest_items() {
+        let items = interleaved();
+        let digest = Digest::build(&items, UNTIL_MS);
+
+        let through = digest.read_through(None);
+
+        assert!(through > 1 && through <= digest.through_ms, "{through}");
     }
 }

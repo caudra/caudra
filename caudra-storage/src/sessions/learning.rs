@@ -22,6 +22,8 @@ const PAUSE_OPERATION: &str = "learning pause";
 const REVERT_OPERATION: &str = "learning edit revert";
 const RUNNING: &str = "running";
 const INTERRUPTED: &str = "interrupted";
+/// A run the pre-screen ended with no learner, which a daily cap never counts.
+pub const SKIPPED: &str = "skipped";
 const RUN_COLUMNS: &str = "id, started_ms, finished_ms, from_ms, through_ms, outcome, model, tokens, \
      summary, dropped, counts, contradicted";
 const EDIT_COLUMNS: &str = "run_id, seq, target, path, before, after, evidence, reverted_ms";
@@ -332,11 +334,13 @@ impl LearningStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Runs of the project that started at or after `since_ms`.
+    /// Runs of the project that started at or after `since_ms`, leaving out
+    /// skipped ones.
     pub fn runs_since(&self, project: &str, since_ms: i64) -> Result<usize, SessionError> {
         let count: i64 = self.connection().query_row(
-            "SELECT count(*) FROM learning_runs WHERE project = ?1 AND started_ms >= ?2",
-            params![project, since_ms],
+            "SELECT count(*) FROM learning_runs \
+             WHERE project = ?1 AND started_ms >= ?2 AND outcome != ?3",
+            params![project, since_ms, SKIPPED],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or_default())
@@ -589,5 +593,25 @@ mod tests {
                 .is_some()
         );
         assert_eq!(store.runs_since(PROJECT, NOW_MS).unwrap(), 1);
+    }
+
+    #[test_case(DONE, 1 ; "a_run_counts")]
+    #[test_case(SKIPPED, 0 ; "a_skipped_run_does_not")]
+    fn the_daily_count(outcome: &str, counted: usize) {
+        let (_temp, store) = store();
+        let begun = store
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+            .unwrap()
+            .unwrap();
+        let run = FinishedRun {
+            outcome: outcome.to_owned(),
+            ..finished(Some(THROUGH_MS))
+        };
+
+        store
+            .finish(PROJECT, OWNER, begun.id, NOW_MS, &run)
+            .unwrap();
+
+        assert_eq!(store.runs_since(PROJECT, NOW_MS).unwrap(), counted);
     }
 }
