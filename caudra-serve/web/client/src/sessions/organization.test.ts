@@ -12,8 +12,6 @@ import {
   JUST_NOW,
   organize,
   pinOrder,
-  PLACE_HUES,
-  placeHue,
   planOf,
   railRows,
   recentGroup,
@@ -328,15 +326,6 @@ test.each<[string | null, -1 | 1, string]>([
 
   expect(stepped(rows, from, direction)?.id).toBe(expected)
   expect(stepped([], from, direction)).toBeNull()
-})
-
-const CHECKOUTS = 64
-
-test("a checkout gets the same colour every time, and many checkouts use every colour", () => {
-  const roots = Array.from({ length: CHECKOUTS }, (_, index) => `/work/project-${index}`)
-
-  expect(roots.map((root) => placeHue("self", root))).toEqual(roots.map((root) => placeHue("self", root)))
-  expect(new Set(roots.map((root) => placeHue("self", root))).size).toBe(PLACE_HUES.length)
 })
 
 const LOCAL_NOW = new Date(2026, 10, 16, 0, 30).getTime()

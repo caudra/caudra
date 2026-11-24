@@ -602,7 +602,6 @@ test("a row says where its session works, what it does in a word, and how many s
 
 const FIRST_PROMPT = "fix the flaky login test"
 const LAST_PROMPT = "now run the whole suite"
-const MARKER = '[data-testid="session-marker"]'
 const MODEL_ID = "anthropic/claude-opus-5-5"
 
 test("a row leaves its prompts and model to its card", () => {
@@ -614,22 +613,6 @@ test("a row leaves its prompts and model to its card", () => {
 
   expect(text).not.toContain(FIRST_PROMPT)
   expect(text).not.toContain("claude-opus-5-5")
-})
-
-test("rows from one checkout have no place dot, and rows from several have one each", () => {
-  const rows = [listedIn("main", APP), listedIn("nested", `${APP}/src`), listedIn("linked", WORKTREE)]
-  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
-  store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
-  const container = mount(store, <SessionList />)
-  const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
-  expect(container.querySelector(MARKER)).toBeNull()
-
-  act(() => store.setState({ listed: rows }))
-
-  const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
-  expect(hue("main")).toMatch(/^\d$/)
-  expect(hue("nested")).toBe(hue("main")!)
-  expect(hue("linked")).toMatch(/^\d$/)
 })
 
 const RECENT_DIVIDER = '[data-testid="recent-divider"]'

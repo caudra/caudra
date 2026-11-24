@@ -2,7 +2,7 @@ import { CloudOffIcon, MonitorIcon, TerminalIcon, type LucideIcon } from "lucide
 
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { SessionStatus as Status } from "@/events/stream"
-import { nodeLabel, OFFLINE, useApp, type AppState } from "@/store"
+import { isLocalNode, nodeLabel, OFFLINE, useApp, type AppState } from "@/store"
 
 export const IN_TERMINAL = "in terminal"
 export const STOPPING = "Stopping"
@@ -58,15 +58,17 @@ function QuietMark({ icon: Icon, words }: { icon: LucideIcon; words: string }) {
   )
 }
 
-/** Where a session is, when that is more than this server: the machine
- * that lists or holds it, and a terminal that has it open. A linked node's
+/** Where a session is, when that is more than this server: the other
+ * machine that lists or holds it, and a terminal that has it open. A process
+ * of the server's own machine names no machine. A linked node's
  * session whose holder went offline may still run there, so it says only
  * that. A `quiet` one marks the terminal and the lost holder by icon alone. */
 export function SessionHolder({ id, node, quiet = false }: { id: string; node: NodeId; quiet?: boolean }) {
   const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
   const terminal = useApp((state) => heldInTerminal(state, id))
-  const machine = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
+  const owner = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
+  const machine = useApp((state) => (owner === null || isLocalNode(state, owner) ? null : owner))
   const offline = status?.offline === true
   if (!offline && !terminal && machine === null) {
     return null

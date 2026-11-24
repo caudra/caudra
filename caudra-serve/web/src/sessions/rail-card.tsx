@@ -1,5 +1,5 @@
 import { cn } from "cn"
-import { ClockIcon, CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
+import { ClockIcon, CpuIcon, FolderIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -12,8 +12,8 @@ import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
-import { age, ATTENTION_LABELS, JUST_NOW, PLACE_HUES, placeHue, planOf, planProgress, type Attention } from "@/sessions/organization"
-import { Glyph, modelShortName, placeRoot, useSessionLabel } from "#web/sessions/session-row"
+import { age, ATTENTION_LABELS, JUST_NOW, planOf, planProgress, type Attention } from "@/sessions/organization"
+import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
 import { Gauge } from "#web/status/strip"
 import { projectsOf, useApp } from "@/store"
@@ -74,7 +74,6 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
   const shells = status?.shells ?? 0
   const updated = session.updatedAt && age(session.updatedAt, now)
   const title = useSessionLabel(session)
-  const hue = useApp((state) => placeHue(nodeOf(session), placeRoot(state, session)))
   const model = useApp((state) =>
     session.model ? modelShortName(session.model, modelsOf(state, nodeOf(session), session.instance)) : null
   )
@@ -100,7 +99,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
       </div>
       <div className="flex flex-col gap-1">
         <p className={DETAIL}>
-          <span aria-hidden className={cn("mx-0.5 size-2 shrink-0 rounded-full opacity-70", PLACE_HUES[hue])} data-testid="card-place-hue" />
+          <FolderIcon aria-hidden />
           <span className="truncate">{place}</span>
         </p>
         <SessionHolder id={session.id} node={nodeOf(session)} />

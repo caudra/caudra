@@ -15,7 +15,6 @@ import {
 import { cn } from "cn"
 import { DropdownMenu } from "radix-ui"
 import {
-  createContext,
   lazy,
   memo,
   Suspense,
@@ -41,7 +40,7 @@ import { useClock } from "#web/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "#web/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "#web/lib/scroller"
-import { placeLabel, placeOf } from "@/projects/api"
+import { placeLabel } from "@/projects/api"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { RailCard } from "#web/sessions/rail-card"
 import RenameSession, { RENAME_KEY } from "#web/sessions/rename-form"
@@ -49,8 +48,6 @@ import {
   age,
   ATTENTION_LABELS,
   needsUser,
-  PLACE_HUES,
-  placeHue,
   pinOrder,
   planOf,
   planSteps,
@@ -80,23 +77,6 @@ export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
-
-/** Whether the rows a list shows work in more than one checkout, so that
- * marks telling them apart say something. */
-export interface RowHints {
-  places: boolean
-}
-export const RowHintsContext = createContext<RowHints>({ places: false })
-
-/** The checkout `session` works in, else its own directory. */
-export function placeRoot(state: AppState, session: ListedSession): string {
-  return placeOf(session.cwd, projectsOf(state, nodeOf(session)) ?? [])?.root ?? session.cwd
-}
-
-export function rowHints(state: AppState, rows: ListedSession[]): RowHints {
-  const places = new Set(rows.map((row) => `${nodeOf(row)}\n${placeRoot(state, row)}`))
-  return { places: places.size > 1 }
-}
 
 /** What a row calls `model`: its name in `catalog`, else its id without the provider. */
 export function modelShortName(model: string, catalog: ModelCatalog | null): string {
@@ -329,8 +309,6 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const blocked = useApp((state) => state.sessionActionBusy || !machineReachable(state, nodeOf(session), session.id))
   const { move } = usePinMove(session)
   const title = useSessionLabel(session)
-  const hints = useContext(RowHintsContext)
-  const hue = useApp((state) => (hints.places ? placeHue(nodeOf(session), placeRoot(state, session)) : null))
   const steps = useApp((state) => {
     const plan = pill === "working" ? planOf(state, session.id) : null
     return plan && planSteps(plan.done, plan.total)
@@ -398,21 +376,9 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           )}
         </span>
         <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {(hue !== null || place !== scope) && (
-            <span className="flex min-w-0 items-center gap-1.5">
-              {hue !== null && (
-                <span
-                  aria-hidden
-                  className={cn("size-1.5 shrink-0 rounded-full opacity-70", PLACE_HUES[hue])}
-                  data-testid="session-marker"
-                  data-hue={hue}
-                />
-              )}
-              {place !== scope && (
-                <span className="truncate" data-testid="session-place">
-                  {place}
-                </span>
-              )}
+          {place !== scope && (
+            <span className="truncate" data-testid="session-place">
+              {place}
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />

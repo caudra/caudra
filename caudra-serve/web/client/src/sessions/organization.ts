@@ -179,28 +179,6 @@ export function pinOrder(a: ListedSession, b: ListedSession): number {
   return (a.pinOrder ?? Number.MAX_SAFE_INTEGER) - (b.pinOrder ?? Number.MAX_SAFE_INTEGER)
 }
 
-/** The colours that mark where sessions work, none of them a status's. */
-export const PLACE_HUES = [
-  "bg-teal-500",
-  "bg-orange-500",
-  "bg-fuchsia-500",
-  "bg-lime-500",
-  "bg-indigo-500",
-  "bg-cyan-500",
-  "bg-pink-500",
-  "bg-stone-500",
-] as const
-const FNV_OFFSET = 0x811c9dc5
-const FNV_PRIME = 0x01000193
-
-/** Which of {@link PLACE_HUES} marks the checkout `root` on `node`: the
- * same one on every row and every load. */
-export function placeHue(node: string, root: string): number {
-  let hash = FNV_OFFSET
-  for (const char of `${node}\n${root}`) hash = Math.imul(hash ^ char.codePointAt(0)!, FNV_PRIME)
-  return (hash >>> 0) % PLACE_HUES.length
-}
-
 export const RECENT_GROUPS = ["Today", "Yesterday", "This week", "Older"] as const
 export type RecentGroup = (typeof RECENT_GROUPS)[number]
 const DAY_MS = 24 * 60 * 60 * 1000
