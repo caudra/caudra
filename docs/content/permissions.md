@@ -13,14 +13,15 @@ In a [remote workspace](/docs/remote-workspaces/#project-context-and-trust), loc
 
 Caudra resolves a tool call in this order:
 
-1. Plan-mode and executor restrictions reject prohibited operations.
-2. A matching deny blocks the call.
-3. A winning configured ask requires confirmation, using the shell specificity rules below.
-4. Stored and configured allows cover resources independently. Every unresolved resource needs coverage.
-5. Builtin command-family asks apply when no stored or configured allow covers the command.
-6. Builtin and trusted-plugin policy can allow known operations.
-7. Auto mode can skip an unmatched default prompt. YOLO mode can skip an ask or prompt. Neither overrides a deny rule.
-8. The effective default allows, denies, or prompts.
+1. [Plugin tool guards](#tool-guards) can deny the call. Their denial wins over every later step.
+2. Plan-mode and executor restrictions reject prohibited operations.
+3. A matching deny blocks the call.
+4. A winning configured ask requires confirmation, using the shell specificity rules below.
+5. Stored and configured allows cover resources independently. Every unresolved resource needs coverage.
+6. Builtin command-family asks apply when no stored or configured allow covers the command.
+7. Builtin and trusted-plugin policy can allow known operations.
+8. Auto mode can skip an unmatched default prompt. YOLO mode can skip an ask or prompt. Neither overrides a deny rule.
+9. The effective default allows, denies, or prompts.
 
 Allows can combine across resources. A shell chain can use separate grants for `git diff *` and `git status *`. Exact-input rules still apply only to their original complete input.
 
@@ -837,6 +838,12 @@ Plugin rules apply only while Lua plugins run, which needs `experimental.lua_plu
 Bundled plugins can declare trusted host policy for resources they own. Builtin allows apply only to implementations marked as bundled by the loader. User plugins do not inherit native or bundled trust. Global user plugins need a valid `plugin.toml` before they can register allow policy. Project plugins can register deny rules only. Remembered Lua decisions bind to the plugin name, tool name, entry source, required Lua modules, description, and schema. A reload during review cannot switch the approved handler generation.
 
 Lua plugin API capabilities remain separate. `plugin.toml` controls whether plugin code may call filesystem, network, process, and environment APIs. Tool-call permissions control whether the agent may invoke a registered tool.
+
+### Tool guards
+
+A plugin can hold every tool call to a guard function with [`caudra.api.register_tool_guard`](/docs/lua-api/#caudra-api-register_tool_guard). That includes session-local tools and every call a `code` snippet makes, MCP tools among them. The guard sees the tool, its input, the model, the agent's audience and mode, and the session.
+
+Guards run before permission rules, prompts, and the decision engine. A denial wins over every allow and over YOLO mode. Letting a call through changes nothing, so the usual rules still decide it. Guards fail closed: a guard that raises, returns something other than nil or a denial, or has not answered within 2 seconds denies the call.
 
 ## Auto mode
 

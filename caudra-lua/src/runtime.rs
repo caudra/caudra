@@ -18,7 +18,7 @@ use event_listener::Event;
 
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::permissions::{
-    PluginRuleStore, VerifiedLocalSourceLocator, canonical_json_sha256,
+    GuardCall, GuardDenial, PluginRuleStore, VerifiedLocalSourceLocator, canonical_json_sha256,
 };
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::hooks::TURN_END;
@@ -28,7 +28,7 @@ use caudra_agent::tools::{
     READ_ONLY_TOOL_RESTRICTED, RegistryError, Tool, ToolEffect, ToolFailure, ToolLive,
     ToolRegistry, ToolSource,
 };
-use caudra_agent::{AgentMode, BufferSnapshot, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use caudra_agent::{BufferSnapshot, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use include_dir::Dir;
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Value as LuaValue, ffi};
@@ -51,7 +51,7 @@ use crate::api::ui::HintStore;
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
-    CompletionRequest, LuaCommandReader, LuaCommandWriter, LuaCompletion, UiAction,
+    CompletionRequest, LuaCommandReader, LuaCommandWriter, LuaCompletion, PROMPT_HINT_ERR, UiAction,
 };
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
@@ -59,6 +59,7 @@ use crate::api::util::setup::ConfigStore;
 use crate::docs_render;
 use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
+use crate::tool_guard::{ToolGuards, run_tool_guards};
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
@@ -103,9 +104,6 @@ const RESTORE_SPAWN_ROUNDS: usize = 8;
 const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
 const HINT_CONTEXT_MODEL: &str = "model";
 const HINT_CONTEXT_MODE: &str = "mode";
-const MODE_BUILD: &str = "build";
-const MODE_PLAN: &str = "plan";
-const MODE_READ_ONLY: &str = "read_only";
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static SPAWNED_RUNTIMES: AtomicU64 = AtomicU64::new(0);
 /// Hard cap on one whole restore item. The watchdog interrupt only lands
@@ -244,6 +242,12 @@ pub enum Request {
         config: Box<AgentConfig>,
         context: SlotContext,
         reply: flume::Sender<ResolvedSlots>,
+    },
+    /// Runs every tool guard on `call` beside other work, so a guard on a
+    /// call a Lua tool makes never waits for that tool.
+    RunToolGuards {
+        call: Box<GuardCall>,
+        reply: flume::Sender<Result<(), GuardDenial>>,
     },
     Shutdown,
     RestoreToolAsync {
@@ -445,9 +449,10 @@ pub(crate) struct TaskCell {
     /// tool call, where [`working_dir`] falls back to the host's directory.
     pub(crate) session_dir: Option<PathBuf>,
     read_only: bool,
-    /// A prompt hint's content function, or a task it spawned. The UI may be
-    /// waiting for the hint, so UI calls fail instead of waiting on it.
-    prompt_hint: bool,
+    /// Why UI calls fail in this task instead of waiting on the UI: a prompt
+    /// hint the UI may be waiting for, or a tool guard on a call's hot path.
+    /// Tasks it spawns inherit it.
+    ui_refusal: Option<&'static str>,
 }
 
 impl TaskCell {
@@ -474,7 +479,7 @@ impl TaskCell {
             command_depth: 0,
             session_dir: None,
             read_only: false,
-            prompt_hint: false,
+            ui_refusal: None,
         }
     }
 
@@ -934,10 +939,18 @@ impl TaskScope {
         scope
     }
 
+    /// A scope for a task that ends at `deadline`, whose UI calls fail with
+    /// `refusal`.
+    pub(crate) fn without_ui(lua: &Lua, deadline: Instant, refusal: &'static str) -> Self {
+        let mut cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
+        cell.ui_refusal = Some(refusal);
+        Self::new(lua, cell)
+    }
+
     /// [`Self::detached`] for a prompt hint's content function.
     fn prompt_hint(lua: &Lua) -> Self {
         let scope = Self::detached(lua);
-        lock_cell(&scope.handle).prompt_hint = true;
+        lock_cell(&scope.handle).ui_refusal = Some(PROMPT_HINT_ERR);
         scope
     }
 
@@ -1007,7 +1020,7 @@ pub(crate) async fn run_command_scoped<F: Future>(
     run_scoped(lua, scope, fut).await
 }
 
-async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
+pub(crate) async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
     let handle = Arc::clone(scope.handle());
     let pump = async {
         let mut event_buf = Vec::new();
@@ -1131,9 +1144,10 @@ pub(crate) fn active_task_is_read_only(lua: &Lua) -> bool {
         .is_some_and(|handle| lock_cell(&handle).read_only)
 }
 
-pub(crate) fn active_task_in_prompt_hint(lua: &Lua) -> bool {
+/// Why UI calls fail in the running task, if they do.
+pub(crate) fn active_task_ui_refusal(lua: &Lua) -> Option<&'static str> {
     lua.app_data_ref::<TaskHandle>()
-        .is_some_and(|handle| lock_cell(&handle).prompt_hint)
+        .and_then(|handle| lock_cell(&handle).ui_refusal)
 }
 
 /// Slash-command hops that led to the running task; 0 outside a command
@@ -1226,14 +1240,9 @@ pub(crate) fn job_task_id(lua: &Lua) -> Option<u64> {
 
 /// The `ctx` table a prompt hint's content function receives.
 fn slot_context_table(lua: &Lua, context: &SlotContext) -> mlua::Result<Table> {
-    let mode = match context.mode {
-        AgentMode::Build => MODE_BUILD,
-        AgentMode::ReadOnly => MODE_READ_ONLY,
-        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => MODE_PLAN,
-    };
     let table = lua.create_table()?;
     table.set(HINT_CONTEXT_MODEL, context.model.as_str())?;
-    table.set(HINT_CONTEXT_MODE, mode)?;
+    table.set(HINT_CONTEXT_MODE, context.mode.name())?;
     Ok(table)
 }
 
@@ -1264,7 +1273,7 @@ pub(crate) fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Opti
 
 pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), mlua::Error> {
     let handle = lua.app_data_ref::<TaskHandle>();
-    let (cancel, live_ctx, command_depth, session_dir, prompt_hint) = match &handle {
+    let (cancel, live_ctx, command_depth, session_dir, ui_refusal) = match &handle {
         Some(h) => {
             let cell = lock_cell(h);
             (
@@ -1272,10 +1281,10 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
                 cell.live.clone(),
                 cell.command_depth,
                 cell.session_dir.clone(),
-                cell.prompt_hint,
+                cell.ui_refusal,
             )
         }
-        None => (CancelToken::none(), None, 0, None, false),
+        None => (CancelToken::none(), None, 0, None, None),
     };
 
     let mut task = PendingAsyncTask {
@@ -1286,7 +1295,7 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
         owner: None,
         command_depth,
         session_dir,
-        prompt_hint,
+        ui_refusal,
     };
 
     if let Some(h) = &handle {
@@ -1443,7 +1452,7 @@ pub(crate) struct PendingAsyncTask {
     pub owner: Option<Arc<BufsClaim>>,
     pub command_depth: u8,
     pub session_dir: Option<PathBuf>,
-    pub prompt_hint: bool,
+    pub ui_refusal: Option<&'static str>,
 }
 
 /// Shared ownership of a task's `bufs`: the scope holds one clone, each
@@ -1485,7 +1494,7 @@ impl SpawnQueue {
 /// its own, because a task parked in an await runs no Lua to interrupt and
 /// renews its grace at every yield. `or`, not `race`: a handler that
 /// finished in the same slice deserves to have its result reported.
-async fn until_abandoned(
+pub(crate) async fn until_abandoned(
     fut: impl Future<Output = Result<LuaValue, mlua::Error>>,
     handle: &TaskHandle,
 ) -> Result<LuaValue, mlua::Error> {
@@ -1554,7 +1563,7 @@ fn spawn_async_task(
         let mut cell = TaskCell::new(task.cancel.clone(), task.deadline, task.live_ctx.clone());
         cell.command_depth = task.command_depth;
         cell.session_dir = task.session_dir.clone();
-        cell.prompt_hint = task.prompt_hint;
+        cell.ui_refusal = task.ui_refusal;
         let scope = TaskScope::new(&lua, cell);
         let handle = Arc::clone(scope.handle());
         let result = scope
@@ -1695,6 +1704,9 @@ impl LuaRuntime {
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
+        let guards = ToolGuards::default();
+        plugin_rules.set_guard(Arc::new(guards.answered_by(tx.clone())));
+        lua.set_app_data(guards);
         if let Some(dir) = session_dir {
             lua.set_app_data(HostSessionDir(dir));
         }
@@ -1773,6 +1785,13 @@ impl LuaRuntime {
         }
         if let Some(mut store) = self.lua.app_data_mut::<SlotStore>() {
             store.clear_plugin(name);
+        }
+        if let Some(mut guards) = self.lua.app_data_mut::<ToolGuards>() {
+            for key in guards.clear_plugin(name) {
+                if let Err(e) = self.lua.remove_registry_value(key) {
+                    tracing::warn!(plugin = name, error = %e, "failed to drop tool guard key");
+                }
+            }
         }
         if let Some(keys) = self.plugins.borrow_mut().remove(name) {
             for (_, tk) in keys {
@@ -2735,7 +2754,7 @@ async fn dispatch_async(
     }
 }
 
-fn strip_traceback(err: &mlua::Error) -> String {
+pub(crate) fn strip_traceback(err: &mlua::Error) -> String {
     match err {
         mlua::Error::CallbackError { cause, .. } => {
             let mut inner = cause;
@@ -3311,6 +3330,13 @@ pub fn spawn(
                         } => {
                             let slots = rt.collect_prompt_slots(&config, &context).await;
                             let _ = reply.send(slots);
+                        }
+                        Request::RunToolGuards { call, reply } => {
+                            let lua = rt.lua.clone();
+                            ex.spawn(async move {
+                                let _ = reply.send(run_tool_guards(&lua, &call).await);
+                            })
+                            .detach();
                         }
                         Request::RestoreToolAsync { item, event_tx } => {
                             spawn_restore(&ex, &gate, &restores, &rt, *item, event_tx);
@@ -3911,7 +3937,7 @@ mod tests {
             owner: None,
             command_depth: 0,
             session_dir: None,
-            prompt_hint: false,
+            ui_refusal: None,
         }
     }
 
@@ -4500,7 +4526,7 @@ mod tests {
             owner: None,
             command_depth: 0,
             session_dir: None,
-            prompt_hint: false,
+            ui_refusal: None,
         };
 
         let ex = Rc::new(smol::LocalExecutor::new());

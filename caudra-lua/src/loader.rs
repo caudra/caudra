@@ -726,10 +726,10 @@ impl PromptSlotSource for EventHandle {
 mod tests {
     use super::*;
     use crate::api::tool::COMPLETE_ERR;
-    use crate::api::util::command::PROMPT_HINT_ERR;
     use crate::api::util::command::{LuaCommandInfo, LuaCommandWriter, LuaCompletion};
+    use crate::api::util::command::{PROMPT_HINT_ERR, TOOL_GUARD_ERR};
     use caudra_agent::AgentMode;
-    use caudra_agent::permissions::PermissionManager;
+    use caudra_agent::permissions::{GuardCall, PermissionManager};
     use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot};
     use caudra_agent::tools::ToolRegistry;
     use caudra_config::decisions::DecisionsConfigError;
@@ -1039,6 +1039,34 @@ mod tests {
         let hints = collect_guarded(&host, SlotContext::default(), run_async);
 
         assert_eq!(hints, [format!("{PROMPT_HINT_ERR}|{PROMPT_HINT_ERR}")]);
+    }
+
+    #[test]
+    fn ui_calls_in_a_tool_guard_fail_instead_of_waiting() {
+        let host = hint_host(
+            true,
+            r#"caudra.api.register_tool_guard(function()
+                local _, err = caudra.model.get()
+                return { decision = "deny", reason = err }
+            end)"#,
+        );
+        let guard = host
+            .plugin_rules()
+            .guard()
+            .expect("the host installs its guard");
+        let call = GuardCall {
+            tool: HINT_COMMAND.to_owned(),
+            input: serde_json::Value::Null,
+            model: HINT_MODEL.to_owned(),
+            audience: None,
+            mode: AgentMode::Build.name(),
+            session_id: None,
+            called_as: None,
+        };
+
+        let denial = smol::block_on(guard.check(call)).unwrap_err();
+
+        assert_eq!(denial.reason, TOOL_GUARD_ERR);
     }
 
     #[test]

@@ -330,6 +330,45 @@ caudra.api.register_permission_rule({
 
 ---
 
+### `caudra.api.register_tool_guard()` {#caudra-api-register_tool_guard}
+
+```lua
+caudra.api.register_tool_guard({guard})
+```
+
+Hold every tool call to `guard` before Caudra runs it. That covers native
+tools, Lua tools, session-local tools, and every call a `code` snippet
+makes, MCP tools included.
+
+Guards run before permission rules, prompts, and the decision engine. A
+denial wins over everything, allow rules and YOLO mode included, and the
+model reads `Denied by plugin <name>: <reason>` as the tool's result.
+Passing a call changes nothing: the usual permission rules still apply.
+
+A guard fails closed. A guard that raises, returns anything other than nil
+or a denial, or has not answered within 2 seconds denies the call. A guard
+runs on every call, so keep it quick. UI calls such as `caudra.model` and
+`caudra.ui` return `nil, "not available in a tool guard"` inside it, and
+the tool calls it makes are guarded too.
+
+Guards live as long as the plugin is loaded. A reload drops the old ones.
+
+**Parameters:**
+
+- `{guard}` (`function`) `function(call)` returning nil to let the call through, or `{ decision = "deny", reason = "..." }` to refuse it. `call.tool` is the tool's name, such as `"edit"`, or `"<module>:<call>"` for a call from `code`, such as `"mcp:github.create_issue"` or `"history:search"`. `call.input` is the call's input, `call.model` the session's model as `"provider/model"`, `call.audience` `"main"`, `"research_sub"`, or `"general_sub"`, `call.mode` `"build"`, `"plan"`, or `"read_only"`, `call.session_id` the session's id or nil, and `call.called_as` the call as a `code` snippet wrote it, or nil.
+
+**Example:**
+
+```lua
+caudra.api.register_tool_guard(function(call)
+  if call.tool:match("^mcp:private%.") and not call.model:match("opus") then
+    return { decision = "deny", reason = "the private server is for opus only" }
+  end
+end)
+```
+
+---
+
 ### `caudra.api.register_command()` {#caudra-api-register_command}
 
 ```lua

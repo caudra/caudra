@@ -10,10 +10,11 @@ use strum::{EnumString, VariantNames};
 
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
-use crate::runtime::active_task_in_prompt_hint;
+use crate::runtime::active_task_ui_refusal;
 
 pub(crate) const NO_UI_ERR: &str = "no interactive UI attached";
 pub(crate) const PROMPT_HINT_ERR: &str = "not available in a prompt hint";
+pub(crate) const TOOL_GUARD_ERR: &str = "not available in a tool guard";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
 
 #[derive(Clone, Default)]
@@ -585,14 +586,15 @@ pub enum UiAction {
 
 /// Hand an action to the UI event loop. A full or closed channel means the
 /// same thing as a missing sender: nobody is there to run it. A prompt hint
-/// never reaches the UI, which may be waiting for the hint to finish.
+/// never reaches the UI, which may be waiting for the hint to finish, and
+/// neither does a tool guard, which holds up the call it judges.
 pub(crate) fn ui_send(
     lua: &Lua,
     tx: Option<&flume::Sender<UiAction>>,
     action: UiAction,
 ) -> Result<(), &'static str> {
-    if active_task_in_prompt_hint(lua) {
-        return Err(PROMPT_HINT_ERR);
+    if let Some(refusal) = active_task_ui_refusal(lua) {
+        return Err(refusal);
     }
     tx.ok_or(NO_UI_ERR)?.try_send(action).map_err(|_| NO_UI_ERR)
 }

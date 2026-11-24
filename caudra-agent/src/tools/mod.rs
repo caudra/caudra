@@ -1232,6 +1232,24 @@ pub mod test_support {
         )
     }
 
+    /// A manager that holds every call to `guard`, then applies `default`.
+    #[cfg(test)]
+    pub(crate) fn guarded_permissions(
+        guard: Arc<dyn crate::permissions::ToolGuard>,
+        default: caudra_config::DefaultEffect,
+    ) -> Arc<PermissionManager> {
+        let plugins = Arc::new(crate::permissions::PluginRuleStore::default());
+        plugins.set_guard(guard);
+        Arc::new(PermissionManager::new_nonpersistent(
+            caudra_config::PermissionsConfig {
+                default,
+                ..Default::default()
+            },
+            std::path::PathBuf::from(TEST_ROOT),
+            plugins,
+        ))
+    }
+
     /// A context with a user to ask: its permission prompts go out on `event_tx`, for a test to
     /// answer through `permissions`.
     pub fn stub_ctx_asking(
