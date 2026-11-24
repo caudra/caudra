@@ -1191,6 +1191,7 @@ pub(crate) mod tests {
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+    use crate::hub_name::HUB_PATH;
     use crate::instance::SERVE_DIRECTORY;
     use crate::integrations::{
         APPROVE_WORKFLOWS_PATH, AUTO_MERGE_PATH, BRANCH_PATH, CHANGE_LABELS_PATH,
@@ -1259,7 +1260,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 81] = [
+    const HUB_ROUTES: [(Method, &str); 82] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1284,6 +1285,7 @@ pub(crate) mod tests {
         (Method::DELETE, CONNECT_PATH),
         (Method::POST, CONNECT_DISABLE_PATH),
         (Method::GET, INFO_PATH),
+        (Method::PATCH, HUB_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
         (Method::GET, DOCS_SEARCH_PATH),

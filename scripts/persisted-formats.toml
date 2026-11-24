@@ -30,6 +30,13 @@ const = "NODES_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "serve-hub-name"
+path = "caudra-serve/src/hub_name.rs"
+const = "HUB_NAME_VERSION"
+# v1 keeps the name the hub goes by on every signed-in device.
+kind = "record"
+
+[[tracked]]
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"

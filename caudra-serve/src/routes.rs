@@ -52,6 +52,7 @@ use crate::device_sessions::{self, DeviceSessions};
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
+use crate::hub_name::{self, HubName};
 use crate::inbox;
 use crate::integrations;
 use crate::interfaces::PairInterface;
@@ -153,6 +154,7 @@ const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
 
 #[derive(Clone, Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerInfo {
     pub version: String,
     pub pid: u32,
@@ -164,9 +166,12 @@ pub(crate) struct ServerInfo {
     /// rebuild of its sources, where the version may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_ui: Option<&'static str>,
-    /// The machine's host name, which the app names a server it pairs with.
+    /// The machine's host name, which apps before `name` call the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The name the hub goes by, chosen or its host name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -212,7 +217,7 @@ pub(crate) struct AppState {
     pub host: Arc<dyn crate::AcpConnector>,
     pub mail: Option<Arc<MailIngress>>,
     pub auth: Arc<Auth>,
-    pub info: ServerInfo,
+    pub hub_name: HubName,
     pub docs: DocsLibrary,
     pub integrations: Arc<Hub>,
     pub stop: CancellationToken,
@@ -266,6 +271,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(device_sessions::routes())
         .merge(notification_policy::routes())
         .merge(addresses::routes())
+        .merge(hub_name::routes())
         .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
@@ -654,7 +660,7 @@ fn hardened(sandbox: Option<&'static str>, mut response: Response) -> Response {
 }
 
 async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
-    Json(state.info.clone())
+    Json(state.hub_name.info())
 }
 
 /// The one route without a credential: it trades a login code for a device

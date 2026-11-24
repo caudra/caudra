@@ -25,6 +25,7 @@ mod events;
 mod grouped;
 mod holder;
 mod http3;
+mod hub_name;
 mod inbox;
 mod instance;
 mod integrations;
@@ -90,6 +91,7 @@ use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
+use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
 use http::StatusCode;
@@ -130,6 +132,7 @@ use device_sessions::DeviceSessions;
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
+use hub_name::HubName;
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
@@ -424,6 +427,8 @@ pub enum ServeError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("the hub's name: {0}")]
+    HubName(#[from] PrivateFileError),
 }
 
 /// Whether sessions may still run once a server stopped as `stopped` says.
@@ -674,7 +679,9 @@ impl Server {
             ephemeral: state_dir.is_ephemeral(),
             web_ui: web_ui_build(),
             host: link::machine_name(),
+            name: None,
         };
+        let hub_name = HubName::open(&state_dir.persistent_path().join(SERVE_DIRECTORY), info)?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -704,7 +711,7 @@ impl Server {
                 Arc::clone(&acp),
                 state_dir.clone(),
                 links.as_ref().ok().cloned(),
-                &info,
+                hub_name.subscribe(),
                 Arc::clone(&projects),
                 auth.devices().changes(),
                 stop.clone(),
@@ -784,7 +791,7 @@ impl Server {
             host: Arc::clone(&acp),
             mail,
             auth: Arc::clone(&auth),
-            info,
+            hub_name,
             docs,
             integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
