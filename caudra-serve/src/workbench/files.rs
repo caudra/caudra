@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,6 +41,8 @@ const SANDBOX: &str = "sandbox; default-src 'none'";
 pub(super) const WEAK_PREFIX: &str = "W/";
 const ANY_TAG: &str = "*";
 const TAG_SEPARATOR: char = ',';
+/// Names the notes the web workbench keeps beside a file: `photo.png.caudra.json`.
+const SIDECAR_SUFFIX: &str = ".caudra.json";
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
@@ -478,9 +481,28 @@ pub(super) async fn rename(
 ) -> Result<StatusCode, ApiError> {
     run(state, id, Access::Write, move |root, _| {
         root.rename(&request.from, &request.to)?;
+        follow_sidecar(
+            root.rename(&sidecar(&request.from), &sidecar(&request.to)),
+            &request.from,
+        );
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// The file beside `path` where the web workbench keeps its notes on it.
+fn sidecar(path: &str) -> String {
+    format!("{path}{SIDECAR_SUFFIX}")
+}
+
+/// Logs a sidecar that could not follow its file. The file itself already
+/// moved or went, so the request still succeeds.
+fn follow_sidecar(result: Result<(), confined::Error>, path: &str) {
+    match result {
+        Ok(()) => {}
+        Err(confined::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(path, %error, "the notes beside a file did not follow it"),
+    }
 }
 
 pub(super) async fn delete(
@@ -494,6 +516,7 @@ pub(super) async fn delete(
         }
         root.entry_path(&request.path, request.include_ignored)?;
         root.delete(&request.path)?;
+        follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
