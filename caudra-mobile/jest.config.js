@@ -30,13 +30,12 @@ const TRANSFORMED = [
   "comark",
 ]
 const SCRIPTS = "\\.[jt]sx?$"
+/** Tests of the components in `src/dom/`, which run in the WebView. */
+const DOM_TESTS = "<rootDir>/src/dom/"
 const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]
 
-module.exports = {
-  preset: "jest-expo",
-  resolver: "react-native-reanimated/jest/resolver",
-  setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
-  testMatch: ["<rootDir>/src/**/*.test.tsx"],
+/** What both projects share: Babel as jest-expo sets it up, and Metro's aliases. */
+const shared = {
   modulePaths: [appModules],
   transform: { "\\.(?:mjs|[jt]sx?)$": [babelJest, { ...babelOptions, plugins: [path.join(__dirname, "jest.dynamic-import.js")] }] },
   transformIgnorePatterns: [
@@ -56,4 +55,25 @@ module.exports = {
       ])
     ),
   },
+}
+
+module.exports = {
+  projects: [
+    {
+      ...shared,
+      displayName: "native",
+      preset: "jest-expo",
+      resolver: "react-native-reanimated/jest/resolver",
+      setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
+      testMatch: ["<rootDir>/src/**/*.test.tsx"],
+      testPathIgnorePatterns: [DOM_TESTS],
+    },
+    // The WebView's components run in a browser, so their tests run in jsdom, without React Native's setup.
+    {
+      ...shared,
+      displayName: "dom",
+      testEnvironment: require.resolve("jest-environment-jsdom", { paths: [require.resolve("jest-expo")] }),
+      testMatch: [`${DOM_TESTS}**/*.test.tsx`],
+    },
+  ],
 }

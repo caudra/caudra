@@ -18,6 +18,7 @@ import { renderService } from "#web/terminal/measure"
 import type { TerminalNotification } from "#web/terminal/osc"
 import { openTerminalSession, type SelectionEnd, type TerminalSession } from "#web/terminal/session"
 import type { Point } from "#web/terminal/touch"
+import { pointerless, SelectionBar, type SelectionAction } from "~/dom/selection-bar"
 import { composedSteps } from "~/terminal/compose"
 import { startKeyGesture, type KeyGesture, type KeyHold, type Schedule } from "~/terminal/key-gesture"
 import { marksOf } from "~/terminal/output-batch"
@@ -46,8 +47,6 @@ const ENTER_KEY = "Enter"
 const SEND_HINT = "send"
 const SELECTION = "Selection"
 const OPEN_FILE = "Open file"
-const SELECTION_BAR_CLASS = "pointer-events-auto absolute left-1/2 flex -translate-x-1/2 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md"
-const SELECTION_ACTION_CLASS = "flex min-h-11 items-center px-3 text-sm whitespace-nowrap active:bg-accent"
 const HANDLE_CLASS = "pointer-events-auto absolute size-11 touch-none"
 const HANDLE_DROP_CLASS = "absolute top-0 size-5 rounded-full bg-primary"
 /** A handle's touch target, which hangs below the selection's end, as wide and tall as its class's `size-11`. */
@@ -428,12 +427,11 @@ export default function TerminalDom({
     if (handleDrag.current?.pointer === event.pointerId) handleDrag.current = null
   }
   const clearSelection = () => terminal.current?.xterm.clearSelection()
-  const selectionActions = [
+  const selectionActions: SelectionAction[] = [
     {
       label: COPY,
-      act: () => {
-        const text = terminal.current?.xterm.getSelection()
-        if (text) void callbacks.current.onClipboard?.(text, "selection")
+      act: (selected) => {
+        if (selected) void callbacks.current.onClipboard?.(selected, "selection")
         clearSelection()
       },
     },
@@ -483,22 +481,12 @@ export default function TerminalDom({
                   <span className={`${HANDLE_DROP_CLASS} ${end === "start" ? "right-0 rounded-tr-none" : "left-0 rounded-tl-none"}`} />
                 </div>
               ))}
-              <div className={SELECTION_BAR_CLASS} style={{ top: selectionMarks.barTop }}>
-                {selectionActions.map(({ label, act }) => (
-                  <button
-                    key={label}
-                    type="button"
-                    className={SELECTION_ACTION_CLASS}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => {
-                      void callbacks.current.onHaptic()
-                      act()
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <SelectionBar
+                top={selectionMarks.barTop}
+                actions={selectionActions}
+                selected={() => terminal.current?.xterm.getSelection() ?? ""}
+                onAct={() => void callbacks.current.onHaptic()}
+              />
             </>
           )}
         </div>
@@ -566,9 +554,8 @@ export default function TerminalDom({
                       onPointerUp={(event) => keyUp(event, true)}
                       onPointerCancel={(event) => keyUp(event, false)}
                       onLostPointerCapture={(event) => keyUp(event, false)}
-                      // A screen reader's activation clicks with no pointer. A finger's click follows its gesture.
                       onClick={(event) => {
-                        if (!(event.nativeEvent as { pointerType?: string }).pointerType) send(entry.press)
+                        if (pointerless(event)) send(entry.press)
                       }}
                     >
                       <span className="relative">
