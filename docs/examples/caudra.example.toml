@@ -7,7 +7,7 @@
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [automations], [agent.shell_env], [images], [web],
-# [websearch], [browser], [link], and the ones marked global-only.
+# [websearch], [browser], [link], [memory], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -1456,6 +1456,37 @@ version = 8
 # self-hosted ntfy. Loopback and link-local addresses stay refused.
 # Type: bool.
 # allow_private_endpoints = false
+
+[memory]
+# Global memory: where its collections live, and whether the decision engine
+# may read them. Only the global caudra.toml may hold this table.
+
+# A folder that holds the global memory collections instead, such as one a file
+# sync tool keeps in step between machines. Each collection is a
+# `<collection>/memories/` folder in it. While the folder is missing, global
+# notes stay out of the view and recall, and nothing is deleted.
+# Type: string. Default: `global/` in the state directory.
+# global_dir = <string>
+
+# Lets the decision engine read global notes: recall, search ranking and
+# duplicate advice then cover the collections a project sees, and
+# `memory_scope` may judge them. When off, the engine reads only project notes.
+# Type: bool.
+# global_decisions = false
+
+# [[memory.collections]]
+# One rule per element. A project sees every collection whose rule matches its
+# root, in file order, and writes to the first; a project no rule matches sees
+# `default`.
+
+# The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes.
+# Type: string. Required.
+# name = "work"
+
+# Globs over project roots that see this collection, such as `~/work/**`. A
+# linked worktree matches as its main checkout. `**` matches every project.
+# Type: string[]. Required.
+# projects = ["~/work/**"]
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

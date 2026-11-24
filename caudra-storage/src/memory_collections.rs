@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use serde::Serialize;
 use thiserror::Error;
 
 pub const GLOBAL_DIR: &str = "global";
@@ -28,7 +29,8 @@ pub enum CollectionError {
 
 /// One collection's name: lowercase ASCII letters, digits and `-`, so never
 /// hidden, never `..`, and never more than one path segment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
 pub struct Collection(String);
 
 impl Collection {
@@ -68,7 +70,9 @@ impl Collection {
 
     /// The collection a journal scope names, or `None` for a project's.
     pub fn from_scope(scope: &str) -> Option<Self> {
-        let name = scope.strip_prefix(GLOBAL_DIR)?.strip_prefix(SCOPE_SEPARATOR)?;
+        let name = scope
+            .strip_prefix(GLOBAL_DIR)?
+            .strip_prefix(SCOPE_SEPARATOR)?;
         Self::new(name).ok()
     }
 }
@@ -111,7 +115,10 @@ mod tests {
                 Component::Normal(name.as_ref())
             ]
         );
-        assert_eq!(Collection::from_scope(&collection.scope()), Some(collection));
+        assert_eq!(
+            Collection::from_scope(&collection.scope()),
+            Some(collection)
+        );
     }
 
     #[test_case("", CollectionError::Empty ; "empty")]

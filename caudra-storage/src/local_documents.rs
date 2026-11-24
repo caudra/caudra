@@ -815,7 +815,8 @@ mod tests {
     use test_case::test_case;
 
     const PROJECT: &str = "remote-project";
-    const COLLIDES_WITH_GLOBAL: &str = "a project's notes must never share a global collection's scope";
+    const COLLIDES_WITH_GLOBAL: &str =
+        "a project's notes must never share a global collection's scope";
     const OTHER_PROJECT: &str = "other-project";
     const SESSION: &str = "session-a";
     const OTHER_SESSION: &str = "session-b";
@@ -1484,8 +1485,7 @@ mod tests {
 
         assert_eq!(Path::new(&scope), expected);
         assert!(
-            Path::new(&scope).starts_with(PROJECTS_DIR)
-                && Collection::from_scope(&scope).is_none(),
+            Path::new(&scope).starts_with(PROJECTS_DIR) && Collection::from_scope(&scope).is_none(),
             "{COLLIDES_WITH_GLOBAL}"
         );
         assert!(

@@ -998,6 +998,31 @@ relay = "https://relay.example.net"
 allow_private_endpoints = true
 ```
 
+### `[memory]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `global_dir` | string | `global/` in the state directory | A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted |
+| `global_decisions` | bool | `false` | Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` may judge them. When off, the engine reads only project notes |
+
+### `[[memory.collections]]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | string | required | The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes |
+| `projects` | string[] | required | Globs over project roots that see this collection, such as `~/work/**`. A linked worktree matches as its main checkout. `**` matches every project |
+
+[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule maps to can read. A project sees each collection whose rule matches its root, in file order, and writes to the first. A project no rule matches sees `default`. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read another project's collection or move its notes into one.
+
+```toml
+[memory]
+global_dir = "~/Sync/caudra-memory"
+
+[[memory.collections]]
+name = "work"
+projects = ["~/work/**"]
+```
+
 ## Plugins
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.
