@@ -762,6 +762,7 @@ mod tests {
                 filter: &crate::tools::ToolFilter::All,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             }),
             "input_schema": TaskTool.schema(),
         }]);

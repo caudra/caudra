@@ -1,12 +1,19 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
 use crate::checkout::{self, TrustSource};
-use crate::state::{self, StateKey, StateStore, project_scope};
+use crate::state::{self, SCOPE_GLOBAL, StateKey, StateStore, project_scope};
 use crate::{StateClass, StateDir, StorageError};
 
 const TRUST: StateKey = StateKey {
     name: "permission.config_trust",
+    class: StateClass::Persistent,
+};
+/// Each approved `read_only` vouch, by the tool it names, and the digest of
+/// what was reviewed: the tool and, for MCP, the server definition.
+const READ_ONLY_VOUCHES: StateKey = StateKey {
+    name: "permission.read_only_vouches",
     class: StateClass::Persistent,
 };
 const SHA256_HEX_LEN: usize = 64;
@@ -100,6 +107,42 @@ pub fn revoke_remote_asset_trust(
     asset: &caudra_workspace::ProjectAssetTrustKey,
 ) -> Result<(), StorageError> {
     state::delete(state_dir, &state::remote_asset_scope(asset), TRUST)?;
+    Ok(())
+}
+
+/// Every approved vouch: the tool it names, and the digest it was approved for.
+pub fn read_only_vouches(state_dir: &StateDir) -> Result<BTreeMap<String, String>, StorageError> {
+    Ok(state::get(state_dir, SCOPE_GLOBAL, READ_ONLY_VOUCHES)?.unwrap_or_default())
+}
+
+/// Approves the vouch for `tool` as `digest`, replacing an earlier approval
+/// of a definition that has since changed.
+pub fn approve_read_only_vouch(
+    state_dir: &StateDir,
+    tool: &str,
+    digest: &str,
+) -> Result<(), StorageError> {
+    validate_digest(digest)?;
+    state::update(
+        state_dir,
+        SCOPE_GLOBAL,
+        READ_ONLY_VOUCHES,
+        |vouches: &mut BTreeMap<String, String>| {
+            vouches.insert(tool.to_owned(), digest.to_owned());
+        },
+    )?;
+    Ok(())
+}
+
+pub fn revoke_read_only_vouch(state_dir: &StateDir, tool: &str) -> Result<(), StorageError> {
+    state::update(
+        state_dir,
+        SCOPE_GLOBAL,
+        READ_ONLY_VOUCHES,
+        |vouches: &mut BTreeMap<String, String>| {
+            vouches.remove(tool);
+        },
+    )?;
     Ok(())
 }
 
@@ -267,6 +310,25 @@ mod tests {
             state::get::<String>(&state_dir, &scope, TRUST).unwrap(),
             Some("invalid".into())
         );
+    }
+
+    #[test]
+    fn a_read_only_vouch_is_approved_replaced_and_revoked_by_tool() {
+        const TOOL: &str = "context7.*";
+        const OTHER_TOOL: &str = "probe_tool";
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::from_path(temp.path().join("state"));
+
+        approve_read_only_vouch(&state_dir, TOOL, DIGEST).unwrap();
+        approve_read_only_vouch(&state_dir, OTHER_TOOL, DIGEST).unwrap();
+        approve_read_only_vouch(&state_dir, TOOL, OTHER_DIGEST).unwrap();
+        revoke_read_only_vouch(&state_dir, OTHER_TOOL).unwrap();
+
+        assert_eq!(
+            read_only_vouches(&state_dir).unwrap(),
+            BTreeMap::from([(TOOL.to_owned(), OTHER_DIGEST.to_owned())])
+        );
+        assert!(approve_read_only_vouch(&state_dir, TOOL, "").is_err());
     }
 
     #[test]

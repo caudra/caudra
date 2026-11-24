@@ -14,7 +14,7 @@ use caudra_agent::permissions::editor::{
 use caudra_agent::permissions::{
     ActivePolicyRule, PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager,
     PermissionProjectFilter, PermissionResourceAccess, PermissionResourceKind,
-    PermissionRuleRecord, VerifiedLocalSourceLocator,
+    PermissionRuleRecord, ReadOnlyVouch, VerifiedLocalSourceLocator,
 };
 use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
 use caudra_agent::session::persist::{PermissionMutationWriter, SessionWriter};
@@ -285,6 +285,7 @@ struct PermissionInventory {
     policy: Vec<ActivePolicyRule>,
     needs_trust: bool,
     trusted: bool,
+    read_only_vouches: Vec<ReadOnlyVouch>,
 }
 
 impl PermissionInventory {
@@ -297,6 +298,7 @@ impl PermissionInventory {
             policy: manager.active_policy(),
             needs_trust: manager.needs_project_permission_config_trust(),
             trusted: manager.project_permission_config_trusted(),
+            read_only_vouches: manager.read_only_vouches(),
         })
     }
 }
@@ -1381,6 +1383,7 @@ impl App {
                     &inventory.policy,
                     inventory.needs_trust,
                     inventory.trusted,
+                    &inventory.read_only_vouches,
                 );
                 self.refresh_permission_suggestions();
                 if self.permission_ui.show_discovery {

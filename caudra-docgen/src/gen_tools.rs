@@ -408,6 +408,7 @@ pub fn generate() -> String {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
             workflows_available: false,
+            permissions: None,
         },
         false,
         &ProfileToolPolicy::default(),

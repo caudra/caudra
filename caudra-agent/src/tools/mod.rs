@@ -83,6 +83,9 @@ pub struct DescriptionContext<'a> {
     pub audience: ToolAudience,
     /// Whether the session runs a workflow runtime the `workflow` tool can reach.
     pub workflows_available: bool,
+    /// Whose approved `read_only` vouches admit a plugin tool to a read-only
+    /// agent, or `None` to admit none.
+    pub permissions: Option<&'a PermissionManager>,
 }
 
 impl DescriptionContext<'_> {
@@ -427,6 +430,9 @@ pub fn is_container_tool(name: &str) -> bool {
 pub const CHILD_GATED_TOOL_NAMES: &[&str] = &[BATCH_TOOL_NAME, CODE_TOOL_NAME];
 
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
+/// Why plan mode refused a plugin or MCP tool that registered no read-only
+/// effect Caudra can trust, and how the user can vouch for it.
+pub const PLAN_UNVOUCHED_RESTRICTED: &str = "write restricted to plan file in plan mode. To vouch that this tool changes nothing, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 pub const READ_ONLY_TOOL_RESTRICTED: &str = "tool is not available in strict read-only mode";
 /// Appended when the tool is listed but this one call is refused, so the model
 /// narrows the call instead of concluding the tool is gone. The prefix above

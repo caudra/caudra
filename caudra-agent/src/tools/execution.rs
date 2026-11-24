@@ -162,6 +162,7 @@ mod tests {
                 filter: &ToolFilter::All,
                 audience,
                 workflows_available: false,
+                permissions: None,
             },
             examples,
         )

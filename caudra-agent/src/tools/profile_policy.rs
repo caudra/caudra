@@ -53,7 +53,11 @@ pub fn registered_decision(
         return disabled(PLAN_REQUIRED);
     }
     if !entry.tool.audience().contains(ctx.audience)
-        || (ctx.policy().is_read_only() && !entry.is_visible_in_read_only())
+        || (ctx.policy().is_read_only()
+            && !entry.is_visible_in_read_only()
+            && !ctx
+                .permissions
+                .is_some_and(|permissions| entry.vouched_read_only(permissions)))
     {
         return disabled(MODE_DISABLED);
     }
@@ -167,6 +171,7 @@ pub fn configure_definitions(definitions: &mut ToolDefinitions, ctx: &ToolContex
                     filter: &filter,
                     audience: ctx.audience,
                     workflows_available: ctx.workflow.is_some(),
+                    permissions: Some(&ctx.permissions),
                 },
                 &ctx.profile_tool_policy,
                 session_plan,
@@ -213,6 +218,7 @@ pub fn tool_available(registry: &ToolRegistry, ctx: &ToolContext, name: &str) ->
                 filter: &filter,
                 audience: ctx.audience,
                 workflows_available: ctx.workflow.is_some(),
+                permissions: Some(&ctx.permissions),
             },
             &ctx.profile_tool_policy,
             ctx.has_session_plan(),
@@ -310,6 +316,7 @@ mod tests {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             false,
             &profile(policy),
@@ -520,6 +527,7 @@ mod tests {
                     filter: &ctx.tool_filter,
                     audience: ToolAudience::RESEARCH_SUB,
                     workflows_available: false,
+                    permissions: None,
                 },
                 false,
                 &ctx.profile_tool_policy,

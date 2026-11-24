@@ -6965,6 +6965,7 @@ mod tests {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
             workflows_available: false,
+            permissions: None,
         };
         for spec in crate::canonical_remote_specs() {
             let Some(kind) = ToolKind::from_name(spec.name) else {

@@ -19,7 +19,7 @@
 #
 # Full reference: https://caudra.ai/docs/permissions/#toml-policy
 
-version = 2
+version = 3
 
 # What a call that no rule matches does: `allow`, `deny`, or `prompt`. `allow`
 # acts as `prompt` and waits in /permissions for review, and a project cannot
@@ -54,6 +54,13 @@ version = 2
 # Type: string. Default: unset.
 # default = <string>
 
+# Vouches that this plugin tool changes nothing, so it runs in plan mode and
+# read-only agents. Only your global file counts, and it applies once you
+# approve it in /permissions. Ask and deny rules still apply. It has no effect
+# on Caudra's own tools.
+# Type: bool.
+# read_only = false
+
 # [mcp.github]
 # Each [mcp.SERVER] table holds the rules for the tools of one MCP server, such
 # as [mcp.github] here. Name each tool as the server does, without the
@@ -77,3 +84,10 @@ version = 2
 # `deny`, or `prompt`. Unset follows the top-level `default`.
 # Type: string. Default: unset.
 # default = <string>
+
+# Tools you vouch change nothing, in the same forms as `allow`, so they run in
+# plan mode and read-only agents. Only your global file counts, and only for
+# the server defined in your global mcp.toml. It applies once you approve it in
+# /permissions, and ask and deny rules still apply.
+# Type: bool | string | string[]. Default: unset.
+# read_only = <bool | string | string[]>

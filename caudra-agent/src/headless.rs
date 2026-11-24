@@ -1947,6 +1947,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             profile: &profile_tool_policy,
             workflows_available: false,
             background_available: false,
+            permissions: None,
         };
         tool_names(
             &surface

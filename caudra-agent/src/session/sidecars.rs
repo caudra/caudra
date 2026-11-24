@@ -728,6 +728,7 @@ impl ToolsPreviewSource {
             profile: &self.profile,
             workflows_available: self.workflows_available,
             background_available: self.background_available,
+            permissions: None,
         }
         .definitions(model, vars, mode, session_plan, bindings)
     }

@@ -294,6 +294,10 @@ use session_state::SessionState;
 const CANCEL_MSG: &str = "Cancelled.";
 const REMOTE_QUESTION_ANSWER: &str = "Question answered";
 const REMOTE_PERMISSION_ANSWER: &str = "Permission answered";
+const VOUCH_APPROVED: &str = "Read-only tool approved";
+const VOUCH_APPROVE_FAILED: &str = "Failed to approve the read-only tool";
+const VOUCH_REVOKED: &str = "Read-only approval revoked";
+const VOUCH_REVOKE_FAILED: &str = "Failed to revoke the read-only approval";
 /// Columns a diagram travels per pan keystroke or wheel notch.
 const PAN_STEP: i32 = 4;
 /// Bypasses the per-run staleness filter because re-bake replies
@@ -3904,6 +3908,19 @@ impl App {
         }
     }
 
+    fn finish_read_only_vouch_action(
+        &mut self,
+        result: Result<(), PermissionPolicyError>,
+        done: &str,
+        failed: &str,
+    ) {
+        self.request_permission_inventory();
+        self.flash(match result {
+            Ok(()) => done.to_owned(),
+            Err(error) => format!("{failed}: {error}"),
+        });
+    }
+
     fn open_permissions_picker(&mut self) -> Result<(), PermissionPolicyError> {
         self.request_permission_inventory();
         Ok(())
@@ -4029,6 +4046,14 @@ impl App {
                         ));
                     }
                 }
+            }
+            PermissionsPickerAction::ApproveReadOnlyVouch(vouch) => {
+                let result = self.permissions.approve_read_only_vouch(&vouch);
+                self.finish_read_only_vouch_action(result, VOUCH_APPROVED, VOUCH_APPROVE_FAILED);
+            }
+            PermissionsPickerAction::RevokeReadOnlyVouch(tool) => {
+                let result = self.permissions.revoke_read_only_vouch(&tool);
+                self.finish_read_only_vouch_action(result, VOUCH_REVOKED, VOUCH_REVOKE_FAILED);
             }
             PermissionsPickerAction::Revoke(id) => {
                 self.request_permission_revoke(id);

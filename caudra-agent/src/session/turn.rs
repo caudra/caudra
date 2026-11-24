@@ -275,6 +275,8 @@ pub struct ToolSurface<'a> {
     pub profile: &'a ProfileToolPolicy,
     pub workflows_available: bool,
     pub background_available: bool,
+    /// Whose approved `read_only` vouches admit a plugin tool in read-only mode.
+    pub permissions: Option<&'a PermissionManager>,
 }
 
 impl ToolSurface<'_> {
@@ -297,6 +299,7 @@ impl ToolSurface<'_> {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 workflows_available: self.workflows_available,
+                permissions: self.permissions,
             },
             model.supports_tool_examples(),
             self.profile,
@@ -577,6 +580,7 @@ impl TurnAssembler {
             profile,
             workflows_available: self.workflows_available,
             background_available: self.base.background.is_some(),
+            permissions: Some(&self.base.permissions),
         }
     }
 

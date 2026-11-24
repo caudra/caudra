@@ -245,6 +245,7 @@ pub fn static_description(tool: &dyn Tool) -> String {
         filter: &filter,
         audience: ToolAudience::MAIN,
         workflows_available: false,
+        permissions: None,
     })
     .into_owned()
 }
@@ -355,6 +356,7 @@ pub(crate) mod tests {
                         filter: &ToolFilter::All,
                         audience: ToolAudience::MAIN,
                         workflows_available: true,
+                        permissions: None,
                     },
                     false,
                     &ProfileToolPolicy {

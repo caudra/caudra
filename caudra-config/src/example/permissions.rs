@@ -55,11 +55,12 @@ mod tests {
 
     /// A value each rule key takes, in both kinds of table, since none has a
     /// default to render.
-    const RULE_SAMPLES: [(&str, &str); 4] = [
+    const RULE_SAMPLES: [(&str, &str); 5] = [
         ("allow", "true"),
         ("ask", "false"),
         ("deny", "[\"delete\"]"),
         ("default", "\"deny\""),
+        ("read_only", "true"),
     ];
 
     fn policy(render: Render) -> String {

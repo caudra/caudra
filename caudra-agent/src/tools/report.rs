@@ -218,6 +218,7 @@ mod tests {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
                     workflows_available: false,
+                    permissions: None,
                 },
                 false,
             );
@@ -272,6 +273,7 @@ mod tests {
                 filter: &filter,
                 audience,
                 workflows_available: false,
+                permissions: None,
             },
             mode.is_planning() || bound,
         );

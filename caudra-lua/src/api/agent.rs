@@ -226,6 +226,7 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
         filter: &filter,
         audience,
         workflows_available: false,
+        permissions: None,
     };
     // MCP servers reach the model through the `code` tool and its reminder,
     // never as definitions of their own.

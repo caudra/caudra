@@ -90,6 +90,8 @@ use diagnostics::{
     PROMPT_REASON_PROTECTED, PROMPT_REASON_UNCOVERED,
 };
 mod paths;
+mod read_only_vouch;
+pub use read_only_vouch::ReadOnlyVouch;
 mod read_roots;
 pub use read_roots::ReadRoots;
 pub mod rebind;

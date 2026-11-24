@@ -2033,7 +2033,10 @@ impl<'h> Agent<'h> {
     /// What the `# MCP servers` reminder lists: the agent's MCP view, narrowed only by what holds
     /// for its whole life, so switching between plan and build never restates it.
     fn catalog_mcp(&self) -> Option<McpSession> {
-        let mcp = self.mcp.clone()?;
+        let mcp = self
+            .mcp
+            .clone()?
+            .with_read_only_vouches(Arc::clone(&self.permissions));
         Some(
             if self.tool_filter.is_read_only() || self.audience == ToolAudience::RESEARCH_SUB {
                 mcp.narrowed(&ToolFilter::ReadOnly(Box::new(ToolFilter::All)))
@@ -4910,13 +4913,14 @@ impl<'h> Agent<'h> {
             loaded_instructions: self.loaded_instructions.clone(),
             cancel: self.cancel.clone(),
             mcp: self.mcp.clone().map(|mcp| {
-                mcp.narrowed(&if self.tool_filter.is_read_only()
-                    || self.audience == ToolAudience::RESEARCH_SUB
-                {
-                    ToolFilter::ReadOnly(Box::new(ToolFilter::All))
-                } else {
-                    ToolFilter::All.for_mcp_mode(&self.mode)
-                })
+                mcp.with_read_only_vouches(Arc::clone(&self.permissions))
+                    .narrowed(&if self.tool_filter.is_read_only()
+                        || self.audience == ToolAudience::RESEARCH_SUB
+                    {
+                        ToolFilter::ReadOnly(Box::new(ToolFilter::All))
+                    } else {
+                        ToolFilter::All.for_mcp_mode(&self.mode)
+                    })
             }),
             code: self.code.clone(),
             hosted: None,

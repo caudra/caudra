@@ -41,9 +41,9 @@ use crate::tools::registry::{
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
-    PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED,
-    TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure,
-    ToolSource, humanize_duration, output_so_far,
+    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE,
+    READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError,
+    ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, AgentMode, CancelToken, LuaToolProvenance, ToolAccounting,
@@ -1049,10 +1049,15 @@ async fn run_inner(
             })
             .detach();
         }
+        let vouched =
+            !call_effect.is_safe_in_read_only() && entry.vouched_read_only(&ctx.permissions);
         let beyond_reads = ctx.tool_filter.admits_only_reads()
             && call_effect != ToolEffect::ReadOnly
+            && !vouched
             && !CHILD_GATED_TOOL_NAMES.contains(&name);
-        if (ctx.policy().is_read_only() && !entry.is_safe_in_read_only_with(call_effect))
+        if (ctx.policy().is_read_only()
+            && !entry.is_safe_in_read_only_with(call_effect)
+            && !vouched)
             || beyond_reads
         {
             warn!(tool = %name, effect = call_effect.as_str(), "blocked tool in strict read-only mode");
@@ -1094,22 +1099,25 @@ async fn run_inner(
         let remote_plan_target = ctx.mode.plan_ref().is_some() && plan_write.is_some();
         if ctx.mode.plan_ref().is_some()
             && !call_effect.is_safe_in_read_only()
+            && !vouched
             && !remote_plan_target
         {
             warn!(tool = %name, "blocked non-plan write in remote plan mode");
             invocation.abandon(ctx).await;
             return done_error(ToolFailure::Denied, PLAN_WRITE_RESTRICTED.into());
         }
-        if planning && !call_effect.is_safe_in_read_only() && !entry.source.is_trusted() {
+        if planning && !call_effect.is_safe_in_read_only() && !vouched && !entry.source.is_trusted()
+        {
             warn!(tool = %name, "blocked untrusted effect in plan mode");
             invocation.abandon(ctx).await;
-            return done_error(ToolFailure::Denied, PLAN_WRITE_RESTRICTED.into());
+            return done_error(ToolFailure::Denied, PLAN_UNVOUCHED_RESTRICTED.into());
         }
         // A call that named no target cannot be checked against the plan file,
         // unless it already accounted for itself above.
         if planning
             && plan_access == PlanModeAccess::Standard
             && !call_effect.is_safe_in_read_only()
+            && !vouched
             && mutation_targets.is_empty()
             && !remote_plan_target
         {
@@ -6374,7 +6382,156 @@ mod tests {
             .await;
 
             assert!(done.is_error);
-            assert_eq!(done.output.as_text(), crate::tools::PLAN_WRITE_RESTRICTED);
+            assert_eq!(done.output.as_text(), PLAN_UNVOUCHED_RESTRICTED);
+            assert!(!executed.load(Ordering::SeqCst));
+        });
+    }
+
+    const VOUCHED_TOOL: &str = "vouched_probe";
+
+    enum Vouch {
+        None,
+        Pending,
+        Approved,
+    }
+
+    /// A manager whose global file vouches for [`VOUCHED_TOOL`] as `vouch`
+    /// says, with `rules` active.
+    fn vouching_permissions(
+        dir: &Path,
+        vouch: Vouch,
+        rules: Vec<PermissionRule>,
+    ) -> Arc<PermissionManager> {
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                rules,
+                read_only_tools: match vouch {
+                    Vouch::None => Vec::new(),
+                    Vouch::Pending | Vouch::Approved => vec![ToolKey::native(VOUCHED_TOOL)],
+                },
+                ..Default::default()
+            },
+            dir.to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(dir.join("state")),
+        ));
+        if matches!(vouch, Vouch::Approved) {
+            for pending in permissions.read_only_vouches_with(|_| None) {
+                permissions.approve_read_only_vouch(&pending).unwrap();
+            }
+        }
+        permissions
+    }
+
+    fn vouched_probe_registry(executed: &Arc<AtomicBool>) -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        registry
+            .register_audited(
+                Arc::new(NativeProbe {
+                    name: VOUCHED_TOOL,
+                    executed: Arc::clone(executed),
+                    targets: Vec::new(),
+                    rich_result: false,
+                }),
+                ToolSource::Lua {
+                    plugin: "external".into(),
+                    contract: "vouched-probe/v1".into(),
+                    bundled: false,
+                },
+                ToolEffect::Unknown,
+            )
+            .unwrap();
+        registry
+    }
+
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::None, Some(PLAN_UNVOUCHED_RESTRICTED) ; "plan_mode_unvouched")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::Pending, Some(PLAN_UNVOUCHED_RESTRICTED) ; "plan_mode_pending")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::Approved, None ; "plan_mode_approved")]
+    #[test_case(AgentMode::ReadOnly, Vouch::None, Some(READ_ONLY_TOOL_RESTRICTED) ; "read_only_unvouched")]
+    #[test_case(AgentMode::ReadOnly, Vouch::Pending, Some(READ_ONLY_TOOL_RESTRICTED) ; "read_only_pending")]
+    #[test_case(AgentMode::ReadOnly, Vouch::Approved, None ; "read_only_approved")]
+    fn only_an_approved_vouch_admits_a_plugin_tool_where_reads_run(
+        mode: AgentMode,
+        vouch: Vouch,
+        refusal: Option<&str>,
+    ) {
+        smol::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let allowed = PermissionRule {
+                tool: ToolKey::native(VOUCHED_TOOL),
+                scope: None,
+                effect: Effect::Allow,
+            };
+            let permissions = vouching_permissions(dir.path(), vouch, vec![allowed]);
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let ctx = crate::tools::test_support::stub_ctx_with_permissions(&mode, permissions);
+
+            let done = run(
+                &registry,
+                None,
+                "vouched".into(),
+                VOUCHED_TOOL,
+                &serde_json::json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            match refusal {
+                Some(refusal) => {
+                    assert!(
+                        done.output.as_text().starts_with(refusal),
+                        "{}",
+                        done.output.as_text()
+                    );
+                    assert!(!executed.load(Ordering::SeqCst));
+                }
+                None => {
+                    assert!(!done.is_error, "{}", done.output.as_text());
+                    assert!(executed.load(Ordering::SeqCst));
+                }
+            }
+        });
+    }
+
+    #[test_case(AgentMode::Build ; "build_mode")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()) ; "plan_mode")]
+    fn a_vouched_plugin_tool_still_asks(mode: AgentMode) {
+        smol::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let permissions = vouching_permissions(dir.path(), Vouch::Approved, Vec::new());
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = Arc::new(vouched_probe_registry(&executed));
+            let mut ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &mode,
+                Arc::clone(&permissions),
+            );
+            let (event_tx, event_rx) = flume::unbounded();
+            ctx.event_tx = crate::EventSender::new(event_tx, 0);
+            ctx.answers = Some(Arc::default());
+            let task = smol::spawn({
+                let registry = Arc::clone(&registry);
+                async move {
+                    run(
+                        &registry,
+                        None,
+                        "vouched-asks".into(),
+                        VOUCHED_TOOL,
+                        &serde_json::json!({}),
+                        &ctx,
+                        Emit::Silent,
+                    )
+                    .await
+                }
+            });
+
+            let event = event_rx.recv_async().await.unwrap().event;
+            let AgentEvent::PermissionRequest(_) = event else {
+                panic!("expected a permission request, got {event:?}");
+            };
+            assert!(permissions.answer("vouched-asks", crate::permissions::PermissionAnswer::Deny));
+            assert!(task.await.is_error);
             assert!(!executed.load(Ordering::SeqCst));
         });
     }

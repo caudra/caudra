@@ -15201,6 +15201,7 @@ mod tests {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
                     workflows_available: false,
+                    permissions: None,
                 },
                 false,
             );

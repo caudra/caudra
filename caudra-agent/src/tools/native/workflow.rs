@@ -772,6 +772,7 @@ mod tests {
                     filter: &filter,
                     audience: ToolAudience::MAIN,
                     workflows_available,
+                    permissions: None,
                 })
                 .into_owned()
         };

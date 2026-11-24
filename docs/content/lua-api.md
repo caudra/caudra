@@ -260,7 +260,7 @@ for later retrieval. Truncate in the producer only when loss is intentional.
       `max_lines` and `max_bytes` are required positive
       integers. Overrides the agent defaults.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
-  - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
+  - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored: list the tool under `read_only` in your global permissions.toml to run it in plan mode and read-only agents.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.

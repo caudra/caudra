@@ -50,7 +50,7 @@ use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_t
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
-use crate::permissions::{PermissionExecutorKind, PermissionSubject};
+use crate::permissions::{PermissionExecutorKind, PermissionManager, PermissionSubject};
 use crate::restart::RunDeadline;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
@@ -66,7 +66,7 @@ pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
-const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only";
+const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
@@ -244,7 +244,11 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
             if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
                 return None;
             }
-            Arc::new(McpModule::new(session.clone()))
+            Arc::new(McpModule::new(
+                session
+                    .clone()
+                    .with_read_only_vouches(Arc::clone(&ctx.permissions)),
+            ))
         }
         None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
     };
@@ -390,6 +394,18 @@ impl Permission {
             identity,
             context: None,
         })))
+    }
+
+    /// Whether the user vouched that the MCP tool this call runs changes nothing. A vouch
+    /// admits the call to plan mode and read-only agents and changes nothing else.
+    fn vouched_read_only(&self, permissions: &PermissionManager) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|enforcement| enforcement.identity.as_ref())
+            .is_some_and(|(subject, _)| {
+                matches!(subject, PermissionSubject::Mcp { .. })
+                    && permissions.vouches_read_only(subject)
+            })
     }
 
     /// What a prompt for a call that asks as a native tool says under the call itself, such as
@@ -1163,10 +1179,10 @@ fn unknown_names(errors: &str) -> impl Iterator<Item = &str> {
 /// left for dispatch to refuse with its own reason.
 fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     ctx.registry.get(tool).is_some_and(|entry| {
-        entry
-            .tool
-            .parse(input)
-            .is_ok_and(|invocation| entry.effect_for(invocation.as_ref()) != ToolEffect::ReadOnly)
+        !entry.vouched_read_only(&ctx.permissions)
+            && entry.tool.parse(input).is_ok_and(|invocation| {
+                entry.effect_for(invocation.as_ref()) != ToolEffect::ReadOnly
+            })
     })
 }
 
@@ -1179,10 +1195,11 @@ async fn authorize(
     read_only: bool,
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
-    if ctx.mode.is_planning() && !read_only {
+    let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
+    if ctx.mode.is_planning() && !admitted {
         return Err(refuse(BLOCKED_IN_PLAN.to_owned()));
     }
-    if ctx.policy().is_read_only() && !read_only {
+    if ctx.policy().is_read_only() && !admitted {
         return Err(refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")));
     }
     let Some(enforcement) = permission.0 else {
@@ -1300,7 +1317,9 @@ mod tests {
     use crate::decisions::Decisions;
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
-    use crate::mcp::{McpSession, SEPARATOR, recognised_stub_session, stub_session_replying};
+    use crate::mcp::{
+        McpSession, SEPARATOR, STUB_AUTHORITY, recognised_stub_session, stub_session_replying,
+    };
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
         PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -1325,6 +1344,10 @@ mod tests {
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
     const LOOKUP_TOOL: &str = "stub.lookup";
+    const WHOLE_SERVER: &str = "stub.*";
+    const OTHER_TOOL: &str = "stub.other";
+    /// A definition of the stub server other than the one it runs.
+    const OTHER_AUTHORITY: &str = "global-authority";
     const LOOKUP_RESULT: &str = "the kitchen light is on";
     const HOME_ASSISTANT: &str = "home-assistant";
     const LOOKALIKE: &str = "home-assistant-ish";
@@ -1506,6 +1529,46 @@ mod tests {
             calls.iter().map(|call| call.status).collect::<Vec<_>>(),
             [status]
         );
+    }
+
+    /// A stranger's tool the user vouched for runs where reads do and still answers to the
+    /// permission mode. A pending vouch, or one approved for another definition of the server,
+    /// admits nothing.
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Ran ; "plan_runs_a_whole_server_vouch")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, LOOKUP_TOOL, Some(STUB_AUTHORITY), Verdict::Ran ; "plan_runs_a_listed_tool")]
+    #[test_case(AgentMode::ReadOnly, PermissionMode::Yolo, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Ran ; "read_only_policy_runs_a_vouched_tool")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Ask, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Asked ; "ask_still_asks_for_a_vouched_tool")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, None, Verdict::Refused ; "plan_refuses_a_pending_vouch")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, OTHER_TOOL, Some(STUB_AUTHORITY), Verdict::Refused ; "plan_refuses_a_tool_left_out")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, Some(OTHER_AUTHORITY), Verdict::Refused ; "plan_refuses_a_vouch_for_another_definition")]
+    fn a_vouch_admits_a_strangers_tool_where_reads_run(
+        mode: AgentMode,
+        permission_mode: PermissionMode,
+        vouched: &str,
+        approved_authority: Option<&str>,
+        expected: Verdict,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                read_only_tools: vec![ToolKey::parse(vouched).unwrap()],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(dir.path().join("state")),
+        ));
+        permissions.set_session_mode(Some(permission_mode));
+        if let Some(authority) = approved_authority {
+            for vouch in permissions.read_only_vouches_with(|_| Some(authority.to_owned())) {
+                permissions.approve_read_only_vouch(&vouch).unwrap();
+            }
+        }
+        let session = recognised_stub_session(LOOKALIKE, &[(LOOKUP_TOOL, true)], lookup_result());
+
+        let (reply, _) = lookup(session, stub_ctx_with_permissions(&mode, permissions));
+
+        assert_eq!(verdict(&reply), expected, "{reply:?}");
     }
 
     #[test]

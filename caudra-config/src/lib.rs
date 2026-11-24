@@ -34,15 +34,22 @@ use crate::websearch::WebsearchConfig;
 pub const PROJECT_DIR: &str = ".caudra";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
-pub const PERMISSIONS_VERSION: u32 = 2;
+pub const PERMISSIONS_VERSION: u32 = 3;
 pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
     file: PERMISSIONS_FILE,
     latest: PERMISSIONS_VERSION,
-    steps: &[Step {
-        from: 1,
-        why: None,
-        apply: upgrade_permissions_from_1,
-    }],
+    steps: &[
+        Step {
+            from: 1,
+            why: None,
+            apply: upgrade_permissions_from_1,
+        },
+        Step {
+            from: 2,
+            why: None,
+            apply: upgrade_permissions_from_2,
+        },
+    ],
     requires_version: false,
 };
 const PYTHON_EXECUTION_RENAMED: &str = "the `python_execution` tool is now `code`";
@@ -52,6 +59,8 @@ const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
 /// An `[mcp.SERVER]` rule entry that covers every tool of the server.
 const MCP_WHOLE_SERVER: &str = "*";
+/// The permissions key that vouches a plugin or MCP tool changes nothing.
+const READ_ONLY_KEY: &str = "read_only";
 /// Tools whose card never opens on its own. A truncated prefix of one of
 /// these bodies carries nothing: a read and a fetch are windows into a
 /// document, and a glob, a grep and an index are ordered by path or by source
@@ -2081,6 +2090,8 @@ pub struct McpPermissionRule {
 pub struct McpPermissions {
     pub rules: Vec<McpPermissionRule>,
     pub defaults: HashMap<ToolKey, DefaultEffect>,
+    /// The tools `read_only` vouches for: whole servers or single tools.
+    pub read_only: Vec<ToolKey>,
 }
 
 #[derive(Debug, Error)]
@@ -2167,6 +2178,16 @@ impl ToolPermissions {
             choices: &[],
             description: "What a call of this tool that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools",
+        },
     ];
 }
 
@@ -2212,6 +2233,16 @@ impl McpPermissions {
             choices: &[],
             description: "What a call to a tool of this server that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool | string | string[]",
+            default: ConfigValue::Unset,
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply",
+        },
     ];
 }
 
@@ -2231,6 +2262,12 @@ fn upgrade_permissions_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), Migration
     upgrade
         .because(BASH_RENAMED)
         .rename_key(&[], "bash", "shell")
+}
+
+/// Version 3 added `read_only`, which older builds reject as an unknown key.
+/// Raising the version makes them refuse the file as newer instead.
+fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
@@ -2282,6 +2319,7 @@ struct ToolPermissions {
     ask: Option<ScopeSet>,
     deny: Option<ScopeSet>,
     default: Option<DefaultEffect>,
+    read_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2501,6 +2539,9 @@ pub struct PermissionsConfig {
     /// Project denies and asks bind trust to the effective project allow boundary.
     pub project_restrictive_rules: Vec<PermissionRule>,
     pub review_candidates: Vec<PermissionReviewCandidate>,
+    /// The plugin tools and MCP tools or servers the global file vouches
+    /// change nothing. Each counts only once approved in /permissions.
+    pub read_only_tools: Vec<ToolKey>,
     pub loaded_sources: Vec<LoadedPermissionSource>,
     pub yolo: bool,
 }
@@ -4433,9 +4474,10 @@ impl McpPermissions {
         };
         for (key, value) in table {
             let effect = match key.as_str() {
-                "allow" => Effect::Allow,
-                "ask" => Effect::Ask,
-                "deny" => Effect::Deny,
+                "allow" => Some(Effect::Allow),
+                "ask" => Some(Effect::Ask),
+                "deny" => Some(Effect::Deny),
+                READ_ONLY_KEY => None,
                 "default" => {
                     let default = value
                         .clone()
@@ -4479,7 +4521,10 @@ impl McpPermissions {
                 } else {
                     ToolKey::parse(&format!("{server}.{tool}"))?
                 };
-                self.rules.push(McpPermissionRule { tool, effect });
+                match effect {
+                    Some(effect) => self.rules.push(McpPermissionRule { tool, effect }),
+                    None => self.read_only.push(tool),
+                }
             }
         }
         Ok(())
@@ -4616,9 +4661,51 @@ fn build_permissions(
         project_allow_rules,
         project_restrictive_rules,
         review_candidates,
+        read_only_tools: read_only_tools(&global, &project),
         loaded_sources,
         yolo: false,
     }
+}
+
+/// The global file's vouches. A project's would let a repository grant
+/// itself plan mode, so they are ignored.
+fn read_only_tools(
+    global: &PermissionsFileConfig,
+    project: &PermissionsFileConfig,
+) -> Vec<ToolKey> {
+    if project
+        .tools
+        .values()
+        .any(|tool| tool.read_only == Some(true))
+        || !project.mcp.read_only.is_empty()
+    {
+        warn!(
+            "ignoring `read_only` in the project permissions.toml; only the global file can vouch for a tool"
+        );
+    }
+    let mut tools: Vec<ToolKey> = global
+        .tools
+        .iter()
+        .filter(|(_, tool)| tool.read_only == Some(true))
+        .filter_map(|(name, _)| match ToolKey::native(name) {
+            ToolKey::Wildcard => {
+                warn!("ignoring [\"*\"].read_only; name each tool you vouch for");
+                None
+            }
+            _ if is_builtin_tool(name) => {
+                warn!(
+                    tool = name,
+                    "ignoring read_only on a built-in tool; Caudra already knows what it changes"
+                );
+                None
+            }
+            key => Some(key),
+        })
+        .chain(global.mcp.read_only.iter().cloned())
+        .collect();
+    tools.sort_by_key(ToString::to_string);
+    tools.dedup();
+    tools
 }
 
 fn has_invalid_shell_patterns(config: &PermissionsFileConfig) -> bool {
@@ -7449,7 +7536,7 @@ allow = [\"list_issues\"]
 # Team permissions
 
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 2
+version = 3
 
 default = \"prompt\"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -9129,5 +9216,84 @@ allow = [\"list_issues\"]
                 "{BUDGET_DRIFT}: {name} is not listed"
             );
         }
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n", &["probe_tool"] ; "plugin_tool")]
+    #[test_case("[probe_tool]\nread_only = false\n", &[] ; "plugin_tool_false")]
+    #[test_case("[mcp.context7]\nread_only = true\n", &["context7.*"] ; "whole_server")]
+    #[test_case("[mcp.context7]\nread_only = \"*\"\n", &["context7.*"] ; "whole_server_star")]
+    #[test_case("[mcp.context7]\nread_only = \"resolve\"\n", &["context7.resolve"] ; "one_mcp_tool")]
+    #[test_case("[mcp.context7]\nread_only = [\"resolve\", \"docs\"]\n", &["context7.docs", "context7.resolve"] ; "mcp_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = false\n", &[] ; "mcp_false")]
+    #[test_case("[shell]\nread_only = true\n", &[] ; "built_in_tool")]
+    #[test_case("[\"*\"]\nread_only = true\n", &[] ; "every_tool")]
+    fn global_read_only_vouches(global_file: &str, expected: &[&str]) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(
+            permissions
+                .read_only_tools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(permissions.rules.is_empty());
+        assert!(permissions.review_candidates.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = \"yes\"\n" ; "plugin_tool_string")]
+    #[test_case("[probe_tool]\nread_only = [\"probe_tool\"]\n" ; "plugin_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = 1\n" ; "mcp_number")]
+    #[test_case("[mcp.context7]\nread_only = [1]\n" ; "mcp_list_of_numbers")]
+    #[test_case("[mcp.context7]\nread_only = [\"res*\"]\n" ; "mcp_partial_glob")]
+    fn an_invalid_read_only_vouch_fails_closed(global_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Deny);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n" ; "plugin_tool")]
+    #[test_case("[mcp.context7]\nread_only = true\n" ; "mcp_server")]
+    fn a_project_read_only_vouch_is_ignored(project_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "");
+        let project_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join(PERMISSIONS_FILE), project_file).unwrap();
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Prompt);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test]
+    fn a_version_2_permissions_file_upgrades_unchanged() {
+        const RULES: &str = "[shell]\ndeny = [\"git push *\"]\n";
+        let text = migration::migrate(
+            &format!("{CONFIG_VERSION_KEY} = 2\n{RULES}"),
+            &PERMISSIONS_FORMAT,
+            &migration::test_stamp(),
+        )
+        .unwrap()
+        .text
+        .unwrap();
+
+        assert!(
+            text.contains(&format!("{CONFIG_VERSION_KEY} = {PERMISSIONS_VERSION}\n")),
+            "{text}"
+        );
+        assert!(text.ends_with(RULES), "{text}");
     }
 }

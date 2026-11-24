@@ -1523,6 +1523,7 @@ fn builtin_rows(
         filter,
         audience: ToolAudience::MAIN,
         workflows_available: false,
+        permissions: None,
     };
     let mut rows: Vec<ToolRow> = registry
         .iter()
@@ -1762,6 +1763,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         filter: &filter,
         audience: ToolAudience::MAIN,
         workflows_available: false,
+        permissions: None,
     };
     let vars = if runtime.is_remote() {
         template::env_vars()
@@ -2026,6 +2028,7 @@ pub fn prompt(
         filter: &filter,
         audience,
         workflows_available: false,
+        permissions: None,
     };
     let definitions = inspection_definitions(
         reg,
@@ -2549,6 +2552,7 @@ Title     default       provider/title\n"
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             &config.agent,
             &model,
@@ -2607,6 +2611,7 @@ Title     default       provider/title\n"
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             &config.agent,
             &model,
@@ -2650,6 +2655,7 @@ Title     default       provider/title\n"
                 filter: &ToolFilter::All,
                 audience,
                 workflows_available: false,
+                permissions: None,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2702,6 +2708,7 @@ Title     default       provider/title\n"
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             &config,
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2735,6 +2742,7 @@ Title     default       provider/title\n"
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2768,6 +2776,7 @@ Title     default       provider/title\n"
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 workflows_available: false,
+                permissions: None,
             },
             &config.agent,
             &model,

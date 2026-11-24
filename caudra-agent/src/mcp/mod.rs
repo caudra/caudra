@@ -60,8 +60,9 @@ use self::config::STDIO_TRANSPORT;
 use self::config::{
     LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
     McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
-    Transport, load_config, load_global_config, parse_server, requires_project_trust,
-    resolve_http_addresses, review_summary, risky_ip, security_digest, transport_kind,
+    Transport, authority_digest, load_config, load_global_config, parse_server,
+    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
+    transport_kind,
 };
 use self::elicitor::ElicitorFactory;
 use self::error::McpError;
@@ -75,7 +76,7 @@ use self::resources::{
 };
 use self::stdio::StdioTransport;
 use self::transport::McpTransport;
-use crate::permissions::{PermissionSubject, canonical_json_sha256};
+use crate::permissions::{PermissionManager, PermissionSubject, canonical_json_sha256};
 use crate::tools::profile_policy::{
     CEILING_DISABLED, MODE_DISABLED, PROFILE_DISABLED, PROFILE_LOADING,
 };
@@ -884,6 +885,9 @@ pub struct McpSession {
     profile: Arc<ProfileToolPolicy>,
     ceiling: ToolFilter,
     inherited_profiles: Vec<Arc<ProfileToolPolicy>>,
+    /// Whose approved `read_only` vouches keep a tool past a read-only
+    /// ceiling, or `None` to keep only what recognised servers annotate.
+    read_only_vouches: Option<Arc<PermissionManager>>,
     /// How the front end asks the user what a server wants to know; `None`
     /// declines every such request.
     elicitors: Option<Arc<dyn ElicitorFactory>>,
@@ -905,6 +909,7 @@ impl McpSession {
             profile: Arc::default(),
             ceiling: ToolFilter::All,
             inherited_profiles: Vec::new(),
+            read_only_vouches: None,
             elicitors: None,
         }
     }
@@ -946,6 +951,24 @@ impl McpSession {
             .is_some_and(|allowed| !matches_any(allowed, qualified_name))
     }
 
+    /// Admits the tools `permissions` holds approved `read_only` vouches for
+    /// past a read-only ceiling.
+    pub fn with_read_only_vouches(mut self, permissions: Arc<PermissionManager>) -> Self {
+        self.read_only_vouches = Some(permissions);
+        self
+    }
+
+    /// Whether `qualified_name` may run where only reads do: annotated
+    /// read-only by a recognised server, or vouched for by the user.
+    fn admitted_read_only(&self, index: &ToolIndex, qualified_name: &str) -> bool {
+        index.read_only(qualified_name)
+            || self
+                .read_only_vouches
+                .as_deref()
+                .zip(index.tools.get(qualified_name))
+                .is_some_and(|(permissions, tool)| permissions.vouches_read_only(&tool.subject))
+    }
+
     pub fn is_disabled(&self, qualified_name: &str) -> bool {
         self.outside_allowed(qualified_name)
             || policy_disabled(
@@ -953,7 +976,7 @@ impl McpSession {
                 &self.profile,
                 &self.ceiling,
                 qualified_name,
-                self.handle.is_read_only(qualified_name),
+                self.admitted_read_only(&self.handle.index.load(), qualified_name),
             )
             || self.inherited_profiles.iter().any(|profile| {
                 profile.exposure(qualified_name, ProfileToolSource::Mcp)
@@ -1048,7 +1071,8 @@ impl McpSession {
                         REASON_CONFIG
                     } else if self.outside_allowed(name) {
                         REASON_NOT_ALLOWED
-                    } else if self.ceiling.is_read_only() && !index.read_only(name) {
+                    } else if self.ceiling.is_read_only() && !self.admitted_read_only(&index, name)
+                    {
                         MODE_DISABLED
                     } else if !self.ceiling.matches(name) {
                         CEILING_DISABLED
@@ -1072,7 +1096,7 @@ impl McpSession {
 }
 
 /// A read-only ceiling keeps only tools a recognised server annotated
-/// read-only (`read_only`).
+/// read-only or the user vouched for (`read_only`).
 fn policy_disabled(
     patterns: &[String],
     profile: &ProfileToolPolicy,
@@ -2015,14 +2039,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let source = sources.get(&name).copied().unwrap_or_default();
         let review = review_summary(&raw.transport, source);
         let config_digest = security_digest(&raw);
-        let authority_digest = canonical_json_sha256(&json!({
-            "source": match source {
-                McpConfigSource::Global => "global",
-                McpConfigSource::Project => "project",
-                McpConfigSource::Runtime => "runtime",
-            },
-            "config": config_digest,
-        }));
+        let authority_digest = authority_digest(source, &raw);
         let resolved = resolve_http_addresses(&raw.transport);
         let resolution_failed = resolved.is_err();
         let resolved_risk = resolved
@@ -2309,6 +2326,10 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
     });
 }
 
+/// The authority every stub session's server runs under.
+#[cfg(debug_assertions)]
+pub const STUB_AUTHORITY: &str = "stub-authority";
+
 /// Session for dispatch-level tests outside this module, built through the
 /// real `publish` path so it can't drift from production index construction.
 #[cfg(debug_assertions)]
@@ -2454,7 +2475,7 @@ fn stub_session_from(
             environment_names: Vec::new(),
             header_names: Vec::new(),
         },
-        authority_digest: "stub-authority".into(),
+        authority_digest: STUB_AUTHORITY.into(),
         trust: None,
         trusted_once: false,
         trust_rejected: false,
@@ -2607,6 +2628,7 @@ mod tests {
     use async_lock::Mutex as AsyncMutex;
     use caudra_config::config_version::CONFIG_VERSION_KEY;
     use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
+    use caudra_config::{PermissionsConfig, ToolKey};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::state::project_scope;
     use caudra_workspace::PlanRef;
@@ -4064,6 +4086,12 @@ mod tests {
     const LOOKUP_TOOL: &str = "ha.lookup";
     /// The server every stub session's tools belong to.
     const STUB_SERVER: &str = "stub";
+    const WHOLE_STUB_SERVER: &str = "stub.*";
+    const STUB_LOOKUP: &str = "stub.lookup";
+    const STUB_OTHER: &str = "stub.other";
+    /// A server definition other than the one the stub runs, such as a
+    /// global one a project file overrides.
+    const OTHER_AUTHORITY: &str = "global-authority";
     const EXECUTE_RAW: &str = "execute";
     const RESUME_RAW: &str = "resume";
     const PAUSED_RUN: &str = "exec_1";
@@ -4118,6 +4146,49 @@ mod tests {
             (status.disabled, status.reason),
             (!read_only, (!read_only).then_some(MODE_DISABLED))
         );
+    }
+
+    /// A vouch the user approved keeps a stranger's tool past a read-only
+    /// ceiling, bound to the definition reviewed. It never makes the call
+    /// read-only, so the call is still recorded and never replayed.
+    #[test_case(WHOLE_STUB_SERVER, Some(STUB_AUTHORITY), true ; "whole_server")]
+    #[test_case(STUB_LOOKUP, Some(STUB_AUTHORITY), true ; "listed_tool")]
+    #[test_case(STUB_OTHER, Some(STUB_AUTHORITY), false ; "another_tool")]
+    #[test_case(WHOLE_STUB_SERVER, None, false ; "pending")]
+    #[test_case(WHOLE_STUB_SERVER, Some(OTHER_AUTHORITY), false ; "another_definition")]
+    fn a_read_only_ceiling_keeps_tools_the_user_vouched_for(
+        vouched: &str,
+        approved_authority: Option<&str>,
+        kept: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                read_only_tools: vec![ToolKey::parse(vouched).unwrap()],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(dir.path().join("state")),
+        ));
+        if let Some(authority) = approved_authority {
+            for vouch in permissions.read_only_vouches_with(|_| Some(authority.to_owned())) {
+                permissions.approve_read_only_vouch(&vouch).unwrap();
+            }
+        }
+        let session =
+            recognised_stub_session(LOOKALIKE_SERVER_NAME, &[(LOOKUP_TOOL, true)], json!({}))
+                .with_read_only_vouches(Arc::clone(&permissions));
+
+        let narrowed = session.narrowed(&read_only_ceiling());
+
+        assert_eq!(narrowed.is_disabled(LOOKUP_TOOL), !kept);
+        let [status] = narrowed.tool_inventory().try_into().unwrap();
+        assert_eq!(status.disabled, !kept);
+        let binding = narrowed.bind_tool(LOOKUP_TOOL).unwrap();
+        assert_eq!(permissions.vouches_read_only(binding.subject()), kept);
+        assert!(!binding.read_only());
+        assert!(!McpModule::new(narrowed).replay_safe(STUB_SERVER, LOOKUP_RAW));
     }
 
     /// A code-mode call in flight at a crash is made again only on the same

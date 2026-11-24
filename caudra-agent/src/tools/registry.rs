@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
-    PermissionAuthorityProfile, PermissionExecutorKind, PermissionResource, PermissionRisk,
-    PermissionSubject, RemotePermissionIdentity,
+    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
+    PermissionRisk, PermissionSubject, RemotePermissionIdentity,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -804,6 +804,17 @@ impl RegisteredTool {
             && self.is_audited_host()
     }
 
+    /// Whether the user vouched in /permissions that this external plugin
+    /// tool changes nothing, which admits it where reads run. Its effect,
+    /// rules and prompts stay as it registered them.
+    pub fn vouched_read_only(&self, permissions: &PermissionManager) -> bool {
+        matches!(self.source, ToolSource::Lua { bundled: false, .. })
+            && self
+                .source
+                .permission_identity(self.name(), None)
+                .is_some_and(|(subject, _)| permissions.vouches_read_only(&subject))
+    }
+
     fn is_audited_host(&self) -> bool {
         matches!(
             self.source,
@@ -1506,6 +1517,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             workflows_available: false,
+            permissions: None,
         };
         let vars = Vars::new();
         let defs = reg.definitions(&vars, &ctx, false);
@@ -1676,6 +1688,7 @@ mod tests {
                 filter: &filter,
                 audience,
                 workflows_available: false,
+                permissions: None,
             };
             reg.definitions(&vars, &ctx, false)
                 .as_array()
@@ -1771,6 +1784,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             workflows_available: false,
+            permissions: None,
         };
         let names: Vec<_> = reg
             .definitions(&Vars::new(), &ctx, false)
@@ -1814,6 +1828,7 @@ mod tests {
             filter: &crate::tools::ToolFilter::All,
             audience: ToolAudience::RESEARCH_SUB,
             workflows_available: false,
+            permissions: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);
@@ -1840,6 +1855,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             workflows_available: false,
+            permissions: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);
