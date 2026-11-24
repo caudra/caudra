@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { BINARY_CHANGED } from "#web/binary/summary"
 import { parseLayout, tabId, worktreeKey } from "@/center/model"
+import { stackLabel } from "#web/components/badge-stack"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { rubberBand } from "#web/lib/edge-swipe"
@@ -16,7 +17,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "#web/test/touch"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
-import { SHOWN_ONLY, shownNote } from "../graph/row"
+import { REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
 import { ACTIVE_SESSIONS, COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import CommitTab from "."
 import { Listings } from "../../listings"
@@ -154,7 +155,9 @@ test("the header shows the message, author, date, hash, parents, refs and totals
 
   const text = header().textContent
   for (const part of [SUBJECT, BODY, "Ada", "<ada@example.invalid>", ID, PARENT.slice(0, 7), "main", "+1", "2 files changed", "+3", "−1"]) expect(text).toContain(part)
-  expect(header().querySelector('[title="main, v1"]')).not.toBeNull()
+  const refs = stackLabel(["main", "v1"], REFS_NOUN)
+  await act(async () => header().querySelector<HTMLButtonElement>(`button[aria-label="${refs}"]`)!.click())
+  expect([...header().querySelectorAll(`[role="group"][aria-label="${refs}"] [title]`)].map(badge => badge.textContent)).toEqual(["main", "v1"])
   expect((await commitMenu()).map(item => item.textContent)).toEqual(["Open on example.com", "Copy Commit ID", `Open parent ${PARENT.slice(0, 7)}`])
 })
 

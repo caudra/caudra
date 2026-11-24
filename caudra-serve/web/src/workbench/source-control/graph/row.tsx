@@ -5,6 +5,7 @@ import {
   GitCommitHorizontalIcon, GitCommitVerticalIcon, GitGraphIcon, TagIcon, Trash2Icon, UnlinkIcon,
 } from "lucide-react"
 
+import { BadgeStack, stackLabel } from "#web/components/badge-stack"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
 import {
@@ -16,7 +17,6 @@ import {
 } from "#web/components/ui/dropdown-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
-import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
 import { copy } from "#web/lib/clipboard"
 import { SHORT_HASH } from "@/workbench/model"
@@ -32,7 +32,7 @@ import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
 import { OriginChip } from "#web/sessions/origin-chip"
-import { markCount, SessionLines, SessionMarks } from "./session-marks"
+import { markRoom, SessionLines, SessionMarks } from "./session-marks"
 import { commitSessions } from "./sessions"
 import type { GraphItem } from "./use-graph"
 
@@ -44,7 +44,6 @@ const DASH = "2 2"
 const ONE_LABEL_ROOM = 2.75
 const LABELS_ROOM = 4.5
 const REQUEST_ROOM = 2.75
-const MARK_ROOM = 1.25
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
 const GRAPH_ROW_GAP = 6
@@ -92,9 +91,14 @@ export function LabelBadge({ label, color, defaultBranch, className }: { label: 
 }
 
 /** A commit's message, which leaves its ref badges, change requests and session marks only the room they need at their narrowest. */
-export function Summary({ labels, requests = 0, marks = 0, className, children }: { labels: readonly Label[]; requests?: number; marks?: number; className?: string; children: ReactNode }) {
-  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM + marks * MARK_ROOM
+export function Summary({ labels, requests = 0, markRoom = 0, className, children }: { labels: readonly Label[]; requests?: number; markRoom?: number; className?: string; children: ReactNode }) {
+  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM + markRoom
   return <span className={cn("min-w-0 shrink-0 truncate", className)} style={{ maxWidth: `calc(100% - ${room}rem)` }}>{children}</span>
+}
+
+/** A blank pill in `color`, which stands for a ref behind a stack's front badge. */
+export function PillLayer({ color }: { color: string }) {
+  return <span className="h-4 w-full rounded-full border bg-(--stack-surface)" style={{ borderColor: color }} />
 }
 
 /** The open change requests whose head is a commit, each opening its tab. */
@@ -110,32 +114,41 @@ export function RequestPills({ requests = [] }: { requests?: readonly GraphReque
   })
 }
 
-/** The first label and a count of the rest, which narrow before the `Summary`
- * beside them does. With `actions`, a click on the count or a right-click on
- * either opens the menu of every label, which mounts only once first asked for,
- * so scrolling a graph past labelled rows costs no Radix menus. */
+const EVERY_REF = "every"
+/** How wide a lone label or a stack's front one grows. A fanned stack shows each label in full. */
+export const FRONT_WIDTH = "max-w-40"
+export const REFS_NOUN = "refs"
+
+/** A commit's labels, which narrow before the `Summary` beside them does:
+ * one as its badge, more as a stack that fans out into each. With `actions`,
+ * a click on a fanned badge opens its menu, and a right-click on the stack
+ * the menu of every label. A menu mounts only once first asked for, so
+ * scrolling a graph past labelled rows costs no Radix menus. */
 export function RefBadges({ labels, color, defaultBranch, actions, onMenu }: { labels: readonly Label[]; color: string; defaultBranch: string | null; actions?: CommitActions; onMenu?: () => void }) {
   const [menu, setMenu] = useState(false)
   const [armed, setArmed] = useState(false)
-  const [shown, ...hidden] = labels
-  if (!shown) return null
-  const open = actions && ((event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setArmed(true); setMenu(true) })
-  const badges = <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")} onContextMenu={open}>
-    <LabelBadge label={shown} color={color} defaultBranch={defaultBranch} className="max-w-40" />
-    {hidden.length > 0 && <Tooltip>
-      <TooltipTrigger asChild>
-        <span role={open && "button"} aria-label={`${hidden.length} more refs`} className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }} onClick={open}>+{hidden.length}</span>
-      </TooltipTrigger>
-      <TooltipContent className="flex-col items-start">{hidden.map(label => <span key={refKey(label.ref)}>{label.ref.name}</span>)}</TooltipContent>
-    </Tooltip>}
+  const [target, setTarget] = useState<Label | typeof EVERY_REF>(EVERY_REF)
+  const [first, ...rest] = labels
+  if (!first) return null
+  const show = (shown: Label | typeof EVERY_REF) => (event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setArmed(true); setTarget(shown); setMenu(true) }
+  const single = target !== EVERY_REF ? target : rest.length === 0 ? first : null
+  const badge = (label: Label, className?: string) => <LabelBadge label={label} color={color} defaultBranch={defaultBranch} className={className} />
+  const badges = <span className={cn("flex shrink items-center", rest.length > 0 ? "min-w-16" : "min-w-9")} onContextMenu={actions && show(EVERY_REF)}>
+    {rest.length === 0 ? badge(first, FRONT_WIDTH)
+      : <BadgeStack label={stackLabel(labels.map(label => label.ref.name), REFS_NOUN)} shape="pill" front={badge(first, FRONT_WIDTH)} back={rest.map(() => <PillLayer color={color} />)} more={rest.length}>
+        {close => labels.map(label => actions
+          ? <button key={refKey(label.ref)} type="button" aria-haspopup="menu" className="flex min-w-0 rounded-full hover:bg-accent focus-visible:outline-1 focus-visible:outline-ring"
+            onClick={event => { close(); show(label)(event) }} onContextMenu={event => { close(); show(label)(event) }}>{badge(label)}</button>
+          : <span key={refKey(label.ref)} className="flex min-w-0">{badge(label)}</span>)}
+      </BadgeStack>}
   </span>
   if (!actions || !armed) return badges
   const stop = (event: SyntheticEvent) => event.stopPropagation()
   return <DropdownMenu open={menu} onOpenChange={setMenu}>
     <DropdownMenuTrigger asChild onPointerDown={event => event.preventDefault()}>{badges}</DropdownMenuTrigger>
     <DropdownMenuContent align="start" className="w-56" onClick={stop} onKeyDown={stop} onContextMenu={stop}>
-      {hidden.length === 0
-        ? <LabelItems label={shown} actions={actions} heading />
+      {single
+        ? <LabelItems label={single} actions={actions} heading />
         : labels.map(label => {
           const Icon = REF_ICON[label.ref.kind]
           return <DropdownMenuSub key={refKey(label.ref)}>
@@ -211,7 +224,7 @@ export function CommitRow({ item: { row, commit, origin }, graph, label, expande
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <Summary labels={labels} requests={requests?.length} marks={markCount(working, !!origin)}>{summary}</Summary>
+      <Summary labels={labels} requests={requests?.length} markRoom={markRoom(working, !!origin)}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
       <RefBadges labels={labels} color={color} defaultBranch={states.defaultBranch} actions={actions} onMenu={() => setCard?.(false)} />
       <RequestPills requests={requests} />
