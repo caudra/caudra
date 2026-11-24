@@ -1,7 +1,8 @@
 appId: ${APP_ID}
 ---
 # Starts on the sessions list. Names the paired server on the phone, checks the home title and the card's addresses,
-# then goes back to the host name.
+# then goes back to the server's name. Then renames the server for every device from Linked machines, checks the
+# home title, and goes back to the host name.
 - tapOn:
     id: settings
 - scrollUntilVisible:
@@ -24,8 +25,10 @@ appId: ${APP_ID}
 - tapOn:
     id: server-name-save
 - extendedWaitUntil:
-    visible: ${SERVER_LABEL}
+    notVisible:
+      id: server-name-input
     timeout: 10000
+- assertVisible: ${SERVER_LABEL}
 - back
 - assertVisible:
     id: server-switcher
@@ -46,7 +49,70 @@ appId: ${APP_ID}
     id: settings-rename-.*
 - tapOn:
     id: server-name-reset
+- extendedWaitUntil:
+    notVisible:
+      id: server-name-input
+    timeout: 10000
 - assertNotVisible: ${SERVER_LABEL}
+- back
+- assertVisible:
+    id: sessions
+- tapOn:
+    id: settings
+# Settings keeps where it was scrolled to, and Devices sits at its top.
+- scrollUntilVisible:
+    element:
+      id: settings-devices-.*
+    direction: UP
+    direction: UP
+- tapOn:
+    id: settings-devices-.*
+- scrollUntilVisible:
+    element:
+      id: node-hub
+- tapOn:
+    id: node-hub-rename
+- tapOn:
+    id: hub-name-input
+- eraseText
+- inputText: ${HUB_LABEL}
+- tapOn:
+    id: hub-name-save
+- extendedWaitUntil:
+    notVisible:
+      id: hub-name-input
+    timeout: 10000
+- extendedWaitUntil:
+    visible:
+      id: node-hub-rename
+      text: Rename ${HUB_LABEL}
+    timeout: 10000
+- back
+- back
+- assertVisible:
+    id: server-switcher
+    text: .*${HUB_LABEL}.*
+- tapOn:
+    id: settings
+- scrollUntilVisible:
+    element:
+      id: settings-devices-.*
+    direction: UP
+- tapOn:
+    id: settings-devices-.*
+- scrollUntilVisible:
+    element:
+      id: node-hub
+- tapOn:
+    id: node-hub-rename
+- tapOn:
+    id: hub-name-reset
+- extendedWaitUntil:
+    notVisible:
+      id: hub-name-input
+    timeout: 10000
+- assertNotVisible: .*${HUB_LABEL}.*
+- back
 - back
 - assertVisible:
     id: sessions
