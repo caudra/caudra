@@ -73,6 +73,7 @@ mod hunk;
 mod intel;
 mod overview;
 mod upload;
+mod write_bytes;
 
 const FILE: &str = "hello.txt";
 const CLONE: &str = "clone";

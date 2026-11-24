@@ -331,6 +331,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
         .route("/worktrees/{id}/write", post(files::write))
+        .route("/worktrees/{id}/write-bytes", put(files::write_bytes))
         .route("/worktrees/{id}/create", post(files::create))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))

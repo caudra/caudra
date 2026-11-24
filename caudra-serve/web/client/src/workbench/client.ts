@@ -155,6 +155,12 @@ export function workbenchClient(id: string, options: Options) {
     async write(path: string, contents: string, expected_hash: string, include_ignored = false) {
       return hashSchema.parse(await (await post("write", { path, contents, expected_hash, include_ignored })).json())
     },
+    /** Writes `bytes` to `path` over the file whose hash is `expected_hash`, or, with null, as a
+     * new file and the folders above it, refused with 409 when something is there. */
+    async writeBytes(filePath: string, bytes: BodyInit, expected_hash: string | null, include_ignored = false) {
+      const url = path("write-bytes", { path: filePath, expected_hash: expected_hash ?? undefined, include_ignored })
+      return hashSchema.parse(await (await request(url, { method: "PUT", body: bytes })).json())
+    },
     async replacePreview(request: ReplaceRequest) {
       return replacePreviewSchema.parse(await (await post("replace/preview", request)).json())
     },

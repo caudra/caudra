@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -77,6 +77,15 @@ pub(super) struct WriteRequest {
     path: String,
     contents: String,
     expected_hash: String,
+    #[serde(default)]
+    include_ignored: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BytesQuery {
+    path: String,
+    /// The hash of the file the bytes replace. Without one they make a new file.
+    expected_hash: Option<String>,
     #[serde(default)]
     include_ignored: bool,
 }
@@ -445,6 +454,43 @@ pub(super) async fn write(
         Ok(Json(HashReply {
             hash: hash(request.contents.as_bytes()),
         }))
+    })
+    .await
+}
+
+/// Writes the request body to `path` as it is, the way [`write`] writes text: over the file whose
+/// hash is `expected_hash`, else, without one, as a new file that never replaces an entry there,
+/// with any missing folders made. Either way the file appears whole or not at all.
+pub(super) async fn write_bytes(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<BytesQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<HashReply>), ApiError> {
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return Err(confined::Error::TooLarge.into());
+    }
+    run(state, id, Access::Write, move |root, _| {
+        if query.path.is_empty() {
+            return Err(ApiError::bad(EMPTY_PATH));
+        }
+        let replace = match &query.expected_hash {
+            Some(expected) => {
+                require_file(root, &query.path, query.include_ignored)?;
+                if hash(&root.read(&query.path)?) != *expected {
+                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+                }
+                true
+            }
+            None => false,
+        };
+        root.upload(&query.path, body.as_ref(), replace)?;
+        let status = if replace {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        Ok((status, Json(HashReply { hash: hash(&body) })))
     })
     .await
 }
