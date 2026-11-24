@@ -82,6 +82,7 @@ use crate::decisions::{
     redacted_excerpt,
 };
 use crate::mcp::McpSession;
+use crate::memory::global::GlobalStore;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -638,6 +639,9 @@ pub struct AgentRunParams<'h> {
     /// The project's notes, which the agent's turns may recall from. `None`
     /// where nothing should be recalled, as for the learner.
     pub memory_store: Option<Arc<MemoryStore>>,
+    /// The global collections recall pools with the project's notes: only
+    /// those the decision engine may read.
+    pub recall_collections: Vec<GlobalStore>,
 }
 
 pub struct Agent<'h> {
@@ -766,6 +770,7 @@ pub struct Agent<'h> {
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
     memory_store: Option<Arc<MemoryStore>>,
+    recall_collections: Vec<GlobalStore>,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
@@ -929,6 +934,7 @@ impl<'h> Agent<'h> {
             autopilot_observed: None,
             work_reminded: None,
             memory_store: run.memory_store,
+            recall_collections: run.recall_collections,
             requests_since_recall: 0,
             books_decision_spend: !verbatim,
             memory_correction: false,
@@ -3890,6 +3896,7 @@ impl<'h> Agent<'h> {
         Some(Recall::new(
             judge,
             store,
+            self.recall_collections.clone(),
             self.history.as_slice(),
             query,
             rows.caused(trigger.cause()),
@@ -5141,6 +5148,7 @@ impl<'h> Agent<'h> {
             self.remote_project_context = refreshed.remote_project_context;
             self.task_environment = refreshed.task_environment;
             self.memory_store = refreshed.memory_store;
+            self.recall_collections = refreshed.recall_collections;
         }
         let reminders =
             self.standing_reminders_with_favorites(compacted.history.as_slice(), listed);
@@ -8742,6 +8750,7 @@ mod tests {
                     remote_project_context: None,
                     task_environment: crate::template::env_vars(),
                     memory_store: None,
+                    recall_collections: Vec::new(),
                 })
             })
         }
@@ -9626,6 +9635,7 @@ mod tests {
                 tools: serde_json::json!([]),
                 tools_fixed: false,
                 memory_store: None,
+                recall_collections: Vec::new(),
             },
         );
         // The pause is real time, and a stall case would otherwise wait it out
@@ -9697,6 +9707,7 @@ mod tests {
                     tools: declared_tools(),
                     tools_fixed: true,
                     memory_store: None,
+                    recall_collections: Vec::new(),
                 },
             );
             assert_eq!(

@@ -915,7 +915,7 @@ impl RequestAccounting {
 
 fn account_system(system: &str) -> (u32, u32) {
     let total = estimate_tokens_cached(system);
-    let Some(memory_prompt) = Block::range(system) else {
+    let Some(memory_prompt) = Block::view_range(system) else {
         return (total, 0);
     };
     let before = system[..memory_prompt.start].trim_end();

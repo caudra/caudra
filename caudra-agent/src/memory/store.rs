@@ -412,8 +412,18 @@ impl MemoryStore {
 
     /// The view as the system prompt carries it.
     pub fn view(&self) -> Result<Block, MemoryError> {
+        self.view_within(VIEW)
+    }
+
+    /// [`Self::view`] with `budget` bytes of lines instead of [`VIEW`].
+    pub fn view_within(&self, budget: usize) -> Result<Block, MemoryError> {
         let tree = self.load()?.tree;
-        Ok(tree.block(&tree.fold(VIEW), VIEW))
+        Ok(tree.block(&tree.fold(budget), budget))
+    }
+
+    /// The live notes as the journal last recorded them.
+    pub fn current(&self) -> Result<Vec<Entry>, MemoryError> {
+        Ok(self.journal().current(&self.scope)?)
     }
 
     /// The live notes that best match `query`, best first.
@@ -680,7 +690,7 @@ fn leaf(meta: &EntryMeta, body: Option<String>) -> Leaf {
     }
 }
 
-fn document(entry: &Entry) -> Document<'_> {
+pub(super) fn document(entry: &Entry) -> Document<'_> {
     Document {
         seq: entry.meta.seq,
         name: &entry.meta.name,

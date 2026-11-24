@@ -11,6 +11,7 @@ use super::run::{mode_switch_notice_with_tools, relocation_notice};
 use super::{History, LoadedInstructions, favorites, standing_notice};
 use crate::mcp::McpSession;
 use crate::mcp::code::catalog;
+use crate::memory::global::GlobalStore;
 use crate::memory::store::MemoryStore;
 use crate::prompt;
 use crate::remote_project_context::RemoteProjectContext;
@@ -41,6 +42,7 @@ pub struct RefreshedContext {
     pub remote_project_context: Option<Arc<RemoteProjectContext>>,
     pub task_environment: Vars,
     pub memory_store: Option<Arc<MemoryStore>>,
+    pub recall_collections: Vec<GlobalStore>,
 }
 
 pub trait ContextRefresh: Send + Sync {

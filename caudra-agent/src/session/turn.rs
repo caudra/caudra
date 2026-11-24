@@ -38,6 +38,7 @@ use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::prompt_preamble;
 use crate::memory::baseline::MemoryBaseline;
+use crate::memory::global::GlobalMemory;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
@@ -484,6 +485,10 @@ impl TurnAssembler {
         self.memory.store()
     }
 
+    pub fn memory_global(&self) -> &GlobalMemory {
+        self.memory.global()
+    }
+
     pub fn mode(&self) -> Arc<AgentMode> {
         self.mode.load_full()
     }
@@ -866,6 +871,7 @@ impl TurnAssembler {
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
         let memory_store = self.memory.store().cloned();
+        let recall_collections = self.memory.global().for_decisions().cloned().collect();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -885,6 +891,7 @@ impl TurnAssembler {
                 tools,
                 tools_fixed: true,
                 memory_store,
+                recall_collections,
             },
         )
         .with_loaded_instructions(loaded)
@@ -1067,6 +1074,7 @@ impl TurnAssembler {
                 .map(ToolOutputStore::state_dir)
                 .cloned(),
             PathBuf::from(self.cwd()),
+            &self.base.config.memory,
             history,
         )
         .await
@@ -1235,6 +1243,7 @@ impl ContextRefresh for TurnAssembler {
                         .map(ToolOutputStore::state_dir)
                         .cloned(),
                     PathBuf::from(vars.apply(CWD_VAR).as_ref()),
+                    &self.base.config.memory,
                     history,
                 )
                 .await
@@ -1327,6 +1336,7 @@ impl ContextRefresh for TurnAssembler {
                 remote_project_context: remote.clone(),
                 task_environment: vars.clone(),
                 memory_store: memory.store().cloned(),
+                recall_collections: memory.global().for_decisions().cloned().collect(),
             };
             self.base.task_environment = vars;
             if remote.is_some() {

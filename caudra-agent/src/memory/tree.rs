@@ -15,6 +15,8 @@ use std::ops::Range;
 
 use thiserror::Error;
 
+use super::global;
+
 /// Most bytes a line of the tree holds.
 pub const NODE: usize = 512;
 /// Most bytes the view's lines hold.
@@ -488,19 +490,35 @@ impl Block {
     }
 
     fn doc(&self) -> &'static str {
-        if self.hidden == 0 && self.lines.is_empty() {
-            EMPTY_DOC
+        if self.is_empty() { EMPTY_DOC } else { VIEW_DOC }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hidden == 0 && self.lines.is_empty()
+    }
+
+    /// Bytes the block's rows take in the view.
+    pub fn size(&self) -> usize {
+        let hidden = if self.hidden > 0 {
+            hidden_line(self.hidden).len() + 1
         } else {
-            VIEW_DOC
-        }
+            0
+        };
+        hidden + self.lines.iter().map(Line::size).sum::<usize>()
     }
 
     pub fn render(&self) -> String {
         let doc = self.doc();
-        let lines: usize = self.lines.iter().map(Line::size).sum();
-        let mut out = String::with_capacity(doc.len() + OPEN.len() + lines + CLOSE.len());
+        let mut out = String::with_capacity(doc.len() + OPEN.len() + self.size() + CLOSE.len());
         out.push_str(doc);
         out.push_str(OPEN);
+        self.write_rows(&mut out);
+        out.push_str(CLOSE);
+        out
+    }
+
+    /// The rows `render` writes between the tags.
+    pub fn write_rows(&self, out: &mut String) {
         if self.hidden > 0 {
             out.push_str(&hidden_line(self.hidden));
             out.push('\n');
@@ -508,8 +526,6 @@ impl Block {
         for line in &self.lines {
             let _ = writeln!(out, "{}|{}", line.part, line.text);
         }
-        out.push_str(CLOSE);
-        out
     }
 
     /// Reads a rendered block back out of a system prompt.
@@ -543,6 +559,13 @@ impl Block {
         let start = DOCS.into_iter().filter_map(|doc| system.find(doc)).min()?;
         let close = start + system[start..].find(CLOSE_LINE)?;
         Some(start..close + CLOSE_LINE.len())
+    }
+
+    /// Where the whole memory view sits in a system prompt: the block and
+    /// the global part after it.
+    pub fn view_range(system: &str) -> Option<Range<usize>> {
+        let block = Self::range(system)?;
+        Some(block.start..block.end + global::extent(&system[block.end..]))
     }
 }
 

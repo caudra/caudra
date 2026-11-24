@@ -26,6 +26,7 @@ use caudra_providers::{
     CacheKey, HistoryItem, Message, ThinkingConfig, TokenUsage, add_cost, expand_message,
 };
 use caudra_storage::{
+    StateDir,
     background::JobOwner,
     decision_log::DecisionEffect,
     id::SessionId,
@@ -49,6 +50,7 @@ use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
+use crate::memory::global::{GlobalMemory, GlobalStore};
 use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::PromptId;
@@ -564,6 +566,7 @@ pub struct Subagent {
     terminal_report: Option<Arc<AtomicBool>>,
     /// Recalled from on every prompt, with no memory view in its prompt.
     memory_store: Option<Arc<MemoryStore>>,
+    recall_collections: Vec<GlobalStore>,
 }
 
 impl Subagent {
@@ -964,6 +967,7 @@ impl Subagent {
                 tools: self.tools.clone(),
                 tools_fixed: false,
                 memory_store: self.memory_store.clone(),
+                recall_collections: self.recall_collections.clone(),
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
@@ -2053,6 +2057,10 @@ fn build(
 
     info!(name = %name, model = %resolved.model.id, "subagent session opened");
     let memory_store = recall_store(ctx, &tool_filter);
+    let recall_collections = memory_store
+        .as_ref()
+        .map(|_| recall_collections(ctx))
+        .unwrap_or_default();
     let context_publisher = ctx
         .context_publisher
         .as_ref()
@@ -2137,6 +2145,7 @@ fn build(
         start: Instant::now(),
         closed: false,
         memory_store,
+        recall_collections,
     })
 }
 
@@ -2156,6 +2165,21 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
     memory::open_store(ctx, &ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
         .ok()
+}
+
+/// The global collections a local child pools with its project's notes:
+/// those its project sees, when the user lets the decision engine read them.
+fn recall_collections(ctx: &ToolContext) -> Vec<GlobalStore> {
+    if ctx.workspace_session.is_some() || !ctx.config.memory.global_decisions {
+        return Vec::new();
+    }
+    let Ok(state) = StateDir::resolve() else {
+        return Vec::new();
+    };
+    GlobalMemory::open(&state, &ctx.config.memory, &ctx.permissions.project_cwd())
+        .for_decisions()
+        .cloned()
+        .collect()
 }
 
 fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
