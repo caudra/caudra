@@ -90,8 +90,8 @@ use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::sidecars::{slot_resolver, task_host};
 use crate::session::transition::{LiveSession, Swap, TransitionHold, WorkspaceReservation};
 use crate::session::turn::{
-    ModelSlot, RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
-    run_inputs, spawn_mcp_oauth,
+    ModelSlot, RunKind, SessionCwd, SlotContext, TurnAssembler, TurnSession, TurnWiring,
+    is_automatic_input, run_inputs, spawn_mcp_oauth,
 };
 use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, PreparedTurn};
 use crate::session::{
@@ -592,6 +592,14 @@ pub(super) async fn spawn_prepared_session(
             .as_deref()
             .unwrap_or(BUILTIN_PROFILE_NAME),
     );
+    let model_slot = params.tab.model.clone().unwrap_or_else(|| {
+        Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: model.clone(),
+            provider: Arc::clone(&provider),
+            home: None,
+        }))
+    });
+    let slot_context = SlotContext::new(&model_slot.load().model, &in_force);
     // What every top-level agent of the session shares; a turn swaps in its
     // provider, model, and filter, and gets a cancel map of its own.
     let base = AgentParams {
@@ -625,7 +633,12 @@ pub(super) async fn spawn_prepared_session(
             || changes.recorder.clone(),
             |slot| slot.load_full().as_deref().cloned(),
         ),
-        prompt_slots: Arc::new(params.prompt_slots.collect(&params.config).await),
+        prompt_slots: Arc::new(
+            params
+                .prompt_slots
+                .collect(&params.config, &slot_context)
+                .await,
+        ),
         prompt_profiles: Arc::clone(&params.prompt_profiles),
         default_task_prompt_profile_name: Arc::clone(&active_prompt_profile_name),
         active_prompt_profile_name: Some(active_prompt_profile_name),
@@ -649,13 +662,6 @@ pub(super) async fn spawn_prepared_session(
         task_id: None,
     };
     let settings = LiveSettings::default();
-    let model_slot = params.tab.model.clone().unwrap_or_else(|| {
-        Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: model.clone(),
-            provider: Arc::clone(&provider),
-            home: None,
-        }))
-    });
     let prefix = PrefixPublisher::new(&model_slot.load(), base.cache_key.clone());
     let main_prefix = prefix.main();
     let mut assembler = TurnAssembler::new(TurnSession {
@@ -9606,9 +9612,13 @@ mod tests {
         });
     }
 
-    /// Prompt slots whose conventions name how many times they were collected.
+    /// Prompt slots whose conventions name how many times they were collected,
+    /// keeping the context of every collection.
     #[derive(Default)]
-    struct CountingSlots(AtomicUsize);
+    struct CountingSlots {
+        collected: AtomicUsize,
+        contexts: StdMutex<Vec<SlotContext>>,
+    }
 
     impl CountingSlots {
         const PLUGIN: &str = "counting";
@@ -9618,7 +9628,7 @@ mod tests {
         }
 
         fn latest(&self) -> String {
-            Self::text(self.0.load(Ordering::SeqCst))
+            Self::text(self.collected.load(Ordering::SeqCst))
         }
     }
 
@@ -9626,8 +9636,10 @@ mod tests {
         fn collect<'a>(
             &'a self,
             _: &'a AgentConfig,
+            context: &'a SlotContext,
         ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
-            let collected = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            self.contexts.lock().unwrap().push(context.clone());
+            let collected = self.collected.fetch_add(1, Ordering::SeqCst) + 1;
             Box::pin(async move {
                 let mut slots = ResolvedSlots::default();
                 slots.insert(
@@ -9676,6 +9688,27 @@ mod tests {
             assert_ne!(kept_slots, first_slots, "{RECOLLECTED}");
             assert_eq!(kept, first, "{PREFIX_KEPT}");
             assert!(rebuilt.contains(rebuilt_slots.as_str()), "{REBUILT}");
+        });
+    }
+
+    #[test]
+    fn slot_collection_sees_the_selected_model_and_mode() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let slots = Arc::new(CountingSlots::default());
+            session.slots = Arc::clone(&slots) as Arc<dyn PromptSlotSource>;
+            let handle = session.spawn(false).await;
+            let mut input = prompt(PROMPT);
+            input.mode = AgentMode::ReadOnly;
+            handle.queue.prompt(input).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let contexts = slots.contexts.lock().unwrap();
+            let at_startup = SlotContext::new(&session.model, &AgentMode::Build);
+            let in_turn = SlotContext::new(&session.model, &AgentMode::ReadOnly);
+            assert_eq!(contexts.first(), Some(&at_startup));
+            assert_eq!(contexts.last(), Some(&in_turn));
         });
     }
 

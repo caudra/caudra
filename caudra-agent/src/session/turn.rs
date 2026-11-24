@@ -146,11 +146,29 @@ pub struct TurnRoute {
     pub effective: Arc<ModelSlot>,
 }
 
+/// The session a [`PromptSlotSource`] fills slots for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotContext {
+    /// The selected model as `provider/model`, the form `-m` takes.
+    pub model: String,
+    pub mode: AgentMode,
+}
+
+impl SlotContext {
+    pub fn new(model: &Model, mode: &AgentMode) -> Self {
+        Self {
+            model: model.spec(),
+            mode: mode.clone(),
+        }
+    }
+}
+
 /// Where a session's per-turn prompt slots come from.
 pub trait PromptSlotSource: Send + Sync {
     fn collect<'a>(
         &'a self,
         config: &'a AgentConfig,
+        context: &'a SlotContext,
     ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>>;
 }
 
@@ -158,6 +176,7 @@ impl PromptSlotSource for ResolvedSlots {
     fn collect<'a>(
         &'a self,
         _: &'a AgentConfig,
+        _: &'a SlotContext,
     ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
         Box::pin(std::future::ready(self.clone()))
     }
@@ -517,9 +536,11 @@ impl TurnAssembler {
         self.plan.as_ref()
     }
 
-    /// The prompt slots the session's source holds now.
+    /// The prompt slots the session's source holds now, for its selected
+    /// model and mode.
     pub async fn prompt_slots(&self) -> ResolvedSlots {
-        self.slots.collect(&self.base.config).await
+        let context = SlotContext::new(&self.model_slot.load().model, &self.mode.load());
+        self.slots.collect(&self.base.config, &context).await
     }
 
     pub fn has_session_plan(&self) -> bool {
@@ -746,7 +767,7 @@ impl TurnAssembler {
             &input.thinking,
             &route,
         );
-        let slots = self.slots.collect(&self.base.config).await;
+        let slots = self.prompt_slots().await;
         self.context_system = self.compose_system(
             &slots,
             &self.effective_tool_filter(),
@@ -832,7 +853,7 @@ impl TurnAssembler {
                 input.preamble.extend(messages);
             }
         }
-        let slots = self.slots.collect(&self.base.config).await;
+        let slots = self.prompt_slots().await;
         let live = self.compose_system(
             &slots,
             &self.effective_tool_filter(),
@@ -1303,7 +1324,7 @@ impl ContextRefresh for TurnAssembler {
             );
             let tool_filter =
                 session_tool_filter(&definitions.declared, &definitions.hosted, active.mode);
-            let slots = self.slots.collect(&self.base.config).await;
+            let slots = self.prompt_slots().await;
             let system = self.compose_system(
                 &slots,
                 &tool_filter,

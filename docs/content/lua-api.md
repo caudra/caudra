@@ -424,11 +424,18 @@ appear alongside other plugins' hints. If you need to own the whole slot
 
 Throws if you pass a singleton slot name.
 
+A content function runs while the session builds its prompt, and the UI
+may be waiting for it. Calls that go through the UI, such as
+`caudra.model`, `caudra.session`, `caudra.task`, `caudra.api.run_command`,
+and `caudra.ui.open_editor`, return `nil, "not available in a prompt hint"`
+there. Read the model and mode from `ctx` instead, and pick the audience
+with `prompt`.
+
 **Parameters:**
 
 - `{spec}` (`table`) Hint specification:
   - `slot` (`string`) Required. Aggregate slot name (e.g. "tool_usage", "general").
-  - `content` (`string|function`) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+  - `content` (`string|function`) Required. Static text, or a `function(config, ctx)` that returns a string or nil. `config` is the effective agent config. `ctx.model` is the session's model as `"provider/model"`, and `ctx.mode` is `"build"`, `"plan"`, or `"read_only"`. Max 1 MiB.
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
 
 **Example:**
@@ -437,6 +444,15 @@ Throws if you pass a singleton slot name.
 caudra.api.register_prompt_hint({
   slot = "tool_usage",
   content = "- Prefer **grep** over reading entire files.",
+})
+caudra.api.register_prompt_hint({
+  slot = "general",
+  prompt = "system",
+  content = function(_, ctx)
+    if ctx.mode == "plan" then
+      return "- Keep the plan short."
+    end
+  end,
 })
 ```
 
@@ -496,7 +512,7 @@ Throws if you pass an aggregate slot name.
 
 - `{spec}` (`table`) Spec fields mirror `register_prompt_hint`:
   - `slot` (`string`) Required. Singleton slot name (e.g. "identity", "tone").
-  - `content` (`string|function`) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+  - `content` (`string|function`) Required. Static text, or a `function(config, ctx)` that returns a string or nil, called as in `register_prompt_hint`. Max 1 MiB.
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids.
 
 **Example:**
@@ -2772,7 +2788,9 @@ caudra.log.error("failed to connect to API")
 The model behind the focused session. Good for a keybind that flips
 between your two go-to models, or lifts thinking for one hard question.
 Without an interactive UI every function returns
-`nil, "no interactive UI attached"`.
+`nil, "no interactive UI attached"`. Inside a prompt hint's content
+function every one returns `nil, "not available in a prompt hint"`.
+Read the hint's `ctx.model` there instead.
 
 ---
 
@@ -4649,7 +4667,7 @@ To open a file without leaving Caudra, use `caudra.ui.open_workbench`.
 
 - `{path}` (`string`) File to open.
 
-**Returns:** (`integer`) Editor exit code, or -1 if the action could not be dispatched.
+**Returns:** (`integer`, `string|nil`) Editor exit code, or -1 and an error message if the editor could not be opened.
 
 **Example:**
 

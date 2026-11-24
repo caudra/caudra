@@ -11,6 +11,7 @@ use caudra_agent::AgentMode;
 use caudra_agent::decisions::{remove_decision_endpoint, save_decision_endpoint};
 use caudra_agent::mcp::{McpSession, config as mcp_config, oauth as mcp_oauth};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+use caudra_agent::session::turn::SlotContext;
 use caudra_agent::template::{self, Vars};
 use caudra_agent::tools::native::skill::{
     self, SkillDirCandidate, SkillInventoryEntry, SkillServe,
@@ -1985,7 +1986,6 @@ pub fn prompt(
     } else {
         load_instruction_text(&cwd_str)
     };
-    let slots = host.event_handle().collect_prompt_slots(&config.agent);
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = cli
         .system_prompt_profile
@@ -2053,6 +2053,9 @@ pub fn prompt(
         return Ok(());
     }
 
+    let slots = host
+        .event_handle()
+        .collect_prompt_slots(&config.agent, &SlotContext::new(&model, &mode));
     let slots = execution::execution_slots(
         &slots,
         &config.agent,

@@ -1233,8 +1233,12 @@ async fn winsaveview(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
 ) -> LuaResult<Pair<Table>> {
-    let view =
-        try_pair!(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::WinSaveView { reply_tx }).await);
+    let view = try_pair!(
+        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::WinSaveView {
+            reply_tx
+        })
+        .await
+    );
     let t = lua.create_table()?;
     t.set("topline", i64::from(view.scroll_top) + 1)?;
     t.set("line_count", view.line_count)?;
@@ -1257,13 +1261,17 @@ async fn winsaveview(
 /// caudra.fn.winrestview({ topline = 1 })
 #[lua_fn]
 fn winrestview(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
     view: Table,
 ) -> LuaResult<Pair<bool>> {
     let topline = view.get::<Option<i64>>("topline")?.unwrap_or(1);
     let scroll_top = topline.saturating_sub(1).clamp(0, u32::MAX as i64) as u32;
-    try_pair!(ui_send(tx.as_ref(), UiAction::WinRestView { scroll_top }));
+    try_pair!(ui_send(
+        lua,
+        tx.as_ref(),
+        UiAction::WinRestView { scroll_top }
+    ));
     Ok((Some(true), None))
 }
 

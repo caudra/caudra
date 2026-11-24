@@ -20,11 +20,11 @@ use caudra_agent::headless::{
     PreparedInteractive, TabRuntime,
 };
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
+use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{ForkInto, ForkPlace};
 use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
-use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_at,
 };
@@ -1713,7 +1713,8 @@ fn interactive_params(
         timeouts: params.timeouts,
         prompt_slots: tab
             .and_then(|tab| tab.prompt_slots.clone())
-            .unwrap_or_else(|| Arc::clone(&runtime.prompt_slots) as Arc<dyn PromptSlotSource>),
+            .or_else(|| runtime.prompt_slots.clone())
+            .unwrap_or_else(|| Arc::new(ResolvedSlots::default())),
         thinking: start.thinking,
         fast,
         system_prompt_profile,

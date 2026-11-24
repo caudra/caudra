@@ -258,6 +258,7 @@ fn session_host(session: &TempDir) -> (Arc<ToolRegistry>, PluginHost) {
         Arc::clone(&registry),
         true,
         Some(session.path().to_path_buf()),
+        true,
     )
     .unwrap();
     (registry, host)

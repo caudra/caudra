@@ -223,6 +223,7 @@ fn runtime_resolver(
                     skipped.jit,
                     Arc::clone(&registry),
                     Some(cwd.clone()),
+                    false,
                 )?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
@@ -251,11 +252,7 @@ fn runtime_resolver(
                 };
                 Ok(AcpRuntime {
                     custom_commands: Arc::from(custom_commands),
-                    prompt_slots: Arc::new(
-                        plugin_host
-                            .event_handle()
-                            .collect_prompt_slots(&config.agent),
-                    ),
+                    prompt_slots: Some(Arc::new(plugin_host.event_handle())),
                     host_lua: Some(Arc::new(SessionLua {
                         lua: plugin_host.event_handle(),
                         forks: Arc::clone(&forks),

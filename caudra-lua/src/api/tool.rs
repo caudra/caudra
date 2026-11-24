@@ -929,7 +929,7 @@ async fn run_command(
 ) -> LuaResult<Pair<bool>> {
     let depth = command_depth(&lua).saturating_add(1);
     let reply = try_pair!(
-        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {
+        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::RunCommand {
             cmdline,
             depth,
             reply_tx,
@@ -949,15 +949,31 @@ async fn run_command(
 ///
 /// Throws if you pass a singleton slot name.
 ///
+/// A content function runs while the session builds its prompt, and the UI
+/// may be waiting for it. Calls that go through the UI, such as
+/// `caudra.model`, `caudra.session`, `caudra.task`, `caudra.api.run_command`,
+/// and `caudra.ui.open_editor`, return `nil, "not available in a prompt hint"`
+/// there. Read the model and mode from `ctx` instead, and pick the audience
+/// with `prompt`.
+///
 /// @param spec table Hint specification:
 ///   slot    (string)         Required. Aggregate slot name (e.g. "tool_usage", "general").
-///   content (string|function) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+///   content (string|function) Required. Static text, or a `function(config, ctx)` that returns a string or nil. `config` is the effective agent config. `ctx.model` is the session's model as `"provider/model"`, and `ctx.mode` is `"build"`, `"plan"`, or `"read_only"`. Max 1 MiB.
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids (e.g. "system").
 /// @return
 /// @example
 /// caudra.api.register_prompt_hint({
 ///   slot = "tool_usage",
 ///   content = "- Prefer **grep** over reading entire files.",
+/// })
+/// caudra.api.register_prompt_hint({
+///   slot = "general",
+///   prompt = "system",
+///   content = function(_, ctx)
+///     if ctx.mode == "plan" then
+///       return "- Keep the plan short."
+///     end
+///   end,
 /// })
 #[lua_fn]
 fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> {
@@ -996,7 +1012,7 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
 ///
 /// @param spec table Spec fields mirror `register_prompt_hint`:
 ///   slot    (string)         Required. Singleton slot name (e.g. "identity", "tone").
-///   content (string|function) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+///   content (string|function) Required. Static text, or a `function(config, ctx)` that returns a string or nil, called as in `register_prompt_hint`. Max 1 MiB.
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids.
 /// @return
 /// @example

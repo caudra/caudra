@@ -66,9 +66,9 @@ use caudra_agent::automation::http::HttpClient;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
-use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
@@ -157,7 +157,9 @@ pub struct AcpRuntime {
     pub snapshots: SnapshotsConfig,
     /// Where a session spawned here records its file changes.
     pub change_stores: ChangeStores,
-    pub prompt_slots: Arc<ResolvedSlots>,
+    /// Collected for each session on its own model and mode. Without one a
+    /// session has no plugin prompt slots.
+    pub prompt_slots: Option<Arc<dyn PromptSlotSource>>,
     /// Runs what only the session's own plugins run for a controller across a link. Without
     /// it the host refuses those asks.
     pub host_lua: Option<Arc<dyn HostLua>>,
