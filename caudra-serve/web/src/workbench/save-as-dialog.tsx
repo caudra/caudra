@@ -6,9 +6,8 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE } from "@/lib/node"
-import { THIS_MACHINE } from "#web/nodes/nodes-panel"
 import { PLACE_SEPARATOR, worktreeName } from "@/projects/api"
-import { everyProject, nodeLabel, useApp } from "@/store"
+import { everyProject, hubName, nodeLabel, useApp } from "@/store"
 import { CAUDRA_TITLES } from "./caudra-panel"
 import { WorkbenchError } from "@/workbench/client"
 import { extensionFor } from "./language"
@@ -54,7 +53,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   const worktrees = projects.flatMap(browsable)
   const machines = useApp(useShallow(state => Object.fromEntries(projects.map(project => {
     const node = nodeOf(project)
-    return [node, node === SELF_NODE ? THIS_MACHINE : nodeLabel(state, node)]
+    return [node, node === SELF_NODE ? hubName(state) : nodeLabel(state, node)]
   }))))
   const current = useWorktree()
   const [chosen, setChosen] = useState(() => current ? keyOf(current) : worktrees[0] ? keyOf(worktrees[0]) : null)

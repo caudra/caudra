@@ -102,14 +102,19 @@ export function hubName(state: Pick<AppState, "info">): string {
   return state.info?.name ?? state.info?.host ?? THIS_SERVER
 }
 
-/** The machine `node` names. The server's own is named only once another
- * machine is paired, as nothing else needs telling apart. A session's own
+/** The name of the machine `node` names. The server's own is named only
+ * once another machine is paired, as nothing else needs telling apart. */
+export function machineLabel(state: Pick<AppState, "nodeListing" | "info">, node: NodeId): string | null {
+  if (node !== SELF_NODE) return nodeLabel(state, node)
+  return remoteMachines(state).length > 0 ? hubName(state) : null
+}
+
+/** The machine `node` names, as `machineLabel` names it. A session's own
  * status says best whether its holder is offline. */
 export function machineOf(state: AppState, node: NodeId, sessionId: string | null = null): Machine | null {
-  if (node === SELF_NODE) {
-    return remoteMachines(state).length > 0 ? { node, label: hubName(state), reach: "online", hub: true } : null
-  }
-  return { node, label: nodeLabel(state, node), reach: reachOf(state, node, sessionId) }
+  const label = machineLabel(state, node)
+  if (label === null) return null
+  return node === SELF_NODE ? { node, label, reach: "online", hub: true } : { node, label, reach: reachOf(state, node, sessionId) }
 }
 
 /** Whether the page can change what `node` holds now: always for the

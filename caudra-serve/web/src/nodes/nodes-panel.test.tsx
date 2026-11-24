@@ -260,7 +260,7 @@ test.each([
   await act(() => store.getState().refreshNodes())
 
   const card = container.querySelector<HTMLElement>(HUB_CARD)!
-  expect(container.querySelector("li")).toBe(card)
+  expect(container.querySelector<HTMLElement>("li")).toBe(card)
   expect(card.querySelector('[data-testid="hub-label"]')?.textContent).toBe(HUB_HOST)
   expect(card.querySelector('[data-testid="hub-chip"]')?.textContent).toBe(HUB)
   expect(card.textContent).not.toContain(THIS_MACHINE)

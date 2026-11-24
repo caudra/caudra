@@ -71,13 +71,13 @@ import {
 } from "#web/components/ui/dropdown-menu"
 import type { TitlePart } from "#web/lib/document-title"
 import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
-import { nodeOf, SELF_NODE } from "@/lib/node"
+import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import { NO_PROJECTS } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
-import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
+import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
@@ -180,7 +180,7 @@ export function useTabFace(tab: CenterTab): TabFace {
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
-  const machine = useApp((state) => ((tab.kind === "terminal" || tab.kind === "chat") && tab.node !== SELF_NODE ? nodeLabel(state, tab.node) : null))
+  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" ? machineLabel(state, tab.node) : null))
   const chatTitle = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
   )

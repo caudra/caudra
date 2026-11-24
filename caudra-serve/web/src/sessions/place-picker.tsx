@@ -4,12 +4,11 @@ import { useShallow } from "zustand/react/shallow"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { THIS_MACHINE } from "#web/nodes/nodes-panel"
 import { PROCESS_KINDS } from "@/nodes/api"
 import { instancePolicy, soleInstance } from "@/nodes/routing"
 import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"
-import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { hubName, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "@/workbench/client"
 
@@ -35,6 +34,7 @@ export default function PlacePicker({
 }) {
   const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
+  const hub = useApp(hubName)
   const [node, setNode] = useState<NodeId>(() => {
     const initial = place?.node ?? SELF_NODE
     const remote = remotes.find((machine) => machine.id === initial)
@@ -136,7 +136,7 @@ export default function PlacePicker({
           <label className="grid min-w-0 gap-1.5 text-sm">
             Machine
             <select aria-label="Machine" className={SELECT} value={node} onChange={(event) => chooseNode(event.target.value as NodeId)}>
-              <option value={SELF_NODE}>{THIS_MACHINE}</option>
+              <option value={SELF_NODE}>{hub}</option>
               {remotes.map((remote) => {
                 const why = newSessionRefusal(remote)
                 return (

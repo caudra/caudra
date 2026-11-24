@@ -116,6 +116,21 @@ test("an online machine's chip and a panel name only the machine", () => {
   expect(markup).not.toContain(`· ${REACH_TEXT.online}`)
 })
 
+test("a hub chat's chip and panel name the hub once another machine is paired", () => {
+  const app = store()
+  app.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, name: HUB } })
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={app}>
+      <MachineChip node={SELF_NODE} sessionId={SESSION} />
+      <MachineName node={SELF_NODE} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toContain(`>${HUB}</span>`)
+  expect(markup).toContain(`On ${HUB}`)
+  expect(markup).toContain("lucide-server")
+})
+
 test("the server's own node shows no chip or panel name while no other is paired", () => {
   const markup = renderToStaticMarkup(
     <StoreContext.Provider value={store({ listed: null })}>

@@ -97,6 +97,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
   const phone = info.project.name.startsWith("phone")
   const machine = await nodeMachine(runtime, info.project.name)
   const label = `Build box ${info.project.name} in the third rack of the east data hall`
+  const hubName = `Studio ${info.project.name}`
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
@@ -150,6 +151,14 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       const ours = sheet.getByTestId("node-card").filter({ has: page.getByTestId("node-label").getByText(label, { exact: true }) })
       await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })
       id = (await ours.getAttribute("data-node-id"))!
+      const hub = sheet.getByTestId("hub-card")
+      await expect(hub.getByTestId("hub-chip")).toHaveText("Hub")
+      await hub.getByRole("button", { name: /^Actions for / }).click()
+      await page.getByTestId("rename-hub").click()
+      await hub.getByRole("textbox", { name: "Server name", exact: true }).fill(hubName)
+      await hub.getByRole("button", { name: "Save", exact: true }).click()
+      await expect(hub.getByTestId("hub-label")).toHaveText(hubName)
+
       await ours.getByTestId("node-label").click()
       const details = page.getByTestId("node-details")
       await expect(details.getByTestId("node-policy")).toBeVisible()
@@ -159,6 +168,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(sheet).not.toBeVisible()
       await showProjects()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })).toContainText(label)
+      await expect(page.locator('[data-testid="machine-projects"][data-node="self"]').filter({ visible: true })).toContainText(hubName)
       await hideProjects()
     })
 

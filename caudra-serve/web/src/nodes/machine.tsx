@@ -1,4 +1,4 @@
-import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon } from "lucide-react"
+import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon, ServerIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -26,13 +26,18 @@ export const REACH_ICONS: Record<Reach, ReactNode> = {
   version: <OctagonXIcon aria-hidden />,
 }
 
+/** How `machine` reaches the page, the server's own by its own icon. */
+export function machineIcon(machine: Machine): ReactNode {
+  return machine.hub ? <ServerIcon aria-hidden /> : REACH_ICONS[machine.reach]
+}
+
 /** `machine`'s name, and how it reaches the page unless it is online. */
 export function machineLine(machine: Machine): string {
   return machine.reach === "online" ? machine.label : `${machine.label} · ${REACH_TEXT[machine.reach]}`
 }
 
-/** The linked machine a session works on and how it reaches the page;
- * nothing for the server's own. */
+/** The machine a session works on and how it reaches the page; nothing for
+ * the server's own while no other machine is paired. */
 export function MachineChip({ node, sessionId, className }: { node: NodeId; sessionId: string; className?: string }) {
   const machine = useApp(useShallow((state) => machineOf(state, node, sessionId)))
   if (machine === null) return null
@@ -44,14 +49,15 @@ export function MachineChip({ node, sessionId, className }: { node: NodeId; sess
       data-testid="node-chip"
       data-reach={machine.reach}
     >
-      {REACH_ICONS[machine.reach]}
+      {machineIcon(machine)}
       <span className="max-w-40 truncate">{machine.label}</span>
       {machine.reach !== "online" && <span>· {REACH_TEXT[machine.reach]}</span>}
     </Badge>
   )
 }
 
-/** Names the machine a panel shows, when it is not the server's own. */
+/** Names the machine a panel shows, the server's own only once another
+ * machine is paired. */
 export function MachineName({ node }: { node: NodeId }) {
   const machine = useApp(useShallow((state) => machineOf(state, node)))
   if (machine === null) return null
@@ -61,7 +67,7 @@ export function MachineName({ node }: { node: NodeId }) {
       data-testid="panel-machine"
       data-reach={machine.reach}
     >
-      <MonitorIcon aria-hidden className="size-3" />
+      {machine.hub ? <ServerIcon aria-hidden className="size-3" /> : <MonitorIcon aria-hidden className="size-3" />}
       <span className="max-w-40 truncate">On {machine.label}</span>
     </span>
   )

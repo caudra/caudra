@@ -13,6 +13,8 @@ const NODE = nodeIdSchema.parse("r".repeat(43))
 const CLOSED = nodeIdSchema.parse("c".repeat(43))
 const LABEL = "build box"
 const CLOSED_LABEL = "kiosk"
+const HOST = "gpu-01"
+const HUB = "Studio"
 const ROOT = "/srv/build"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const MAIN: Worktree = { id: "app", root: "/work/app", branch: "main", main: true, sessions: [] }
@@ -71,6 +73,7 @@ function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, 
   const pick = mock((_place: SessionPlace) => undefined)
   store.setState({
     nodeListing: { kind: "listed", nodes },
+    info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, host: HOST, name: HUB },
     projectTree,
     nodeProjects: { [NODE]: [] },
     refreshProjects: async () => undefined,
@@ -106,11 +109,12 @@ function options(container: HTMLElement, label: string) {
   }))
 }
 
-test("the machine comes first, and one that allows no new sessions is offered disabled with why", () => {
+test("the machine comes first, the hub by its name, and one that allows no new sessions is offered disabled with why", () => {
   const { container } = mountPicker()
 
   expect(container.querySelector("select")?.getAttribute("aria-label")).toBe("Machine")
-  expect(options(container, "Machine").slice(1)).toEqual([
+  expect(options(container, "Machine")).toEqual([
+    { value: SELF_NODE, text: HUB, disabled: false },
     { value: NODE, text: LABEL, disabled: false },
     { value: CLOSED, text: `${CLOSED_LABEL} · ${NO_NEW_SESSIONS}`, disabled: true },
   ])
