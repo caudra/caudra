@@ -20,9 +20,11 @@ import { Button } from "~/ui/button"
 import { EmptyState } from "~/ui/empty-state"
 import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 import { placeLine, SessionRow } from "~/sessions/session-row"
+import { RunningTerminals, useAnyRunningTerminal, useRefreshTerminals } from "~/terminal/running"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { SectionHeader } from "~/ui/section-header"
 
 const NO_SESSIONS = "No sessions yet."
 const START_ONE = "Start a session"
@@ -38,6 +40,7 @@ const SEARCHING = "Searching…"
 const NO_MATCHES = "No session matches."
 const STILL_INDEXING = "Still indexing. More may match soon."
 const THIS_SERVER = "This server"
+export const SESSIONS = "Sessions"
 
 function Empty({ filter, showAll }: { filter: TriageFilter; showAll: () => void }) {
   if (filter === "needs") return <EmptyState testID="inbox-empty" icon={icons.approve} text={INBOX_EMPTY} action={<Button tone="outline" label={SHOW_ALL} onPress={showAll} />} />
@@ -114,6 +117,8 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
   const clearSearch = useApp((state) => state.clearSearch)
   const saved = useApp((state) => (state.listed === null ? state.savedCopy : null))
   const listed = useApp((state) => state.listed)
+  const refreshTerminals = useRefreshTerminals()
+  const anyTerminal = useAnyRunningTerminal()
   const triaged = useTriage(useOrganized())
   const savedRows = useMemo(() => (saved === null ? null : shownOrder(organize(saved.listed, () => null))), [saved])
   const [picked, setPicked] = useState<TriageFilter | null>(null)
@@ -149,7 +154,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
   async function refresh() {
     setRefreshing(true)
     try {
-      await (online ? Promise.all([refreshSessions(), refreshLooked(), refreshNotifications(deviceTimeZone())]) : connection.wake())
+      await (online ? Promise.all([refreshSessions(), refreshLooked(), refreshNotifications(deviceTimeZone()), refreshTerminals()]) : connection.wake())
     } finally {
       setRefreshing(false)
     }
@@ -208,19 +213,19 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
           sections={groups.map((group) => ({ key: group.key, label: group.label, data: group.rows }))}
           keyExtractor={(row) => row.id}
           renderItem={({ item }) => <SessionRow session={item} />}
-          renderSectionHeader={({ section }) =>
-            section.label === "" ? null : (
-              <Text accessibilityRole="header" className="border-b border-border bg-muted px-4 py-1 text-xs font-medium text-muted-foreground">
-                {section.label}
-              </Text>
-            )
-          }
+          renderSectionHeader={({ section }) => {
+            const label = section.label === "" && anyTerminal ? SESSIONS : section.label
+            return label === "" ? null : <SectionHeader label={label} />
+          }}
           stickySectionHeadersEnabled
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} />}
           onEndReached={() => {
             if (filter === "all" || filter === "finished") void showMore()
           }}
-          ListHeaderComponent={listError !== null ? <Notice tone="danger" className={SCREEN_NOTICE} text={listError} /> : undefined}
+          ListHeaderComponent={<>
+            {listError !== null && <Notice tone="danger" className={SCREEN_NOTICE} text={listError} />}
+            <RunningTerminals />
+          </>}
           ListFooterComponent={nextCursor !== null && (filter === "all" || filter === "finished") ? <ActivityIndicator className="p-4" /> : undefined}
           ListEmptyComponent={unlisted && saved === null ? <ActivityIndicator className="p-8" /> : <Empty filter={filter} showAll={() => setPicked("all")} />}
         />

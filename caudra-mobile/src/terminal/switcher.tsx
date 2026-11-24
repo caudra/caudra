@@ -3,13 +3,12 @@ import type { ColorValue } from "react-native"
 import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { newTerminalRefusal, remoteMachines, shownTerminals, StoreContext, terminalKey, useApp } from "@/store"
 import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
-import { THIS_MACHINE } from "~/sessions/new-session"
-import { TerminalPills, terminalMeta } from "~/terminal/rows"
+import { TerminalPills, terminalPlace } from "~/terminal/rows"
 import { ActionMenu, type MenuAction } from "~/ui/action-menu"
 import { HeaderTitleButton } from "~/ui/header-title-button"
 import { IconButton } from "~/ui/icon-button"
@@ -19,7 +18,6 @@ export const SWITCH_TERMINAL = "Switch terminal"
 export const NEW_TERMINAL = "New terminal"
 export const ALL_TERMINALS = "All terminals"
 const ONLINE = "online"
-const MACHINE_SEPARATOR = " · "
 
 /** The terminal a screen shows, and its check that the screen still shows after an await. */
 type Shown = { node: NodeId; id: number; current: () => () => boolean }
@@ -39,11 +37,6 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
     refreshTerminals().catch((error: unknown) => console.debug("Caudra could not list the linked machines' terminals", error))
   }, [refreshTerminals])
 
-  function machine(terminal: TerminalInfo): string | undefined {
-    const terminalNode = nodeOf(terminal)
-    return terminalNode === SELF_NODE ? THIS_MACHINE : remotes.find((remote) => remote.id === terminalNode)?.label
-  }
-
   const actions: MenuAction[] = [
     ...terminals.map((terminal) => {
       const here = isShown(terminal, { node, id })
@@ -52,7 +45,7 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
         icon: icons.terminal,
         title: terminalLabel(terminal),
         pills: <TerminalPills terminal={terminal} />,
-        meta: remotes.length > 0 ? [machine(terminal), terminalMeta(terminal)].filter(Boolean).join(MACHINE_SEPARATOR) : terminalMeta(terminal),
+        meta: terminalPlace(terminal, remotes),
         selected: here,
         onPress: () => {
           if (!here) router.replace(terminalHref(nodeOf(terminal), terminal.id))

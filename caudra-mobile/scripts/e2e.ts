@@ -679,6 +679,7 @@ try {
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))
     await maestro("markdown")
     // The active decision endpoint applies to sessions started after it changes, so decisions.yaml starts one.
+    await maestro("home-terminal")
     await run(BINARY, ["decisions", "use", DECISIONS_ENDPOINT])
     try {
       await maestro("decisions")

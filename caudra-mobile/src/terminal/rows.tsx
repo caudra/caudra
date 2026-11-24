@@ -1,17 +1,28 @@
-import { nodeOf } from "@/lib/node"
+import { nodeOf, SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
 import { terminalKey, useApp } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import { progressLabel } from "@/terminal/signals"
+import { THIS_MACHINE } from "~/sessions/new-session"
 import { progressTone } from "~/terminal/progress"
 import { StatusPill } from "~/ui/status-pill"
 
 const LOGIN_SHELL = "Login shell · "
 const EXITED = "Exited"
 const RUNNING = "Running"
+const MACHINE_SEPARATOR = " · "
 
 /** What a terminal's row says under its label: its directory, and whether it runs a login shell. */
 export function terminalMeta(terminal: TerminalInfo): string {
   return terminal.command === null ? `${LOGIN_SHELL}${terminal.cwd}` : terminal.cwd
+}
+
+/** [`terminalMeta`], led by the terminal's machine once the server links `remotes`. */
+export function terminalPlace(terminal: TerminalInfo, remotes: readonly LinkedNode[]): string {
+  if (remotes.length === 0) return terminalMeta(terminal)
+  const node = nodeOf(terminal)
+  const machine = node === SELF_NODE ? THIS_MACHINE : remotes.find((remote) => remote.id === node)?.label
+  return [machine, terminalMeta(terminal)].filter(Boolean).join(MACHINE_SEPARATOR)
 }
 
 /** Whether a terminal runs, and while it does, the progress its program last reported. */

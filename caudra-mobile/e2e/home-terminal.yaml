@@ -1,0 +1,57 @@
+appId: ${APP_ID}
+---
+# Runs in the chat terminal-osc.yaml left. Goes home, starts a shell from the header's terminal button in the first
+# directory the picker offers, and after Back finds it under Terminals on home. Its row opens it again, and End leaves
+# home with no Terminals section. The flow ends back in the chat.
+- back
+- extendedWaitUntil:
+    visible:
+      id: new-terminal
+    timeout: 30000
+- assertNotVisible:
+    id: home-terminals
+- tapOn:
+    id: new-terminal
+- extendedWaitUntil:
+    visible:
+      id: shell-directory
+    timeout: 30000
+- waitForAnimationToEnd
+- tapOn:
+    id: shell-directory
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: terminal
+    timeout: 30000
+- extendedWaitUntil:
+    visible: "Show keyboard"
+    timeout: 30000
+- runFlow: dismiss-warning.yaml
+- back
+- extendedWaitUntil:
+    visible:
+      id: home-terminals
+    timeout: 30000
+- tapOn:
+    id: home-terminal-.*
+- extendedWaitUntil:
+    visible:
+      id: terminal
+    timeout: 30000
+- tapOn:
+    id: terminal-end
+- extendedWaitUntil:
+    visible:
+      id: new-terminal
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible:
+      id: home-terminals
+    timeout: 30000
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000

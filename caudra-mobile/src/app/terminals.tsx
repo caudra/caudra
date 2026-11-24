@@ -1,21 +1,19 @@
 import { useCallback, useContext, useState, type ReactNode } from "react"
-import { RefreshControl, ScrollView, Text, View } from "react-native"
+import { RefreshControl, ScrollView, View } from "react-native"
 import { router, Stack, useFocusEffect } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { errorMessage } from "@/lib/error-message"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { newTerminalRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { newTerminalRefusal, remoteMachines, StoreContext, useApp } from "@/store"
 import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
 import { ServerScreen } from "~/servers/server-screen"
-import { THIS_MACHINE } from "~/sessions/new-session"
-import { shellDirectories } from "~/terminal/pick"
+import { DirectoryChoice, MachineChoice, OFFLINE, useStartTerminal } from "~/terminal/new-terminal"
 import { TerminalPills, terminalMeta } from "~/terminal/rows"
 import { ActionMenu } from "~/ui/action-menu"
-import { ChoiceChips } from "~/ui/choice-chips"
 import { confirmAction } from "~/ui/confirm-action"
 import { EmptyState } from "~/ui/empty-state"
 import { IconButton } from "~/ui/icon-button"
@@ -29,11 +27,6 @@ const TITLE = "Terminals"
 const NEW = "New shell"
 const END = "End"
 const MORE_FOR = "More for"
-const MACHINE = "Machine"
-const CHOOSE_DIRECTORY = "Choose a directory"
-const LOADING_DIRECTORIES = "Loading directories…"
-const NO_DIRECTORIES = "No known directories."
-const OFFLINE = "The server is offline."
 const NO_TERMINALS = "No terminals on this machine."
 
 function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disabled: boolean; end: () => void }) {
@@ -63,14 +56,11 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
   const online = useApp((state) => state.connection === "online")
   const terminals = useApp(useShallow((state) => state.terminals.filter((terminal) => nodeOf(terminal) === node)))
   const refusal = useApp((state) => newTerminalRefusal(state, node))
-  const projects = useApp((state) => projectsOf(state, node))
-  const projectsError = useApp((state) => state.projectsError)
   const [choosing, setChoosing] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [focused, setFocused] = useState(false)
-  const current = useCurrentCheck(focused)
+  const { starting, start } = useStartTerminal(node, useCurrentCheck(focused))
   const allowed = online && refusal === null
 
   const refresh = useCallback(async () => {
@@ -95,21 +85,9 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
     }, [refresh])
   )
 
-  async function start(cwd: string) {
-    const still = current()
-    setStarting(true)
+  function choose(cwd: string) {
     setError(null)
-    try {
-      const started = await store.getState().openTerminal(cwd, undefined, node)
-      if (!still()) return
-      if (typeof started === "string") setError(started)
-      else {
-        setChoosing(false)
-        router.push(terminalHref(node, started.id))
-      }
-    } finally {
-      setStarting(false)
-    }
+    void start(cwd, (refused) => (refused === null ? setChoosing(false) : setError(refused)))
   }
 
   async function end(id: number) {
@@ -119,7 +97,6 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
     if (after.terminals.some((terminal) => terminal.id === id && nodeOf(terminal) === node)) setError(after.terminalError)
   }
 
-  const directories = choosing ? shellDirectories(projects, machine?.instances) : []
   return (
     <ScrollView
       className="flex-1 bg-background"
@@ -141,19 +118,7 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
           }}
         />
       </View>
-      {allowed && choosing && (
-        <View className="gap-2">
-          <Text accessibilityRole="header" className="font-medium text-foreground">
-            {CHOOSE_DIRECTORY}
-          </Text>
-          {directories.map((cwd) => (
-            <ListRow key={cwd} icon={icons.folder} title={cwd} disabled={starting || refreshing} onPress={() => void start(cwd)} />
-          ))}
-          {directories.length === 0 && (
-            <Text className="text-muted-foreground">{projectsError ?? (projects === null ? LOADING_DIRECTORIES : NO_DIRECTORIES)}</Text>
-          )}
-        </View>
-      )}
+      {allowed && choosing && <DirectoryChoice node={node} instances={machine?.instances} disabled={starting || refreshing} onChoose={choose} />}
       {!allowed && <Notice tone="warning" text={refusal ?? OFFLINE} />}
       {error && <Notice testID="terminals-error" tone="danger" text={error} />}
       {allowed && !error && !refreshing && terminals.length === 0 && <EmptyState testID="terminals-none" icon={icons.terminal} text={NO_TERMINALS} />}
@@ -173,19 +138,7 @@ function Terminals() {
   const node = machine?.id ?? SELF_NODE
   return (
     <MachineTerminals key={node} machine={machine}>
-      {remotes.length > 0 && (
-        <View className="gap-2">
-          <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">
-            {MACHINE}
-          </Text>
-          <ChoiceChips
-            label={MACHINE}
-            options={[{ value: SELF_NODE, label: THIS_MACHINE }, ...remotes.map((remote) => ({ value: remote.id, label: remote.label }))]}
-            chosen={node}
-            onChoose={setNode}
-          />
-        </View>
-      )}
+      <MachineChoice remotes={remotes} chosen={node} onChoose={setNode} />
     </MachineTerminals>
   )
 }

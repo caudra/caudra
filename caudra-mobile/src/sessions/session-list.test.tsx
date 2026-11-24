@@ -23,7 +23,7 @@ const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version
 const OTHER: ListedSession = { id: "other", cwd: "/elsewhere", title: "Tidy the docs", name: "other" }
 const CONNECTION = { wake: async () => undefined }
 
-jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
+jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))
 
 function blocked(session: string, kind: BlockKind = "permission"): SessionStatus {
   return { session, state: { blocked: kind }, subagents: [], more: 0, holder: "server" }
