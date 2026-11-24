@@ -1,5 +1,5 @@
 import { isSecretAsk } from "@/chat/question"
-import { doneCount, firstShown, todosOf, type TodoStatus } from "@/chat/todos/model"
+import { doneCount, firstShown, focusOf, todosOf, type TodoStatus } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
@@ -126,6 +126,18 @@ export function planLine(state: Pick<AppState, "statuses" | "sessions">, id: str
     done: todos.done,
     total: todos.total,
   }))
+}
+
+/** A plan line in words, for a screen reader: how far it is, and the step in focus. */
+export function planLabel(line: PlanLine): string {
+  const at = focusOf(line.steps)
+  const progress = `Plan: ${planProgress(line.done, line.total)} done`
+  return at === null ? progress : `${progress}. Now: ${line.steps[at]!.text}`
+}
+
+/** Where the step at `index` of a line's window sits in the whole plan, such as "Step 3 of 8". */
+export function stepPosition(line: PlanLine, index: number): string {
+  return `Step ${line.before + index + 1} of ${line.total}`
 }
 
 /** Whether a session waits on the user rather than works or rests. */

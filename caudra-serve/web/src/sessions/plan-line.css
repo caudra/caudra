@@ -1,0 +1,91 @@
+.plan-line {
+  --plan-dot: 0.4375rem;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  overflow: hidden;
+}
+.plan-step {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding-block: 0.25rem;
+}
+.plan-dot {
+  --plan-mark: var(--muted-foreground);
+  position: relative;
+  flex: none;
+  width: var(--plan-dot);
+  height: var(--plan-dot);
+  border: 1px solid var(--plan-mark);
+  border-radius: 9999px;
+  opacity: 0.7;
+}
+.plan-dot[data-status="completed"] {
+  --plan-mark: var(--git-added);
+  background: var(--plan-mark);
+  opacity: 1;
+}
+.plan-dot[data-status="in_progress"] {
+  --plan-mark: var(--tool-warning);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--plan-mark) 30%, transparent);
+  opacity: 1;
+}
+.plan-dot[data-status="cancelled"] {
+  background: var(--plan-mark);
+  opacity: 0.4;
+}
+.plan-link {
+  flex: none;
+  width: 0.5rem;
+  height: 1px;
+  background: var(--border);
+}
+.plan-link[data-done] {
+  background: color-mix(in oklab, var(--git-added) 60%, transparent);
+}
+.plan-more {
+  flex: none;
+  padding-inline: 0.25rem;
+  font-size: 0.625rem;
+  opacity: 0.7;
+}
+
+.plan-lineage-steps {
+  --plan-dot: 0.4375rem;
+  display: flex;
+  flex-direction: column;
+}
+.plan-lineage-step {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  gap: 0.5rem;
+  padding-bottom: 0.25rem;
+}
+.plan-lineage-step .plan-dot {
+  margin-top: calc((1rem - var(--plan-dot)) / 2);
+}
+.plan-lineage-step:not(:last-child)::after {
+  position: absolute;
+  top: calc(0.5rem + var(--plan-dot) / 2);
+  bottom: calc(-0.5rem + var(--plan-dot) / 2);
+  left: calc(var(--plan-dot) / 2 - 0.5px);
+  width: 1px;
+  background: var(--border);
+  content: "";
+}
+.plan-lineage-step[data-status="completed"]:not(:last-child)::after {
+  background: color-mix(in oklab, var(--git-added) 60%, transparent);
+}
+.plan-lineage-step[data-status="completed"] .plan-lineage-text,
+.plan-lineage-step[data-status="cancelled"] .plan-lineage-text {
+  color: var(--muted-foreground);
+}
+.plan-lineage-step[data-status="cancelled"] .plan-lineage-text {
+  text-decoration: line-through;
+}
+.plan-lineage-step[data-status="in_progress"] .plan-lineage-text {
+  font-weight: 500;
+  color: var(--foreground);
+}

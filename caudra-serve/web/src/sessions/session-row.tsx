@@ -42,6 +42,7 @@ import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "#web/lib/scroller"
 import { placeLabel } from "@/projects/api"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
+import { PlanDots } from "#web/sessions/plan-line"
 import { RailCard } from "#web/sessions/rail-card"
 import RenameSession, { RENAME_KEY } from "#web/sessions/rename-form"
 import {
@@ -49,8 +50,7 @@ import {
   ATTENTION_LABELS,
   needsUser,
   pinOrder,
-  planOf,
-  planSteps,
+  planLine,
   sessionAttention,
   type Attention,
 } from "@/sessions/organization"
@@ -309,12 +309,9 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const blocked = useApp((state) => state.sessionActionBusy || !machineReachable(state, nodeOf(session), session.id))
   const { move } = usePinMove(session)
   const title = useSessionLabel(session)
-  const steps = useApp((state) => {
-    const plan = pill === "working" ? planOf(state, session.id) : null
-    return plan && planSteps(plan.done, plan.total)
-  })
   const attentive = stopping || needsUser(pill)
-  const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? steps : updated
+  const plan = useApp((state) => (attentive || pill === "working" ? planLine(state, session.id) : null))
+  const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? null : updated
   const content = (
     <SidebarMenuButton
       ref={button}
@@ -369,7 +366,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
                 attentive && pill ? TONES[pill] : "text-muted-foreground",
                 !touch && UNDER_ACTIONS
               )}
-              data-testid={attentive ? "attention-pill" : steps ? "session-plan" : "session-age"}
+              data-testid={attentive ? "attention-pill" : "session-age"}
             >
               {word}
             </span>
@@ -385,6 +382,11 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
         </span>
+        {plan && (
+          <span className="pl-6 text-xs font-normal text-muted-foreground">
+            <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />
+          </span>
+        )}
       </span>
     </SidebarMenuButton>
   )

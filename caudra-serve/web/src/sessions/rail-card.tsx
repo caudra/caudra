@@ -1,7 +1,6 @@
 import { cn } from "cn"
 import { ClockIcon, CpuIcon, FolderIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import type { ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
 
 import { modelsOf } from "@/chat/machine/selectors"
 import { newestShell, type ChatTarget } from "@/chat/reveal"
@@ -12,7 +11,8 @@ import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
-import { age, ATTENTION_LABELS, JUST_NOW, planOf, planProgress, type Attention } from "@/sessions/organization"
+import { age, ATTENTION_LABELS, JUST_NOW, planLine, type Attention } from "@/sessions/organization"
+import { PlanLineage } from "#web/sessions/plan-line"
 import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
 import { Gauge } from "#web/status/strip"
@@ -66,7 +66,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
     onReveal()
     revealInChat(session, target)
   }
-  const plan = useApp(useShallow((state) => planOf(state, session.id)))
+  const plan = useApp((state) => planLine(state, session.id))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
   const listed = status?.subagents.slice(0, CARD_SUBAGENTS) ?? []
@@ -142,14 +142,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
             </button>
           </p>
         )}
-        {plan && (
-          <div className="flex items-center gap-2 text-muted-foreground" data-testid="card-plan">
-            <span className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
-              <span className="block h-full rounded-full bg-primary/60" style={{ width: `${(plan.done / plan.total) * 100}%` }} />
-            </span>
-            <span className="shrink-0 tabular-nums">{planProgress(plan.done, plan.total)}</span>
-          </div>
-        )}
+        {plan && <PlanLineage line={plan} />}
         {usage && (
           <p className={DETAIL} data-testid="card-context">
             {CONTEXT}

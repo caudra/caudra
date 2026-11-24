@@ -559,6 +559,11 @@ const SUBAGENTS = 2
 const SHELLS = 3
 const PLAN_DONE = 3
 const PLAN_TOTAL = 7
+const PLAN_ITEMS = Array.from({ length: PLAN_TOTAL }, (_, index) => ({
+  text: `step ${index}`,
+  status: index < PLAN_DONE ? ("completed" as const) : index === PLAN_DONE ? ("in_progress" as const) : ("pending" as const),
+}))
+const PLAN_LINE = '[data-testid="session-plan-line"]'
 const SUBAGENT_COUNT = '[data-testid="subagent-count"]'
 const SHELL_COUNT = '[data-testid="shell-count"]'
 const SR_ONLY = ".sr-only"
@@ -572,7 +577,7 @@ test("a row says where its session works, what it does in a word, and how many s
     projectTree: PROJECTS,
     statuses: {
       busy: statusOf("busy", "working", SUBAGENTS, SHELLS),
-      planned: { ...statusOf("planned", "working"), todos: { items: [], first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
+      planned: { ...statusOf("planned", "working"), todos: { items: PLAN_ITEMS, first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
       ending: { ...statusOf("ending", "working", 0, 0), stopping: true },
       quiet: statusOf("quiet", "idle"),
     },
@@ -585,6 +590,9 @@ test("a row says where its session works, what it does in a word, and how many s
   expect(row("busy").getAttribute("data-attention")).toBe("working")
   expect(row("busy").querySelector('[data-testid="attention-pill"], [data-testid="session-age"]')).toBeNull()
   expect(row("planned").querySelector('[data-testid="session-plan"]')?.textContent).toBe(planSteps(PLAN_DONE, PLAN_TOTAL))
+  expect(row("planned").querySelectorAll('[data-testid="plan-dot"]')).toHaveLength(PLAN_TOTAL)
+  expect(row("planned").querySelector('[data-testid="session-age"], [data-testid="attention-pill"]')).toBeNull()
+  for (const id of ["busy", "quiet"]) expect(row(id).querySelector(PLAN_LINE)).toBeNull()
   expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
   expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
   for (const id of ["ending", "quiet"]) {

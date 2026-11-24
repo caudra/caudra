@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
-import type { Ask } from "@/chat/types"
+import type { Ask, ChatSession } from "@/chat/types"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { listedSession, type ListedSession } from "@/sessions/api"
 import {
@@ -102,7 +102,7 @@ const longPlan = Array.from({ length: LONG_PLAN_STEPS }, (_, index) => ({
   priority: "high" as const,
   status: index < LONG_PLAN_FOCUS ? ("completed" as const) : index === LONG_PLAN_FOCUS ? ("in_progress" as const) : ("pending" as const),
 }))
-const loadedWith = (plan: typeof LOADED_PLAN) => ({ [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan } })
+const loadedWith = (plan: ChatSession["plan"]) => ({ [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan } })
 
 test("a loaded plan's line names its steps, and keeps one object while the list stays", () => {
   const state = { statuses: { [ROW.id]: { ...status("working"), todos: TOLD_TODOS } }, sessions: loadedWith(LOADED_PLAN) }
