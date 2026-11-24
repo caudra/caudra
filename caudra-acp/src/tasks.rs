@@ -14,7 +14,7 @@ use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{History, TaskCard};
 use caudra_providers::{ContentBlock, Message};
-use caudra_storage::id::{GenerationId, SessionId as CaudraSessionId};
+use caudra_storage::id::{GenerationId, MessageId, SessionId as CaudraSessionId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateDir, paths};
@@ -26,7 +26,7 @@ use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, invalid_target, params, parse_params};
 use crate::outbound::Caller;
 use crate::server::Server;
-use crate::{structured, translate};
+use crate::{restore, structured, translate};
 
 /// Sends a running agent task a message, or with `interrupt` replaces its
 /// current turn with one, as the `task_control` tool's guide does.
@@ -588,46 +588,62 @@ fn child_transcript_page(
         span.start,
         true,
     );
-    if updates.iter().any(|update| {
-        matches!(
-            update,
-            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
-        )
-    }) {
-        let db = SessionDatabase::open_read_only(storage).map_err(|error| internal(&error))?;
-        let ids: HashSet<_> = updates
-            .iter()
-            .filter_map(|update| match update {
-                SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
-                SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
-                _ => None,
-            })
-            .collect();
-        let mut outputs = HashMap::new();
-        let mut records = HashMap::new();
-        for id in ids {
-            if let Some(output) = db
-                .tool_output(session, &id)
-                .map_err(|error| internal(&error))?
-            {
-                outputs.insert(id.clone(), Arc::new(output));
+    let ids: HashSet<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
+            SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
+            _ => None,
+        })
+        .collect();
+    let prompts: HashSet<MessageId> = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::UserMessageChunk(chunk) => {
+                chunk.message_id.as_ref()?.to_string().parse().ok()
             }
-            if let Some(record) = db
-                .tool_record(session, &id)
+            _ => None,
+        })
+        .collect();
+    if !ids.is_empty() || !prompts.is_empty() {
+        let db = SessionDatabase::open_read_only(storage).map_err(|error| internal(&error))?;
+        if !ids.is_empty() {
+            let mut outputs = HashMap::new();
+            let mut records = HashMap::new();
+            for id in ids {
+                if let Some(output) = db
+                    .tool_output(session, &id)
+                    .map_err(|error| internal(&error))?
+                {
+                    outputs.insert(id.clone(), Arc::new(output));
+                }
+                if let Some(record) = db
+                    .tool_record(session, &id)
+                    .map_err(|error| internal(&error))?
+                {
+                    records.insert(id, record);
+                }
+            }
+            structured::replay(
+                &mut updates,
+                &outputs,
+                &records,
+                &history,
+                registry,
+                &structured::policy(cwd),
+            );
+            structured::structured_replay(&mut updates);
+        }
+        let mut totals = HashMap::new();
+        for prompt in prompts {
+            if let Some(kept) = db
+                .subagent_turn_totals(session, prompt)
                 .map_err(|error| internal(&error))?
             {
-                records.insert(id, record);
+                totals.insert(prompt, kept);
             }
         }
-        structured::replay(
-            &mut updates,
-            &outputs,
-            &records,
-            &history,
-            registry,
-            &structured::policy(cwd),
-        );
-        structured::structured_replay(&mut updates);
+        restore::carry_turn_totals(&mut updates, &totals);
     }
     for update in &mut updates {
         structured::extend(update, json!({ META_SUBAGENT_ID: request.task_id }));
@@ -665,7 +681,9 @@ mod tests {
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID, TestServer, web_fixture,
     };
+    use crate::turn::META_DURATION_MS;
     use caudra_storage::id::MessageId;
+    use caudra_storage::turn_totals::TurnTotals;
 
     const TASK: &str = "task-7";
     const INVOCATION: &str = "invocation-7";
@@ -687,6 +705,7 @@ mod tests {
     const STORED_CWD: &str = "/project";
     const STORED_TOOL: &str = "file_read";
     const STORED_DURATION: u64 = 42;
+    const STORED_TURN_DURATION: u64 = 4_200;
     const RECONCILE_FILL: &str = "x";
     const RECONCILE_UNICODE: &str = "é";
     const INVALID_RECONCILE_IDS: &str =
@@ -898,8 +917,12 @@ mod tests {
             record.outcome = Some(ToolOutcome::Cancelled);
             record.adopt(true);
         });
+        let prompt = MessageId::generate();
+        stored.add_subagent_turn_request(INVOCATION, prompt, TurnTotals::default());
+        stored.end_subagent_turn(INVOCATION, prompt, STORED_TURN_DURATION);
         stored.save(&storage).unwrap();
         let mut history = History::default();
+        history.push_in(Message::user(GUIDANCE.into()), prompt);
         let id = MessageId::generate();
         history.push_in(
             Message {
@@ -969,6 +992,22 @@ mod tests {
         assert_eq!(fields["revised"], true);
         assert!(fields["card"].is_object());
         assert!(fields["output"].is_object());
+        let durations: Vec<_> = updates
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|update| {
+                update["_meta"][translate::META_NAMESPACE][structured::TURN_TOTALS]
+                    .get(META_DURATION_MS)?
+                    .as_u64()
+            })
+            .collect();
+        let kept = if legacy {
+            Vec::new()
+        } else {
+            vec![STORED_TURN_DURATION]
+        };
+        assert_eq!(durations, kept);
     }
 
     #[test_case(false; "read_from_end_matches_ids_outside_page")]
@@ -976,6 +1015,8 @@ mod tests {
     fn child_pages_anchor_live_ids_against_the_whole_snapshot(stale: bool) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        stored.save(&storage).unwrap();
         let mut history = History::default();
         let first = MessageId::generate();
         history.push_in(Message::user(GUIDANCE.into()), first);
@@ -1010,7 +1051,7 @@ mod tests {
             &options,
             Path::new(STORED_CWD),
             &storage,
-            CaudraSessionId::generate(),
+            stored.id,
         )
         .unwrap();
         assert_eq!(page.snapshot_changed, stale);

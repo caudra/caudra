@@ -36,6 +36,9 @@ const GUIDED_AT = 14_000
 const ENDED_AT = 19_000
 const THOUGHT_MS = 1_200
 const USAGE = { input_tokens: 120, output_tokens: 40, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+const SAVED_TURN_MS = 7_300
+const MODEL = "model"
+const PROVIDER = "provider"
 
 type Part = { kind: "user" | "agent" | "thought"; id: string; chunks: string[] } | { kind: "call"; id: string; owner: string } | { kind: "result"; id: string }
 
@@ -80,6 +83,12 @@ function structured(event: StructuredEvent, eventId?: string): ChatEvent {
 
 function update(value: SessionUpdate): ChatEvent {
   return { type: "update", update: value }
+}
+
+/** `value` carrying the totals of the turn it ends, as a saved page puts them on it. */
+function carrying<Update extends Record<string, unknown>>(value: Update, totals: StructuredEvent): Update {
+  const meta = (value._meta ?? {}) as { caudra?: object }
+  return { ...value, _meta: { ...meta, caudra: { ...meta.caudra, turnTotals: totals } } }
 }
 
 const PROMPT: Message = { index: 0, part: { kind: "user", id: "prompt", chunks: ["List every caller."] } }
@@ -562,8 +571,19 @@ describe("a child's conversation from live frames and saved pages", () => {
     for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), PROMPTED_AT)
     const read = nextRead(conversation)!
     conversation = applyPage(startRead(conversation, read), read, answer(HISTORY, 2, false, read))
-    conversation = applyLive(conversation, structured({ type: "turnUsage", usage: USAGE, costUsd: null, model: "model", provider: "provider" }), GUIDED_AT)
+    conversation = applyLive(conversation, structured({ type: "turnUsage", usage: USAGE, costUsd: null, model: MODEL, provider: PROVIDER }), GUIDED_AT)
     expect(turnFacts(conversation.shown, "user:prompt")?.tokens).toMatchObject({ inputTokens: USAGE.input_tokens, outputTokens: USAGE.output_tokens })
+  })
+
+  test("a reload shows how long each saved turn took, as its page carries it", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    const page = answer(HISTORY, HISTORY.length, true, read)
+    const totals: StructuredEvent = { type: "turnTotals", messageId: PROMPT.part.id, usage: USAGE, costUsd: null, model: MODEL, provider: PROVIDER, durationMs: SAVED_TURN_MS }
+    const updates = page.updates.map((value) => (value.sessionUpdate === "tool_call_update" ? carrying(value, totals) : value))
+    conversation = applyPage(startRead(conversation, read), read, { ...page, updates })
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: false, durationMs: SAVED_TURN_MS })
+    expect(turnFacts(conversation.shown, "user:guidance")?.durationMs).toBeUndefined()
   })
 
   test("have holds at most the ids a request takes, each within its byte bound", () => {

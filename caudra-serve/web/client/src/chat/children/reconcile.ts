@@ -1,6 +1,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { caudraMeta } from "@/acp/meta"
+import { carriedTurnTotals } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -298,8 +299,15 @@ function insertPage(pages: readonly HeldPage[], page: HeldPage): HeldPage[] {
   return [...kept, page].sort((a, b) => a.start - b.start)
 }
 
+/** A saved update, then the totals of the turn it ends, which the page carries on it. */
+function savedEvents(update: SessionUpdate): ChatEvent[] {
+  const totals = carriedTurnTotals(update._meta)
+  const shown: ChatEvent = { type: "update", update }
+  return totals === undefined ? [shown] : [shown, { type: "structured", notification: { sessionId: "", runId: null, event: totals } }]
+}
+
 function savedOf(pages: readonly HeldPage[]): ChildConversation["saved"] {
-  const events: ChatEvent[] = pages.flatMap((page) => page.updates.map((update) => ({ type: "update" as const, update })))
+  const events = pages.flatMap((page) => page.updates.flatMap(savedEvents))
   const transcript = reduce(liveSession(""), events)
   const ids: Record<string, true> = {}
   for (const key of Object.keys(transcript.entities)) {
