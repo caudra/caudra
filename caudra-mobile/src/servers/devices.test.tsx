@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react-n
 import type { Device } from "@/devices/api"
 import { NOT_SAVED, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { nodeIdSchema } from "@/lib/node"
-import { lastRouteLabel, ROUTE_PATHS, routeLabel, routesLabel, type Route } from "@/lib/route"
+import { lastRouteLabel, ROUTE_PATHS, routeLabel, routesLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance } from "@/nodes/api"
 import { OFFLINE, ONLINE, StoreContext, type AppState, type AppStore, type NodeListing, type ServerInfo } from "@/store"
 import { Devices, NO_DEVICES, SIGN_OUT_DEVICE_DETAIL, signOutTitle, THIS_DEVICE } from "~/servers/devices"
@@ -141,9 +141,15 @@ test("linked machines list fresh with their state and each online process's rout
   expect(screen.getByTestId(`node-${DESKTOP.id}`)).toHaveTextContent(`${DESKTOP.label}${OFFLINE}`)
 })
 
-test("the server's own processes read as this machine", async () => {
-  await show([PHONE], { kind: "listed", nodes: [{ ...WORK_LAPTOP, kind: "local", instances: [] }] })
-  expect(screen.getByTestId(`node-${WORK_LAPTOP.id}`)).toHaveTextContent(`${WORK_LAPTOP.label}${ROUTE_PATHS.local}${ONLINE}`)
+test("the server's own processes fold into its row, with no row of their own", async () => {
+  const unix: Route = { path: "local", transport: "unix", protocol: "http/1.1", since: 0 }
+  const local: LinkedNode = { ...WORK_LAPTOP, kind: "local", instances: [{ ...INSTANCE, route: unix }, { ...INSTANCE, instance: "second", route: unix }], sessions: { total: 3, offline: 0 } }
+  await show([PHONE], { kind: "listed", nodes: [local] })
+  expect(screen.queryByTestId(`node-${local.id}`)).toBeNull()
+  expect(screen.getByTestId("hub-processes")).toHaveTextContent("2 processes · 3 sessions")
+  expect(screen.getByTestId("hub-route")).toHaveTextContent(TRANSPORTS.unix)
+  expect(screen.getByTestId("node-hub")).not.toHaveTextContent(ROUTE_PATHS.local, { exact: false })
+  expect(screen.getByText(NO_LINKED_MACHINES)).toBeOnTheScreen()
 })
 
 test.each<[string, NodeListing, string]>([
@@ -180,11 +186,9 @@ test("a renamed hub offers its host name back", async () => {
   expect(screen.getByTestId("node-hub")).toHaveTextContent(HOST, { exact: false })
 })
 
-test("a paired machine can be renamed, and the server's own processes and revoked machines cannot", async () => {
-  const local = { ...DESKTOP, kind: "local" as const }
+test("a paired machine can be renamed, and a revoked one cannot", async () => {
   const revoked = { ...WORK_LAPTOP, id: nodeIdSchema.parse("c".repeat(43)), label: "old-laptop", revoked_at: 1 }
-  const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP, local, revoked] })
-  expect(screen.queryByLabelText(`Rename ${local.label}`)).toBeNull()
+  const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP, revoked] })
   expect(screen.queryByLabelText(`Rename ${revoked.label}`)).toBeNull()
 
   await fireEvent.press(screen.getByLabelText(`Rename ${WORK_LAPTOP.label}`))

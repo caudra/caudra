@@ -57,6 +57,27 @@ export function remoteMachines(state: Pick<NodesState, "nodeListing">): LinkedNo
   return listedNodes(state).filter((node) => node.kind === "remote" && node.revoked_at === null)
 }
 
+function count(total: number, noun: string, nouns = `${noun}s`): string {
+  return `${total} ${total === 1 ? noun : nouns}`
+}
+
+/** How many sessions `node` holds, and how many of them are offline. */
+export function sessionCount(node: Pick<LinkedNode, "sessions">): string {
+  const { total, offline } = node.sessions
+  return offline > 0 ? `${count(total, "session")}, ${offline} offline` : count(total, "session")
+}
+
+/** The processes of the server's own machine that link to it, which list as
+ * local nodes, as one line such as "2 processes · 3 sessions"; null while
+ * none links. */
+export function localProcesses(nodes: LinkedNode[]): string | null {
+  const locals = nodes.filter((node) => node.kind === "local")
+  const processes = locals.reduce((sum, node) => sum + node.instances.length, 0)
+  if (processes === 0) return null
+  const sessions = locals.reduce((sum, node) => ({ total: sum.total + node.sessions.total, offline: sum.offline + node.sessions.offline }), { total: 0, offline: 0 })
+  return `${count(processes, "process", "processes")} · ${sessionCount({ sessions })}`
+}
+
 /** Whether `node` is a process of the server's own machine. */
 export function isLocalNode(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
   return listedNode(state, node)?.kind === "local"
