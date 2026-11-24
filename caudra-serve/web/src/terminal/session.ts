@@ -9,7 +9,7 @@ import type { TerminalSize } from "@/terminal/api"
 import type { PlacedMark, ScreenMark } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { extraKeyBytes, withAlt, withControl, withFn, type KeyRowKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
@@ -71,6 +71,12 @@ const SETTING_QUERY: IFunctionIdentifier = { intermediates: "$", final: "q" }
 /** The palette, foreground, background and cursor colours. */
 const COLOUR_OSCS = [4, 10, 11, 12]
 const QUERY_MARK = "?"
+const OFF_LATCH = "off"
+/** Held for the next key only. */
+const ONCE_LATCH = "once"
+const LOCKED_LATCH = "locked"
+
+type LatchState = typeof OFF_LATCH | typeof ONCE_LATCH | typeof LOCKED_LATCH
 
 interface SessionOptions {
   appearance?: keyof typeof THEMES
@@ -88,11 +94,12 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   input: (data: string, binary: boolean) => InputSequence | Promise<InputSequence>
   resize: (size: TerminalSize) => void
   fontSizeSettled: (size: number) => void
-  controlHeld: (held: boolean) => void
+  /** Whether Ctrl is held, and whether locked, past the next key, as only the app's key row locks it. */
+  controlHeld: (held: boolean, locked: boolean) => void
   /** Only a key row with Alt says it. */
-  altHeld?: (held: boolean) => void
+  altHeld?: (held: boolean, locked: boolean) => void
   /** Only the app, which holds Fn from its volume up key, says it. */
-  fnHeld?: (held: boolean) => void
+  fnHeld?: (held: boolean, locked: boolean) => void
   clipboard: (text: string, source: "osc" | "selection") => void
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -285,28 +292,21 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       if (generationSent === generation && seq > Math.max(predictor.echoed, predictor.typed)) predictTyped(data, seq)
     })
   }
-  let control = false
-  const setControl = (held: boolean) => {
-    control = held
-    host.controlHeld(held)
+  const latches: Record<Latch, LatchState> = { Control: OFF_LATCH, Alt: OFF_LATCH, Fn: OFF_LATCH }
+  const told = { Control: host.controlHeld, Alt: host.altHeld, Fn: host.fnHeld }
+  const setLatch = (latch: Latch, state: LatchState) => {
+    latches[latch] = state
+    told[latch]?.(state !== OFF_LATCH, state === LOCKED_LATCH)
   }
-  let alt = false
-  const setAlt = (held: boolean) => {
-    alt = held
-    host.altHeld?.(held)
-  }
-  let fn = false
-  const setFn = (held: boolean) => {
-    fn = held
-    host.fnHeld?.(held)
+  const held = (latch: Latch) => latches[latch] !== OFF_LATCH
+  const releaseAll = () => {
+    for (const latch of LATCHES) setLatch(latch, OFF_LATCH)
   }
   const keyed = xterm.onData((data) => {
-    const typed = fn ? withFn(data, { applicationCursor: xterm.modes.applicationCursorKeysMode }) : data
-    const controlled = control ? withControl(typed) : typed
-    send(alt ? withAlt(controlled) : controlled, false)
-    setControl(false)
-    setAlt(false)
-    setFn(false)
+    const typed = held("Fn") ? withFn(data, { applicationCursor: xterm.modes.applicationCursorKeysMode }) : data
+    const controlled = held("Control") ? withControl(typed) : typed
+    send(held("Alt") ? withAlt(controlled) : controlled, false)
+    for (const latch of LATCHES) if (latches[latch] === ONCE_LATCH) setLatch(latch, OFF_LATCH)
   })
   const binary = xterm.onBinary((data) => send(data, true))
   const copied = xterm.onSelectionChange(() => {
@@ -415,9 +415,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       live = false
       predictor = startPredictor(predictor.setting)
       overlay.draw([])
-      setControl(false)
-      setAlt(false)
-      setFn(false)
+      releaseAll()
       xterm.write(NOTHING, () => {
         prompts.dispose()
         reportsChanges = false
@@ -437,12 +435,18 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const line = prompts.next(xterm.buffer.active.viewportY, direction)
       if (line !== null) xterm.scrollToLine(line)
     },
+    /** Sends `key`, or holds a latch for the next key, or lets a held or locked one go. */
     press: (key: KeyRowKey) => {
-      if (key === "Control") setControl(!control)
-      else if (key === "Alt") setAlt(!alt)
-      else if (key === "Fn") setFn(!fn)
-      else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control, alt }), true)
+      if (isLatch(key)) setLatch(key, held(key) ? OFF_LATCH : ONCE_LATCH)
+      else {
+        const modes = { applicationCursor: xterm.modes.applicationCursorKeysMode, control: held("Control"), alt: held("Alt") }
+        xterm.input(extraKeyBytes(key, modes), true)
+      }
     },
+    /** Holds `latch` until it is pressed again, or lets it go if locked. */
+    lock: (latch: Latch) => setLatch(latch, latches[latch] === LOCKED_LATCH ? OFF_LATCH : LOCKED_LATCH),
+    /** Types `text` as the keyboard does, under the latches. */
+    type: (text: string) => xterm.input(text, true),
     dispose: () => {
       generation++
       touches.dispose()

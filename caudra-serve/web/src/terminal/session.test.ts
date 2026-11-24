@@ -74,7 +74,7 @@ test("Alt holds for one key, alone or with Control, and tells the host", () => {
   session.press("Alt")
   session.press("PageUp")
   expect(input.mock.calls).toEqual([["\x1bb", false], ["b", false], ["\x1b\x03", false], ["\x1b\x1b", false], ["\x1b[5;3~", false]])
-  expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
+  expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true, false], [false, false]])
 })
 
 test("Fn holds for one key, follows the cursor key mode, and tells the host", async () => {
@@ -92,7 +92,43 @@ test("Fn holds for one key, follows the cursor key mode, and tells the host", as
   session.press("Fn")
   session.xterm.input("1", true)
   expect(input.mock.calls).toEqual([["\x1b[A", false], ["w", false], ["\x1bOB", false], ["1", false]])
-  expect(fnHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
+  expect(fnHeld.mock.calls.slice(0, 2)).toEqual([[true, false], [false, false]])
+})
+
+test("a lock holds a latch, held or not, across keys until pressed or locked again, and a reset lets it go", () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const controlHeld = mock()
+  const session = open({ input, controlHeld })
+  session.lock("Control")
+  session.type("c")
+  session.press("ArrowLeft")
+  session.press("Alt")
+  session.type("d")
+  session.type("d")
+  session.press("Control")
+  session.type("c")
+  session.lock("Control")
+  session.lock("Control")
+  session.type("c")
+  session.press("Control")
+  session.lock("Control")
+  session.type("c")
+  session.type("c")
+  session.reset()
+  session.type("c")
+  expect(input.mock.calls).toEqual([
+    ["\x03", false], ["\x1b[1;5D", false], ["\x1b\x04", false], ["\x04", false], ["c", false], ["c", false], ["\x03", false], ["\x03", false], ["c", false],
+  ])
+  expect(controlHeld.mock.calls.slice(0, 2)).toEqual([[true, true], [false, false]])
+})
+
+test("typed text takes the latches as the keyboard's does", () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.press("Alt")
+  session.type("-")
+  session.type("/")
+  expect(input.mock.calls).toEqual([["\x1b-", false], ["/", false]])
 })
 
 test("the keyboard field asks for no suggestions or corrections", () => {

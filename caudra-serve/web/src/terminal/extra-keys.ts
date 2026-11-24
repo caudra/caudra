@@ -25,34 +25,81 @@ const FN_TEXT: Record<string, string> = {
   "6": `${ESC}[17~`, "7": `${ESC}[18~`, "8": `${ESC}[19~`, "9": `${ESC}[20~`, "0": `${ESC}[21~`,
 }
 
+const BACK_TAB = `${ESC}[Z`
+
 export type ExtraKey = "Escape" | "Tab" | keyof typeof CURSOR_FINALS | keyof typeof PAGE_NUMBERS
 /** A key the row holds down until the next key. Only the app's volume up holds Fn. */
 export type Latch = "Control" | "Alt" | "Fn"
 export type KeyRowKey = ExtraKey | Latch
 
+export const LATCHES: readonly Latch[] = ["Control", "Alt", "Fn"]
+
+export function isLatch(key: unknown): key is Latch {
+  return (LATCHES as readonly unknown[]).includes(key)
+}
+
+const KEY_FACES: Record<KeyRowKey, { label: string; name: string }> = {
+  Escape: { label: "Esc", name: "Escape" },
+  Control: { label: "Ctrl", name: "Control" },
+  Alt: { label: "Alt", name: "Alt" },
+  Fn: { label: "Fn", name: "Function" },
+  Tab: { label: "Tab", name: "Tab" },
+  ArrowLeft: { label: "←", name: "Left arrow" },
+  ArrowUp: { label: "↑", name: "Up arrow" },
+  ArrowDown: { label: "↓", name: "Down arrow" },
+  ArrowRight: { label: "→", name: "Right arrow" },
+  Home: { label: "Home", name: "Home" },
+  End: { label: "End", name: "End" },
+  PageUp: { label: "PgUp", name: "Page up" },
+  PageDown: { label: "PgDn", name: "Page down" },
+}
+
 export const SHOW_KEYBOARD = "Show keyboard"
 export const HIDE_KEYBOARD = "Hide keyboard"
 
 /** The keys a touch keyboard lacks. */
-export const KEY_ROW: { key: ExtraKey | "Control"; label: string; name: string }[] = [
-  { key: "Escape", label: "Esc", name: "Escape" },
-  { key: "Control", label: "Ctrl", name: "Control" },
-  { key: "Tab", label: "Tab", name: "Tab" },
-  { key: "ArrowLeft", label: "←", name: "Left arrow" },
-  { key: "ArrowUp", label: "↑", name: "Up arrow" },
-  { key: "ArrowDown", label: "↓", name: "Down arrow" },
-  { key: "ArrowRight", label: "→", name: "Right arrow" }
-]
+export const KEY_ROW: { key: ExtraKey | "Control"; label: string; name: string }[] = (
+  ["Escape", "Control", "Tab", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight"] as const
+).map((key) => ({ key, ...KEY_FACES[key] }))
 
-/** The app's row: the page's keys, Alt, and the keys that move by line and page. */
-export const APP_KEY_ROW: { key: KeyRowKey; label: string; name: string }[] = [
-  ...KEY_ROW.slice(0, 2),
-  { key: "Alt", label: "Alt", name: "Alt" },
-  ...KEY_ROW.slice(2),
-  { key: "Home", label: "Home", name: "Home" },
-  { key: "End", label: "End", name: "End" },
-  { key: "PageUp", label: "PgUp", name: "Page up" },
-  { key: "PageDown", label: "PgDn", name: "Page down" }
+/** What a key of the app's rows does: press a key, type text as the keyboard does, under the latches, or scroll to
+ * the previous or next prompt. */
+export type KeyPress = { key: KeyRowKey } | { text: string } | { prompt: -1 | 1 }
+export interface KeyFace { press: KeyPress; label: string; name: string }
+/** A key of the app's rows, with what a swipe up from it does instead and whether holding it repeats it. */
+export interface AppKey extends KeyFace { popup?: KeyFace; repeats?: boolean }
+
+function appKey(key: KeyRowKey, extra: Omit<AppKey, keyof KeyFace> = {}): AppKey {
+  return { press: { key }, ...KEY_FACES[key], ...extra }
+}
+
+function typing(text: string, name: string): KeyFace {
+  return { press: { text }, label: text, name }
+}
+
+/** Shows beside Alt while volume up holds Fn. */
+export const APP_FN_KEY = appKey("Fn")
+
+/** The app's rows, after Termux's: what a coding shell needs that a touch keyboard hides, with more on a swipe up. */
+export const APP_KEY_ROWS: AppKey[][] = [
+  [
+    appKey("Escape", { popup: typing("~", "Tilde") }),
+    { ...typing("/", "Slash"), popup: typing("\\", "Backslash") },
+    { ...typing("-", "Minus"), popup: typing("|", "Pipe") },
+    appKey("Home"),
+    appKey("ArrowUp", { repeats: true }),
+    appKey("End"),
+    appKey("PageUp", { repeats: true, popup: { press: { prompt: -1 }, label: "$↑", name: "Previous prompt" } }),
+  ],
+  [
+    appKey("Tab", { popup: { ...typing(BACK_TAB, "Shift Tab"), label: "⇤" } }),
+    appKey("Control"),
+    appKey("Alt"),
+    appKey("ArrowLeft", { repeats: true }),
+    appKey("ArrowDown", { repeats: true }),
+    appKey("ArrowRight", { repeats: true }),
+    appKey("PageDown", { repeats: true, popup: { press: { prompt: 1 }, label: "$↓", name: "Next prompt" } }),
+  ],
 ]
 
 /** What a terminal's keyboard sends for `key`. Arrows, Home and End follow

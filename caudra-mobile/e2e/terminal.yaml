@@ -21,11 +21,6 @@ appId: ${APP_ID}
 - inputText: "printf '\\e]52;c;ZWNobyBwYXN0ZWQ=\\a'"
 - pressKey: Enter
 - tapOn: "Allow"
-# Paste sits past the arrows, off the edge of the key row.
-- swipe:
-    from:
-      text: "Down arrow"
-    direction: LEFT
 - tapOn: "Paste"
 # The question may have taken the keyboard down with the field's focus.
 - runFlow:

@@ -6,29 +6,46 @@ import "@xterm/xterm/css/xterm.css"
 
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from "expo/dom"
 import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
-import { useEffect, useRef, useState, type Ref } from "react"
+import { useEffect, useRef, useState, type PointerEvent, type Ref } from "react"
 
 import { fromBase64 } from "@/lib/base64"
 import type { TerminalSize } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
 import type { Progress } from "@/terminal/signals"
 import { PASTE } from "#web/terminal/clipboard"
-import { APP_KEY_ROW, HIDE_KEYBOARD, SHOW_KEYBOARD, type Latch } from "#web/terminal/extra-keys"
+import { APP_FN_KEY, APP_KEY_ROWS, HIDE_KEYBOARD, isLatch, SHOW_KEYBOARD, type AppKey, type KeyPress, type Latch } from "#web/terminal/extra-keys"
 import type { TerminalNotification } from "#web/terminal/osc"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
+import { startKeyGesture, type KeyGesture, type KeyHold, type Schedule } from "~/terminal/key-gesture"
 import { marksOf } from "~/terminal/output-batch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
-const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+const KEY_CLASS =
+  "relative flex min-h-11 min-w-0 flex-1 basis-0 touch-none! items-center justify-center font-mono text-xs select-none active:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground data-locked:bg-primary data-locked:text-primary-foreground"
+const SIDE_KEY_CLASS = "flex min-h-11 items-center justify-center px-3 font-mono text-xs hover:bg-accent [&_svg]:size-4"
+const POPUP_HINT_CLASS = "pointer-events-none absolute bottom-2/3 left-full text-[0.625rem] leading-none text-muted-foreground"
+const POPUP_CLASS =
+  "pointer-events-none absolute bottom-full left-1/2 mb-1 min-w-full -translate-x-1/2 rounded-md border bg-popover px-3 py-2 text-center text-base whitespace-nowrap text-popover-foreground shadow-md"
+const LOCKED = "locked"
 const SCROLL_KEPT = { preventScroll: true }
 const NO_KEYBOARD = "none"
 const TEXT_KEYBOARD = "text"
-const LATCHES = new Set<unknown>(["Control", "Alt", "Fn"] satisfies Latch[])
-/** The row while volume up holds Fn, which shows beside the other latches until the next key. */
-const FN_ROW = APP_KEY_ROW.flatMap((entry) => (entry.key === "Alt" ? [entry, { key: "Fn" as const, label: "Fn", name: "Function" }] : [entry]))
+const NOT_HELD = { held: false, locked: false }
+/** The rows while volume up holds Fn, which shows beside the other latches until the next key. */
+const FN_ROWS = APP_KEY_ROWS.map((row) => row.flatMap((entry) => (latchOf(entry) === "Alt" ? [entry, APP_FN_KEY] : [entry])))
 
-function isLatch(key: unknown): key is Latch {
-  return LATCHES.has(key)
+function latchOf({ press }: AppKey): Latch | null {
+  return "key" in press && isLatch(press.key) ? press.key : null
+}
+
+function holdOf(entry: AppKey): KeyHold {
+  if (latchOf(entry) !== null) return "lock"
+  return entry.repeats ? "repeat" : "none"
+}
+
+const schedule: Schedule = (ms, fire) => {
+  const timer = window.setTimeout(fire, ms)
+  return () => window.clearTimeout(timer)
 }
 
 function isCount(value: unknown): value is number {
@@ -107,7 +124,9 @@ export default function TerminalDom({
   }, [appearance])
   const callbacks = useRef(props)
   callbacks.current = props
-  const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false, Fn: false })
+  const [held, setHeld] = useState<Record<Latch, typeof NOT_HELD>>({ Control: NOT_HELD, Alt: NOT_HELD, Fn: NOT_HELD })
+  const [popupOf, setPopupOf] = useState<string | null>(null)
+  const gesture = useRef<{ pointer: number; startY: number; keys: KeyGesture } | null>(null)
   // Whether the on-screen keyboard is up by the person's or a keyboard app's choice. Every tap focuses the
   // field, which keeps the focus for a hardware keyboard and the extra keys, but asks for no on-screen
   // keyboard until the keyboard button.
@@ -122,7 +141,8 @@ export default function TerminalDom({
     if (textarea) textarea.inputMode = NO_KEYBOARD
     want(false)
   }
-  const hold = (latch: Latch, down: boolean) => setHeld((latches) => (latches[latch] === down ? latches : { ...latches, [latch]: down }))
+  const hold = (latch: Latch) => (down: boolean, locked: boolean) =>
+    setHeld((latches) => (latches[latch].held === down && latches[latch].locked === locked ? latches : { ...latches, [latch]: { held: down, locked } }))
 
   useDOMImperativeHandle(
     ref,
@@ -161,9 +181,9 @@ export default function TerminalDom({
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),
       fontSizeSettled: (size) => void callbacks.current.onFontSize(size),
-      controlHeld: (down) => hold("Control", down),
-      altHeld: (down) => hold("Alt", down),
-      fnHeld: (down) => hold("Fn", down),
+      controlHeld: hold("Control"),
+      altHeld: hold("Alt"),
+      fnHeld: hold("Fn"),
       title: (title) => void callbacks.current.onTitle?.(title),
       cwd: (path) => void callbacks.current.onCwd?.(path),
       notify: (notification) => void callbacks.current.onNotify?.(notification),
@@ -184,6 +204,7 @@ export default function TerminalDom({
     void callbacks.current.onReady()
     return () => {
       window.removeEventListener("blur", away)
+      gesture.current?.keys.cancel()
       terminal.current = null
       session.dispose()
     }
@@ -227,45 +248,106 @@ export default function TerminalDom({
     if (keyboard) textarea.focus(SCROLL_KEPT)
   }
 
+  const send = (press: KeyPress) => {
+    const session = terminal.current
+    if (!session) return
+    if ("key" in press) session.press(press.key)
+    else if ("text" in press) session.type(press.text)
+    else session.jumpPrompt(press.prompt)
+  }
+  const keyDown = (entry: AppKey, event: PointerEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    gesture.current?.keys.cancel()
+    void callbacks.current.onHaptic()
+    const { press, popup, name } = entry
+    const latch = latchOf(entry)
+    const keys = startKeyGesture(holdOf(entry), popup !== undefined, {
+      press: () => send(press),
+      pressPopup: () => {
+        if (popup) send(popup.press)
+      },
+      lock: () => {
+        if (latch === null) return
+        void callbacks.current.onHaptic()
+        terminal.current?.lock(latch)
+      },
+      showPopup: (shown) => setPopupOf(shown ? name : null),
+    }, schedule)
+    gesture.current = { pointer: event.pointerId, startY: event.clientY, keys }
+  }
+  /** Ends the gesture of the finger that left the key: lifted, or taken by the system. */
+  const keyUp = (event: PointerEvent, lifted: boolean) => {
+    const current = gesture.current
+    if (current?.pointer !== event.pointerId) return
+    gesture.current = null
+    if (lifted) current.keys.release()
+    else current.keys.cancel()
+  }
+
   return (
     <DomPage dark={dark}>
       <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
         <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
       </div>
-      <div role="group" aria-label="Terminal keys" className="flex shrink-0 overflow-x-auto border-t bg-background">
-        {(held.Fn ? FN_ROW : APP_KEY_ROW).map(({ key, label, name }) => (
-          <button
-            key={key}
-            type="button"
-            aria-label={name}
-            aria-pressed={isLatch(key) ? held[key] : undefined}
-            className={KEY_CLASS}
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => {
-              void callbacks.current.onHaptic()
-              terminal.current?.press(key)
-            }}
-          >
-            {label}
+      <div role="group" aria-label="Terminal keys" className="relative z-10 flex shrink-0 border-t bg-background" onContextMenu={(event) => event.preventDefault()}>
+        <div className="flex min-w-0 flex-1 flex-col">
+          {(held.Fn.held ? FN_ROWS : APP_KEY_ROWS).map((row, index) => (
+            <div key={index} className="flex">
+              {row.map((entry) => {
+                const latch = latchOf(entry)
+                const { held: pressed, locked } = latch === null ? NOT_HELD : held[latch]
+                return (
+                  <button
+                    key={entry.name}
+                    type="button"
+                    aria-label={locked ? `${entry.name} ${LOCKED}` : entry.name}
+                    aria-pressed={latch === null ? undefined : pressed}
+                    data-locked={locked || undefined}
+                    className={KEY_CLASS}
+                    onPointerDown={(event) => keyDown(entry, event)}
+                    onPointerMove={(event) => {
+                      const current = gesture.current
+                      if (current?.pointer === event.pointerId) current.keys.move(current.startY - event.clientY)
+                    }}
+                    onPointerUp={(event) => keyUp(event, true)}
+                    onPointerCancel={(event) => keyUp(event, false)}
+                    onLostPointerCapture={(event) => keyUp(event, false)}
+                    // A screen reader's activation clicks with no pointer. A finger's click follows its gesture.
+                    onClick={(event) => {
+                      if (!(event.nativeEvent as { pointerType?: string }).pointerType) send(entry.press)
+                    }}
+                  >
+                    <span className="relative">
+                      {entry.label}
+                      {entry.popup && <span aria-hidden className={POPUP_HINT_CLASS}>{entry.popup.label}</span>}
+                    </span>
+                    {entry.popup && popupOf === entry.name && <span aria-hidden className={POPUP_CLASS}>{entry.popup.label}</span>}
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-col border-l">
+          <button type="button" className={SIDE_KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => {
+            void callbacks.current.onHaptic()
+            void callbacks.current.onPaste()
+          }}>
+            {PASTE}
           </button>
-        ))}
-        <button type="button" className={KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => {
-          void callbacks.current.onHaptic()
-          void callbacks.current.onPaste()
-        }}>
-          {PASTE}
-        </button>
-        <button
-          type="button"
-          aria-label={wanted ? HIDE_KEYBOARD : SHOW_KEYBOARD}
-          data-testid="terminal-keyboard"
-          className="sticky right-0 ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center bg-background px-3 hover:bg-accent [&_svg]:size-4"
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => askKeyboard(!wanted)}
-        >
-          {wanted ? <KeyboardOffIcon /> : <KeyboardIcon />}
-        </button>
+          <button
+            type="button"
+            aria-label={wanted ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+            data-testid="terminal-keyboard"
+            className={SIDE_KEY_CLASS}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={() => askKeyboard(!wanted)}
+          >
+            {wanted ? <KeyboardOffIcon /> : <KeyboardIcon />}
+          </button>
+        </div>
       </div>
     </DomPage>
   )
