@@ -32,6 +32,7 @@ const CLOSE: u8 = 7;
 const REFUSED: u8 = 8;
 const REPLACED: u8 = 9;
 const WRITTEN: u8 = 10;
+const QUERY: u8 = 11;
 
 const ABSENT: u8 = 0;
 const PRESENT: u8 = 1;
@@ -80,10 +81,13 @@ pub struct Size {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// Client: attach, replaying output from `cursor` (or the oldest kept).
+    /// A client that `resumes` attaches only while no other instance
+    /// attached since it did, and is answered `Replaced` otherwise.
     Hello {
         version: u32,
         instance: String,
         cursor: u64,
+        resumes: bool,
     },
     /// Holder: the terminal, sent first to an attached client.
     Info(Info),
@@ -105,6 +109,9 @@ pub enum Frame {
     Exited(i32),
     /// Client: end the terminal's processes and the holder.
     Close,
+    /// Client, as its first frame: say what the terminal is, in an `Info`,
+    /// without attaching.
+    Query,
     /// Holder: this client cannot attach.
     Refused { version: u32, reason: String },
     /// Holder: the client named `instance` took this client's place.
@@ -124,10 +131,12 @@ impl Frame {
                 version,
                 instance,
                 cursor,
+                resumes,
             } => Encoder::start(out, HELLO)
                 .u32(*version)
                 .text(instance)
                 .u64(*cursor)
+                .flag(*resumes)
                 .finish(),
             Self::Info(info) => {
                 let mut encoder = Encoder::start(out, INFO)
@@ -169,6 +178,7 @@ impl Frame {
                 .finish(),
             Self::Exited(code) => Encoder::start(out, EXITED).i32(*code).finish(),
             Self::Close => Encoder::start(out, CLOSE).finish(),
+            Self::Query => Encoder::start(out, QUERY).finish(),
             Self::Refused { version, reason } => Encoder::start(out, REFUSED)
                 .u32(*version)
                 .text(reason)
@@ -191,6 +201,7 @@ impl Frame {
                     version,
                     instance: decoder.text()?,
                     cursor: decoder.u64()?,
+                    resumes: decoder.present()?,
                 }
             }
             INFO => Self::Info(Info {
@@ -237,6 +248,7 @@ impl Frame {
             }),
             EXITED => Self::Exited(decoder.i32()?),
             CLOSE => Self::Close,
+            QUERY => Self::Query,
             REFUSED => Self::Refused {
                 version: decoder.u32()?,
                 reason: decoder.text()?,
@@ -337,6 +349,10 @@ impl<'a> Encoder<'a> {
 
     fn text(self, value: &str) -> Self {
         self.bytes(value.as_bytes())
+    }
+
+    fn flag(self, value: bool) -> Self {
+        self.raw(&[if value { PRESENT } else { ABSENT }])
     }
 
     fn optional_text(self, value: Option<&str>) -> Self {
@@ -472,7 +488,8 @@ mod tests {
         }
     }
 
-    #[test_case(Frame::Hello { version: VERSION, instance: "serve-1".into(), cursor: 99 } ; "hello")]
+    #[test_case(Frame::Hello { version: VERSION, instance: "serve-1".into(), cursor: 99, resumes: false } ; "hello")]
+    #[test_case(Frame::Hello { version: VERSION, instance: "serve-1".into(), cursor: 99, resumes: true } ; "hello_resuming")]
     #[test_case(Frame::Info(info(Some("cargo test"), Some(3))) ; "info_with_command_and_exit")]
     #[test_case(Frame::Info(info(None, None)) ; "info_without_command_or_exit")]
     #[test_case(Frame::Output { offset: 5, bytes: b"\x1b[31mred\r\n".to_vec() } ; "output")]
@@ -484,6 +501,7 @@ mod tests {
     #[test_case(Frame::Close ; "close")]
     #[test_case(Frame::Refused { version: VERSION, reason: "no".into() } ; "refused")]
     #[test_case(Frame::Replaced { instance: "serve-2".into() } ; "replaced")]
+    #[test_case(Frame::Query ; "query")]
     fn frame_round_trips(frame: Frame) {
         let mut buffer = frame.encode();
         buffer.extend(Frame::Close.encode());
@@ -523,6 +541,7 @@ mod tests {
             version: VERSION,
             instance: String::new(),
             cursor: 0,
+            resumes: false,
         }
         .encode();
         let other = VERSION + 1;

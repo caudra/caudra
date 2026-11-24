@@ -1,18 +1,20 @@
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::client::{Event, Reader, connect};
+use crate::client::{Event, Reader, connect, query};
 use crate::error::Error;
+use crate::protocol::Info;
 use crate::sys::effective_uid;
 
 const SOCKET_EXTENSION: &str = "sock";
 const LOG_EXTENSION: &str = "log";
+const LOCK_FILE: &str = "lock";
 const DIR_MODE: u32 = 0o700;
+const LOCK_MODE: u32 = 0o600;
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 
 /// The instance [`close_all`] attaches as.
@@ -81,19 +83,79 @@ pub fn remove_stale_logs(dir: &Path) -> usize {
         .count()
 }
 
-/// How many holders in `dir` accept a connection.
-pub fn running(dir: &Path) -> usize {
+/// The one process that uses a holders' directory: it adopts the holders
+/// there and starts new ones, for as long as it keeps this.
+#[derive(Debug)]
+pub struct DirLock {
+    _file: File,
+}
+
+/// Takes the lock on `dir`, which [`secure_dir`] makes private first, or
+/// `None` while another process holds it.
+pub fn lock_dir(dir: &Path) -> Result<Option<DirLock>, Error> {
+    secure_dir(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(LOCK_MODE)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(DirLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// What tells a holder apart from one that later listens on its socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub id: u64,
+    pub pid: u32,
+    pub started_unix_ms: u64,
+}
+
+impl Info {
+    pub fn identity(&self) -> Identity {
+        Identity {
+            id: self.id,
+            pid: self.pid,
+            started_unix_ms: self.started_unix_ms,
+        }
+    }
+}
+
+/// What each holder in `dir` that answers holds, asked without attaching.
+pub fn holders(dir: &Path) -> Vec<Info> {
     sockets(dir)
         .iter()
-        .filter(|(_, socket)| UnixStream::connect(socket).is_ok())
-        .count()
+        .filter_map(|(_, socket)| query(socket).ok())
+        .collect()
 }
 
 /// Closes every holder in `dir` and removes the sockets no holder listens
 /// on. Returns how many holders reported their shell's exit in time.
 pub fn close_all(dir: &Path) -> usize {
+    close_these(dir, |_| true)
+}
+
+/// Closes the holders in `dir` whose terminal `chosen` picks, and removes
+/// the sockets no holder listens on. Returns how many holders reported
+/// their shell's exit in time.
+pub fn close_these(dir: &Path, chosen: impl Fn(&Info) -> bool) -> usize {
     let mut closing = Vec::new();
     for (_, socket) in sockets(dir) {
+        match query(&socket) {
+            Ok(info) if chosen(&info) => {}
+            Ok(_) => continue,
+            Err(Error::Io(error)) if error.kind() == ErrorKind::ConnectionRefused => {
+                fs::remove_file(&socket).ok();
+                continue;
+            }
+            Err(_) => continue,
+        }
         match connect(&socket, CLOSE_ALL_INSTANCE, u64::MAX) {
             Ok((reader, mut writer, _)) => {
                 if writer.close().is_ok() {
@@ -128,7 +190,7 @@ fn exited_by(reader: &mut Reader, deadline: Instant) -> Option<i32> {
 
 /// Creates `dir` for this user only, or narrows an existing one to this
 /// user. Refuses a symlink, a file, or a directory another user owns.
-pub(crate) fn secure_dir(dir: &Path) -> Result<(), Error> {
+pub fn secure_dir(dir: &Path) -> Result<(), Error> {
     DirBuilder::new()
         .recursive(true)
         .mode(DIR_MODE)

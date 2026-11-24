@@ -20,9 +20,9 @@ use caudra_terminal_holder::protocol::{Frame, read_frame};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caudra_terminal_holder::session;
 use caudra_terminal_holder::{
-    Error, Event, HOLD_COMMAND, Info, InputMark, Manager, Scope, Size, Spec, VERSION, Writer,
-    ZYGOTE_COMMAND, Zygote, close, close_all, connect, log_path, running, socket_path, sockets,
-    spawn,
+    Error, Event, HOLD_COMMAND, Identity, Info, InputMark, Manager, Scope, Size, Spec, VERSION,
+    Writer, ZYGOTE_COMMAND, Zygote, close, close_all, close_these, connect, holders, lock_dir,
+    log_path, query, reconnect, socket_path, sockets, spawn,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -398,6 +398,7 @@ fn another_version_is_refused() {
         version: other,
         instance: FIRST.into(),
         cursor: 0,
+        resumes: false,
     };
     stream.write_all(&hello.encode()).unwrap();
     match read_frame(&mut stream).unwrap() {
@@ -472,12 +473,68 @@ fn second_holder_on_a_live_socket_is_refused() {
     assert_eq!(attached.info.pid, pid);
 }
 
+/// Only the holders a close chose by what they held end, so one started
+/// since under a socket chosen before runs on.
+#[test]
+fn close_these_ends_only_the_holders_chosen() {
+    let terminals = Terminals::new();
+    let (_, chosen_pid) = terminals.spawn(1, &[SHELL]);
+    let chosen: Vec<Identity> = holders(&terminals.dir).iter().map(Info::identity).collect();
+    let (later, later_pid) = terminals.spawn(2, &[SHELL]);
+
+    let closed = close_these(&terminals.dir, |info| chosen.contains(&info.identity()));
+
+    assert_eq!(closed, chosen.len());
+    poll_until("the chosen shell is gone", || !alive(chosen_pid));
+    assert!(alive(later_pid));
+    assert_eq!(query(&later.socket).unwrap().pid, later_pid);
+}
+
+#[test]
+fn one_process_at_a_time_locks_a_holders_directory() {
+    let terminals = Terminals::new();
+
+    let first = lock_dir(&terminals.dir).unwrap();
+    let second = lock_dir(&terminals.dir).unwrap();
+    drop(first);
+    let third = lock_dir(&terminals.dir).unwrap();
+
+    assert!(second.is_none());
+    assert!(third.is_some());
+}
+
+/// A client another replaced cannot attach again as if it still held the
+/// terminal, while the one that replaced it can, and either may take the
+/// terminal over afresh.
+#[test]
+fn only_the_client_attached_last_resumes() {
+    let terminals = Terminals::new();
+    let (spec, pid, mut first) = interactive(&terminals, 1);
+    let second = Attached::new(&spec.socket, SECOND, 0);
+    assert!(matches!(
+        first.wait_other(),
+        Ok(Some(Event::Replaced { .. }))
+    ));
+
+    let stale = reconnect(&spec.socket, FIRST, 0).map(|(_, _, info)| info.pid);
+    let resumed = reconnect(&spec.socket, SECOND, 0).map(|(_, _, info)| info.pid);
+    let taken_over = connect(&spec.socket, FIRST, 0).map(|(_, _, info)| info.pid);
+
+    assert!(
+        matches!(&stale, Err(Error::Replaced(by)) if by == SECOND),
+        "{stale:?}"
+    );
+    assert_eq!(resumed.unwrap(), pid);
+    assert_eq!(taken_over.unwrap(), pid);
+    drop(second);
+}
+
 #[test]
 fn close_all_ends_every_holder_and_clears_dead_sockets() {
     let terminals = Terminals::new();
     let pids: Vec<u32> = (1..=2).map(|id| terminals.spawn(id, &[SHELL]).1).collect();
     drop(UnixListener::bind(socket_path(&terminals.dir, 9)).unwrap());
-    assert_eq!(running(&terminals.dir), pids.len());
+    assert_eq!(holders(&terminals.dir).len(), pids.len());
 
     assert_eq!(close_all(&terminals.dir), pids.len());
     poll_until("every socket is gone", || {

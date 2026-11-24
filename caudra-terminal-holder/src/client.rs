@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{Frame, Info, Size, VERSION, read_frame};
+use crate::sys::{effective_uid, peer_uid};
 
 /// How long a holder may take to answer `Hello`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,25 +34,62 @@ pub struct Reader(UnixStream);
 /// Writes to a holder, and can end the reader.
 pub struct Writer(UnixStream);
 
+/// What [`connect`] hands back: the events, the way to the holder, and the
+/// terminal it holds.
+pub type Attached = (Reader, Writer, Info);
+
 /// Attaches to the holder at `socket` as `instance`, replaying its output
 /// from `cursor` (or from the oldest it kept). A client attached before is
 /// told it was replaced and dropped.
-pub fn connect(
-    socket: &Path,
-    instance: &str,
-    cursor: u64,
-) -> Result<(Reader, Writer, Info), Error> {
-    let mut stream = UnixStream::connect(socket)?;
+pub fn connect(socket: &Path, instance: &str, cursor: u64) -> Result<Attached, Error> {
+    hello(socket, instance, cursor, false)
+}
+
+/// Attaches again as [`connect`] does, unless another instance attached
+/// since `instance` did, which is [`Error::Replaced`].
+pub fn reconnect(socket: &Path, instance: &str, cursor: u64) -> Result<Attached, Error> {
+    hello(socket, instance, cursor, true)
+}
+
+/// A connection to the holder at `socket`, refused unless this user runs it.
+fn open(socket: &Path) -> Result<UnixStream, Error> {
+    let stream = UnixStream::connect(socket)?;
+    match peer_uid(&stream)? {
+        uid if uid == effective_uid() => Ok(stream),
+        uid => Err(Error::ForeignHolder(uid)),
+    }
+}
+
+fn hello(socket: &Path, instance: &str, cursor: u64, resumes: bool) -> Result<Attached, Error> {
+    let mut stream = open(socket)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let hello = Frame::Hello {
         version: VERSION,
         instance: instance.to_owned(),
         cursor,
+        resumes,
     };
     stream.write_all(&hello.encode())?;
-    let info = match read_frame(&mut stream)? {
+    let info = read_info(&mut stream)?;
+    stream.set_read_timeout(None)?;
+    Ok((Reader(stream.try_clone()?), Writer(stream), info))
+}
+
+/// What the holder at `socket` holds, without attaching to it, so a client
+/// attached stays and an exit no client collected stays to collect.
+pub fn query(socket: &Path) -> Result<Info, Error> {
+    let mut stream = open(socket)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.write_all(&Frame::Query.encode())?;
+    read_info(&mut stream)
+}
+
+fn read_info(stream: &mut UnixStream) -> Result<Info, Error> {
+    let info = match read_frame(stream)? {
         Some(Frame::Info(info)) => info,
+        Some(Frame::Replaced { instance }) => return Err(Error::Replaced(instance)),
         Some(Frame::Refused { version, .. }) if version != VERSION => {
             return Err(Error::Version {
                 holder: version,
@@ -68,15 +106,14 @@ pub fn connect(
             client: VERSION,
         });
     }
-    stream.set_read_timeout(None)?;
-    Ok((Reader(stream.try_clone()?), Writer(stream), info))
+    Ok(info)
 }
 
 /// Asks the holder at `socket` to end its terminal's processes and then
 /// itself, without attaching, so no input waiting on an attached
 /// connection holds the request up. The attached client hears the exit.
 pub fn close(socket: &Path) -> Result<(), Error> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = open(socket)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     Ok(stream.write_all(&Frame::Close.encode())?)
 }

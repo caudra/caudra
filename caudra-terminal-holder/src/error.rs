@@ -17,6 +17,12 @@ pub enum Error {
     Version { holder: u32, client: u32 },
     #[error("the terminal holder refused the connection: {0}")]
     Refused(String),
+    /// Another client attached since this one did, which a client resuming
+    /// takes no place from.
+    #[error("{0} attached to the terminal holder since")]
+    Replaced(String),
+    #[error("the terminal holder's socket belongs to uid {0}")]
+    ForeignHolder(u32),
     #[error("the terminal holder hung up before it said what it holds")]
     HungUp,
     #[error("the terminal holder answered with another frame before its info")]

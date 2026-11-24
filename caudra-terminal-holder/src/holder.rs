@@ -293,6 +293,8 @@ struct Holder {
     finished_at: Option<Instant>,
     input: Inputs,
     client: Option<Client>,
+    /// The instance that attached last, which alone may resume.
+    owner: Option<String>,
     greeting: Vec<Waiting>,
     leaving: Vec<Waiting>,
 }
@@ -354,6 +356,7 @@ impl Holder {
             finished_at: None,
             input: Inputs::default(),
             client: None,
+            owner: None,
             greeting: Vec::new(),
             leaving: Vec::new(),
         })
@@ -569,11 +572,23 @@ impl Holder {
                     .log
                     .line(format_args!("dropped a connection that never said hello")),
                 Ok(Some(Frame::Hello {
+                    instance,
+                    resumes: true,
+                    ..
+                })) if self.owner.as_ref().is_some_and(|owner| *owner != instance) => {
+                    self.refuse_stale(waiting.connection, instance)
+                }
+                Ok(Some(Frame::Hello {
                     instance, cursor, ..
                 })) => self.attach(waiting.connection, instance, cursor),
                 Ok(Some(Frame::Close)) => {
                     self.close(Some(waiting.connection));
                     return Some(End::Closed);
+                }
+                Ok(Some(Frame::Query)) => {
+                    let mut connection = waiting.connection;
+                    Frame::Info(self.info()).encode_into(&mut connection.outbound);
+                    push_bounded(&mut self.leaving, connection, FAREWELL_GRACE);
                 }
                 Err(ProtocolError::OtherVersion(version)) => {
                     self.refuse(waiting.connection, version)
@@ -588,6 +603,7 @@ impl Holder {
     }
 
     fn attach(&mut self, mut connection: Connection, instance: String, cursor: u64) {
+        self.owner = Some(instance.clone());
         match self.client.take() {
             Some(mut old) => {
                 self.log.line(format_args!(
@@ -613,6 +629,16 @@ impl Holder {
             instance,
             exit_sent: false,
         });
+    }
+
+    /// Tells a client that resumes that another attached since it did.
+    fn refuse_stale(&mut self, mut connection: Connection, instance: String) {
+        let owner = self.owner.clone().unwrap_or_default();
+        self.log.line(format_args!(
+            "refused {instance} resuming, as {owner} attached since"
+        ));
+        Frame::Replaced { instance: owner }.encode_into(&mut connection.outbound);
+        push_bounded(&mut self.leaving, connection, FAREWELL_GRACE);
     }
 
     fn refuse(&mut self, mut connection: Connection, version: u32) {

@@ -22,7 +22,7 @@ use caudra_serve::{
     READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
     STOPPED_LINE, no_interface_line, no_pair_line, pid_line,
 };
-use caudra_terminal_holder::{close_all, running, socket_path};
+use caudra_terminal_holder::{close_all, holders as held, socket_path};
 use futures_util::{SinkExt, StreamExt};
 use isahc::config::Configurable;
 use isahc::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
@@ -814,7 +814,13 @@ fn a_stop_by_signal_closes_or_keeps_the_terminals(signal: libc::c_int, left_runn
     let (status, _) = server.stop(signal);
 
     assert!(status.success(), "{status}");
-    eventually(HOLDERS_LEFT, || running(&holders) == left_running);
+    eventually(HOLDERS_LEFT, || {
+        held(&holders)
+            .iter()
+            .filter(|info| info.exit.is_none())
+            .count()
+            == left_running
+    });
 }
 
 /// A paste the terminal's program never reads holds up neither closing the

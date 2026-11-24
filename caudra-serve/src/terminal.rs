@@ -84,7 +84,7 @@ use boundary::Boundaries;
 #[cfg(unix)]
 pub use held::TerminalHolders;
 #[cfg(unix)]
-use held::{Held, Holding};
+use held::{Held, HeldError, Holding};
 use open::{Opens, QUEUED_ASKS, Scanner};
 pub(crate) use open::{TERMINALS_OFF, open_clicked};
 use screen::{Pixels, Poll, Screen, Syncing};
@@ -2220,6 +2220,9 @@ impl Terminals {
                 self.left_running,
             ) {
                 Ok(terminal) => return reservation.settle(Ok(terminal)),
+                Err(error @ HeldError::Unattached(_)) => {
+                    return reservation.settle(Err(TerminalRefusal::Start(Box::new(error))));
+                }
                 Err(error) => tracing::warn!(
                     terminal = reservation.id.0,
                     %error,

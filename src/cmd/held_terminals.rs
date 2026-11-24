@@ -1,6 +1,13 @@
 //! What a deliberate stop does with the terminals that outlive the server
 //! in holder processes: on a terminal it asks whether to keep them, and
 //! otherwise closes them. Every other stop keeps them for the next server.
+//!
+//! The server lets go of the holders' directory lock before its serve
+//! claim, so the next server may take both while this one still asks. The
+//! terminals asked about are the ones running when the question is put, and
+//! only those close, under the directory lock, so none a later server
+//! adopted or started is closed under it. A server that holds the lock by
+//! then keeps every terminal.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -9,7 +16,7 @@ use std::time::Duration;
 
 use caudra_serve::{Instance, StopSignal, TerminalHolders};
 use caudra_storage::StateDir;
-use caudra_terminal_holder::{close_all, running};
+use caudra_terminal_holder::{Identity, close_these, holders as listed, lock_dir};
 use color_eyre::Result;
 use futures_lite::future;
 use tokio::runtime::Builder;
@@ -56,21 +63,72 @@ pub(super) fn settle(holders: &Path, stop: Stop) {
     if !stop.deliberate() {
         return;
     }
-    let count = running(holders);
-    if count == 0 {
+    let Some(running) = running(holders) else {
+        return;
+    };
+    if running.is_empty() {
         return;
     }
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
-    if fate(interactive, || ask(count)) == Fate::Close {
-        let closed = close_all(holders);
-        tracing::info!(
+    let count = running.len();
+    if fate(interactive(), || ask(count)) == Fate::Keep {
+        return;
+    }
+    match lock_dir(holders) {
+        Ok(Some(_lock)) => {
+            let closed = close_these(holders, |info| running.contains(&info.identity()));
+            tracing::info!(
+                ?stop,
+                count,
+                closed,
+                holders = %holders.display(),
+                "closed the terminals at a deliberate stop"
+            );
+        }
+        Ok(None) => tracing::info!(
             ?stop,
             count,
-            closed,
             holders = %holders.display(),
-            "closed the terminals at a deliberate stop"
-        );
+            "another server took the terminals while this one asked, so they run on"
+        ),
+        Err(error) => tracing::warn!(
+            ?stop,
+            %error,
+            holders = %holders.display(),
+            "the terminals run on, as their directory could not be locked"
+        ),
     }
+}
+
+/// The terminals whose shells run in `holders`, `None` while another
+/// server or node uses the directory.
+fn running(holders: &Path) -> Option<Vec<Identity>> {
+    match lock_dir(holders) {
+        Ok(Some(_lock)) => Some(
+            listed(holders)
+                .iter()
+                .filter(|info| info.exit.is_none())
+                .map(|info| info.identity())
+                .collect(),
+        ),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, holders = %holders.display(), "the terminals left running were not looked at");
+            None
+        }
+    }
+}
+
+/// Whether a question can be put: stdin and stderr are a terminal whose
+/// foreground this process group holds, so the answer is not read by a
+/// shell job control stopped this process for.
+fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal() && in_foreground()
+}
+
+fn in_foreground() -> bool {
+    // SAFETY: both only read the calling process's and its controlling
+    // terminal's process group, and take no pointer.
+    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
 }
 
 /// [`settle`] for the server of this state directory once its login

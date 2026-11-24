@@ -6,11 +6,11 @@
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::iter;
 use std::mem;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
 use caudra_terminal_holder::{
-    Error as HolderError, Event, HOLD_COMMAND, Info, InputMark, Reader, Scope, Size, Spec, Writer,
-    ZYGOTE_COMMAND, Zygote, close as close_holder, connect, remove_stale_logs, socket_path,
-    sockets, spawn as spawn_holder,
+    DirLock, Error as HolderError, Event, HOLD_COMMAND, Info, InputMark, Reader, Scope, Size, Spec,
+    Writer, ZYGOTE_COMMAND, Zygote, close as close_holder, connect, lock_dir, reconnect,
+    remove_stale_logs, socket_path, sockets, spawn as spawn_holder,
 };
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::mpsc;
@@ -45,7 +45,6 @@ const NODE_HOLDERS: &str = "node-terminals";
 /// across restarts.
 const LAST_ID_FILE: &str = "last-id";
 const LAST_ID_PARTIAL: &str = "last-id.partial";
-const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 /// Where a holder and the zygote run, so neither pins a directory.
 const ROOT_DIR: &str = "/";
@@ -68,6 +67,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(4);
 /// more is sent: well below what a holder lets wait, so it never drops a
 /// server for sending too much.
 const MAX_UNCONFIRMED_INPUT: usize = 256 * 1024;
+const ANOTHER_USES_IT: &str = "another server or node uses the directory";
 
 /// Where a server's terminals run in holder processes that outlive it, so
 /// the next server on the same state directory adopts them.
@@ -109,12 +109,19 @@ pub(super) enum HeldError {
     Holder(#[from] HolderError),
     #[error(transparent)]
     Refused(#[from] TerminalRefusal),
+    #[error(
+        "the terminal's holder started but the server could not attach to it, so it was closed: {0}"
+    )]
+    Unattached(Box<HeldError>),
 }
 
 /// The holders a server's terminals start in, and the zygote that forks
 /// them, started with the first.
 pub(super) struct Holding {
     dir: PathBuf,
+    /// Keeps every other server and node out of the directory until this
+    /// one leaves its terminals running.
+    lock: Mutex<Option<DirLock>>,
     /// Names this server to its holders, which drop it once another server
     /// attaches.
     instance: Arc<str>,
@@ -140,17 +147,21 @@ pub(super) struct Adoption {
 }
 
 impl Holding {
-    /// `None`, with a warning, when the holders' directory cannot be made.
+    /// `None`, with a warning, when the holders' directory cannot be made
+    /// private to this user, or another server or node uses it.
     pub(super) fn new(holders: TerminalHolders) -> Option<Self> {
-        let made = DirBuilder::new()
-            .recursive(true)
-            .mode(PRIVATE_DIR)
-            .create(&holders.dir);
-        let instance = made
-            .map_err(|error| error.to_string())
-            .and_then(|()| random_token().map_err(|error| error.to_string()));
+        let locked = match lock_dir(&holders.dir) {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(ANOTHER_USES_IT.to_owned()),
+            Err(error) => Err(error.to_string()),
+        };
+        let instance = locked.and_then(|lock| {
+            random_token()
+                .map(|instance| (lock, instance))
+                .map_err(|error| error.to_string())
+        });
         match instance {
-            Ok(instance) => {
+            Ok((lock, instance)) => {
                 let scope = Scope::detect();
                 if let Some(scope) = &scope {
                     tracing::info!(
@@ -160,6 +171,7 @@ impl Holding {
                 }
                 Some(Self {
                     dir: holders.dir,
+                    lock: Mutex::new(Some(lock)),
                     instance: instance.into(),
                     zygote: Mutex::default(),
                     scope: Mutex::new(scope),
@@ -265,8 +277,20 @@ impl Holding {
             spawn_ms = started.elapsed().as_millis(),
             "held terminal started"
         );
-        let attached = connect(&spec.socket, &self.instance, 0)?;
-        self.attach(id, attached, 0, node, left_running)
+        connect(&spec.socket, &self.instance, 0)
+            .map_err(HeldError::from)
+            .and_then(|attached| self.attach(id, attached, 0, node, left_running))
+            .map_err(|error| {
+                let closed = close_holder(&spec.socket);
+                tracing::warn!(
+                    terminal = id.0,
+                    pid,
+                    %error,
+                    closed = closed.is_ok(),
+                    "a held terminal started but was not attached to, so it was closed"
+                );
+                HeldError::Unattached(Box::new(error))
+            })
     }
 
     /// Starts a holder through the zygote, starting it first when it is not
@@ -467,7 +491,7 @@ impl Holding {
     }
 
     /// Lets go of the held terminals among `terminals`, which run on, ends
-    /// the zygote, and answers the others.
+    /// the zygote and lets go of the directory, and answers the others.
     pub(super) fn leave_running(&self, terminals: Vec<Arc<Terminal>>) -> Vec<Arc<Terminal>> {
         let (held, others): (Vec<_>, Vec<_>) = terminals
             .into_iter()
@@ -482,6 +506,7 @@ impl Holding {
             );
         }
         drop(lock(&self.zygote).take());
+        drop(lock(&self.lock).take());
         others
     }
 }
@@ -564,15 +589,22 @@ fn read_last_id(dir: &Path) -> u64 {
         .unwrap_or_default()
 }
 
+/// Writes `id` to a file of its own, which a link put in its place cannot
+/// redirect, and renames it over the last once on disk.
 fn write_last_id(dir: &Path, id: u64) -> io::Result<()> {
     let partial = dir.join(LAST_ID_PARTIAL);
-    OpenOptions::new()
+    match fs::remove_file(&partial) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(PRIVATE_FILE)
-        .open(&partial)?
-        .write_all(id.to_string().as_bytes())?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&partial)?;
+    file.write_all(id.to_string().as_bytes())?;
+    file.sync_all()?;
     fs::rename(partial, dir.join(LAST_ID_FILE))
 }
 
@@ -853,20 +885,21 @@ impl HeldLink {
     /// Attaches again from `cursor` once the connection ended while the
     /// holder may still run, backing off between tries, then sends the
     /// input the holder never took and the terminal's `size`, which may
-    /// have changed meanwhile. `None` once the holder is gone, the tries
-    /// ran out, or the server lets go.
-    fn reattach(&self, cursor: u64, size: Size) -> Option<Reader> {
+    /// have changed meanwhile. How the hold ended once the holder is gone,
+    /// the tries ran out, another server attached meanwhile, or the server
+    /// lets go.
+    fn reattach(&self, cursor: u64, size: Size) -> Result<Reader, Ended> {
         lock(&self.sending).lose();
         for (attempt, delay) in reattach_delays().enumerate() {
             if self.let_go_within(delay) {
-                return None;
+                return Err(Ended::LetGo);
             }
-            match connect(&self.socket, &self.instance, cursor) {
+            match reconnect(&self.socket, &self.instance, cursor) {
                 Ok((reader, writer, info)) => {
                     let ending = lock(&self.ending);
                     if *ending {
                         writer.detach();
-                        return None;
+                        return Err(Ended::LetGo);
                     }
                     *lock(&self.shutdown) = writer.try_clone().ok();
                     {
@@ -887,18 +920,19 @@ impl HeldLink {
                         end = info.end,
                         "attached to a held terminal again"
                     );
-                    return Some(reader);
+                    return Ok(reader);
                 }
+                Err(HolderError::Replaced(instance)) => return Err(Ended::Replaced(instance)),
                 Err(HolderError::Io(error)) if gone(&error) => {
                     tracing::debug!(terminal = self.id.0, %error, "a terminal holder is gone");
-                    return None;
+                    return Err(Ended::Lost);
                 }
                 Err(error) => {
                     tracing::debug!(terminal = self.id.0, attempt, %error, "a terminal holder was not attached to again");
                 }
             }
         }
-        None
+        Err(Ended::Lost)
     }
 
     fn ended(&self, ended: &Ended) {
@@ -950,9 +984,9 @@ fn read_held(
                 }
                 let size = holder_size(shared.screen().size);
                 match link.reattach(shared.end_offset(), size) {
-                    Some(attached) => reader = attached,
-                    None if *lock(&link.ending) => break Ended::LetGo,
-                    None => break Ended::Lost,
+                    Ok(attached) => reader = attached,
+                    Err(_) if *lock(&link.ending) => break Ended::LetGo,
+                    Err(ended) => break ended,
                 }
             }
         }
@@ -975,7 +1009,7 @@ fn write_held(link: &HeldLink, mut inputs: mpsc::Receiver<Input>) {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -994,8 +1028,9 @@ mod tests {
     use tokio_tungstenite::tungstenite::Bytes;
 
     use super::{
-        Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, Sending, Sent,
-        environment_of, read_last_id, reattach_delays, write_last_id,
+        Holding, LAST_ID_FILE, LAST_ID_PARTIAL, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS,
+        Sending, Sent, TerminalHolders, environment_of, read_last_id, reattach_delays,
+        write_last_id,
     };
     use crate::node::NodeChanges;
     use crate::terminal::acks::InputSources;
@@ -1018,6 +1053,9 @@ mod tests {
     const TERMINAL: TerminalId = TerminalId(1);
     const ENDED_ALONE: u64 = 5;
     const ENDED_UNADOPTED: u64 = 6;
+    const LAST_ID: u64 = 42;
+    const LINKED_TO: &str = "elsewhere";
+    const UNTOUCHED: &str = "untouched";
     static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
     /// Holders in `dir` whose scopes the script `systemd_run` starts.
@@ -1027,6 +1065,7 @@ mod tests {
         fs::set_permissions(&script, Permissions::from_mode(SCRIPT_MODE)).unwrap();
         Holding {
             dir: dir.to_owned(),
+            lock: Mutex::default(),
             instance: "test".into(),
             zygote: Mutex::default(),
             scope: Mutex::new(Some(Scope::new(Manager::User, script))),
@@ -1175,6 +1214,37 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & PERMISSION_BITS, PRIVATE_FILE);
+    }
+
+    #[test]
+    fn the_last_id_is_not_written_through_a_link_in_its_place() {
+        let dir = TempDir::new().unwrap();
+        let elsewhere = dir.path().join(LINKED_TO);
+        fs::write(&elsewhere, UNTOUCHED).unwrap();
+        symlink(&elsewhere, dir.path().join(LAST_ID_PARTIAL)).unwrap();
+
+        write_last_id(dir.path(), LAST_ID).unwrap();
+
+        assert_eq!(read_last_id(dir.path()), LAST_ID);
+        assert_eq!(fs::read_to_string(elsewhere).unwrap(), UNTOUCHED);
+    }
+
+    /// One server or node holds the directory until it leaves its terminals
+    /// running; another meanwhile runs its terminals itself.
+    #[test]
+    fn one_holding_uses_a_directory_at_a_time() {
+        let dir = TempDir::new().unwrap();
+        let holders = TerminalHolders {
+            dir: dir.path().to_owned(),
+        };
+
+        let first = Holding::new(holders.clone()).unwrap();
+        let second = Holding::new(holders.clone());
+        first.leave_running(Vec::new());
+        let third = Holding::new(holders);
+
+        assert!(second.is_none());
+        assert!(third.is_some());
     }
 
     #[test_case(None ; "missing")]

@@ -19,8 +19,11 @@ mod spec;
 mod sys;
 mod zygote;
 
-pub use client::{Event, Reader, Writer, close, connect};
-pub use dir::{close_all, log_path, remove_stale_logs, running, socket_path, sockets};
+pub use client::{Attached, Event, Reader, Writer, close, connect, query, reconnect};
+pub use dir::{
+    DirLock, Identity, close_all, close_these, holders, lock_dir, log_path, remove_stale_logs,
+    secure_dir, socket_path, sockets,
+};
 pub use error::{Error, ProtocolError, SpecError};
 pub use launch::{HOLD_COMMAND, hold_main, spawn};
 pub use protocol::{Info, InputMark, Size, VERSION};
