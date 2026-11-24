@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -15,6 +15,8 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const WIDTH = 300
 const Y = 400
 const LEFT = [250, 239, 180, 120, 100]
+/** What index.css leaves of any transition under reduced effects or reduced motion. */
+const NO_TRANSITIONS = { transitionProperty: "all", transitionDuration: "0s", transitionDelay: "0s" }
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -119,6 +121,23 @@ test("a drag the other way stretches and springs back", async () => {
   await settled(sheet())
   expect(sheet().style.transform).toBe("")
   expect(dismiss).not.toHaveBeenCalled()
+})
+
+test.each<[string, number[], number]>([
+  ["a drag past the threshold dismisses", LEFT, 1],
+  ["a short, slow drag springs back", [250, 239, 235, 231, 227], 0],
+])("with transitions taken away, as reduced motion does, %s without waiting for one", async (_, xs, dismissals) => {
+  const computed = globalThis.getComputedStyle
+  const style = spyOn(globalThis, "getComputedStyle").mockImplementation((element, pseudo) =>
+    element === sheet() ? NO_TRANSITIONS as unknown as CSSStyleDeclaration : computed(element, pseudo))
+  try {
+    const { dismiss } = await mount()
+    await drag(across(xs), onRow())
+    expect(dismiss).toHaveBeenCalledTimes(dismissals)
+    if (!dismissals) expect(sheet().style.transform).toBe("")
+  } finally {
+    style.mockRestore()
+  }
 })
 
 test.each<[string, At[], PointerEventInit]>([

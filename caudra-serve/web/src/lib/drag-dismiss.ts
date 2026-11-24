@@ -47,9 +47,9 @@ export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, 
     }
     const distance = Math.abs(goal - offset.current)
     if (distance === 0) { done(); return }
-    settling.current = afterTransform(element, done)
     leaving.current = dismiss
     place(goal, `transform ${settleDuration(distance, velocity)}ms ${SETTLE_EASING}`)
+    settling.current = afterTransform(element, done)
   }
 
   const letGo = (surface: HTMLElement) => {

@@ -11,6 +11,8 @@ const UNMASKED_RENDERER = 0x9246
 const SOFTWARE_GPU = "llvmpipe (LLVM 15.0.7, 256 bits)"
 const SEARCH = "Search everything"
 const BLUR = /blur\(/
+const FROM_PX = 10
+const TO_PX = 50
 
 /** Opens the palette, returns the `backdrop-filter` of its overlay, and runs `action` from it. */
 async function paletteOverlay(page: Page, action: string): Promise<string> {
@@ -24,6 +26,13 @@ async function paletteOverlay(page: Page, action: string): Promise<string> {
   return filter
 }
 
+async function signIn(page: Page) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+}
+
 test("Auto drops the overlay blur where the GPU is emulated on the CPU, and Full brings it back", async ({ page }) => {
   await page.addInitScript(({ unmasked, gpu }) => {
     const getParameter = WebGL2RenderingContext.prototype.getParameter
@@ -31,10 +40,7 @@ test("Auto drops the overlay blur where the GPU is emulated on the CPU, and Full
       return name === unmasked ? gpu : getParameter.call(this, name)
     }
   }, { unmasked: UNMASKED_RENDERER, gpu: SOFTWARE_GPU })
-  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  await signIn(page)
   await page.evaluate((key) => localStorage.removeItem(key), EFFECTS_KEY)
   await page.goto("/")
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
@@ -47,3 +53,31 @@ test("Auto drops the overlay blur where the GPU is emulated on the CPU, and Full
   expect(await paletteOverlay(page, "Effects: Auto")).toMatch(BLUR)
   await expect(html).toHaveAttribute(REDUCED_EFFECTS)
 })
+
+const REDUCERS: [string, (page: Page) => Promise<void>][] = [
+  ["reduced effects", page => page.evaluate(key => localStorage.setItem(key, "reduced"), EFFECTS_KEY)],
+  ["reduced motion", page => page.emulateMedia({ reducedMotion: "reduce" })],
+]
+
+for (const [name, reduce] of REDUCERS) {
+  test(`with ${name}, a height a script sets reads back at once and runs no transition`, async ({ page }) => {
+    await signIn(page)
+    await reduce(page)
+    await page.goto("/")
+    await expect(page.getByTestId("new-session-flow")).toBeVisible()
+    const shown = await page.evaluate(([from, to]) => {
+      const box = document.body.appendChild(document.createElement("div"))
+      box.style.transition = "height 200ms, transform 200ms"
+      box.style.height = `${from}px`
+      const before = box.getBoundingClientRect().height
+      box.style.height = `${to}px`
+      box.style.transform = "translateX(10px)"
+      const after = box.getBoundingClientRect().height
+      const transitions = document.getAnimations().filter(animation => animation instanceof CSSTransition).length
+      const { transitionDuration } = getComputedStyle(box)
+      box.remove()
+      return { before, after, transitions, transitionDuration }
+    }, [FROM_PX, TO_PX])
+    expect(shown).toEqual({ before: FROM_PX, after: TO_PX, transitions: 0, transitionDuration: "0s" })
+  })
+}

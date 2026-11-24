@@ -64,16 +64,32 @@ export function speed(samples: Sample[], end: Sample): number {
   return first && end.time > first.time ? (end.at - first.at) / (end.time - first.time) : 0
 }
 
-/** Runs `done` once `element`'s transform transition ends or is cancelled. */
+/** Whether a change to `element`'s transform runs a transition, which reduced effects and reduced
+ * motion take away. A style that names no transition at all, as a test DOM's, counts as one. */
+function transitionsTransform(element: HTMLElement): boolean {
+  const { transitionProperty, transitionDuration, transitionDelay } = getComputedStyle(element)
+  if (!transitionProperty) return true
+  const index = transitionProperty.split(",").findLastIndex(name => ["transform", "all"].includes(name.trim()))
+  const at = (list: string) => { const values = list.split(","); return parseFloat(values[index % values.length]) }
+  return index >= 0 && (at(transitionDuration) > 0 || at(transitionDelay) > 0)
+}
+
+/** Runs `done` once `element`'s transform transition ends or is cancelled, or in a microtask when
+ * the transform just set runs none. */
 export function afterTransform(element: HTMLElement, done: () => void): AbortController {
   const controller = new AbortController()
-  const finish = (event: Event) => {
-    if (event.target !== element || (event as TransitionEvent).propertyName !== "transform") return
+  const finish = () => {
+    if (controller.signal.aborted) return
     controller.abort()
     done()
   }
-  element.addEventListener("transitionend", finish, { signal: controller.signal })
-  element.addEventListener("transitioncancel", finish, { signal: controller.signal })
+  if (!transitionsTransform(element)) {
+    queueMicrotask(finish)
+    return controller
+  }
+  const ended = (event: Event) => { if (event.target === element && (event as TransitionEvent).propertyName === "transform") finish() }
+  element.addEventListener("transitionend", ended, { signal: controller.signal })
+  element.addEventListener("transitioncancel", ended, { signal: controller.signal })
   return controller
 }
 

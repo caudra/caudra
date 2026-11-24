@@ -42,9 +42,9 @@ export function useSwipePager({ previous, next, onTurn, enabled = true }: { prev
     }
     const distance = Math.abs(target - offset.current)
     if (distance === 0) { done(); return }
-    settling.current = afterTransform(element, done)
     turning.current = to !== "back"
     place(target, settleDuration(distance, velocity))
+    settling.current = afterTransform(element, done)
   }
 
   const letGo = (surface: HTMLElement) => {

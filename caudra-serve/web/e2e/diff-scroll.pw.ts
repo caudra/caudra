@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { EFFECTS_KEY } from "../src/components/effects"
 import { startSession } from "./actions"
 import { grabThumb, thumbStep } from "./thumb"
 
@@ -199,15 +200,20 @@ const POINTERS: Record<"unified" | "split", [Pointer, Focus][]> = {
 const LAYOUTS = (["unified", "split"] as const).flatMap(layout => [false, true].map(wrap => ({ layout, wrap })))
 const FILES = [FILE, FOLDS_FILE, ADDED_FILE]
 /** The other files need only one pointer: what they test is their folds, or lines only added. */
-const CASES = FILES.flatMap(file => LAYOUTS.flatMap(({ layout, wrap }) =>
-  POINTERS[layout].slice(0, file === FILE ? undefined : 1).map(([pointer, focus]) => ({ file, layout, wrap, pointer, focus }))))
+const CASES = [
+  ...FILES.flatMap(file => LAYOUTS.flatMap(({ layout, wrap }) =>
+    POINTERS[layout].slice(0, file === FILE ? undefined : 1).map(([pointer, focus]) => ({ file, layout, wrap, pointer, focus, reduced: false })))),
+  /** Reduced effects once made every height CodeMirror sets transition, which moved the thumb on each frame. */
+  { file: ADDED_FILE, layout: "unified" as const, wrap: true, pointer: "gutter" as const, focus: "unfocused" as const, reduced: true },
+]
 const DRAGS = FILES.flatMap(file => LAYOUTS.flatMap(shape => (["down", "up"] as const).map(direction => ({ file, ...shape, direction }))))
 
-async function openDiff(page: Page, session: string, file: string, layout: "unified" | "split", wrap: boolean) {
-  await page.evaluate(([splitKey, split, wrapKey, wrapped]) => {
+async function openDiff(page: Page, session: string, file: string, layout: "unified" | "split", wrap: boolean, reduced = false) {
+  await page.evaluate(([splitKey, split, wrapKey, wrapped, effectsKey, effects]) => {
     localStorage.setItem(splitKey, split)
     localStorage.setItem(wrapKey, wrapped)
-  }, [SPLIT_KEY, layout, WRAP_KEY, wrap ? "on" : "off"])
+    localStorage.setItem(effectsKey, effects)
+  }, [SPLIT_KEY, layout, WRAP_KEY, wrap ? "on" : "off", EFFECTS_KEY, reduced ? "reduced" : "full"])
   await page.goto(`${session}?diff=${file}`)
   const diff = page.getByRole("region", { name: `Diff for ${file}`, exact: true }).filter({ visible: true })
   await expect(diff).toHaveAttribute("data-layout", layout)
@@ -228,10 +234,15 @@ async function pointAt(body: Locator, pointer: Pointer) {
 
 /** Steps through the diff by wheel from its bottom, up to its top and back down a little, and
  * reports each step where the line in the middle moved by other than the wheel, the split sides
- * stood out of line, or the scroller kept moving after the wheel stopped. */
-async function scrollCase(page: Page, session: string, { file, layout, wrap, pointer, focus }: typeof CASES[number]) {
-  const name = `${file}, ${layout}, wrap ${wrap ? "on" : "off"}, pointer over ${pointer}, ${focus === "focused" ? `${layout === "split" ? "old" : "new"} side focused` : focus}`
-  const body = await openDiff(page, session, file, layout, wrap)
+ * stood out of line, the scroller kept moving after the wheel stopped, or, with reduced effects,
+ * anything in the diff ran a transition. */
+async function scrollCase(page: Page, session: string, { file, layout, wrap, pointer, focus, reduced }: typeof CASES[number]) {
+  const name = `${file}, ${layout}, wrap ${wrap ? "on" : "off"}, pointer over ${pointer}, ${focus === "focused" ? `${layout === "split" ? "old" : "new"} side focused` : focus}${reduced ? ", reduced effects" : ""}`
+  const body = await openDiff(page, session, file, layout, wrap, reduced)
+  if (reduced) await body.evaluate(element => {
+    element.dataset.transitions = "0"
+    element.addEventListener("transitionrun", () => { element.dataset.transitions = String(Number(element.dataset.transitions) + 1) })
+  })
   if (focus === "focused") await body.locator(".cm-content").first().evaluate(content => content.focus({ preventScroll: true }))
   await toBottom(body)
   await settle(body)
@@ -258,6 +269,8 @@ async function scrollCase(page: Page, session: string, { file, layout, wrap, poi
   for (let down = 0; down < STEPS_DOWN; down++) await step(WHEEL, index++)
   const positions = await restless(body)
   if (positions.length > 1) failures.push(`${name}: kept scrolling with no input: ${positions.join(", ")}`)
+  const transitions = await body.getAttribute("data-transitions")
+  if (reduced && transitions !== "0") failures.push(`${name}: ran ${transitions} transitions while scrolling`)
   return failures
 }
 
