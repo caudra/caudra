@@ -130,7 +130,7 @@ Beside the keys, **Paste** types the phone's clipboard into the shell. The keybo
 
 Touch and hold the terminal to select a word, then drag the handles to change the selection. The bar over it offers **Copy**, **Paste**, and **Select all**, and **Open** or **Open file** when the selection is a link or a file path. Tapping a web link asks before the app opens it in the browser. Tapping a file path opens the file in the app.
 
-Programs such as tmux and Neovim use the clipboard through OSC 52. Under **Terminal** in **Settings**, choose **Ask**, **Always**, or **Never** for each server. **Programs may copy to the clipboard** starts at **Ask**. **Programs may read the clipboard** starts at **Never**, because the clipboard may hold a password. When the app asks, **Always allow** changes the setting to **Always**. After **Do not allow**, it stops asking for that terminal until the app quits.
+Programs such as tmux and Neovim use the clipboard through OSC 52. Under **Terminal** in **Settings**, choose **Ask**, **Always**, or **Never** for each server. **Programs may copy to the clipboard** starts at **Ask**. **Programs may read the clipboard** starts at **Never**, because the clipboard may hold a password. When the app asks, **Always allow** changes the setting to **Always**. After **Do not allow**, it stops asking for that terminal until the app quits. A program that may not read the clipboard gets it empty, so it never waits for an answer.
 
 While the terminal is on screen, a bell or a program's notification shows as a short notice, at most once every 5 seconds.
 
