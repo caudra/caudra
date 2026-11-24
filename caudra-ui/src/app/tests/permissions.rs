@@ -601,10 +601,7 @@ fn a_remote_tab_follows_the_skill_pack_switches(pstack: bool, mattpocock: bool, 
     .unwrap();
     app.remote_project_context = Some(
         smol::block_on(
-            caudra_agent::remote_project_context::load_remote_project_context(
-                &workspace,
-                FeatureFlags::all(),
-            ),
+            caudra_agent::remote_project_context::load_remote_project_context(&workspace),
         )
         .unwrap(),
     );

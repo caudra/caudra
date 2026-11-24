@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use caudra_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, LuaString, RegistryKey, Result as LuaResult, Table, Value};
+use thiserror::Error;
 
 use crate::api::fs::make_absolute;
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
@@ -23,6 +25,10 @@ const JOB_EVENT_CHANNEL_CAPACITY: usize = 64;
 const JOB_EVENT_DRAIN_BATCH_SIZE: usize = 64;
 const JOB_EVENT_DRAIN_PER_JOB: usize = 8;
 const JOBWAIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const STDIN_MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+const STDIN_LINE_SEPARATOR: u8 = b'\n';
+const STDIN_STREAM: &str = "stdin";
+const CHANSEND_PAYLOAD_ERR: &str = "chansend: expected a string or a list of strings";
 
 #[derive(Clone)]
 pub(crate) enum JobEvent {
@@ -53,6 +59,42 @@ struct JobMeta {
     on_exit: Option<RegistryKey>,
     raw_chunks: bool,
     event_rx: Arc<Mutex<Option<flume::Receiver<JobEvent>>>>,
+    stdin: JobStdin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StdinMode {
+    Null,
+    Pipe,
+}
+
+enum JobStdin {
+    Null,
+    Open(StdinPipe),
+    Closed,
+}
+
+struct StdinPipe {
+    tx: flume::Sender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Error)]
+enum StdinError {
+    #[error("unknown job id {0}")]
+    UnknownJob(u32),
+    #[error("job {0} was not started with stdin = \"pipe\"")]
+    NotPiped(u32),
+    #[error("job {0} stdin is closed")]
+    Closed(u32),
+    #[error(
+        "job {job_id} stdin has {queued} bytes waiting to be written, and {len} more would pass the {STDIN_MAX_QUEUED_BYTES}-byte limit"
+    )]
+    Full {
+        job_id: u32,
+        queued: usize,
+        len: usize,
+    },
 }
 
 pub(crate) struct JobStore {
@@ -348,6 +390,94 @@ fn cleanup_failed_start(pid: u32, mut state: WaitState, event_rx: flume::Receive
     }
 }
 
+fn write_stdin(
+    mut stdin: ChildStdin,
+    chunks: flume::Receiver<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+) {
+    for chunk in chunks.iter() {
+        let written = stdin.write_all(&chunk);
+        queued_bytes.fetch_sub(chunk.len(), Ordering::AcqRel);
+        if let Err(error) = written {
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                tracing::warn!(%error, "job stdin write failed");
+            }
+            return;
+        }
+    }
+}
+
+fn spawn_stdin_writer(stdin: Option<ChildStdin>) -> Result<JobStdin, String> {
+    let Some(stdin) = stdin else {
+        return Ok(JobStdin::Null);
+    };
+    let (tx, chunks) = flume::unbounded();
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let writer_queued_bytes = Arc::clone(&queued_bytes);
+    thread::Builder::new()
+        .name("job-stdin".into())
+        .spawn(move || write_stdin(stdin, chunks, writer_queued_bytes))
+        .map_err(|error| error.to_string())?;
+    Ok(JobStdin::Open(StdinPipe { tx, queued_bytes }))
+}
+
+impl StdinMode {
+    fn stdio(self) -> Stdio {
+        match self {
+            Self::Null => Stdio::null(),
+            Self::Pipe => Stdio::piped(),
+        }
+    }
+}
+
+impl JobStdin {
+    fn close(&mut self) {
+        if let Self::Open(_) = self {
+            *self = Self::Closed;
+        }
+    }
+}
+
+impl StdinPipe {
+    fn queue(&self, job_id: u32, data: Vec<u8>) -> Result<usize, StdinError> {
+        if self.tx.is_disconnected() {
+            return Err(StdinError::Closed(job_id));
+        }
+        let len = data.len();
+        self.queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                queued
+                    .checked_add(len)
+                    .filter(|&total| total <= STDIN_MAX_QUEUED_BYTES)
+            })
+            .map_err(|queued| StdinError::Full {
+                job_id,
+                queued,
+                len,
+            })?;
+        if self.tx.send(data).is_err() {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(StdinError::Closed(job_id));
+        }
+        Ok(len)
+    }
+}
+
+fn chansend_payload(data: &Value) -> LuaResult<Vec<u8>> {
+    match data {
+        Value::String(text) => Ok(text.as_bytes().to_vec()),
+        Value::Table(lines) => Ok(lines
+            .sequence_values::<LuaString>()
+            .map(|line| line.map(|line| line.as_bytes().to_vec()))
+            .collect::<LuaResult<Vec<_>>>()?
+            .join(&STDIN_LINE_SEPARATOR)),
+        other => Err(mlua::Error::runtime(format!(
+            "{CHANSEND_PAYLOAD_ERR}, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 impl JobStore {
     pub fn new() -> Self {
         Self {
@@ -368,12 +498,13 @@ impl JobStore {
         on_error: Option<RegistryKey>,
         on_exit: Option<RegistryKey>,
         raw_chunks: bool,
+        stdin_mode: StdinMode,
     ) -> Result<u32, String> {
         let mut command = shell_command(cmd);
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null());
+            .stdin(stdin_mode.stdio());
 
         configure_process_group(&mut command);
 
@@ -396,6 +527,13 @@ impl JobStore {
 
         let (event_tx, event_rx) = event_channel();
         let mut readers = Vec::new();
+        let stdin = match spawn_stdin_writer(child.stdin.take()) {
+            Ok(stdin) => stdin,
+            Err(error) => {
+                cleanup_failed_start(pid, WaitState { child, readers }, event_rx);
+                return Err(error);
+            }
+        };
         let stdout_handle = match spawn_reader(
             child.stdout.take(),
             "job-stdout",
@@ -445,10 +583,51 @@ impl JobStore {
                 on_exit,
                 raw_chunks,
                 event_rx: Arc::new(Mutex::new(Some(event_rx))),
+                stdin,
             },
         );
 
         Ok(id)
+    }
+
+    fn accessible_job(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<&mut JobMeta, StdinError> {
+        self.jobs
+            .get_mut(&job_id)
+            .filter(|job| job.can_access(task_id, plugin))
+            .ok_or(StdinError::UnknownJob(job_id))
+    }
+
+    fn send_stdin(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+        data: Vec<u8>,
+    ) -> Result<usize, StdinError> {
+        match &self.accessible_job(job_id, task_id, plugin)?.stdin {
+            JobStdin::Null => Err(StdinError::NotPiped(job_id)),
+            JobStdin::Closed => Err(StdinError::Closed(job_id)),
+            JobStdin::Open(pipe) => pipe.queue(job_id, data),
+        }
+    }
+
+    fn close_stdin(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<(), StdinError> {
+        let stdin = &mut self.accessible_job(job_id, task_id, plugin)?.stdin;
+        if let JobStdin::Null = stdin {
+            return Err(StdinError::NotPiped(job_id));
+        }
+        stdin.close();
+        Ok(())
     }
 
     pub fn is_empty(&self, owner: &JobOwner) -> bool {
@@ -696,6 +875,7 @@ fn kill_process(pid: u32) {
 }
 
 fn kill_job(meta: &mut JobMeta) {
+    meta.stdin.close();
     kill_process(meta.pid);
 }
 
@@ -717,6 +897,9 @@ fn kill_job(meta: &mut JobMeta) {
 ///   `owner` (string?) job lifetime. `"task"` (default) ends the job with
 ///     the current call. `"plugin"` keeps it alive until the plugin unloads
 ///     or reloads.
+///   `stdin` (string?) `"null"` (default) gives the process an empty stdin.
+///     `"pipe"` keeps stdin open so you can write to it with `chansend`
+///     and close it with `chanclose`.
 /// @return (integer) Job id.
 /// @example
 /// local id = caudra.fn.jobstart("ls -la", {
@@ -782,6 +965,20 @@ fn jobstart(
         }
         None => (None, None, None, None, None, None, false),
     };
+    let stdin_name: Option<String> = opts
+        .as_ref()
+        .map(|opts| opts.get("stdin"))
+        .transpose()?
+        .flatten();
+    let stdin_mode = match stdin_name.as_deref() {
+        None | Some("null") => StdinMode::Null,
+        Some("pipe") => StdinMode::Pipe,
+        Some(other) => {
+            return Err(mlua::Error::runtime(format!(
+                "jobstart: unknown stdin {other:?}; expected \"null\" or \"pipe\""
+            )));
+        }
+    };
 
     let cwd = match cwd {
         Some(dir) => Some(make_absolute(lua, &dir)?),
@@ -789,10 +986,69 @@ fn jobstart(
     };
     with_jobs(lua, |store| {
         store.start(
-            owner, &cmd, cwd, env, on_stdout, on_stderr, on_error, on_exit, raw_chunks,
+            owner, &cmd, cwd, env, on_stdout, on_stderr, on_error, on_exit, raw_chunks, stdin_mode,
         )
     })
     .map_err(mlua::Error::runtime)
+}
+
+/// Write {data} to the stdin of a job started with `stdin = "pipe"`, like
+/// Neovim's `chansend()`. A list of strings is joined with newlines, so
+/// `{ "a", "b", "" }` sends `"a\nb\n"`. A background thread does the
+/// writing, so the call never waits for the process to read. Up to 8 MiB
+/// can wait to be written, and a send past that limit raises an error.
+///
+/// Raises an error for an unknown job id, a job started without a stdin
+/// pipe, or a stdin that is closed.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param data string|string[] Data to send, or lines to join with newlines.
+/// @return (integer) Number of bytes queued.
+/// @example
+/// local id = caudra.fn.jobstart("my-helper --serve", {
+///   owner = "plugin",
+///   stdin = "pipe",
+///   on_stdout = function(_, line) print(line) end,
+/// })
+/// caudra.fn.chansend(id, { "ping", "" })
+#[lua_fn(guard = Run)]
+fn chansend(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32, data: Value) -> LuaResult<usize> {
+    let payload = chansend_payload(&data)?;
+    let task_id = active_task_id(lua);
+    with_jobs(lua, |store| {
+        store.send_stdin(job_id, task_id, &plugin, payload)
+    })
+    .map_err(|error| mlua::Error::runtime(format!("chansend: {error}")))
+}
+
+/// Close the stdin of a job started with `stdin = "pipe"`, like Neovim's
+/// `chanclose()`. Data already sent is written first, then the process
+/// reads end of file. Closing a stdin that is already closed does nothing.
+///
+/// Raises an error for an unknown job id or a job started without a stdin
+/// pipe.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param stream string? Stream to close. Only `"stdin"`, the default, is supported.
+/// @return (boolean) `true`.
+/// @example
+/// caudra.fn.chanclose(id, "stdin")
+#[lua_fn(guard = Run)]
+fn chanclose(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    job_id: u32,
+    stream: Option<String>,
+) -> LuaResult<bool> {
+    if let Some(stream) = stream.filter(|stream| stream != STDIN_STREAM) {
+        return Err(mlua::Error::runtime(format!(
+            "chanclose: unknown stream {stream:?}; expected \"{STDIN_STREAM}\""
+        )));
+    }
+    let task_id = active_task_id(lua);
+    with_jobs(lua, |store| store.close_stdin(job_id, task_id, &plugin))
+        .map_err(|error| mlua::Error::runtime(format!("chanclose: {error}")))?;
+    Ok(true)
 }
 
 /// Kill a running job immediately (SIGKILL on Unix). Safe to call on
@@ -977,8 +1233,12 @@ async fn winsaveview(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
 ) -> LuaResult<Pair<Table>> {
-    let view =
-        try_pair!(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::WinSaveView { reply_tx }).await);
+    let view = try_pair!(
+        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::WinSaveView {
+            reply_tx
+        })
+        .await
+    );
     let t = lua.create_table()?;
     t.set("topline", i64::from(view.scroll_top) + 1)?;
     t.set("line_count", view.line_count)?;
@@ -1001,13 +1261,17 @@ async fn winsaveview(
 /// caudra.fn.winrestview({ topline = 1 })
 #[lua_fn]
 fn winrestview(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
     view: Table,
 ) -> LuaResult<Pair<bool>> {
     let topline = view.get::<Option<i64>>("topline")?.unwrap_or(1);
     let scroll_top = topline.saturating_sub(1).clamp(0, u32::MAX as i64) as u32;
-    try_pair!(ui_send(tx.as_ref(), UiAction::WinRestView { scroll_top }));
+    try_pair!(ui_send(
+        lua,
+        tx.as_ref(),
+        UiAction::WinRestView { scroll_top }
+    ));
     Ok((Some(true), None))
 }
 
@@ -1026,7 +1290,8 @@ lua_table! {
         perms: &PluginPermissions,
         tx: Option<flume::Sender<UiAction>>,
     ), DOCS [
-        jobstart(perms, plugin), jobstop(perms, plugin), jobwait(perms, plugin), executable(perms),
+        jobstart(perms, plugin), jobstop(perms, plugin), jobwait(perms, plugin),
+        chansend(perms, plugin), chanclose(perms, plugin), executable(perms),
         winsaveview(tx), winrestview(tx),
     ]
 }
@@ -1059,6 +1324,7 @@ mod tests {
                     on_exit: None,
                     raw_chunks: false,
                     event_rx: Arc::new(Mutex::new(Some(rx))),
+                    stdin: JobStdin::Null,
                 },
             );
         });
@@ -1283,6 +1549,7 @@ mod tests {
                     on_exit: None,
                     raw_chunks: true,
                     event_rx: Arc::new(Mutex::new(Some(rx))),
+                    stdin: JobStdin::Null,
                 },
             );
         }
@@ -1343,6 +1610,7 @@ mod tests {
                     on_exit: None,
                     raw_chunks: true,
                     event_rx: Arc::default(),
+                    stdin: JobStdin::Null,
                 },
             );
         });
@@ -1378,6 +1646,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap()
     }
@@ -1453,6 +1722,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .expect("job started");
         let pid = store.jobs[&id].pid;
@@ -1479,6 +1749,7 @@ mod tests {
             None,
             None,
             false,
+            StdinMode::Null,
         );
         assert!(result.is_err());
     }
@@ -1543,6 +1814,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap();
 
@@ -1566,6 +1838,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap();
         let pid = store.jobs[&id].pid;
@@ -1596,6 +1869,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap();
         let plugin_id = store
@@ -1609,6 +1883,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap();
         let task_pid = store.jobs[&task_id].pid;
@@ -1678,6 +1953,7 @@ mod tests {
                 None,
                 None,
                 false,
+                StdinMode::Null,
             )
             .unwrap();
 
@@ -1817,6 +2093,7 @@ mod tests {
                     on_exit: Some(callback_key),
                     raw_chunks: false,
                     event_rx: Arc::default(),
+                    stdin: JobStdin::Null,
                 },
             );
         });
@@ -1849,6 +2126,7 @@ mod tests {
                 on_exit: None,
                 raw_chunks: false,
                 event_rx: Arc::default(),
+                stdin: JobStdin::Null,
             },
         );
         assert_eq!(Arc::strong_count(&capture), 2);
@@ -1857,5 +2135,26 @@ mod tests {
         lua.gc_collect().unwrap();
 
         assert_eq!(Arc::strong_count(&capture), 1);
+    }
+
+    #[test_case::test_case(r#""a\nb""#, b"a\nb" ; "string_is_sent_as_is")]
+    #[test_case::test_case(r#"{ "a", "b", "" }"#, b"a\nb\n" ; "trailing_empty_line_ends_with_newline")]
+    #[test_case::test_case(r#"{ "a", "b" }"#, b"a\nb" ; "lines_are_joined_without_trailing_newline")]
+    #[test_case::test_case("{}", b"" ; "empty_list_sends_nothing")]
+    fn chansend_payload_joins_lines_like_neovim(data: &str, expected: &[u8]) {
+        let lua = Lua::new();
+        let value = lua.load(format!("return {data}")).eval::<Value>().unwrap();
+
+        assert_eq!(chansend_payload(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn chansend_payload_rejects_other_types() {
+        let error = chansend_payload(&Value::Boolean(true)).unwrap_err();
+
+        assert!(
+            error.to_string().contains(CHANSEND_PAYLOAD_ERR),
+            "got: {error}"
+        );
     }
 }

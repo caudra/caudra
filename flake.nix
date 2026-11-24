@@ -78,7 +78,6 @@
             || (builtins.match ".*/caudra-highlight/syntaxes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
             || (builtins.match ".*/decisions/questions/.*" path != null)
-            || (builtins.match ".*/caudra-workflow/(builtins|skill)/.*" path != null)
             || (builtins.match ".*/caudra-automation/(skill|tests/examples)/.*" path != null)
             || (
               builtins.match ".*/caudra-(emil|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path

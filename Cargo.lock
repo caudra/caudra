@@ -1009,7 +1009,6 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-ui",
  "caudra-workcell",
- "caudra-workflow",
  "caudra-workspace",
  "clap",
  "color-eyre",
@@ -1060,7 +1059,6 @@ dependencies = [
  "caudra-storage",
  "caudra-terminal-host",
  "caudra-workcell",
- "caudra-workflow",
  "caudra-workspace",
  "color-eyre",
  "flume",
@@ -1106,7 +1104,6 @@ dependencies = [
  "caudra-skillpack",
  "caudra-storage",
  "caudra-terminal-host",
- "caudra-workflow",
  "caudra-workspace",
  "color-eyre",
  "event-listener",
@@ -2012,7 +2009,6 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-workbench",
  "caudra-workcell",
- "caudra-workflow",
  "caudra-workspace",
  "color-eyre",
  "criterion",
@@ -2113,20 +2109,6 @@ dependencies = [
  "workcell",
  "workcell-code-intel",
  "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "caudra-workflow"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-lock",
- "serde",
- "serde_json",
- "smol",
- "test-case",
- "thiserror 2.0.21",
- "workcell-js-runtime",
  "workspace-hack",
 ]
 
@@ -11801,7 +11783,6 @@ dependencies = [
  "aho-corasick",
  "anstream",
  "anyhow",
- "base64 0.23.1",
  "bit-set 0.11.1",
  "bit-set 0.8.0",
  "bit-vec 0.10.1",

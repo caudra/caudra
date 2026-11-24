@@ -50,8 +50,7 @@ const CWD: &str = "/project";
 const BODY: &str = "hello\n";
 const UNICODE: &str = "λ";
 const BLESS: &str = "CAUDRA_ACP_BLESS";
-const WORKFLOW_RUN: &str = "workflow-run";
-const WORKFLOW_MESSAGE: &str = "review finished";
+const EVENT_SESSION: &str = "event-session";
 const GOAL: &str = "finish the review";
 const EVENT_RUN: u64 = 7;
 const SHELL: &str = "shell";
@@ -96,7 +95,6 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Instructions": {"blocks": [{"path": "AGENTS.md", "content": "Run tests."}]}}),
         json!({"SavedImage": {"path": "/project/image.png", "text": "Generated image"}}),
         json!({"HtmlRender": {"media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5}, "title": "Preview", "bytes": 5}}),
-        json!({"WorkflowRun": {"run_id": "run-1", "display_name": "Check", "workflow_name": "check", "status": "completed", "agent_budget": 2, "created_at": 1, "updated_at": 2}}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
@@ -139,7 +137,6 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::Image { .. } => "Image",
         ToolOutput::SavedImage { .. } => "SavedImage",
         ToolOutput::HtmlRender { .. } => "HtmlRender",
-        ToolOutput::WorkflowRun(_) => "WorkflowRun",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
         ToolOutput::Mcp(_) => "Mcp",
@@ -380,10 +377,6 @@ fn a_sessions_ui_config_reads_its_projects_show_decisions(shown: bool) {
 }
 
 pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
-    let workflow = json!({
-        "kind": "log", "run_id": WORKFLOW_RUN, "revision": 2,
-        "at": 1, "message": WORKFLOW_MESSAGE,
-    });
     vec![
         (
             AgentEvent::ToolPending {
@@ -391,11 +384,6 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
                 name: "file_read".into(),
             },
             json!({"type": "tool_pending", "id": CALL, "name": "file_read"}),
-        ),
-        (
-            AgentEvent::Workflow(Box::new(serde_json::from_value(workflow).unwrap())),
-            json!({"type": "workflow", "kind": "log", "run_id": WORKFLOW_RUN,
-                "revision": 2, "at": 1, "message": WORKFLOW_MESSAGE}),
         ),
         (
             AgentEvent::Autopilot(AutopilotEvent::Engaged {
@@ -505,7 +493,7 @@ fn runtime_events_contract(_: ()) {
         let audience = plain.session();
         audience.join(&first);
         audience.join(&second);
-        let session = SessionId::new(WORKFLOW_RUN);
+        let session = SessionId::new(EVENT_SESSION);
         let mut stream = super::Stream::new(Path::new(CWD));
         let registry = ToolRegistry::new();
         let raw = |frames: &Frames| {
@@ -532,19 +520,20 @@ fn runtime_events_contract(_: ()) {
     });
 }
 
-#[test_case((); "workflow_log_uses_bounded_output_pages")]
+#[test_case((); "injected_text_uses_bounded_output_pages")]
 fn oversized_runtime_event_is_readable(_: ()) {
     transports(|wire| {
         let message = UNICODE.repeat(INLINE_BYTES);
-        let event = AgentEvent::Workflow(Box::new(
-            serde_json::from_value(json!({
-                "kind": "log", "run_id": WORKFLOW_RUN, "revision": 2, "at": 1, "message": message,
-            }))
-            .unwrap(),
-        ));
+        let event = AgentEvent::Injected {
+            text: message.clone(),
+            task_event: None,
+            peer_event: None,
+            automation_event: None,
+            autopilot_event: None,
+        };
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);
-        let session = SessionId::new(WORKFLOW_RUN);
+        let session = SessionId::new(EVENT_SESSION);
         let mut stream = super::Stream::new(Path::new(CWD));
         stream.observe(&event, &ToolRegistry::new(), &outbound, &session, None);
         let frame = wire.value(frames.try_recv().unwrap().message());
@@ -559,8 +548,8 @@ fn oversized_runtime_event_is_readable(_: ()) {
         };
         let stored = outbound.output(&request).unwrap();
         let value: Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(value["type"], "workflow");
-        assert_eq!(value["message"], message);
+        assert_eq!(value["type"], "injected");
+        assert_eq!(value["text"], message);
         assert!(page(&stored, &request).unwrap().next_offset.is_some());
     });
 }

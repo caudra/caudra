@@ -2,15 +2,13 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, WORKFLOW_CONTROL, WORKFLOW_FEATURE } from "@/acp/controls"
-import { ARM_LABEL, AUTOMATIONS_LABEL, DISARM_LABEL, PAUSE_ALL_LABEL, RESUME_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOWS_LABEL } from "@/controls/model"
+import { AUTOMATION_CONTROL, AUTOMATION_FEATURE } from "@/acp/controls"
+import { ARM_LABEL, AUTOMATIONS_LABEL, DISARM_LABEL, PAUSE_ALL_LABEL, RESUME_ALL_LABEL } from "@/controls/model"
 import { StoreContext } from "@/store"
-import { AUTOMATION_STATES, CANCEL_RUN, NO_AUTOMATIONS, NO_WORKFLOWS } from "#web/controls/model"
+import { AUTOMATION_STATES, NO_AUTOMATIONS } from "#web/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { listing, opened, SESSION } from "#web/test/owner-agent"
 
-const PAUSED = { run_id: "run-1", display_name: "Review", status: "paused", revision: 4, pause_message: "Waiting for input" }
-const FAILED = { run_id: "run-2", display_name: "Publish", status: "failed", revision: 8, error: "No output", outbox_pending: true }
 const AUTOMATION = { name: "report", description: "Report on idle", status: null }
 let root: Root
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -46,32 +44,6 @@ async function menu(scope: ParentNode) {
   return document.querySelector('[role="menu"]')!
 }
 
-test("Cancel in the run menu asks first; dismissing sends nothing and confirming cancels only that run", async () => {
-  const { agent, close } = await mount(WORKFLOW_FEATURE, WORKFLOW_CONTROL, { kind: "runs", detail: [PAUSED] })
-  const [row] = rows("workflow-run")
-  const cancel = request("cancel", { runId: PAUSED.run_id })
-  expect(named(row!, "button", RUN_ACTION_LABELS.cancel)).toBeUndefined()
-
-  for (const choice of [RUN_ACTION_LABELS.cancel, CANCEL_RUN]) {
-    await press(named(await menu(row!), '[role="menuitem"]', RUN_ACTION_LABELS.cancel)!)
-    expect(agent.requests(WORKFLOW_CONTROL)).not.toContainEqual(cancel)
-    await press(named(document.querySelector('[role="alertdialog"]')!, "button", choice)!)
-  }
-  expect(agent.requests(WORKFLOW_CONTROL)).toContainEqual(cancel)
-  expect(close).not.toHaveBeenCalled()
-})
-
-test("Resume and Acknowledge are direct actions, and acknowledgement sends the displayed revision", async () => {
-  const { agent } = await mount(WORKFLOW_FEATURE, WORKFLOW_CONTROL, { kind: "runs", detail: [PAUSED, FAILED] })
-  const [paused, failed] = rows("workflow-run")
-  expect(paused!.textContent).toContain(PAUSED.pause_message)
-  expect(failed!.textContent).toContain(FAILED.error)
-  await press(named(paused!, "button", RUN_ACTION_LABELS.resume)!)
-  await press(named(failed!, "button", RUN_ACTION_LABELS.ack)!)
-  expect(agent.requests(WORKFLOW_CONTROL)).toContainEqual(request("resume", { runId: PAUSED.run_id }))
-  expect(agent.requests(WORKFLOW_CONTROL)).toContainEqual(request("ack", { runId: FAILED.run_id, revision: FAILED.revision }))
-})
-
 test("Arm and Disarm live in the automation menu, while Pause all and Resume all use the section menu", async () => {
   let armed = false
   const { agent, close } = await mount(AUTOMATION_FEATURE, AUTOMATION_CONTROL, ({ request }: { request: { action: string } }) => {
@@ -94,12 +66,9 @@ test("Arm and Disarm live in the automation menu, while Pause all and Resume all
   expect(close).not.toHaveBeenCalled()
 })
 
-test.each([
-  [WORKFLOWS_LABEL, WORKFLOW_FEATURE, WORKFLOW_CONTROL, { kind: "runs", detail: [] }, NO_WORKFLOWS],
-  [AUTOMATIONS_LABEL, AUTOMATION_FEATURE, AUTOMATION_CONTROL, { kind: "automations", detail: [] }, NO_AUTOMATIONS],
-])("%s with nothing listed says so in one line, with no field or menu", async (title, feature, method, answer, empty) => {
-  await mount(feature, method, answer)
-  const section = document.querySelector(`section[aria-label="${title}"]`)!
-  expect(section.textContent).toContain(empty)
+test("an empty automation list says so without a field or menu", async () => {
+  await mount(AUTOMATION_FEATURE, AUTOMATION_CONTROL, { kind: "automations", detail: [] })
+  const section = document.querySelector(`section[aria-label="${AUTOMATIONS_LABEL}"]`)!
+  expect(section.textContent).toContain(NO_AUTOMATIONS)
   expect(section.querySelector('select, [aria-haspopup="menu"]')).toBeNull()
 })

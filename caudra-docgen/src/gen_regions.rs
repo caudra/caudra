@@ -25,7 +25,7 @@ const EXAMPLES_DIR: &str = "../caudra-automation/tests/examples";
 const EXAMPLE_EXTENSION: &str = "ts";
 /// Every example in [`EXAMPLES_DIR`], in teaching order: one session first,
 /// then unattended sessions and other services, then a swarm.
-const AUTOMATION_EXAMPLES: [&str; 19] = [
+const AUTOMATION_EXAMPLES: [&str; 17] = [
     "follow-up",
     "retry-overload",
     "keep-going",
@@ -35,7 +35,6 @@ const AUTOMATION_EXAMPLES: [&str; 19] = [
     "spend-guard",
     "page-me",
     "goal-webhook",
-    "nightly-review",
     "ci-watch",
     "join-swarm",
     "status-beacon",
@@ -44,7 +43,6 @@ const AUTOMATION_EXAMPLES: [&str; 19] = [
     "task-tracker",
     "commission-watch",
     "ci-triage",
-    "research-desk",
 ];
 const PATTERN_HEADING: &str = "### ";
 const SENTENCE_END: char = '.';
@@ -356,11 +354,10 @@ await message("Run the tests.");"#;
     const DESK: &str = "desk";
     const DESK_SOURCE: &str = r#"export const meta = {
     name: "desk",
-    description: "Hand review requests to a workflow.",
+    description: "Pass each message on to the session.",
     triggers: [{ kind: "message_received", consume: true }],
-    workflows: ["review-changes"],
 };
-await start_workflow("review-changes", { scope: "main" });
+await message("A message arrived.", { attach: event.text });
 "#;
 
     #[test]
@@ -467,8 +464,8 @@ await start_workflow("review-changes", { scope: "main" });
         write_pattern(&mut out, DESK, DESK_SOURCE);
         let expected = format!(
             "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```ts\n{NUDGE_SOURCE}\n```\n\n\
-             ### {DESK}\n\nHand review requests to a workflow.\n\n\
-             Needs `experimental.agent_messaging` and `experimental.workflows`.\n\n\
+             ### {DESK}\n\nPass each message on to the session.\n\n\
+             Needs `experimental.agent_messaging`.\n\n\
              ```ts\n{}\n```\n\n",
             DESK_SOURCE.trim_end()
         );

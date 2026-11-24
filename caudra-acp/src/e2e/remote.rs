@@ -38,7 +38,6 @@ use caudra_storage::StateDir;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
-use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use futures::io::AsyncReadExt;
 use serde_json::Value;
@@ -637,7 +636,6 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Peer { command: PeerCommand::LeaveGroup(NOT_A_SERVER.into()), reply }) ; "peer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
-#[test_case(|control, _| asked(control, |reply| SessionRequest::Workflow { request: WorkflowRequest::List, reply }) ; "workflow")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Automation { request: AutomationRequest::List, reply }) ; "automation")]
 #[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::Main)) ; "query_context")]
 #[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::task(NOT_A_TASK))) ; "query_task_context")]

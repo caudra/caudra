@@ -160,11 +160,7 @@ mod tests {
         Arc::new(ShellView {
             record: ShellExecutionRecord {
                 execution_id: execution_id.into(),
-                owner: ShellExecutionOwner {
-                    job,
-                    task_id: None,
-                    workflow: None,
-                },
+                owner: ShellExecutionOwner { job, task_id: None },
                 call_id: CALL.into(),
                 command: String::new(),
                 command_truncated: false,

@@ -27,7 +27,6 @@ pub mod task_control;
 pub mod todo_write;
 pub(crate) mod tool_output;
 pub mod view_image;
-pub mod workflow;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -145,13 +144,6 @@ fn entries(
             view_image::DESCRIPTION,
         ),
     ];
-    if features.enabled(Feature::Workflows) {
-        entries.push(entry(
-            workflow::WorkflowTool,
-            ToolEffect::Orchestrator,
-            workflow::DESCRIPTION,
-        ));
-    }
     if features.enabled(Feature::Serve) {
         entries.extend([
             entry(
@@ -244,7 +236,7 @@ pub fn static_description(tool: &dyn Tool) -> String {
     tool.description(&DescriptionContext {
         filter: &filter,
         audience: ToolAudience::MAIN,
-        workflows_available: false,
+        permissions: None,
     })
     .into_owned()
 }
@@ -354,7 +346,7 @@ pub(crate) mod tests {
                     &DescriptionContext {
                         filter: &ToolFilter::All,
                         audience: ToolAudience::MAIN,
-                        workflows_available: true,
+                        permissions: None,
                     },
                     false,
                     &ProfileToolPolicy {
@@ -456,7 +448,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test_case(Feature::Workflows, crate::tools::WORKFLOW_TOOL_NAME; "workflow")]
     #[test_case(Feature::Automations, crate::tools::AUTOMATION_TOOL_NAME; "automation")]
     fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
         let registers = |features| {
@@ -469,7 +460,7 @@ pub(crate) mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, false; "disabled")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Workflows), false; "independent_of_workflows")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Automations), false; "independent_of_automations")]
     #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
     fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
         let entries = entries(skill::SkillTool::remote(&[]), features);

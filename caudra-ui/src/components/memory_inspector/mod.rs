@@ -55,9 +55,7 @@ const OUTLINE_PERCENT: u16 = 60;
 const PANE_GAP: u16 = 1;
 const OUTLINE_MIN_COLS: u16 = 44;
 const DETAIL_MIN_COLS: u16 = 36;
-/// Narrower than this the detail docks under the outline. The workflow
-/// inspector shows one pane at a time instead and switches with ←/→, but
-/// here those keys fold the tree.
+/// Narrower than this the detail docks under the outline.
 const SPLIT_MIN_COLS: u16 = OUTLINE_MIN_COLS + PANE_GAP + DETAIL_MIN_COLS;
 /// The share of the rows a docked detail takes.
 const DOCKED_PERCENT: u16 = 45;

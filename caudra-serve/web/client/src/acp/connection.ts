@@ -155,7 +155,7 @@ export interface AcpEvents {
   /** The run the session's latest update or event came from. */
   runSeen?: (sessionId: string, runId: number) => void
   /** A `_caudra/event` the structured stream does not render, such as a
-   * workflow, goal, or autopilot change. */
+   * goal or autopilot change. */
   runtime?: (sessionId: string, event: unknown) => void
   ownerQueue?: (sessionId: string, queue: OwnerQueue) => void
   taskQueue?: (changed: TaskQueueChanged) => void

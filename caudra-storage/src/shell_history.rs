@@ -85,20 +85,11 @@ impl ShellExecutionState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShellWorkflowOwner {
-    pub run_id: String,
-    pub epoch: u64,
-    pub call_key: u64,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellExecutionOwner {
     pub job: JobOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<ShellWorkflowOwner>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,7 +335,7 @@ mod tests {
 
     use super::{
         MAX_SHELL_EXECUTIONS, MAX_SHELL_OUTPUT_BYTES, ShellExecutionOwner, ShellExecutionRecord,
-        ShellExecutionState, ShellHistoryCursor, ShellWorkflowOwner,
+        ShellExecutionState, ShellHistoryCursor,
     };
     use crate::{
         StateDir,
@@ -379,11 +370,6 @@ mod tests {
                     invocation_id: CHILD.into(),
                 },
                 task_id: Some(TASK.into()),
-                workflow: Some(ShellWorkflowOwner {
-                    run_id: "run".into(),
-                    epoch: 1,
-                    call_key: 2,
-                }),
             },
             call_id: format!("call-{index}"),
             command: COMMAND.into(),

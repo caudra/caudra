@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 #[cfg(test)]
 use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Value};
 use url::{Host, Url};
@@ -15,6 +16,7 @@ use url::{Host, Url};
 use super::error::McpError;
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
+use crate::permissions::canonical_json_sha256;
 use crate::tools::is_builtin_tool;
 use caudra_config::atomic_file::{self, AtomicFileError};
 use caudra_config::interpolation::{self, Lookup};
@@ -411,6 +413,31 @@ pub fn transport_kind(raw: &RawTransport) -> &'static str {
         RawTransport::Stdio(_) => STDIO_TRANSPORT,
         RawTransport::Http(_) => HTTP_TRANSPORT,
     }
+}
+
+/// What a running server answers for: where its definition came from and
+/// every reviewed transport field. A permission grant binds to it.
+pub fn authority_digest(source: McpConfigSource, server: &RawServerConfig) -> String {
+    canonical_json_sha256(&json!({
+        "source": match source {
+            McpConfigSource::Global => "global",
+            McpConfigSource::Project => "project",
+            McpConfigSource::Runtime => "runtime",
+        },
+        "config": security_digest(server),
+    }))
+}
+
+/// The authority of `server` as the global mcp.toml in `global_dir` defines
+/// it, or `None` when it defines no such server or cannot be read.
+pub fn global_server_authority(global_dir: &Path, server: &str) -> Option<String> {
+    let config = read_config(&global_dir.join(MCP_FILE), McpConfigSource::Global)
+        .inspect_err(|error| tracing::warn!(?error, "could not read the global MCP config"))
+        .ok()??;
+    config
+        .mcp
+        .get(server)
+        .map(|raw| authority_digest(McpConfigSource::Global, raw))
 }
 
 pub fn security_digest(server: &RawServerConfig) -> String {
@@ -1596,6 +1623,27 @@ command = ["echo", "hello"]
         )
         .unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn a_global_server_authority_binds_its_global_definition_only() {
+        let (dir, path) = write_versioned_config(MCP_VERSION);
+        let config = read_config(&path, McpConfigSource::Global)
+            .unwrap()
+            .unwrap();
+        let raw = &config.mcp[GLOBAL_SERVER];
+
+        let authority = global_server_authority(dir.path(), GLOBAL_SERVER);
+
+        assert_eq!(
+            authority,
+            Some(authority_digest(McpConfigSource::Global, raw))
+        );
+        assert_ne!(
+            authority,
+            Some(authority_digest(McpConfigSource::Project, raw))
+        );
+        assert_eq!(global_server_authority(dir.path(), DOCS_SERVER), None);
     }
 
     #[test]

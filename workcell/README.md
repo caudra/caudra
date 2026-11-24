@@ -514,15 +514,15 @@ never returned. Both external filesystem changes and mutations performed through
 same stream.
 
 `ai.workcell/discover-project-assets` and `ai.workcell/read-project-asset` expose the fixed
-`project-assets.v1` manifest. Its allowlist is deliberately source-shaped rather than configuration-
+`project-assets.v2` manifest. Its allowlist is deliberately source-shaped rather than configuration-
 shaped: recognized instruction basenames (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `COPILOT.md`,
 `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and
-`CODING_AGENT.md`), `.github/copilot-instructions.md`, `.caudra/instructions`, one-level `SKILL.md`
-sources below `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`, and
-`.caudra/workflows/*.ts` and `*.js`. It also includes immediate Markdown files under exactly
+`CODING_AGENT.md`), `.github/copilot-instructions.md`, `.caudra/instructions`, and one-level `SKILL.md`
+sources below `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`.
+It also includes immediate Markdown files under exactly
 `.caudra/commands`, `.claude/commands`, and `.opencode/commands`, plus the exact declarative permission
 source `.caudra/permissions.toml`. Command, skill, and instruction sources are marked `declarative`.
-Workflow scripts are marked `clientApprovalRequired`. Permissions are marked `mixedReviewRequired`:
+Permissions are marked `mixedReviewRequired`:
 a client may apply denies immediately, but must review allows and bind that decision to the returned
 revision. Workcell does not parse or apply any of these sources.
 

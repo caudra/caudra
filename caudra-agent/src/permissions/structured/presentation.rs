@@ -18,7 +18,7 @@ const MCP_LABEL: &str = "MCP";
 const AUTOMATION_REVIEW_FIELDS: &[&str] = &[
     "action", "name", "scope", "path", "digest", "trust", "triggers",
 ];
-const AUTOMATION_CAPABILITIES: &[&str] = &["network", "secrets", "messaging", "workflows"];
+const AUTOMATION_CAPABILITIES: &[&str] = &["network", "secrets", "messaging"];
 /// How a call the server itself calls read-only is summed up.
 pub(super) const READ_ONLY_MCP_SUMMARY: &str = "Read-only lookup, as the server describes it";
 

@@ -132,7 +132,7 @@ impl LatchState {
 /// A run the session starts with no prompt behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomaticInput {
-    /// Mailbox wakes, settled workflow runs and background reports, delivered in one run.
+    /// Mailbox wakes and background reports, delivered in one run.
     Wake,
     /// A peer message or consumer-group work.
     Peer,
@@ -204,7 +204,7 @@ pub struct SessionFacts {
     /// A prompt, steer or interrupt the queue may start waits, or the queue is handing one to
     /// a run.
     pub prompt_waiting: bool,
-    /// Nothing is queued, running, or still settling: no run, task, workflow, shell or delivery.
+    /// Nothing is queued, running, or still settling: no run, task, shell or delivery.
     pub quiescent: bool,
     /// A run is in flight, or ended in a state a person has not cleared.
     pub running: bool,

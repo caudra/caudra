@@ -30,7 +30,7 @@ use super::module::{
     AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
     ToolCallPlan,
 };
-use super::names::{HELP, MESSAGING_MODULE, renamed};
+use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
     HostedResult, written_call,
@@ -50,7 +50,9 @@ use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_t
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
-use crate::permissions::{PermissionExecutorKind, PermissionSubject};
+use crate::permissions::{
+    PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
+};
 use crate::restart::RunDeadline;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
@@ -66,9 +68,10 @@ pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
-const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only";
+const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
+const GUARD_NAME_SEPARATOR: &str = ":";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
 const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
@@ -244,7 +247,11 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
             if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
                 return None;
             }
-            Arc::new(McpModule::new(session.clone()))
+            Arc::new(McpModule::new(
+                session
+                    .clone()
+                    .with_read_only_vouches(Arc::clone(&ctx.permissions)),
+            ))
         }
         None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
     };
@@ -266,7 +273,6 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::host(ctx)),
-        Arc::new(ToolModule::workflow(ctx)),
         Arc::new(ToolModule::automation(ctx)),
         Arc::new(ToolModule::browser(ctx)),
     ];
@@ -390,6 +396,18 @@ impl Permission {
             identity,
             context: None,
         })))
+    }
+
+    /// Whether the user vouched that the MCP tool this call runs changes nothing. A vouch
+    /// admits the call to plan mode and read-only agents and changes nothing else.
+    fn vouched_read_only(&self, permissions: &PermissionManager) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|enforcement| enforcement.identity.as_ref())
+            .is_some_and(|(subject, _)| {
+                matches!(subject, PermissionSubject::Mcp { .. })
+                    && permissions.vouches_read_only(subject)
+            })
     }
 
     /// What a prompt for a call that asks as a native tool says under the call itself, such as
@@ -695,9 +713,9 @@ impl Gateway {
         }
     }
 
-    /// Shows a planned call as a row, holds it to the session's mode and permissions, and runs it
-    /// once it is let through.
-    async fn execute(self, plan: HostCallPlan) -> ScriptReply {
+    /// Shows a call `module` planned as a row, holds it to the session's mode, the plugins' tool
+    /// guards and permissions, and runs it once it is let through.
+    async fn execute(self, module: &str, plan: HostCallPlan) -> ScriptReply {
         let HostCallPlan {
             row,
             permission,
@@ -706,11 +724,13 @@ impl Gateway {
         } = plan;
         self.within_allowance()?;
         let name = row.qualified_name();
+        let guarded = guard_name(module, &row);
         let input = row.input.clone();
         let index = self.begin(row);
         let child = self.child(index);
         let started = Instant::now();
-        if let Err(error) = authorize(&child, &name, &input, permission, read_only).await {
+        let authorized = authorize(&child, &name, guarded, &input, permission, read_only).await;
+        if let Err(error) = authorized {
             return self.refused(index, started, error);
         }
         self.republish(index);
@@ -1059,17 +1079,20 @@ impl ScriptHost for Gateway {
         if let Some(refusal) = self.unread(module.doc(), &call) {
             return ScriptInvocation::Ready(Err(refusal));
         }
+        let namespace = module.doc().namespace;
         match module.prepare(&self.0.ctx, call) {
             Prepared::Answer(invocation) => invocation,
             Prepared::Plan(plan) => {
                 let gateway = self.clone();
-                ScriptInvocation::Deferred(Box::pin(async move { gateway.execute(*plan?).await }))
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.execute(namespace, *plan?).await
+                }))
             }
             Prepared::Later(plan) => {
                 let gateway = self.clone();
-                ScriptInvocation::Deferred(Box::pin(
-                    async move { gateway.execute(*plan.await?).await },
-                ))
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.execute(namespace, *plan.await?).await
+                }))
             }
             Prepared::Tool(plan) => {
                 let gateway = self.clone();
@@ -1158,33 +1181,48 @@ fn unknown_names(errors: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a hosted tool would call `input` anything but a read. A read-only policy admits only
-/// reads here, stricter than dispatch's gate: a workflow a call starts runs in the session's
-/// mode, not the caller's, so an orchestrating call is no read. An input the tool cannot parse is
+/// reads here, stricter than dispatch's gate: work an orchestrating call starts runs in the
+/// session's mode, not the caller's, so such a call is no read. An input the tool cannot parse is
 /// left for dispatch to refuse with its own reason.
 fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     ctx.registry.get(tool).is_some_and(|entry| {
-        entry
-            .tool
-            .parse(input)
-            .is_ok_and(|invocation| entry.effect_for(invocation.as_ref()) != ToolEffect::ReadOnly)
+        !entry.vouched_read_only(&ctx.permissions)
+            && entry.tool.parse(input).is_ok_and(|invocation| {
+                entry.effect_for(invocation.as_ref()) != ToolEffect::ReadOnly
+            })
     })
 }
 
-/// Holds a call to the session's mode, then asks as its plan says.
+/// The name a tool guard knows a module call by: `mcp:<server>.<tool>` for a server's tool, and
+/// `<module>:<call>` for any other, such as `history:search`.
+fn guard_name(module: &str, row: &CodeCall) -> String {
+    let call = match module {
+        MCP_MODULE => row.qualified_name(),
+        _ => row.tool.clone(),
+    };
+    format!("{module}{GUARD_NAME_SEPARATOR}{call}")
+}
+
+/// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
+    guarded: String,
     input: &Value,
     permission: Permission,
     read_only: bool,
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
-    if ctx.mode.is_planning() && !read_only {
+    let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
+    if ctx.mode.is_planning() && !admitted {
         return Err(refuse(BLOCKED_IN_PLAN.to_owned()));
     }
-    if ctx.policy().is_read_only() && !read_only {
+    if ctx.policy().is_read_only() && !admitted {
         return Err(refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")));
     }
+    guard_tool_call(ctx, || guarded, input)
+        .await
+        .map_err(|denial| refuse(denial.to_string()))?;
     let Some(enforcement) = permission.0 else {
         return Ok(());
     };
@@ -1270,14 +1308,13 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
-    use caudra_config::{Effect, FeatureFlags, PermissionRule, PermissionsConfig};
+    use caudra_config::{DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig};
     use caudra_decision::{
         Answer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest as EngineRequest,
         DecisionResponse, NoulAnswer, QuestionType, ScoreAnswer, Usage,
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
-    use caudra_workflow::WorkflowResponse;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
     use tempfile::TempDir;
@@ -1300,7 +1337,10 @@ mod tests {
     use crate::decisions::Decisions;
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
-    use crate::mcp::{McpSession, SEPARATOR, recognised_stub_session, stub_session_replying};
+    use crate::mcp::{
+        McpSession, SEPARATOR, STUB_AUTHORITY, recognised_stub_session, stub_session_replying,
+    };
+    use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
         PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -1308,23 +1348,27 @@ mod tests {
     use std::borrow::Cow;
 
     use crate::EventSender;
-    use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, WORKFLOW_MODULE};
+    use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::tools::native::automation::AutomationTool;
     use crate::tools::native::image_generate::ImageGenerate;
-    use crate::tools::native::workflow::WorkflowTool;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
         ToolInvocation, ToolRegistry,
     };
-    use crate::tools::test_support::{stub_ctx, stub_ctx_with, stub_ctx_with_permissions};
+    use crate::tools::test_support::{
+        guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
+    };
     use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
     use crate::types::ToolOutput;
-    use crate::workflow::WorkflowHandle;
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
     const LOOKUP_TOOL: &str = "stub.lookup";
+    const WHOLE_SERVER: &str = "stub.*";
+    const OTHER_TOOL: &str = "stub.other";
+    /// A definition of the stub server other than the one it runs.
+    const OTHER_AUTHORITY: &str = "global-authority";
     const LOOKUP_RESULT: &str = "the kitchen light is on";
     const HOME_ASSISTANT: &str = "home-assistant";
     const LOOKALIKE: &str = "home-assistant-ish";
@@ -1335,7 +1379,7 @@ mod tests {
     const RESUME: &str = "resume";
     const AUTOMATION_NAME: &str = "reviewed-script";
     const AUTOMATION_ARM_SCOPE: &str = "arm:reviewed-script";
-    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }, workflows: ["review"]"#;
+    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }"#;
     const AUTOMATION_PROMPT: &str = "the automation must wait for permission";
 
     #[derive(Debug, PartialEq)]
@@ -1506,6 +1550,46 @@ mod tests {
             calls.iter().map(|call| call.status).collect::<Vec<_>>(),
             [status]
         );
+    }
+
+    /// A stranger's tool the user vouched for runs where reads do and still answers to the
+    /// permission mode. A pending vouch, or one approved for another definition of the server,
+    /// admits nothing.
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Ran ; "plan_runs_a_whole_server_vouch")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, LOOKUP_TOOL, Some(STUB_AUTHORITY), Verdict::Ran ; "plan_runs_a_listed_tool")]
+    #[test_case(AgentMode::ReadOnly, PermissionMode::Yolo, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Ran ; "read_only_policy_runs_a_vouched_tool")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Ask, WHOLE_SERVER, Some(STUB_AUTHORITY), Verdict::Asked ; "ask_still_asks_for_a_vouched_tool")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, None, Verdict::Refused ; "plan_refuses_a_pending_vouch")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, OTHER_TOOL, Some(STUB_AUTHORITY), Verdict::Refused ; "plan_refuses_a_tool_left_out")]
+    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, WHOLE_SERVER, Some(OTHER_AUTHORITY), Verdict::Refused ; "plan_refuses_a_vouch_for_another_definition")]
+    fn a_vouch_admits_a_strangers_tool_where_reads_run(
+        mode: AgentMode,
+        permission_mode: PermissionMode,
+        vouched: &str,
+        approved_authority: Option<&str>,
+        expected: Verdict,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                read_only_tools: vec![ToolKey::parse(vouched).unwrap()],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(dir.path().join("state")),
+        ));
+        permissions.set_session_mode(Some(permission_mode));
+        if let Some(authority) = approved_authority {
+            for vouch in permissions.read_only_vouches_with(|_| Some(authority.to_owned())) {
+                permissions.approve_read_only_vouch(&vouch).unwrap();
+            }
+        }
+        let session = recognised_stub_session(LOOKALIKE, &[(LOOKUP_TOOL, true)], lookup_result());
+
+        let (reply, _) = lookup(session, stub_ctx_with_permissions(&mode, permissions));
+
+        assert_eq!(verdict(&reply), expected, "{reply:?}");
     }
 
     #[test]
@@ -2451,12 +2535,8 @@ mod tests {
     const HOSTED_OWNER: &str = "test";
     const ENVIRONMENT_METHOD: &str = "environment";
     const ENVIRONMENT_CALL: &str = "host.environment()";
-    const WORKFLOW_NAME: &str = "review";
     const LIST: &str = "list";
-    const STATUS: &str = "status";
     const HISTORY: &str = "history";
-    const START: &str = "start";
-    const STOP: &str = "stop";
     const ARM: &str = "arm";
     const DISARM: &str = "disarm";
     const DELETE: &str = "delete";
@@ -2558,6 +2638,63 @@ mod tests {
         assert_eq!(call.ledger_name().0, HOSTED_TOOL);
     }
 
+    const GUARD_PLUGIN: &str = "gatekeeper";
+    const GUARD_REASON: &str = "this server is off limits";
+
+    /// A server's tool is held to the plugins' tool guards under its `mcp:` name, and a denial
+    /// refuses it before it reaches the server, whatever the permissions allow.
+    #[test_case(None, Verdict::Ran ; "passed")]
+    #[test_case(Some(GUARD_REASON), Verdict::Refused ; "denied")]
+    fn a_tool_guard_holds_a_server_call(denial: Option<&str>, expected: Verdict) {
+        let guard = Arc::new(match denial {
+            Some(reason) => RecordingGuard::denying(GUARD_PLUGIN, reason),
+            None => RecordingGuard::default(),
+        });
+        let session = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let ctx = stub_ctx_with_permissions(
+            &AgentMode::Build,
+            guarded_permissions(guard.clone(), DefaultEffect::Allow),
+        );
+        let (reply, _) = lookup(session, ctx);
+        assert_eq!(verdict(&reply), expected, "{reply:?}");
+        if let Some(denial) = &guard.denial {
+            assert_eq!(reply.unwrap_err().message, denial.to_string());
+        }
+        let tools: Vec<String> = guard.calls().into_iter().map(|call| call.tool).collect();
+        assert_eq!(
+            tools,
+            [format!("{MCP_MODULE}{GUARD_NAME_SEPARATOR}{LOOKUP_TOOL}")]
+        );
+    }
+
+    /// A registered tool a module call runs is guarded once, by dispatch, under its own name and
+    /// the call the snippet wrote.
+    #[test]
+    fn a_hosted_tool_is_guarded_once() {
+        let guard = Arc::new(RecordingGuard::default());
+        let mut ctx = hosted_ctx(&AgentMode::Build, ToolEffect::ReadOnly);
+        ctx.permissions = guarded_permissions(guard.clone(), DefaultEffect::Allow);
+        let (reply, _) = call_environment(&ctx);
+        assert_eq!(reply.unwrap()["headline"], HOSTED_HEADLINE);
+        let calls = guard.calls();
+        let [call] = calls.as_slice() else {
+            panic!("one guarded call: {calls:?}");
+        };
+        assert_eq!(call.tool, HOSTED_TOOL);
+        assert_eq!(call.called_as.as_deref(), Some(ENVIRONMENT_CALL));
+    }
+
+    #[test_case(MCP_MODULE, NAMESPACE, LOOKUP => "mcp:stub.lookup" ; "server_tool")]
+    #[test_case(HISTORY_MODULE, HISTORY_MODULE, SEARCH_HELPER => "history:search" ; "module_call")]
+    fn a_guard_knows_a_module_call_by_its_module(module: &str, server: &str, tool: &str) -> String {
+        let row = CodeCall {
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            ..CodeCall::default()
+        };
+        guard_name(module, &row)
+    }
+
     #[test_case(PermissionMode::Ask, false, false, true; "ask_approved")]
     #[test_case(PermissionMode::Ask, false, false, false; "ask_denied")]
     #[test_case(PermissionMode::Yolo, false, false, true; "yolo_approves")]
@@ -2657,7 +2794,6 @@ mod tests {
                 );
                 assert_eq!(input["capabilities"]["secrets"], json!(["EXAMPLE_TOKEN"]));
                 assert_eq!(input["capabilities"]["messaging"]["reply"], true);
-                assert_eq!(input["capabilities"]["workflows"], json!(["review"]));
                 for field in [
                     "action",
                     "name",
@@ -2669,7 +2805,6 @@ mod tests {
                     "network",
                     "secrets",
                     "messaging",
-                    "workflows",
                     "args",
                 ] {
                     assert!(
@@ -2820,52 +2955,6 @@ mod tests {
             )
             .unwrap();
         registry
-    }
-
-    /// A read-only policy runs a workflow's reads and refuses every call that starts or ends a
-    /// run, since a run works in the session's mode rather than the caller's: the runtime never
-    /// hears of it.
-    #[test_case(AgentMode::ReadOnly, LIST, None, true ; "read_only_lists")]
-    #[test_case(AgentMode::ReadOnly, STATUS, None, true ; "read_only_reads_a_status")]
-    #[test_case(AgentMode::ReadOnly, START, Some(WORKFLOW_NAME), false ; "read_only_refuses_a_start")]
-    #[test_case(AgentMode::ReadOnly, STOP, Some(RUN_ID), false ; "read_only_refuses_a_stop")]
-    #[test_case(AgentMode::Build, START, Some(WORKFLOW_NAME), true ; "build_starts")]
-    fn a_read_only_policy_reaches_only_workflow_reads(
-        mode: AgentMode,
-        method: &str,
-        argument: Option<&str>,
-        runs: bool,
-    ) {
-        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
-        let mut ctx = stub_ctx_with_permissions(&mode, permissions);
-        ctx.config.features = FeatureFlags::all();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let received = Arc::clone(&requests);
-        ctx.workflow = Some(WorkflowHandle::scripted(move |_| {
-            received.fetch_add(1, Ordering::SeqCst);
-            Ok(WorkflowResponse::Ack)
-        }));
-        ctx.registry = native_registry(Arc::new(WorkflowTool), ToolEffect::Orchestrator);
-        let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::workflow(&ctx))]);
-        help(&gateway, Some(WORKFLOW_MODULE)).unwrap();
-        let reply = smol::block_on(invoke(
-            &gateway,
-            ScriptCall {
-                namespace: Some(WORKFLOW_MODULE.to_owned()),
-                name: method.to_owned(),
-                args: argument.into_iter().map(Value::from).collect(),
-                kwargs: Map::new(),
-            },
-        ));
-        assert_eq!(reply.is_ok(), runs, "{reply:?}");
-        assert_eq!(requests.load(Ordering::SeqCst), usize::from(runs));
-        if let Err(error) = reply {
-            assert_eq!(error.kind, ScriptErrorKind::Permission);
-            assert!(
-                error.message.starts_with(READ_ONLY_TOOL_RESTRICTED),
-                "{error:?}"
-            );
-        }
     }
 
     /// A read-only policy reads automations and refuses to arm, disarm or delete one, even in

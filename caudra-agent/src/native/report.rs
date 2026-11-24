@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_automation::event::StartedBy;
-use caudra_providers::{AutomationEventOrigin, WorkflowEventOrigin};
+use caudra_providers::AutomationEventOrigin;
 use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
 use flume::Receiver;
@@ -42,7 +42,6 @@ pub struct WireRunStarted {
     pub started_by: Option<StartedBy>,
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
-    pub workflow_events: Vec<WorkflowEventOrigin>,
     pub automation_events: Vec<AutomationEventOrigin>,
     /// The mode the run executes in, which a joined tab's copy takes as the session's.
     #[serde(default)]
@@ -60,7 +59,6 @@ impl Project for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            workflow_events,
             automation_events,
             mode,
         } = self;
@@ -71,7 +69,6 @@ impl Project for InteractiveRun {
             started_by: started_by.clone(),
             closes_interruption: *closes_interruption,
             task_event_ids: task_event_ids.clone(),
-            workflow_events: workflow_events.clone(),
             automation_events: automation_events.clone(),
             mode: Some(mode.project()),
         }
@@ -374,7 +371,6 @@ impl FromWire for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            workflow_events,
             automation_events,
             mode,
         } = wire;
@@ -386,7 +382,6 @@ impl FromWire for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            workflow_events,
             automation_events,
             mode: mode
                 .map(AgentMode::from_wire)
@@ -654,7 +649,6 @@ mod tests {
             }),
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            workflow_events: Vec::new(),
             automation_events: Vec::new(),
             mode: AgentMode::ReadOnly,
         }

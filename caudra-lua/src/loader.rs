@@ -21,7 +21,8 @@ use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
 use crate::runtime::{self, ClickFallback, LuaThread, Request, RestoreItem};
 use caudra_agent::prompt::ResolvedSlots;
-use caudra_agent::session::turn::PromptSlotSource;
+use caudra_agent::session::hooks::SessionHooks;
+use caudra_agent::session::turn::{PromptSlotSource, SlotContext};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a blocked caller looks up to check the runtime still exists.
@@ -65,8 +66,9 @@ impl Drop for PluginHost {
 }
 
 impl PluginHost {
+    /// A host with an interactive UI attached, as the TUI runs it.
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true, None)
+        Self::with_jit(registry, true, None, true)
     }
 
     /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
@@ -77,10 +79,14 @@ impl PluginHost {
     /// acp` and `caudra serve` session has its own. Plugin code outside a
     /// tool call resolves relative paths there; with `None` it uses the
     /// process directory.
+    ///
+    /// `ui` is set only by a host whose interactive UI drains
+    /// [`Self::ui_action_rx`]. Elsewhere UI calls fail at once.
     pub fn with_jit(
         registry: Arc<ToolRegistry>,
         jit: bool,
         session_dir: Option<PathBuf>,
+        ui: bool,
     ) -> Result<Self, PluginError> {
         let plugin_rules = Arc::new(PluginRuleStore::default());
         let lua = runtime::spawn(
@@ -89,6 +95,7 @@ impl PluginHost {
             jit,
             Arc::clone(&plugin_rules),
             session_dir,
+            ui,
         )?;
         Ok(Self {
             lua: Some(lua),
@@ -108,6 +115,14 @@ impl PluginHost {
 
     pub fn is_enabled(&self) -> bool {
         self.lua.is_some()
+    }
+
+    /// The tools plugins registered so far, none when Lua is off.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.lua
+            .as_ref()
+            .map(|lua| lua.registry.lua_tool_names())
+            .unwrap_or_default()
     }
 
     fn lua(&self) -> Result<&LuaThread, PluginError> {
@@ -538,22 +553,38 @@ impl EventHandle {
         }
     }
 
-    pub fn collect_prompt_slots(&self, config: &AgentConfig) -> ResolvedSlots {
-        let (tx, rx) = flume::bounded(1);
-        let _ = self.tx.send(Request::CollectPromptSlots {
-            config: Box::new(config.clone()),
-            reply: tx,
-        });
+    /// The prompt slots plugins fill for a session on `context`'s model and
+    /// mode.
+    pub fn collect_prompt_slots(
+        &self,
+        config: &AgentConfig,
+        context: &SlotContext,
+    ) -> ResolvedSlots {
+        let rx = self.request_prompt_slots(config, context);
         self.await_reply(&rx)
     }
 
-    pub async fn collect_prompt_slots_async(&self, config: &AgentConfig) -> ResolvedSlots {
+    pub async fn collect_prompt_slots_async(
+        &self,
+        config: &AgentConfig,
+        context: &SlotContext,
+    ) -> ResolvedSlots {
+        let rx = self.request_prompt_slots(config, context);
+        self.await_reply_async(&rx).await
+    }
+
+    fn request_prompt_slots(
+        &self,
+        config: &AgentConfig,
+        context: &SlotContext,
+    ) -> flume::Receiver<ResolvedSlots> {
         let (tx, rx) = flume::bounded(1);
         let _ = self.tx.send(Request::CollectPromptSlots {
             config: Box::new(config.clone()),
+            context: context.clone(),
             reply: tx,
         });
-        self.await_reply_async(&rx).await
+        rx
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: caudra_agent::EventSender) {
@@ -647,6 +678,18 @@ impl EventHandle {
         self.send_autocmd(event, data, session_dir);
     }
 
+    /// Waits up to `timeout` for the callbacks of every autocmd fired so far to finish, so a
+    /// process can let them land before it stops the runtime. False only when some were still
+    /// running at the deadline.
+    pub fn settle_autocmds(&self, timeout: Duration) -> bool {
+        let (reply, settled) = flume::bounded(1);
+        self.tx.send(Request::SettleAutocmds { reply }).is_err()
+            || !matches!(
+                settled.recv_timeout(timeout),
+                Err(flume::RecvTimeoutError::Timeout)
+            )
+    }
+
     fn send_autocmd(&self, event: &str, data: serde_json::Value, session_dir: Option<PathBuf>) {
         let _ = self.tx.try_send(Request::FireAutocmd {
             event: event.to_owned(),
@@ -663,12 +706,19 @@ impl EventHandle {
     }
 }
 
+impl SessionHooks for EventHandle {
+    fn fire(&self, event: &str, data: serde_json::Value, dir: Option<PathBuf>) {
+        self.send_autocmd(event, data, dir);
+    }
+}
+
 impl PromptSlotSource for EventHandle {
     fn collect<'a>(
         &'a self,
         config: &'a AgentConfig,
+        context: &'a SlotContext,
     ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
-        Box::pin(self.collect_prompt_slots_async(config))
+        Box::pin(self.collect_prompt_slots_async(config, context))
     }
 }
 
@@ -677,7 +727,9 @@ mod tests {
     use super::*;
     use crate::api::tool::COMPLETE_ERR;
     use crate::api::util::command::{LuaCommandInfo, LuaCommandWriter, LuaCompletion};
-    use caudra_agent::permissions::PermissionManager;
+    use crate::api::util::command::{PROMPT_HINT_ERR, TOOL_GUARD_ERR};
+    use caudra_agent::AgentMode;
+    use caudra_agent::permissions::{GuardCall, PermissionManager};
     use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot};
     use caudra_agent::tools::ToolRegistry;
     use caudra_config::decisions::DecisionsConfigError;
@@ -736,7 +788,7 @@ mod tests {
     #[test]
     fn with_jit_off_requires_bundled_modules_and_registers_tools() {
         let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(Arc::clone(&reg), false, None).unwrap();
+        let host = PluginHost::with_jit(Arc::clone(&reg), false, None, true).unwrap();
         host.load_source(
             "jit_off",
             r#"
@@ -895,14 +947,14 @@ mod tests {
     fn live_event_handle_does_not_hang_after_begin_shutdown() {
         let (host, handle) = hinted_host();
 
-        let slots = handle.collect_prompt_slots(&AgentConfig::default());
+        let slots = handle.collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert!(
             contents(&slots, PromptId::System, Slot::ToolUsage).is_empty(),
             "dead host must yield defaults, not real slots"
         );
 
         drop(host);
-        let slots = handle.collect_prompt_slots(&AgentConfig::default());
+        let slots = handle.collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
     }
 
@@ -912,12 +964,154 @@ mod tests {
     fn live_event_handle_does_not_hang_asynchronously_either() {
         let (host, handle) = hinted_host();
 
-        let slots = smol::block_on(handle.collect_prompt_slots_async(&AgentConfig::default()));
+        let slots = smol::block_on(
+            handle.collect_prompt_slots_async(&AgentConfig::default(), &SlotContext::default()),
+        );
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
 
         drop(host);
-        let slots = smol::block_on(handle.collect_prompt_slots_async(&AgentConfig::default()));
+        let slots = smol::block_on(
+            handle.collect_prompt_slots_async(&AgentConfig::default(), &SlotContext::default()),
+        );
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
+    }
+
+    const HINT_PLUGIN: &str = "hint_ui";
+    const HINT_COMMAND_PLUGIN: &str = "hint_command";
+    const HINT_COMMAND: &str = "/flash";
+    const HINT_FLASH: &str = "reached the ui";
+    const HINT_MODEL: &str = "anthropic/claude-test";
+    const HINT_HUNG: &str = "prompt hint collection hung";
+    const HINT_FLAG_LEAKED: &str = "a command after a hint lost the UI";
+    /// Only a hang guard: a hint that answers does so in milliseconds.
+    const HINT_HANG_GUARD: Duration = Duration::from_secs(10);
+    const UI_HINT_SOURCE: &str = r#"
+        caudra.api.register_prompt_hint({
+            slot = "tool_usage",
+            content = function()
+                local _, model_err = caudra.model.get()
+                local _, editor_err = caudra.ui.open_editor("scratch.lua")
+                return model_err .. "|" .. editor_err
+            end,
+        })
+    "#;
+    const CONTEXT_HINT_SOURCE: &str = r#"
+        caudra.api.register_prompt_hint({
+            slot = "tool_usage",
+            content = function(_, ctx) return ctx.model .. "|" .. ctx.mode end,
+        })
+    "#;
+
+    fn hint_host(ui: bool, source: &str) -> PluginHost {
+        let host = PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, None, ui).unwrap();
+        host.load_source(HINT_PLUGIN, source).unwrap();
+        host
+    }
+
+    /// Collects on another thread, so a hint that waits on the UI fails the
+    /// test instead of hanging it.
+    fn collect_guarded(host: &PluginHost, context: SlotContext, run_async: bool) -> Vec<String> {
+        let handle = host.event_handle();
+        let (tx, rx) = flume::bounded(1);
+        thread::spawn(move || {
+            let config = AgentConfig::default();
+            let slots = if run_async {
+                smol::block_on(handle.collect_prompt_slots_async(&config, &context))
+            } else {
+                handle.collect_prompt_slots(&config, &context)
+            };
+            let _ = tx.send(slots);
+        });
+        let slots = rx.recv_timeout(HINT_HANG_GUARD).expect(HINT_HUNG);
+        contents(&slots, PromptId::System, Slot::ToolUsage)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test_case(true, false ; "with_ui_sync")]
+    #[test_case(true, true ; "with_ui_async")]
+    #[test_case(false, false ; "without_ui_sync")]
+    #[test_case(false, true ; "without_ui_async")]
+    fn ui_calls_in_a_prompt_hint_fail_instead_of_waiting(ui: bool, run_async: bool) {
+        let host = hint_host(ui, UI_HINT_SOURCE);
+
+        let hints = collect_guarded(&host, SlotContext::default(), run_async);
+
+        assert_eq!(hints, [format!("{PROMPT_HINT_ERR}|{PROMPT_HINT_ERR}")]);
+    }
+
+    #[test]
+    fn ui_calls_in_a_tool_guard_fail_instead_of_waiting() {
+        let host = hint_host(
+            true,
+            r#"caudra.api.register_tool_guard(function()
+                local _, err = caudra.model.get()
+                return { decision = "deny", reason = err }
+            end)"#,
+        );
+        let guard = host
+            .plugin_rules()
+            .guard()
+            .expect("the host installs its guard");
+        let call = GuardCall {
+            tool: HINT_COMMAND.to_owned(),
+            input: serde_json::Value::Null,
+            model: HINT_MODEL.to_owned(),
+            audience: None,
+            mode: AgentMode::Build.name(),
+            session_id: None,
+            called_as: None,
+        };
+
+        let denial = smol::block_on(guard.check(call)).unwrap_err();
+
+        assert_eq!(denial.reason, TOOL_GUARD_ERR);
+    }
+
+    #[test]
+    fn ui_calls_after_a_prompt_hint_still_reach_the_ui() {
+        let host = hint_host(true, UI_HINT_SOURCE);
+        host.load_source(
+            HINT_COMMAND_PLUGIN,
+            &format!(
+                r#"caudra.api.register_command({{
+                    name = "{HINT_COMMAND}",
+                    handler = function() caudra.ui.flash("{HINT_FLASH}") end,
+                }})"#
+            ),
+        )
+        .unwrap();
+        let actions = host.ui_action_rx();
+        collect_guarded(&host, SlotContext::default(), false);
+
+        host.event_handle().run_command(
+            Arc::from(HINT_COMMAND_PLUGIN),
+            Arc::from(HINT_COMMAND),
+            String::new(),
+            0,
+            None,
+        );
+
+        let action = actions
+            .recv_timeout(HINT_HANG_GUARD)
+            .expect(HINT_FLAG_LEAKED);
+        assert!(matches!(action, UiAction::Flash(msg) if msg == HINT_FLASH));
+    }
+
+    #[test_case(AgentMode::Build, "build" ; "build")]
+    #[test_case(AgentMode::ReadOnly, "read_only" ; "read_only")]
+    #[test_case(AgentMode::Plan(PathBuf::from("plan.md")), "plan" ; "plan")]
+    fn prompt_hint_receives_the_model_and_mode(mode: AgentMode, name: &str) {
+        let host = hint_host(false, CONTEXT_HINT_SOURCE);
+        let context = SlotContext {
+            model: HINT_MODEL.to_owned(),
+            mode,
+        };
+
+        let hints = collect_guarded(&host, context, false);
+
+        assert_eq!(hints, [format!("{HINT_MODEL}|{name}")]);
     }
 
     /// Load `src` as one plugin, collect resolved slots.
@@ -927,7 +1121,7 @@ mod tests {
         host.load_source(plugin, src).unwrap();
         let slots = host
             .event_handle()
-            .collect_prompt_slots(&AgentConfig::default());
+            .collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         (host, slots)
     }
 
@@ -1205,7 +1399,7 @@ mod tests {
         let mut host = PluginHost::disabled();
         let handle = host.event_handle();
         assert!(handle.is_disconnected());
-        let slots = handle.collect_prompt_slots(&AgentConfig::default());
+        let slots = handle.collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
         assert!(!handle.run_keybind_callback(1, None));
         let restoring = Arc::new(AtomicBool::new(true));
@@ -1489,14 +1683,18 @@ mod tests {
         .unwrap();
 
         let mut config = AgentConfig::default();
-        let slots = host.event_handle().collect_prompt_slots(&config);
+        let slots = host
+            .event_handle()
+            .collect_prompt_slots(&config, &SlotContext::default());
         assert_eq!(
             contents(&slots, PromptId::System, Slot::ToolUsage),
             ["enabled"]
         );
 
         config.no_rtk = true;
-        let slots = host.event_handle().collect_prompt_slots(&config);
+        let slots = host
+            .event_handle()
+            .collect_prompt_slots(&config, &SlotContext::default());
         assert_eq!(
             contents(&slots, PromptId::System, Slot::ToolUsage),
             ["disabled"]
@@ -1600,7 +1798,7 @@ mod tests {
         }
         let slots = host
             .event_handle()
-            .collect_prompt_slots(&AgentConfig::default());
+            .collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert_eq!(
             contents(&slots, PromptId::System, Slot::ToolUsage),
             ["from_aaa", "from_zzz"],
@@ -1622,7 +1820,7 @@ mod tests {
         .unwrap();
         let handle = host.event_handle();
 
-        let slots = handle.collect_prompt_slots(&AgentConfig::default());
+        let slots = handle.collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert_eq!(
             contents(&slots, PromptId::System, Slot::ToolUsage),
             ["usage"]
@@ -1633,7 +1831,7 @@ mod tests {
         );
 
         host.unload("multi").unwrap();
-        let slots = handle.collect_prompt_slots(&AgentConfig::default());
+        let slots = handle.collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
         assert!(contents(&slots, PromptId::System, Slot::Conventions).is_empty());
     }
@@ -1704,7 +1902,7 @@ mod tests {
         .unwrap();
         let slots = host
             .event_handle()
-            .collect_prompt_slots(&AgentConfig::default());
+            .collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         let entries = slots.get(PromptId::System, Slot::Identity);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries.last().unwrap().content, "ZZZ");
@@ -1797,7 +1995,7 @@ mod tests {
         .unwrap();
         let slots = host
             .event_handle()
-            .collect_prompt_slots(&AgentConfig::default());
+            .collect_prompt_slots(&AgentConfig::default(), &SlotContext::default());
         assert_eq!(
             contents(&slots, PromptId::System, Slot::ToolUsage),
             ["HINT"]

@@ -837,7 +837,6 @@ mod tests {
             event: AgentEvent::AsideStep(step),
             subagent: None,
             run_id: HOST_EVENT_RUN_ID,
-            workflow: None,
             task: None,
         }
     }

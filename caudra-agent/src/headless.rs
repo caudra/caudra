@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
@@ -27,7 +26,7 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
     HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
-    WorkflowEventOrigin, active_history_items, resolve_history_head, transcript_history_items,
+    active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
@@ -49,7 +48,6 @@ use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError, now_epoch};
-use caudra_workflow::{RunSnapshot, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{
     CommandText, ExecRequest, LocalDocumentRef, OperationProgressKind, OperationState,
     OperationStatus, WorkspaceError, WorkspaceSession,
@@ -64,7 +62,7 @@ use tracing::{error, info, warn};
 #[cfg(debug_assertions)]
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
-use crate::agent::task_runner::{ModeResolver, WorkflowHostContext};
+use crate::agent::task_runner::{ModeResolver, TaskHostContext};
 use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
@@ -104,6 +102,7 @@ use crate::session::control::{
     SessionModel, SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
 };
 use crate::session::goal as goal_admission;
+use crate::session::hooks::{HookRelay, SessionHooks};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
@@ -124,7 +123,7 @@ use crate::session::work::drain_work;
 use crate::session::{
     ArmedRun, EnvelopeSender, LiveSettings, NativeSubscription, ObservedSession, RunCancels,
     SelectedMode, SessionAutomations, SessionGoal, SessionReadResources, SessionResourceSlot,
-    SessionRuntimes, SessionSave, SessionSelection, SessionStateChange, WorkStart, WorkflowStart,
+    SessionRuntimes, SessionSave, SessionSelection, SessionStateChange, WorkStart,
 };
 use crate::session_fork::{
     BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
@@ -137,7 +136,6 @@ use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
 };
 use crate::types::{AutopilotEvent, HOST_EVENT_RUN_ID, TodoItem};
-use crate::workflow::{KeepRecord, WorkflowHandle};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
@@ -159,11 +157,6 @@ mod test_support;
 pub use handle::{InteractiveHandle, RemoteDirectories};
 pub use params::{HeadlessParams, TabRuntime};
 
-/// Bytes of a run's report or result carried into the next prompt.
-const COMPLETION_TEXT_LIMIT: usize = 8 * 1024;
-
-const TRUNCATED_SUFFIX: &str = "…[truncated]";
-
 const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 const REMOTE_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -183,9 +176,6 @@ const SESSION_DATABASE_UNAVAILABLE: &str = "session database unavailable";
 
 const DECISIONS_STARTUP_FAILED: &str = "Decision engine initialization failed; check decisions configuration, credentials and question overrides";
 
-const STALE_WORKFLOW_CONTROL: &str =
-    "Workflow control was superseded by a session stop or mode change";
-
 const PERSIST_FAILED: &str = "Failed to persist session";
 
 const RESTORE_FAILED: &str = "Failed to restore history";
@@ -200,15 +190,12 @@ const UNBOUND_PROVIDER: &str = "a test handle binds no provider";
 
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
 
-const SESSION_CLOSED: &str = "Session closed";
-
 const MILLIS_PER_SECOND: i64 = 1_000;
 
 /// The facts' `status_since`, which the session's tally stamps.
 const UNSTAMPED_STATUS: i64 = 0;
 
-const LOCAL_CD_BUSY: &str =
-    "cd: wait for queued prompts, subagents and workflow runs to finish first";
+const LOCAL_CD_BUSY: &str = "cd: wait for queued prompts and subagents to finish first";
 
 const LOCAL_CD_REVERT_PENDING: &str = "cd: resolve the pending revert first";
 
@@ -643,11 +630,6 @@ impl SessionStore {
     /// the row, or its automations bind to it.
     fn keep_record(&mut self) {
         self.drops_empty = None;
-    }
-
-    /// [`Self::keep_record`], and the barrier that stores the record when it was dropping it.
-    fn keep_stored(&mut self) -> Option<Barrier> {
-        self.drops_empty.take().map(|_| self.barrier())
     }
 
     /// Keeps the first failure among the saves that answered, and drops them.
@@ -1944,8 +1926,8 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             config: &params.config,
             excluded: &params.excluded_tools,
             profile: &profile_tool_policy,
-            workflows_available: false,
             background_available: false,
+            permissions: None,
         };
         tool_names(
             &surface
@@ -1955,13 +1937,21 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     };
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
-            .with_disabled_tools(&params.config.disabled_tools)
+            .with_config_tools(&params.config)
             .with_actor_policy(Arc::clone(&profile_tool_policy))
     });
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
+    let (run_tx, run_rx) = flume::unbounded::<Envelope>();
 
     let session_id = SessionId::generate();
+    let hooks = params.session_hooks.take().map(|hooks| {
+        let dir = params
+            .workspace_session
+            .is_none()
+            .then(|| params.initial_wd.clone());
+        HookRelay::new(hooks, session_id, move || dir.clone())
+    });
     let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
@@ -1975,11 +1965,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             .as_ref()
             .map_or(BUILTIN_PROFILE_NAME, |profile| profile.name()),
     );
-    let task = smol::spawn({
+    let run = {
         let mcp_shutdown = params.mcp_handle.clone();
         let working_dir_path = params.initial_wd.clone();
         async move {
-            let event_tx = EventSender::new(raw_tx, 0);
+            let event_tx = EventSender::new(run_tx, 0);
             let mut model = provider_model;
             let provider: Arc<dyn Provider> =
                 match provider::from_model_async(&mut model, params.timeouts).await {
@@ -2107,7 +2097,6 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 tool_ceiling,
                 profile_tool_policy,
                 model_policy: Arc::clone(&params.model_policy),
-                workflow: None,
                 background: None,
                 jobs: None,
                 task_id: None,
@@ -2172,7 +2161,6 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 append_system: None,
                 local_tools: LocalTools::default(),
                 main_prefix: None,
-                workflows_available: false,
                 prefix_hook: None,
             });
             let prepared = async {
@@ -2250,6 +2238,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 handle.shutdown().await;
             }
         }
+    };
+    if let Some(hooks) = &hooks {
+        hooks.turn_started();
+    }
+    let task = smol::spawn(async move {
+        futures_lite::future::zip(run, relay_print_events(hooks, run_rx, raw_tx)).await;
     });
 
     Ok(HeadlessHandle {
@@ -2260,6 +2254,21 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         goal,
         task,
     })
+}
+
+/// Passes every envelope a print run sends on to its reader until the run ends, firing `hooks`
+/// on the way.
+async fn relay_print_events(
+    hooks: Option<HookRelay>,
+    from: Receiver<Envelope>,
+    to: Sender<Envelope>,
+) {
+    while let Ok(envelope) = from.recv_async().await {
+        if let Some(hooks) = &hooks {
+            hooks.observe(&envelope);
+        }
+        let _ = to.send(envelope);
+    }
 }
 
 fn forward_print_event(store: &mut SessionStore, envelope: Envelope, events: &EventSender) {
@@ -2278,7 +2287,6 @@ fn forward_print_failure(store: &mut SessionStore, message: String, events: &Eve
         event: AgentEvent::Error { message },
         subagent: None,
         run_id: events.run_id(),
-        workflow: None,
         task: None,
     };
     forward_print_event(store, failed, events);
@@ -2338,6 +2346,9 @@ pub struct InteractiveParams {
     pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<dyn PromptSlotSource>,
+    /// What hears the session's turns and tool calls, such as the plugin autocmds of the host
+    /// running it.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub thinking: crate::ThinkingConfig,
     /// Whether prompts ask for the model's fast tier, until a controller selects otherwise.
     pub fast: bool,
@@ -2373,10 +2384,6 @@ pub struct InteractiveParams {
     /// How the front end asks the user what an MCP server wants to know.
     /// `None` declines every such request, for a front end that cannot ask.
     pub mcp_elicitors: Option<Arc<dyn ElicitorFactory>>,
-    /// `Some` attaches a workflow runtime to the session, whose agents are
-    /// capped by the mode this returns as each of them starts. `None` leaves
-    /// the `workflow` tool reporting unavailable.
-    pub workflow_mode: Option<ModeResolver>,
     pub workspace_binding: Option<StoredWorkspaceBinding>,
     pub remote_environment: Option<RemoteEnvironment>,
     pub workspace_session: Option<WorkspaceSession>,
@@ -2477,7 +2484,6 @@ pub struct InteractiveRun {
     /// Whether the run closed what the session opened on cut off.
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
-    pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
     /// The mode the run executes in.
@@ -2937,12 +2943,10 @@ impl ModeSelector {
         if self.cancels.current().is_some() {
             return true;
         }
-        let workflow = self.work.workflow();
         // Whether results waiting on a wake are held is the loop's to know: counting them
         // here only leaves the adoption to the loop, which weighs it at once.
         let work = WorkTest {
             background: self.background.as_ref(),
-            workflow: workflow.as_ref(),
             subagents: &self.subagents,
             mailbox: self.mailbox.as_ref(),
             wakes_deliver: true,
@@ -2973,7 +2977,6 @@ fn starts_in_plan(stamp: &AgentMode, in_force: &AgentMode) -> bool {
 /// failed or is unavailable can never finish its work, so none of it counts.
 struct WorkTest<'a> {
     background: Option<&'a BackgroundTasks>,
-    workflow: Option<&'a WorkflowHandle>,
     subagents: &'a CancelMap<String>,
     /// Where mail that wakes the session, such as a restarted `code` run's report, waits for the
     /// run that takes it.
@@ -2990,7 +2993,6 @@ impl WorkTest<'_> {
             self.background
                 .map(BackgroundTasks::work)
                 .unwrap_or_default(),
-            self.workflow.map(WorkflowHandle::work).unwrap_or_default(),
             self.wakes_deliver,
             self.mailbox.is_some_and(SessionMailbox::wake_pending),
         )
@@ -3017,29 +3019,24 @@ impl WorkTest<'_> {
     }
 }
 
-/// Whether subagents or the background and workflow runtimes can still finish, or, while wakes
-/// deliver, an undelivered report or waiting mail will start a run, as [`WorkTest::finishing`]
-/// weighs them. With wakes held, the next run carries the reports, whoever starts it.
+/// Whether subagents or the background tasks can still finish, or, while wakes deliver, an
+/// undelivered report or waiting mail will start a run, as [`WorkTest::finishing`] weighs them.
+/// With wakes held, the next run carries the reports, whoever starts it.
 fn work_finishes(
     subagents: bool,
     background: SessionWork,
-    workflow: SessionWork,
     wakes_deliver: bool,
     mail_waits: bool,
 ) -> bool {
-    let live = |work: SessionWork| {
-        if work.unavailable {
-            SessionWork::default()
-        } else {
-            work
-        }
+    let background = if background.unavailable {
+        SessionWork::default()
+    } else {
+        background
     };
-    let (background, workflow) = (live(background), live(workflow));
     subagents
-        || workflow.running
         || background.running
         || background.active
-        || (wakes_deliver && (background.undelivered || workflow.undelivered || mail_waits))
+        || (wakes_deliver && (background.undelivered || mail_waits))
 }
 
 /// Whether `work`, as [`SessionWork::capture`] reads it, keeps the session from settling as
@@ -3627,7 +3624,7 @@ impl PlanHandoff {
     /// Records what `envelope` says of the plan, and returns a plan it wrote that differs from
     /// the last one.
     fn observe(&self, envelope: &Envelope) -> Option<PlanWriteResult> {
-        if envelope.subagent.is_some() || envelope.task.is_some() || envelope.workflow.is_some() {
+        if envelope.subagent.is_some() || envelope.task.is_some() {
             return None;
         }
         match &envelope.event {
@@ -4008,7 +4005,7 @@ fn record_subagent_goal_usage(goal: &GoalHandle, envelope: &Envelope) {
 #[derive(Clone)]
 struct TaskRestarter {
     background: BackgroundTasks,
-    host: WorkflowHostContext,
+    host: TaskHostContext,
     events: EventSender,
     state_dir: StateDir,
     /// What a tab's resume restarts under, as the host's tab restarts its own. A restart the
@@ -4016,14 +4013,13 @@ struct TaskRestarter {
     selection: Option<RestartSelection>,
 }
 
-/// The session's own selection a tab's resume restarts work under: the plan its tab named, its
-/// reasoning, and the workflow runtime a remote workspace's context refreshes against.
+/// The session's own selection a tab's resume restarts work under: the plan its tab named and
+/// its reasoning.
 #[derive(Clone)]
 struct RestartSelection {
     opts: RequestOptions,
     route: Arc<InteractiveModeRoute>,
     store: Weak<Mutex<Option<SessionStore>>>,
-    workflow: Option<WorkflowHandle>,
 }
 
 impl RestartSelection {
@@ -4031,12 +4027,12 @@ impl RestartSelection {
     /// plans in, else the one the session names now.
     async fn context(
         &self,
-        host: &WorkflowHostContext,
+        host: &TaskHostContext,
         cancel: CancelToken,
         events: EventSender,
         call_id: &str,
     ) -> Result<ToolContext, String> {
-        let mut ctx = task_context(host, self.workflow.as_ref(), cancel, events, call_id).await?;
+        let mut ctx = task_context(host, cancel, events, call_id).await?;
         ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
             (Some(plan), _) => Some(plan),
             (None, Some(store)) => unprompted_plan(&self.route, &store).await,
@@ -4048,7 +4044,7 @@ impl RestartSelection {
 
 /// The context `selection` restarts work in, else `host`'s own, stopped by `cancel`.
 async fn restart_context(
-    host: &WorkflowHostContext,
+    host: &TaskHostContext,
     selection: Option<&RestartSelection>,
     cancel: CancelToken,
     events: EventSender,
@@ -4441,31 +4437,6 @@ fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender
     })
 }
 
-/// The session's answer to a workflow start: a run's row refers to the session's, so the record
-/// is kept from then on. It holds the store weakly, as [`session_save`] does.
-fn record_keeper(store: &Arc<Mutex<Option<SessionStore>>>) -> KeepRecord {
-    let store = Arc::downgrade(store);
-    Arc::new(move || {
-        let store = store.clone();
-        Box::pin(async move {
-            let store = store.upgrade().ok_or(SESSION_CLOSED)?;
-            let Some(barrier) = store
-                .lock()
-                .await
-                .as_mut()
-                .ok_or(SESSION_CLOSED)?
-                .keep_stored()
-            else {
-                return Ok(());
-            };
-            barrier
-                .acked()
-                .await
-                .map_err(|error| format!("{PERSIST_FAILED}: {error}"))
-        })
-    })
-}
-
 /// Publishes what the runtime fired and what its scripts asked the session's frontends to show,
 /// so every subscriber gets it, and wakes the loop for outbox and session news, until the
 /// session's runtimes stop.
@@ -4521,7 +4492,7 @@ impl AutomationLaunch {
     }
 }
 
-/// A session's automation runtime, ready to start beside its workflow runtime.
+/// A session's automation runtime, ready to start.
 struct PendingAutomations {
     deps: AutomationDeps,
     mode: ModeResolver,
@@ -4572,7 +4543,6 @@ impl PendingAutomations {
             facts,
             clock: automation.clock,
             http: automation.http,
-            workflows: None,
         };
         Self {
             deps,
@@ -4581,9 +4551,9 @@ impl PendingAutomations {
         }
     }
 
-    /// Starts the runtime on `work`'s workflow runtime, and has every save of `store` keep its
-    /// controls. Holding `store` keeps a save the runtime asks for until then. One that cannot
-    /// start leaves the session without automations.
+    /// Starts the runtime on `work`, and has every save of `store` keep its controls. Holding
+    /// `store` keeps a save the runtime asks for until then. One that cannot start leaves the
+    /// session without automations.
     async fn start(
         self,
         work: &SessionRuntimes,
@@ -4606,7 +4576,6 @@ struct RemoteWorkspaceState {
     session: WorkspaceSession,
     binding: StoredWorkspaceBinding,
     cwd: String,
-    features: FeatureFlags,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4815,7 +4784,7 @@ pub struct SessionShares {
     pub learner: Arc<ArcSwapOption<LearnerHandle>>,
     /// What a task continued outside a turn runs with, when [`TabRuntime::task_host`] asked
     /// for one and it could be built.
-    pub task_host: Option<Arc<WorkflowHostContext>>,
+    pub task_host: Option<Arc<TaskHostContext>>,
     pub swaps: SessionSwaps,
     /// The session's registration with its peers, which follows it as it moves.
     pub peer: PeerSlot,
@@ -4895,24 +4864,6 @@ struct Saving<'a> {
 }
 
 type LiveModel = (Arc<dyn Provider>, Arc<Model>);
-
-#[derive(Clone)]
-pub struct InteractiveModelRoute {
-    model: Arc<ArcSwap<LiveModel>>,
-    timeouts: Timeouts,
-}
-
-impl InteractiveModelRoute {
-    fn install(&self, provider: Arc<dyn Provider>, model: Model) {
-        self.model.store(Arc::new((provider, Arc::new(model))));
-    }
-
-    async fn set(&self, mut model: Model) -> Result<Model, AgentError> {
-        let provider = provider::from_model_async(&mut model, self.timeouts).await?;
-        self.install(Arc::from(provider), model.clone());
-        Ok(model)
-    }
-}
 
 /// The hold `guard` keeps on the session's workspace siblings until the restore it was taken for
 /// has answered, its boundary landed. Busy while a sibling works.
@@ -5299,12 +5250,9 @@ pub async fn prepare_interactive(
             environment.cwd = session.cwd.clone();
         }
         params.remote_project_context = Some(
-            crate::remote_project_context::load_remote_project_context(
-                &workspace,
-                params.config.features,
-            )
-            .await
-            .map_err(|error| InteractiveStartError(error.to_string()))?,
+            crate::remote_project_context::load_remote_project_context(&workspace)
+                .await
+                .map_err(|error| InteractiveStartError(error.to_string()))?,
         );
         params.workspace_session = Some(workspace);
         params.workspace_binding = session.workspace_binding().cloned();
@@ -5485,39 +5433,26 @@ fn cancel_on_stop(
     })
 }
 
-/// A runtime a session starts that a test can refuse it.
 #[cfg(debug_assertions)]
-#[derive(Clone, Copy)]
-pub enum Refusable {
-    Background,
-    Workflows,
-}
+static BACKGROUND_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Refuses background tasks to the next session that starts them, until dropped.
 #[cfg(debug_assertions)]
-static REFUSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-
-/// Refuses its runtime to the next session that starts one, until dropped.
-#[cfg(debug_assertions)]
-pub struct Refuse(Refusable);
+pub struct Refuse;
 
 #[cfg(debug_assertions)]
 impl Refuse {
-    pub fn next(runtime: Refusable) -> Self {
-        REFUSED[runtime as usize].store(true, Ordering::SeqCst);
-        Self(runtime)
+    pub fn next() -> Self {
+        BACKGROUND_REFUSED.store(true, Ordering::SeqCst);
+        Self
     }
 }
 
 #[cfg(debug_assertions)]
 impl Drop for Refuse {
     fn drop(&mut self) {
-        REFUSED[self.0 as usize].store(false, Ordering::SeqCst);
+        BACKGROUND_REFUSED.store(false, Ordering::SeqCst);
     }
-}
-
-#[cfg(debug_assertions)]
-fn refused(runtime: Refusable) -> bool {
-    REFUSED[runtime as usize].swap(false, Ordering::SeqCst)
 }
 
 /// The session's background tasks, their guidance routed through `guidance`, or none when they
@@ -5528,7 +5463,7 @@ async fn start_background(
     guidance: &TaskGuidance,
 ) -> Option<BackgroundTasks> {
     #[cfg(debug_assertions)]
-    if refused(Refusable::Background) {
+    if BACKGROUND_REFUSED.swap(false, Ordering::SeqCst) {
         return None;
     }
     let tasks = BackgroundTasks::spawn(state_dir, session_id)
@@ -5540,15 +5475,13 @@ async fn start_background(
 }
 
 /// Starts what a boundary owes the session when no owner handed it runtimes: the background
-/// tasks that never started, a workflow runtime the config now enables or, once the session
-/// relocated, one restarted where it now is, and the automations that start stopped.
-struct OwedRuntimes<StartAt> {
+/// tasks that never started, and the automations that start stopped.
+struct OwedRuntimes {
     background_enabled: bool,
     state_dir: StateDir,
     session_id: SessionId,
     work: SessionRuntimes,
     resources: SessionResourceSlot,
-    workflow_start_at: StartAt,
     automation_launch: Option<AutomationLaunch>,
     store: Arc<Mutex<Option<SessionStore>>>,
     mode_route: Arc<InteractiveModeRoute>,
@@ -5557,67 +5490,42 @@ struct OwedRuntimes<StartAt> {
     task_guidance: TaskGuidance,
 }
 
-impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes<StartAt> {
-    /// Brings `background` and `workflow` up to date at `cwd`, and the turns and readers with
-    /// them once anything started.
-    async fn start(
-        &self,
-        assembler: &mut TurnAssembler,
-        background: &mut Option<BackgroundTasks>,
-        workflow: &mut Option<WorkflowHandle>,
-        cwd: PathBuf,
-        relocated: bool,
-    ) {
+impl OwedRuntimes {
+    /// Starts `background` when it never started, and brings the turns and readers up to date
+    /// with it.
+    async fn start(&self, assembler: &mut TurnAssembler, background: &mut Option<BackgroundTasks>) {
         assembler.adopt_settings();
-        let recovered = self.background_enabled && background.is_none();
-        if recovered {
-            *background =
-                start_background(self.state_dir.clone(), self.session_id, &self.task_guidance)
-                    .await;
-        }
-        let retired = relocated && self.work.workflow().is_some();
-        if retired {
-            self.work.retire_workflow().await;
-        }
-        let owed_workflow = self
-            .work
-            .workflow()
-            .is_none()
-            .then(|| (self.workflow_start_at)(assembler, cwd))
-            .flatten();
-        if !(recovered || retired || owed_workflow.is_some()) {
+        if !self.background_enabled || background.is_some() {
             return;
         }
-        if let Err(error) = self
-            .work
+        *background =
+            start_background(self.state_dir.clone(), self.session_id, &self.task_guidance).await;
+        self.work
             .start(WorkStart {
-                workflow: owed_workflow,
                 background: background.clone(),
                 automations: None,
             })
-            .await
-        {
-            warn!(%error, session_id = %self.session_id, "session runs without workflows");
-        }
-        *workflow = self.work.workflow();
-        assembler.set_workflow(workflow.clone());
+            .await;
         assembler.base_mut().background = background.clone();
         let readers = SessionReadResources {
             background: background.clone(),
-            workflow: workflow.clone(),
             ..SessionReadResources::clone(&self.resources.load())
         };
         self.resources.replace(Arc::new(readers));
     }
 
-    /// Restarts at `cwd`, on the workflow runtime [`Self::start`] started, the automations it
-    /// stopped, with the controls they had.
+    /// Restarts at `cwd` the automations that stopped, or that served the directory the
+    /// session left when it `relocated`, with the controls they had.
     async fn restart_automations(
         &self,
         automations: &mut Option<Arc<SdkAutomations>>,
         peer: Option<&PeerSession>,
         cwd: PathBuf,
+        relocated: bool,
     ) {
+        if relocated {
+            self.work.stop_automations().await;
+        }
         if self.work.automations().is_some() {
             return;
         }
@@ -5655,11 +5563,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
 }
 
 /// Stops the session's work, or says why it did not stop.
-pub(crate) async fn stop_session_work(
-    background: Option<&BackgroundTasks>,
-    workflow: Option<&WorkflowHandle>,
-) -> Result<(), String> {
-    drain_work(background, workflow)
+pub(crate) async fn stop_session_work(background: Option<&BackgroundTasks>) -> Result<(), String> {
+    drain_work(background)
         .await
         .inspect_err(|error| warn!(%error, "session work stop failed"))
 }
@@ -5674,24 +5579,16 @@ struct WorkStop {
 }
 
 impl WorkStop {
-    async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
-        let _ = self
-            .settle(background, stop_session_work(background, workflow))
-            .await;
+    async fn stop(&self, background: Option<&BackgroundTasks>) {
+        let _ = self.settle(background, stop_session_work(background)).await;
     }
 
     /// Stops what can still stop, as [`Self::stop`] does. A failed background still has its
-    /// tasks stopped, and fails the stop only with a failure it meets while stopping. An
-    /// unavailable workflow runtime is left out. Counting either runtime's standing failure
-    /// would hold the latch for good. Says why the work did not stop.
-    async fn stop_live(
-        &self,
-        background: Option<&BackgroundTasks>,
-        workflow: Option<&WorkflowHandle>,
-    ) -> Result<(), String> {
+    /// tasks stopped, and fails the stop only with a failure it meets while stopping. Counting
+    /// its standing failure would hold the latch for good. Says why the work did not stop.
+    async fn stop_live(&self, background: Option<&BackgroundTasks>) -> Result<(), String> {
         let failed = background.filter(|tasks| tasks.failure().is_some());
         let live = background.filter(|_| failed.is_none());
-        let workflow = workflow.filter(|workflow| !workflow.work().unavailable);
         let stopped = async {
             if let Some(tasks) = failed
                 && let Err(error) = tasks.stop_after_failure().await
@@ -5699,7 +5596,7 @@ impl WorkStop {
                 warn!(%error, "session work stop failed");
                 return Err(error);
             }
-            stop_session_work(live, workflow).await
+            stop_session_work(live).await
         };
         self.settle(live, stopped).await
     }
@@ -5754,16 +5651,12 @@ async fn finalize_background_history(
 }
 
 /// Settles what runs delivered once a save holding them went through: the background
-/// reports and peer messages `history` carries are accepted, the workflow completions
-/// `claimed` names are acknowledged, and a retrying delivery recovers. Work whose state
-/// cannot be settled stops through `work_stop`.
-#[allow(clippy::too_many_arguments)]
+/// reports and peer messages `history` carries are accepted, and a retrying delivery
+/// recovers. Work whose state cannot be settled stops through `work_stop`.
 async fn settle_saved_delivery(
     background: Option<&BackgroundTasks>,
-    workflow: Option<&WorkflowHandle>,
     peer: Option<&PeerSession>,
     history: &History,
-    claimed: &[Message],
     retry: &mut DeliveryRetry,
     events: &EventSender,
     work_stop: &WorkStop,
@@ -5784,13 +5677,7 @@ async fn settle_saved_delivery(
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
     {
         let _ = events.send(AgentEvent::Error { message });
-        work_stop.stop(background, workflow).await;
-    }
-    if let Some(runs) = workflow
-        && let Err(message) = acknowledge_workflow_messages(runs, claimed).await
-    {
-        let _ = events.send(AgentEvent::Error { message });
-        work_stop.stop(background, workflow).await;
+        work_stop.stop(background).await;
     }
 }
 
@@ -5817,102 +5704,6 @@ pub async fn spawn_interactive(
     spawn_prepared_interactive(prepared).await
 }
 
-async fn completion_messages(workflow: &WorkflowHandle) -> Result<Vec<Message>, String> {
-    if workflow.pending_completions() == 0 {
-        return Ok(Vec::new());
-    }
-    let runs = match workflow
-        .request(WorkflowRequest::Status { run_id: None })
-        .await
-    {
-        Ok(WorkflowResponse::Runs(runs)) => runs,
-        Ok(_) => return Err("Workflow status unavailable while claiming completions".into()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut messages = Vec::new();
-    for run in runs.into_iter().filter(|run| run.outbox_pending) {
-        let origin = WorkflowEventOrigin {
-            run_id: run.run_id.clone(),
-            revision: run.revision,
-        };
-        if workflow
-            .received_completion(origin.clone())
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            workflow
-                .request(WorkflowRequest::AckCompletion {
-                    run_id: origin.run_id,
-                    revision: origin.revision,
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-        } else {
-            messages.push(Message::workflow_observation(
-                completion_block(&run),
-                origin,
-            ));
-        }
-    }
-    Ok(messages)
-}
-
-async fn acknowledge_workflow_messages(
-    workflow: &WorkflowHandle,
-    claimed: &[Message],
-) -> Result<(), String> {
-    for origin in claimed
-        .iter()
-        .filter_map(|message| message.workflow_event.as_ref())
-    {
-        if workflow
-            .received_completion(origin.clone())
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            workflow
-                .request(WorkflowRequest::AckCompletion {
-                    run_id: origin.run_id.clone(),
-                    revision: origin.revision,
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn completion_block(run: &RunSnapshot) -> String {
-    let mut block = format!(
-        "Workflow {} ({}) finished with status {}.",
-        run.display_name, run.workflow_name, run.status
-    );
-    if let Some(result) = &run.result {
-        match result.get("report").and_then(Value::as_str) {
-            Some(report) => block.push_str(&format!("\nReport: {}", bounded(report))),
-            None => block.push_str(&format!("\nResult: {}", bounded(&result.to_string()))),
-        }
-        if let Some(path) = result.get("path").and_then(Value::as_str) {
-            block.push_str(&format!("\nScratch file: {path}"));
-        }
-    }
-    if let Some(message) = &run.pause_message {
-        block.push_str(&format!("\nPaused: {message}"));
-    }
-    if let Some(error) = &run.error {
-        block.push_str(&format!("\nError: {error}"));
-    }
-    block
-}
-
-fn bounded(text: &str) -> Cow<'_, str> {
-    if text.len() <= COMPLETION_TEXT_LIMIT {
-        return Cow::Borrowed(text);
-    }
-    let end = text.floor_char_boundary(COMPLETION_TEXT_LIMIT);
-    Cow::Owned(format!("{}{TRUNCATED_SUFFIX}", &text[..end]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5937,7 +5728,6 @@ mod tests {
     use caudra_storage::sessions::{RecordCoverage, generate_title};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
-    use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{PlanRef, UNREVEALED_ROOT, WorkspaceChangeService};
     use futures_lite::future;
     use tempfile::TempDir;
@@ -5953,16 +5743,16 @@ mod tests {
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::headless::test_support::{
         ANSWER, ARM_ALWAYS, ARMED_TRIGGER, CANCEL_PAUSES, CHANGE_PROMPT, CHILD_TASK,
-        COMPACTION_SUMMARY, COMPLETION_HEADING, CONTROLLER_LABEL, COURIER, CWD, ENGAGEMENT_LOGGED,
-        EVENT_WRITE_FAILED, FIRST_ENGAGEMENT, FIRST_RUN, GOAL, GOAL_FINISHED_TRIGGER, GOAL_REASON,
-        GOALS, GREETER, IDLE_CARRIES_RUN, IDLE_TRIGGER, LOG_BODY, MODEL_SPEC, NO_AUTOMATIONS,
-        OTHER_GOAL, PAUSING, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL,
-        PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT,
-        REFUSAL_NOTICED, RETRY_UNREPORTED, STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, WATCHER,
-        WORKFLOW_NAME, WorkflowSession, answered, arm, background_child, barrier, child, displayed,
-        ended, fired_on, firing, load, message_body, notice, pending_permission,
-        permission_manager, prompt, run_turn, served, served_beside, session_id,
-        shutdown_interactive, store_in, stored, text_answer, unoffered_call, within, write_script,
+        COMPACTION_SUMMARY, CONTROLLER_LABEL, COURIER, CWD, ENGAGEMENT_LOGGED, EVENT_WRITE_FAILED,
+        FIRST_ENGAGEMENT, FIRST_RUN, GOAL, GOAL_FINISHED_TRIGGER, GOAL_REASON, GOALS, GREETER,
+        IDLE_CARRIES_RUN, IDLE_TRIGGER, LOG_BODY, MODEL_SPEC, NO_AUTOMATIONS, OTHER_GOAL, PAUSING,
+        PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PLAN_ANNOUNCED, PLAN_FILE,
+        PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT, REFUSAL_NOTICED, RETRY_UNREPORTED,
+        STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, TestSession, WATCHER, answered, arm,
+        background_child, barrier, child, displayed, ended, fired_on, firing, load, message_body,
+        notice, pending_permission, permission_manager, prompt, run_turn, served, served_beside,
+        session_id, shutdown_interactive, store_in, stored, text_answer, unoffered_call, within,
+        write_script,
     };
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
     use crate::prompt::ResolvedSlots;
@@ -6052,6 +5842,7 @@ mod tests {
             thinking: crate::ThinkingConfig::default(),
             images: Vec::new(),
             prompt_slots: ResolvedSlots::default(),
+            session_hooks: None,
             system_prompt_profile: None,
             prompt_profiles: Arc::new(PromptProfileCatalog::default()),
             excluded_tools: Vec::new(),
@@ -6888,7 +6679,7 @@ mod tests {
         smol::block_on(async {
             let hold = Arc::new(ForwardHold::default());
             hold.arm();
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.tab.forward_hold = Some(hold);
             let (responses, answers) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(answers);
@@ -6900,7 +6691,7 @@ mod tests {
                 };
                 responses.send(response).unwrap();
             }
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let prompt_id = MessageId::generate();
 
             handle
@@ -7180,7 +6971,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
         store
@@ -7197,7 +6987,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
         let mut nested_done = crate::ToolDoneEvent::error("nested-call".into(), "nested output");
@@ -7208,7 +6997,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
         store.save().unwrap();
@@ -7256,7 +7044,6 @@ mod tests {
                     subagent: None,
                     run_id: 0,
                     task: None,
-                    workflow: None,
                 })
                 .unwrap();
         };
@@ -7289,7 +7076,6 @@ mod tests {
                     subagent: None,
                     run_id: 0,
                     task: None,
-                    workflow: None,
                 })
                 .unwrap();
         }
@@ -7301,7 +7087,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
 
@@ -7350,7 +7135,6 @@ mod tests {
                     subagent,
                     run_id: 0,
                     task: None,
-                    workflow: None,
                 })
                 .unwrap();
         }
@@ -7546,7 +7330,6 @@ mod tests {
             subagent: None,
             run_id: DEFERRED_RUN,
             task: None,
-            workflow: None,
         });
 
         assert!(deferral.deferred(DEFERRED_RUN));
@@ -7574,100 +7357,6 @@ mod tests {
             .iter()
             .position(|item| item.group_id == running.message);
         (running.text, cut)
-    }
-
-    fn completed_run(result: Option<Value>) -> RunSnapshot {
-        RunSnapshot {
-            run_id: "run-1".into(),
-            display_name: "echo-2".into(),
-            workflow_name: WORKFLOW_NAME.into(),
-            source_kind: caudra_workflow::SourceKind::Project,
-            source_path: None,
-            objective: None,
-            status: RunStatus::Completed,
-            pause_kind: None,
-            pause_message: None,
-            revision: 1,
-            execution_epoch: 0,
-            phase: None,
-            phases: Vec::new(),
-            phase_history: Vec::new(),
-            agent_budget: 1,
-            usage: caudra_workflow::RunUsage::default(),
-            roster: Vec::new(),
-            result,
-            error: None,
-            logs: Vec::new(),
-            outbox_pending: true,
-            created_at: 0,
-            updated_at: 0,
-        }
-    }
-
-    #[test]
-    fn a_completion_block_names_the_run_and_carries_its_report_and_scratch_path() {
-        let run = completed_run(Some(serde_json::json!({
-            "report": ANSWER,
-            "path": "/tmp/scratch/notes.md",
-        })));
-
-        assert_eq!(
-            completion_block(&run),
-            format!(
-                "Workflow echo-2 (echo) finished with status completed.\nReport: {ANSWER}\nScratch file: /tmp/scratch/notes.md"
-            )
-        );
-    }
-
-    #[test]
-    fn a_completion_block_bounds_a_result_without_a_report() {
-        let run = completed_run(Some(Value::String("x".repeat(COMPLETION_TEXT_LIMIT + 1))));
-
-        let block = completion_block(&run);
-
-        assert!(block.ends_with(TRUNCATED_SUFFIX));
-        assert!(block.len() < COMPLETION_TEXT_LIMIT + COMPLETION_HEADING.len() + 64);
-    }
-
-    #[test_case(
-        Some(serde_json::json!(["one", "two"])),
-        RunStatus::Completed
-        => "Workflow echo-2 (echo) finished with status completed.\nResult: [\"one\",\"two\"]";
-        "a_result_without_a_report_is_its_json"
-    )]
-    #[test_case(
-        Some(serde_json::json!({ "report": "x".repeat(COMPLETION_TEXT_LIMIT * 2) })),
-        RunStatus::Completed
-        => format!(
-            "Workflow echo-2 (echo) finished with status completed.\nReport: {}{TRUNCATED_SUFFIX}",
-            "x".repeat(COMPLETION_TEXT_LIMIT)
-        );
-        "a_long_report_is_bounded"
-    )]
-    #[test_case(None, RunStatus::Cancelled => "Workflow echo-2 (echo) finished with status cancelled."; "a_cancelled_run_is_its_status_alone")]
-    fn a_completion_block_as_the_agent_reads_it(
-        result: Option<Value>,
-        status: RunStatus,
-    ) -> String {
-        completion_block(&RunSnapshot {
-            status,
-            ..completed_run(result)
-        })
-    }
-
-    #[test]
-    fn a_completion_block_reports_a_pause_and_an_error() {
-        let run = RunSnapshot {
-            status: RunStatus::Paused,
-            pause_message: Some("check the draft".into()),
-            error: Some("boom".into()),
-            ..completed_run(None)
-        };
-
-        assert_eq!(
-            completion_block(&run),
-            "Workflow echo-2 (echo) finished with status paused.\nPaused: check the draft\nError: boom"
-        );
     }
 
     const FIRE_ID: &str = "fire-1";
@@ -7712,7 +7401,6 @@ mod tests {
             subagent: None,
             run_id: AUTOMATION_RUN,
             task: None,
-            workflow: None,
         }
     }
 
@@ -8073,7 +7761,6 @@ mod tests {
             subagent: None,
             run_id: IMPLEMENT_RUN,
             task: None,
-            workflow: None,
         };
 
         let first = handoff.observe(&main(written_plan(PLAN_TEXT)));
@@ -8104,7 +7791,6 @@ mod tests {
             subagent: None,
             run_id: IMPLEMENT_RUN,
             task: None,
-            workflow: None,
         };
 
         handoff.observe(&main(written_plan(PLAN_TEXT)));
@@ -8162,7 +7848,6 @@ mod tests {
                 subagent: subagent.then(child),
                 run_id: IMPLEMENT_RUN,
                 task: None,
-                workflow: None,
             },
             &events_tx.downgrade(),
         );
@@ -8247,7 +7932,6 @@ mod tests {
                     subagent: None,
                     run_id: HOST_EVENT_RUN_ID,
                     task: None,
-                    workflow: None,
                 })
                 .unwrap();
         }
@@ -8300,26 +7984,28 @@ mod tests {
     const RECOVERY_UNREPORTED: &str =
         "a save that goes through after failing reports what it recovered from";
 
+    /// A background whose stop fails, so a test can make one fail without timing.
+    async fn failed_background(temp: &TempDir) -> BackgroundTasks {
+        let background =
+            BackgroundTasks::spawn(StateDir::from_path(temp.path().to_path_buf()), session_id())
+                .await
+                .unwrap();
+        background.fail_for_test(BACKGROUND_FAILED);
+        background
+    }
+
     #[test]
     fn a_stop_that_goes_through_lifts_the_refusal() {
         smol::block_on(async {
-            let fails = Arc::new(AtomicBool::new(true));
-            let answers = Arc::clone(&fails);
-            let workflow = WorkflowHandle::scripted(move |_| {
-                if answers.load(Ordering::Acquire) {
-                    Err(WorkflowError::Unavailable)
-                } else {
-                    Ok(WorkflowResponse::Runs(Vec::new()))
-                }
-            });
+            let temp = TempDir::new().unwrap();
+            let background = failed_background(&temp).await;
             let work_stop = WorkStop {
                 latch: Arc::default(),
                 reports: Broadcast::default(),
             };
-            work_stop.stop(None, Some(&workflow)).await;
+            work_stop.stop(Some(&background)).await;
             let failed = work_stop.latch.refusal();
-            fails.store(false, Ordering::Release);
-            work_stop.stop(None, Some(&workflow)).await;
+            work_stop.stop(None).await;
 
             assert_eq!(
                 (failed, work_stop.latch.refusal()),
@@ -8349,13 +8035,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let workflow = WorkflowHandle::scripted(move |_| {
-                if fails {
-                    Err(WorkflowError::Unavailable)
-                } else {
-                    Ok(WorkflowResponse::Runs(Vec::new()))
-                }
-            });
+            if fails {
+                background.fail_for_test(BACKGROUND_FAILED);
+            }
             let work_stop = WorkStop {
                 latch: Arc::default(),
                 reports: Broadcast::default(),
@@ -8366,10 +8048,10 @@ mod tests {
                 work_stop.latch.request();
             }
 
-            work_stop.stop(Some(&background), Some(&workflow)).await;
+            work_stop.stop(Some(&background)).await;
 
             assert_eq!(
-                background.workflow_admission().await.is_ok(),
+                background.admission().await.is_ok(),
                 rearmed,
                 "{REARM_LOST}"
             );
@@ -8428,9 +8110,7 @@ mod tests {
             settle_saved_delivery(
                 None,
                 None,
-                None,
                 &History::default(),
-                &[],
                 &mut retry,
                 &EventSender::new(events, 0),
                 &work_stop,
@@ -8449,32 +8129,24 @@ mod tests {
     #[test]
     fn a_stop_that_fails_reports_why() {
         smol::block_on(async {
-            let fails = Arc::new(AtomicBool::new(true));
-            let answers = Arc::clone(&fails);
-            let workflow = WorkflowHandle::scripted(move |_| {
-                if answers.load(Ordering::Acquire) {
-                    Err(WorkflowError::Unavailable)
-                } else {
-                    Ok(WorkflowResponse::Runs(Vec::new()))
-                }
-            });
+            let temp = TempDir::new().unwrap();
+            let background = failed_background(&temp).await;
             let reports = Broadcast::default();
             let received = reports.subscribe();
             let work_stop = WorkStop {
                 latch: Arc::default(),
                 reports,
             };
-            work_stop.stop(None, Some(&workflow)).await;
-            fails.store(false, Ordering::Release);
-            work_stop.stop(None, Some(&workflow)).await;
+            work_stop.stop(Some(&background)).await;
+            work_stop.stop(None).await;
 
             let reported: Vec<_> = received.try_iter().collect();
-            assert_eq!(
-                reported,
-                [DeliveryReport::StopFailed(
-                    WorkflowError::Unavailable.to_string()
-                )],
-                "{STOP_FAILURE_UNREPORTED}"
+            assert!(
+                matches!(
+                    reported.as_slice(),
+                    [DeliveryReport::StopFailed(error)] if error.contains(BACKGROUND_FAILED)
+                ),
+                "{STOP_FAILURE_UNREPORTED}: {reported:?}"
             );
         });
     }
@@ -8505,57 +8177,39 @@ mod tests {
         ..IDLE_WORK
     };
 
-    #[test_case(false, IDLE_WORK, IDLE_WORK, true, false; "nothing")]
-    #[test_case(true, IDLE_WORK, IDLE_WORK, true, true; "a_subagent")]
-    #[test_case(false, RUNNING, IDLE_WORK, true, true; "a_running_task")]
-    #[test_case(false, ACTIVE, IDLE_WORK, false, true; "a_running_shell_with_suppressed_wakes")]
-    #[test_case(false, UNDELIVERED, IDLE_WORK, true, true; "a_report_wakes_deliver")]
-    #[test_case(false, UNDELIVERED, IDLE_WORK, false, false; "a_report_wakes_hold")]
-    #[test_case(false, FAILED_RUNNING, IDLE_WORK, true, false; "a_failed_background_still_reading_running")]
-    #[test_case(false, IDLE_WORK, RUNNING, true, true; "a_running_workflow")]
-    #[test_case(false, IDLE_WORK, UNDELIVERED, true, true; "a_workflow_report_wakes_deliver")]
-    #[test_case(false, IDLE_WORK, UNDELIVERED, false, false; "a_workflow_report_wakes_hold")]
-    #[test_case(false, IDLE_WORK, FAILED_RUNNING, true, false; "an_unavailable_workflow")]
+    #[test_case(false, IDLE_WORK, true, false; "nothing")]
+    #[test_case(true, IDLE_WORK, true, true; "a_subagent")]
+    #[test_case(false, RUNNING, true, true; "a_running_task")]
+    #[test_case(false, ACTIVE, false, true; "a_running_shell_with_suppressed_wakes")]
+    #[test_case(false, UNDELIVERED, true, true; "a_report_wakes_deliver")]
+    #[test_case(false, UNDELIVERED, false, false; "a_report_wakes_hold")]
+    #[test_case(false, FAILED_RUNNING, true, false; "a_failed_background_still_reading_running")]
     fn work_that_can_still_finish_holds_a_move_into_plan(
         subagents: bool,
         background: SessionWork,
-        workflow: SessionWork,
         wakes_deliver: bool,
         finishing: bool,
     ) {
         assert_eq!(
-            work_finishes(subagents, background, workflow, wakes_deliver, false),
+            work_finishes(subagents, background, wakes_deliver, false),
             finishing,
             "{FINISHING_MISJUDGED}"
         );
     }
 
     const LIVE_STOP_MISJUDGED: &str = "a plan start's stop must stop a failed background's tasks \
-         and the workflows, and fail only on a stop that can still go through";
-
-    fn answering_workflow() -> WorkflowHandle {
-        WorkflowHandle::scripted(|_| Ok(WorkflowResponse::Runs(Vec::new())))
-    }
-
-    fn refusing_workflow() -> WorkflowHandle {
-        WorkflowHandle::scripted(|_| Err(WorkflowError::Unavailable))
-    }
+         and fail only on a stop that can still go through";
 
     const BACKGROUND_FAILED: &str = "the background runtime failed";
 
     const STOP_NEVER_BEGAN: &str = "the background stop never began";
 
-    /// A failed background fails every stop with its failure, and a workflow runtime that died
-    /// unclosed fails every request, so counting either would latch the session for good. The
-    /// stop a plan start makes still stops the failed background's tasks, and fails only when a
-    /// live workflow runtime refuses it or the background fails again while it stops, even
-    /// with the same error.
-    #[test_case(answering_workflow, false, None; "the_workflows_stop")]
-    #[test_case(refusing_workflow, false, Some(WorkflowError::Unavailable.to_string()); "a_workflow_stop_fails")]
-    #[test_case(WorkflowHandle::disconnected, false, None; "an_unavailable_workflow")]
-    #[test_case(answering_workflow, true, Some(BACKGROUND_FAILED.to_owned()); "the_background_fails_again_alike")]
+    /// A failed background fails every stop with its failure, so counting it would latch the
+    /// session for good. The stop a plan start makes still stops the failed background's tasks,
+    /// and fails only when the background fails again while it stops, even with the same error.
+    #[test_case(false, None; "the_tasks_stop")]
+    #[test_case(true, Some(BACKGROUND_FAILED.to_owned()); "the_background_fails_again_alike")]
     fn stop_live_stops_what_can_stop_and_fails_only_on_a_live_refusal(
-        workflow: fn() -> WorkflowHandle,
         fails_again: bool,
         stopped: Option<String>,
     ) {
@@ -8570,7 +8224,6 @@ mod tests {
             .unwrap();
             let _child = background_child(&background, CHILD_TASK).await;
             background.fail_for_test(BACKGROUND_FAILED);
-            let workflow = workflow();
             let work_stop = WorkStop {
                 latch: Arc::default(),
                 reports: Broadcast::default(),
@@ -8581,21 +8234,18 @@ mod tests {
                 None
             };
 
-            let (live, ()) = future::zip(
-                work_stop.stop_live(Some(&background), Some(&workflow)),
-                async {
-                    if let Some(held) = held {
-                        within(STOP_NEVER_BEGAN, async {
-                            while !background.stopping() {
-                                future::yield_now().await;
-                            }
-                        })
-                        .await;
-                        background.fail_for_test(BACKGROUND_FAILED);
-                        drop(held);
-                    }
-                },
-            )
+            let (live, ()) = future::zip(work_stop.stop_live(Some(&background)), async {
+                if let Some(held) = held {
+                    within(STOP_NEVER_BEGAN, async {
+                        while !background.stopping() {
+                            future::yield_now().await;
+                        }
+                    })
+                    .await;
+                    background.fail_for_test(BACKGROUND_FAILED);
+                    drop(held);
+                }
+            })
             .await;
             let live = live.err();
 
@@ -8678,13 +8328,7 @@ mod tests {
         };
         let unsettled = work_unsettles(&captured, completions, wakes_deliver)
             || mail_unsettles(completions, wakes_deliver, mail_waits);
-        let finishing = work_finishes(
-            subagents,
-            background,
-            SessionWork::default(),
-            wakes_deliver,
-            mail_waits,
-        );
+        let finishing = work_finishes(subagents, background, wakes_deliver, mail_waits);
         (finishing, unsettled)
     }
 
@@ -8709,7 +8353,6 @@ mod tests {
         let subagents = CancelMap::new();
         WorkTest {
             background: None,
-            workflow: None,
             subagents: &subagents,
             mailbox: None,
             wakes_deliver: true,

@@ -688,7 +688,7 @@ impl EventLoop<'_> {
                 skill::refresh(ToolRegistry::global());
                 report.reloaded.push(SKILLS_LABEL);
             }
-            ConfigSource::Workflows | ConfigSource::Automations => {}
+            ConfigSource::Automations => {}
             ConfigSource::Workcell => report.note(WORKCELL_CHANGED),
             ConfigSource::Sandboxes => report.note(SANDBOXES_CHANGED),
             ConfigSource::InitLua => report.note(INIT_LUA_CHANGED),

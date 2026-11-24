@@ -359,13 +359,13 @@ pub fn spent_since(start: Option<f64>, now: Option<f64>) -> Option<f64> {
     Some(now? - start.unwrap_or_default())
 }
 
-/// Who a wake's run reads as started by: a wake for workflow results or for background tasks
-/// alone names its source, and anything else is the mailbox.
-pub fn wake_origin(woken: bool, workflow_messages: usize, background_messages: usize) -> StartedBy {
-    match (woken, workflow_messages, background_messages) {
-        (false, 1.., 0) => StartedBy::Workflow,
-        (false, 0, 1..) => StartedBy::Background,
-        _ => StartedBy::Mailbox,
+/// Who a wake's run reads as started by: a wake for background tasks alone names its source,
+/// and anything else is the mailbox.
+pub fn wake_origin(woken: bool, background_messages: usize) -> StartedBy {
+    if !woken && background_messages > 0 {
+        StartedBy::Background
+    } else {
+        StartedBy::Mailbox
     }
 }
 

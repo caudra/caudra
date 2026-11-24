@@ -722,7 +722,6 @@ fn stale_auth_required_after_cancel_is_dropped() {
         },
         subagent: None,
         run_id: 1,
-        workflow: None,
     })));
     assert_eq!(app.pending_input, PendingInput::None);
     assert_eq!(app.chats[0].message_count(), count_before);

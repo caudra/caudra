@@ -48,7 +48,7 @@ The form has these fields:
 
 The session that created the worktree moves into it. It works in the same subdirectory there when that subdirectory exists, and otherwise at the worktree root. The session ID and conversation stay the same, and so does its plan, because the project state is shared. Permissions approved for the conversation and YOLO mode are detached, because they were granted for the directory the session left.
 
-Caudra checks that the session can [move](/docs/sessions/#moving-sessions-to-another-directory) before it creates anything. An active or paused workflow of the session blocks creation. So does a pending revert of the session, or a pending file revert of another session in the same directory. The notice names that session. Unrevert there or send it a prompt, then try again.
+Caudra checks that the session can [move](/docs/sessions/#moving-sessions-to-another-directory) before it creates anything. A pending revert in this session blocks creation, as does a pending file revert in another session in the same directory. The notice names that session. Unrevert there or send it a prompt, then try again.
 
 Uncommitted changes carry over through `git stash`. The stash is taken in the current checkout and applied in the new worktree, so the changes leave the current checkout. Carrying works only when the worktree starts at `HEAD`, because that is the one commit where the changes are sure to apply. If applying fails anyway, the changes go back to the current checkout and the worktree is kept.
 
@@ -109,7 +109,7 @@ A session goes to the checkout git moved the worktree to, if it was moved rather
 
 ## Trust across checkouts
 
-A checkout inherits trust that you granted at the same place in another checkout of the repository when the trusted content is identical. Inheritance works in both directions between the main checkout and its worktrees. It covers project permission config, project MCP servers and project workflows. Each kind compares its own digest, so an edit in one checkout needs fresh trust there and leaves the other checkouts trusted.
+A checkout inherits trust that you granted at the same place in another checkout of the repository when the trusted content is identical. Inheritance works in both directions between the main checkout and its worktrees. It covers project permission config and project MCP servers. Each kind compares its own digest, so an edit in one checkout needs fresh trust there and leaves the other checkouts trusted.
 
 Grants stay on the exact path where you made them. Revoking trust in any checkout also revokes it at the same place in every other checkout, since each of them could otherwise still inherit it.
 

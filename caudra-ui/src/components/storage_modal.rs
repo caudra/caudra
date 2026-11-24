@@ -632,9 +632,6 @@ mod tests {
     const ARCHIVE_BYTES: u64 = 512 * 1024;
     const MEDIA_FILES: u64 = 961;
     const MEDIA_BYTES: u64 = 300 * 1024 * 1024;
-    const WORKFLOW_RUN_COUNT: u64 = 24;
-    const WORKFLOW_CALL_COUNT: u64 = 960;
-    const WORKFLOW_BYTES: u64 = 3 * 1024 * 1024;
     const BIG_STORE: &str = "atlas-key";
     const SMALL_STORE: &str = "small-key";
     const ORPHAN_STORE: &str = "orphan-key";
@@ -670,9 +667,6 @@ mod tests {
             tool_output_count: 5_120,
             subagent_item_count: 812,
             logical_bytes: 212 * 1024 * 1024,
-            workflow_run_count: WORKFLOW_RUN_COUNT,
-            workflow_call_count: WORKFLOW_CALL_COUNT,
-            workflow_bytes: WORKFLOW_BYTES,
             automation_firing_count: 0,
             automation_action_count: 0,
             automation_bytes: 0,

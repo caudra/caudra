@@ -93,7 +93,6 @@ pub use tools::ToolFilter;
 pub mod automation;
 pub mod autopilot;
 pub mod types;
-pub mod workflow;
 pub mod workspace_transfer;
 pub mod worktree;
 pub use stored_session::{
@@ -117,6 +116,10 @@ use std::path::{Path, PathBuf};
 use caudra_storage::id::MessageId;
 use serde::{Deserialize, Serialize};
 use tools::native::plan::PlanTarget;
+
+const MODE_BUILD: &str = "build";
+const MODE_READ_ONLY: &str = "read_only";
+const MODE_PLAN: &str = "plan";
 
 pub use caudra_providers::AgentError;
 pub use caudra_providers::{
@@ -201,6 +204,15 @@ impl AgentMode {
 
     pub fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly)
+    }
+
+    /// `build`, `read_only` or `plan`, as plugins and the shell's environment see it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Build => MODE_BUILD,
+            Self::ReadOnly => MODE_READ_ONLY,
+            Self::Plan(_) | Self::RemotePlan(_) => MODE_PLAN,
+        }
     }
 }
 

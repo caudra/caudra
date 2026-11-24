@@ -260,7 +260,7 @@ for later retrieval. Truncate in the producer only when loss is intentional.
       `max_lines` and `max_bytes` are required positive
       integers. Overrides the agent defaults.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
-  - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
+  - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored: list the tool under `read_only` in your global permissions.toml to run it in plan mode and read-only agents.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
@@ -326,6 +326,45 @@ caudra.api.register_permission_rule({
   tool = "write",
   scope = notes_dir .. "/**",
 })
+```
+
+---
+
+### `caudra.api.register_tool_guard()` {#caudra-api-register_tool_guard}
+
+```lua
+caudra.api.register_tool_guard({guard})
+```
+
+Hold every tool call to `guard` before Caudra runs it. That covers native
+tools, Lua tools, session-local tools, and every call a `code` snippet
+makes, MCP tools included.
+
+Guards run before permission rules, prompts, and the decision engine. A
+denial wins over everything, allow rules and YOLO mode included, and the
+model reads `Denied by plugin <name>: <reason>` as the tool's result.
+Passing a call changes nothing: the usual permission rules still apply.
+
+A guard fails closed. A guard that raises, returns anything other than nil
+or a denial, or has not answered within 2 seconds denies the call. A guard
+runs on every call, so keep it quick. UI calls such as `caudra.model` and
+`caudra.ui` return `nil, "not available in a tool guard"` inside it, and
+the tool calls it makes are guarded too.
+
+Guards live as long as the plugin is loaded. A reload drops the old ones.
+
+**Parameters:**
+
+- `{guard}` (`function`) `function(call)` returning nil to let the call through, or `{ decision = "deny", reason = "..." }` to refuse it. `call.tool` is the tool's name, such as `"edit"`, or `"<module>:<call>"` for a call from `code`, such as `"mcp:github.create_issue"` or `"history:search"`. `call.input` is the call's input, `call.model` the session's model as `"provider/model"`, `call.audience` `"main"`, `"research_sub"`, or `"general_sub"`, `call.mode` `"build"`, `"plan"`, or `"read_only"`, `call.session_id` the session's id or nil, and `call.called_as` the call as a `code` snippet wrote it, or nil.
+
+**Example:**
+
+```lua
+caudra.api.register_tool_guard(function(call)
+  if call.tool:match("^mcp:private%.") and not call.model:match("opus") then
+    return { decision = "deny", reason = "the private server is for opus only" }
+  end
+end)
 ```
 
 ---
@@ -424,11 +463,18 @@ appear alongside other plugins' hints. If you need to own the whole slot
 
 Throws if you pass a singleton slot name.
 
+A content function runs while the session builds its prompt, and the UI
+may be waiting for it. Calls that go through the UI, such as
+`caudra.model`, `caudra.session`, `caudra.task`, `caudra.api.run_command`,
+and `caudra.ui.open_editor`, return `nil, "not available in a prompt hint"`
+there. Read the model and mode from `ctx` instead, and pick the audience
+with `prompt`.
+
 **Parameters:**
 
 - `{spec}` (`table`) Hint specification:
   - `slot` (`string`) Required. Aggregate slot name (e.g. "tool_usage", "general").
-  - `content` (`string|function`) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+  - `content` (`string|function`) Required. Static text, or a `function(config, ctx)` that returns a string or nil. `config` is the effective agent config. `ctx.model` is the session's model as `"provider/model"`, and `ctx.mode` is `"build"`, `"plan"`, or `"read_only"`. Max 1 MiB.
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
 
 **Example:**
@@ -437,6 +483,15 @@ Throws if you pass a singleton slot name.
 caudra.api.register_prompt_hint({
   slot = "tool_usage",
   content = "- Prefer **grep** over reading entire files.",
+})
+caudra.api.register_prompt_hint({
+  slot = "general",
+  prompt = "system",
+  content = function(_, ctx)
+    if ctx.mode == "plan" then
+      return "- Keep the plan short."
+    end
+  end,
 })
 ```
 
@@ -496,7 +551,7 @@ Throws if you pass an aggregate slot name.
 
 - `{spec}` (`table`) Spec fields mirror `register_prompt_hint`:
   - `slot` (`string`) Required. Singleton slot name (e.g. "identity", "tone").
-  - `content` (`string|function`) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+  - `content` (`string|function`) Required. Static text, or a `function(config, ctx)` that returns a string or nil, called as in `register_prompt_hint`. Max 1 MiB.
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids.
 
 **Example:**
@@ -656,6 +711,11 @@ Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
 `"TaskStatusChanged"`. Plugins can also fire their own events with
 `exec_autocmds`.
 
+The turn and tool events fire wherever a session runs: in the TUI,
+`caudra acp`, `caudra serve`, and `caudra -p`. Callbacks for host events
+run one at a time, in the order the events happened, and may call async
+functions such as `caudra.fs.write`.
+
 Each host event carries `data.session_id`. For `"SessionReset"` that
 is the session being left behind; the other events name the session now
 running or focused. Tool events also carry `data.tool_id` and `data.tool`.
@@ -719,7 +779,8 @@ caudra.api.exec_autocmds({event}, {opts?})
 ```
 
 Fire one or more events manually. Every matching autocmd callback
-runs synchronously before this function returns.
+runs synchronously before this function returns, so the callbacks it
+runs cannot call async functions.
 
 **Parameters:**
 
@@ -1582,6 +1643,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `owner` (`string?`) job lifetime. `"task"` (default) ends the job with
     the current call. `"plugin"` keeps it alive until the plugin unloads
     or reloads.
+  - `stdin` (`string?`) `"null"` (default) gives the process an empty stdin.
+    `"pipe"` keeps stdin open so you can write to it with `chansend`
+    and close it with `chanclose`.
 
 **Returns:** (`integer`) Job id.
 
@@ -1652,6 +1716,73 @@ local result = caudra.fn.jobwait(id, 5000)
 if result then
   print(result.stdout)
 end
+```
+
+---
+
+### `caudra.fn.chansend()` {#caudra-fn-chansend}
+
+```lua
+caudra.fn.chansend({job_id}, {data})
+```
+
+Write {data} to the stdin of a job started with `stdin = "pipe"`, like
+Neovim's `chansend()`. A list of strings is joined with newlines, so
+`{ "a", "b", "" }` sends `"a\nb\n"`. A background thread does the
+writing, so the call never waits for the process to read. Up to 8 MiB
+can wait to be written, and a send past that limit raises an error.
+
+Raises an error for an unknown job id, a job started without a stdin
+pipe, or a stdin that is closed.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|string[]`) Data to send, or lines to join with newlines.
+
+**Returns:** (`integer`) Number of bytes queued.
+
+**Example:**
+
+```lua
+local id = caudra.fn.jobstart("my-helper --serve", {
+  owner = "plugin",
+  stdin = "pipe",
+  on_stdout = function(_, line) print(line) end,
+})
+caudra.fn.chansend(id, { "ping", "" })
+```
+
+---
+
+### `caudra.fn.chanclose()` {#caudra-fn-chanclose}
+
+```lua
+caudra.fn.chanclose({job_id}, {stream?})
+```
+
+Close the stdin of a job started with `stdin = "pipe"`, like Neovim's
+`chanclose()`. Data already sent is written first, then the process
+reads end of file. Closing a stdin that is already closed does nothing.
+
+Raises an error for an unknown job id or a job started without a stdin
+pipe.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream?}` (`string?`) Stream to close. Only `"stdin"`, the default, is supported.
+
+**Returns:** (`boolean`) `true`.
+
+**Example:**
+
+```lua
+caudra.fn.chanclose(id, "stdin")
 ```
 
 ---
@@ -2702,7 +2833,9 @@ caudra.log.error("failed to connect to API")
 The model behind the focused session. Good for a keybind that flips
 between your two go-to models, or lifts thinking for one hard question.
 Without an interactive UI every function returns
-`nil, "no interactive UI attached"`.
+`nil, "no interactive UI attached"`. Inside a prompt hint's content
+function every one returns `nil, "not available in a prompt hint"`.
+Read the hint's `ctx.model` there instead.
 
 ---
 
@@ -4579,7 +4712,7 @@ To open a file without leaving Caudra, use `caudra.ui.open_workbench`.
 
 - `{path}` (`string`) File to open.
 
-**Returns:** (`integer`) Editor exit code, or -1 if the action could not be dispatched.
+**Returns:** (`integer`, `string|nil`) Editor exit code, or -1 and an error message if the editor could not be opened.
 
 **Example:**
 

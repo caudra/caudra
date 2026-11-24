@@ -227,14 +227,6 @@ pub struct SubagentHistoryStore {
 }
 
 impl SubagentHistoryStore {
-    pub(crate) fn reserve_unconfigured(
-        &self,
-        task_id: &str,
-    ) -> Result<SubagentHistoryLease, String> {
-        self.reserve_inner(task_id.to_owned(), None)
-            .map_err(|error| error.to_string())
-    }
-
     pub(crate) fn reserve_generated(
         &self,
         label: &str,

@@ -17,15 +17,13 @@ use caudra_agent::session::control::{
     QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
     Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
     TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
-use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
 use super::client::{Asking, Requests, flush_asks};
@@ -411,11 +409,9 @@ impl RemoteControl {
             SessionCommand::HoldForRemoval { worktree, reply } => {
                 self.ask(Ok(Op::Vacate { worktree }), reply, flag)
             }
-            SessionCommand::HoldTransition {
-                hold,
-                workflow,
-                reply,
-            } => self.ask(Ok(Op::HoldTransition { hold, workflow }), reply, done),
+            SessionCommand::HoldTransition { hold, reply } => {
+                self.ask(Ok(Op::HoldTransition { hold }), reply, done)
+            }
             command @ (SessionCommand::Fork { .. }
             | SessionCommand::SaveClientState { .. }
             | SessionCommand::AdoptSelection { .. }) => {
@@ -802,14 +798,6 @@ impl SessionControl for RemoteControl {
             SessionRequest::ResumeInterrupted { reply } => {
                 self.ask(Ok(WireOperation::ResumeInterrupted), reply, done)
             }
-            SessionRequest::Workflow { request, reply } => self.ask(
-                Ok(WireOperation::Workflow { request }),
-                reply,
-                |outcome| match outcome {
-                    WireOutcome::Workflow { result } => result.map_err(Into::into),
-                    outcome => unexpected(outcome),
-                },
-            ),
             SessionRequest::Automation { request, reply } => self.ask(
                 Ok(WireOperation::Automation { request }),
                 reply,
@@ -838,18 +826,6 @@ impl TaskControl for RemoteControl {
             operation: operation.into(),
         });
         Box::pin(async move { task_card(asking?.outcome().await?) })
-    }
-}
-
-impl WorkflowControl for RemoteControl {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let asking = self.submit(WireOperation::Workflow { request });
-        Box::pin(async move {
-            match asking?.outcome().await? {
-                WireOutcome::Workflow { result } => result,
-                outcome => unexpected(outcome).map_err(Into::into),
-            }
-        })
     }
 }
 
@@ -1562,11 +1538,6 @@ mod tests {
         SessionRequest::Task { target: task_target(), operation: TaskOperation::Promote, reply: ControlReply::ignored() },
         WireOperation::Task { target: task_target().into(), operation: WireTaskOperation::Promote } ;
         "task"
-    )]
-    #[test_case(
-        SessionRequest::Workflow { request: WorkflowRequest::List, reply: ControlReply::ignored() },
-        WireOperation::Workflow { request: WorkflowRequest::List } ;
-        "workflow"
     )]
     #[test_case(
         SessionRequest::Automation { request: AutomationRequest::List, reply: ControlReply::ignored() },

@@ -25,6 +25,7 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::session::changes::{ChangeStores, ReconcileReport};
 use crate::session::control::{Controller, VacateHook};
+use crate::session::hooks::SessionHooks;
 use crate::session::peer_steward::PeerHold;
 use crate::session::restore_guard::RestoreGuard;
 use crate::session::scheduler::DeliveryReport;
@@ -47,6 +48,8 @@ pub struct HeadlessParams {
     pub thinking: crate::ThinkingConfig,
     pub images: Vec<ImageSource>,
     pub prompt_slots: ResolvedSlots,
+    /// What hears the run's turn and tool calls.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub system_prompt_profile: Option<Arc<crate::prompt::profile::SystemPromptProfile>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub excluded_tools: Vec<&'static str>,
@@ -156,7 +159,7 @@ pub struct TabRuntime {
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
-    /// Whether a move into plan mode stops the session's background tasks and workflow runs.
+    /// Whether a move into plan mode stops the session's background tasks.
     pub plan_entry: PlanEntry,
     /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
     /// force and calls off none of them.

@@ -1553,8 +1553,6 @@ mod tests {
         }
     }
 
-    /// Features ends on a workflow row as wide as the list's minimum, and the
-    /// session's one decision carries a label mark at the end of its row.
     #[test_case(Tab::Features; "features")]
     #[test_case(Tab::Recent; "recent")]
     fn list_rows_stop_a_column_short_of_the_detail(tab: Tab) {

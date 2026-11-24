@@ -34,15 +34,22 @@ use crate::websearch::WebsearchConfig;
 pub const PROJECT_DIR: &str = ".caudra";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
-pub const PERMISSIONS_VERSION: u32 = 2;
+pub const PERMISSIONS_VERSION: u32 = 3;
 pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
     file: PERMISSIONS_FILE,
     latest: PERMISSIONS_VERSION,
-    steps: &[Step {
-        from: 1,
-        why: None,
-        apply: upgrade_permissions_from_1,
-    }],
+    steps: &[
+        Step {
+            from: 1,
+            why: None,
+            apply: upgrade_permissions_from_1,
+        },
+        Step {
+            from: 2,
+            why: None,
+            apply: upgrade_permissions_from_2,
+        },
+    ],
     requires_version: false,
 };
 const PYTHON_EXECUTION_RENAMED: &str = "the `python_execution` tool is now `code`";
@@ -52,6 +59,8 @@ const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
 /// An `[mcp.SERVER]` rule entry that covers every tool of the server.
 const MCP_WHOLE_SERVER: &str = "*";
+/// The permissions key that vouches a plugin or MCP tool changes nothing.
+const READ_ONLY_KEY: &str = "read_only";
 /// Tools whose card never opens on its own. A truncated prefix of one of
 /// these bodies carries nothing: a read and a fetch are windows into a
 /// document, and a glob, a grep and an index are ordered by path or by source
@@ -80,12 +89,10 @@ const DEFAULT_ALWAYS_COLLAPSED: &[&str] = &[
     "automation",
     MEMORY_READ_ENTRY,
     PLAN_READ_ENTRY,
-    WORKFLOW_READ_ENTRY,
     TASK_CONTROL_READ_ENTRY,
 ];
 const MEMORY_READ_ENTRY: &str = "memory_read";
 const PLAN_READ_ENTRY: &str = "plan_read";
-const WORKFLOW_READ_ENTRY: &str = "workflow_read";
 const TASK_CONTROL_READ_ENTRY: &str = "task_control_read";
 /// `ui.always_collapsed` entries for the reading calls of a tool that both
 /// reads and changes things, paired with the tool they cover. Its other calls
@@ -93,7 +100,6 @@ const TASK_CONTROL_READ_ENTRY: &str = "task_control_read";
 pub const READ_ENTRIES: &[(&str, &str)] = &[
     (MEMORY_READ_ENTRY, "memory"),
     (PLAN_READ_ENTRY, "plan"),
-    (WORKFLOW_READ_ENTRY, "workflow"),
     (TASK_CONTROL_READ_ENTRY, "task_control"),
 ];
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
@@ -177,7 +183,7 @@ const TASK_SYNC_REQUIRED: &str =
     "this session cannot run background tasks; omit background or set it to false";
 pub const SHELL_SYNC_REQUIRED: &str =
     "this session cannot run background shell commands; omit background or set it to false";
-pub const CODE_REQUIRED: &str = "`code` cannot be disabled: it hosts the `image`, `host`, `workflow`, `automation`, `history`, `mcp` and `decisions` modules; turn off a module's tool group instead (`images`, `execution`, `delegation`)";
+pub const CODE_REQUIRED: &str = "`code` cannot be disabled: it hosts the `image`, `host`, `automation`, `history`, `mcp` and `decisions` modules; turn off a module's tool group instead (`images`, `execution`, `delegation`)";
 /// Windows that already exclude output need less held back, since the reserve
 /// only has to absorb estimation drift rather than a whole response.
 pub const DEFAULT_INPUT_BUDGET_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(10);
@@ -233,12 +239,8 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 10;
 /// Off by default: writing Caudra plugins is a niche task, and the skill's
 /// entry costs description tokens in every session that never writes one.
 pub const DEFAULT_SKILL_PLUGIN_DEV: bool = false;
-/// On by default: the skill is how the model learns to write a workflow for
-/// the session it is in, and a workflow is the answer to many multi-step asks.
-pub const DEFAULT_SKILL_WORKFLOW_DEV: bool = true;
-/// On by default, like `workflow_dev`: the skill is how the model learns to
-/// write an automation, and it stays out of the catalog until
-/// `experimental.automations` is on.
+/// On by default: the skill is how the model learns to write an automation,
+/// and it stays out of the catalog until `experimental.automations` is on.
 pub const DEFAULT_SKILL_AUTOMATION_DEV: bool = true;
 /// On by default: questions about Caudra itself are common, the catalog entry
 /// is one line, and the pages load a section at a time only when asked for.
@@ -253,15 +255,13 @@ pub const DEFAULT_SKILL_MATTPOCOCK: bool = false;
 /// workflow, and turning them on also adds their `/emil:` commands.
 pub const DEFAULT_SKILL_EMIL: bool = false;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
-const SKILL_WORKFLOW_DEV_FIELD: &str = "workflow_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
-const SKILL_FIELDS: [&str; 7] = [
+const SKILL_FIELDS: [&str; 6] = [
     SKILL_PLUGIN_DEV_FIELD,
-    SKILL_WORKFLOW_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_PSTACK_FIELD,
@@ -353,16 +353,6 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`.",
-    },
-    ConfigField {
-        name: SKILL_WORKFLOW_DEV_FIELD,
-        ty: "boolean",
-        default: ConfigValue::Bool(DEFAULT_SKILL_WORKFLOW_DEV),
-        min: None,
-        max: None,
-        env: None,
-        choices: &[],
-        description: "Offer the builtin caudra-workflow-dev skill for writing and running workflows. Needs `experimental.workflows`.",
     },
     ConfigField {
         name: SKILL_AUTOMATION_DEV_FIELD,
@@ -473,7 +463,6 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "tool_output",
     "view_image",
     "work_assignment",
-    "workflow",
 ];
 
 pub const WORKCELL_NATIVE_TOOL_NAMES: &[&str] = &[
@@ -512,7 +501,6 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "html_render",
     "image_generate",
     "execution_environment",
-    "workflow",
     "automation",
     "list_sessions",
     "send_message",
@@ -576,27 +564,38 @@ fn plugin_tools(plugin: &str) -> &'static [&'static str] {
     }
 }
 
-/// A disabled list accepts a built-in tool name, an MCP `server.tool`, or a
-/// whole server as `server.*`. A bare `*` is refused: silently dropping every
-/// tool is never what a config meant to say.
-pub fn is_disableable_tool(tool: &str) -> bool {
+/// A tool list accepts a built-in tool name, a tool a Lua plugin registered
+/// (`plugin_tools`), an MCP `server.tool`, or a whole server as `server.*`. A
+/// bare `*` is refused: silently dropping every tool is never what a config
+/// meant to say.
+pub fn is_disableable_tool(tool: &str, plugin_tools: &[String]) -> bool {
     match ToolKey::parse(tool) {
-        Ok(ToolKey::Native(name)) => is_builtin_tool(&name),
+        Ok(ToolKey::Native(name)) => {
+            is_builtin_tool(&name) || plugin_tools.iter().any(|tool| **tool == *name)
+        }
         Ok(ToolKey::McpTool { .. } | ToolKey::McpServer { .. }) => true,
         Ok(ToolKey::Wildcard) | Err(_) => false,
     }
 }
 
-fn validate_disabled_tool(tool: &str) -> Result<(), ConfigError> {
+/// The names a tool list accepts besides MCP tools, sorted for an error message.
+pub fn valid_tool_names(plugin_tools: &[String]) -> String {
+    let mut names: Vec<&str> = all_builtin_tool_names();
+    names.extend(plugin_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.join(", ")
+}
+
+fn validate_disabled_tool(tool: &str, plugin_tools: &[String]) -> Result<(), ConfigError> {
     if tool == CODE_TOOL_NAME {
         return Err(ConfigError::CodeRequired);
     }
-    if is_disableable_tool(tool) {
+    if is_disableable_tool(tool, plugin_tools) {
         return Ok(());
     }
     Err(ConfigError::UnknownTool {
         tool: tool.to_owned(),
-        valid: all_builtin_tool_names().join(", "),
+        valid: valid_tool_names(plugin_tools),
     })
 }
 
@@ -807,7 +806,7 @@ pub enum ConfigError {
     UnknownPlugin { plugin: String, valid: String },
     #[error(
         "invalid config: agent.disabled_tools: no tool is named \"{tool}\" \
-         (built-in tools: {valid}; MCP tools use `server.tool` or `server.*`)"
+         (valid tools: {valid}; MCP tools use `server.tool` or `server.*`)"
     )]
     UnknownTool { tool: String, valid: String },
     #[error("invalid config: agent.disabled_tools: {}", CODE_REQUIRED)]
@@ -1131,7 +1130,17 @@ impl RawConfig {
         }
     }
 
-    pub fn into_config(mut self, no_rtk: bool) -> Result<Config, ConfigError> {
+    pub fn into_config(self, no_rtk: bool) -> Result<Config, ConfigError> {
+        self.into_config_with_plugin_tools(no_rtk, &[])
+    }
+
+    /// `plugin_tools` are the tools Lua plugins registered, which
+    /// `agent.disabled_tools` may name alongside the built-in ones.
+    pub fn into_config_with_plugin_tools(
+        mut self,
+        no_rtk: bool,
+        plugin_tools: &[String],
+    ) -> Result<Config, ConfigError> {
         if let Some(field) = self.project_permission_mode_override {
             return Err(ConfigError::ProjectPermissionMode(field));
         }
@@ -1181,7 +1190,7 @@ impl RawConfig {
         let index_max_file_size_mb = self.index_max_file_size_mb()?;
         let task_max_concurrent = self.task_max_concurrent()?;
         let builtin_skills = self.builtin_skills()?;
-        let disabled_tools = self.resolve_disabled_tools()?;
+        let disabled_tools = self.resolve_disabled_tools(plugin_tools)?;
         let config = Config {
             models: self.models.resolve()?,
             decisions: self.decisions.resolve()?,
@@ -1250,10 +1259,10 @@ impl RawConfig {
     /// One resolved kill switch: what `agent.disabled_tools` names, plus every
     /// plugin turned off in the `plugins` table mapped to the names its tools
     /// are actually registered under.
-    fn resolve_disabled_tools(&self) -> Result<Vec<String>, ConfigError> {
+    fn resolve_disabled_tools(&self, lua_tools: &[String]) -> Result<Vec<String>, ConfigError> {
         let mut disabled: Vec<String> = Vec::new();
         for tool in self.agent.disabled_tools.iter().flatten() {
-            validate_disabled_tool(tool)?;
+            validate_disabled_tool(tool, lua_tools)?;
             if !disabled.contains(tool) {
                 disabled.push(tool.clone());
             }
@@ -1348,7 +1357,6 @@ impl RawConfig {
     fn builtin_skills(&self) -> Result<BuiltinSkills, ConfigError> {
         Ok(BuiltinSkills {
             plugin_dev: self.skill_flag(SKILL_PLUGIN_DEV_FIELD, DEFAULT_SKILL_PLUGIN_DEV)?,
-            workflow_dev: self.skill_flag(SKILL_WORKFLOW_DEV_FIELD, DEFAULT_SKILL_WORKFLOW_DEV)?,
             automation_dev: self
                 .skill_flag(SKILL_AUTOMATION_DEV_FIELD, DEFAULT_SKILL_AUTOMATION_DEV)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
@@ -2060,6 +2068,8 @@ pub struct McpPermissionRule {
 pub struct McpPermissions {
     pub rules: Vec<McpPermissionRule>,
     pub defaults: HashMap<ToolKey, DefaultEffect>,
+    /// The tools `read_only` vouches for: whole servers or single tools.
+    pub read_only: Vec<ToolKey>,
 }
 
 #[derive(Debug, Error)]
@@ -2146,6 +2156,16 @@ impl ToolPermissions {
             choices: &[],
             description: "What a call of this tool that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools",
+        },
     ];
 }
 
@@ -2191,6 +2211,16 @@ impl McpPermissions {
             choices: &[],
             description: "What a call to a tool of this server that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool | string | string[]",
+            default: ConfigValue::Unset,
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply",
+        },
     ];
 }
 
@@ -2210,6 +2240,12 @@ fn upgrade_permissions_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), Migration
     upgrade
         .because(BASH_RENAMED)
         .rename_key(&[], "bash", "shell")
+}
+
+/// Version 3 added `read_only`, which older builds reject as an unknown key.
+/// Raising the version makes them refuse the file as newer instead.
+fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
@@ -2261,6 +2297,7 @@ struct ToolPermissions {
     ask: Option<ScopeSet>,
     deny: Option<ScopeSet>,
     default: Option<DefaultEffect>,
+    read_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2480,6 +2517,9 @@ pub struct PermissionsConfig {
     /// Project denies and asks bind trust to the effective project allow boundary.
     pub project_restrictive_rules: Vec<PermissionRule>,
     pub review_candidates: Vec<PermissionReviewCandidate>,
+    /// The plugin tools and MCP tools or servers the global file vouches
+    /// change nothing. Each counts only once approved in /permissions.
+    pub read_only_tools: Vec<ToolKey>,
     pub loaded_sources: Vec<LoadedPermissionSource>,
     pub yolo: bool,
 }
@@ -2657,8 +2697,8 @@ pub struct UiConfig {
     #[config(
         ty = "string[]",
         default = "DEFAULT_ALWAYS_COLLAPSED.iter().map(|t| (*t).to_owned()).collect()",
-        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"automation\", \"memory_read\", \"plan_read\", \"workflow_read\", \"task_control_read\"]",
-        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, `workflow_read`, and `task_control_read` cover only the calls of `memory`, `plan`, `workflow`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
+        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"automation\", \"memory_read\", \"plan_read\", \"task_control_read\"]",
+        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
     )]
     pub always_collapsed: Vec<String>,
 
@@ -2880,7 +2920,6 @@ impl ToolOutputLines {
                 "tool_output",
                 "view_image",
                 "work_assignment",
-                "workflow",
             ],
         ),
     ];
@@ -3123,7 +3162,7 @@ pub struct AgentConfig {
     #[config(
         default = DEFAULT_SHELL_MAX_CONCURRENT,
         min = MIN_SHELL_MAX_CONCURRENT,
-        desc = "Most foreground shell commands this Caudra process runs at once, across every session, subagent, and workflow. Another call waits, and its card says so, until one finishes or moves to the background. Background commands do not count"
+        desc = "Most foreground shell commands this Caudra process runs at once, across every session and subagent. Another call waits, and its card says so, until one finishes or moves to the background. Background commands do not count"
     )]
     pub shell_max_concurrent: usize,
 
@@ -3266,7 +3305,7 @@ pub struct AgentConfig {
         ty = "string[]",
         default = "Vec::new()",
         default_doc = "[]",
-        desc = "Tools to withhold from the model: built-in names, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
+        desc = "Tools to withhold from the model: built-in names, Lua plugin tools, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
     )]
     pub disabled_tools: Vec<String>,
 
@@ -3378,7 +3417,6 @@ impl AgentConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuiltinSkills {
     pub plugin_dev: bool,
-    pub workflow_dev: bool,
     pub automation_dev: bool,
     pub docs: bool,
     pub pstack: bool,
@@ -3390,7 +3428,6 @@ impl Default for BuiltinSkills {
     fn default() -> Self {
         Self {
             plugin_dev: DEFAULT_SKILL_PLUGIN_DEV,
-            workflow_dev: DEFAULT_SKILL_WORKFLOW_DEV,
             automation_dev: DEFAULT_SKILL_AUTOMATION_DEV,
             docs: DEFAULT_SKILL_DOCS,
             pstack: DEFAULT_SKILL_PSTACK,
@@ -4412,9 +4449,10 @@ impl McpPermissions {
         };
         for (key, value) in table {
             let effect = match key.as_str() {
-                "allow" => Effect::Allow,
-                "ask" => Effect::Ask,
-                "deny" => Effect::Deny,
+                "allow" => Some(Effect::Allow),
+                "ask" => Some(Effect::Ask),
+                "deny" => Some(Effect::Deny),
+                READ_ONLY_KEY => None,
                 "default" => {
                     let default = value
                         .clone()
@@ -4458,7 +4496,10 @@ impl McpPermissions {
                 } else {
                     ToolKey::parse(&format!("{server}.{tool}"))?
                 };
-                self.rules.push(McpPermissionRule { tool, effect });
+                match effect {
+                    Some(effect) => self.rules.push(McpPermissionRule { tool, effect }),
+                    None => self.read_only.push(tool),
+                }
             }
         }
         Ok(())
@@ -4595,9 +4636,51 @@ fn build_permissions(
         project_allow_rules,
         project_restrictive_rules,
         review_candidates,
+        read_only_tools: read_only_tools(&global, &project),
         loaded_sources,
         yolo: false,
     }
+}
+
+/// The global file's vouches. A project's would let a repository grant
+/// itself plan mode, so they are ignored.
+fn read_only_tools(
+    global: &PermissionsFileConfig,
+    project: &PermissionsFileConfig,
+) -> Vec<ToolKey> {
+    if project
+        .tools
+        .values()
+        .any(|tool| tool.read_only == Some(true))
+        || !project.mcp.read_only.is_empty()
+    {
+        warn!(
+            "ignoring `read_only` in the project permissions.toml; only the global file can vouch for a tool"
+        );
+    }
+    let mut tools: Vec<ToolKey> = global
+        .tools
+        .iter()
+        .filter(|(_, tool)| tool.read_only == Some(true))
+        .filter_map(|(name, _)| match ToolKey::native(name) {
+            ToolKey::Wildcard => {
+                warn!("ignoring [\"*\"].read_only; name each tool you vouch for");
+                None
+            }
+            _ if is_builtin_tool(name) => {
+                warn!(
+                    tool = name,
+                    "ignoring read_only on a built-in tool; Caudra already knows what it changes"
+                );
+                None
+            }
+            key => Some(key),
+        })
+        .chain(global.mcp.read_only.iter().cloned())
+        .collect();
+    tools.sort_by_key(ToString::to_string);
+    tools.dedup();
+    tools
 }
 
 fn has_invalid_shell_patterns(config: &PermissionsFileConfig) -> bool {
@@ -5099,6 +5182,7 @@ mod tests {
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
     const DECISION_ENDPOINT_NAME: &str = "typesafe";
     const DECISION_BASE_URL: &str = "https://decisions.example.test";
+    const PLUGIN_TOOL: &str = "probe_tool";
 
     #[test_case(b"", EMPTY_SOURCE_DIGEST; "empty_source")]
     #[test_case(b"abc", ABC_SOURCE_DIGEST; "known_source")]
@@ -7427,7 +7511,7 @@ allow = [\"list_issues\"]
 # Team permissions
 
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 2
+version = 3
 
 default = \"prompt\"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -8463,15 +8547,14 @@ allow = [\"list_issues\"]
 
     #[test_case("", BuiltinSkills::default() ; "defaults")]
     #[test_case("plugin_dev = true", BuiltinSkills { plugin_dev: true, ..BuiltinSkills::default() } ; "plugin_dev_alone")]
-    #[test_case("workflow_dev = false", BuiltinSkills { workflow_dev: false, ..BuiltinSkills::default() } ; "workflow_dev_alone")]
     #[test_case("automation_dev = false", BuiltinSkills { automation_dev: false, ..BuiltinSkills::default() } ; "automation_dev_alone")]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case(
-        "plugin_dev = true\nworkflow_dev = false\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true\nemil = true",
-        BuiltinSkills { plugin_dev: true, workflow_dev: false, automation_dev: false, docs: false, pstack: true, mattpocock: true, emil: true } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true\nemil = true",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, pstack: true, mattpocock: true, emil: true } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -8492,8 +8575,8 @@ allow = [\"list_issues\"]
         assert!(config.agent.builtin_skills.automation_dev);
     }
 
-    #[test_case("workflow_dev = \"no\"", "expected a boolean" ; "wrong_type")]
-    #[test_case("workflows = false", "unknown option" ; "unknown_field")]
+    #[test_case("automation_dev = \"no\"", "expected a boolean" ; "wrong_type")]
+    #[test_case("automations = false", "unknown option" ; "unknown_field")]
     fn skill_config_is_strict(option: &str, expected: &str) {
         let raw: RawConfig = toml::from_str(&format!("[plugins.skill]\n{option}\n")).unwrap();
         let error = raw.into_config(false).err().expect("invalid skill option");
@@ -8714,6 +8797,29 @@ allow = [\"list_issues\"]
             .expect("unknown tool")
             .to_string();
         assert!(error.contains("no tool is named"), "{error}");
+    }
+
+    #[test_case(&[PLUGIN_TOOL.to_owned()], true ; "registered_plugin_tool")]
+    #[test_case(&[], false ; "plugins_off")]
+    fn agent_disabled_tools_accepts_a_plugin_tool(plugin_tools: &[String], accepted: bool) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[agent]\ndisabled_tools = [\"{PLUGIN_TOOL}\"]\n")).unwrap();
+        let result = raw.into_config_with_plugin_tools(false, plugin_tools);
+        assert_eq!(
+            result.map(|config| config.agent.disabled_tools).ok(),
+            accepted.then(|| vec![PLUGIN_TOOL.to_owned()])
+        );
+    }
+
+    #[test]
+    fn unknown_tool_error_lists_plugin_tools() {
+        let raw: RawConfig = toml::from_str("[agent]\ndisabled_tools = [\"file_wrte\"]\n").unwrap();
+        let error = raw
+            .into_config_with_plugin_tools(false, &[PLUGIN_TOOL.to_owned()])
+            .err()
+            .expect("unknown tool")
+            .to_string();
+        assert!(error.contains(PLUGIN_TOOL), "{error}");
     }
 
     #[test_case("[agent]\ndisabled_tools = [\"code\"]\n", None ; "global")]
@@ -9084,5 +9190,84 @@ allow = [\"list_issues\"]
                 "{BUDGET_DRIFT}: {name} is not listed"
             );
         }
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n", &["probe_tool"] ; "plugin_tool")]
+    #[test_case("[probe_tool]\nread_only = false\n", &[] ; "plugin_tool_false")]
+    #[test_case("[mcp.context7]\nread_only = true\n", &["context7.*"] ; "whole_server")]
+    #[test_case("[mcp.context7]\nread_only = \"*\"\n", &["context7.*"] ; "whole_server_star")]
+    #[test_case("[mcp.context7]\nread_only = \"resolve\"\n", &["context7.resolve"] ; "one_mcp_tool")]
+    #[test_case("[mcp.context7]\nread_only = [\"resolve\", \"docs\"]\n", &["context7.docs", "context7.resolve"] ; "mcp_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = false\n", &[] ; "mcp_false")]
+    #[test_case("[shell]\nread_only = true\n", &[] ; "built_in_tool")]
+    #[test_case("[\"*\"]\nread_only = true\n", &[] ; "every_tool")]
+    fn global_read_only_vouches(global_file: &str, expected: &[&str]) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(
+            permissions
+                .read_only_tools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(permissions.rules.is_empty());
+        assert!(permissions.review_candidates.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = \"yes\"\n" ; "plugin_tool_string")]
+    #[test_case("[probe_tool]\nread_only = [\"probe_tool\"]\n" ; "plugin_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = 1\n" ; "mcp_number")]
+    #[test_case("[mcp.context7]\nread_only = [1]\n" ; "mcp_list_of_numbers")]
+    #[test_case("[mcp.context7]\nread_only = [\"res*\"]\n" ; "mcp_partial_glob")]
+    fn an_invalid_read_only_vouch_fails_closed(global_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Deny);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n" ; "plugin_tool")]
+    #[test_case("[mcp.context7]\nread_only = true\n" ; "mcp_server")]
+    fn a_project_read_only_vouch_is_ignored(project_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "");
+        let project_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join(PERMISSIONS_FILE), project_file).unwrap();
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Prompt);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test]
+    fn a_version_2_permissions_file_upgrades_unchanged() {
+        const RULES: &str = "[shell]\ndeny = [\"git push *\"]\n";
+        let text = migration::migrate(
+            &format!("{CONFIG_VERSION_KEY} = 2\n{RULES}"),
+            &PERMISSIONS_FORMAT,
+            &migration::test_stamp(),
+        )
+        .unwrap()
+        .text
+        .unwrap();
+
+        assert!(
+            text.contains(&format!("{CONFIG_VERSION_KEY} = {PERMISSIONS_VERSION}\n")),
+            "{text}"
+        );
+        assert!(text.ends_with(RULES), "{text}");
     }
 }

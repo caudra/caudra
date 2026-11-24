@@ -27,6 +27,7 @@ use crate::mcp::McpSession;
 use crate::mcp::call::CallScope;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionError, RemotePermissionIdentity, canonical_json,
+    guard_tool_call,
 };
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
 use crate::shell_slots::{self, ShellSlot};
@@ -41,13 +42,13 @@ use crate::tools::registry::{
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
-    PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED,
-    TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure,
-    ToolSource, humanize_duration, output_so_far,
+    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE,
+    READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError,
+    ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
 };
 use crate::{
-    AgentError, AgentEvent, AgentMode, CancelToken, LuaToolProvenance, ToolAccounting,
-    ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentError, AgentEvent, CancelToken, LuaToolProvenance, ToolAccounting, ToolDoneEvent,
+    ToolOutput, ToolStartEvent,
 };
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
@@ -108,9 +109,6 @@ const SHELL_METADATA_INVALID: &str = "validated shell invocation is missing comm
 const SHELL_WORKDIR_FIELD: &str = "workdir";
 const SHELL_TIMEOUT_FIELD: &str = "timeoutSec";
 const SHELL_DEFAULT_WORKDIR: &str = ".";
-const SHELL_MODE_BUILD: &str = "build";
-const SHELL_MODE_READ_ONLY: &str = "read_only";
-const SHELL_MODE_PLAN: &str = "plan";
 const SHELL_INVOCATION_LOST: &str = "shell execution was already consumed";
 const SHELL_BACKGROUND_FIELD: &str = "background";
 const SHELL_BACKGROUND_INVALID: &str = "background must be a boolean";
@@ -957,6 +955,13 @@ async fn run_inner(
             format!("tool {name} {TOOL_DISABLED_SUFFIX}"),
         );
     }
+    // Before any rule, prompt, or preparation, so a denial wins over all of them and a
+    // session-local tool is held to it too.
+    if (local.is_some() || entry.is_some())
+        && let Err(denial) = guard_tool_call(ctx, || name.to_owned(), input).await
+    {
+        return done_error(ToolFailure::Denied, denial.to_string());
+    }
     if let Some(local) = local {
         return run_local_tool(local, id, name, input, ctx, emit)
             .await
@@ -1049,10 +1054,15 @@ async fn run_inner(
             })
             .detach();
         }
+        let vouched =
+            !call_effect.is_safe_in_read_only() && entry.vouched_read_only(&ctx.permissions);
         let beyond_reads = ctx.tool_filter.admits_only_reads()
             && call_effect != ToolEffect::ReadOnly
+            && !vouched
             && !CHILD_GATED_TOOL_NAMES.contains(&name);
-        if (ctx.policy().is_read_only() && !entry.is_safe_in_read_only_with(call_effect))
+        if (ctx.policy().is_read_only()
+            && !entry.is_safe_in_read_only_with(call_effect)
+            && !vouched)
             || beyond_reads
         {
             warn!(tool = %name, effect = call_effect.as_str(), "blocked tool in strict read-only mode");
@@ -1094,22 +1104,25 @@ async fn run_inner(
         let remote_plan_target = ctx.mode.plan_ref().is_some() && plan_write.is_some();
         if ctx.mode.plan_ref().is_some()
             && !call_effect.is_safe_in_read_only()
+            && !vouched
             && !remote_plan_target
         {
             warn!(tool = %name, "blocked non-plan write in remote plan mode");
             invocation.abandon(ctx).await;
             return done_error(ToolFailure::Denied, PLAN_WRITE_RESTRICTED.into());
         }
-        if planning && !call_effect.is_safe_in_read_only() && !entry.source.is_trusted() {
+        if planning && !call_effect.is_safe_in_read_only() && !vouched && !entry.source.is_trusted()
+        {
             warn!(tool = %name, "blocked untrusted effect in plan mode");
             invocation.abandon(ctx).await;
-            return done_error(ToolFailure::Denied, PLAN_WRITE_RESTRICTED.into());
+            return done_error(ToolFailure::Denied, PLAN_UNVOUCHED_RESTRICTED.into());
         }
         // A call that named no target cannot be checked against the plan file,
         // unless it already accounted for itself above.
         if planning
             && plan_access == PlanModeAccess::Standard
             && !call_effect.is_safe_in_read_only()
+            && !vouched
             && mutation_targets.is_empty()
             && !remote_plan_target
         {
@@ -1241,15 +1254,7 @@ async fn run_inner(
                 .and_then(Value::as_str)
                 .map(crate::tool_output::shell_output_label)
         });
-        // A workflow journals its own steps, so its shells always stay in the foreground.
-        let owned_shell = match (invocation.shell_timeout(), ctx.job_scope()) {
-            (Some(timeout), Some(scope))
-                if shell_background || ctx.event_tx.workflow().is_none() =>
-            {
-                Some((timeout, scope))
-            }
-            _ => None,
-        };
+        let owned_shell = invocation.shell_timeout().zip(ctx.job_scope());
         if let Some((timeout, scope)) = owned_shell {
             let permission_input = invocation.permission_input().unwrap_or(input);
             let Some(command) = permission_input
@@ -1280,12 +1285,7 @@ async fn run_inner(
                     .unwrap_or(SHELL_DEFAULT_WORKDIR)
                     .into(),
                 timeout_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
-                mode: match ctx.mode {
-                    AgentMode::Build => SHELL_MODE_BUILD,
-                    AgentMode::ReadOnly => SHELL_MODE_READ_ONLY,
-                    AgentMode::Plan(_) | AgentMode::RemotePlan(_) => SHELL_MODE_PLAN,
-                }
-                .into(),
+                mode: ctx.mode.name().into(),
                 eta: estimate.clone(),
             };
             let mut owned = ctx.clone();
@@ -2533,16 +2533,17 @@ mod tests {
     use crate::cancel::CancelToken;
     use crate::decisions::{Decisions, Taint};
     use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
+    use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionManager, PermissionResource, PermissionResourceAccess,
-        PermissionResourceKind, PermissionRisk,
+        GuardCall, PERMISSION_DENIED_PREFIX, PermissionManager, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use crate::shell_eta::MIN_TRAINING_RUNS;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
     use crate::tools::registry::{PermissionIntent, ToolSource};
-    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
-    use crate::tools::{BATCH_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING};
+    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, guarded_permissions};
+    use crate::tools::{BATCH_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, ToolAudience};
     use crate::{
         AgentMode, Envelope, EventSender, PeerOutput, SharedBuf, ShellOutput, SnapshotLine,
         StoredSession, TaskCard,
@@ -6374,7 +6375,156 @@ mod tests {
             .await;
 
             assert!(done.is_error);
-            assert_eq!(done.output.as_text(), crate::tools::PLAN_WRITE_RESTRICTED);
+            assert_eq!(done.output.as_text(), PLAN_UNVOUCHED_RESTRICTED);
+            assert!(!executed.load(Ordering::SeqCst));
+        });
+    }
+
+    const VOUCHED_TOOL: &str = "vouched_probe";
+
+    enum Vouch {
+        None,
+        Pending,
+        Approved,
+    }
+
+    /// A manager whose global file vouches for [`VOUCHED_TOOL`] as `vouch`
+    /// says, with `rules` active.
+    fn vouching_permissions(
+        dir: &Path,
+        vouch: Vouch,
+        rules: Vec<PermissionRule>,
+    ) -> Arc<PermissionManager> {
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                rules,
+                read_only_tools: match vouch {
+                    Vouch::None => Vec::new(),
+                    Vouch::Pending | Vouch::Approved => vec![ToolKey::native(VOUCHED_TOOL)],
+                },
+                ..Default::default()
+            },
+            dir.to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(dir.join("state")),
+        ));
+        if matches!(vouch, Vouch::Approved) {
+            for pending in permissions.read_only_vouches_with(|_| None) {
+                permissions.approve_read_only_vouch(&pending).unwrap();
+            }
+        }
+        permissions
+    }
+
+    fn vouched_probe_registry(executed: &Arc<AtomicBool>) -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        registry
+            .register_audited(
+                Arc::new(NativeProbe {
+                    name: VOUCHED_TOOL,
+                    executed: Arc::clone(executed),
+                    targets: Vec::new(),
+                    rich_result: false,
+                }),
+                ToolSource::Lua {
+                    plugin: "external".into(),
+                    contract: "vouched-probe/v1".into(),
+                    bundled: false,
+                },
+                ToolEffect::Unknown,
+            )
+            .unwrap();
+        registry
+    }
+
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::None, Some(PLAN_UNVOUCHED_RESTRICTED) ; "plan_mode_unvouched")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::Pending, Some(PLAN_UNVOUCHED_RESTRICTED) ; "plan_mode_pending")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), Vouch::Approved, None ; "plan_mode_approved")]
+    #[test_case(AgentMode::ReadOnly, Vouch::None, Some(READ_ONLY_TOOL_RESTRICTED) ; "read_only_unvouched")]
+    #[test_case(AgentMode::ReadOnly, Vouch::Pending, Some(READ_ONLY_TOOL_RESTRICTED) ; "read_only_pending")]
+    #[test_case(AgentMode::ReadOnly, Vouch::Approved, None ; "read_only_approved")]
+    fn only_an_approved_vouch_admits_a_plugin_tool_where_reads_run(
+        mode: AgentMode,
+        vouch: Vouch,
+        refusal: Option<&str>,
+    ) {
+        smol::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let allowed = PermissionRule {
+                tool: ToolKey::native(VOUCHED_TOOL),
+                scope: None,
+                effect: Effect::Allow,
+            };
+            let permissions = vouching_permissions(dir.path(), vouch, vec![allowed]);
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let ctx = crate::tools::test_support::stub_ctx_with_permissions(&mode, permissions);
+
+            let done = run(
+                &registry,
+                None,
+                "vouched".into(),
+                VOUCHED_TOOL,
+                &serde_json::json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            match refusal {
+                Some(refusal) => {
+                    assert!(
+                        done.output.as_text().starts_with(refusal),
+                        "{}",
+                        done.output.as_text()
+                    );
+                    assert!(!executed.load(Ordering::SeqCst));
+                }
+                None => {
+                    assert!(!done.is_error, "{}", done.output.as_text());
+                    assert!(executed.load(Ordering::SeqCst));
+                }
+            }
+        });
+    }
+
+    #[test_case(AgentMode::Build ; "build_mode")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()) ; "plan_mode")]
+    fn a_vouched_plugin_tool_still_asks(mode: AgentMode) {
+        smol::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let permissions = vouching_permissions(dir.path(), Vouch::Approved, Vec::new());
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = Arc::new(vouched_probe_registry(&executed));
+            let mut ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &mode,
+                Arc::clone(&permissions),
+            );
+            let (event_tx, event_rx) = flume::unbounded();
+            ctx.event_tx = crate::EventSender::new(event_tx, 0);
+            ctx.answers = Some(Arc::default());
+            let task = smol::spawn({
+                let registry = Arc::clone(&registry);
+                async move {
+                    run(
+                        &registry,
+                        None,
+                        "vouched-asks".into(),
+                        VOUCHED_TOOL,
+                        &serde_json::json!({}),
+                        &ctx,
+                        Emit::Silent,
+                    )
+                    .await
+                }
+            });
+
+            let event = event_rx.recv_async().await.unwrap().event;
+            let AgentEvent::PermissionRequest(_) = event else {
+                panic!("expected a permission request, got {event:?}");
+            };
+            assert!(permissions.answer("vouched-asks", crate::permissions::PermissionAnswer::Deny));
+            assert!(task.await.is_error);
             assert!(!executed.load(Ordering::SeqCst));
         });
     }
@@ -7175,6 +7325,169 @@ mod tests {
             assert_eq!(admitted, slice::from_ref(&begun));
             assert_eq!(changes.steps(), [begun, Step::Finish]);
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    const GUARD_PLUGIN: &str = "gatekeeper";
+    const GUARD_REASON: &str = "this tool is off limits";
+    const LOCAL_OUTPUT: &str = "local tool ran";
+
+    fn denying_guard() -> Arc<RecordingGuard> {
+        Arc::new(RecordingGuard::denying(GUARD_PLUGIN, GUARD_REASON))
+    }
+
+    fn denial_text(guard: &RecordingGuard) -> String {
+        guard.denial.as_ref().expect("a denying guard").to_string()
+    }
+
+    /// A denial wins over an allow, and the call never prompts, starts, or runs.
+    #[test_case(DefaultEffect::Prompt ; "would_ask")]
+    #[test_case(DefaultEffect::Allow ; "would_run")]
+    fn a_guard_denial_neither_asks_nor_runs(default: DefaultEffect) {
+        smol::block_on(async {
+            let guard = denying_guard();
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let mut ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &AgentMode::Build,
+                guarded_permissions(guard.clone(), default),
+            );
+            let (event_tx, event_rx) = flume::unbounded();
+            ctx.event_tx = EventSender::new(event_tx, 0);
+            ctx.answers = Some(Arc::default());
+
+            let done = run(
+                &registry,
+                None,
+                "guarded".into(),
+                VOUCHED_TOOL,
+                &json!({}),
+                &ctx,
+                Emit::Notify,
+            )
+            .await;
+
+            assert!(done.is_error);
+            assert_eq!(done.output.as_text(), denial_text(&guard));
+            assert!(!executed.load(Ordering::SeqCst));
+            assert!(event_rx.try_iter().all(|envelope| !matches!(
+                envelope.event,
+                AgentEvent::PermissionRequest(_) | AgentEvent::ToolStart(_)
+            )));
+        });
+    }
+
+    #[test]
+    fn a_guard_sees_the_call_and_who_makes_it() {
+        smol::block_on(async {
+            let guard = Arc::new(RecordingGuard::default());
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let mut ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &AgentMode::Build,
+                guarded_permissions(guard.clone(), DefaultEffect::Allow),
+            );
+            ctx.audience = ToolAudience::GENERAL_SUB;
+            let session = SessionRef::generate();
+            ctx.session_id = Some(session.clone());
+            let input = json!({"path": "notes.md"});
+
+            let done = run(
+                &registry,
+                None,
+                "seen".into(),
+                VOUCHED_TOOL,
+                &input,
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            assert!(!done.is_error, "{}", done.output.as_text());
+            assert!(executed.load(Ordering::SeqCst));
+            assert_eq!(
+                guard.calls(),
+                [GuardCall {
+                    tool: VOUCHED_TOOL.to_owned(),
+                    input,
+                    model: ctx.model.spec(),
+                    audience: ToolAudience::GENERAL_SUB.name(),
+                    mode: AgentMode::Build.name(),
+                    session_id: Some(session.as_str().to_owned()),
+                    called_as: None,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn a_session_local_tool_is_guarded() {
+        smol::block_on(async {
+            let guard = denying_guard();
+            let ran = Arc::new(AtomicBool::new(false));
+            let mut ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &AgentMode::Build,
+                guarded_permissions(guard.clone(), DefaultEffect::Allow),
+            );
+            let handler_ran = Arc::clone(&ran);
+            ctx.local_tools = Arc::new(HashMap::from([(
+                LOCAL_TOOL.to_owned(),
+                crate::tools::local_tool(move |_, _| {
+                    handler_ran.store(true, Ordering::SeqCst);
+                    Box::pin(async { Ok(LOCAL_OUTPUT.to_owned()) })
+                }),
+            )]));
+
+            let done = run(
+                &ToolRegistry::new(),
+                None,
+                "local".into(),
+                LOCAL_TOOL,
+                &json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            assert_eq!(done.output.as_text(), denial_text(&guard));
+            assert!(!ran.load(Ordering::SeqCst));
+            let calls = guard.calls();
+            let [call] = calls.as_slice() else {
+                panic!("one guarded call: {calls:?}");
+            };
+            assert_eq!(call.tool, LOCAL_TOOL);
+        });
+    }
+
+    /// With no guard registered the call never waits on one.
+    #[test]
+    fn an_inactive_guard_is_never_asked() {
+        smol::block_on(async {
+            let guard = Arc::new(RecordingGuard {
+                inactive: true,
+                ..RecordingGuard::denying(GUARD_PLUGIN, GUARD_REASON)
+            });
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let ctx = crate::tools::test_support::stub_ctx_with_permissions(
+                &AgentMode::Build,
+                guarded_permissions(guard.clone(), DefaultEffect::Allow),
+            );
+
+            let done = run(
+                &registry,
+                None,
+                "unguarded".into(),
+                VOUCHED_TOOL,
+                &json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            assert!(!done.is_error, "{}", done.output.as_text());
+            assert!(executed.load(Ordering::SeqCst));
+            assert!(guard.calls().is_empty());
         });
     }
 }

@@ -7,7 +7,7 @@
 
 use caudra_automation::event::Event;
 use caudra_automation::matcher::first_match;
-use caudra_automation::meta::{Trigger, TriggerKind};
+use caudra_automation::meta::Trigger;
 use caudra_automation::request::AutomationError;
 use caudra_automation::snapshot::{FiringSummary, MAX_RECENT_FIRINGS};
 use caudra_storage::automation::AutomationRelease;
@@ -20,8 +20,6 @@ use super::store::{AutomationStore, BindingRecord, PendingFiring, QueuedDelivery
 pub const NOT_ARMED: &str = "its automation is not armed after the restart";
 pub const NO_MATCH: &str = "no trigger of its automation matches it after the restart";
 pub const EVENT_CUT: &str = "its event was too large to keep, so it cannot run again";
-pub const RUN_MOVED_ON: &str =
-    "its event was too large to keep, and its workflow run is no longer as it settled";
 pub const UNREADABLE_EVENT: &str = "its stored event no longer reads as an event";
 pub const REQUEST_CUT: &str = "its request was too large to keep, so it cannot be delivered";
 pub const UNREADABLE_REQUEST: &str = "its stored request no longer reads as a delivery";
@@ -55,26 +53,17 @@ pub(super) async fn load(store: &AutomationStore) -> Result<Restored, Automation
 }
 
 /// The event a waiting firing queues again with, given the triggers of its automation when it
-/// is armed, or why it is dropped instead. A `workflow_finished` event too large to keep comes
-/// back as `rebuilt` makes it from the firing's event key, the run and epoch it settled at.
+/// is armed, or why it is dropped instead.
 pub(super) fn requeue(
     pending: &PendingFiring,
     triggers: Option<&[Trigger]>,
-    rebuilt: impl FnOnce(&str) -> Option<Event>,
 ) -> Result<Event, &'static str> {
     let triggers = triggers.ok_or(NOT_ARMED)?;
-    let event = match (pending.event_cut, pending.firing.trigger) {
-        (false, _) => {
-            serde_json::from_value(pending.event.clone()).map_err(|_| UNREADABLE_EVENT)?
-        }
-        (true, TriggerKind::WorkflowFinished) => pending
-            .firing
-            .event_key
-            .as_deref()
-            .and_then(rebuilt)
-            .ok_or(RUN_MOVED_ON)?,
-        (true, _) => return Err(EVENT_CUT),
-    };
+    if pending.event_cut {
+        return Err(EVENT_CUT);
+    }
+    let event: Event =
+        serde_json::from_value(pending.event.clone()).map_err(|_| UNREADABLE_EVENT)?;
     first_match(triggers, &event.detail, &Topics).ok_or(NO_MATCH)?;
     Ok(event)
 }
@@ -105,9 +94,9 @@ pub(super) fn returned(delivery: &QueuedDelivery) -> Result<Pending, &'static st
 mod tests {
     use caudra_automation::event::{
         EventDetail, GoalFinishedDetail, GoalVerdict, SessionStatus, SessionView, WorkView,
-        WorkflowFinishedDetail, WorkflowStatus,
     };
     use caudra_automation::host::{ActionKind, ActionRequest, DeliveryMode, MessageRequest};
+    use caudra_automation::meta::TriggerKind;
     use caudra_automation::snapshot::{FiringStatus, OutboxItem};
     use caudra_automation::untrusted::Untrusted;
     use serde_json::{Value, json};
@@ -121,12 +110,6 @@ mod tests {
     const CONDITION: &str = "the tests pass";
     const TEXT: &str = "Continue.";
     const AT: i64 = 1_790_000_000;
-    const RUN_ID: &str = "run-1";
-    const KEY: &str = "run-1:2";
-    const WORKFLOW: &str = "review-changes";
-    const REPORT: &str = "All green.";
-    const REBUILT: &str = "All green, rebuilt.";
-    const ONLY_CUT_WORKFLOW_REBUILDS: &str = "only a cut workflow_finished event may be rebuilt";
 
     fn goal_event() -> Event {
         Event {
@@ -186,50 +169,8 @@ mod tests {
         }
     }
 
-    fn workflow_event(report: &str) -> Event {
-        Event {
-            detail: EventDetail::WorkflowFinished(WorkflowFinishedDetail {
-                run_id: RUN_ID.into(),
-                name: WORKFLOW.into(),
-                workflow: WORKFLOW.into(),
-                status: WorkflowStatus::Completed,
-                report: Some(Untrusted::text(report)),
-                result: None,
-                error: None,
-                scratch_dir: None,
-                agents: 0,
-                tokens: 0,
-            }),
-            ..goal_event()
-        }
-    }
-
-    /// A waiting `workflow_finished` firing keyed `key`, whose event is `event`.
-    fn workflow_pending(event: Value, event_cut: bool, key: Option<&str>) -> PendingFiring {
-        let mut waiting = pending(event, event_cut);
-        waiting.firing.trigger = TriggerKind::WorkflowFinished;
-        waiting.firing.event_key = key.map(str::to_owned);
-        waiting
-    }
-
     fn goal_triggers(verdicts: Vec<GoalVerdict>) -> Vec<Trigger> {
         vec![Trigger::Armed, Trigger::GoalFinished { verdicts }]
-    }
-
-    fn workflow_triggers() -> Vec<Trigger> {
-        vec![Trigger::WorkflowFinished {
-            workflows: Vec::new(),
-            statuses: vec![WorkflowStatus::Completed],
-        }]
-    }
-
-    /// Rebuilds [`workflow_event`] with [`REBUILT`] for [`KEY`] alone.
-    fn rebuilt(key: &str) -> Option<Event> {
-        (key == KEY).then(|| workflow_event(REBUILT))
-    }
-
-    fn never_rebuilt(_: &str) -> Option<Event> {
-        panic!("{ONLY_CUT_WORKFLOW_REBUILDS}");
     }
 
     #[test]
@@ -237,49 +178,9 @@ mod tests {
         let event = goal_event();
         let triggers = goal_triggers(vec![GoalVerdict::Met]);
 
-        let requeued = requeue(
-            &pending(event.to_tagged(), false),
-            Some(&triggers),
-            never_rebuilt,
-        );
+        let requeued = requeue(&pending(event.to_tagged(), false), Some(&triggers));
 
         assert_eq!(requeued, Ok(event));
-    }
-
-    #[test]
-    fn an_uncut_workflow_event_queues_again_as_it_was() {
-        let event = workflow_event(REPORT);
-
-        let requeued = requeue(
-            &workflow_pending(event.to_tagged(), false, Some(KEY)),
-            Some(&workflow_triggers()),
-            never_rebuilt,
-        );
-
-        assert_eq!(requeued, Ok(event));
-    }
-
-    #[test]
-    fn a_cut_workflow_event_is_rebuilt_from_its_key() {
-        let requeued = requeue(
-            &workflow_pending(json!(REPORT), true, Some(KEY)),
-            Some(&workflow_triggers()),
-            rebuilt,
-        );
-
-        assert_eq!(requeued, Ok(workflow_event(REBUILT)));
-    }
-
-    #[test_case(Some("run-1:3"); "its_run_moved_on")]
-    #[test_case(None; "it_has_no_key")]
-    fn a_cut_workflow_event_that_cannot_be_rebuilt_is_dropped(key: Option<&str>) {
-        let requeued = requeue(
-            &workflow_pending(json!(REPORT), true, key),
-            Some(&workflow_triggers()),
-            rebuilt,
-        );
-
-        assert_eq!(requeued, Err(RUN_MOVED_ON));
     }
 
     #[test_case(pending(goal_event().to_tagged(), false), None, NOT_ARMED; "not_armed")]
@@ -291,10 +192,7 @@ mod tests {
         triggers: Option<Vec<Trigger>>,
         reason: &str,
     ) {
-        assert_eq!(
-            requeue(&pending, triggers.as_deref(), never_rebuilt),
-            Err(reason)
-        );
+        assert_eq!(requeue(&pending, triggers.as_deref()), Err(reason));
     }
 
     #[test_case(false, Ok(TEXT); "a_stored_message_returns")]

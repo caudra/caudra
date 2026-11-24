@@ -10,7 +10,7 @@ use strum::VariantNames;
 
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, HintEntries, HintWriter, Split,
-    TitlePos, UiAction, WinCommand, WinEvent, ui_send,
+    TitlePos, UiAction, WinCommand, WinEvent, ui_roundtrip, ui_send,
 };
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::docs::{FnDoc, ParamDoc};
@@ -23,6 +23,7 @@ use win::WinHandle;
 
 const LINE_OPTION: &str = "line";
 const LINE_NOT_ONE_BASED: &str = "line is 1-based: the first line is 1";
+const EDITOR_NOT_OPENED: i32 = -1;
 
 pub(crate) struct HintStore {
     hints: BTreeMap<Arc<str>, Vec<(String, String)>>,
@@ -247,8 +248,8 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<Table> 
 /// @example
 /// caudra.ui.flash("Copied to clipboard!")
 #[lua_fn]
-fn flash(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, msg: String) -> LuaResult<()> {
-    let _ = tx.try_send(UiAction::Flash(msg));
+fn flash(lua: &Lua, #[ctx] tx: Option<flume::Sender<UiAction>>, msg: String) -> LuaResult<()> {
+    let _ = ui_send(lua, tx.as_ref(), UiAction::Flash(msg));
     Ok(())
 }
 
@@ -269,11 +270,11 @@ fn flash(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, msg: String) -> LuaResu
 /// caudra.ui.set_window_title("")
 #[lua_fn]
 fn set_window_title(
-    _lua: &Lua,
-    #[ctx] tx: flume::Sender<UiAction>,
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
     title: String,
 ) -> LuaResult<()> {
-    let _ = tx.try_send(UiAction::SetWindowTitle(title));
+    let _ = ui_send(lua, tx.as_ref(), UiAction::SetWindowTitle(title));
     Ok(())
 }
 
@@ -299,12 +300,16 @@ fn set_window_title(
 ///   caudra.ui.action("file_picker")
 /// end)
 #[lua_fn]
-fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaResult<Pair<bool>> {
+fn action(
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    name: String,
+) -> LuaResult<Pair<bool>> {
     let builtin = try_pair!(name.parse::<BuiltinAction>().map_err(|_| format!(
         "unknown action '{name}' (valid: {})",
         BuiltinAction::VARIANTS.join(", ")
     )));
-    try_pair!(ui_send(Some(&tx), UiAction::Builtin(builtin)));
+    try_pair!(ui_send(lua, tx.as_ref(), UiAction::Builtin(builtin)));
     Ok((Some(true), None))
 }
 
@@ -314,7 +319,7 @@ fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaRe
 /// To open a file without leaving Caudra, use `caudra.ui.open_workbench`.
 ///
 /// @param path string File to open.
-/// @return (integer) Editor exit code, or -1 if the action could not be dispatched.
+/// @return (integer, string|nil) Editor exit code, or -1 and an error message if the editor could not be opened.
 /// @example
 /// local code = caudra.ui.open_editor("/tmp/scratch.lua")
 /// if code == 0 then
@@ -322,21 +327,19 @@ fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaRe
 /// end
 #[lua_fn]
 async fn open_editor(
-    _lua: Lua,
-    #[ctx] tx: flume::Sender<UiAction>,
+    lua: Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
     path: String,
-) -> LuaResult<i32> {
-    let (reply_tx, reply_rx) = flume::bounded::<i32>(1);
-    if tx
-        .try_send(UiAction::OpenEditor {
-            path: PathBuf::from(path),
-            reply_tx,
-        })
-        .is_err()
-    {
-        return Ok(-1);
-    }
-    Ok(reply_rx.recv_async().await.unwrap_or(-1))
+) -> LuaResult<(i32, Option<&'static str>)> {
+    let reply = ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::OpenEditor {
+        path: PathBuf::from(path),
+        reply_tx,
+    })
+    .await;
+    Ok(match reply {
+        Ok(code) => (code, None),
+        Err(error) => (EDITOR_NOT_OPENED, Some(error)),
+    })
 }
 
 /// Opens {path} in the workbench, Caudra's built-in editor, and returns
@@ -350,8 +353,8 @@ async fn open_editor(
 /// caudra.ui.open_workbench("src/main.rs", { line = 42 })
 #[lua_fn]
 fn open_workbench(
-    _lua: &Lua,
-    #[ctx] tx: flume::Sender<UiAction>,
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
     path: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<bool>> {
@@ -363,7 +366,11 @@ fn open_workbench(
         return Ok(err_pair(LINE_NOT_ONE_BASED));
     }
     let path = PathBuf::from(path);
-    try_pair!(ui_send(Some(&tx), UiAction::OpenWorkbench { path, line }));
+    try_pair!(ui_send(
+        lua,
+        tx.as_ref(),
+        UiAction::OpenWorkbench { path, line }
+    ));
     Ok((Some(true), None))
 }
 
@@ -404,8 +411,8 @@ fn open_workbench(
 /// })
 #[lua_fn]
 fn open_win(
-    _lua: &Lua,
-    #[ctx] tx: flume::Sender<UiAction>,
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
     buf: mlua::AnyUserData,
     opts: Table,
 ) -> LuaResult<WinHandle> {
@@ -475,13 +482,17 @@ fn open_win(
     let (event_tx, event_rx) = flume::unbounded::<WinEvent>();
     let (cmd_tx, cmd_rx) = flume::unbounded::<WinCommand>();
 
-    let _ = tx.try_send(UiAction::OpenWin {
-        buf: buf_handle.buf.clone(),
-        config,
-        focus,
-        event_tx,
-        cmd_rx,
-    });
+    let _ = ui_send(
+        lua,
+        tx.as_ref(),
+        UiAction::OpenWin {
+            buf: buf_handle.buf.clone(),
+            config,
+            focus,
+            event_tx,
+            cmd_rx,
+        },
+    );
 
     Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
 }
@@ -527,14 +538,12 @@ pub(crate) fn create_ui_table(
     let t = lua.create_table()?;
     add_ui_fns(&t, lua)?;
 
-    if let Some(tx) = ui_action_tx {
-        flash__register(&t, lua, tx.clone())?;
-        set_window_title__register(&t, lua, tx.clone())?;
-        action__register(&t, lua, tx.clone())?;
-        open_editor__register(&t, lua, tx.clone())?;
-        open_workbench__register(&t, lua, tx.clone())?;
-        open_win__register(&t, lua, tx)?;
-    }
+    flash__register(&t, lua, ui_action_tx.clone())?;
+    set_window_title__register(&t, lua, ui_action_tx.clone())?;
+    action__register(&t, lua, ui_action_tx.clone())?;
+    open_editor__register(&t, lua, ui_action_tx.clone())?;
+    open_workbench__register(&t, lua, ui_action_tx.clone())?;
+    open_win__register(&t, lua, ui_action_tx)?;
 
     let p = Arc::clone(&plugin);
     t.set(
@@ -747,7 +756,7 @@ mod tests {
         let (tx, rx) = flume::unbounded();
         let lua = Lua::new();
         let ui = lua.create_table().unwrap();
-        open_workbench__register(&ui, &lua, tx).unwrap();
+        open_workbench__register(&ui, &lua, Some(tx)).unwrap();
         lua.globals().set("ui", ui).unwrap();
         let opts = line
             .map(|line| format!(", {{ {LINE_OPTION} = {line} }}"))

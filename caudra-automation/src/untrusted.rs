@@ -83,7 +83,7 @@ const AT: &str = "at";
 const KEYS: &str = "keys";
 const ITEMS: &str = "items";
 
-/// A value from outside the script: peer text, model output, goal reasons, workflow reports,
+/// A value from outside the script: peer text, model output, goal reasons,
 /// HTTP bodies and session titles. A script can test it and pass it on, but text built from it
 /// never becomes this session's instructions. In tagged JSON it is `{"$untrusted": value}`.
 #[derive(Debug, Clone, PartialEq)]

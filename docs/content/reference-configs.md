@@ -34,7 +34,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 7
+version = 8
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -61,10 +61,6 @@ version = 7
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on workflows.
-# Type: bool.
-# workflows = false
 
 # Turn on managed sandboxes.
 # Type: bool.
@@ -188,12 +184,12 @@ version = 7
 # `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are
 # named `history.search`, `history.read`, and `history.sessions`, and its
 # `host.environment` call is `execution_environment`. `memory_read`,
-# `plan_read`, `workflow_read`, and `task_control_read` cover only the calls of
-# `memory`, `plan`, `workflow`, and `task_control` that read, and leave the
-# calls that change something open. The bare tool name covers all of its calls.
-# Set to `[]` to opt out.
+# `plan_read`, and `task_control_read` cover only the calls of `memory`,
+# `plan`, and `task_control` that read, and leave the calls that change
+# something open. The bare tool name covers all of its calls. Set to `[]` to
+# opt out.
 # Type: string[].
-# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "workflow_read", "task_control_read"]
+# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "task_control_read"]
 
 # Maximum visible input lines.
 # Type: u32, at least 1.
@@ -313,7 +309,7 @@ version = 7
 # Rows for `automation`, `batch`, `browser`, `commission`,
 # `execution_environment`, `html_render`, `list_sessions`, `publish_message`,
 # `question`, `read_topic`, `request_secret`, `send_message`, `skill`,
-# `todo_write`, `tool_output`, `view_image`, `work_assignment`, `workflow`.
+# `todo_write`, `tool_output`, `view_image`, `work_assignment`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -401,9 +397,8 @@ version = 7
 # shell_foreground_limit_secs = 600
 
 # Most foreground shell commands this Caudra process runs at once, across every
-# session, subagent, and workflow. Another call waits, and its card says so,
-# until one finishes or moves to the background. Background commands do not
-# count.
+# session and subagent. Another call waits, and its card says so, until one
+# finishes or moves to the background. Background commands do not count.
 # Type: usize, at least 1.
 # shell_max_concurrent = 32
 
@@ -496,8 +491,9 @@ version = 7
 # Type: string[].
 # learning_targets = ["project", "local", "global", "memory"]
 
-# Tools to withhold from the model: built-in names, `server.tool`, or
-# `server.*` for a whole MCP server. A project list extends the global one.
+# Tools to withhold from the model: built-in names, Lua plugin tools,
+# `server.tool`, or `server.*` for a whole MCP server. A project list extends
+# the global one.
 # Type: string[].
 # disabled_tools = []
 
@@ -1101,8 +1097,8 @@ version = 7
 # Positive deadline in milliseconds for tool search and the reranking features,
 # per 16 candidates a request judges. A request holds up to 64, so a full one
 # waits up to four budgets. Memory recall keeps `timeout_ms` because it delays
-# the start of a turn. A `decide()` or `rerank()` call from a workflow or a
-# `code` snippet may ask for up to the larger of the two.
+# the start of a turn. A `decide()` or `rerank()` call from a `code` snippet
+# may ask for up to the larger of the two.
 # Type: integer.
 # rerank_timeout_ms = 10000
 
@@ -1589,11 +1585,6 @@ version = 7
 # Type: boolean.
 # plugin_dev = false
 
-# Offer the builtin caudra-workflow-dev skill for writing and running
-# workflows. Needs `experimental.workflows`.
-# Type: boolean.
-# workflow_dev = true
-
 # Offer the builtin caudra-automation-dev skill for writing automations. Needs
 # `experimental.automations`.
 # Type: boolean.
@@ -1655,7 +1646,7 @@ version = 7
 #
 # Full reference: https://caudra.ai/docs/permissions/#toml-policy
 
-version = 2
+version = 3
 
 # What a call that no rule matches does: `allow`, `deny`, or `prompt`. `allow`
 # acts as `prompt` and waits in /permissions for review, and a project cannot
@@ -1690,6 +1681,13 @@ version = 2
 # Type: string. Default: unset.
 # default = <string>
 
+# Vouches that this plugin tool changes nothing, so it runs in plan mode and
+# read-only agents. Only your global file counts, and it applies once you
+# approve it in /permissions. Ask and deny rules still apply. It has no effect
+# on Caudra's own tools.
+# Type: bool.
+# read_only = false
+
 # [mcp.github]
 # Each [mcp.SERVER] table holds the rules for the tools of one MCP server, such
 # as [mcp.github] here. Name each tool as the server does, without the
@@ -1713,6 +1711,13 @@ version = 2
 # `deny`, or `prompt`. Unset follows the top-level `default`.
 # Type: string. Default: unset.
 # default = <string>
+
+# Tools you vouch change nothing, in the same forms as `allow`, so they run in
+# plan mode and read-only agents. Only your global file counts, and only for
+# the server defined in your global mcp.toml. It applies once you approve it in
+# /permissions, and ask and deny rules still apply.
+# Type: bool | string | string[]. Default: unset.
+# read_only = <bool | string | string[]>
 ```
 
 ## mcp.toml

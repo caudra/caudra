@@ -61,6 +61,6 @@ pub use types::{
     ReasoningOption, ReasoningOptions, ReasoningSource, ReasoningTransport, RequestOptions,
     ResolvedThinking, ResponsesReasoning, Role, StandingReminderKind, SteeringKind, SteeringOrigin,
     StopReason, StreamResponse, THINKING_USAGE, TaskEventOrigin, ThinkingConfig, ToolNameAliases,
-    UsageLimit, WorkflowEventOrigin, adapt_attachments_for_model, invalid_tool_input,
-    tag_safe_literal, with_inline_images,
+    UsageLimit, adapt_attachments_for_model, invalid_tool_input, tag_safe_literal,
+    with_inline_images,
 };

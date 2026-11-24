@@ -18,7 +18,7 @@ use caudra_storage::{
     shell_history::{
         MAX_SHELL_COMMAND_BYTES, MAX_SHELL_EXECUTIONS, MAX_SHELL_OUTPUT_BYTES,
         MAX_SHELL_REASON_BYTES, MAX_SHELL_SUMMARY_BYTES, MAX_SHELL_WORKDIR_BYTES,
-        ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState, ShellWorkflowOwner,
+        ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState,
     },
 };
 use caudra_terminal_host::status::PaneShell;
@@ -646,11 +646,6 @@ impl JobScope {
             owner: ShellExecutionOwner {
                 job: self.owner().clone(),
                 task_id: self.task_id().map(str::to_owned),
-                workflow: ctx.event_tx.workflow().map(|workflow| ShellWorkflowOwner {
-                    run_id: workflow.run_id.clone(),
-                    epoch: workflow.epoch,
-                    call_key: workflow.call_key,
-                }),
             },
             call_id: call_id.to_owned(),
             command: command.to_owned(),
@@ -937,7 +932,7 @@ mod tests {
         background::{BackgroundTasks, tests::hold_writer},
         cancel::CancelToken,
         tools::{Deadline, ToolContext, test_support::stub_ctx},
-        types::{ShellOutput, WorkflowProvenance},
+        types::ShellOutput,
     };
 
     const CALL: &str = "tracked-shell-call";
@@ -950,9 +945,6 @@ mod tests {
     const RUNNING_ID: &str = "left-running";
     const FINISHED_ID: &str = "finished-earlier";
     const TASK: &str = "tracked-shell-owner";
-    const RUN: &str = "tracked-shell-workflow";
-    const EPOCH: u64 = 3;
-    const CALL_KEY: u64 = 7;
     const TIMEOUT: Duration = Duration::from_secs(120);
     const JOB: &str = "background-shell-job";
     const JOB_CALL: &str = "background-shell-call";
@@ -1285,27 +1277,13 @@ mod tests {
         });
     }
 
-    #[test_case(None, None; "main")]
-    #[test_case(Some(TASK), None; "child")]
-    #[test_case(Some(TASK), Some(RUN); "workflow")]
-    fn a_shell_records_the_agent_that_owns_it(task: Option<&str>, run: Option<&str>) {
+    #[test_case(None; "main")]
+    #[test_case(Some(TASK); "child")]
+    fn a_shell_records_the_agent_that_owns_it(task: Option<&str>) {
         smol::block_on(async {
             let mut fixture = Fixture::new().await;
             if let Some(task) = task {
                 fixture.ctx.jobs = Some(fixture.tasks.child_scope(INVOCATION).for_task(task));
-            }
-            if let Some(run) = run {
-                fixture.ctx.event_tx =
-                    fixture
-                        .ctx
-                        .event_tx
-                        .clone()
-                        .with_workflow(WorkflowProvenance {
-                            run_id: run.into(),
-                            epoch: EPOCH,
-                            call_key: CALL_KEY,
-                            phase: None,
-                        });
             }
             let execution = fixture.track().await.unwrap();
             let owner = fixture.shells().snapshot().executions[0]
@@ -1319,12 +1297,6 @@ mod tests {
                 })
             );
             assert_eq!(owner.task_id.as_deref(), task);
-            assert_eq!(
-                owner
-                    .workflow
-                    .map(|workflow| (workflow.run_id, workflow.epoch, workflow.call_key)),
-                run.map(|run| (run.to_owned(), EPOCH, CALL_KEY))
-            );
             execution.finish(&done(shell_output(OUTPUT.into(), false), false));
             fixture.tasks.shutdown().await.unwrap();
         });

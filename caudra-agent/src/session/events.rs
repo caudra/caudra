@@ -597,8 +597,7 @@ impl SessionEvents {
         let main = envelope.run_id >= snapshot.first_run_id
             && envelope.run_id < LEARNING_EVENT_RUN_ID
             && envelope.subagent.is_none()
-            && envelope.task.is_none()
-            && envelope.workflow.is_none();
+            && envelope.task.is_none();
         if main {
             snapshot.run_id = snapshot.run_id.max(envelope.run_id);
             if let AgentEvent::CompactionDone { rewrite_generation } = &envelope.event {
@@ -631,7 +630,6 @@ impl SessionEvents {
             event: AgentEvent::CommissionSpan(Box::new(span)),
             subagent: None,
             run_id,
-            workflow: None,
             task: None,
         };
         if self.publish(marker).is_err() {
@@ -923,7 +921,6 @@ mod tests {
             event: AgentEvent::TextDelta { text: TEXT.into() },
             subagent: None,
             run_id,
-            workflow: None,
             task: None,
         }
     }

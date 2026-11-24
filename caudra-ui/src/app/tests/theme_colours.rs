@@ -495,18 +495,6 @@ const SURFACES: &[Surface] = &[
         shown: |app| app.peer_manager.is_open(),
     },
     Surface {
-        name: "workflow_inspector",
-        open: |app, _| {
-            let _ = app.workflow_inspector.open(Vec::new(), None);
-        },
-        shown: |app| app.workflow_inspector.is_open(),
-    },
-    Surface {
-        name: "workflow_catalog_picker",
-        open: |app, _| app.workflow_catalog_picker.open(),
-        shown: |app| app.workflow_catalog_picker.is_open(),
-    },
-    Surface {
         name: "automation_inspector",
         open: |app, _| {
             let _ = app

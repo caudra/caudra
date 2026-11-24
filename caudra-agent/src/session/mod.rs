@@ -6,6 +6,7 @@ mod compaction;
 pub mod control;
 pub mod events;
 pub mod goal;
+pub mod hooks;
 pub mod peer_steward;
 pub mod persist;
 pub mod query;
@@ -42,9 +43,9 @@ pub use snapshot::{
 };
 pub use turn::{
     BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
-    ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
+    SlotContext, ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
 };
 pub use work::{
     ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,
-    SessionAutomations, SessionRuntimes, SessionSave, WeakRuntimes, WorkStart, WorkflowStart,
+    SessionAutomations, SessionRuntimes, SessionSave, WeakRuntimes, WorkStart,
 };

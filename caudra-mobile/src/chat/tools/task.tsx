@@ -2,10 +2,9 @@ import { router } from "expo-router"
 import { useContext, useState } from "react"
 import { Text, View } from "react-native"
 
-import { WORKFLOW_FEATURE } from "@/acp/controls"
 import { formatElapsed } from "@/chat/clock"
 import { CHILD_DETAILS, OPEN_CONVERSATION } from "@/chat/children/words"
-import { AGENTS, NO_COMMISSIONS, NO_TASKS, phaseLine, taskIds, taskOutput, workflowUsage } from "@/chat/tools/bodies"
+import { NO_COMMISSIONS, NO_TASKS, taskIds, taskOutput } from "@/chat/tools/bodies"
 import type { OutputOf } from "@/chat/tools/output"
 import { ServicesContext } from "@/chat/transcript"
 import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
@@ -105,44 +104,6 @@ function TaskCardView({ task }: { task: TaskCard }) {
 export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
   if (value.length === 0) return <Text className={BODY}>{NO_TASKS}</Text>
   return <Entries entries={value}>{(task) => <TaskCardView key={task.invocation_id} task={task} />}</Entries>
-}
-
-/** A workflow run: its state, what it spent, its phases with those it reached marked, its log, and its result. */
-export function WorkflowBody({ value }: BodyProps<OutputOf<"WorkflowRun">>) {
-  const open = useContext(OpenSheet)
-  const { features } = useRowSession()
-  return (
-    <View className="gap-1">
-      <View className="flex-row justify-between gap-2">
-        <Text selectable className="min-w-0 flex-1 text-sm font-medium text-foreground">{value.display_name}</Text>
-        <Text testID="workflow-status" className={value.status === "failed" ? "text-xs text-destructive" : MUTED}>{value.status}</Text>
-      </View>
-      <Text className={BODY}>{workflowUsage(value)}</Text>
-      <View className="flex-row flex-wrap gap-2">
-        {value.phases.map((phase) => (
-          <Text key={phase} className={phase === value.phase ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>
-            {phaseLine(value, phase)}
-          </Text>
-        ))}
-      </View>
-      {value.pause_message ? <Text className={BODY}>{value.pause_message}</Text> : null}
-      {value.error ? <Text selectable className="text-sm text-destructive">{value.error}</Text> : null}
-      <Entries entries={value.logs}>
-        {(log, index) => (
-          <Text key={index} selectable className={BODY}>
-            {log.message}
-          </Text>
-        )}
-      </Entries>
-      {value.result_preview ? <Markdown text={value.result_preview} /> : null}
-      {value.roster.length > 0 && (
-        <Details id={AGENTS} title={AGENTS}>
-          <JsonBlock value={value.roster} />
-        </Details>
-      )}
-      {features.includes(WORKFLOW_FEATURE) && <BodyButton label={OPEN_IN_TASKS} onPress={() => open({ kind: "background" })} />}
-    </View>
-  )
 }
 
 /** Commission `id` as a chat shows it: who works on it and where, its state,

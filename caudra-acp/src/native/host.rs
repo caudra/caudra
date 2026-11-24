@@ -29,7 +29,6 @@ use caudra_agent::session::transition::TransitionHold;
 use caudra_agent::task_guidance::{GuidanceRefusal, TaskGuidance};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
-use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentInput, AgentMode, InputDraft, McpCommand, PromptAdmission, QueueChangeRefusal,
     QueueDelivery, SettingsChange,
@@ -41,7 +40,6 @@ use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::SessionId;
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use smol::future;
 use smol::lock::RwLock;
@@ -67,12 +65,7 @@ pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
-/// Why a controller may not stop the host's workflow runtime: only the host does.
-pub const HOST_SHUTS_WORKFLOWS: &str = "Only the host shuts its workflow runtime down";
 /// What runs code on the host, before what it names, each held to the link's policy.
-pub const START_WORKFLOW: &str = "Starting workflow";
-pub const RESUME_WORKFLOW: &str = "Resuming workflow run";
-pub const TRUST_WORKFLOW: &str = "Trusting workflow";
 pub const ARM_AUTOMATION: &str = "Arming automation";
 pub const TRUST_AUTOMATION: &str = "Trusting automation";
 /// Autopilot answers the session's prompts and continues its runs unasked.
@@ -151,8 +144,6 @@ pub trait ChunkSource: Send + Sync {
     fn read(&self, read: &WireRead) -> Option<WireChunk>;
     /// The session's task runtime as it stands.
     fn tasks(&self) -> Option<BackgroundTasks>;
-    /// The session's workflow runtime as it stands.
-    fn workflow(&self) -> Option<WorkflowHandle>;
     /// Holds `json` for the link to read a chunk at a time.
     fn hold(&self, json: String) -> WireValueRef;
     /// The transcript an interrupted task saved before the session's reopening.
@@ -1320,22 +1311,6 @@ impl HostRpc {
                     Ok(WireOutcome::Done)
                 })
             }
-            WireOperation::Workflow { request } => {
-                if matches!(request, WorkflowRequest::Shutdown) {
-                    return Err(WireControlError::Refused {
-                        message: HOST_SHUTS_WORKFLOWS.into(),
-                    });
-                }
-                self.admit_code(workflow_code(&request))?;
-                let controlling = self.answer(|reply| SessionRequest::Workflow { request, reply });
-                Box::pin(async move {
-                    let result = match controlling.await {
-                        Err(ControlError::Workflow(refused)) => Err(refused),
-                        answered => Ok(answered?),
-                    };
-                    Ok(WireOutcome::Workflow { result })
-                })
-            }
             WireOperation::SetPrivate { private } => {
                 self.admit_code(Some(CHANGE_PRIVACY.to_owned()))?;
                 let setting = self.intents.set_private(private);
@@ -1352,19 +1327,13 @@ impl HostRpc {
                     flag,
                 )
             }
-            WireOperation::HoldTransition {
-                hold: false,
-                workflow: _,
-            } => {
+            WireOperation::HoldTransition { hold: false } => {
                 self.release_transition();
                 Box::pin(future::ready(Ok(WireOutcome::Done)))
             }
-            WireOperation::HoldTransition {
-                hold: true,
-                workflow,
-            } => {
+            WireOperation::HoldTransition { hold: true } => {
                 self.admit_code(Some(HOLD_TRANSITION.to_owned()))?;
-                self.hold_transition(workflow)
+                self.hold_transition()
             }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
@@ -1381,15 +1350,14 @@ impl HostRpc {
         })
     }
 
-    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
-    /// answered once they are. A release asked meanwhile lets the hold go as it lands.
-    fn hold_transition(&self, workflow: bool) -> Pending {
+    /// Holds the session's background tasks still, answered once they are. A release asked
+    /// meanwhile lets the hold go as it lands.
+    fn hold_transition(&self) -> Pending {
         let releases = locked(&self.transition).releases;
         let background = self.chunks.tasks();
-        let workflow = workflow.then(|| self.chunks.workflow()).flatten();
         let holds = Arc::clone(&self.transition);
         Box::pin(async move {
-            let hold = TransitionHold::hold(background.as_ref(), workflow.as_ref())
+            let hold = TransitionHold::hold(background.as_ref())
                 .await
                 .map_err(|message| WireControlError::Failed { message })?;
             let mut holds = locked(&holds);
@@ -1596,16 +1564,6 @@ impl HostRpc {
     }
 }
 
-/// What `request` is called when it runs code on the host: a start, a resume or a trust.
-fn workflow_code(request: &WorkflowRequest) -> Option<String> {
-    match request {
-        WorkflowRequest::Start(launch) => Some(format!("{START_WORKFLOW} {}", launch.name)),
-        WorkflowRequest::Resume { run_id, .. } => Some(format!("{RESUME_WORKFLOW} {run_id}")),
-        WorkflowRequest::Trust { name, .. } => Some(format!("{TRUST_WORKFLOW} {name}")),
-        _ => None,
-    }
-}
-
 /// What `request` is called when it runs code on the host: an arming, new args arming again,
 /// or a trust.
 fn automation_code(request: &AutomationRequest) -> Option<String> {
@@ -1791,7 +1749,6 @@ mod tests {
     use caudra_agent::session::query::{BoundPrefix, QueryAnswer, Revisioned};
     use caudra_automation::request::{AutomationError, AutomationResponse};
     use caudra_automation::snapshot::ArmOrigin;
-    use caudra_workflow::{LaunchRequest, WorkflowError, WorkflowResponse};
 
     use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
@@ -2040,10 +1997,7 @@ mod tests {
                 worktree: Some(PathBuf::from(WORKTREE)),
             }),
             Kind::SetPrivate => Row::Served(Op::SetPrivate { private: true }),
-            Kind::HoldTransition => Row::Served(Op::HoldTransition {
-                hold: true,
-                workflow: true,
-            }),
+            Kind::HoldTransition => Row::Served(Op::HoldTransition { hold: true }),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
             }
@@ -2275,10 +2229,6 @@ mod tests {
 
         fn tasks(&self) -> Option<BackgroundTasks> {
             self.0.clone()
-        }
-
-        fn workflow(&self) -> Option<WorkflowHandle> {
-            None
         }
 
         fn hold(&self, json: String) -> WireValueRef {
@@ -3375,37 +3325,6 @@ mod tests {
         });
     }
 
-    #[test_case(Ok(WorkflowResponse::Acked(true)) ; "an_answer")]
-    #[test_case(Err(WorkflowError::UnknownRun { run_id: NAME.into() }) ; "a_typed_refusal")]
-    fn a_workflow_request_answers_as_the_runtime_answered(
-        answered: Result<WorkflowResponse, WorkflowError>,
-    ) {
-        let asked = WorkflowRequest::AckCompletion {
-            run_id: NAME.into(),
-            revision: QUERY_REVISION,
-        };
-        smol::block_on(async {
-            let host = Host::new();
-
-            let result = requested(
-                &host,
-                WireOperation::Workflow {
-                    request: asked.clone(),
-                },
-                |request| {
-                    let SessionRequest::Workflow { request, reply } = request else {
-                        panic!("{OTHER_REQUEST}");
-                    };
-                    assert_eq!(request, asked);
-                    reply.send(answered.clone().map_err(ControlError::Workflow));
-                },
-            )
-            .await;
-
-            assert_eq!(result, Ok(WireOutcome::Workflow { result: answered }));
-        });
-    }
-
     #[test_case(Ok(AutomationResponse::State { revision: QUERY_REVISION }) ; "an_answer")]
     #[test_case(Err(AutomationError::UnknownAutomation { name: NAME.into() }) ; "a_typed_refusal")]
     fn an_automation_request_answers_as_the_runtime_answered(
@@ -3435,10 +3354,6 @@ mod tests {
 
             assert_eq!(result, Ok(WireOutcome::Automation { result: answered }));
         });
-    }
-
-    fn workflow(request: WorkflowRequest) -> WireOperation {
-        WireOperation::Workflow { request }
     }
 
     fn automation(request: AutomationRequest) -> WireOperation {
@@ -3804,10 +3719,7 @@ mod tests {
     }
 
     fn holding_transition(hold: bool) -> WireOperation {
-        WireOperation::HoldTransition {
-            hold,
-            workflow: true,
-        }
+        WireOperation::HoldTransition { hold }
     }
 
     /// A link holds the session's background tasks still for its tab's workspace transition
@@ -3890,9 +3802,6 @@ mod tests {
 
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a
     /// capped link hears the request named.
-    #[test_case(workflow(WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: Value::Null, agent_budget: None })), named(START_WORKFLOW) ; "workflow_start")]
-    #[test_case(workflow(WorkflowRequest::Resume { run_id: NAME.into(), agent_budget: None }), named(RESUME_WORKFLOW) ; "workflow_resume")]
-    #[test_case(workflow(WorkflowRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_WORKFLOW) ; "workflow_trust")]
     #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
     #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), named(ARM_AUTOMATION) ; "automation_args_arm_again")]
     #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_AUTOMATION) ; "automation_trust")]
@@ -3908,8 +3817,7 @@ mod tests {
             requested(&Host::new(), operation, |request| {
                 reached = matches!(
                     request,
-                    SessionRequest::Workflow { .. }
-                        | SessionRequest::Automation { .. }
+                    SessionRequest::Automation { .. }
                         | SessionRequest::Command(SessionCommand::Autopilot { .. })
                 );
             })
@@ -4178,20 +4086,6 @@ mod tests {
             assert_eq!(capped_reached, (!files_rule).then(|| expected.clone()));
             assert_eq!(uncapped, answered);
             assert_eq!(uncapped_reached, Some(expected));
-        });
-    }
-
-    #[test]
-    fn no_controller_shuts_the_hosts_workflow_runtime_down() {
-        smol::block_on(async {
-            let result = refused(&Host::new(), workflow(WorkflowRequest::Shutdown)).await;
-
-            assert_eq!(
-                result,
-                Err(WireControlError::Refused {
-                    message: HOST_SHUTS_WORKFLOWS.into(),
-                })
-            );
         });
     }
 

@@ -96,7 +96,7 @@ The list aims to stay within about 2,000 tokens. Every server keeps its header a
 
 Caudra sends the list again only when its text changes, such as when a server connects or its tools change, and after compaction. When no server is enabled any more, a short reminder tells the model to disregard the list.
 
-Each agent gets its own list. Tools that `agent.disabled_tools` or a profile turns off are left out. A [read-only agent](/docs/permissions/#read-only-agents) sees only the read-only tools of [recognised servers](#recognised-servers). In plan mode the main agent keeps its whole list, and a call that plan mode does not allow is refused when it runs.
+Each agent gets its own list. Tools that `agent.disabled_tools` or a profile turns off are left out. A [read-only agent](/docs/permissions/#read-only-agents) sees only the read-only tools of [recognised servers](#recognised-servers) and the tools you [vouch for](/docs/permissions/#vouching-for-plugin-and-mcp-tools). In plan mode the main agent keeps its whole list, and a call that plan mode does not allow is refused when it runs.
 
 A [system prompt profile](/docs/system-prompts/#choose-tool-availability) can make an MCP tool `disabled`, which leaves it out of the list and refuses its calls.
 
@@ -239,6 +239,8 @@ A server can describe how its tools should be used. Caudra puts each server's in
 Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/#mcp-tool-calls).
 
 Any server could report one of these names. A server that does gains only its read-only tools in plan mode, and they still go through your rules.
+
+For a server Caudra does not recognise, you can [vouch for its tools](/docs/permissions/#vouching-for-plugin-and-mcp-tools) in your global `permissions.toml` so they work in plan mode and in read-only agents.
 
 ### Executor
 

@@ -161,7 +161,7 @@ mod tests {
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience,
-                workflows_available: false,
+                permissions: None,
             },
             examples,
         )

@@ -164,7 +164,6 @@
   define("send", (to, text, options) => action("send", [to, text, options ?? null]));
   define("publish", (topic, text) => action("publish", [topic, text]));
   define("broadcast", (text) => action("broadcast", [text]));
-  define("start_workflow", (name, args, options) => action("start_workflow", [name, args ?? null, options ?? null]));
   define("pause_automations", (reason) => action("pause_automations", [reason]));
   const shown = (part) =>
     part !== null && typeof part === "object" && !(part instanceof Untrusted) ? stringify(part) : String(part);

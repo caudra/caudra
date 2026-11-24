@@ -285,10 +285,7 @@ impl WorkcellRuntime {
             workspace_session.binding(),
         ));
         let remote_project_context = smol::block_on(
-            caudra_agent::remote_project_context::load_remote_project_context(
-                &workspace_session,
-                features,
-            ),
+            caudra_agent::remote_project_context::load_remote_project_context(&workspace_session),
         )
         .map_err(WorkcellRuntimeError::ProjectContext)?;
         // A host that will not make a scratch directory costs the model a path,
@@ -849,24 +846,6 @@ mod tests {
             !matches!(error, WorkcellRuntimeError::Feature(_)),
             "{error}"
         );
-    }
-
-    #[test]
-    fn embedded_runtime_registers_workflow_only_when_it_is_on() {
-        let root = tempfile::tempdir().unwrap();
-        for (features, registered) in [
-            (FeatureFlags::NONE, false),
-            (FeatureFlags::NONE.with(Feature::Workflows), true),
-        ] {
-            let registry = ToolRegistry::new();
-            WorkcellRuntime::embedded(root.path(), &registry, features).unwrap();
-            assert_eq!(
-                registry
-                    .get(caudra_agent::tools::WORKFLOW_TOOL_NAME)
-                    .is_some(),
-                registered
-            );
-        }
     }
 
     #[test]

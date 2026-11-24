@@ -12,7 +12,6 @@ use caudra_agent::background::{TRANSCRIPT_DROPPED_FIELD, TranscriptSave};
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
-use caudra_agent::types::WorkflowRunCard;
 use caudra_agent::{History, TaskCard};
 use caudra_providers::{ContentBlock, Message};
 use caudra_storage::id::{GenerationId, SessionId as CaudraSessionId};
@@ -104,12 +103,10 @@ struct SessionTasks {
 }
 
 /// A session's tasks, running and recently settled, each naming the task
-/// that started it in `owner`, and its workflow runs with their phases and
-/// budgets.
+/// that started it in `owner`.
 #[derive(Serialize)]
 struct TaskList {
     tasks: Vec<TaskCard>,
-    workflows: Vec<WorkflowRunCard>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -366,15 +363,7 @@ impl Server {
                 .background()
                 .map(|background| background.list())
                 .unwrap_or_default();
-            let workflows = owner.workflow().map_or_else(Vec::new, |workflow| {
-                workflow
-                    .state()
-                    .runs
-                    .iter()
-                    .map(WorkflowRunCard::from)
-                    .collect()
-            });
-            ext_response(&TaskList { tasks, workflows })
+            ext_response(&TaskList { tasks })
         });
         self.respond(caller, result);
     }
@@ -689,8 +678,6 @@ mod tests {
     const LABEL: &str = "Fix the flaky test";
     const CALL: &str = "call-7";
     const REPLY: &str = "Done.";
-    const RUN_ID: &str = "run-1";
-    const PHASE: &str = "Review";
     const RUNNING: &str = "running";
     const QUEUED: &str = "queued";
     const CONTINUED_CALL: &str = "continued-call";
@@ -1261,7 +1248,7 @@ mod tests {
             .handle_message(request(TASK_LIST, json!({"sessionId": sid})));
 
         let listed = test.next_message();
-        assert_eq!(listed["result"], json!({"tasks": [], "workflows": []}));
+        assert_eq!(listed["result"], json!({"tasks": []}));
     }
 
     fn assistant(text: &str) -> Message {
@@ -1500,25 +1487,6 @@ mod tests {
         }
     }
 
-    fn workflow_card() -> WorkflowRunCard {
-        serde_json::from_value(json!({
-            "run_id": RUN_ID,
-            "display_name": "Review the release",
-            "workflow_name": "release-review",
-            "status": "active",
-            "phase": PHASE,
-            "phases": ["Plan", PHASE],
-            "phase_history": [{"title": "Plan", "started_at": 1_700_000_000}, {"title": PHASE, "started_at": 1_700_000_030}],
-            "agent_budget": 8,
-            "usage": {"agents_admitted": 3, "tokens_used": 120_000},
-            "roster": [],
-            "logs": [{"at": 1_700_000_031, "message": "Reviewing 3 changes"}],
-            "created_at": 1_700_000_000,
-            "updated_at": 1_700_000_031,
-        }))
-        .unwrap()
-    }
-
     /// What the web client parses for each task method: what it sends and
     /// what it is answered.
     #[test]
@@ -1551,7 +1519,6 @@ mod tests {
             "task-list-result",
             &json!(TaskList {
                 tasks: vec![agent_card()],
-                workflows: vec![workflow_card()],
             }),
         );
         web_fixture(

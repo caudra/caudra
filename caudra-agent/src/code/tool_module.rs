@@ -1,23 +1,19 @@
-//! Modules backed by a registered tool: `image`, `render`, `host`, `workflow`, `automation` and
-//! `browser`. A member call becomes that tool's input, and the gateway runs it through tool
-//! dispatch, so the tool keeps its own permission rules, mode checks, change records, ledger name
-//! and card.
+//! Modules backed by a registered tool: `image`, `render`, `host`, `automation` and `browser`.
+//! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
+//! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
 use serde_json::{Map, Value, json};
 
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
-use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, WORKFLOW_MODULE,
-};
+use super::names::{AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE};
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, Param, Type};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, browser, html_render, workflow};
+use crate::tools::native::{automation, browser, html_render};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
-    WORKFLOW_TOOL_NAME,
 };
 use crate::types::ToolOutput;
 
@@ -31,8 +27,6 @@ const ASPECT_RATIO_PARAM: &str = "aspect_ratio";
 const SEED_PARAM: &str = "seed";
 const NAME_PARAM: &str = "name";
 const ARGS_PARAM: &str = "args";
-const AGENT_BUDGET_PARAM: &str = "agent_budget";
-const RUN_ID_PARAM: &str = "run_id";
 const LIMIT_PARAM: &str = "limit";
 const FIRE_ID_PARAM: &str = "fire_id";
 const HTML_PARAM: &str = "html";
@@ -58,25 +52,12 @@ const NAME: Param = Param::required(
     Type::Str,
     "The script's name, as `list` reports it.",
 );
-const RUN_ID: Param = Param::required(RUN_ID_PARAM, Type::Str, "The run's `run_id`.");
 const URL: Param = Param::required(URL_PARAM, Type::Str, "The address to load.");
 const TAB: Param = Param::optional(
     TAB_PARAM,
     Type::Str,
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
-);
-const WORKFLOW_ARGS: Param = Param::optional(
-    ARGS_PARAM,
-    Type::Dict,
-    Fallback::Null,
-    "What the script reads as `args`. `objective` or `query` becomes the run's objective.",
-);
-const AGENT_BUDGET: Param = Param::optional(
-    AGENT_BUDGET_PARAM,
-    Type::Int,
-    Fallback::Null,
-    "The most agents the run may launch.",
 );
 const AUTOMATION_ARGS: Param = Param::optional(
     ARGS_PARAM,
@@ -90,7 +71,6 @@ const MODEL_FIELD: &str = "model";
 const COST_FIELD: &str = "cost";
 const IMAGE_UNAVAILABLE: &str = "image is unavailable: no image backend is signed in (see the Images page of `/model`), or the profile or `disabled_tools` turns off the `images` tool group";
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
-const WORKFLOW_DISABLED: &str = "workflow is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 const AUTOMATION_DISABLED: &str = "automation is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 pub(crate) const READ_ONLY_UNAVAILABLE: &str =
     "is unavailable in read-only mode, because each of its calls changes something";
@@ -222,22 +202,6 @@ static HOST: ToolBacking = ToolBacking {
         member: "environment",
         action: None,
     }],
-};
-
-static WORKFLOW: ToolBacking = ToolBacking {
-    doc: &WORKFLOW_DOC,
-    tool: WORKFLOW_TOOL_NAME,
-    methods: &[
-        action("list"),
-        action("validate"),
-        action("start"),
-        action("status"),
-        action("inspect"),
-        action("history"),
-        action("pause"),
-        action("resume"),
-        action("stop"),
-    ],
 };
 
 static AUTOMATION: ToolBacking = ToolBacking {
@@ -515,99 +479,6 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
     }],
 };
 
-pub static WORKFLOW_DOC: ModuleDoc = ModuleDoc {
-    cues: &["orchestrate"],
-    namespace: WORKFLOW_MODULE,
-    summary: "`workflow`: list or start a scripted multi-agent workflow, inspect its status, or pause and resume a run. Use `workflow.list`, `.start` or `.status`.",
-    page: "workflow: durable, multi-agent workflows: TypeScript or JavaScript scripts that launch subagents in phases, keep a journal, and can be paused and resumed. Load the `caudra-workflow-dev` skill before writing or debugging one. A run outlives the call that started it, so every call answers at once. Read progress back with `workflow.status`. A run's completion is reported to you later, so start it and carry on rather than wait: a snippet cannot sleep.\n\
-Answers are the runtime's own records as objects (`status` is `active`, `paused`, `budget_limited`, `interrupted`, `completed`, `cancelled` or `failed`).\n\
-Example: `const run = await workflow.start(\"review\", { args: { objective: \"review the open PR\" } })`, then later `await workflow.status({ run_id: run.run_id })`.",
-    members: &[
-        MemberDoc {
-            name: "list",
-            params: &[],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Returns `{ entries, invalid, project_dir, user_dir }`: every workflow this session can launch, with its source, trust state and description, invalid scripts with their error, and the directories scripts go in. `project_dir` is missing without a project root.",
-        },
-        MemberDoc {
-            name: "validate",
-            params: &[NAME],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Reads the header of `name`, type-checks it, and smoke-runs it against a canned host without launching agents. Returns `{ name, ok, report }`, and a type error in `report` gives its line and column.",
-        },
-        MemberDoc {
-            name: "start",
-            params: &[NAME, WORKFLOW_ARGS, AGENT_BUDGET],
-            returns: Type::Dict,
-            replay_safe: false,
-            read_first: true,
-            page: "Launches `name` and returns the run's snapshot at once, `run_id` included. The run continues in the background. The script reads `args` as `args`, and `objective` or `query` becomes the run's objective. `agent_budget` caps the agents it may launch. Only trusted definitions start: built-in and user scripts are trusted, and a project script must be approved in `/workflows` first. A script that fails the type check does not start.",
-        },
-        MemberDoc {
-            name: "status",
-            params: &[Param::optional(
-                RUN_ID_PARAM,
-                Type::Str,
-                Fallback::Null,
-                "The run to show, or every run of this session when left out.",
-            )],
-            returns: Type::Any,
-            replay_safe: true,
-            read_first: false,
-            page: "One run's snapshot as an object, or an array of every run of this session when `run_id` is omitted: current phase, phases so far, agent roster, usage, and once it ended its `result` or `error`.",
-        },
-        MemberDoc {
-            name: "inspect",
-            params: &[RUN_ID],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "One run in full, from any session: its snapshot, every journaled host call with timings and a bounded result or error, and its timeline of phases and log lines.",
-        },
-        MemberDoc {
-            name: "history",
-            params: &[Param::optional(
-                LIMIT_PARAM,
-                Type::Int,
-                Fallback::Null,
-                "Runs to list.",
-            )],
-            returns: Type::List(&Type::Dict),
-            replay_safe: true,
-            read_first: false,
-            page: "Recent runs of earlier sessions, newest first, each with the title of the session that ran it. View only: a run resumes only in the session that started it.",
-        },
-        MemberDoc {
-            name: "pause",
-            params: &[RUN_ID],
-            returns: Type::Any,
-            replay_safe: false,
-            read_first: false,
-            page: "Ends the current attempt of an active run and keeps it resumable.",
-        },
-        MemberDoc {
-            name: "resume",
-            params: &[RUN_ID, AGENT_BUDGET],
-            returns: Type::Any,
-            replay_safe: false,
-            read_first: false,
-            page: "Continues a paused, failed, cancelled or budget-limited run from its journal. A budget-limited run needs a higher `agent_budget`.",
-        },
-        MemberDoc {
-            name: "stop",
-            params: &[RUN_ID],
-            returns: Type::Any,
-            replay_safe: false,
-            read_first: false,
-            page: "Ends an active run for good.",
-        },
-    ],
-};
-
 pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
     cues: &[
         "automate",
@@ -715,13 +586,6 @@ impl ToolModule {
 
     pub fn host(ctx: &ToolContext) -> Self {
         Self::of(ctx, &HOST, HOST_UNAVAILABLE, true)
-    }
-
-    pub fn workflow(ctx: &ToolContext) -> Self {
-        match ctx.workflow.is_some() {
-            true => Self::of(ctx, &WORKFLOW, WORKFLOW_DISABLED, true),
-            false => Self::of(ctx, &WORKFLOW, workflow::UNAVAILABLE, false),
-        }
     }
 
     pub fn automation(ctx: &ToolContext) -> Self {
@@ -892,7 +756,6 @@ mod tests {
     #[test_case(&IMAGE ; "image")]
     #[test_case(&RENDER ; "render")]
     #[test_case(&HOST ; "host")]
-    #[test_case(&WORKFLOW ; "workflow")]
     #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]
     fn every_documented_member_is_a_tool_call(backing: &ToolBacking) {
@@ -905,28 +768,31 @@ mod tests {
     #[test]
     fn a_call_becomes_the_tools_input_with_its_action() {
         let module = ToolModule {
-            backing: &WORKFLOW,
+            backing: &AUTOMATION,
             unavailable: None,
         };
         let call = ScriptCall {
-            namespace: Some(WORKFLOW_MODULE.to_owned()),
-            name: "start".to_owned(),
+            namespace: Some(AUTOMATION_MODULE.to_owned()),
+            name: "arm".to_owned(),
             args: vec![json!("review")],
-            kwargs: [("agent_budget".to_owned(), json!(3))]
+            kwargs: [("args".to_owned(), json!({"count": 3}))]
                 .into_iter()
                 .collect(),
         };
         let ctx = stub_ctx(&AgentMode::Build);
         let Prepared::Tool(plan) = module.prepare(&ctx, call) else {
-            panic!("a workflow call runs the workflow tool");
+            panic!("an automation call runs the automation tool");
         };
-        assert_eq!(plan.tool, WORKFLOW_TOOL_NAME);
+        assert_eq!(plan.tool, AUTOMATION_TOOL_NAME);
         assert_eq!(
             plan.input,
-            json!({"action": "start", "name": "review", "agent_budget": 3})
+            json!({"action": "arm", "name": "review", "args": {"count": 3}})
         );
-        assert_eq!(plan.row.called_as, "workflow.start");
-        assert_eq!(plan.row.input, json!({"name": "review", "agent_budget": 3}));
+        assert_eq!(plan.row.called_as, "automation.arm");
+        assert_eq!(
+            plan.row.input,
+            json!({"name": "review", "args": {"count": 3}})
+        );
     }
 
     #[test]

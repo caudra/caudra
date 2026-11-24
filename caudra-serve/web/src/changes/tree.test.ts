@@ -20,7 +20,6 @@ test.each([
   ["shell", "shell command", "shell commands"],
   ["task", "subagent", "subagents"],
   ["code", "code snippet", "code snippets"],
-  ["workflow", "workflow call", "workflow calls"],
   ["memory", "memory operation", "memory operations"],
   ["plan", "plan operation", "plan operations"],
   ["batch", "batch", "batches"],

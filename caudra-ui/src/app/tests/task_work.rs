@@ -43,7 +43,6 @@ fn subagent_msg_with_prompt(
         event,
         subagent: Some(info),
         run_id: 1,
-        workflow: None,
     }))
 }
 
@@ -302,50 +301,6 @@ fn task_admission_creates_navigable_chat_before_first_child_event(predicted: boo
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].name, RESEARCH_NAME);
     assert_eq!(app.chats[1].message_at(0).unwrap().text, ASSIGNED_PROMPT);
-}
-
-#[test]
-fn tool_lifecycle_events_name_the_session_and_tool() {
-    let mut app = streaming_app();
-    let (handle, probe) = caudra_lua::test_support::probed_event_handle();
-    app.lua_event_handle = handle;
-    let session_id = app.state.session.id.to_string();
-
-    app.update(agent_msg(tool_start("tool-1", "bash")));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolStart fired");
-    assert_eq!(event, "ToolStart");
-    assert_eq!(data["session_id"], serde_json::json!(session_id));
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
-        tool: "bash".into(),
-        output: ToolOutput::Plain("done".into()),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        written_paths: Vec::new(),
-        remote_written_paths: false,
-        output_ref: None,
-        output_limits: None,
-        model_suffix: None,
-        model_output: None,
-        model_output_from_ref: false,
-        documents: Vec::new(),
-        accounting: ToolAccounting::default(),
-    }))));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
-    assert_eq!(event, "ToolDone");
-    assert_eq!(data["session_id"], serde_json::json!(session_id));
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.run_id += 1;
-    app.update(agent_msg_with_run_id(tool_start("stale", "read"), 1));
-    assert!(probe.try_recv_autocmd().is_none());
 }
 
 #[test]
@@ -1630,7 +1585,6 @@ fn a_running_task_composer_gives_its_todo_hint_slot_to_guide_and_replace() {
         subagent: Some(info),
         run_id: app.run_id,
         task: None,
-        workflow: None,
     });
     app.focus_task(TODO_FIRST_ID).unwrap();
     let _ = rendered(&mut app);
@@ -2057,7 +2011,6 @@ fn toggling_task_delivery_reaches_the_registry() {
             subagent: Some(other),
             run_id: app.run_id,
             task: None,
-            workflow: None,
         });
     app.subagent_input_box.set_input("first".into());
     app.update(Msg::Key(key(KeyCode::Enter)));

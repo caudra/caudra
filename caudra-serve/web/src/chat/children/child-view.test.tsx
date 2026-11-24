@@ -366,7 +366,7 @@ describe("a conversation read from saved pages", () => {
     const reads: string[][] = []
     store.setState({
       sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", childConversations: conversation === undefined ? {} : { [TASK.task_id]: conversation }, ...session } },
-      listTasks: async () => ({ tasks: [TASK], workflows: [] }),
+      listTasks: async () => ({ tasks: [TASK] }),
       readEarlier: (...args: string[]) => void reads.push(args),
     } as never)
     const container = document.createElement("div")

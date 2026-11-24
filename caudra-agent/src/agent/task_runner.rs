@@ -1,5 +1,5 @@
 //! The one path every delegated LLM task takes, whether the native `task`
-//! tool or the workflow engine asked for it: the process-wide concurrency
+//! tool or a host runner asked for it: the process-wide concurrency
 //! permit, profile and mode resolution, the optional `output_schema`
 //! contract with its nudges, and the cleanup that must run however the
 //! subagent stopped.
@@ -23,9 +23,8 @@ use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
 use caudra_providers::{RequestOptions, Timeouts, ToolNameAliases};
-use caudra_storage::id::{SessionRef, Task, canonical_slug};
+use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
-use caudra_storage::sessions::RuntimeRetry;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workspace::WorkspaceSession;
 use jsonschema::Validator;
@@ -48,9 +47,7 @@ use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::secrets::SessionSecrets;
-use crate::subagent_history::{
-    SubagentHistoryLease, SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpecCandidate,
-};
+use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::registry::ToolRegistry;
@@ -58,8 +55,6 @@ use crate::tools::{
     Deadline, FileReadTracker, LocalToolFn, LocalTools, PathLocks, ToolAudience, ToolContext,
     ToolEffect, ToolError, ToolFailure, ToolFilter,
 };
-use crate::types::WorkflowProvenance;
-use crate::workflow::WorkspaceRebind;
 use crate::{AgentConfig, AgentMode, EventSender, History, SharedHistory, SteeringQueue};
 
 const STRUCTURED_OUTPUT_DESCRIPTION: &str =
@@ -78,7 +73,6 @@ const INVALID_INPUT_PREFIX: &str =
 const INTERRUPTED_PREFIX: &str = "sub-agent interrupted (";
 const INTERRUPTED_SUFFIX: &str = "). Partial output:\n";
 const ERROR_PREFIX: &str = "sub-agent error: ";
-const RESERVATION_UNSUPPORTED: &str = "task runner does not support identity reservation; implement reserve_task using the session's shared history and durable identity namespace";
 
 /// Process-wide cap on concurrently running subagents. Sized once from config
 /// before any tool runs; `caudra_config::DEFAULT_TASK_MAX_CONCURRENT` until
@@ -104,8 +98,7 @@ pub struct TaskRequest {
     /// `None` is the parent's default profile for a new task and the stored
     /// profile for a continuation.
     pub profile: Option<String>,
-    /// What runs this task. A workflow script names a job, never a model, so
-    /// it stays portable; the `task` tool names a model and a level.
+    /// What runs this task: a job, or the model and level the `task` tool names.
     pub model: TaskModel,
     /// JSON Schema (object) the result must match. When set, `output` is the
     /// validated value the subagent reported through `structured_output`.
@@ -113,8 +106,6 @@ pub struct TaskRequest {
     /// Becomes the subagent's `parent_tool_use_id`, which roots its events
     /// and history in the caller's transcript.
     pub call_id: String,
-    /// Stamped on every event the subagent emits.
-    pub provenance: Option<WorkflowProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -148,33 +139,6 @@ pub struct TaskOutcome {
 pub type TaskFuture<'a> = Pin<Box<dyn Future<Output = TaskOutcome> + Send + 'a>>;
 
 pub trait TaskRunner: Send + Sync {
-    fn reserve_task(
-        &self,
-        _task_id: Option<&str>,
-        _label: &str,
-    ) -> Result<SubagentHistoryLease, String> {
-        Err(RESERVATION_UNSUPPORTED.into())
-    }
-
-    fn rebind_workspace(
-        &self,
-        _workspace: &WorkspaceRebind,
-    ) -> Result<Arc<dyn TaskRunner>, String> {
-        Err("task runner does not support workspace transitions".into())
-    }
-
-    fn reserve_task_cancellable(
-        &self,
-        task_id: Option<&str>,
-        label: &str,
-        cancel: &CancelToken,
-    ) -> Result<SubagentHistoryLease, String> {
-        if cancel.is_cancelled() {
-            return Err(subagent::CANCELLED.into());
-        }
-        self.reserve_task(task_id, label)
-    }
-
     fn run(&self, request: TaskRequest, cancel: CancelToken, events: EventSender)
     -> TaskFuture<'_>;
 }
@@ -199,7 +163,7 @@ impl Drop for OpenSession {
 }
 
 /// Why a task produced no result. Cancellation is told apart from every
-/// other failure because a workflow treats the two differently.
+/// other failure because a caller treats the two differently.
 struct Failure {
     message: String,
     cancelled: bool,
@@ -224,8 +188,7 @@ impl From<String> for Failure {
 }
 
 /// Runs `request` to completion on the calling agent's context. The
-/// subagent is rooted at `request.call_id` and its events carry
-/// `request.provenance`, whatever the context says.
+/// subagent is rooted at `request.call_id`, whatever the context says.
 pub async fn run_task(ctx: &ToolContext, request: TaskRequest) -> TaskOutcome {
     let started = Instant::now();
     match PreparedTask::prepare(ctx, request, None).await {
@@ -252,10 +215,6 @@ impl PreparedTask {
         let started = Instant::now();
         let ctx = &ToolContext {
             tool_use_id: Some(request.call_id),
-            event_tx: match request.provenance {
-                Some(provenance) => ctx.event_tx.clone().with_workflow(provenance),
-                None => ctx.event_tx.clone(),
-            },
             steering_observations: None,
             steering_order: Vec::new(),
             speculative: None,
@@ -619,15 +578,15 @@ fn lock(captured: &Mutex<Captured>) -> MutexGuard<'_, Captured> {
 /// TUI and interactive hosts swap them while a session runs.
 pub type ModelResolver = Arc<dyn Fn() -> (Arc<dyn Provider>, Arc<Model>) + Send + Sync>;
 
-/// The user's mode as it stands when an agent starts, so a workflow that
-/// runs for hours is capped by what the user allows now, not at launch.
+/// The user's mode as it stands when an agent starts, so work that runs for
+/// hours is capped by what the user allows now, not at launch.
 pub type ModeResolver = Arc<dyn Fn() -> AgentMode + Send + Sync>;
 
-/// The durable part of a session's [`ToolContext`], captured once so the
-/// workflow engine can launch agents long after the tool call that would
-/// have carried them is gone.
+/// The durable part of a session's [`ToolContext`], captured once so a host
+/// can launch agents long after the tool call that would have carried them
+/// is gone.
 #[derive(Clone)]
-pub struct WorkflowHostContext {
+pub struct TaskHostContext {
     pub jobs: Option<JobScope>,
     pub model: ModelResolver,
     pub permissions: Arc<PermissionManager>,
@@ -657,12 +616,12 @@ pub struct WorkflowHostContext {
     /// Read when each task starts; its answer caps that task.
     pub mode: ModeResolver,
     /// The session binding launched agents inherit, captured with the rest.
-    /// A workflow host holds none.
+    /// A host built from [`AgentParams`] holds none.
     pub plan: Option<PlanTarget>,
-    /// The workflow runtime's own registrations, never the agent loop's.
+    /// The host's own registrations, never the agent loop's.
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub context_publisher: Option<ContextPublisher>,
-    /// Shared with the UI so a workflow agent's permission prompts resolve.
+    /// Shared with the UI so a launched agent's permission prompts resolve.
     pub answers: Option<Arc<AnswerBroker>>,
     pub audience: ToolAudience,
     pub tool_filter: ToolFilter,
@@ -672,14 +631,14 @@ pub struct WorkflowHostContext {
 }
 
 /// What a session's [`AgentParams`] leaves for the agent loop to set per
-/// run, which the workflow host needs captured once instead.
+/// run, which a task host needs captured once instead.
 pub struct HostExtras {
     pub mcp: Option<McpSession>,
     pub loaded_instructions: LoadedInstructions,
     pub answers: Option<Arc<AnswerBroker>>,
 }
 
-impl WorkflowHostContext {
+impl TaskHostContext {
     pub fn from_agent_params(
         params: &AgentParams,
         extras: HostExtras,
@@ -864,7 +823,6 @@ impl WorkflowHostContext {
             live_sink: None,
             json_repair: Arc::default(),
             model_policy: Arc::clone(&self.model_policy),
-            workflow: None,
             background: None,
             jobs: self.jobs.clone(),
             job_view: None,
@@ -878,88 +836,19 @@ impl WorkflowHostContext {
     }
 }
 
-/// The production runner: every workflow task goes through [`run_task`] on
-/// a context synthesized from the host.
+/// The production runner: every task goes through [`run_task`] on a context
+/// synthesized from the host.
 pub struct SubagentTaskRunner {
-    host: Arc<WorkflowHostContext>,
+    host: Arc<TaskHostContext>,
 }
 
 impl SubagentTaskRunner {
-    pub fn new(host: Arc<WorkflowHostContext>) -> Self {
+    pub fn new(host: Arc<TaskHostContext>) -> Self {
         Self { host }
     }
 }
 
 impl TaskRunner for SubagentTaskRunner {
-    fn reserve_task_cancellable(
-        &self,
-        task_id: Option<&str>,
-        label: &str,
-        cancel: &CancelToken,
-    ) -> Result<SubagentHistoryLease, String> {
-        if cancel.is_cancelled() {
-            return Err(subagent::CANCELLED.into());
-        }
-        if task_id.is_some() {
-            return self.reserve_task(task_id, label);
-        }
-        let cancelled = || cancel.is_cancelled();
-        let retry = RuntimeRetry::new(None, &cancelled);
-        subagent::reserve_task_identity_with_retry(
-            &self.host.subagent_history,
-            label,
-            self.host.tool_output_store.as_deref(),
-            self.host.session_id.as_ref().map(SessionRef::id),
-            self.host.jobs.as_ref(),
-            &retry,
-        )
-    }
-
-    fn reserve_task(
-        &self,
-        task_id: Option<&str>,
-        label: &str,
-    ) -> Result<SubagentHistoryLease, String> {
-        let history = &self.host.subagent_history;
-        match task_id.map(canonical_slug::<Task>) {
-            Some(id) if history.snapshot().records().contains_key(&id) => history
-                .continue_task_with(&id, SubagentTaskSpecCandidate::default())
-                .map_err(|error| error.to_string()),
-            Some(id) => history.reserve_unconfigured(&id),
-            None => subagent::reserve_task_identity(
-                history,
-                label,
-                self.host.tool_output_store.as_deref(),
-                self.host.session_id.as_ref().map(SessionRef::id),
-                self.host.jobs.as_ref(),
-            ),
-        }
-    }
-
-    fn rebind_workspace(&self, workspace: &WorkspaceRebind) -> Result<Arc<dyn TaskRunner>, String> {
-        if self.host.subagent_cancels.active_count() != 0 {
-            return Err("workflow agents must be quiescent before changing workspace".into());
-        }
-        let mut host = self.host.as_ref().clone();
-        let previous = host
-            .workspace_session
-            .as_ref()
-            .ok_or("cannot rebind a local workflow to remote")?;
-        if previous.binding().authority() != workspace.workspace.binding().authority()
-            || previous.binding().principal() != workspace.workspace.binding().principal()
-            || previous.binding().project() != workspace.workspace.binding().project()
-        {
-            return Err("workflow workspace identity changed".into());
-        }
-        host.workspace_session = Some(workspace.workspace.clone());
-        host.remote_project_context = Some(Arc::clone(&workspace.context));
-        host.task_environment = host.task_environment.set("{cwd}", workspace.cwd.clone());
-        host.loaded_instructions =
-            crate::agent::load_remote_instructions(&workspace.context, host.host_cwd.as_deref())
-                .loaded;
-        Ok(Arc::new(Self::new(Arc::new(host))))
-    }
-
     fn run(
         &self,
         request: TaskRequest,
@@ -989,7 +878,6 @@ mod tests {
     use std::time::Duration;
 
     use caudra_config::steering::SteeringModelConfig;
-    use caudra_config::{Feature, FeatureFlags};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, Message, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
@@ -1002,29 +890,22 @@ mod tests {
     use crate::agent::history::is_run_failure_marker;
     use crate::background::{BackgroundTasks, CLOSED, ShellJobMetadata};
     use crate::cancel::CancelTrigger;
-    use crate::permissions::PermissionMode;
     use crate::tools::DescriptionContext;
     use crate::tools::registry::BoxFuture;
     use crate::tools::registry::{
-        ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolInvocation, ToolSource,
+        ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolInvocation,
     };
     use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock, stub_ctx_with};
-    use crate::workflow::{RuntimeDeps, WorkflowRuntime, WorkspaceRebind};
     use crate::{
         AgentEvent, AgentInput, SettingsChange, StoredSession, SubagentEnd, ThinkingConfig,
         ToolDoneEvent,
     };
-    use caudra_storage::{StateDir, id::SessionId};
-    use caudra_workflow::{
-        LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
-    };
-    use caudra_workspace::WorkspacePath;
+    use caudra_storage::StateDir;
 
     const CALL_ID: &str = "toolu_01";
-    const FRESH_ID: &str = "wf-run-1-call-7";
+    const FRESH_ID: &str = "run-1-call-7";
     const LABEL: &str = "find auth";
     const LABEL_ID: &str = "tsk_find-auth";
-    const SECOND_LABEL_ID: &str = "tsk_find-auth-2";
     const PROMPT: &str = "search the codebase";
     const SUMMARY: &str = "found the middleware in src/auth.rs:12";
     const REQUIRED_FIELD: &str = "answer";
@@ -1052,8 +933,6 @@ mod tests {
     const STALE_RAN_ON: &str = "the outcome must name the model the task ended on";
     const PLAN_PATH: &str = ".caudra/plans/current.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
-    const CURSOR_PROBE: &str = "resume_cursor_probe";
-    const CURSOR_WORKFLOW: &str = r#"export const meta = { name: "echo", description: "cursor test" }; const result = await agent("probe the cursor"); return result.output;"#;
     const FIRST_TURN: TokenUsage = TokenUsage {
         input: 100,
         output: 20,
@@ -1067,282 +946,6 @@ mod tests {
         cache_read: 0,
     };
 
-    struct UnsupportedRunner;
-
-    impl TaskRunner for UnsupportedRunner {
-        fn run(&self, _: TaskRequest, _: CancelToken, _: EventSender) -> TaskFuture<'_> {
-            panic!("unsupported runner must not execute")
-        }
-    }
-
-    #[test_case(None; "generated")]
-    #[test_case(Some(FRESH_ID); "explicit")]
-    fn default_runner_requires_session_identity_reservation(task_id: Option<&str>) {
-        assert_eq!(
-            UnsupportedRunner.reserve_task(task_id, LABEL).unwrap_err(),
-            RESERVATION_UNSUPPORTED
-        );
-    }
-
-    #[test]
-    fn cancelled_workflow_reservation_never_calls_the_runner() {
-        let (trigger, cancel) = CancelToken::new();
-        trigger.cancel();
-        assert_eq!(
-            UnsupportedRunner
-                .reserve_task_cancellable(None, LABEL, &cancel)
-                .unwrap_err(),
-            subagent::CANCELLED,
-        );
-    }
-
-    #[test]
-    fn workflow_runner_reserves_shared_labels_and_preserves_replay_ids() {
-        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL_ID));
-        let model: ModelResolver = Arc::new({
-            let provider = Arc::clone(&ctx.provider);
-            let model = Arc::clone(&ctx.model);
-            move || (Arc::clone(&provider), Arc::clone(&model))
-        });
-        let runner = SubagentTaskRunner::new(Arc::new(WorkflowHostContext::from_tool_context(
-            &ctx,
-            model,
-            Arc::new(|| AgentMode::Build),
-            Arc::new(CancelMap::new()),
-        )));
-        let first = runner
-            .reserve_task_cancellable(None, LABEL, &CancelToken::none())
-            .unwrap();
-        let second = runner.reserve_task(None, "Find/Auth").unwrap();
-        assert_eq!(first.task_id(), LABEL_ID);
-        assert_eq!(second.task_id(), SECOND_LABEL_ID);
-        first.complete(Vec::new());
-        let replay = runner.reserve_task(Some(LABEL_ID), PROMPT).unwrap();
-        assert_eq!(replay.task_id(), LABEL_ID);
-        let legacy = runner.reserve_task(Some(FRESH_ID), LABEL).unwrap();
-        assert_eq!(legacy.task_id(), format!("tsk_{FRESH_ID}"));
-        drop((second, replay, legacy));
-        assert_eq!(ctx.subagent_history.active_count(), 0);
-    }
-
-    #[derive(Clone, Default)]
-    struct CursorProbe {
-        cursors: Arc<Mutex<Vec<(String, String)>>>,
-        lock_domains: Arc<Mutex<Vec<Arc<PathLocks>>>>,
-    }
-
-    impl Tool for CursorProbe {
-        fn name(&self) -> &str {
-            CURSOR_PROBE
-        }
-        fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
-            Cow::Borrowed("Probe the bound remote cursor")
-        }
-        fn schema(&self) -> Value {
-            json!({"type":"object","properties":{}})
-        }
-        fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(self.clone()))
-        }
-    }
-
-    impl ToolInvocation for CursorProbe {
-        fn start_header(&self, _root: &Path) -> HeaderFuture {
-            HeaderFuture::Ready(HeaderResult::plain(CURSOR_PROBE.into()))
-        }
-        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-            Box::pin(async move {
-                let workspace = ctx.workspace_session.as_ref().unwrap();
-                let cwd = crate::workspace_logical_cwd(workspace).await.unwrap();
-                self.cursors
-                    .lock()
-                    .unwrap()
-                    .push((workspace.cursor().cwd_handle().as_str().into(), cwd.clone()));
-                self.lock_domains
-                    .lock()
-                    .unwrap()
-                    .push(Arc::clone(&ctx.path_locks));
-                Ok(crate::ToolOutput::Plain(crate::TextOutput {
-                    text: cwd,
-                    instructions: None,
-                    state: None,
-                    lua_provenance: None,
-                }))
-                .into()
-            })
-        }
-    }
-
-    #[test]
-    fn subsequent_workflow_agent_executes_with_rebuilt_cursor_and_context() {
-        smol::block_on(async {
-            let temp = tempfile::tempdir().unwrap();
-            let (workspace, service) =
-                crate::stored_session::tests::remote_workspace("runner", CURSOR_WORKFLOW);
-            let context = crate::remote_project_context::load_remote_project_context(
-                &workspace,
-                FeatureFlags::all(),
-            )
-            .await
-            .unwrap();
-            let provider = Arc::new(ScriptedProvider::new(vec![
-                response(
-                    vec![ContentBlock::tool_use("probe", CURSOR_PROBE, json!({}))],
-                    StopReason::ToolUse,
-                    FIRST_TURN,
-                ),
-                text_response(SUMMARY, SECOND_TURN),
-            ]));
-            let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL_ID));
-            ctx.session_id = Some(SessionRef::from(SessionId::generate()));
-            let state_dir = StateDir::from_path(temp.path().into());
-            let binding =
-                caudra_storage::workspace_binding::StoredWorkspaceBinding::new_with_cursor(
-                    workspace.binding().clone(),
-                    workspace.cursor().clone(),
-                    None,
-                )
-                .unwrap();
-            let mut stored = crate::StoredSession::new_with_workspace("test/model", ".", binding);
-            stored.id = ctx.session_id.as_ref().unwrap().id();
-            stored.save(&state_dir).unwrap();
-            ctx.workspace_session = Some(workspace.clone());
-            ctx.remote_project_context = Some(Arc::clone(&context));
-            ctx.permissions.set_session_mode(Some(PermissionMode::Yolo));
-            ctx.registry = Arc::new(ToolRegistry::new());
-            let probe = CursorProbe::default();
-            ctx.registry
-                .register_audited(
-                    Arc::new(probe.clone()),
-                    ToolSource::Native {
-                        owner: CURSOR_PROBE.into(),
-                        contract: CURSOR_PROBE.into(),
-                        trusted: true,
-                    },
-                    ToolEffect::ReadOnly,
-                )
-                .unwrap();
-            let model: ModelResolver = Arc::new({
-                let model = Arc::clone(&ctx.model);
-                move || (provider.clone(), model.clone())
-            });
-            let mode: ModeResolver = Arc::new(|| AgentMode::Build);
-            let cancels = Arc::new(CancelMap::new());
-            let host =
-                WorkflowHostContext::from_tool_context(&ctx, model, mode.clone(), cancels.clone());
-            let (events, received) = flume::unbounded();
-            let runtime = WorkflowRuntime::spawn(
-                RuntimeDeps {
-                    state_dir,
-                    session_id: ctx.session_id.as_ref().unwrap().id(),
-                    cwd: ".".into(),
-                    user_config_dir: Some(temp.path().join("config")),
-                    remote_project_context: Some(context),
-                    runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events: events.into(),
-                    mode,
-                    subagent_cancels: cancels,
-                    features: FeatureFlags::NONE.with(Feature::Workflows),
-                    keep_record: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-            let handle = runtime.handle();
-            let resolved = workspace
-                .workspace()
-                .services()
-                .read
-                .as_ref()
-                .unwrap()
-                .resolve_directory(
-                    workspace.binding(),
-                    workspace.cursor(),
-                    &WorkspacePath::new("nested").unwrap(),
-                )
-                .await
-                .unwrap();
-            let nested = workspace.with_cursor(resolved).unwrap();
-            service
-                .revision
-                .store(2, std::sync::atomic::Ordering::SeqCst);
-            let context = crate::remote_project_context::load_remote_project_context(
-                &nested,
-                FeatureFlags::all(),
-            )
-            .await
-            .unwrap();
-            let transition = handle.suspend().await.unwrap();
-            transition
-                .rebind(WorkspaceRebind {
-                    workspace: nested.clone(),
-                    context,
-                    cwd: "nested".into(),
-                })
-                .await
-                .unwrap();
-            transition.commit().await.unwrap();
-            let WorkflowResponse::Catalog(catalog) =
-                handle.request(WorkflowRequest::List).await.unwrap()
-            else {
-                panic!("catalog");
-            };
-            let entry = catalog
-                .entries
-                .iter()
-                .find(|entry| entry.name == "echo")
-                .unwrap();
-            handle
-                .request(WorkflowRequest::Trust {
-                    name: "echo".into(),
-                    digest: entry.digest.clone(),
-                })
-                .await
-                .unwrap();
-            let WorkflowResponse::Started(run) = handle
-                .request(WorkflowRequest::Start(LaunchRequest {
-                    name: "echo".into(),
-                    args: json!({}),
-                    agent_budget: None,
-                }))
-                .await
-                .unwrap()
-            else {
-                panic!("started");
-            };
-            loop {
-                let envelope = received.recv_async().await.unwrap();
-                if let crate::AgentEvent::Workflow(event) = envelope.event
-                    && let WorkflowEvent::Snapshot(snapshot) = *event
-                    && snapshot.run_id == run.run_id
-                    && snapshot.status != RunStatus::Active
-                {
-                    assert_eq!(
-                        snapshot.status,
-                        RunStatus::Completed,
-                        "{:?}",
-                        snapshot.error
-                    );
-                    break;
-                }
-            }
-            assert_eq!(
-                *probe.cursors.lock().unwrap(),
-                vec![(
-                    nested.cursor().cwd_handle().as_str().into(),
-                    "nested".into()
-                )]
-            );
-            let lock_domains = std::mem::take(&mut *probe.lock_domains.lock().unwrap());
-            assert_eq!(lock_domains.len(), 1);
-            assert!(
-                Arc::ptr_eq(&lock_domains[0], &ctx.path_locks),
-                "a rebound workflow agent must queue its writes on the session's locks"
-            );
-            runtime.shutdown().await;
-        });
-    }
     fn answer_schema() -> Value {
         json!({
             "type": "object",
@@ -1639,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_context_uses_current_chat_with_one_captured_mode() {
+    fn host_context_uses_current_chat_with_one_captured_mode() {
         smol::block_on(async {
             let base = stub_ctx_with(&AgentMode::Build, None, Some(CALL_ID));
             let mut current_chat = Model::clone(&base.model);
@@ -1662,7 +1265,7 @@ mod tests {
                 let mode = Arc::clone(&mode);
                 move || AgentMode::clone(&mode.load())
             });
-            let host = WorkflowHostContext::from_tool_context(
+            let host = TaskHostContext::from_tool_context(
                 &base,
                 model_resolver,
                 mode_resolver,
@@ -1692,7 +1295,7 @@ mod tests {
             let model = Arc::clone(&base.model);
             move || (Arc::clone(&provider), Arc::clone(&model))
         });
-        let host = WorkflowHostContext::from_tool_context(
+        let host = TaskHostContext::from_tool_context(
             &base,
             model,
             Arc::new(move || planning.clone()),
@@ -1723,7 +1326,7 @@ mod tests {
                 let model = Arc::clone(&base.model);
                 move || (Arc::clone(&provider), Arc::clone(&model))
             });
-            let host = WorkflowHostContext::from_tool_context(
+            let host = TaskHostContext::from_tool_context(
                 &base,
                 model,
                 Arc::new(|| AgentMode::Build),
@@ -2085,7 +1688,6 @@ mod tests {
             model: Default::default(),
             output_schema: None,
             call_id: CALL_ID.into(),
-            provenance: None,
         }
     }
 
@@ -3514,14 +3116,14 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_identity_names_the_task_exactly() {
+    fn an_exact_identity_names_the_task_exactly() {
         smol::block_on(async {
             let ctx = ctx_with(
                 AgentMode::Build,
                 ScriptedProvider::new(vec![text_response(SUMMARY, FIRST_TURN)]),
             );
 
-            let outcome = run_task(&ctx, request(TaskIdentity::Fresh(FRESH_ID.into()), None)).await;
+            let outcome = run_task(&ctx, request(TaskIdentity::Exact(FRESH_ID.into()), None)).await;
 
             assert_eq!(outcome.task_id.as_deref(), Some(FRESH_ID));
             assert_retired(&ctx, FRESH_ID);

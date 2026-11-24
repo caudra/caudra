@@ -4,13 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use caudra_automation::host::ActionKind;
 use caudra_automation::snapshot::{
     ActionBody, ActionRow, ActionStatus, DryRunDetail, FiringDetail, FiringSummary, StateOutcome,
     WaitReason,
 };
 use caudra_automation::untrusted::UNTRUSTED_TAG;
-use caudra_workflow::RunSnapshot;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use serde_json::Value;
@@ -22,7 +20,6 @@ use super::text::{
 };
 use super::{Body, FoldScope, Item, LOADING, Loading};
 use crate::components::escape_terminal_controls;
-use crate::components::workflow_card::status_span;
 use crate::theme;
 
 const FIRING_LABEL: &str = "Firing ";
@@ -57,7 +54,6 @@ pub(super) const DEDUPLICATED: &str = "deduplicated into ";
 pub(super) const DROPPED: &str = "dropped";
 pub(super) const EXPIRED: &str = "expired";
 pub(super) const INTERRUPTED: &str = "interrupted";
-pub(super) const STARTED: &str = "started";
 const COST_PREFIX: &str = "$";
 const DETAIL_SEPARATOR: &str = ": ";
 pub(super) const SEPARATOR: &str = " \u{b7} ";
@@ -132,28 +128,11 @@ pub(super) fn action_of(detail: &FiringDetail, seq: u64) -> Option<&ActionRow> {
     detail.actions.iter().find(|action| action.seq == seq)
 }
 
-/// The run a `start_workflow` action started, once it answered.
-pub(super) fn started_run(action: &ActionRow) -> Option<&str> {
-    match (action.kind, action.status) {
-        (ActionKind::StartWorkflow, ActionStatus::Done) => action.target.as_deref(),
-        _ => None,
-    }
-}
-
-/// `run_id` in this session's workflow mirror, which holds no other session's runs and no
-/// dry run's.
-pub(super) fn mirrored<'a>(runs: &'a [RunSnapshot], run_id: &str) -> Option<&'a RunSnapshot> {
-    runs.iter().find(|run| run.run_id == run_id)
-}
-
-/// `runs` is the session's workflow mirror, read as the trace draws so a started run shows
-/// where it stands now.
 pub(super) fn lines(
     body: &mut Body,
     shown: Shown<'_>,
     folded: &HashMap<FoldScope, HashSet<usize>>,
     now: i64,
-    runs: &[RunSnapshot],
 ) {
     let t = theme::current();
     let (detail, dry_run): (&FiringDetail, _) = match shown {
@@ -196,7 +175,7 @@ pub(super) fn lines(
     for (index, action) in detail.actions.iter().enumerate() {
         body.item(
             Item::Action(action.seq),
-            action_row(action, states(action, index, dry_run, now, runs)),
+            action_row(action, states(action, index, dry_run, now)),
         );
         if let Shown::Firing(trace) = shown
             && trace.open_action == Some(action.seq)
@@ -310,14 +289,13 @@ fn states(
     index: usize,
     dry_run: Option<&DryRun>,
     now: i64,
-    runs: &[RunSnapshot],
 ) -> Vec<(String, Style)> {
     let Some(dry_run) = dry_run else {
-        return vec![action_state(action, now, runs)];
+        return vec![action_state(action, now)];
     };
     let mut states = Vec::new();
     if action.status != ActionStatus::Done {
-        states.push(action_state(action, now, runs));
+        states.push(action_state(action, now));
     }
     if let Some(answer) = dry_run.answer(index) {
         let (badge, style) = dry_run::answer_badge(answer);
@@ -326,30 +304,8 @@ fn states(
     states
 }
 
-/// Where an action stands, in words: a queued delivery says what holds it,
-/// a delivered one what its turn led to and cost, and a started run its name
-/// and status in `runs`, else its id.
-pub(super) fn action_state(action: &ActionRow, now: i64, runs: &[RunSnapshot]) -> (String, Style) {
+pub(super) fn action_state(action: &ActionRow, now: i64) -> (String, Style) {
     let t = theme::current();
-    if let Some(run_id) = started_run(action) {
-        return match mirrored(runs, run_id) {
-            Some(run) => {
-                let status = status_span(run.status);
-                (
-                    format!(
-                        "{}{SEPARATOR}{}",
-                        escape_terminal_controls(&run.display_name),
-                        status.content
-                    ),
-                    status.style,
-                )
-            }
-            None => (
-                format!("{STARTED}{SEPARATOR}{}", escape_terminal_controls(run_id)),
-                t.tool_success,
-            ),
-        };
-    }
     let with_error = |word: &str| match &action.error {
         Some(error) => format!(
             "{word}{DETAIL_SEPARATOR}{}",
@@ -454,12 +410,7 @@ fn action_body(
 
 /// The firing as Markdown, with its event, actions, error and state change
 /// once its trace has loaded.
-pub(super) fn markdown(
-    firing: &FiringSummary,
-    detail: Option<&FiringDetail>,
-    now: i64,
-    runs: &[RunSnapshot],
-) -> String {
+pub(super) fn markdown(firing: &FiringSummary, detail: Option<&FiringDetail>, now: i64) -> String {
     let mut out = markdown_head(format!("{MARKDOWN_TITLE}{}", firing.fire_id), firing);
     out.push(format!("{MARKDOWN_QUEUED}{}", clock(firing.queued_at)));
     if let Some(timing) = timing(firing, now) {
@@ -473,19 +424,14 @@ pub(super) fn markdown(
     }
     out.push(format!("{MARKDOWN_SUMMARY}{}", summary(firing)));
     if let Some(detail) = detail {
-        markdown_sections(&mut out, detail, None, now, runs);
+        markdown_sections(&mut out, detail, None, now);
     }
     out.join("\n")
 }
 
 /// A dry run that landed as Markdown, with its notes, and how each of its
 /// actions was answered.
-pub(super) fn dry_run_markdown(
-    dry_run: &DryRun,
-    replay: &DryRunDetail,
-    now: i64,
-    runs: &[RunSnapshot],
-) -> String {
+pub(super) fn dry_run_markdown(dry_run: &DryRun, replay: &DryRunDetail, now: i64) -> String {
     let firing = &replay.trace.firing;
     let mut out = markdown_head(
         format!("{MARKDOWN_DRY_RUN_TITLE}{}", dry_run.fire_id),
@@ -497,7 +443,7 @@ pub(super) fn dry_run_markdown(
             .into_iter()
             .map(|(note, _)| format!("{MARKDOWN_NOTE}{note}")),
     );
-    markdown_sections(&mut out, &replay.trace, Some(dry_run), now, runs);
+    markdown_sections(&mut out, &replay.trace, Some(dry_run), now);
     out.join("\n")
 }
 
@@ -523,13 +469,12 @@ fn markdown_sections(
     detail: &FiringDetail,
     dry_run: Option<&DryRun>,
     now: i64,
-    runs: &[RunSnapshot],
 ) {
     out.extend([String::new(), MARKDOWN_EVENT.to_owned(), String::new()]);
     out.extend(json_block(&detail.event));
     out.extend([String::new(), MARKDOWN_ACTIONS.to_owned(), String::new()]);
     for (index, action) in detail.actions.iter().enumerate() {
-        let states: Vec<String> = states(action, index, dry_run, now, runs)
+        let states: Vec<String> = states(action, index, dry_run, now)
             .into_iter()
             .map(|(state, _)| state)
             .collect();

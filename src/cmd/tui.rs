@@ -15,6 +15,7 @@ use color_eyre::eyre::{Context, bail, eyre};
 use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 
 use caudra_acp::STOP_WITHIN;
+use caudra_agent::AgentMode;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
@@ -23,6 +24,7 @@ use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::turn::SlotContext;
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
@@ -126,6 +128,7 @@ const PATTERN_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const PATTERN_RETRY_DELAY: Duration = Duration::from_secs(30);
 const PATTERN_LOAD_POLL: Duration = Duration::from_millis(25);
 const PATTERN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const AUTOCMD_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 const PATTERN_HISTORY_SESSIONS: usize = 64;
 const PATTERN_HISTORY_ROWS: usize = 2048;
 const PATTERN_HISTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -596,6 +599,20 @@ impl HistoryIndexer {
     }
 }
 
+/// Lets the plugin autocmds a one-shot run fired finish before the plugin host stops, which
+/// interrupts any still running.
+fn settle_plugin_autocmds(plugin_host: &PluginHost) {
+    if !plugin_host
+        .event_handle()
+        .settle_autocmds(AUTOCMD_SETTLE_TIMEOUT)
+    {
+        tracing::warn!(
+            timeout_secs = AUTOCMD_SETTLE_TIMEOUT.as_secs(),
+            "plugin autocmds still running at exit"
+        );
+    }
+}
+
 /// One indexing pass over every session, returning how many still have history to index.
 fn index_history(storage: &StateDir) -> Result<usize, SessionError> {
     let progress = SessionDatabase::open_state(storage)?
@@ -706,7 +723,13 @@ fn build_stack(
 ) -> Result<(Box<Stack>, Vec<String>)> {
     let mut warnings = Vec::new();
 
-    let plugin_host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
+    let plugin_host = super::plugin_host(
+        cli.runs_lua(),
+        cli.no_jit,
+        Arc::clone(ToolRegistry::global_arc()),
+        None,
+        !cli.print && !cli.is_sdk_mode(),
+    )?;
 
     let (fallback_config, fallback_model) = match fallback {
         Some((config, model, profiles, selected, layers)) => {
@@ -716,7 +739,13 @@ fn build_stack(
     };
     let loaded = load_recorded_settings(&plugin_host, &cli.startup, cwd, remote).and_then(
         |(settings, lua_layers)| {
-            let config = resolve_config(settings, &ConfigFlags::of(cli), cwd, remote)?;
+            let config = resolve_config(
+                settings,
+                &ConfigFlags::of(cli),
+                &lua_layers.tools,
+                cwd,
+                remote,
+            )?;
             let prompt_profiles = Arc::new(PromptProfileCatalog::discover_user(
                 config.agent.builtin_skills.pstack,
             ));
@@ -1657,15 +1686,15 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .clone()
             .map(caudra_providers::ThinkingConfig::from)
             .unwrap_or_default();
-        let prompt_slots = stack
-            .plugin_host
-            .event_handle()
-            .collect_prompt_slots(&stack.config.agent);
+        let prompt_slots = stack.plugin_host.event_handle().collect_prompt_slots(
+            &stack.config.agent,
+            &SlotContext::new(&stack.model, &AgentMode::Build),
+        );
         let timeouts = stack.timeouts();
         let features = cli.startup.features;
         let (peer_host, _mail_link) =
             linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
-        crate::sdk_mode::run(crate::sdk_mode::SdkParams {
+        let ran = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
             model: stack.model,
             config: stack.config.agent,
@@ -1676,6 +1705,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             change_stores: workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
             prompt_slots,
+            session_hooks: Some(Arc::new(stack.plugin_host.event_handle())),
             prompt_profiles: stack.prompt_profiles,
             fast,
             thinking,
@@ -1694,8 +1724,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             automations: stack.config.automations,
             autopilot: stack.config.autopilot,
             peer_host,
-        })
-        .context("run sdk mode")?;
+        });
+        settle_plugin_autocmds(&stack.plugin_host);
+        ran.context("run sdk mode")?;
         super::sandbox::remember_session_source(
             &storage,
             &cwd,
@@ -1723,7 +1754,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let timeouts = stack.timeouts();
         let (peer_host, _mail_link) =
             linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
-        return crate::print::run(
+        let ran = crate::print::run(
             &stack.model,
             initial_prompt,
             cli.images,
@@ -1754,9 +1785,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             workcell_runtime.local_documents().cloned(),
             cli.autopilot.then_some(stack.config.autopilot),
             peer_host,
-        )
-        .map(Finish::Exit)
-        .context("run print mode");
+        );
+        settle_plugin_autocmds(&stack.plugin_host);
+        return ran.map(Finish::Exit).context("run print mode");
     }
 
     let session_cwd = workcell_runtime
@@ -1927,7 +1958,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 let description = DescriptionContext {
                     filter: &tool_filter,
                     audience: ToolAudience::MAIN,
-                    workflows_available: config.features.enabled(Feature::Workflows),
+                    permissions: None,
                 };
                 let tool_filter = registry.profile_filter(
                     &description,

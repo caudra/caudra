@@ -19,10 +19,9 @@ const EVERY_TRIGGER: &str = r#"export const meta = {
         { kind: "goal_finished", verdicts: ["impossible"] },
         { kind: "message_received", audiences: ["direct", "topic"], topics: ["ci.failures"], senders: ["@ci-*"], consume: true },
         { kind: "work_finished", groups: ["swarm-tasks"], states: ["paused"] },
-        { kind: "workflow_finished", workflows: ["review-changes"], statuses: ["failed"] },
+        { kind: "commission_finished" },
         { kind: "schedule", every: "10m" },
     ],
-    workflows: ["review-changes"],
 };
 log(event.trigger);
 "#;

@@ -11,8 +11,8 @@ import { NO_CONTROLS } from "@/store/controls"
 
 const SESSION = "parent"
 const LIST_FAILED = "listing failed"
-const FIRST: TaskList = { tasks: [], workflows: [] }
-const SECOND: TaskList = { tasks: [], workflows: [{ run_id: "run-2" } as TaskList["workflows"][number]] }
+const FIRST: TaskList = { tasks: [] }
+const SECOND: TaskList = { tasks: [] }
 const LISTED: ControlResult = { kind: "automations", text: "", detail: [] }
 const RUNNING_TURN = { promptId: null } as unknown as RunningTurn
 

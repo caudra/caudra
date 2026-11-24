@@ -6,6 +6,7 @@ pub mod language;
 mod loader;
 pub(crate) mod plugin_permissions;
 mod runtime;
+mod tool_guard;
 
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot};
 pub use api::util::command::{
@@ -19,6 +20,7 @@ pub use error::PluginError;
 pub use loader::{EventHandle, PluginHost};
 pub use plugin_permissions::{MANIFEST_FORMAT, Permission, PluginPermissions};
 pub use runtime::{KILL_GRACE, RestoreItem, WARM_TOOL_CAP, spawned_runtimes};
+pub use tool_guard::{GUARD_FAILED, INVALID_VERDICT, NO_REASON};
 
 pub mod test_support {
     use crate::KeymapReader;

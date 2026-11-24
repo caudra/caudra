@@ -439,7 +439,6 @@ mod tests {
             event: AgentEvent::TextDelta { text: text.into() },
             subagent: None,
             run_id: RUN,
-            workflow: None,
             task: None,
         }
     }

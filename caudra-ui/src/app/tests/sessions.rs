@@ -130,7 +130,6 @@ fn activity_rejects_stale_or_unowned_events(task: bool) {
             }),
             subagent: None,
             run_id: if task { app.run_id } else { 1 },
-            workflow: None,
         })));
     }
     app.update(subagent_msg_with_run_id(
@@ -1761,10 +1760,7 @@ fn remote_cd_persistence_failure_preserves_live_state() {
     app.workspace_session = Some(workspace.clone());
     let old_session = Arc::clone(&app.state.session);
     let old_context = smol::block_on(
-        caudra_agent::remote_project_context::load_remote_project_context(
-            &workspace,
-            FeatureFlags::all(),
-        ),
+        caudra_agent::remote_project_context::load_remote_project_context(&workspace),
     )
     .unwrap();
     app.remote_project_context = Some(Arc::clone(&old_context));

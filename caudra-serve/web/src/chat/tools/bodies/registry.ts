@@ -13,7 +13,7 @@ import { FallbackBody } from "#web/chat/tools/bodies/output"
 import { IndexBody, ReadCodeBody } from "#web/chat/tools/bodies/read"
 import { GraphBody, GrepBody } from "#web/chat/tools/bodies/search"
 import { ShellBody } from "#web/chat/tools/bodies/shell"
-import { PeersBody, TasksBody, TodoBody, WorkflowBody } from "#web/chat/tools/bodies/task"
+import { PeersBody, TasksBody, TodoBody } from "#web/chat/tools/bodies/task"
 import { AnswersBody, EnvironmentBody, InstructionsBody, MarkdownBody, MemoryBody, PlainBody, SkillBody } from "#web/chat/tools/bodies/text"
 
 /** How one kind of output is drawn: what its group is called, its body, and
@@ -49,7 +49,6 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   Image: { label: "Image", Body: ImageBody },
   SavedImage: { label: "Saved image", Body: SavedImageBody },
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
-  WorkflowRun: { label: "Workflow", Body: WorkflowBody },
   Tasks: { label: "Tasks", Body: TasksBody },
   Peers: { label: "Peers", Body: PeersBody },
   Mcp: { label: "MCP", Body: McpBody },

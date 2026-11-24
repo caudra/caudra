@@ -1400,7 +1400,7 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
+                "{} DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
                  DROP TABLE commission_notes; DROP TABLE commissions; \
                  DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
                  DROP TABLE chains; DROP TABLE mail_links; \
@@ -1429,6 +1429,7 @@ mod tests {
                  ALTER TABLE sessions DROP COLUMN archived_at;
                  ALTER TABLE sessions DROP COLUMN pin_order;
                  DROP TABLE {SAVED_OUTPUTS_TABLE}; {} PRAGMA user_version = 40;",
+                crate::sessions::WORKFLOWS_DOWNGRADE,
                 crate::script_runs::DROP_STORE_COLUMNS
             ))
             .unwrap();

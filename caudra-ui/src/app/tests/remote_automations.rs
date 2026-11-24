@@ -69,9 +69,7 @@ enum Side {
 
 fn config() -> AgentConfig {
     AgentConfig {
-        features: FeatureFlags::NONE
-            .with(Feature::Automations)
-            .with(Feature::Workflows),
+        features: FeatureFlags::NONE.with(Feature::Automations),
         generate_titles: false,
         summarize_memory: false,
         ..AgentConfig::default()

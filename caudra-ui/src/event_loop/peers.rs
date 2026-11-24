@@ -887,7 +887,7 @@ impl EventLoop<'_> {
         let transition = self.relocation.is_some()
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
-            || !self.sandbox_workflows.is_empty()
+            || !self.sandbox_holds.is_empty()
             || self.sandbox_reserving.is_some()
             || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
@@ -908,7 +908,7 @@ impl EventLoop<'_> {
         self.relocation.is_some()
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
-            || !self.sandbox_workflows.is_empty()
+            || !self.sandbox_holds.is_empty()
             || self.sandbox_reserving.is_some()
             || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
@@ -3822,7 +3822,7 @@ mod tests {
         const NOT_CLOSED: &str = "a tab told to go must close";
         const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
-        const NOT_ADMITTED: &str = "a workflow never got into the tab's background tasks";
+        const NOT_ADMITTED: &str = "the tab never admitted a background task";
         const MOVE_OUT_STALLED: &str =
             "a tab moving out must not wait on the loop for its background tasks";
         const KEY_TAKEN_WHILE_MOVING_OUT: &str = "a key pressed while a tab moves out waits";
@@ -4307,7 +4307,7 @@ mod tests {
             stop(sessions);
         }
 
-        /// A tab told to go holds its background tasks still off the loop: while a workflow
+        /// A tab told to go holds its background tasks still off the loop: while a task
         /// admission holds them, the loop paints and holds the keys pressed, then the tab
         /// moves and the loop takes them.
         #[test]
@@ -4332,7 +4332,7 @@ mod tests {
             let mut focused = 0;
             let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
             let gone = order.go();
-            let admitted = smol::block_on(background.workflow_admission()).expect(NOT_ADMITTED);
+            let admitted = smol::block_on(background.admission()).expect(NOT_ADMITTED);
             let mut terminal = undrawn_terminal();
             let mut event_loop =
                 quiet_event_loop(&mut terminal, sessions, ctx, tab_roots_only(&tab));

@@ -21,7 +21,6 @@ import {
   answeredText,
   applyRuntimeEvent,
   automationList,
-  awaitsAck,
   cancelOutcome,
   cancelText,
   controllerLabel,
@@ -44,8 +43,6 @@ import {
   taskQueueMutationSchema,
   taskQueueOutcomeText,
   unseenFailures,
-  workflowCatalog,
-  workflowRuns,
   type QueueOutcome,
   type TaskQueueOutcome,
 } from "@/acp/controls"
@@ -58,7 +55,6 @@ const WEB = { id: "web-1", label: "Web" }
 const TITLE = "Pick a deploy target"
 const SECRET_NAME = "DEPLOY_TOKEN"
 const MODEL = "anthropic/claude-sonnet"
-const WORKFLOW_RUN = "run-1"
 const GOAL = "ship the release"
 const PROMPT_QUEUE_ADOPTED_LISTING_CHANGED = {
   sessionId: SESSION,
@@ -105,7 +101,6 @@ const TASK_GUIDANCE_CHANGED = {
   ],
 }
 const STRUCTURED_RUNTIME_EVENTS = {
-  workflowLog: { type: "workflow", kind: "log", run_id: WORKFLOW_RUN, revision: 2, at: 1, message: "step" },
   autopilotEngaged: { type: "autopilot", event: "engaged", engagement: 1, goal: GOAL },
   goalEvaluating: { type: "goal_evaluating", evaluation: 2 },
   goalWaiting: { type: "goal_waiting", evaluations: 2, attempt: 1, limit: 3, delay_ms: 1000 },
@@ -297,29 +292,10 @@ test.each([
 })
 
 test.each([
-  [STRUCTURED_RUNTIME_EVENTS.workflowLog],
   [STRUCTURED_RUNTIME_EVENTS.memoryChanged],
   ["not an event"],
 ])("the runtime event %p leaves the controls as they were", (event) => {
   expect(applyRuntimeEvent(NO_RUNTIME, event)).toBe(NO_RUNTIME)
-})
-
-test("a workflow snapshot replaces its run, and a settled one with news awaits an ack", () => {
-  const snapshot = { type: "workflow", kind: "snapshot", run_id: WORKFLOW_RUN, display_name: "Check", status: "completed", revision: 4, outbox_pending: true }
-
-  const state = applyRuntimeEvent(NO_RUNTIME, snapshot)
-
-  expect(awaitsAck(state.workflows[WORKFLOW_RUN])).toBe(true)
-  expect(awaitsAck({ ...state.workflows[WORKFLOW_RUN], status: "running" })).toBe(false)
-})
-
-test("a workflow answer lists its runs and its catalog", () => {
-  const run = { run_id: WORKFLOW_RUN, display_name: "Check", status: "running", revision: 1 }
-
-  expect(workflowRuns({ kind: "runs", detail: [run] }).map((each) => each.run_id)).toEqual([WORKFLOW_RUN])
-  expect(workflowRuns({ kind: "started", detail: run })).toHaveLength(1)
-  expect(workflowRuns({ kind: "catalog", detail: {} })).toEqual([])
-  expect(workflowCatalog({ kind: "catalog", detail: { entries: [{ name: "check", description: "Checks", trusted: true }] } })).toHaveLength(1)
 })
 
 test("an automation answer lists one or many", () => {

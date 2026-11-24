@@ -23,7 +23,7 @@ const CANNOT_FIND_NAME: u32 = 2304;
 const TYPE_EXPECTED: u32 = 1110;
 const STATEMENT_EXPECTED: u32 = 1128;
 /// The two errors [`SNIPPET`] makes against [`API`], as code, line and column.
-const SNIPPET_ERRORS: [(u32, u32, u32); 2] = [(ASSIGNABILITY, 38, 7), (ARGUMENT, 39, 38)];
+const SNIPPET_ERRORS: [(u32, u32, u32); 2] = [(ASSIGNABILITY, 36, 7), (ARGUMENT, 37, 38)];
 const EXCESSIVELY_DEEP: u32 = 2589;
 const STACK_EXHAUSTED: &str = "RangeError: Maximum call stack size exceeded";
 const NESTING: usize = 400;

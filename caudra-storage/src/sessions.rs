@@ -52,6 +52,8 @@ pub mod sweep;
 mod types;
 
 pub use crate::media::StoredImage;
+#[cfg(test)]
+pub(crate) use database::WORKFLOWS_DOWNGRADE;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_SQLITE_VALUE_BYTES, WriteTiming, compress_payload, decompress_payload,
     deserialize_json, from_i64, from_i64_usize, id_from_row, merge_tool_bucket, to_i64,
@@ -3848,7 +3850,6 @@ mod tests {
     }
 
     /// Sessions saved before the legacy flag was removed still carry its key.
-    #[test_case(r#"{"workflow":true}"# ; "workflow_key")]
     #[test_case(r#"{"orchestration":true}"# ; "orchestration_key")]
     fn session_meta_ignores_removed_flag_keys(json: &str) {
         let meta: SessionMeta = serde_json::from_str(json).unwrap();

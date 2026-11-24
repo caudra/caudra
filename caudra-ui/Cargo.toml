@@ -25,7 +25,6 @@ caudra-storage = { workspace = true }
 caudra-workspace = { workspace = true }
 caudra-workcell = { workspace = true }
 caudra-workbench = { workspace = true }
-caudra-workflow = { workspace = true }
 workcell-tool-contract = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }

@@ -30,7 +30,7 @@ mod owned_jobs_tests {
     };
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::{
-        ModelResolver, SubagentTaskRunner, TaskRequest, TaskRunner, WorkflowHostContext, run_task,
+        ModelResolver, SubagentTaskRunner, TaskRequest, TaskRunner, TaskHostContext, run_task,
     };
     use crate::background::{BackgroundTasks, JobScope};
     use crate::cancel::CancelMap;
@@ -119,8 +119,8 @@ mod owned_jobs_tests {
     }
 
     #[test_case(false; "task_child")]
-    #[test_case(true; "workflow_child")]
-    fn constructed_children_persist_owned_shell_output_in_the_session_store(workflow: bool) {
+    #[test_case(true; "runner_child")]
+    fn constructed_children_persist_owned_shell_output_in_the_session_store(through_runner: bool) {
         smol::block_on(bounded(async {
             let fixture = Fixture::new().await;
             let store = Arc::new(ToolOutputStore::new(fixture.dir.clone()));
@@ -148,7 +148,7 @@ mod owned_jobs_tests {
                 let model = Arc::clone(&ctx.model);
                 move || (Arc::clone(&provider), Arc::clone(&model))
             });
-            let runner = SubagentTaskRunner::new(Arc::new(WorkflowHostContext::from_tool_context(
+            let runner = SubagentTaskRunner::new(Arc::new(TaskHostContext::from_tool_context(
                 &ctx,
                 model,
                 Arc::new(|| AgentMode::Build),
@@ -157,16 +157,15 @@ mod owned_jobs_tests {
             let request = TaskRequest {
                 prompt: Some(COMMAND.into()),
                 label: OWNER.into(),
-                task: TaskIdentity::Fresh(fixture.task_id.clone()),
+                task: TaskIdentity::Exact(fixture.task_id.clone()),
                 mode: None,
                 profile: None,
                 model: Default::default(),
                 output_schema: None,
                 call_id: OWNER.into(),
-                provenance: None,
             };
             let mut run = Box::pin(async {
-                if workflow {
+                if through_runner {
                     runner
                         .run(request, CancelToken::none(), ctx.event_tx.clone())
                         .await

@@ -3815,7 +3815,7 @@ mod tests {
             ConfirmationRequirement::MayReleasePendingRequests,
         ));
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record(true)], &[], &[], false, false);
+        picker.open(vec![record(true)], &[], &[], false, false, &[]);
         picker.set_editor(editor);
         let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
         terminal
@@ -4117,7 +4117,7 @@ mod tests {
             editor.activate(Control::Section(section));
             let expected: Vec<_> = editor.rows().into_iter().map(|row| row.control).collect();
             let mut picker = PermissionsPicker::new();
-            picker.open(vec![record(true)], &[], &[], false, false);
+            picker.open(vec![record(true)], &[], &[], false, false, &[]);
             picker.set_editor(editor);
             let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
             let mut visited = Vec::new();
@@ -4165,7 +4165,7 @@ mod tests {
     #[test_case(140; "wide")]
     fn manager_wheel_routes_to_the_editor_pane_not_inventory(width: u16) {
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record(true)], &[], &[], false, false);
+        picker.open(vec![record(true)], &[], &[], false, false, &[]);
         picker.set_editor(authority_change_editor(true));
         let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
         terminal
@@ -4197,7 +4197,7 @@ mod tests {
     #[test_case(40, 20; "manager_40x20")]
     fn short_manager_keeps_changes_full_values_and_confirmation_reachable(width: u16, height: u16) {
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record(true)], &[], &[], false, false);
+        picker.open(vec![record(true)], &[], &[], false, false, &[]);
         picker.set_editor(authority_change_editor(true));
         render_manager(&mut picker, width, height);
         assert!(picker.editor_mut().unwrap().preview_seen);
@@ -4319,7 +4319,7 @@ mod tests {
         let mut editor = registered_editor();
         editor.activate(Control::Section(Section::Targets));
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record(true)], &[], &[], false, false);
+        picker.open(vec![record(true)], &[], &[], false, false, &[]);
         picker.set_editor(editor);
         for _ in 0..MAX_FOCUS_STEPS {
             if picker.editor_mut().unwrap().focus == Control::Protection {
@@ -4374,7 +4374,7 @@ mod tests {
                             .filter(|predicate| predicate.changed)
                             .count();
                         let mut picker = PermissionsPicker::new();
-                        picker.open(vec![record(true)], &[], &[], false, false);
+                        picker.open(vec![record(true)], &[], &[], false, false, &[]);
                         picker.set_editor(editor);
                         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                         for predicate in 0..count {
@@ -4481,7 +4481,7 @@ mod tests {
                             _ => {}
                         }
                         let mut picker = PermissionsPicker::new();
-                        picker.open(vec![record(true)], &[], &[], false, false);
+                        picker.open(vec![record(true)], &[], &[], false, false, &[]);
                         picker.set_editor(editor);
                         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                         terminal

@@ -2,10 +2,9 @@
 //! triggers, keeps each automation's queue, starts firings on their own threads, answers their
 //! host calls, and journals everything as it happens. It publishes the mirror before each event,
 //! owns the pause latch and the delivery counters, and answers outbox claims in order with the
-//! signals sent before them. An `http()` request, a message, a workflow start and the release of
-//! a consumed message run off the actor, which serves on until they end. A firing's row holds the
-//! message it consumed until it keeps it or a release succeeds, so no crash loses one. The runs
-//! of the session that settle arrive from a forwarder as `workflow_finished` events.
+//! signals sent before them. An `http()` request, a message and the release of a consumed message
+//! run off the actor, which serves on until they end. A firing's row holds the message it consumed
+//! until it keeps it or a release succeeds, so no crash loses one.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -25,7 +24,7 @@ use caudra_automation::event::{
 };
 use caudra_automation::host::{
     ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, FailureKind, GoalSet, HostError,
-    HostResult, HttpRequest, Interruption, WorkflowRequest, request_hash,
+    HostResult, HttpRequest, Interruption, request_hash,
 };
 use caudra_automation::limits::{ActingMarks, LimitRefusal};
 use caudra_automation::matcher::{TopicMatcher, first_match};
@@ -85,9 +84,6 @@ use super::store::{
     session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
-use super::workflows::{
-    NO_WORKFLOWS, Settled, Workflows, forward, scratch_root, settled_again, start_failure,
-};
 use crate::peers::MessageKey;
 
 /// Firings that run at once in one session.
@@ -150,10 +146,6 @@ pub struct RuntimeDeps {
     /// Performs `http()` requests. Without one, `http()` stops the firing as unavailable in this
     /// build.
     pub http: Option<Arc<dyn HttpClient>>,
-    /// The session's workflow runtime, which `start_workflow()` starts runs through and whose
-    /// settled runs fire `workflow_finished`. Without one, `start_workflow()` fails as
-    /// unavailable and nothing fires.
-    pub workflows: Option<Arc<dyn Workflows>>,
 }
 
 /// One entry of the launch arming list, with where it came from.
@@ -229,35 +221,18 @@ struct Running {
     done_action: Option<u64>,
 }
 
-/// How an action left the actor: answered, or handed to the HTTP client, the session's peers or
-/// its workflow runtime with the sequence number it journals its end under.
+/// How an action left the actor: answered, or handed to the HTTP client or the session's peers
+/// with the sequence number it journals its end under.
 enum Acted {
     Replied(ActionReply),
-    Sending {
-        seq: u64,
-        prepared: Box<Prepared>,
-    },
-    Messaging {
-        seq: u64,
-        outgoing: Box<Outgoing>,
-    },
-    Starting {
-        seq: u64,
-        request: Box<WorkflowRequest>,
-    },
+    Sending { seq: u64, prepared: Box<Prepared> },
+    Messaging { seq: u64, outgoing: Box<Outgoing> },
 }
 
 /// How a request left the actor: answered, or as a dry run that answers off it.
 enum Answered {
     Now(AutomationResponse),
     Later(Box<DryRunJob>),
-}
-
-/// The end of a firing a stop released while its workflow start was in flight, journaled once
-/// the start's action ends, because ending the firing first would interrupt that action.
-struct Finishing {
-    automation: String,
-    end: AutomationFiringEnd,
 }
 
 /// The pending `after` delay of an `idle` or `needs_input` trigger. It runs on the monotonic
@@ -342,12 +317,6 @@ struct Manager {
     /// Releases in flight. Shutdown waits for them, so none is handed back twice.
     releasing: usize,
     work: WorkWatch,
-    workflows: Option<Arc<dyn Workflows>>,
-    /// Turns the runs that settle into commands. Dropping it stops it.
-    forwarder: Option<Task<()>>,
-    /// The firings with a workflow start in flight, by fire id, and the end of each one a stop
-    /// already released. Shutdown waits for them, so each start's action ends with its answer.
-    starting: HashMap<String, Option<Finishing>>,
     /// The dry runs, which shutdown never waits for.
     dry_runs: DryRuns,
     #[cfg(test)]
@@ -435,13 +404,6 @@ impl Manager {
         let outbox = Outbox::new(controls, &deps.config, deps.clock.now_ms());
         let (commands, inbox) = flume::unbounded();
         let (booting, booted) = flume::bounded(0);
-        let forwarder = deps.workflows.as_ref().map(|workflows| {
-            forward(
-                workflows.observe(),
-                scratch_root(&deps.state_dir, deps.session_id),
-                commands.clone(),
-            )
-        });
         let user_config_dir = deps.user_config_dir.or_else(|| config_dir().ok());
         let directories = AutomationDirs::resolve(
             (!deps.remote).then(|| session_dir(&deps.state_dir, deps.session_id)),
@@ -496,9 +458,6 @@ impl Manager {
             releases: Vec::new(),
             releasing: 0,
             work: WorkWatch::default(),
-            workflows: deps.workflows,
-            forwarder,
-            starting: HashMap::new(),
             dry_runs: DryRuns::new(),
             #[cfg(test)]
             hold: None,
@@ -556,11 +515,7 @@ impl Manager {
                 }
                 Some(Err(_)) => break,
             }
-            if self.stopping.is_some()
-                && self.running.is_empty()
-                && self.releasing == 0
-                && self.starting.is_empty()
-            {
+            if self.stopping.is_some() && self.running.is_empty() && self.releasing == 0 {
                 break;
             }
         }
@@ -637,9 +592,6 @@ impl Manager {
                 Ok(Acted::Messaging { seq, outgoing }) => {
                     self.send_message(fire_id, seq, *outgoing, reply);
                 }
-                Ok(Acted::Starting { seq, request }) => {
-                    self.start_workflow(fire_id, seq, *request, reply);
-                }
                 Err(error) => {
                     let _ = reply.send(Err(error));
                 }
@@ -655,25 +607,11 @@ impl Manager {
                     running.flight = None;
                 }
                 self.end_action(&fire_id, seq, end).await;
-                if let Some(reply) = reply {
-                    let _ = reply.send(answer);
-                }
-                if let Some(Some(finishing)) = self.starting.remove(&fire_id) {
-                    if let Some((name, reason)) = self.finish_row(&fire_id, finishing.end).await {
-                        self.finish_done(&name, reason.as_deref()).await;
-                    }
-                    self.publish(&finishing.automation);
-                }
+                let _ = reply.send(answer);
             }
             Command::Finished { fire_id, outcome } => {
                 self.finished(&fire_id, outcome).await;
                 self.pump().await;
-            }
-            Command::WorkflowSettled(settled) => {
-                if self.stopping.is_none() {
-                    self.workflow_settled(*settled).await;
-                    self.pump().await;
-                }
             }
             Command::CommissionFinished(detail) => {
                 if self.stopping.is_none() {
@@ -730,7 +668,6 @@ impl Manager {
     }
 
     async fn close(&mut self) {
-        drop(self.forwarder.take());
         registry::unregister(&self.shared);
         self.shared.store.clone().shutdown().await;
         if let Some(ack) = self.stopping.take() {
@@ -852,26 +789,14 @@ impl Manager {
     }
 
     /// Waiting one-shot events go back to their automations' queues in their original order;
-    /// the rest are dropped with the reason. A `workflow_finished` event too large to keep is
-    /// rebuilt from the run as the workflow runtime publishes it now.
+    /// the rest are dropped with the reason.
     async fn requeue(&mut self, pending: Vec<PendingFiring>) {
-        let runs = self.workflows.as_ref().map(|workflows| workflows.state());
-        let scratch = scratch_root(&self.state_dir, self.shared.session_id);
         for waiting in pending {
             let triggers = self
                 .armed
                 .get(&waiting.firing.automation)
                 .map(|armed| armed.entry.meta.triggers.as_slice());
-            let rebuilt = |key: &str| {
-                let detail = settled_again(&runs.as_ref()?.runs, key, &scratch)?;
-                Some(Event {
-                    fire_id: waiting.firing.fire_id.clone(),
-                    at: waiting.firing.queued_at.div_euclid(MILLIS_PER_SECOND),
-                    session: self.facts.clone(),
-                    detail: EventDetail::WorkflowFinished(detail),
-                })
-            };
-            match restore::requeue(&waiting, triggers, rebuilt) {
+            match restore::requeue(&waiting, triggers) {
                 Ok(event) => {
                     let order = self.next_order();
                     let next_seq = waiting.firing.action_count;
@@ -1841,14 +1766,6 @@ impl Manager {
             .collect()
     }
 
-    /// Queues a run that settled for every automation it matches, once per run and execution
-    /// epoch, whether the model, `/workflow` or an automation started it.
-    async fn workflow_settled(&mut self, settled: Settled) {
-        let Settled { key, detail } = settled;
-        self.route_once(key, EventDetail::WorkflowFinished(detail))
-            .await;
-    }
-
     /// Queues `detail` for every automation it matches that has not recorded `key` yet.
     async fn route_once(&mut self, key: String, detail: EventDetail) {
         for (name, index) in self.matching(&detail) {
@@ -2330,15 +2247,6 @@ impl Manager {
                 }
                 Err(error) => Err(error),
             },
-            ActionRequest::StartWorkflow(workflow) if self.workflows.is_some() => {
-                return Ok(Acted::Starting {
-                    seq,
-                    request: Box::new(workflow.clone()),
-                });
-            }
-            ActionRequest::StartWorkflow(_) => {
-                Err(Failure::new(FailureKind::Unavailable, NO_WORKFLOWS).into())
-            }
             ActionRequest::Http(_) => Err(not_in_this_build(kind)),
         };
         let end = match &performed {
@@ -2423,7 +2331,7 @@ impl Manager {
                     ..end
                 },
                 answer: answer.map(ActionReply::Http),
-                reply: Some(reply),
+                reply,
             });
         }));
     }
@@ -2489,63 +2397,9 @@ impl Manager {
                 seq,
                 end: AutomationActionEnd { target, ..end },
                 answer,
-                reply: Some(reply),
-            });
-        }));
-    }
-
-    /// Starts a run off the actor, as [`Self::send_http`] sends a request. A pause, a disarm or a
-    /// shutdown releases the firing at once but never cancels the start: its action ends once,
-    /// with the runtime's answer, and the end of a firing released meanwhile waits for it.
-    fn start_workflow(
-        &mut self,
-        fire_id: String,
-        seq: u64,
-        request: WorkflowRequest,
-        reply: flume::Sender<HostResult<ActionReply>>,
-    ) {
-        let (Some(workflows), Some(running)) = (&self.workflows, self.running.get(&fire_id)) else {
-            return;
-        };
-        let mut starting = workflows.start(request);
-        let stop = Arc::clone(&running.stop);
-        let commands = self.shared.commands.clone();
-        self.starting.insert(fire_id.clone(), None);
-        smol::spawn(async move {
-            let raced = future::or(async { Err(stop.raised().await) }, async {
-                Ok((&mut starting).await)
-            })
-            .await;
-            let (started, reply) = match raced {
-                Ok(started) => (started, Some(reply)),
-                Err(interruption) => {
-                    let _ = reply.send(Err(HostError::Interrupted(interruption)));
-                    (starting.await, None)
-                }
-            };
-            let (end, answer) = match started {
-                Ok(started) => (
-                    AutomationActionEnd {
-                        result: serde_json::to_string(&started).ok(),
-                        target: Some(started.run_id.clone()),
-                        ..action_end(ActionStatus::Done, None)
-                    },
-                    Ok(ActionReply::WorkflowStarted(started)),
-                ),
-                Err(error) => {
-                    let error = HostError::Failure(start_failure(&error));
-                    (error_end(&error), Err(error))
-                }
-            };
-            let _ = commands.send(Command::ActionDone {
-                fire_id,
-                seq,
-                end,
-                answer,
                 reply,
             });
-        })
-        .detach();
+        }));
     }
 
     /// Queues a `message` or `set_goal` item. `set_goal` fails with `goal_owned_by_autopilot`
@@ -2674,18 +2528,8 @@ impl Manager {
                     }),
                     done_action: done_action.filter(|_| outcome.end.commits()),
                 };
-                match self.starting.get_mut(fire_id) {
-                    Some(finishing) => {
-                        *finishing = Some(Finishing {
-                            automation: name.clone(),
-                            end,
-                        });
-                    }
-                    None => {
-                        if let Some((name, reason)) = self.finish_row(fire_id, end).await {
-                            self.finish_done(&name, reason.as_deref()).await;
-                        }
-                    }
+                if let Some((name, reason)) = self.finish_row(fire_id, end).await {
+                    self.finish_done(&name, reason.as_deref()).await;
                 }
                 self.record_outcome(&name, &outcome).await;
             }
@@ -3238,7 +3082,6 @@ impl Manager {
                 network: meta.network.clone(),
                 secrets: meta.secrets.clone(),
                 messaging: meta.messaging.clone(),
-                workflows: meta.workflows.clone(),
             },
             host_functions: self
                 .functions
@@ -4131,7 +3974,6 @@ state.seen = seen;"#;
                 facts: facts(),
                 clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
                 http: None,
-                workflows: None,
             }
         }
 
@@ -8254,514 +8096,6 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
         });
     }
 
-    mod with_workflows {
-        use caudra_automation::event::MAX_EVENT_BYTES;
-        use caudra_automation::host::WorkflowStarted;
-        use caudra_automation::snapshot::AutomationState;
-        use caudra_storage::workflow_scratch::WORKFLOW_SCRATCH_DIR;
-        use caudra_workflow::{RunSnapshot, RunStatus, RunUsage, SourceKind, WorkflowError};
-        use test_case::test_case;
-
-        use super::*;
-        use crate::automation::restore::RUN_MOVED_ON;
-        use crate::automation::testing::{
-            FakeWorkflows, HeldStart, SettleSource, settled_run, until,
-        };
-
-        const STARTER: &str = "starter";
-        const WATCHER: &str = "watcher";
-        const BYSTANDER: &str = "bystander";
-        const WORKFLOW: &str = "review-changes";
-        const OTHER_WORKFLOW: &str = "deep-research";
-        const DISPLAY_NAME: &str = "review-changes-2";
-        const RUN_ID: &str = "run-1";
-        const OTHER_RUN_ID: &str = "run-2";
-        const SENTINEL_RUN_ID: &str = "run-9";
-        const WORKFLOWS: &str = r#"workflows: ["review-changes"]"#;
-        const START: &str =
-            r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 24 })"#;
-        const SCOPE: &str = "main";
-        const AGENT_BUDGET: u32 = 24;
-        const FINISHED: &str = r#"{ kind: "workflow_finished", workflows: ["review-changes"] }"#;
-        const FAILED_ONLY: &str =
-            r#"{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["failed"] }"#;
-        const ONE_PER_HOUR: &str = "limits: { max_per_hour: 1 }";
-        /// Appends what each `workflow_finished` event shows to `state.seen`.
-        const SEEN_BODY: &str = r#"let seen = state.seen ?? [];
-seen.push({ run_id: event.run_id, name: event.name, workflow: event.workflow, status: event.status, report: event.report, result: event.result, error: event.error, scratch_dir: event.scratch_dir, agents: event.agents, tokens: event.tokens });
-state.seen = seen;"#;
-        /// Appends the run id of each event to `state.runs`.
-        const RUNS_BODY: &str = r#"let runs = state.runs ?? [];
-runs.push(event.run_id);
-state.runs = runs;"#;
-        const REPORT_LENGTH_BODY: &str = r#"await log("hold");
-state.report_bytes = event.report!.length;"#;
-        const REPORT: &str = "All green.";
-        const VERDICT: &str = "verdict";
-        const PASSED: &str = "passed";
-        const ERROR: &str = "one reviewer gave up";
-        const AGENTS: u32 = 3;
-        const TOKENS: u64 = 4_096;
-        const EPOCH: u64 = 1;
-        const LATE_REVISION: u64 = 7;
-        /// Larger than a stored event may be, within what a report may carry.
-        const STORED_REPORT_BYTES: usize = MAX_EVENT_BYTES * 2;
-        const SEEN_KEY: &str = "seen";
-        const RUNS_KEY: &str = "runs";
-        const STARTED_KEY: &str = "started";
-        const REPORT_BYTES_KEY: &str = "report_bytes";
-        const NOT_STARTED: &str = "the runtime must hand the start to the workflow runtime";
-        const ENDED_ONCE: &str = "the start's action must end once, with the runtime's answer";
-        const SHUTDOWN_WAITS_FOR_START: &str = "shutdown must wait for the start in flight";
-        const FIRES_ONCE_PER_EPOCH: &str = "a run must fire once per execution epoch";
-        const FILTERED: &str = "only a run of a listed workflow in a listed status may fire";
-        const NOT_A_CUT: &str = "the stored report must be cut by the size of the stored event";
-
-        struct Workflowed {
-            deps: RuntimeDeps,
-            workflows: Arc<FakeWorkflows>,
-            starts: flume::Receiver<HeldStart>,
-            settles: SettleSource,
-        }
-
-        fn workflowed(fixture: &Fixture, launch: &[&str]) -> Workflowed {
-            let (workflows, starts, settles) = FakeWorkflows::new();
-            Workflowed {
-                deps: RuntimeDeps {
-                    workflows: Some(Arc::clone(&workflows) as Arc<dyn Workflows>),
-                    ..fixture.deps(launch)
-                },
-                workflows,
-                starts,
-                settles,
-            }
-        }
-
-        fn started() -> WorkflowStarted {
-            WorkflowStarted {
-                run_id: RUN_ID.to_owned(),
-                name: DISPLAY_NAME.to_owned(),
-            }
-        }
-
-        fn run(run_id: &str, workflow: &str, status: RunStatus) -> RunSnapshot {
-            settled_run(run_id, workflow, status, EPOCH)
-        }
-
-        fn released(state: &AutomationState) -> bool {
-            state
-                .find(STARTER)
-                .is_some_and(|snapshot| snapshot.status != AutomationStatus::Running)
-        }
-
-        #[test]
-        fn a_started_run_answers_the_script_and_targets_its_action() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                let body = format!("state.{STARTED_KEY} = {START};");
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &body);
-                let workflowed = workflowed(&fixture, &[STARTER]);
-                let live = boot(workflowed.deps).await;
-
-                let held = workflowed.starts.recv_async().await.expect(NOT_STARTED);
-                held.answer(Ok(started()));
-                let completed = live.firing(STARTER, FiringStatus::Completed).await;
-
-                assert_eq!(
-                    held.request,
-                    WorkflowRequest {
-                        name: WORKFLOW.to_owned(),
-                        args: json!({ "scope": SCOPE }),
-                        agent_budget: Some(AGENT_BUDGET),
-                    }
-                );
-                assert_eq!(
-                    live.state_of(STARTER).await.value,
-                    json!({ STARTED_KEY: { "run_id": RUN_ID, "name": DISPLAY_NAME } })
-                );
-                let action = live.trace(&completed.fire_id).await.remove(0);
-                assert_eq!(
-                    (action.kind, action.status, action.target.as_deref()),
-                    (ActionKind::StartWorkflow, ActionStatus::Done, Some(RUN_ID))
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test_case(WorkflowError::Budget { requested: 99, max: 64 }, FailureKind::InvalidArgument; "budget")]
-        #[test_case(WorkflowError::UnknownWorkflow { name: WORKFLOW.into() }, FailureKind::Refused; "unknown_workflow")]
-        #[test_case(WorkflowError::Ambiguous { name: WORKFLOW.into(), scopes: vec![SourceKind::User] }, FailureKind::Refused; "ambiguous")]
-        #[test_case(WorkflowError::TrustRequired { name: WORKFLOW.into(), digest: "d1".into(), path: "p".into() }, FailureKind::Refused; "trust_required")]
-        #[test_case(WorkflowError::Invalid { name: WORKFLOW.into(), error: "bad".into() }, FailureKind::Refused; "invalid")]
-        #[test_case(WorkflowError::TooManyRuns { max: 4 }, FailureKind::Refused; "too_many_runs")]
-        #[test_case(WorkflowError::NotAdmitted("background admission is closed".into()), FailureKind::Refused; "not_admitted")]
-        #[test_case(WorkflowError::Unavailable, FailureKind::Unavailable; "unavailable")]
-        #[test_case(WorkflowError::Storage("disk full".into()), FailureKind::Unavailable; "storage")]
-        #[test_case(WorkflowError::Internal("bug".into()), FailureKind::Unavailable; "internal")]
-        #[test_case(WorkflowError::UnknownRun { run_id: RUN_ID.into() }, FailureKind::Unavailable; "unknown_run")]
-        #[test_case(WorkflowError::InvalidTransition { run_id: RUN_ID.into(), status: RunStatus::Active }, FailureKind::Unavailable; "invalid_transition")]
-        fn a_refused_start_fails_catchably_with_its_kind(error: WorkflowError, kind: FailureKind) {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &catching(START));
-                let workflowed = workflowed(&fixture, &[STARTER]);
-                let live = boot(workflowed.deps).await;
-
-                let held = workflowed.starts.recv_async().await.expect(NOT_STARTED);
-                held.answer(Err(error.clone()));
-                let completed = live.firing(STARTER, FiringStatus::Completed).await;
-
-                let message = error.to_string();
-                assert_eq!(live.state_of(STARTER).await.value, caught(kind, &message));
-                let action = live.trace(&completed.fire_id).await.remove(0);
-                assert_eq!(
-                    (action.status, action.error, action.target),
-                    (
-                        ActionStatus::Failed,
-                        Some(Failure::new(kind, message).to_string()),
-                        None
-                    )
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn without_workflows_a_start_fails_as_unavailable() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &catching(START));
-                let live = fixture.spawn(&[STARTER]).await;
-
-                live.firing(STARTER, FiringStatus::Completed).await;
-
-                assert_eq!(
-                    live.state_of(STARTER).await.value,
-                    caught(FailureKind::Unavailable, NO_WORKFLOWS)
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn the_actor_serves_claims_and_other_firings_while_a_start_is_in_flight() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &format!("{START};"));
-                fixture.script(BYSTANDER, &[ARMED], &[], HOLD_BODY);
-                let workflowed = workflowed(&fixture, &[STARTER, BYSTANDER]);
-                let live = boot(workflowed.deps).await;
-                let held = workflowed.starts.recv_async().await.expect(NOT_STARTED);
-
-                let claim = live.claim(fixture.gate()).await;
-                live.held().await;
-                live.release();
-                live.firing(BYSTANDER, FiringStatus::Completed).await;
-                let running = live.running();
-                held.answer(Ok(started()));
-                live.firing(STARTER, FiringStatus::Completed).await;
-
-                assert!(claim.is_none(), "{SERVED}");
-                assert_eq!(running, [STARTER], "{SERVED}");
-                live.stop().await;
-            });
-        }
-
-        #[test_case(AutomationRequest::Pause { by: PauseSource::Inspector }; "a_pause")]
-        #[test_case(disarm(STARTER); "a_disarm")]
-        fn a_stop_releases_the_firing_at_once_and_the_start_still_ends_its_action(
-            stop: AutomationRequest,
-        ) {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &format!("{START};"));
-                let workflowed = workflowed(&fixture, &[STARTER]);
-                let live = boot(workflowed.deps).await;
-                let held = workflowed.starts.recv_async().await.expect(NOT_STARTED);
-                let fire_id = live.firings(STARTER).remove(0).fire_id;
-
-                live.handle.request(stop).await.unwrap();
-                until(&live.handle, released).await;
-                held.answer(Ok(started()));
-                live.firing(STARTER, FiringStatus::Cancelled).await;
-                live.stop().await;
-
-                let journaled = fixture.journaled(&fire_id).await;
-                let action = journaled.actions.first().expect(NO_ACTION);
-                assert_eq!(
-                    (action.status, action.target.as_deref()),
-                    (ActionStatus::Done, Some(RUN_ID)),
-                    "{ENDED_ONCE}"
-                );
-            });
-        }
-
-        #[test]
-        fn a_shutdown_releases_the_firing_at_once_and_waits_for_the_start() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(STARTER, &[ARMED], &[WORKFLOWS], &format!("{START};"));
-                let workflowed = workflowed(&fixture, &[STARTER]);
-                let Live {
-                    runtime, handle, ..
-                } = boot(workflowed.deps).await;
-                let held = workflowed.starts.recv_async().await.expect(NOT_STARTED);
-                let fire_id = handle.state().recent[0].fire_id.clone();
-
-                let mut stopping = pin!(runtime.shutdown());
-                assert!(future::poll_once(&mut stopping).await.is_none());
-                until(&handle, released).await;
-                held.answer(Ok(started()));
-                stopping.await;
-
-                let journaled = fixture.journaled(&fire_id).await;
-                assert_eq!(journaled.firing.status, FiringStatus::Interrupted);
-                let action = journaled.actions.first().expect(NO_ACTION);
-                assert_eq!(
-                    (action.status, action.target.as_deref()),
-                    (ActionStatus::Done, Some(RUN_ID)),
-                    "{SHUTDOWN_WAITS_FOR_START}"
-                );
-            });
-        }
-
-        #[test]
-        fn a_settled_run_fires_workflow_finished_with_every_field() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[], SEEN_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-
-                workflowed.settles.settle(vec![RunSnapshot {
-                    display_name: DISPLAY_NAME.to_owned(),
-                    result: Some(json!({ "report": REPORT, VERDICT: PASSED })),
-                    error: Some(ERROR.to_owned()),
-                    usage: RunUsage {
-                        agents_admitted: AGENTS,
-                        tokens_used: TOKENS,
-                    },
-                    ..run(RUN_ID, WORKFLOW, RunStatus::Failed)
-                }]);
-                live.firing(WATCHER, FiringStatus::Completed).await;
-
-                let scratch_dir = fixture
-                    .state_dir
-                    .path()
-                    .join(WORKFLOW_SCRATCH_DIR)
-                    .join(fixture.session.id.to_string())
-                    .join(RUN_ID);
-                assert_eq!(
-                    live.state_of(WATCHER).await.value,
-                    json!({ SEEN_KEY: [{
-                        "run_id": RUN_ID,
-                        "name": DISPLAY_NAME,
-                        "workflow": WORKFLOW,
-                        "status": "failed",
-                        "report": { UNTRUSTED_TAG: REPORT },
-                        "result": { UNTRUSTED_TAG: { VERDICT: PASSED } },
-                        "error": { UNTRUSTED_TAG: ERROR },
-                        "scratch_dir": scratch_dir.to_string_lossy(),
-                        "agents": AGENTS,
-                        "tokens": TOKENS,
-                    }] })
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn the_workflows_and_statuses_filters_skip_other_runs() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FAILED_ONLY], &[], RUNS_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-
-                workflowed.settles.settle(vec![
-                    run(OTHER_RUN_ID, OTHER_WORKFLOW, RunStatus::Failed),
-                    run(RUN_ID, WORKFLOW, RunStatus::Completed),
-                    run(SENTINEL_RUN_ID, WORKFLOW, RunStatus::Failed),
-                ]);
-                live.firing(WATCHER, FiringStatus::Completed).await;
-
-                assert_eq!(live.firings(WATCHER).len(), 1, "{FILTERED}");
-                assert_eq!(
-                    live.state_of(WATCHER).await.value,
-                    json!({ RUNS_KEY: [SENTINEL_RUN_ID] }),
-                    "{FILTERED}"
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn a_run_fires_once_per_execution_epoch() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[], RUNS_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-                let settled = run(RUN_ID, WORKFLOW, RunStatus::Completed);
-
-                for runs in [
-                    settled.clone(),
-                    RunSnapshot {
-                        revision: LATE_REVISION,
-                        ..settled.clone()
-                    },
-                    settled_run(RUN_ID, WORKFLOW, RunStatus::Failed, EPOCH + 1),
-                    run(SENTINEL_RUN_ID, WORKFLOW, RunStatus::Completed),
-                ] {
-                    workflowed.settles.settle(vec![runs]);
-                }
-                let sentinel = json!(SENTINEL_RUN_ID);
-                let runs = loop {
-                    live.firing(WATCHER, FiringStatus::Completed).await;
-                    let state = live.state_of(WATCHER).await.value;
-                    if state[RUNS_KEY]
-                        .as_array()
-                        .is_some_and(|runs| runs.contains(&sentinel))
-                    {
-                        break state;
-                    }
-                };
-
-                assert_eq!(
-                    runs,
-                    json!({ RUNS_KEY: [RUN_ID, RUN_ID, SENTINEL_RUN_ID] }),
-                    "{FIRES_ONCE_PER_EPOCH}"
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn a_settle_past_max_per_hour_is_deferred() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[ONE_PER_HOUR], NOTIFY_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-
-                workflowed
-                    .settles
-                    .settle(vec![run(RUN_ID, WORKFLOW, RunStatus::Completed)]);
-                live.firing(WATCHER, FiringStatus::Completed).await;
-                workflowed
-                    .settles
-                    .settle(vec![run(OTHER_RUN_ID, WORKFLOW, RunStatus::Completed)]);
-                let deferred = live.firing(WATCHER, FiringStatus::Deferred).await;
-
-                assert!(deferred.deferred_until.is_some());
-                live.stop().await;
-            });
-        }
-
-        #[test]
-        fn a_settle_while_paused_is_recorded_paused() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[], RUNS_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-                let pause = AutomationRequest::Pause {
-                    by: PauseSource::Inspector,
-                };
-                live.handle.request(pause).await.unwrap();
-
-                workflowed
-                    .settles
-                    .settle(vec![run(RUN_ID, WORKFLOW, RunStatus::Completed)]);
-                let paused = live.firing(WATCHER, FiringStatus::Paused).await;
-
-                assert_eq!(paused.reason.as_deref(), Some(PAUSED_FROM_INSPECTOR));
-                live.stop().await;
-            });
-        }
-
-        #[test_case(true; "the_feed_ends_first")]
-        #[test_case(false; "the_runtime_stops_first")]
-        fn the_forwarder_ends_with_the_feed_or_the_runtime(feed_ends_first: bool) {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[], RUNS_BODY);
-                let workflowed = workflowed(&fixture, &[WATCHER]);
-                let live = boot(workflowed.deps).await;
-
-                if feed_ends_first {
-                    workflowed.settles.close().await;
-                    live.stop().await;
-                } else {
-                    live.stop().await;
-                    workflowed.settles.dropped().await;
-                }
-            });
-        }
-
-        #[test_case(EPOCH, None; "rebuilt_at_the_same_epoch")]
-        #[test_case(EPOCH + 1, Some(RUN_MOVED_ON); "dropped_once_the_run_moved_on")]
-        fn a_cut_workflow_event_comes_back_only_while_its_run_is_as_it_settled(
-            epoch_now: u64,
-            dropped: Option<&str>,
-        ) {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(WATCHER, &[FINISHED], &[], REPORT_LENGTH_BODY);
-                let report = json!({ "report": "r".repeat(STORED_REPORT_BYTES) });
-                let large = |run_id: &str, epoch: u64| RunSnapshot {
-                    result: Some(report.clone()),
-                    ..settled_run(run_id, WORKFLOW, RunStatus::Completed, epoch)
-                };
-                let first = workflowed(&fixture, &[WATCHER]);
-                let live = boot(first.deps).await;
-                first
-                    .settles
-                    .settle(vec![large(RUN_ID, EPOCH), large(OTHER_RUN_ID, EPOCH)]);
-                live.held().await;
-                until(&live.handle, |state| {
-                    state
-                        .recent
-                        .iter()
-                        .filter(|firing| firing.automation == WATCHER)
-                        .count()
-                        == 2
-                })
-                .await;
-                live.interrupt().await;
-
-                let second = workflowed(&fixture, &[WATCHER]);
-                second
-                    .workflows
-                    .publish(vec![large(OTHER_RUN_ID, epoch_now)]);
-                let live = boot(second.deps).await;
-                let requeued = match dropped {
-                    Some(reason) => {
-                        let firing = live.firing(WATCHER, FiringStatus::Dropped).await;
-                        assert_eq!(firing.reason.as_deref(), Some(reason));
-                        firing
-                    }
-                    None => {
-                        live.held().await;
-                        live.release();
-                        let firing = live.firing(WATCHER, FiringStatus::Completed).await;
-                        assert_eq!(
-                            live.state_of(WATCHER).await.value,
-                            json!({ REPORT_BYTES_KEY: STORED_REPORT_BYTES })
-                        );
-                        firing
-                    }
-                };
-
-                assert!(
-                    live.detail(&requeued.fire_id).await.event_cut,
-                    "{NOT_A_CUT}"
-                );
-                live.stop().await;
-            });
-        }
-    }
-
     #[cfg(unix)]
     mod with_peers {
         use std::fs::Permissions;
@@ -8955,7 +8289,7 @@ state.report_bytes = event.report!.length;"#;
     }
 
     mod dry_runs {
-        use caudra_automation::replay::{Answer, DRY_RUN_ID, STUB_STATUS};
+        use caudra_automation::replay::{Answer, STUB_STATUS};
         use caudra_automation::request::{
             REPLAY_EVENT_CUT, REPLAY_EVENT_UNREADABLE, REPLAY_NO_TRIGGER, REPLAY_NOT_FINISHED,
         };
@@ -8965,13 +8299,11 @@ state.report_bytes = event.report!.length;"#;
         use test_case::test_case;
 
         use super::*;
-        use crate::automation::testing::FakeWorkflows;
+        use crate::automation::dry_run::DRY_FIRE_ID;
 
         const SEEDED: &str = "fire-seeded";
         const MISSING: &str = "fire-missing";
         const SEEDED_DIGEST: &str = "seeded-digest";
-        const WORKFLOW: &str = "review-changes";
-        const WORKFLOWS: &str = r#"workflows: ["review-changes"]"#;
         /// The default [`TOPIC_ARGS`] declares.
         const DEFAULT_TOPIC: &str = "unset";
         const PAGE_PARAM: &str = "page";
@@ -9076,7 +8408,6 @@ await set_goal("{GOAL}");
 await send("{LEAD}", "{QUESTION}");
 await publish("{STATUS_TOPIC}", "{ANSWER}");
 await broadcast("{ANSWER}");
-await start_workflow("{WORKFLOW}", {{}});
 await pause_automations("{PAUSE_REASON}");
 {HOLD_BODY}
 done("{DONE_REASON}");"#,
@@ -9205,10 +8536,8 @@ done("{DONE_REASON}");"#,
                 let fixture = Fixture::new();
                 fixture.script(COURIER, &[ARMED], &[], COUNT_BODY);
                 let (sent, requests) = flume::unbounded();
-                let (workflows, starts, _settles) = FakeWorkflows::new();
                 let live = boot(RuntimeDeps {
                     http: Some(Arc::new(FakeHttp(sent))),
-                    workflows: Some(workflows as Arc<dyn Workflows>),
                     ..fixture.deps(&[COURIER])
                 })
                 .await;
@@ -9218,7 +8547,7 @@ done("{DONE_REASON}");"#,
                 fixture.script(
                     COURIER,
                     &[ARMED],
-                    &[&network, MESSAGING, WORKFLOWS],
+                    &[&network, MESSAGING],
                     &everything_body(),
                 );
                 live.barrier().await;
@@ -9243,7 +8572,7 @@ done("{DONE_REASON}");"#,
                     ),
                     (
                         original.fire_id.as_str(),
-                        DRY_RUN_ID,
+                        DRY_FIRE_ID,
                         FiringStatus::Completed,
                         &event,
                         false
@@ -9285,11 +8614,6 @@ done("{DONE_REASON}");"#,
                         (ActionKind::Send, Answer::Recorded, Some(LEAD)),
                         (ActionKind::Publish, Answer::Recorded, Some(STATUS_TOPIC)),
                         (ActionKind::Broadcast, Answer::Recorded, None),
-                        (
-                            ActionKind::StartWorkflow,
-                            Answer::Recorded,
-                            Some(DRY_RUN_ID)
-                        ),
                         (ActionKind::Pause, Answer::Recorded, None),
                         (ActionKind::Log, Answer::Recorded, None),
                         (ActionKind::Done, Answer::Recorded, None),
@@ -9301,10 +8625,7 @@ done("{DONE_REASON}");"#,
                 assert_eq!(live.state_of(COURIER).await, state, "{NOTHING_HAPPENS}");
                 assert_eq!(stored(&fixture), kept, "{NOTHING_STORED}");
                 assert!(live.events.is_empty(), "{NO_EVENTS}");
-                assert!(
-                    requests.is_empty() && calls.is_empty() && starts.is_empty(),
-                    "{NO_CALLS}"
-                );
+                assert!(requests.is_empty() && calls.is_empty(), "{NO_CALLS}");
                 live.stop().await;
             });
         }

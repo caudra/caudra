@@ -68,38 +68,51 @@ pub(crate) fn dispatch(lua: &Lua, event: &str, pattern: Option<&str>, data: Valu
         tracing::warn!(event, "autocmd dispatch exceeded max depth, skipping");
         return;
     };
-    let snapshot: Vec<(u64, Arc<str>, Function)> = {
-        let Some(mut store) = lua.app_data_mut::<AutocmdStore>() else {
-            return;
-        };
-        let Some(entries) = store.listeners.get_mut(event) else {
-            return;
-        };
-        let mut snapshot = Vec::new();
-        // Drop `once` entries now, at snapshot time: if a callback refires
-        // the same event they are already gone, so they stay exactly-once.
-        entries.retain(|e| {
-            let fires = pattern_matches(e.patterns.as_deref(), pattern);
-            if fires {
-                snapshot.push((e.id, Arc::clone(&e.plugin), e.callback.clone()));
-            }
-            !(fires && e.once)
-        });
-        snapshot
-    };
-    for (id, plugin, callback) in snapshot {
-        let ev = match make_ev_table(lua, id, event, pattern, &data) {
+    for listener in take_listeners(lua, event, pattern) {
+        let ev = match make_ev_table(lua, listener.id, event, pattern, &data) {
             Ok(ev) => ev,
             Err(e) => {
                 tracing::warn!(event, error = %e, "failed to build autocmd ev table");
                 return;
             }
         };
-        call_isolated::<()>(lua, &callback, ev, event, &plugin);
+        call_isolated::<()>(lua, &listener.callback, ev, event, &listener.plugin);
     }
 }
 
-fn make_ev_table(
+/// A callback that an event fires, taken from the store when the event fires.
+pub(crate) struct Listener {
+    pub id: u64,
+    pub plugin: Arc<str>,
+    pub callback: Function,
+}
+
+/// The callbacks `event` fires with `pattern`, in the order they were registered. `once`
+/// entries leave the store here, so a callback that fires the same event again never reaches
+/// them and they stay exactly-once.
+pub(crate) fn take_listeners(lua: &Lua, event: &str, pattern: Option<&str>) -> Vec<Listener> {
+    let Some(mut store) = lua.app_data_mut::<AutocmdStore>() else {
+        return Vec::new();
+    };
+    let Some(entries) = store.listeners.get_mut(event) else {
+        return Vec::new();
+    };
+    let mut listeners = Vec::new();
+    entries.retain(|e| {
+        let fires = pattern_matches(e.patterns.as_deref(), pattern);
+        if fires {
+            listeners.push(Listener {
+                id: e.id,
+                plugin: Arc::clone(&e.plugin),
+                callback: e.callback.clone(),
+            });
+        }
+        !(fires && e.once)
+    });
+    listeners
+}
+
+pub(crate) fn make_ev_table(
     lua: &Lua,
     id: u64,
     event: &str,
@@ -132,6 +145,11 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// `"SessionFocusChanged"`, `"SessionStatusChanged"`, and
 /// `"TaskStatusChanged"`. Plugins can also fire their own events with
 /// `exec_autocmds`.
+///
+/// The turn and tool events fire wherever a session runs: in the TUI,
+/// `caudra acp`, `caudra serve`, and `caudra -p`. Callbacks for host events
+/// run one at a time, in the order the events happened, and may call async
+/// functions such as `caudra.fs.write`.
 ///
 /// Each host event carries `data.session_id`. For `"SessionReset"` that
 /// is the session being left behind; the other events name the session now
@@ -202,7 +220,8 @@ fn del_autocmd(lua: &Lua, id: u64) -> LuaResult<()> {
 }
 
 /// Fire one or more events manually. Every matching autocmd callback
-/// runs synchronously before this function returns.
+/// runs synchronously before this function returns, so the callbacks it
+/// runs cannot call async functions.
 ///
 /// @param event string|string[] Event name or list of names to fire.
 /// @param opts table? Options:

@@ -245,40 +245,6 @@ const GROUPS_SUBS: &[Subcommand] = &[
     ),
 ];
 
-const RUN: &[Arg] = &[Arg::value(
-    "run",
-    "A run's display name or id",
-    Some(Source::WorkflowRuns),
-)
-.required()];
-const RESUMED_RUN: &[Arg] = &[
-    Arg::value(
-        "run",
-        "A run's display name or id",
-        Some(Source::WorkflowRuns),
-    )
-    .required(),
-    Arg::value("budget", "A new agent budget", None),
-];
-const WORKFLOW_SUBS: &[Subcommand] = &[
-    Subcommand::new(words::RUNS_ARG, "Open the runs picker", LEAF),
-    Subcommand::new(words::PAUSE_ARG, "Pause a run", Node::args(RUN)),
-    Subcommand::new(
-        words::RESUME_ARG,
-        "Resume a paused run",
-        Node::args(RESUMED_RUN),
-    ),
-    Subcommand::new(words::STOP_ARG, "Stop a run", Node::args(RUN)),
-];
-const WORKFLOW_LAUNCH: &[Arg] = &[
-    Arg::value("name", "A workflow to start", Some(Source::WorkflowNames)),
-    Arg::text(
-        "args",
-        "--agent-budget N, then a JSON object or the query",
-        None,
-    ),
-];
-
 const AUTOMATION_NAME: &[Arg] =
     &[Arg::value("name", "An automation", Some(Source::Automations)).required()];
 const ARMED_AUTOMATION: &[Arg] = &[
@@ -600,37 +566,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     )
     .main_only()
     .requires(&[Feature::AgentMessaging]),
-    BuiltinCommand::new("/workflows", "Browse, trust, and launch workflows", LEAF)
-        .main_only()
-        .requires(&[Feature::Workflows]),
-    BuiltinCommand::new(
-        "/workflow",
-        "Start a workflow, or list, pause, resume, and stop runs",
-        Node::with(WORKFLOW_SUBS, WORKFLOW_LAUNCH),
-    )
-    .main_only()
-    .requires(&[Feature::Workflows]),
-    BuiltinCommand::new(
-        "/deep-research",
-        "Research a question with the deep-research workflow",
-        Node::args(&[Arg::text("query", "The question to research", None).required()]),
-    )
-    .main_only()
-    .requires(&[Feature::Workflows]),
-    BuiltinCommand::new(
-        "/review-changes",
-        "Review a change from independent angles with the review-changes workflow",
-        Node::args(&[Arg::text("scope", "What to review, such as a branch or the staged changes", None).required()]),
-    )
-    .main_only()
-    .requires(&[Feature::Workflows]),
-    BuiltinCommand::new(
-        "/root-cause",
-        "Diagnose a failure with the root-cause workflow",
-        Node::args(&[Arg::text("failure", "The failure to diagnose", None).required()]),
-    )
-    .main_only()
-    .requires(&[Feature::Workflows]),
     BuiltinCommand::new(
         "/automations",
         "Inspect, trust, and pause automations, or arm and disarm one",

@@ -10,8 +10,11 @@ use strum::{EnumString, VariantNames};
 
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
+use crate::runtime::active_task_ui_refusal;
 
 pub(crate) const NO_UI_ERR: &str = "no interactive UI attached";
+pub(crate) const PROMPT_HINT_ERR: &str = "not available in a prompt hint";
+pub(crate) const TOOL_GUARD_ERR: &str = "not available in a tool guard";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
 
 #[derive(Clone, Default)]
@@ -582,11 +585,17 @@ pub enum UiAction {
 }
 
 /// Hand an action to the UI event loop. A full or closed channel means the
-/// same thing as a missing sender: nobody is there to run it.
+/// same thing as a missing sender: nobody is there to run it. A prompt hint
+/// never reaches the UI, which may be waiting for the hint to finish, and
+/// neither does a tool guard, which holds up the call it judges.
 pub(crate) fn ui_send(
+    lua: &Lua,
     tx: Option<&flume::Sender<UiAction>>,
     action: UiAction,
 ) -> Result<(), &'static str> {
+    if let Some(refusal) = active_task_ui_refusal(lua) {
+        return Err(refusal);
+    }
     tx.ok_or(NO_UI_ERR)?.try_send(action).map_err(|_| NO_UI_ERR)
 }
 
@@ -594,11 +603,12 @@ pub(crate) fn ui_send(
 /// works from a callback: the loop drains `UiAction` between frames, so a
 /// call at config load time would wait forever.
 pub(crate) async fn ui_roundtrip<T>(
+    lua: &Lua,
     tx: Option<&flume::Sender<UiAction>>,
     action: impl FnOnce(flume::Sender<T>) -> UiAction,
 ) -> Result<T, &'static str> {
     let (reply_tx, reply_rx) = flume::bounded(1);
-    ui_send(tx, action(reply_tx))?;
+    ui_send(lua, tx, action(reply_tx))?;
     reply_rx.recv_async().await.map_err(|_| UI_DROPPED_ERR)
 }
 
@@ -610,7 +620,7 @@ pub(crate) async fn ui_json_roundtrip(
     tx: Option<&flume::Sender<UiAction>>,
     action: impl FnOnce(flume::Sender<UiReply>) -> UiAction,
 ) -> LuaResult<Pair<Value>> {
-    let reply = try_pair!(ui_roundtrip(tx, action).await);
+    let reply = try_pair!(ui_roundtrip(lua, tx, action).await);
     let value = try_pair!(reply);
     Ok((Some(json_to_lua(lua, &value)?), None))
 }

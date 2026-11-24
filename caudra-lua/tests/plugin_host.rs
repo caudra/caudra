@@ -3,14 +3,22 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use caudra_agent::agent::tool_dispatch::{self, Emit};
+use caudra_agent::permissions::{PermissionManager, TOOL_GUARD_DENIED_PREFIX};
 use caudra_agent::tools::{
     DEADLINE_EXCEEDED, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    ParseError, Tool, ToolContext, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
-    ToolRegistry, ToolSource, test_support::stub_ctx, timeout_annotation,
+    ParseError, Tool, ToolAudience, ToolContext, ToolExecResult, ToolFailure, ToolInvocation,
+    ToolLive, ToolRegistry, ToolSource, test_support::stub_ctx, timeout_annotation,
 };
-use caudra_agent::{AgentMode, CancelToken, TokenScale, ToolOutput, ToolOutputLimits};
-use caudra_config::{AlwaysThinking, Effect, ToolKey, ToolOutputLines, TouchMode};
-use caudra_lua::{PluginError, PluginHost, WARM_TOOL_CAP};
+use caudra_agent::{
+    AgentMode, CancelToken, TokenScale, ToolDoneEvent, ToolOutput, ToolOutputLimits,
+};
+use caudra_config::{
+    AlwaysThinking, DefaultEffect, Effect, PermissionsConfig, ToolKey, ToolOutputLines, TouchMode,
+};
+use caudra_lua::{
+    GUARD_FAILED, INVALID_VERDICT, NO_REASON, PluginError, PluginHost, WARM_TOOL_CAP,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionRef;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -2073,6 +2081,261 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
         .join(JOB_BAD_CWD.strip_prefix("~/").unwrap());
     let expected = format!("{JOB_BAD_CWD_ERR_PREFIX}{}", expanded.display());
     assert!(out.contains(&expected), "got: {out}");
+}
+
+#[cfg(unix)]
+mod job_stdin {
+    use super::*;
+
+    const STDIN_MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+    const STDIN_LARGE_WRITE_BYTES: usize = 1024 * 1024;
+    const STDIN_NOT_PIPED_ERR: &str = r#"was not started with stdin = "pipe""#;
+    const STDIN_CLOSED_ERR: &str = "stdin is closed";
+    const STDIN_LIMIT_ERR: &str = "-byte limit";
+    const UNKNOWN_JOB_ERR: &str = "unknown job id";
+    const UNKNOWN_STDIN_ERR: &str = "unknown stdin";
+    const UNKNOWN_STREAM_ERR: &str = "unknown stream";
+
+    fn exec_job_handler(name: &str, handler_body: &str) -> Result<String, String> {
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let src = format!(
+            r#"caudra.api.register_tool({{
+            name = "{name}",
+            description = "drives a job",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                {handler_body}
+            end
+        }})"#,
+        );
+        host.load_source(name, &src).unwrap();
+        exec_tool(&reg, name, json!({}))
+    }
+
+    #[test_case::test_case(r#""hello\n""#, "hello queued=6" ; "string")]
+    #[test_case::test_case(r#"{ "a", "b", "" }"#, "a,b queued=4" ; "lines_with_trailing_newline")]
+    #[test_case::test_case(r#"{ "a", "b" }"#, "a,b queued=3" ; "lines_without_trailing_newline")]
+    fn chansend_round_trips_through_stdin_until_chanclose(data: &str, expected: &str) {
+        let handler = format!(
+            r#"local seen = {{}}
+        local queued
+        local id = caudra.fn.jobstart("cat", {{
+            stdin = "pipe",
+            on_stdout = function(_, line) seen[#seen + 1] = line end,
+            on_exit = function(_, code)
+                ctx:finish(table.concat(seen, ",") .. " queued=" .. queued .. " exit=" .. code)
+            end,
+        }})
+        queued = caudra.fn.chansend(id, {data})
+        caudra.fn.chanclose(id, "stdin")"#
+        );
+
+        let out = exec_job_handler("stdin_round_trip", &handler).unwrap();
+
+        assert_eq!(out, format!("{expected} exit=0"));
+    }
+
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("true")
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_NOT_PIPED_ERR
+    ; "chansend_without_pipe"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("true")
+    local _, err = pcall(caudra.fn.chanclose, id)
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_NOT_PIPED_ERR
+    ; "chanclose_without_pipe"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    caudra.fn.chanclose(id)
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_CLOSED_ERR
+    ; "chansend_after_chanclose"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    caudra.fn.jobstop(id)
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_CLOSED_ERR
+    ; "chansend_after_jobstop"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.chansend, 999999, "x")
+    return tostring(err)"#,
+    UNKNOWN_JOB_ERR
+    ; "chansend_unknown_job"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.chanclose, 999999)
+    return tostring(err)"#,
+    UNKNOWN_JOB_ERR
+    ; "chanclose_unknown_job"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    local _, err = pcall(caudra.fn.chanclose, id, "stdout")
+    caudra.fn.chanclose(id)
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    UNKNOWN_STREAM_ERR
+    ; "chanclose_unknown_stream"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.jobstart, "true", { stdin = "tty" })
+    return tostring(err)"#,
+    UNKNOWN_STDIN_ERR
+    ; "jobstart_unknown_stdin"
+)]
+    fn stdin_misuse_raises_an_error(handler: &str, expected: &str) {
+        let out = exec_job_handler("stdin_misuse", handler).unwrap();
+
+        assert!(out.contains(expected), "got: {out}");
+    }
+
+    #[test]
+    fn stdin_of_another_plugins_job_is_unreachable() {
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let owner_src = format!(
+            r#"local id = caudra.fn.jobstart("cat", {{ owner = "plugin", stdin = "pipe" }})
+        caudra.api.register_tool({{
+            name = "owner_job_id",
+            description = "reports the owner's job id",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return tostring(id) end,
+        }})
+        caudra.api.register_tool({{
+            name = "owner_send",
+            description = "sends to the owner's job",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return tostring(caudra.fn.chansend(id, "x")) end,
+        }})"#
+        );
+        let intruder_src = format!(
+            r#"caudra.api.register_tool({{
+            name = "intrude",
+            description = "tries another plugin's job",
+            schema = {STRING_NAME_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input)
+                local id = tonumber(input.name)
+                local _, send_err = pcall(caudra.fn.chansend, id, "x")
+                local _, close_err = pcall(caudra.fn.chanclose, id)
+                return tostring(send_err) .. "|" .. tostring(close_err)
+            end,
+        }})"#
+        );
+        host.load_source("stdin_owner", &owner_src).unwrap();
+        host.load_source("stdin_intruder", &intruder_src).unwrap();
+        let id = exec_tool(&reg, "owner_job_id", json!({})).unwrap();
+
+        let out = exec_tool(&reg, "intrude", json!({ "name": id })).unwrap();
+
+        let (send_err, close_err) = out.split_once('|').unwrap();
+        assert!(send_err.contains(UNKNOWN_JOB_ERR), "got: {send_err}");
+        assert!(close_err.contains(UNKNOWN_JOB_ERR), "got: {close_err}");
+        assert_eq!(exec_tool(&reg, "owner_send", json!({})).unwrap(), "1");
+    }
+
+    #[test]
+    fn plugin_owned_helper_answers_each_chansend() {
+        const EXPECTED_REPLIES: &str = "pong:one,pong:two";
+
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let src = format!(
+            r#"local replies = {{}}
+        local helper = caudra.fn.jobstart("while IFS= read -r line; do echo \"pong:$line\"; done", {{
+            owner = "plugin",
+            stdin = "pipe",
+            on_stdout = function(_, line) replies[#replies + 1] = line end,
+        }})
+        caudra.api.register_tool({{
+            name = "ask_helper",
+            description = "sends a line to the helper",
+            schema = {STRING_NAME_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input)
+                return tostring(caudra.fn.chansend(helper, {{ input.name, "" }}))
+            end,
+        }})
+        caudra.api.register_tool({{
+            name = "helper_replies",
+            description = "reports the helper's replies",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return table.concat(replies, ",") end,
+        }})"#
+        );
+        host.load_source("stdin_helper", &src).unwrap();
+
+        for (line, queued) in [("one", "4"), ("two", "4")] {
+            assert_eq!(
+                exec_tool(&reg, "ask_helper", json!({ "name": line })).unwrap(),
+                queued
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let replies = exec_tool(&reg, "helper_replies", json!({})).unwrap();
+            if replies == EXPECTED_REPLIES {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper did not answer: {replies}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn chansend_queues_past_the_pipe_buffer_and_refuses_past_its_limit() {
+        let handler = format!(
+            r#"local id = caudra.fn.jobstart("sleep 30", {{ stdin = "pipe" }})
+        local queued = caudra.fn.chansend(id, string.rep("x", {STDIN_LARGE_WRITE_BYTES}))
+        local _, err = pcall(caudra.fn.chansend, id, string.rep("x", {STDIN_MAX_QUEUED_BYTES}))
+        caudra.fn.jobstop(id)
+        caudra.fn.jobwait(id)
+        return queued .. "|" .. tostring(err)"#
+        );
+
+        let out = exec_job_handler("stdin_limit", &handler).unwrap();
+
+        let (queued, err) = out.split_once('|').unwrap();
+        assert_eq!(queued, STDIN_LARGE_WRITE_BYTES.to_string());
+        assert!(err.contains(STDIN_LIMIT_ERR), "got: {err}");
+    }
+
+    #[test]
+    fn chansend_to_an_exited_reader_still_delivers_exit() {
+        let handler = format!(
+            r#"local id = caudra.fn.jobstart("exit 3", {{
+            stdin = "pipe",
+            on_exit = function(_, code) ctx:finish("exit=" .. code) end,
+        }})
+        caudra.fn.chansend(id, string.rep("x", {STDIN_LARGE_WRITE_BYTES}))"#
+        );
+
+        let out = exec_job_handler("stdin_broken_pipe", &handler).unwrap();
+
+        assert_eq!(out, "exit=3");
+    }
 }
 
 #[test]
@@ -4729,4 +4992,206 @@ fn job_callbacks_fire_while_command_handler_parked() {
         .recv_timeout(Duration::from_secs(5))
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, caudra_lua::UiAction::Flash(msg) if msg == "job:hi"));
+}
+
+const GUARD_PLUGIN: &str = "gate";
+const ECHO_TOOL: &str = "echo_";
+const ECHO_MSG: &str = "hello";
+const GUARD_REASON: &str = "echo is off limits";
+const GUARD_CWD: &str = "/tmp";
+const GUARD_CALL_ID: &str = "guarded";
+const PASSING_GUARD: &str = "caudra.api.register_tool_guard(function() end)";
+const NO_GUARD: &str = "local _ = 1";
+const NIL_TEXT: &str = "nil";
+const NESTED_TOOL: &str = "nested_echo";
+
+fn deny_echo_guard() -> String {
+    format!(
+        r#"caudra.api.register_tool_guard(function(call)
+            if call.tool == "{ECHO_TOOL}" then
+                return {{ decision = "deny", reason = "{GUARD_REASON}" }}
+            end
+        end)"#
+    )
+}
+
+fn guard_denial(plugin: &str, reason: &str) -> String {
+    format!("{TOOL_GUARD_DENIED_PREFIX} {plugin}: {reason}")
+}
+
+/// A host with the echo tool, and a context whose permissions allow every call once the host's
+/// tool guards let it through.
+fn guarded_host() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("echo_plugin", ECHO_PLUGIN).unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+        PermissionsConfig {
+            default: DefaultEffect::Allow,
+            ..Default::default()
+        },
+        GUARD_CWD.into(),
+        host.plugin_rules(),
+    ));
+    (reg, host, ctx)
+}
+
+fn dispatch(reg: &ToolRegistry, ctx: &ToolContext, name: &str, input: Value) -> ToolDoneEvent {
+    smol::block_on(tool_dispatch::run(
+        reg,
+        None,
+        GUARD_CALL_ID.into(),
+        name,
+        &input,
+        ctx,
+        Emit::Silent,
+    ))
+}
+
+fn echo(reg: &ToolRegistry, ctx: &ToolContext) -> ToolDoneEvent {
+    dispatch(reg, ctx, ECHO_TOOL, json!({ "msg": ECHO_MSG }))
+}
+
+#[test]
+fn a_tool_guard_denies_with_its_reason_and_passes_with_nil() {
+    let (reg, host, ctx) = guarded_host();
+    host.load_source(GUARD_PLUGIN, &deny_echo_guard()).unwrap();
+
+    let done = echo(&reg, &ctx);
+    assert!(done.is_error);
+    assert_eq!(
+        done.output.as_text(),
+        guard_denial(GUARD_PLUGIN, GUARD_REASON)
+    );
+
+    host.load_source(GUARD_PLUGIN, PASSING_GUARD).unwrap();
+    let done = echo(&reg, &ctx);
+    assert!(!done.is_error, "{}", done.output.as_text());
+    assert_eq!(done.output.as_text(), ECHO_MSG);
+}
+
+#[test_case::test_case(r#"error("boom")"#, GUARD_FAILED ; "raises")]
+#[test_case::test_case(r#"return "deny""#, INVALID_VERDICT ; "returns_a_string")]
+#[test_case::test_case(r#"return { decision = "allow" }"#, INVALID_VERDICT ; "returns_an_allow")]
+#[test_case::test_case(r#"return { decision = "deny" }"#, NO_REASON ; "denies_without_a_reason")]
+fn a_tool_guard_that_misbehaves_denies(body: &str, reason: &str) {
+    let (reg, host, ctx) = guarded_host();
+    let src = format!("caudra.api.register_tool_guard(function() {body} end)");
+    host.load_source(GUARD_PLUGIN, &src).unwrap();
+
+    let done = echo(&reg, &ctx);
+    assert!(done.is_error);
+    assert!(
+        done.output
+            .as_text()
+            .starts_with(&guard_denial(GUARD_PLUGIN, reason)),
+        "{}",
+        done.output.as_text()
+    );
+}
+
+/// A guard that never answers denies the call, and the host still serves what comes after it.
+#[test_case::test_case("while true do end" ; "busy_loop")]
+#[test_case::test_case("caudra.async.await(1, function(_cb) end)" ; "parked_await")]
+fn a_tool_guard_that_never_answers_denies_without_hanging_the_host(body: &str) {
+    let (reg, host, ctx) = guarded_host();
+    let src = format!("caudra.api.register_tool_guard(function() {body} end)");
+    host.load_source(GUARD_PLUGIN, &src).unwrap();
+
+    let done = echo(&reg, &ctx);
+    assert!(done.is_error);
+    assert!(
+        done.output.as_text().starts_with(TOOL_GUARD_DENIED_PREFIX),
+        "{}",
+        done.output.as_text()
+    );
+
+    host.load_source(GUARD_PLUGIN, PASSING_GUARD).unwrap();
+    let done = echo(&reg, &ctx);
+    assert_eq!(done.output.as_text(), ECHO_MSG);
+}
+
+#[test_case::test_case(true ; "reload")]
+#[test_case::test_case(false ; "unload")]
+fn dropping_a_plugin_drops_its_tool_guards(reload: bool) {
+    let (reg, host, ctx) = guarded_host();
+    host.load_source(GUARD_PLUGIN, &deny_echo_guard()).unwrap();
+    assert!(echo(&reg, &ctx).is_error);
+
+    match reload {
+        true => host.load_source(GUARD_PLUGIN, NO_GUARD).unwrap(),
+        false => host.unload(GUARD_PLUGIN).unwrap(),
+    }
+    assert_eq!(echo(&reg, &ctx).output.as_text(), ECHO_MSG);
+}
+
+#[test]
+fn a_tool_guard_sees_the_call_and_who_makes_it() {
+    let (reg, host, mut ctx) = guarded_host();
+    let src = r#"caudra.api.register_tool_guard(function(call)
+        return {
+            decision = "deny",
+            reason = table.concat({
+                call.tool, call.input.msg, call.model, call.audience, call.mode,
+                call.session_id, tostring(call.called_as),
+            }, "|"),
+        }
+    end)"#;
+    host.load_source(GUARD_PLUGIN, src).unwrap();
+    let session = SessionRef::generate();
+    ctx.session_id = Some(session.clone());
+    ctx.audience = ToolAudience::MAIN;
+
+    let done = echo(&reg, &ctx);
+    let seen = [
+        ECHO_TOOL,
+        ECHO_MSG,
+        &ctx.model.spec(),
+        ToolAudience::MAIN.name().unwrap(),
+        AgentMode::Build.name(),
+        session.as_str(),
+        NIL_TEXT,
+    ]
+    .join("|");
+    assert_eq!(done.output.as_text(), guard_denial(GUARD_PLUGIN, &seen));
+}
+
+/// Any guard's denial wins, whichever plugin's guard runs first.
+#[test_case::test_case("a_pass", "b_deny" ; "denial_runs_last")]
+#[test_case::test_case("b_pass", "a_deny" ; "denial_runs_first")]
+fn one_denying_tool_guard_denies(passing: &str, denying: &str) {
+    let (reg, host, ctx) = guarded_host();
+    host.load_source(passing, PASSING_GUARD).unwrap();
+    host.load_source(denying, &deny_echo_guard()).unwrap();
+
+    let done = echo(&reg, &ctx);
+    assert_eq!(done.output.as_text(), guard_denial(denying, GUARD_REASON));
+}
+
+/// A Lua tool's own tool call is guarded while that tool waits for it, without either waiting
+/// for the other.
+#[test]
+fn a_tool_guard_judges_a_call_a_lua_tool_makes() {
+    let (reg, host, ctx) = guarded_host();
+    host.load_source(GUARD_PLUGIN, &deny_echo_guard()).unwrap();
+    let src = format!(
+        r#"caudra.api.register_tool({{
+            name = "{NESTED_TOOL}",
+            description = "calls echo",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(_, ctx)
+                local out, err = caudra.agent.call_tool(ctx, "{ECHO_TOOL}", {{ msg = "{ECHO_MSG}" }})
+                return err or out
+            end,
+        }})"#
+    );
+    host.load_source("nested_plugin", &src).unwrap();
+
+    let done = dispatch(&reg, &ctx, NESTED_TOOL, json!({}));
+    assert_eq!(
+        done.output.as_text(),
+        guard_denial(GUARD_PLUGIN, GUARD_REASON)
+    );
 }

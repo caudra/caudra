@@ -22,7 +22,7 @@ use crate::AgentMode;
 pub use crate::agent::budget::Spend;
 use crate::agent::budget::{Overrun, RunBudget};
 use crate::agent::subagent::{TaskIdentity, TaskModel};
-use crate::agent::task_runner::{SubagentTaskRunner, TaskRequest, TaskRunner, WorkflowHostContext};
+use crate::agent::task_runner::{SubagentTaskRunner, TaskHostContext, TaskRequest, TaskRunner};
 use crate::cancel::CancelToken;
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::tools::{MEMORY_TOOL_NAME, ToolFilter};
@@ -46,7 +46,7 @@ const NO_BLOCK: &str = "(no learned block yet)";
 /// A session's task host narrowed to what a learner may do: `code` and
 /// `memory` only, no recall or memory nudges, nobody to ask, history held to this project,
 /// and a task history of its own that nothing persists.
-pub fn learner_host(mut host: WorkflowHostContext) -> WorkflowHostContext {
+pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
     host.config.memory_nudges = false;
@@ -118,12 +118,7 @@ pub struct Ran {
 
 /// Runs the learner on `host` with `prompt`, stopping it at the first cap it
 /// reaches.
-pub async fn run(
-    host: Arc<WorkflowHostContext>,
-    run_id: i64,
-    prompt: String,
-    spend: &Spend,
-) -> Ran {
+pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend: &Spend) -> Ran {
     let (events_tx, events_rx) = flume::unbounded();
     let (trigger, cancel) = CancelToken::new();
     let request = TaskRequest {
@@ -138,7 +133,6 @@ pub async fn run(
         },
         output_schema: Some(Value::clone(&OUTPUT_SCHEMA)),
         call_id: format!("{CALL_PREFIX}{run_id}"),
-        provenance: None,
     };
     let runner = SubagentTaskRunner::new(host);
     let task = runner.run(request, cancel, EventSender::new(events_tx, 0));

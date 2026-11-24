@@ -76,47 +76,6 @@ declare namespace mcp {
   function call(server: string, name: string, arguments_: Record<string, unknown>, options?: CallOptions): Promise<Result>;
 }
 
-declare namespace workflow {
-  interface StartOptions {
-    arguments?: Record<string, unknown>;
-    goal?: string;
-    budget?: number;
-    model?: string;
-    concurrency?: number;
-  }
-  interface Definition {
-    id: string;
-    description: string;
-    arguments: Record<string, unknown>;
-    source: "builtin" | "project" | "user";
-  }
-  interface Run {
-    id: string;
-    workflow: string;
-    state: "queued" | "running" | "completed" | "failed";
-    phase: string;
-    startedAt: string;
-    completedAt?: string;
-    result?: unknown;
-  }
-  interface ListOptions {
-    state?: Run["state"];
-    limit?: number;
-    cursor?: string;
-  }
-  interface Event {
-    sequence: number;
-    phase: string;
-    message: string;
-    timestamp: string;
-  }
-  function list(): Promise<Definition[]>;
-  function start(name: string, options?: StartOptions): Promise<Run>;
-  function status(id: string): Promise<Run>;
-  function cancel(id: string, reason?: string): Promise<void>;
-  function history(id: string, options?: ListOptions): Promise<Event[]>;
-}
-
 declare namespace automation {
   interface Definition {
     id: string;

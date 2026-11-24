@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::StateDir;
 use crate::agents::{self, AgentError, NewAgent, agent_id};
 use crate::chains::{self, ChainError, ChainStamp, LinkRecipient, MailLink, chain_stamp};
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::AgentId;
 use crate::mail_events::EventKind;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Schema 58: the queue, one row per receiving agent with its admission and
 /// chain position, and the outcome records.

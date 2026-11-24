@@ -10,7 +10,6 @@ use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
-use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
 
 use super::automations::automation_section;
@@ -262,7 +261,6 @@ pub struct WireHostSections {
     pub execution_mode: WireSelectedMode,
     pub restored: WireRestored,
     pub tasks: Option<WireTasks>,
-    pub workflows: Option<WorkflowState>,
     /// The mirror the session's automation runtime published once it booted.
     pub automations: Option<AutomationState>,
     pub transcript: WireTranscriptRef,
@@ -300,10 +298,6 @@ impl HostReads<'_> {
                 .background
                 .as_ref()
                 .map(|background| background.snapshot().project()),
-            workflows: resources
-                .workflow
-                .as_ref()
-                .map(|workflow| WorkflowState::clone(&workflow.state())),
             automations: runtimes.and_then(automation_section),
             transcript: WireTranscriptRef::of(&resources.history.load()),
             goal,

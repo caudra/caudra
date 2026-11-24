@@ -223,10 +223,11 @@ fn runtime_resolver(
                     skipped.jit,
                     Arc::clone(&registry),
                     Some(cwd.clone()),
+                    false,
                 )?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
-                        .into_config(false)?;
+                        .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
                 config.storage.snapshots.enabled &= !skipped.snapshots;
                 config.permissions = if runtime.is_remote() {
                     caudra_config::load_global_permissions()
@@ -251,11 +252,8 @@ fn runtime_resolver(
                 };
                 Ok(AcpRuntime {
                     custom_commands: Arc::from(custom_commands),
-                    prompt_slots: Arc::new(
-                        plugin_host
-                            .event_handle()
-                            .collect_prompt_slots(&config.agent),
-                    ),
+                    prompt_slots: Some(Arc::new(plugin_host.event_handle())),
+                    session_hooks: Some(Arc::new(plugin_host.event_handle())),
                     host_lua: Some(Arc::new(SessionLua {
                         lua: plugin_host.event_handle(),
                         forks: Arc::clone(&forks),
@@ -371,7 +369,7 @@ pub(super) fn prepare(
 
     let mut plugin_host = super::cli_plugin_host(cli, Arc::new(ToolRegistry::default()))?;
     let mut config = super::load_settings(&plugin_host, &cli.startup, &cwd, true)?
-        .into_config(false)
+        .into_config_with_plugin_tools(false, &plugin_host.tool_names())
         .context("invalid config")?;
     config.permissions = caudra_config::load_global_permissions();
     super::apply_startup_policy(&mut config, cli.startup.features);

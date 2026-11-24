@@ -77,7 +77,6 @@ const LIST_INVENTORY_TTL: Duration = Duration::from_secs(30);
 const LIST_CAPACITY_MESSAGE: &str =
     "Workspace listing inventory capacity is exhausted; retry after expiry";
 const PROJECT_ASSET_HASH_BUFFER_BYTES: usize = 64 * 1_024;
-const WORKFLOW_SCRIPT_SUFFIXES: [&str; 2] = [".ts", ".js"];
 #[cfg(target_os = "linux")]
 const LIST_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
@@ -2788,19 +2787,6 @@ fn project_asset_kind(path: &str) -> Option<(ProjectAssetKind, ProjectAssetTrust
     {
         return Some((ProjectAssetKind::Command, ProjectAssetTrust::Declarative));
     }
-    if parts.len() == 3
-        && parts[0] == ".caudra"
-        && parts[1] == "workflows"
-        && !parts[2].starts_with('.')
-        && WORKFLOW_SCRIPT_SUFFIXES
-            .iter()
-            .any(|suffix| parts[2].ends_with(suffix))
-    {
-        return Some((
-            ProjectAssetKind::Workflow,
-            ProjectAssetTrust::ClientApprovalRequired,
-        ));
-    }
     if parts.as_slice() == [".caudra", "permissions.toml"] {
         return Some((
             ProjectAssetKind::Permissions,
@@ -5068,9 +5054,6 @@ mod tests {
         fs::create_dir_all(root.join(".caudra/skills/release"))
             .await
             .unwrap();
-        fs::create_dir_all(root.join(".caudra/workflows"))
-            .await
-            .unwrap();
         fs::create_dir_all(root.join(".caudra/commands/nested"))
             .await
             .unwrap();
@@ -5094,9 +5077,6 @@ mod tests {
             .await
             .unwrap();
         fs::write(root.join(".caudra/skills/release/SKILL.md"), "skill")
-            .await
-            .unwrap();
-        fs::write(root.join(".caudra/workflows/review.ts"), "workflow")
             .await
             .unwrap();
         fs::write(root.join(".caudra/commands/review.md"), "command")
@@ -5123,7 +5103,6 @@ mod tests {
             ".caudra/config.toml",
             ".caudra/commands/run.sh",
             ".caudra/commands/nested/deep.md",
-            ".caudra/workflows/unsafe.sh",
             ".agents/commands/not-project-compatible.md",
             ".config/opencode/commands/global-only.md",
         ] {
@@ -5159,7 +5138,6 @@ mod tests {
                 ".caudra/commands/review.md",
                 ".caudra/permissions.toml",
                 ".caudra/skills/release/SKILL.md",
-                ".caudra/workflows/review.ts",
                 ".claude/commands/compat.md",
                 ".opencode/commands/build.md",
                 "AGENTS.md",
@@ -5170,32 +5148,30 @@ mod tests {
                 ProjectAssetKind::Instructions
                 | ProjectAssetKind::Skill
                 | ProjectAssetKind::Command => ProjectAssetTrust::Declarative,
-                ProjectAssetKind::Workflow => ProjectAssetTrust::ClientApprovalRequired,
                 ProjectAssetKind::Permissions => ProjectAssetTrust::MixedReviewRequired,
             };
             assert_eq!(asset.trust, expected);
         }
-        let workflow = discovered
+        let skill = discovered
             .manifest
             .assets
             .iter()
-            .find(|asset| asset.kind == ProjectAssetKind::Workflow)
+            .find(|asset| asset.kind == ProjectAssetKind::Skill)
             .unwrap();
-        assert_eq!(workflow.trust, ProjectAssetTrust::ClientApprovalRequired);
         let read = group
             .workspace_read_project_asset(
                 &ReadProjectAssetRequest {
                     version: ContractVersion::V1,
                     binding: binding.clone(),
-                    path: workflow.path.clone(),
-                    expected_revision: workflow.revision.clone(),
+                    path: skill.path.clone(),
+                    expected_revision: skill.revision.clone(),
                     max_bytes: MAX_PROJECT_ASSET_READ_BYTES,
                 },
                 &CancellationToken::new(),
             )
             .await
             .unwrap();
-        assert_eq!(read.content.as_str(), "workflow");
+        assert_eq!(read.content.as_str(), "skill");
         assert_eq!(read.encoding, ProjectAssetEncoding::Utf8);
 
         let permissions = discovered

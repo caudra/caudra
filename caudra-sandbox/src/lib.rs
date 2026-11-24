@@ -71,7 +71,7 @@ pub enum Error {
     PauseUnsupported,
     #[error("borrowed sandboxes detach by default; destructive control requires explicit approval")]
     Borrowed,
-    #[error("sandbox has a local runtime, session writer, active workflow, or unresolved mutation")]
+    #[error("sandbox has a local runtime, session writer, or unresolved mutation")]
     Busy,
     #[error("invalid sandbox lifecycle store")]
     Store,
