@@ -4,8 +4,8 @@ import { caudraMeta } from "@/acp/meta"
 import { isOpen } from "@/chat/calls"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
-import { NO_TURNS, NO_USAGE, type Turn, type Turns } from "@/chat/turns"
-import type { ChatEvent, ChatItem, ChatSession, Transcript } from "@/chat/types"
+import { editTurns, NO_TURNS, NO_USAGE, type Turn, type Turns } from "@/chat/turns"
+import type { ChatEvent, ChatItem, ChatSession, MessageItem, Transcript } from "@/chat/types"
 import { TRANSCRIPT_PAGE_MESSAGES, type TaskRun, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
 
@@ -23,6 +23,7 @@ const TOOL_PREFIX = "tool:"
 const DRAFTING = "drafting"
 const AWAITING_APPROVAL = "awaitingApproval"
 const encoder = new TextEncoder()
+const timedMessages = new WeakMap<MessageItem, MessageItem>()
 
 export type ReadPosition = number | "end"
 
@@ -247,8 +248,22 @@ function pendingCall(id: string, name: string): ChatEvent {
   }
 }
 
-/** One frame of the child's own session, as it streamed. Progress is its
- * parent's `childPrefill`, never part of the conversation. */
+/** The message a live frame prompts the child with, which starts its next turn. */
+function promptId(event: ChatEvent): string | null {
+  return event.type === "update" && event.update.sessionUpdate === "user_message_chunk" ? updateId(event.update) : null
+}
+
+/** The child's live session with its running turn ended at `now`. */
+function turnEnded(live: ChatSession, now: number | null): ChatSession {
+  const turns = editTurns(live.turns)
+  turns.end("finished", now)
+  return { ...live, turn: null, turns: turns.done(), revision: live.revision + 1 }
+}
+
+/** One frame of the child's own session, as it streamed, at `now`. Progress
+ * is its parent's `childPrefill`, never part of the conversation. A prompt
+ * that streams live starts a running turn, which runs until the next prompt
+ * or the child's end. */
 export function applyLive(conversation: ChildConversation, event: ChatEvent, now: number | null): ChildConversation {
   if (event.type === "prefill") return conversation
   let applied: ChatEvent = event
@@ -273,7 +288,9 @@ export function applyLive(conversation: ChildConversation, event: ChatEvent, now
       if (owner !== null) next = { ...next, owners: { ...next.owners, [id]: owner } }
     }
   }
-  return compose({ ...next, live: reduce(next.live, [applied], now) })
+  const prompt = now === null ? null : promptId(applied)
+  const live = prompt === null || next.live.turn?.promptId === prompt ? next.live : { ...next.live, turn: { promptId: prompt } }
+  return compose({ ...next, live: reduce(live, [applied], now) })
 }
 
 function insertPage(pages: readonly HeldPage[], page: HeldPage): HeldPage[] {
@@ -337,11 +354,13 @@ export function applySave(conversation: ChildConversation, save: TranscriptSaved
   return { ...conversation, history: { ...history, invocationId: save.invocationId, told, stale: history.stale || !history.stableIds, failed: false } }
 }
 
-/** The child ended: the next read of its tail tells whether its saved
- * transcript is whole, and which live items it never saved. A child seen
- * whole live reads it too, once. */
-export function applyEnd(conversation: ChildConversation): ChildConversation {
-  return conversation.history.finished ? conversation : { ...conversation, history: { ...conversation.history, stale: true, failed: false } }
+/** The child ended at `now`, and so did the turn it ran: the next read of
+ * its tail tells whether its saved transcript is whole, and which live items
+ * it never saved. A child seen whole live reads it too, once. */
+export function applyEnd(conversation: ChildConversation, now: number | null): ChildConversation {
+  const { live, history } = conversation
+  const ended = live.turn === null ? conversation : compose({ ...conversation, live: turnEnded(live, now) })
+  return history.finished ? ended : { ...ended, history: { ...history, stale: true, failed: false } }
 }
 
 export function applyEarlier(conversation: ChildConversation): ChildConversation {
@@ -492,6 +511,37 @@ function sameItems(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((key, index) => key === b[index])
 }
 
+/** Whether a turn drawn before still shows what `source` says of it, with `prompt` and `items`. */
+function sameTurn(before: Turn, source: Turn, prompt: string | null, items: readonly string[]): boolean {
+  return (
+    before.prompt === prompt &&
+    before.state === source.state &&
+    before.startedAt === source.startedAt &&
+    before.endedAt === source.endedAt &&
+    before.usage === source.usage &&
+    before.replayed === source.replayed &&
+    sameItems(before.items, items)
+  )
+}
+
+/** A saved turn with what this page saw of it live: when it ran, and what it used. */
+function timedTurn(saved: Turn, live: Turns): Turn {
+  const id = saved.prompt === null ? undefined : live.owner[saved.prompt]
+  const seen = id === undefined ? undefined : live.byId[id]
+  if (seen === undefined || seen.prompt !== saved.prompt) return saved
+  return { ...saved, state: seen.state, startedAt: seen.startedAt, endedAt: seen.endedAt, usage: seen.usage, ...(seen.replayed === undefined ? {} : { replayed: seen.replayed }) }
+}
+
+/** A saved message with how long it took, which only its live copy says,
+ * the same object for as long as the two are. */
+function timedMessage(saved: MessageItem, durationMs: number): MessageItem {
+  const known = timedMessages.get(saved)
+  if (known?.durationMs === durationMs) return known
+  const timed = { ...saved, durationMs }
+  timedMessages.set(saved, timed)
+  return timed
+}
+
 function noticeTurn(id: string): Turn {
   return { id, prompt: null, items: [], state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE }
 }
@@ -534,7 +584,7 @@ export function compose(conversation: ChildConversation): ChildConversation {
   const addTurn = (id: string, source: Turn, prompt: string | null, items: string[], rev: number) => {
     const before = previous.turns.byId[id]
     order.push(id)
-    byId[id] = before !== undefined && before.prompt === prompt && before.state === source.state && sameItems(before.items, items) ? before : { ...source, id, prompt, items }
+    byId[id] = before !== undefined && sameTurn(before, source, prompt, items) ? before : { ...source, id, prompt, items }
     revs[id] = rev
     for (const key of prompt === null ? items : [prompt, ...items]) owner[key] = id
   }
@@ -542,13 +592,17 @@ export function compose(conversation: ChildConversation): ChildConversation {
     for (const turnId of saved.transcript.turns.order) {
       const turn = saved.transcript.turns.byId[turnId]
       const keys = withNotices(turn.prompt === null ? turn.items : [turn.prompt, ...turn.items])
-      addTurn(`${SAVED_TURN_PREFIX}${turnId}`, turn, turn.prompt, keys.filter((key) => key !== turn.prompt), saved.transcript.turns.revs[turnId] ?? 0)
+      addTurn(`${SAVED_TURN_PREFIX}${turnId}`, timedTurn(turn, live.turns), turn.prompt, keys.filter((key) => key !== turn.prompt), saved.transcript.turns.revs[turnId] ?? 0)
     }
     for (const id of Object.keys(saved.ids)) {
       const key = toolKey(id)
       const mine = live.entities[key]
       const kept = saved.transcript.entities[key]
       if (mine !== undefined && kept !== undefined && !terminal(kept) && (terminal(mine) || !history.settled[id])) entities[key] = mine
+    }
+    for (const [key, mine] of Object.entries(live.entities)) {
+      const kept = saved.transcript.entities[key]
+      if (mine.type === "message" && mine.durationMs !== undefined && kept?.type === "message" && kept.durationMs === undefined) entities[key] = timedMessage(kept, mine.durationMs)
     }
   }
   for (const turnId of live.turns.order) {
