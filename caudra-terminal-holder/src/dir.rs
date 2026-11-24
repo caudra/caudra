@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::client::{Event, Reader, connect};
 use crate::error::Error;
@@ -20,6 +20,9 @@ const CLOSE_ALL_INSTANCE: &str = "close-all";
 
 /// How long [`close_all`] waits for the holders to report their shells' exit.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the log of a holder that ended abnormally stays to diagnose it.
+const STALE_LOG_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn socket_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(id.to_string()).with_extension(SOCKET_EXTENSION)
@@ -42,6 +45,40 @@ pub fn sockets(dir: &Path) -> Vec<(u64, PathBuf)> {
         .collect();
     found.sort();
     found
+}
+
+/// Removes the logs in `dir` that no holder's socket sits beside and that
+/// nothing wrote to in [`STALE_LOG_AGE`]: those of holders that ended
+/// abnormally. Run it once the sockets no holder listens on are gone.
+/// Returns how many it removed.
+pub fn remove_stale_logs(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let Some(stale_before) = SystemTime::now().checked_sub(STALE_LOG_AGE) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension() == Some(OsStr::new(LOG_EXTENSION)))
+        .filter(|path| {
+            let id = path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .and_then(|stem| stem.parse().ok());
+            id.is_some_and(|id| fs::symlink_metadata(socket_path(dir, id)).is_err())
+        })
+        .filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| {
+                metadata.is_file()
+                    && metadata
+                        .modified()
+                        .is_ok_and(|modified| modified < stale_before)
+            })
+        })
+        .filter(|path| fs::remove_file(path).is_ok())
+        .count()
 }
 
 /// How many holders in `dir` accept a connection.
@@ -115,18 +152,23 @@ pub(crate) fn secure_dir(dir: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, Permissions};
+    use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::time::{Duration, SystemTime};
 
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{DIR_MODE, log_path, secure_dir, socket_path, sockets};
+    use super::{
+        DIR_MODE, STALE_LOG_AGE, log_path, remove_stale_logs, secure_dir, socket_path, sockets,
+    };
     use crate::error::Error;
 
     const PERMISSION_BITS: u32 = 0o777;
+    const ID: u64 = 7;
+    const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS
@@ -170,5 +212,39 @@ mod tests {
         fs::write(temp.path().join("notes.sock"), "").unwrap();
         let ids: Vec<u64> = sockets(temp.path()).into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, [2, 10]);
+    }
+
+    fn written_ago(path: &Path, ago: Duration) {
+        File::create(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - ago)
+            .unwrap();
+    }
+
+    #[test_case(STALE_LOG_AGE + A_DAY, false, true ; "stale_without_a_socket")]
+    #[test_case(STALE_LOG_AGE + A_DAY, true, false ; "stale_beside_a_socket")]
+    #[test_case(STALE_LOG_AGE - A_DAY, false, false ; "recent")]
+    fn remove_stale_logs_removes_only_old_logs_of_gone_holders(
+        ago: Duration,
+        socket: bool,
+        removed: bool,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let log = log_path(temp.path(), ID);
+        written_ago(&log, ago);
+        let _listener = socket.then(|| UnixListener::bind(socket_path(temp.path(), ID)).unwrap());
+
+        assert_eq!(remove_stale_logs(temp.path()), usize::from(removed));
+        assert_eq!(log.exists(), !removed);
+    }
+
+    #[test]
+    fn remove_stale_logs_leaves_other_logs() {
+        let temp = TempDir::new().unwrap();
+        let other = temp.path().join("notes.log");
+        written_ago(&other, STALE_LOG_AGE + A_DAY);
+
+        assert_eq!(remove_stale_logs(temp.path()), 0);
+        assert!(other.exists());
     }
 }

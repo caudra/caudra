@@ -297,6 +297,7 @@ fn exit_while_detached_reaches_the_next_client() {
     assert!(attached.text().contains("bye"));
     drop(attached);
     poll_until("the holder removes its socket", || !spec.socket.exists());
+    assert!(!log_path(&terminals.dir, spec.id).exists());
 }
 
 #[test_case("sleep 1000", SIGHUP_EXIT ; "hangup")]
@@ -308,6 +309,7 @@ fn close_ends_the_shell_and_the_holder(command: &str, expected: i32) {
     attached.writer.close().unwrap();
     assert_eq!(attached.wait_exit(), expected);
     poll_until("the holder removes its socket", || !spec.socket.exists());
+    assert!(!log_path(&terminals.dir, spec.id).exists());
     poll_until("the shell is gone", || !alive(pid));
 }
 

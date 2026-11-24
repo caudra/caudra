@@ -2311,6 +2311,7 @@ impl Terminals {
             adopted,
             removed = adoption.removed,
             refused = adoption.refused,
+            stale_logs = adoption.stale_logs,
             last_id = adoption.last_id,
             elapsed_ms = started.elapsed().as_millis(),
             "adopted held terminals"

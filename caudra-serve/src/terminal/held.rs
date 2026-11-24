@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use caudra_storage::StateDir;
 use caudra_terminal_holder::{
     Error as HolderError, Event, HOLD_COMMAND, Info, Reader, Scope, Size, Spec, Writer,
-    ZYGOTE_COMMAND, Zygote, connect, socket_path, sockets, spawn as spawn_holder,
+    ZYGOTE_COMMAND, Zygote, connect, remove_stale_logs, socket_path, sockets,
+    spawn as spawn_holder,
 };
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::mpsc;
@@ -123,6 +124,8 @@ pub(super) struct Adoption {
     pub removed: usize,
     /// Holders that refused this server, which run on.
     pub refused: usize,
+    /// Old logs of holders that ended abnormally.
+    pub stale_logs: usize,
     /// The highest id any server handed out.
     pub last_id: u64,
 }
@@ -169,7 +172,8 @@ impl Holding {
     }
 
     /// Attaches to every holder in the directory, replaying all the output
-    /// each kept, and removes the sockets no holder listens on.
+    /// each kept, and removes the sockets no holder listens on and the old
+    /// logs of holders that ended abnormally.
     pub(super) fn adopt(&self, node: NodeChanges, left_running: &'static AtomicUsize) -> Adoption {
         let found = sockets(&self.dir);
         let mut adoption = Adoption {
@@ -177,6 +181,7 @@ impl Holding {
             found: found.len(),
             removed: 0,
             refused: 0,
+            stale_logs: 0,
             last_id: read_last_id(&self.dir),
         };
         for (id, socket) in found {
@@ -207,6 +212,7 @@ impl Holding {
                 }
             }
         }
+        adoption.stale_logs = remove_stale_logs(&self.dir);
         adoption
     }
 
@@ -785,12 +791,17 @@ impl Write for HeldInput {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, Permissions};
+    use std::fs::{self, File, Permissions};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, SystemTime};
 
-    use caudra_terminal_holder::{Error as HolderError, Manager, Scope, Spec, socket_path};
+    use caudra_terminal_holder::{
+        Error as HolderError, Manager, Scope, Spec, log_path, socket_path,
+    };
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -798,6 +809,7 @@ mod tests {
         Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, read_last_id,
         reattach_delays, write_last_id,
     };
+    use crate::node::NodeChanges;
     use crate::terminal::Shared;
 
     const PERMISSION_BITS: u32 = 0o777;
@@ -808,6 +820,11 @@ mod tests {
     const REFUSAL: &str = "refused";
     const SYSTEMD_RUN_FAILS: &str = "#!/bin/sh\nexit 1\n";
     const HOLDER_REFUSES: &str = "#!/bin/sh\necho 'error: refused'\n";
+    /// Past the week a holder's log stays after it ended abnormally.
+    const LONG_AGO: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+    const ENDED_ALONE: u64 = 5;
+    const ENDED_UNADOPTED: u64 = 6;
+    static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
     /// Holders in `dir` whose scopes the script `systemd_run` starts.
     fn scoped(dir: &Path, systemd_run: &str) -> Holding {
@@ -832,6 +849,27 @@ mod tests {
             cols: 80,
             rows: 24,
             argv: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn adoption_removes_old_logs_of_holders_that_ended() {
+        let dir = TempDir::new().unwrap();
+        let holding = scoped(dir.path(), SYSTEMD_RUN_FAILS);
+        drop(UnixListener::bind(socket_path(dir.path(), ENDED_UNADOPTED)).unwrap());
+        for id in [ENDED_ALONE, ENDED_UNADOPTED] {
+            File::create(log_path(dir.path(), id))
+                .unwrap()
+                .set_modified(SystemTime::now() - LONG_AGO)
+                .unwrap();
+        }
+
+        let adoption = holding.adopt(NodeChanges::default(), &LEFT_RUNNING);
+
+        assert_eq!((adoption.removed, adoption.stale_logs), (1, 2));
+        for id in [ENDED_ALONE, ENDED_UNADOPTED] {
+            assert!(!log_path(dir.path(), id).exists());
+            assert!(!socket_path(dir.path(), id).exists());
         }
     }
 

@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{self, Path};
+use std::path::{self, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -136,16 +136,17 @@ pub(crate) fn run(launch: Launch, mut ready: impl Write) -> c_int {
 struct Log {
     file: Option<File>,
     id: u64,
+    path: PathBuf,
 }
 
 impl Log {
-    fn open(path: &Path, id: u64) -> Self {
+    fn open(path: PathBuf, id: u64) -> Self {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(LOG_MODE)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
+            .open(&path)
             .ok();
         if let Some(file) = &file
             && file
@@ -154,7 +155,14 @@ impl Log {
         {
             file.set_len(0).ok();
         }
-        Self { file, id }
+        Self { file, id, path }
+    }
+
+    /// Removes the log of a holder that ended as it should, which has
+    /// nothing left to diagnose.
+    fn remove(&mut self) {
+        self.file = None;
+        fs::remove_file(&self.path).ok();
     }
 
     fn line(&mut self, message: fmt::Arguments) {
@@ -274,7 +282,7 @@ impl Holder {
             .parent()
             .unwrap_or(Path::new(path::MAIN_SEPARATOR_STR));
         secure_dir(dir)?;
-        let mut log = Log::open(&log_path(dir, spec.id), spec.id);
+        let mut log = Log::open(log_path(dir, spec.id), spec.id);
         let size = Size {
             cols: spec.cols,
             rows: spec.rows,
@@ -337,8 +345,7 @@ impl Holder {
             }
         };
         match end {
-            End::Delivered => self.log.line(format_args!("exit delivered, ending")),
-            End::Closed => self.log.line(format_args!("closed, ending")),
+            End::Delivered | End::Closed => self.log.remove(),
             End::Expired => self.log.line(format_args!(
                 "no client collected the exit in {:?}, ending",
                 self.exit_ttl

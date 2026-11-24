@@ -18,7 +18,7 @@ mod sys;
 mod zygote;
 
 pub use client::{Event, Reader, Writer, connect};
-pub use dir::{close_all, log_path, running, socket_path, sockets};
+pub use dir::{close_all, log_path, remove_stale_logs, running, socket_path, sockets};
 pub use error::{Error, ProtocolError, SpecError};
 pub use launch::{HOLD_COMMAND, hold_main, spawn};
 pub use protocol::{Info, Size, VERSION};
