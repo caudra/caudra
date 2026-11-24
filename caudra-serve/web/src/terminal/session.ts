@@ -9,7 +9,7 @@ import type { TerminalSize } from "@/terminal/api"
 import type { PlacedMark, ScreenMark } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { extraKeyBytes, withAlt, withControl, type KeyRowKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, withAlt, withControl, withFn, type KeyRowKey } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
@@ -91,6 +91,8 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   controlHeld: (held: boolean) => void
   /** Only a key row with Alt says it. */
   altHeld?: (held: boolean) => void
+  /** Only the app, which holds Fn from its volume up key, says it. */
+  fnHeld?: (held: boolean) => void
   clipboard: (text: string, source: "osc" | "selection") => void
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -293,11 +295,18 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     alt = held
     host.altHeld?.(held)
   }
+  let fn = false
+  const setFn = (held: boolean) => {
+    fn = held
+    host.fnHeld?.(held)
+  }
   const keyed = xterm.onData((data) => {
-    const controlled = control ? withControl(data) : data
+    const typed = fn ? withFn(data, { applicationCursor: xterm.modes.applicationCursorKeysMode }) : data
+    const controlled = control ? withControl(typed) : typed
     send(alt ? withAlt(controlled) : controlled, false)
     setControl(false)
     setAlt(false)
+    setFn(false)
   })
   const binary = xterm.onBinary((data) => send(data, true))
   const copied = xterm.onSelectionChange(() => {
@@ -408,6 +417,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       overlay.draw([])
       setControl(false)
       setAlt(false)
+      setFn(false)
       xterm.write(NOTHING, () => {
         prompts.dispose()
         reportsChanges = false
@@ -430,6 +440,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     press: (key: KeyRowKey) => {
       if (key === "Control") setControl(!control)
       else if (key === "Alt") setAlt(!alt)
+      else if (key === "Fn") setFn(!fn)
       else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control, alt }), true)
     },
     dispose: () => {

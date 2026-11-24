@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { extraKeyBytes, withAlt, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
 
 const NORMAL = { applicationCursor: false, control: false, alt: false }
 const APPLICATION = { ...NORMAL, applicationCursor: true }
@@ -64,4 +64,35 @@ test.each([
   ["\x1b[A", "\x1b[A"]
 ])("Ctrl with %j sends %j", (typed, bytes) => {
   expect(withControl(typed)).toBe(bytes)
+})
+
+test.each<[string, boolean, string]>([
+  ["w", false, "\x1b[A"],
+  ["W", false, "\x1b[A"],
+  ["a", false, "\x1b[D"],
+  ["s", true, "\x1bOB"],
+  ["d", true, "\x1bOC"],
+  ["p", false, "\x1b[5~"],
+  ["n", true, "\x1b[6~"],
+  ["t", false, "\t"],
+  ["e", false, "\x1b"],
+  ["i", false, "\x1b[2~"],
+  ["h", false, "~"],
+  ["u", false, "_"],
+  ["l", false, "|"],
+  [".", false, "\x1c"],
+  ["b", false, "\x1bb"],
+  ["F", false, "\x1bf"],
+  ["x", false, "\x1bx"],
+  ["1", false, "\x1bOP"],
+  ["4", false, "\x1bOS"],
+  ["5", false, "\x1b[15~"],
+  ["6", false, "\x1b[17~"],
+  ["9", false, "\x1b[20~"],
+  ["0", false, "\x1b[21~"],
+  ["c", false, "c"],
+  ["ws", false, "ws"],
+  ["\x1b[A", false, "\x1b[A"]
+])("Fn with %j, application cursor %p, sends %j", (typed, applicationCursor, bytes) => {
+  expect(withFn(typed, { applicationCursor })).toBe(bytes)
 })

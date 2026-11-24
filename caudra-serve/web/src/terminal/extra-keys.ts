@@ -11,10 +11,23 @@ const CASE_BIT = 0x20
 const CONTROL_FIRST = 0x40
 const CONTROL_LAST = 0x5f
 const CONTROL_MASK = 0x1f
+/** Termux's Fn layer: the keys a letter stands for while Fn is held. */
+const FN_KEYS: Record<string, ExtraKey> = {
+  w: "ArrowUp", a: "ArrowLeft", s: "ArrowDown", d: "ArrowRight",
+  p: "PageUp", n: "PageDown", t: "Tab", e: "Escape",
+}
+/** The rest of Termux's Fn layer: Insert, symbols, Alt+b, Alt+f and Alt+x for readline and Emacs, Ctrl+\, and F1 to
+ * F10 on the digits. */
+const FN_TEXT: Record<string, string> = {
+  i: `${ESC}[2~`, h: "~", u: "_", l: "|", ".": "\x1c",
+  b: `${ESC}b`, f: `${ESC}f`, x: `${ESC}x`,
+  "1": `${ESC}OP`, "2": `${ESC}OQ`, "3": `${ESC}OR`, "4": `${ESC}OS`, "5": `${ESC}[15~`,
+  "6": `${ESC}[17~`, "7": `${ESC}[18~`, "8": `${ESC}[19~`, "9": `${ESC}[20~`, "0": `${ESC}[21~`,
+}
 
 export type ExtraKey = "Escape" | "Tab" | keyof typeof CURSOR_FINALS | keyof typeof PAGE_NUMBERS
-/** A key the row holds down until the next key. */
-export type Latch = "Control" | "Alt"
+/** A key the row holds down until the next key. Only the app's volume up holds Fn. */
+export type Latch = "Control" | "Alt" | "Fn"
 export type KeyRowKey = ExtraKey | Latch
 
 export const SHOW_KEYBOARD = "Show keyboard"
@@ -80,4 +93,14 @@ export function withControl(typed: string): string {
  * passes unchanged. */
 export function withAlt(typed: string): string {
   return [...typed].length === 1 ? ESC + typed : typed
+}
+
+/** `typed` as Fn held with it sends it, after Termux's map, in either case: WASD the arrows, P and N the page keys,
+ * T Tab, E Escape, and the digits F1 to F10. Any other character, a paste or a key's sequence passes unchanged. */
+export function withFn(typed: string, { applicationCursor }: { applicationCursor: boolean }): string {
+  if (typed.length !== 1) return typed
+  const lower = typed.toLowerCase()
+  const key = FN_KEYS[lower]
+  if (key !== undefined) return extraKeyBytes(key, { applicationCursor, control: false, alt: false })
+  return FN_TEXT[lower] ?? typed
 }

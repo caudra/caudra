@@ -77,6 +77,24 @@ test("Alt holds for one key, alone or with Control, and tells the host", () => {
   expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
 })
 
+test("Fn holds for one key, follows the cursor key mode, and tells the host", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const fnHeld = mock()
+  const session = open({ input, fnHeld })
+  session.press("Fn")
+  session.xterm.input("w", true)
+  session.xterm.input("w", true)
+  await draw(session, "\x1b[?1h")
+  session.press("Fn")
+  session.press("Control")
+  session.xterm.input("s", true)
+  session.press("Fn")
+  session.press("Fn")
+  session.xterm.input("1", true)
+  expect(input.mock.calls).toEqual([["\x1b[A", false], ["w", false], ["\x1bOB", false], ["1", false]])
+  expect(fnHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
+})
+
 test("the keyboard field asks for no suggestions or corrections", () => {
   const field = open({}).xterm.textarea
   expect(["autocomplete", "autocapitalize", "autocorrect", "spellcheck"].map((name) => field?.getAttribute(name))).toEqual(["off", "off", "off", "false"])
