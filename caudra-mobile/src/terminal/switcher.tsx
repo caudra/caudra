@@ -9,7 +9,7 @@ import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { THIS_MACHINE } from "~/sessions/new-session"
-import { TerminalStatePill, terminalMeta } from "~/terminal/rows"
+import { TerminalPills, terminalMeta } from "~/terminal/rows"
 import { ActionMenu, type MenuAction } from "~/ui/action-menu"
 import { HeaderTitleButton } from "~/ui/header-title-button"
 import { IconButton } from "~/ui/icon-button"
@@ -51,7 +51,7 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
         testID: `switch-terminal-${terminalKey(terminal.id, nodeOf(terminal))}`,
         icon: icons.terminal,
         title: terminalLabel(terminal),
-        pills: <TerminalStatePill terminal={terminal} />,
+        pills: <TerminalPills terminal={terminal} />,
         meta: remotes.length > 0 ? [machine(terminal), terminalMeta(terminal)].filter(Boolean).join(MACHINE_SEPARATOR) : terminalMeta(terminal),
         selected: here,
         onPress: () => {

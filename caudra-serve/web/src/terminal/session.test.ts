@@ -242,6 +242,60 @@ test("after a reset, the replay copies, rings and notifies nothing until its liv
   expect(clipboard.mock.calls).toEqual([["new", "osc"]])
 })
 
+const CLIPBOARD = "copied"
+const QUERY_BEL = "\x1b]52;c;?\x07"
+const QUERY_ST = "\x1b]52;c;?\x1b\\"
+const ANSWER = `\x1b]52;c;${btoa(CLIPBOARD)}`
+
+/** Runs every pending promise job. */
+const settled = () => new Promise((done) => setTimeout(done))
+
+test.each([
+  ["BEL", [QUERY_BEL], `${ANSWER}\x07`],
+  ["ST", [QUERY_ST], `${ANSWER}\x1b\\`],
+  ["ST in a write of its own", [QUERY_ST.slice(0, -1), QUERY_ST.slice(-1)], `${ANSWER}\x1b\\`],
+])("a live clipboard query ended with %s is answered with the same end", async (_, writes, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const clipboardRead = mock(async (_targets: string) => CLIPBOARD)
+  const session = open({ input, clipboardRead })
+  await Promise.all(writes.map((output) => draw(session, output)))
+  await settled()
+  expect(clipboardRead.mock.calls).toEqual([["c"]])
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+test("a replayed clipboard query reads nothing, and one the host refuses is left unanswered", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const clipboardRead = mock(async (): Promise<string | null> => null)
+  const session = open({ input, clipboardRead })
+  session.reset()
+  await draw(session, QUERY_BEL)
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, QUERY_BEL)
+  await settled()
+  expect(clipboardRead).toHaveBeenCalledTimes(1)
+  expect(input).not.toHaveBeenCalled()
+})
+
+test("an answer read after a reset stays out of the new stream", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const read = Promise.withResolvers<string | null>()
+  const session = open({ input, clipboardRead: () => read.promise })
+  await draw(session, QUERY_BEL)
+  session.reset()
+  read.resolve(CLIPBOARD)
+  await settled()
+  expect(input).not.toHaveBeenCalled()
+})
+
+test("without a host that reads the clipboard, a query goes unanswered", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  await draw(session, QUERY_BEL)
+  await settled()
+  expect(input).not.toHaveBeenCalled()
+})
+
 const DEVICE_ATTRIBUTES = "\x1b[c"
 
 test("a replay answers none of its queries, and the live output after it does", async () => {

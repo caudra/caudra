@@ -2,12 +2,16 @@ import { expect, test } from "bun:test"
 
 import {
   cleanText,
+  clipboardAnswer,
   MAX_CLIPBOARD_BYTES,
   MAX_PROMPT_MARKS,
+  OSC_BEL,
   OSC_KITTY_NOTIFY,
   OSC_NOTIFY,
   OSC_RXVT,
+  OSC_ST,
   parseClipboard,
+  parseClipboardQuery,
   parseCwd,
   parseNotification,
   parseProgress,
@@ -55,8 +59,31 @@ test.each([
   [`c;${base64("a".repeat(MAX_CLIPBOARD_BYTES + 3))}`, null],
   [`c;${btoa("\xff\xfe")}`, null],
   ["no targets", null],
-])("OSC 52 %p copies %p, and a query never answers", (data, text) => {
+])("OSC 52 %p copies %p, and a query copies nothing", (data, text) => {
   expect(parseClipboard(data)).toBe(text)
+})
+
+test.each([
+  ["c;?", "c"],
+  [";?", ""],
+  ["pc;?", "pc"],
+  ["c;??", null],
+  ["c;aGk=", null],
+  ["x;?", null],
+  ["?", null],
+])("OSC 52 %p asks to read %p", (data, targets) => {
+  expect(parseClipboardQuery(data)).toBe(targets)
+})
+
+test.each([
+  [OSC_BEL, `\x1b]52;c;${base64(COPIED)}\x07`],
+  [OSC_ST, `\x1b]52;c;${base64(COPIED)}\x1b\\`],
+] as const)("the answer to a query ends with %p, as the query did", (terminator, answer) => {
+  expect(clipboardAnswer("c", COPIED, terminator)).toBe(answer)
+})
+
+test("a clipboard too large for a copy goes unanswered", () => {
+  expect(clipboardAnswer("c", "a".repeat(MAX_CLIPBOARD_BYTES + 1), OSC_BEL)).toBeNull()
 })
 
 test.each([

@@ -1,0 +1,52 @@
+appId: ${APP_ID}
+---
+# Runs in the chat terminal-switch.yaml left. A program copies a word with OSC 52, Always allow lets it, and the Paste key
+# types what it copied after "echo pasted:". A program's OSC 9;4 progress then shows a bar until it clears it. End closes
+# the shell for the flows after.
+- tapOn:
+    id: chat-controls
+- tapOn:
+    id: chat-terminal
+- extendedWaitUntil:
+    visible: "Show keyboard"
+    timeout: 30000
+- runFlow: dismiss-warning.yaml
+- tapOn: "Show keyboard"
+- inputText: "printf '\\e]52;c;%s\\a' $(printf osc52word | base64)"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Allow this terminal to copy to the clipboard?"
+    timeout: 30000
+# Always allow, Android's positive button.
+- tapOn:
+    id: android:id/button1
+# The question may have taken the keyboard down with the field's focus.
+- runFlow:
+    when:
+      visible: "Show keyboard"
+    commands:
+      - tapOn: "Show keyboard"
+- inputText: "echo pasted:"
+- tapOn: "Paste"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "pasted:osc52word"
+    timeout: 30000
+- inputText: "printf '\\e]9;4;1;50\\a'"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible:
+      id: terminal-progress
+    timeout: 30000
+- inputText: "printf '\\e]9;4;0\\a'"
+- pressKey: Enter
+- extendedWaitUntil:
+    notVisible:
+      id: terminal-progress
+    timeout: 30000
+- tapOn:
+    id: terminal-end
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000

@@ -20,7 +20,7 @@ appId: ${APP_ID}
 # Maestro's setClipboard reaches only its own pasteText, so the shell copies "echo pasted" with OSC 52.
 - inputText: "printf '\\e]52;c;ZWNobyBwYXN0ZWQ=\\a'"
 - pressKey: Enter
-- tapOn: "Allow"
+- tapOn: "Allow once"
 - tapOn: "Paste"
 # The question may have taken the keyboard down with the field's focus.
 - runFlow:

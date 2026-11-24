@@ -24,6 +24,7 @@ import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
 import { keepTerminalDraft, terminalDraft } from "~/terminal/drafts"
 import { OutputBatches, type Schedule } from "~/terminal/output-batch"
+import { TerminalProgressBar } from "~/terminal/progress"
 import { SwitchTerminalButton, TerminalTitle } from "~/terminal/switcher"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
@@ -66,7 +67,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
   const shown = foreground && focused
   const current = useCurrentCheck(shown)
   const key = terminalKey(id, node)
-  const signals = useTerminalSignals(shown, `${server}/${key}`)
+  const signals = useTerminalSignals(shown, `${server}/${key}`, storage)
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
@@ -196,6 +197,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
             signals.notice(BELL_NOTICE)
           }}
           onClipboard={async (text, source) => signals.clipboard(text, source)}
+          onClipboardRead={signals.clipboardRead}
           onOpenUrl={async (url) => {
             if (!isWebLink(url)) return
             const still = current()
@@ -219,6 +221,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
+      {status?.progress && !exited && <TerminalProgressBar progress={status.progress} />}
       {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={backSendsEscape ? undefined : fullScreen.leave} actions={<>
         <SwitchTerminalButton node={node} id={id} current={current} />
         <KeepAwakeButton action={keepAwake} />

@@ -35,7 +35,9 @@ import { SectionScroll } from "~/ui/section-scroll"
 import { Switch } from "~/ui/switch"
 import { applePush, push } from "../../modules/push"
 import { terminalKeys } from "../../modules/terminal-keys"
+import { chooseClipboardAccess, CLIPBOARD_CHOICES, clipboardAccess, type ClipboardChoice, type ClipboardUse } from "~/terminal/clipboard-access"
 import { chooseTerminalPreference, useTerminalPreference, type TerminalPreferences } from "~/terminal/preferences"
+import { ChoiceChips } from "~/ui/choice-chips"
 
 const TITLE = "Settings"
 const APP_NAME = "Caudra"
@@ -103,6 +105,14 @@ const KEY_PREFERENCES: { key: keyof TerminalPreferences; testID: string; label: 
       { key: "haptics", testID: "terminal-haptics", label: HAPTICS, detail: HAPTICS_DETAIL },
     ]
   : []
+const CLIPBOARD_USES: { use: ClipboardUse; label: string }[] = [
+  { use: "write", label: "Programs may copy to the clipboard" },
+  { use: "read", label: "Programs may read the clipboard" },
+]
+const CLIPBOARD_CHOICE_LABELS: Record<ClipboardChoice, string> = { ask: "Ask", always: "Always", never: "Never" }
+const CLIPBOARD_OPTIONS = CLIPBOARD_CHOICES.map((value) => ({ value, label: CLIPBOARD_CHOICE_LABELS[value] }))
+const clipboardDetail = (server: string) =>
+  `For terminals on ${server}. Programs such as tmux and Neovim use OSC 52 to copy and paste. A program that reads the clipboard sees whatever you copied last, passwords included.`
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 const DEVICES_ID = "settings-devices"
@@ -275,11 +285,35 @@ function TerminalPreferenceSwitch({ preference, testID, label, detail }: { prefe
   )
 }
 
-function TerminalSettings() {
+/** What the shown server's terminal programs may do with the clipboard, which the server's own storage keeps. */
+function TerminalClipboardSettings({ server }: { server: ServerRecord }) {
+  const { registry } = useServers()
+  const storage = registry.storageFor(server.id)
+  const [access, setAccess] = useState(() => clipboardAccess(storage))
+  // A terminal's Always allow changes it while Settings waits in the stack.
+  useFocusEffect(useCallback(() => setAccess(clipboardAccess(storage)), [storage]))
+  return (
+    <View className="gap-3">
+      {CLIPBOARD_USES.map(({ use, label }) => (
+        <View key={use} className="gap-2">
+          <Text className="text-foreground">{label}</Text>
+          <ChoiceChips testID={`terminal-clipboard-${use}`} label={label} options={CLIPBOARD_OPTIONS} chosen={access[use]} onChoose={(choice) => {
+            chooseClipboardAccess(storage, use, choice)
+            setAccess(clipboardAccess(storage))
+          }} />
+        </View>
+      ))}
+      <Text className="text-muted-foreground">{clipboardDetail(server.name)}</Text>
+    </View>
+  )
+}
+
+function TerminalSettings({ server }: { server: ServerRecord | undefined }) {
   return (
     <View className="gap-3">
       <ScreenSettings kind="terminal" />
       {KEY_PREFERENCES.map(({ key, ...preference }) => <TerminalPreferenceSwitch key={key} preference={key} {...preference} />)}
+      {server && <TerminalClipboardSettings key={server.id} server={server} />}
     </View>
   )
 }
@@ -354,7 +388,7 @@ export default function SettingsScreen() {
           </>}
         </> },
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
-        { key: "terminal", title: TERMINAL, icon: icons.terminal, body: <TerminalSettings /> },
+        { key: "terminal", title: TERMINAL, icon: icons.terminal, body: <TerminalSettings server={servers.find((server) => server.id === activeId)} /> },
         { key: "chats", title: CHATS, icon: icons.chats, body: <ScreenSettings kind="chat" /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
           {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}

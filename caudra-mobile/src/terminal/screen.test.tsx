@@ -22,7 +22,8 @@ import { fileHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 import { CANCEL_LINK, OPEN_LINK, OPEN_LINK_ASK } from "~/terminal/targets"
-import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS } from "~/terminal/use-signals"
+import { chooseClipboardAccess, clipboardAccess } from "~/terminal/clipboard-access"
+import { ALLOW_ONCE, ALWAYS_ALLOW, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS, READ_ASK, REFUSE } from "~/terminal/use-signals"
 import { DEFAULT_PREFERENCES, terminalPreferences } from "~/terminal/preferences"
 import { SWITCH_TERMINAL } from "~/terminal/switcher"
 import { ESCAPE } from "~/terminal/use-terminal-keys"
@@ -42,6 +43,7 @@ const TARGET: OpenTarget = { worktree: "tree", root: "/repo", branch: null, loos
 const ECHOED: ScreenMark = { kind: "echoed", seq: SEQ }
 const WEB_LINK = "https://caudra.ai/docs"
 const DRAFT = "echo draft"
+const CLIPBOARD_TEXT = "on the clipboard"
 const encoder = new TextEncoder()
 
 type DomProps = Omit<Parameters<typeof TerminalDom>[0], "ref">
@@ -247,21 +249,94 @@ test("the screen hears of the system's keyboard once ready and while in sight, a
   expect(mockKeyboard.size).toBe(0)
 })
 
-test("a program copies only once allowed, and the screen asks only once", async () => {
+/** The shown server's storage, as the screen keeps it. */
+function serverStorage(): TokenStorage {
+  const items = mockStorages.get(`server-${mockSight.server}`)!
+  return { getItem: (key) => items.get(key) ?? null, setItem: (key, value) => void items.set(key, value), removeItem: (key) => void items.delete(key) }
+}
+
+test("a program copies once allowed, asks again after Allow once, and never again after Always allow", async () => {
   const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
   const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
   await open()
-  await dom().onClipboard?.("first", "osc")
-  await dom().onClipboard?.("second", "osc")
+  void dom().onClipboard?.("first", "osc")
+  void dom().onClipboard?.("second", "osc")
   expect(ask).toHaveBeenCalledTimes(1)
   expect(ask.mock.calls[0]?.[0]).toBe(COPY_ASK)
   expect(setStringAsync).not.toHaveBeenCalled()
 
-  await pressed(ask, ALLOW_COPY)
-  await act(() => dom().onClipboard?.("third", "osc"))
-  expect(jest.mocked(setStringAsync).mock.calls).toEqual([["first"], ["third"]])
+  await pressed(ask, ALLOW_ONCE)
+  void dom().onClipboard?.("third", "osc")
+  expect(ask).toHaveBeenCalledTimes(2)
+  await pressed(ask, ALWAYS_ALLOW)
+  await act(() => dom().onClipboard?.("fourth", "osc"))
+  expect(jest.mocked(setStringAsync).mock.calls).toEqual([["first"], ["third"], ["fourth"]])
+  expect(ask).toHaveBeenCalledTimes(2)
+  expect(notice.mock.calls).toEqual([[COPIED], [COPIED], [COPIED]])
+  expect(clipboardAccess(serverStorage()).write).toBe("always")
+})
+
+test("a program refused stays unasked and copies nothing until the app quits", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  await open()
+  void dom().onClipboard?.("first", "osc")
+  await pressed(ask, REFUSE)
+  await act(() => dom().onClipboard?.("second", "osc"))
   expect(ask).toHaveBeenCalledTimes(1)
-  expect(notice.mock.calls).toEqual([[COPIED], [COPIED]])
+  expect(setStringAsync).not.toHaveBeenCalled()
+})
+
+test.each([
+  ["Always copies without asking", "always", [["copied"]]],
+  ["Never copies nothing and asks nothing", "never", []],
+] as const)("the server's %s", async (_, choice, copies) => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
+  await open()
+  chooseClipboardAccess(serverStorage(), "write", choice)
+  await act(() => dom().onClipboard?.("copied", "osc"))
+  expect(jest.mocked(setStringAsync).mock.calls).toEqual(copies)
+  expect(ask).not.toHaveBeenCalled()
+})
+
+test("a program reads nothing unless the server's choice lets it, and then only once the person allows it", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  jest.mocked(getStringAsync).mockResolvedValueOnce(CLIPBOARD_TEXT).mockResolvedValueOnce(CLIPBOARD_TEXT)
+  await open()
+  expect(await dom().onClipboardRead?.()).toBeNull()
+  expect(ask).not.toHaveBeenCalled()
+
+  chooseClipboardAccess(serverStorage(), "read", "ask")
+  const reading = dom().onClipboardRead?.()
+  expect(ask.mock.calls[0]?.[0]).toBe(READ_ASK)
+  await pressed(ask, ALWAYS_ALLOW)
+  expect(await reading).toBe(CLIPBOARD_TEXT)
+  expect(await dom().onClipboardRead?.()).toBe(CLIPBOARD_TEXT)
+  expect(ask).toHaveBeenCalledTimes(1)
+  expect(clipboardAccess(serverStorage())).toEqual({ write: "ask", read: "always" })
+})
+
+test("a read allowed after the screen went away reads nothing", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  await open()
+  chooseClipboardAccess(serverStorage(), "read", "ask")
+  const reading = dom().onClipboardRead?.()
+  await blur()
+  await pressed(ask, ALLOW_ONCE)
+  expect(await reading).toBeNull()
+  expect(getStringAsync).not.toHaveBeenCalled()
+})
+
+test.each([
+  ["a percent fills the bar to it", { state: 1, percent: 40 }, "Progress 40%"],
+  ["no percent sweeps the bar", { state: 3, percent: null }, "Progress Working"],
+] as const)("%s, and clearing the progress takes the bar away", async (_, progress, label) => {
+  const view = await open()
+  expect(view.queryByTestId("terminal-progress")).toBeNull()
+  await act(() => dom().onProgress?.(progress))
+  expect(view.getByTestId("terminal-progress")).toHaveProp("accessibilityLabel", label)
+  await act(() => dom().onProgress?.(null))
+  expect(view.queryByTestId("terminal-progress")).toBeNull()
 })
 
 test("a selection's Copy copies at once, without asking, and says so", async () => {
@@ -324,13 +399,13 @@ test("a file found after the screen went away opens nothing and says nothing", a
   expect(notice).not.toHaveBeenCalled()
 })
 
-test("an answer to a program's copy after the screen went away copies nothing, and the answer outlasts the screen", async () => {
+test("an answer to a program's copy after the screen went away copies nothing, and Always allow outlasts the screen", async () => {
   const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
   jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
   const view = await open()
-  await dom().onClipboard?.("first", "osc")
+  void dom().onClipboard?.("first", "osc")
   await blur()
-  await pressed(ask, ALLOW_COPY)
+  await pressed(ask, ALWAYS_ALLOW)
   expect(setStringAsync).not.toHaveBeenCalled()
 
   await view.unmount()

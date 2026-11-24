@@ -1,5 +1,5 @@
 import { useCallback, useContext, useState, type ReactNode } from "react"
-import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
+import { RefreshControl, ScrollView, Text, View } from "react-native"
 import { router, Stack, useFocusEffect } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
@@ -13,11 +13,11 @@ import { useCurrentCheck } from "~/navigation/use-current-check"
 import { ServerScreen } from "~/servers/server-screen"
 import { THIS_MACHINE } from "~/sessions/new-session"
 import { shellDirectories } from "~/terminal/pick"
-import { TerminalStatePill, terminalMeta } from "~/terminal/rows"
+import { TerminalPills, terminalMeta } from "~/terminal/rows"
 import { ActionMenu } from "~/ui/action-menu"
+import { ChoiceChips } from "~/ui/choice-chips"
 import { confirmAction } from "~/ui/confirm-action"
 import { EmptyState } from "~/ui/empty-state"
-import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { ListRow } from "~/ui/list-row"
@@ -47,7 +47,7 @@ function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disa
   return (
     <MotionView {...ROW_MOTION} testID={`terminal-row-${terminal.id}`} className="border-b border-border py-1">
       <ListRow testID={`terminal-${terminal.id}`} icon={icons.terminal} title={label} disabled={disabled}
-        pills={<TerminalStatePill terminal={terminal} />} meta={terminalMeta(terminal)}
+        pills={<TerminalPills terminal={terminal} />} meta={terminalMeta(terminal)}
         onPress={() => router.push(terminalHref(nodeOf(terminal), terminal.id))}
         menu={{ testID: `terminal-more-${terminal.id}`, label: `${MORE_FOR} ${label}`, onPress: () => setMenu(true) }} />
       {menu && <ActionMenu title={label} visible testID={`terminal-menu-${terminal.id}`} onClose={() => setMenu(false)}
@@ -178,20 +178,12 @@ function Terminals() {
           <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">
             {MACHINE}
           </Text>
-          <View accessibilityRole="radiogroup" accessibilityLabel={MACHINE} className="flex-row flex-wrap gap-2">
-            {[{ id: SELF_NODE, label: THIS_MACHINE }, ...remotes].map((option) => (
-              <Pressable
-                key={option.id}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: node === option.id }}
-                onPress={() => setNode(option.id)}
-                className={`min-h-11 flex-row items-center gap-1.5 rounded-full border px-3 ${node === option.id ? "border-primary bg-accent" : "border-border"}`}
-              >
-                {node === option.id && <Icon icon={icons.check} size="sm" className="text-primary" />}
-                <Text className="text-sm text-foreground">{option.label}</Text>
-              </Pressable>
-            ))}
-          </View>
+          <ChoiceChips
+            label={MACHINE}
+            options={[{ value: SELF_NODE, label: THIS_MACHINE }, ...remotes.map((remote) => ({ value: remote.id, label: remote.label }))]}
+            chosen={node}
+            onChoose={setNode}
+          />
         </View>
       )}
     </MachineTerminals>

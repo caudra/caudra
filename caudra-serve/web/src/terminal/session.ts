@@ -12,7 +12,7 @@ import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, sho
 import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
-import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
+import { attachOsc, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
 import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
@@ -95,7 +95,7 @@ type InputSequence = number | null | void
 /** Which end of the selection a handle holds. */
 export type SelectionEnd = "start" | "end"
 
-export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard"> {
+export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard" | "clipboardQuery"> {
   /** The link's sequence for this input, if accepted. A WebView gets it back asynchronously. */
   input: (data: string, binary: boolean) => InputSequence | Promise<InputSequence>
   resize: (size: TerminalSize) => void
@@ -109,6 +109,9 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   /** A long press selected a word, where `touchSelects`. */
   selectionStarted?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
+  /** The clipboard's text for a program that asked to read `targets`, or `null` to leave it unanswered.
+   * Only the app reads it for programs. */
+  clipboardRead?: (targets: string) => Promise<string | null>
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
   rtt: () => number | null
@@ -343,11 +346,26 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     ...quietQueries(xterm, () => !live),
   ]
   const prompts = new PromptMarks()
+  /** Answers a live query into the stream that asked, as the host reads the clipboard for it. */
+  const answerClipboard = async (read: (targets: string) => Promise<string | null>, targets: string, terminator: Promise<OscTerminator>) => {
+    const generationAsked = generation
+    const [text, ending] = await Promise.all([read(targets), terminator])
+    const answer = text === null ? null : clipboardAnswer(targets, text, ending)
+    if (answer !== null && generationAsked === generation) void host.input(answer, false)
+  }
+  const readClipboard = host.clipboardRead
   const osc = attachOsc(xterm, {
     ...host,
     bell: () => live && host.bell(),
     notify: (notification) => live && host.notify(notification),
     clipboard: (text) => live && host.clipboard(text, "osc"),
+    ...(readClipboard
+      ? {
+          clipboardQuery: (targets: string, terminator: Promise<OscTerminator>) => {
+            if (live) answerClipboard(readClipboard, targets, terminator).catch((error: unknown) => console.debug("Caudra could not answer a clipboard query", error))
+          },
+        }
+      : {}),
     prompt: (state) => predict({ kind: "prompt", state }),
   }, prompts)
   const switched = xterm.buffer.onBufferChange((buffer) => predict({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))

@@ -151,6 +151,8 @@ export default function TerminalDom({
   onBell?: () => Promise<void>
   onProgress?: (progress: Progress | null) => Promise<void>
   onClipboard?: (text: string, source: "osc" | "selection") => Promise<void>
+  /** A program asked for the clipboard's text: the app answers it, or `null` to leave the program unanswered. */
+  onClipboardRead?: () => Promise<string | null>
   onOpenUrl?: (url: string) => Promise<void>
   onOpenFile?: (file: FileRef) => Promise<void>
   dom?: DOMProps
@@ -251,6 +253,7 @@ export default function TerminalDom({
       clipboard: (text, source) => {
         if (source === "osc") void callbacks.current.onClipboard?.(text, source)
       },
+      clipboardRead: async () => (await callbacks.current.onClipboardRead?.()) ?? null,
       openUrl: (url) => void callbacks.current.onOpenUrl?.(url),
       openFile: (file) => void callbacks.current.onOpenFile?.(file),
     })

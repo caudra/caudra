@@ -11,6 +11,7 @@ import { createPushManager, PushProvider } from "~/push/provider"
 import { SAME_SERVER } from "~/servers/merge"
 import type { Registry, RegistryState, ServerRecord } from "~/servers/registry"
 import { PAIRING } from "~/servers/trust"
+import { clipboardAccess, DEFAULT_CLIPBOARD_ACCESS } from "~/terminal/clipboard-access"
 import { DEFAULT_PREFERENCES, PREFERENCES_KEY } from "~/terminal/preferences"
 import { CHOICES_KEY } from "~/ui/full-screen"
 import { applePush } from "../../modules/push"
@@ -137,6 +138,18 @@ test("the terminal's key switches start with only haptic feedback on, and keep t
     [PREFERENCES_KEY, JSON.stringify({ ...DEFAULT_PREFERENCES, volumeKeys: true })],
     [PREFERENCES_KEY, JSON.stringify({ ...DEFAULT_PREFERENCES, volumeKeys: true, haptics: false })],
   ])
+})
+
+test("the shown server's terminals ask before copying and never read the clipboard until chosen otherwise, which its own storage keeps", async () => {
+  const shown = memoryStorage()
+  storages.set(SERVER, shown)
+  await renderSettings()
+  expect(screen.getByTestId("terminal-clipboard-write-ask")).toHaveProp("accessibilityState", { checked: true })
+  expect(screen.getByTestId("terminal-clipboard-read-never")).toHaveProp("accessibilityState", { checked: true })
+  await fireEvent.press(screen.getByTestId("terminal-clipboard-read-ask"))
+  expect(screen.getByTestId("terminal-clipboard-read-ask")).toHaveProp("accessibilityState", { checked: true })
+  expect(clipboardAccess(shown)).toEqual({ write: "ask", read: "ask" })
+  expect(clipboardAccess(storage)).toEqual(DEFAULT_CLIPBOARD_ACCESS)
 })
 
 test("paired servers that reach one hub show one notice whose Merge folds them", async () => {
