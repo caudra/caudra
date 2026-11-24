@@ -90,7 +90,7 @@ const CHATS = "Chats"
 const SCREENS: Record<ScreenKind, string> = { terminal: "terminals", chat: "chats" }
 const SWIPE_FOR_BARS = Platform.select({ android: " Swipe in from an edge of the screen to show the system bars for a moment.", default: "" })
 const screenDetail = (where: string) =>
-  `Full screen, Exit full screen, Keep screen on and Let screen turn off in a ${where} change these too. The screen stays on only while the ${where} is open and the app is in the foreground.${SWIPE_FOR_BARS}`
+  `The full screen and keep screen on buttons in a ${where} change these too. The screen stays on only while the ${where} is open and the app is in the foreground.${SWIPE_FOR_BARS}`
 const VOLUME_KEYS = "Volume keys as Ctrl and Fn"
 const VOLUME_KEYS_DETAIL = "Volume down holds Ctrl and volume up holds Fn for the next key. With Fn, W, A, S and D are the arrows, P and N page up and down, T is Tab, E is Escape, and the digits are F1 to F10. A hardware keyboard's own volume keys still change the volume."
 const BACK_ESCAPE = "Back sends Escape"
@@ -112,7 +112,7 @@ const CLIPBOARD_USES: { use: ClipboardUse; label: string }[] = [
 const CLIPBOARD_CHOICE_LABELS: Record<ClipboardChoice, string> = { ask: "Ask", always: "Always", never: "Never" }
 const CLIPBOARD_OPTIONS = CLIPBOARD_CHOICES.map((value) => ({ value, label: CLIPBOARD_CHOICE_LABELS[value] }))
 const clipboardDetail = (server: string) =>
-  `For terminals on ${server}. Programs such as tmux and Neovim use OSC 52 to copy and paste. A program that reads the clipboard sees whatever you copied last, passwords included.`
+  `These apply to terminals on ${server}. Programs such as tmux and Neovim use OSC 52 to copy and paste. A program that reads the clipboard sees whatever you copied last, passwords included.`
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 const DEVICES_ID = "settings-devices"
