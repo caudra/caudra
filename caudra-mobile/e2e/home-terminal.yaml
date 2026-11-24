@@ -1,6 +1,6 @@
 appId: ${APP_ID}
 ---
-# Runs in the chat terminal-osc.yaml left. Goes home, starts a shell from the header's terminal button in the first
+# Runs in the chat terminal-sideways.yaml left. Goes home, starts a shell from the header's terminal button in the first
 # directory the picker offers, and after Back finds it under Terminals on home. Its row opens it again, and End leaves
 # home with no Terminals section. The flow ends back in the chat.
 - back
