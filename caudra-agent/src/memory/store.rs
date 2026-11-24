@@ -218,14 +218,10 @@ impl MemoryStore {
         collection: &Collection,
         global_dir: Option<&Path>,
     ) -> Result<Arc<Self>, MemoryError> {
-        let dir = match global_dir {
-            Some(root) => root.join(collection.as_str()).join(MEMORIES_DIR),
-            None => notes_dir(state, &collection.subdir()),
-        };
         shared(
             state,
             collection.scope(),
-            Source::Local(dir),
+            Source::Local(collection_dir(state, collection, global_dir)),
             Absence::Keep {
                 mount: global_dir.map(Path::to_path_buf),
             },
@@ -550,6 +546,19 @@ pub fn now_ms() -> i64 {
 /// The directory the notes of the project at `cwd` live in on this machine.
 pub fn local_dir(cwd: &Path) -> Result<PathBuf, MemoryError> {
     Ok(notes_dir(&StateDir::resolve()?, &project_subdir(cwd)))
+}
+
+/// The directory a global collection's notes live in: under `state`, or in
+/// `global_dir` when the user keeps collections there.
+pub fn collection_dir(
+    state: &StateDir,
+    collection: &Collection,
+    global_dir: Option<&Path>,
+) -> PathBuf {
+    match global_dir {
+        Some(root) => root.join(collection.as_str()).join(MEMORIES_DIR),
+        None => notes_dir(state, &collection.subdir()),
+    }
 }
 
 /// The name comes from [`project_subdir`], which plans share: any drift

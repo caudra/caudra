@@ -372,10 +372,11 @@ fn resolve_config(
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
+    memory: &caudra_config::MemoryConfig,
 ) {
     plugin_rules.replace(
         caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd),
+        caudra_agent::tools::native::memory::permission_rules(cwd, memory),
     );
 }
 

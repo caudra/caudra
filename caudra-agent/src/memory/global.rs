@@ -36,8 +36,7 @@ impl GlobalMemory {
     /// state root so a linked worktree sees what its main checkout sees. A
     /// collection whose store cannot open is logged and left out.
     pub fn open(state: &StateDir, config: &MemoryConfig, cwd: &Path) -> Self {
-        let collections = config
-            .visible(&state_root(cwd))
+        let collections = visible(config, cwd)
             .into_iter()
             .filter_map(|collection| {
                 MemoryStore::global(state, &collection, config.global_dir.as_deref())
@@ -101,6 +100,11 @@ impl GlobalMemory {
                 .zip(&other.collections)
                 .all(|(own, other)| Arc::ptr_eq(&own.store, &other.store))
     }
+}
+
+/// The collections the project at `cwd` sees, write target first.
+pub fn visible(config: &MemoryConfig, cwd: &Path) -> Vec<Collection> {
+    config.visible(&state_root(cwd))
 }
 
 #[cfg(test)]

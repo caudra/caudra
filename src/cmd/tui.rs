@@ -749,7 +749,7 @@ fn build_stack(
         caudra_providers::model_data::start_refresh(&config.models);
         caudra_providers::accounts::start_account_refresh();
     }
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd);
+    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
 
     plugin_host.warm_jit();

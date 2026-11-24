@@ -240,7 +240,7 @@ fn runtime_resolver(
                     host.websearch().apply(&config.websearch);
                 }
                 super::configure_native_tools(&config);
-                super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
+                super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
                 plugin_host.warm_jit();
                 let seed_permission_mode = Some(super::permission_mode_seed(&config));
                 let packs = config.agent.builtin_skills.packs();
@@ -385,7 +385,7 @@ pub(super) fn prepare(
     super::configure_native_tools(&config);
     caudra_providers::model_data::start_refresh(&config.models);
     caudra_providers::accounts::start_account_refresh();
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
+    super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
 
     plugin_host.warm_jit();
 

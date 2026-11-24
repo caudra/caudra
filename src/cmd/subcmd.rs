@@ -1332,7 +1332,7 @@ pub fn index(cli: &Cli, path: &str) -> Result<()> {
 
     let config = super::load_config(&host, cli, &cwd, runtime.is_remote())?;
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
 
     host.warm_jit();
 
@@ -1730,7 +1730,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         }
     }
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
     host.warm_jit();
 
     let mut model = resolve_model(
@@ -1973,7 +1973,7 @@ pub fn prompt(
         local.websearch().apply(&config.websearch);
     }
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
     host.warm_jit();
 
     let cwd_str = cwd.to_string_lossy();
