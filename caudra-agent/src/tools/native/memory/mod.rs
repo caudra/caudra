@@ -1002,9 +1002,10 @@ impl From<MemoryError> for ToolError {
             MemoryError::Io(error) | MemoryError::Journal(MemoryJournalError::Io(error)) => {
                 ToolFailure::from(error)
             }
-            MemoryError::State(_) | MemoryError::Journal(_) | MemoryError::Documents(_) => {
-                ToolFailure::Other
-            }
+            MemoryError::State(_)
+            | MemoryError::Journal(_)
+            | MemoryError::Documents(_)
+            | MemoryError::Unavailable(_) => ToolFailure::Other,
         };
         Self::new(failure, error.to_string())
     }
