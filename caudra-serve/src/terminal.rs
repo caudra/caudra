@@ -41,6 +41,8 @@ use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
+#[cfg(unix)]
+use caudra_terminal_holder::session::{SystemTable, signal_session};
 use caudra_terminal_host::host_pane_variables;
 use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -196,14 +198,6 @@ const NO_MASTER_FD: &str = "the pseudo terminal has no file descriptor";
 /// Names the user event on a worker's kqueue that says the terminal closed.
 #[cfg(target_os = "macos")]
 const CANCEL_IDENT: libc::uintptr_t = 0;
-#[cfg(target_os = "linux")]
-const PROC: &str = "/proc";
-#[cfg(target_os = "linux")]
-const STAT: &str = "stat";
-#[cfg(target_os = "linux")]
-const TASKS: &str = "task";
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
-const PS: &str = "ps";
 #[cfg(windows)]
 const WAIT_THREAD: &str = "caudra-terminal-wait";
 /// The first byte of each binary frame to a page says what the rest is.
@@ -1620,6 +1614,16 @@ enum Signal {
     Kill,
 }
 
+#[cfg(unix)]
+impl Signal {
+    fn raw(self) -> libc::c_int {
+        match self {
+            Self::Hangup => libc::SIGHUP,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// What closing a terminal needs of the processes it started, so a test can
 /// stand in for them.
 trait Processes {
@@ -1697,7 +1701,14 @@ impl Process {
 #[cfg(unix)]
 impl Processes for Process {
     fn signal(&self, signal: Option<Signal>) -> usize {
-        signal_session(&SystemTable, self.session, signal)
+        static UNLISTED: Once = Once::new();
+        let signalled = signal_session(&SystemTable, self.session, signal.map(Signal::raw));
+        if let Some(error) = signalled.unlisted {
+            UNLISTED.call_once(|| {
+                tracing::warn!(%error, "could not list processes; closing a terminal signals only its shell");
+            });
+        }
+        signalled.found
     }
 
     /// Reaps a shell that exited at once, and hands one that did not, or
@@ -1817,247 +1828,6 @@ fn unreaped(waited: io::Result<Option<ExitStatus>>) -> bool {
             false
         }
     }
-}
-
-/// The processes on this machine as closing a terminal sees them, so a test
-/// can stand in a table of its own.
-#[cfg(unix)]
-trait ProcessTable {
-    /// The processes in `session` that have not exited, or why they could
-    /// not be listed.
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>>;
-    /// The session `pid` is in now, or `None` once it is gone.
-    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t>;
-    fn send(&self, pid: libc::pid_t, signal: Signal);
-}
-
-/// Sends `signal` to every member of `session`, each only once it is still
-/// in the session, as one that exited since the table was read may have left
-/// its process id to another process. Says how many members it found. A
-/// table that could not be listed counts as one process still running, as
-/// nothing says the session is empty, and only the shell, which names the
-/// session, gets the signal.
-#[cfg(unix)]
-fn signal_session(
-    table: &impl ProcessTable,
-    session: libc::pid_t,
-    signal: Option<Signal>,
-) -> usize {
-    static UNLISTED: Once = Once::new();
-    if session <= 0 {
-        return 0;
-    }
-    let signal_each = |members: Vec<libc::pid_t>| {
-        members
-            .into_iter()
-            .filter(|pid| table.session_of(*pid) == Some(session))
-            .inspect(|pid| {
-                if let Some(signal) = signal {
-                    table.send(*pid, signal);
-                }
-            })
-            .count()
-    };
-    match table.members(session) {
-        Ok(members) => signal_each(members),
-        Err(error) => {
-            UNLISTED.call_once(|| {
-                tracing::warn!(%error, "could not list processes; closing a terminal signals only its shell");
-            });
-            signal_each(vec![session]).max(1)
-        }
-    }
-}
-
-#[cfg(unix)]
-struct SystemTable;
-
-#[cfg(unix)]
-impl ProcessTable for SystemTable {
-    /// Every process whose `/proc` stat names `session` and that still runs
-    /// a thread, and every process whose stat could not be read but whose
-    /// session is `session`, so none goes unsignalled.
-    #[cfg(target_os = "linux")]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        Ok(std::fs::read_dir(PROC)?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let pid = entry.file_name().to_str()?.parse::<libc::pid_t>().ok()?;
-                let stat = std::fs::read(entry.path().join(STAT)).ok();
-                let stat = stat.as_deref().and_then(parse_stat);
-                in_session(
-                    stat,
-                    session,
-                    || self.session_of(pid),
-                    || threads_run(&entry.path()),
-                )
-                .then_some(pid)
-            })
-            .collect())
-    }
-
-    /// Every process libproc lists whose session is `session` and that is no
-    /// zombie.
-    #[cfg(target_os = "macos")]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        /// Room for processes that start between counting and listing.
-        const MORE_PROCESSES: usize = 64;
-        // SAFETY: a null buffer asks only for the number of processes.
-        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
-        let mut pids: Vec<libc::pid_t> = vec![0; count + MORE_PROCESSES];
-        let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>())
-            .unwrap_or(libc::c_int::MAX);
-        // SAFETY: the buffer holds `bytes` bytes of process ids.
-        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        pids.truncate(usize::try_from(listed).map_err(|_| io::Error::last_os_error())?);
-        pids.retain(|pid| self.session_of(*pid) == Some(session) && !zombie(*pid));
-        Ok(pids)
-    }
-
-    /// Every process `ps` lists whose session is `session` and that is no
-    /// zombie: other Unix systems share no call that lists processes.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        const PS_ARGS: [&str; 7] = ["-A", "-o", "pid=", "-o", "sid=", "-o", "stat="];
-        ps_members(
-            &std::process::Command::new(PS).args(PS_ARGS).output()?,
-            session,
-        )
-    }
-
-    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
-        // SAFETY: getsid only reads a process's session id.
-        let session = unsafe { libc::getsid(pid) };
-        (session >= 0).then_some(session)
-    }
-
-    fn send(&self, pid: libc::pid_t, signal: Signal) {
-        let raw = match signal {
-            Signal::Hangup => libc::SIGHUP,
-            Signal::Kill => libc::SIGKILL,
-        };
-        // SAFETY: kill only sends a signal; a process that already exited
-        // makes it fail with ESRCH.
-        unsafe { libc::kill(pid, raw) };
-    }
-}
-
-/// What closing a terminal reads of a `/proc/<pid>/stat`.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-#[derive(Debug, PartialEq)]
-struct Stat {
-    session: libc::pid_t,
-    zombie: bool,
-    /// `None` where the stat ends before it.
-    threads: Option<u32>,
-}
-
-/// The fields after the command name, which is in parentheses and may hold
-/// any bytes, `)` and newlines among them, so they start after the last `)`.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn parse_stat(stat: &[u8]) -> Option<Stat> {
-    const ZOMBIE: &str = "Z";
-    /// Between the state and the session: the parent and the process group.
-    const FIELDS_BEFORE_SESSION: usize = 2;
-    /// Between the session and the thread count: the terminal and its
-    /// group, the flags, four fault counts, four times, the priority and
-    /// the nice value.
-    const FIELDS_BEFORE_THREADS: usize = 13;
-    let name_end = stat.iter().rposition(|byte| *byte == b')')?;
-    let mut fields = std::str::from_utf8(&stat[name_end + 1..])
-        .ok()?
-        .split_ascii_whitespace();
-    let state = fields.next()?;
-    let session = fields.nth(FIELDS_BEFORE_SESSION)?.parse().ok()?;
-    Some(Stat {
-        session,
-        zombie: state == ZOMBIE,
-        threads: fields
-            .nth(FIELDS_BEFORE_THREADS)
-            .and_then(|threads| threads.parse().ok()),
-    })
-}
-
-/// Whether a process whose stat reads `stat` runs in `session`. One whose
-/// stat could not be read or parsed counts by `session_of`, so no process
-/// goes unsignalled for a stat that is not as expected. A zombie counts while
-/// its stat counts more threads than one, or names none, or `threads_run`, as
-/// a first thread that exited leaves its process a zombie whose other threads
-/// still run.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn in_session(
-    stat: Option<Stat>,
-    session: libc::pid_t,
-    session_of: impl FnOnce() -> Option<libc::pid_t>,
-    threads_run: impl FnOnce() -> bool,
-) -> bool {
-    match stat {
-        Some(stat) => {
-            stat.session == session
-                && (!stat.zombie || stat.threads.is_none_or(|threads| threads > 1) || threads_run())
-        }
-        None => session_of() == Some(session),
-    }
-}
-
-/// Whether a thread of the process at `/proc/<pid>` is no zombie. A thread
-/// list or a thread's stat that cannot be read, or a stat not as expected,
-/// counts as running: Linux may hide the list once the first thread ended.
-#[cfg(target_os = "linux")]
-fn threads_run(process: &std::path::Path) -> bool {
-    let Ok(threads) = std::fs::read_dir(process.join(TASKS)) else {
-        return true;
-    };
-    threads.into_iter().any(|thread| {
-        thread
-            .and_then(|thread| std::fs::read(thread.path().join(STAT)))
-            .map_or(true, |stat| {
-                parse_stat(&stat).is_none_or(|stat| !stat.zombie)
-            })
-    })
-}
-
-/// The members of `session` in what `ps` listed, or why it failed: a `ps`
-/// that exited with an error may have listed only some processes.
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
-fn ps_members(listed: &std::process::Output, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-    const ZOMBIE: char = 'Z';
-    if !listed.status.success() {
-        return Err(io::Error::other(format!(
-            "{PS} exited with {}: {}",
-            listed.status,
-            String::from_utf8_lossy(&listed.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse::<libc::pid_t>().ok()?;
-            let in_session = fields.next()?.parse::<libc::pid_t>().ok()? == session;
-            let zombie = fields.next()?.starts_with(ZOMBIE);
-            (in_session && !zombie).then_some(pid)
-        })
-        .collect())
-}
-
-#[cfg(target_os = "macos")]
-fn zombie(pid: libc::pid_t) -> bool {
-    // SAFETY: proc_bsdshortinfo is plain integers, for which zero is valid.
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-    let size = libc::c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).unwrap_or_default();
-    // SAFETY: the buffer is one proc_bsdshortinfo of `size` bytes.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            std::ptr::from_mut(&mut info).cast(),
-            size,
-        )
-    };
-    read != size || info.pbsi_status == libc::SZOMB
 }
 
 /// On Windows the shell is killed, and closing its pseudo console ends the
@@ -3644,7 +3414,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::os::fd::RawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::sync::LazyLock;
 
@@ -3663,6 +3432,7 @@ mod tests {
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use caudra_terminal_holder::session::{self, ProcessTable};
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
@@ -3688,14 +3458,6 @@ mod tests {
     /// Long enough for anything a terminal test waits for, so a terminal
     /// that never answers fails the test instead of hanging it.
     const WAIT: Duration = Duration::from_secs(30);
-    #[cfg(target_os = "linux")]
-    const THREAD: &str = "1";
-    #[cfg(target_os = "linux")]
-    const OTHER_THREAD: &str = "2";
-    #[cfg(target_os = "linux")]
-    const ZOMBIE_STAT: &str = "1 (sh) Z 1 1 1";
-    #[cfg(target_os = "linux")]
-    const RUNNING_STAT: &str = "2 (sh) S 1 1 1";
     const PIDS_MARKER: &str = "pids ";
     /// A shell and a child of it in its process group, which print their
     /// process ids and wait.
@@ -3850,16 +3612,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     const ESCAPES_HOLDING_THE_TERMINAL: &str =
         r#"exec /bin/sh -c 'setsid /bin/sh -c "echo \"pids \$\$\"; exec sleep 1000" & wait'"#;
-    const UNLISTED: &str = "the process table could not be listed";
     const LOGIN_SHELL: &str = "/bin/sh";
     const HOME_VARIABLE: &str = "HOME";
     const ASKS_ITS_NAME: &[u8] = b"echo \"argv0 $0\"\n";
     const LOGIN_SHELL_NAME: &str = "argv0 -sh";
-    const SESSION: libc::pid_t = 100;
-    const OTHER_SESSION: libc::pid_t = 999;
-    const SHELL_PID: libc::pid_t = 100;
-    const BACKGROUND_PID: libc::pid_t = 205;
-    const REUSED_PID: libc::pid_t = 300;
     /// Kills a fake process takes before it dies.
     const KILLS_TO_DIE: usize = 3;
     const PRINTS_ITS_SIZE: &str = "exec /bin/sh -c 'read x; stty size'";
@@ -3900,11 +3656,7 @@ mod tests {
     const REPLAY_CHUNKS: usize = 4;
     const LIVE_OUTPUT: &[u8] = b"live";
     const PASTE_ON: &[u8] = b"\x1b[?2004h";
-    #[cfg(target_os = "linux")]
-    const EXITS_AT_ONCE: &str = "/bin/true";
     const TOUCHES: &str = "touch";
-    /// Where a wait status holds the exit code.
-    const WAIT_STATUS_SHIFT: i32 = 8;
     const START_FAILED: &str = "no pseudo terminal";
     /// Leaves the terminal's session holding the terminal in raw mode, so it
     /// keeps all input for the process, which never reads it. A background
@@ -4359,18 +4111,9 @@ mod tests {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn alive(pid: libc::pid_t) -> bool {
-        fs::read(format!("/proc/{pid}/stat"))
-            .ok()
-            .as_deref()
-            .and_then(parse_stat)
-            .is_some_and(|stat| !stat.zombie)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn alive(pid: libc::pid_t) -> bool {
-        !zombie(pid)
+        session::runs(pid)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -5152,163 +4895,6 @@ mod tests {
         );
     }
 
-    /// A process table of fixed members, whose sessions may have changed
-    /// since it was read.
-    struct FakeTable {
-        /// `None` for a table that could not be listed.
-        members: Option<Vec<libc::pid_t>>,
-        sessions: HashMap<libc::pid_t, libc::pid_t>,
-        sent: Mutex<Vec<(libc::pid_t, Signal)>>,
-    }
-
-    impl ProcessTable for FakeTable {
-        fn members(&self, _session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-            self.members
-                .clone()
-                .ok_or_else(|| io::Error::other(UNLISTED))
-        }
-
-        fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
-            self.sessions.get(&pid).copied()
-        }
-
-        fn send(&self, pid: libc::pid_t, signal: Signal) {
-            lock(&self.sent).push((pid, signal));
-        }
-    }
-
-    #[test_case(Some(Signal::Hangup) ; "hangup")]
-    #[test_case(Some(Signal::Kill) ; "kill")]
-    #[test_case(None ; "count")]
-    fn session_signal_reaches_every_group_and_skips_a_reused_pid(signal: Option<Signal>) {
-        let table = FakeTable {
-            members: Some(vec![SHELL_PID, BACKGROUND_PID, REUSED_PID]),
-            sessions: HashMap::from([
-                (SHELL_PID, SESSION),
-                (BACKGROUND_PID, SESSION),
-                (REUSED_PID, OTHER_SESSION),
-            ]),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, SESSION, signal);
-
-        let expected: Vec<(libc::pid_t, Signal)> = signal
-            .map(|signal| vec![(SHELL_PID, signal), (BACKGROUND_PID, signal)])
-            .unwrap_or_default();
-        assert_eq!(found, 2);
-        assert_eq!(*lock(&table.sent), expected);
-    }
-
-    #[test]
-    fn no_session_signals_nothing() {
-        let table = FakeTable {
-            members: Some(vec![SHELL_PID]),
-            sessions: HashMap::from([(SHELL_PID, 0)]),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, 0, Some(Signal::Kill));
-
-        assert_eq!(found, 0);
-        assert!(lock(&table.sent).is_empty());
-    }
-
-    #[test_case(true ; "shell_runs")]
-    #[test_case(false ; "shell_gone")]
-    fn table_that_could_not_be_listed_signals_the_shell_and_counts_one_running(shell_runs: bool) {
-        let table = FakeTable {
-            members: None,
-            sessions: HashMap::from_iter(shell_runs.then_some((SHELL_PID, SESSION))),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, SESSION, Some(Signal::Kill));
-
-        let expected: Vec<(libc::pid_t, Signal)> = shell_runs
-            .then_some((SHELL_PID, Signal::Kill))
-            .into_iter()
-            .collect();
-        assert_eq!(found, 1);
-        assert_eq!(*lock(&table.sent), expected);
-    }
-
-    #[test_case(b"42 (\xff\xfe) S 1 42 42 0 -1", Some(Stat { session: 42, zombie: false, threads: None }) ; "name_not_utf8")]
-    #[test_case(b"42 (a) b (c) Z 1 42 77 0", Some(Stat { session: 77, zombie: true, threads: None }) ; "name_with_parentheses")]
-    #[test_case(b"42 (two\nlines and spaces) S 1 2 3 4", Some(Stat { session: 3, zombie: false, threads: None }) ; "name_with_a_newline_and_spaces")]
-    #[test_case(b"42 (sh) Z 1 42 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 3 0 100", Some(Stat { session: 77, zombie: true, threads: Some(3) }) ; "zombie_counting_its_threads")]
-    #[test_case(b"42 (cut short) S 1", None ; "too_few_fields")]
-    #[test_case(b"42 no name S 1 2 3", None ; "no_name")]
-    fn stat_fields_follow_the_last_parenthesis(stat: &[u8], expected: Option<Stat>) {
-        assert_eq!(parse_stat(stat), expected);
-    }
-
-    #[test_case(Some(Stat { session: SESSION, zombie: false, threads: Some(1) }), None, false, true ; "member")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, false, false ; "zombie")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, true, true ; "zombie_whose_other_thread_runs")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(2) }), None, false, true ; "zombie_counting_another_thread")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: None }), None, false, true ; "zombie_counting_no_threads")]
-    #[test_case(Some(Stat { session: OTHER_SESSION, zombie: true, threads: Some(2) }), None, true, false ; "other_session")]
-    #[test_case(None, Some(SESSION), false, true ; "unparsed_but_in_the_session")]
-    #[test_case(None, None, true, false ; "unparsed_and_gone")]
-    fn process_counts_by_its_stat_or_else_by_its_session(
-        stat: Option<Stat>,
-        session_of: Option<libc::pid_t>,
-        threads_run: bool,
-        member: bool,
-    ) {
-        assert_eq!(
-            in_session(stat, SESSION, || session_of, || threads_run),
-            member
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn process_runs_while_a_thread_of_it_is_no_zombie() {
-        let mut exits = Command::new(EXITS_AT_ONCE).spawn().unwrap();
-        let exited = PathBuf::from(format!("/proc/{}", exits.id()));
-        let deadline = Instant::now() + WAIT;
-        while !fs::read(exited.join(STAT))
-            .ok()
-            .as_deref()
-            .and_then(parse_stat)
-            .is_some_and(|stat| stat.zombie)
-        {
-            assert!(Instant::now() < deadline, "the child did not exit in time");
-            thread::sleep(EXIT_POLL);
-        }
-
-        let zombie_runs = threads_run(&exited);
-        let this_runs = threads_run(&PathBuf::from(format!("/proc/{}", std::process::id())));
-        exits.wait().unwrap();
-
-        assert!(!zombie_runs);
-        assert!(this_runs);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test_case(None, true ; "no_thread_list")]
-    #[test_case(Some(&[(THREAD, None)]), true ; "unreadable_thread_stat")]
-    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT))]), false ; "zombie_thread")]
-    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT)), (OTHER_THREAD, Some(RUNNING_STAT))]), true ; "running_thread")]
-    fn process_runs_unless_every_thread_reads_as_a_zombie(
-        threads: Option<&[(&str, Option<&str>)]>,
-        runs: bool,
-    ) {
-        let process = TempDir::new().unwrap();
-        for (thread, stat) in threads.into_iter().flatten() {
-            let thread = process.path().join(TASKS).join(thread);
-            fs::create_dir_all(&thread).unwrap();
-            match stat {
-                Some(stat) => fs::write(thread.join(STAT), stat).unwrap(),
-                None => fs::create_dir(thread.join(STAT)).unwrap(),
-            }
-        }
-
-        assert_eq!(threads_run(process.path()), runs);
-    }
-
     #[test]
     fn thread_left_running_leaves_the_count_once_it_ends() {
         static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -5483,22 +5069,6 @@ mod tests {
         };
 
         assert!(matches!(reaper.adopter(), Err(TerminalRefusal::NoReaper)));
-    }
-
-    #[test_case(0, Ok(vec![SHELL_PID]) ; "listed")]
-    #[test_case(1, Err(()) ; "ps_failed")]
-    fn ps_counts_only_once_it_listed_every_process(
-        code: i32,
-        members: Result<Vec<libc::pid_t>, ()>,
-    ) {
-        let listed = std::process::Output {
-            status: std::process::ExitStatus::from_raw(code << WAIT_STATUS_SHIFT),
-            stdout: format!("{SHELL_PID} {SESSION} S\n{REUSED_PID} {OTHER_SESSION} S\n{BACKGROUND_PID} {SESSION} Z\n")
-                .into_bytes(),
-            stderr: Vec::new(),
-        };
-
-        assert_eq!(ps_members(&listed, SESSION).map_err(|_| ()), members);
     }
 
     /// Holds a place for a terminal starting where no worktree is removed.

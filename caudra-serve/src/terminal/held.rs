@@ -4,6 +4,7 @@
 //! the same state directory adopts it under the same id.
 
 use std::collections::VecDeque;
+use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -61,8 +62,8 @@ const MAX_REATTACH: Duration = Duration::from_secs(2);
 /// to was lost, while the holder still listens.
 const REATTACH_ATTEMPTS: usize = 10;
 /// How long a close waits for holders to report their shell's exit: their
-/// hangup grace and kill, and room for the report.
-const CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// hangup grace, their kills for as long again, and room for the report.
+const CLOSE_WAIT: Duration = Duration::from_secs(4);
 /// Input sent to a holder that it did not say it wrote yet, past which no
 /// more is sent: well below what a holder lets wait, so it never drops a
 /// server for sending too much.
@@ -253,10 +254,7 @@ impl Holding {
             rows: START_SIZE.rows,
             argv: program.get_argv().clone(),
         };
-        let environment: Vec<(OsString, OsString)> = program
-            .iter_full_env_as_str()
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect();
+        let environment = environment_of(&program);
         let started = Instant::now();
         let (pid, through) = self.spawn(launcher, &spec, &environment)?;
         tracing::info!(
@@ -302,6 +300,9 @@ impl Holding {
                         tracing::warn!(zygote = running.pid(), %error, "the terminal zygote did not start a holder");
                         if !matches!(error, HolderError::NotStarted(_)) {
                             *zygote = None;
+                        }
+                        if matches!(error, HolderError::NoAnswerInTime) {
+                            return Err(error);
                         }
                         if !matches!(error, HolderError::ZygoteEnded) {
                             break;
@@ -517,6 +518,26 @@ fn hold_command(mut launch: Command, environment: &[(OsString, OsString)]) -> Co
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .current_dir(ROOT_DIR);
     launch
+}
+
+/// The environment `program` runs with, every value as the OS holds it:
+/// the server's own, less what `program` removes, and what it adds.
+fn environment_of(program: &CommandBuilder) -> Vec<(OsString, OsString)> {
+    let mut names: Vec<OsString> = env::vars_os().map(|(name, _)| name).collect();
+    names.extend(
+        program
+            .iter_extra_env_as_str()
+            .map(|(name, _)| OsString::from(name)),
+    );
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let value = program.get_env(&name)?.to_owned();
+            Some((name, value))
+        })
+        .collect()
 }
 
 /// Whether a connection failed as no holder listens at the socket.
@@ -967,19 +988,22 @@ mod tests {
     use caudra_terminal_holder::{
         Error as HolderError, InputMark, Manager, Scope, Spec, log_path, socket_path,
     };
+    use portable_pty::CommandBuilder;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio_tungstenite::tungstenite::Bytes;
 
     use super::{
         Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, Sending, Sent,
-        read_last_id, reattach_delays, write_last_id,
+        environment_of, read_last_id, reattach_delays, write_last_id,
     };
     use crate::node::NodeChanges;
     use crate::terminal::acks::InputSources;
     use crate::terminal::{Shared, TerminalId};
 
     const PERMISSION_BITS: u32 = 0o777;
+    const PATH_VARIABLE: &str = "PATH";
+    const ADDED: (&str, &str) = ("CAUDRA_TEST_ADDED", "added");
     const KEPT_FROM: u64 = 1_000;
     const MORE: &[u8] = b"more";
     const SCRIPT_MODE: u32 = 0o700;
@@ -1042,6 +1066,22 @@ mod tests {
 
     fn unconfirmed(sending: &Sending) -> Vec<u64> {
         sending.unconfirmed.iter().map(|sent| sent.seq).collect()
+    }
+
+    #[test]
+    fn a_holders_shell_gets_the_programs_environment() {
+        let mut program = CommandBuilder::new_default_prog();
+        program.env_remove(PATH_VARIABLE);
+        program.env(ADDED.0, ADDED.1);
+
+        let environment = environment_of(&program);
+
+        assert!(environment.iter().all(|(name, _)| name != PATH_VARIABLE));
+        assert!(
+            environment
+                .iter()
+                .any(|(name, value)| name == ADDED.0 && value == ADDED.1)
+        );
     }
 
     #[test]

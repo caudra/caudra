@@ -3,8 +3,9 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::io::Write;
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::mem;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(debug_assertions)]
+use caudra_terminal_holder::UNANSWERED_ENV;
 use caudra_terminal_holder::protocol::{Frame, read_frame};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use caudra_terminal_holder::session;
 use caudra_terminal_holder::{
     Error, Event, HOLD_COMMAND, Info, InputMark, Manager, Scope, Size, Spec, VERSION, Writer,
     ZYGOTE_COMMAND, Zygote, close, close_all, connect, log_path, running, socket_path, sockets,
@@ -51,6 +56,15 @@ const PASTE_FRAMES: usize = 16;
 const FLOOD_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const WRITTEN_FIELD: &str = "wchar:";
+const JOB_MARKER: &str = "job ";
+/// Starts a job in a process group of its own that ignores hangups, prints
+/// its pid, and then waits for it or exits.
+const STARTS_A_STUBBORN_JOB: &str =
+    r#"set -m; /bin/sh -c 'trap "" HUP; exec sleep 1000' & echo "job $! started"; "#;
+const WAITS: &str = "wait";
+const EXITS: &str = "exit 0";
+/// What reading a pipe nothing holds open any more gives.
+const PIPE_ENDED: usize = 0;
 
 /// A fresh directory of holder sockets, and the environment shells get.
 struct Terminals {
@@ -245,6 +259,13 @@ fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether `pid` runs: no zombie, which a holder may leave its shell.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn alive(pid: u32) -> bool {
+    session::runs(pid as libc::pid_t)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -253,6 +274,18 @@ fn alive(pid: u32) -> bool {
 fn session_of(pid: u32) -> libc::pid_t {
     // SAFETY: getsid only reads a process's session id.
     unsafe { libc::getsid(pid as libc::pid_t) }
+}
+
+fn printed_job(attached: &mut Attached) -> u32 {
+    attached.wait_output(" started");
+    let text = attached.text();
+    let (_, rest) = text.split_once(JOB_MARKER).unwrap();
+    rest.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+fn group_of(pid: u32) -> libc::pid_t {
+    // SAFETY: getpgid only reads a process's group id.
+    unsafe { libc::getpgid(pid as libc::pid_t) }
 }
 
 fn interactive(terminals: &Terminals, id: u64) -> (Spec, u32, Attached) {
@@ -584,4 +617,83 @@ fn a_flood_waits_for_a_client_that_reads_nothing_instead_of_dropping_it() {
             other => panic!("expected output, got {other:?}"),
         }
     }
+}
+
+#[test_case(WAITS ; "while_the_shell_runs")]
+#[test_case(EXITS ; "after_the_shell_exited")]
+fn close_ends_a_job_that_ignores_hangups_in_a_group_of_its_own(then: &str) {
+    let terminals = Terminals::new();
+    let script = format!("{STARTS_A_STUBBORN_JOB}{then}");
+    let (spec, shell) = terminals.spawn(1, &[SHELL, "-c", &script]);
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    let job = printed_job(&mut attached);
+    assert!(alive(job));
+    assert_eq!(session_of(job), shell as libc::pid_t);
+    assert_ne!(group_of(job), shell as libc::pid_t);
+
+    close(&spec.socket).unwrap();
+
+    attached.wait_exit();
+    poll_until("the job is gone", || !alive(job));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_zygote_child_that_ends_without_an_answer_is_an_error() {
+    let terminals = Terminals::new();
+    let mut zygote = Zygote::start(terminals.launcher(ZYGOTE_COMMAND)).unwrap();
+    let mut vanishing = terminals.environment();
+    vanishing.push((UNANSWERED_ENV.into(), OsString::new()));
+
+    let unanswered = zygote.spawn(&terminals.spec(1, &[SHELL]), vanishing);
+
+    assert!(
+        matches!(unanswered, Err(Error::NotStarted(_))),
+        "{unanswered:?}"
+    );
+    let spec = terminals.spec(2, &[SHELL]);
+    zygote.spawn(&spec, terminals.environment()).unwrap();
+    Attached::new(&spec.socket, FIRST, 0).wait_output(PROMPT);
+}
+
+/// A pipe whose write end the processes this test starts inherit.
+fn inherited_pipe() -> (PipeReader, PipeWriter) {
+    let (reader, writer) = io::pipe().unwrap();
+    // SAFETY: clears close-on-exec on the descriptor this test owns.
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) };
+    (reader, writer)
+}
+
+fn ends_in_time(reader: PipeReader) -> bool {
+    let (ended, end) = channel();
+    thread::spawn(move || {
+        let mut reader = reader;
+        let read = reader.read(&mut [0; 1]).unwrap_or(PIPE_ENDED);
+        ended.send(read).ok();
+    });
+    end.recv_timeout(DEADLINE) == Ok(PIPE_ENDED)
+}
+
+#[test_case(ZYGOTE_COMMAND ; "zygote")]
+#[test_case(HOLD_COMMAND ; "holder")]
+fn holders_and_shells_keep_no_descriptor_their_launcher_inherited(command: &str) {
+    let terminals = Terminals::new();
+    let (reader, writer) = inherited_pipe();
+    let spec = terminals.spec(1, &[SHELL]);
+    let zygote = match command {
+        ZYGOTE_COMMAND => {
+            let mut zygote = Zygote::start(terminals.launcher(ZYGOTE_COMMAND)).unwrap();
+            zygote.spawn(&spec, terminals.environment()).unwrap();
+            Some(zygote)
+        }
+        _ => {
+            spawn(terminals.launcher(HOLD_COMMAND), &spec).unwrap();
+            None
+        }
+    };
+    Attached::new(&spec.socket, FIRST, 0).wait_output(PROMPT);
+    drop(writer);
+
+    assert!(ends_in_time(reader));
+    drop(zygote);
 }

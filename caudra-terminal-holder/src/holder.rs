@@ -25,10 +25,13 @@ use crate::input::Inputs;
 use crate::launch::{error_line, ready_line};
 use crate::protocol::{Frame, Info, Size, VERSION, encode_output, split_frame};
 use crate::ring::{RING_BYTES, Ring};
+use crate::session::{SystemTable, signal_session};
 use crate::spec::Spec;
+#[cfg(target_os = "linux")]
+use crate::sys::exited_unreaped;
 use crate::sys::{
-    Interest, become_terminal_session, effective_uid, foreground_group, open_pty, peer_uid, resize,
-    signal_group,
+    Interest, become_terminal_session, effective_uid, executable, login_shell, open_pty, peer_uid,
+    resize,
 };
 
 /// The environment variable that carries the client token to the holder.
@@ -55,6 +58,8 @@ const TICK: Duration = Duration::from_secs(1);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const FAREWELL_GRACE: Duration = Duration::from_secs(2);
+/// How long a close waits for the session to end after the hangup, and
+/// then how long it kills what is left.
 const KILL_GRACE: Duration = Duration::from_millis(1_000);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -386,7 +391,7 @@ impl Holder {
 
     fn reap(&mut self) {
         if self.status.is_none()
-            && let Ok(Some(status)) = self.shell.try_wait()
+            && let Ok(Some(status)) = exited(&mut self.shell)
         {
             self.log
                 .line(format_args!("shell exited with code {}", exit_code(status)));
@@ -712,33 +717,24 @@ impl Holder {
         None
     }
 
-    /// Hangs up on the shell's process group and the terminal's foreground
-    /// group, kills them if the shell outlives a grace, and reports the exit
-    /// to the client and to `asking`, a connection that asked without
+    /// Ends every process in the shell's session, and reports the exit to
+    /// the client and to `asking`, a connection that asked without
     /// attaching.
     fn close(&mut self, asking: Option<Connection>) {
-        let shell_group = self.shell.id() as pid_t;
-        let mut groups = vec![shell_group];
-        groups.extend(foreground_group(&self.master).filter(|group| *group != shell_group));
-        self.log
-            .line(format_args!("closing process groups {groups:?}"));
-        for group in &groups {
-            signal_group(*group, libc::SIGHUP);
+        let session = self.shell.id() as pid_t;
+        self.log.line(format_args!("closing session {session}"));
+        let Ended { survived, unlisted } = end_session(session);
+        if let Some(error) = unlisted {
+            self.log.line(format_args!(
+                "could not list processes, so only the shell was signalled: {error}"
+            ));
         }
-        let deadline = Instant::now() + KILL_GRACE;
-        while self.status.is_none() && Instant::now() < deadline {
-            self.status = self.shell.try_wait().ok().flatten();
-            if self.status.is_none() {
-                thread::sleep(EXIT_POLL);
-            }
+        if survived > 0 {
+            self.log
+                .line(format_args!("{survived} processes outlived their kill"));
         }
         if self.status.is_none() {
-            self.log
-                .line(format_args!("the shell outlived the hangup, killing"));
-            for group in &groups {
-                signal_group(*group, libc::SIGKILL);
-            }
-            self.status = self.shell.wait().ok();
+            self.status = exited(&mut self.shell).ok().flatten();
         }
         let code = self.status.map_or(UNKNOWN_EXIT, exit_code);
         let client = self.client.take().map(|client| client.connection);
@@ -768,6 +764,55 @@ impl Holder {
             inputs: self.input.marks(),
         }
     }
+}
+
+/// How [`end_session`] left a session.
+struct Ended {
+    survived: usize,
+    /// Why the processes could not be listed, when they could not.
+    unlisted: Option<io::Error>,
+}
+
+/// Hangs up on every process in `session`, kills those still running after
+/// [`KILL_GRACE`] and again on every poll for as long again, as a process
+/// may start another between two kills. The session is listed afresh for
+/// every signal, so none reaches a process that left it.
+fn end_session(session: pid_t) -> Ended {
+    let mut unlisted = None;
+    let mut signal = |signal| {
+        let signalled = signal_session(&SystemTable, session, signal);
+        unlisted = unlisted.take().or(signalled.unlisted);
+        signalled.found
+    };
+    let mut running = signal(Some(libc::SIGHUP));
+    for repeated in [None, Some(libc::SIGKILL)] {
+        let deadline = Instant::now() + KILL_GRACE;
+        while running > 0 && Instant::now() < deadline {
+            thread::sleep(EXIT_POLL);
+            running = signal(repeated);
+        }
+    }
+    if running > 0 {
+        thread::sleep(EXIT_POLL);
+        running = signal(None);
+    }
+    Ended {
+        survived: running,
+        unlisted,
+    }
+}
+
+/// The shell's status once it exited. Linux leaves it unreaped for as long
+/// as the holder runs, so its process id, which names its session, is no
+/// other process's while a close may signal the session.
+#[cfg(target_os = "linux")]
+fn exited(shell: &mut Child) -> io::Result<Option<ExitStatus>> {
+    exited_unreaped(shell.id() as pid_t)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exited(shell: &mut Child) -> io::Result<Option<ExitStatus>> {
+    shell.try_wait()
 }
 
 fn push_bounded(waiting: &mut Vec<Waiting>, connection: Connection, grace: Duration) {
@@ -828,13 +873,7 @@ fn spawn_shell(
             command
         }
         None => {
-            let shell = environment
-                .iter()
-                .find(|(name, value)| name == SHELL_VARIABLE && !value.is_empty())
-                .map_or_else(
-                    || OsString::from(FALLBACK_SHELL),
-                    |(_, value)| value.clone(),
-                );
+            let shell = default_shell(&environment);
             let mut login = OsString::from(LOGIN_PREFIX);
             login.push(
                 Path::new(&shell)
@@ -858,6 +897,19 @@ fn spawn_shell(
     command.spawn()
 }
 
+/// `$SHELL` when it names a program the user may run, else the user's
+/// login shell, else [`FALLBACK_SHELL`], as `portable_pty` picks one.
+fn default_shell(environment: &[(OsString, OsString)]) -> OsString {
+    let runnable = |shell: &OsString| !shell.is_empty() && executable(Path::new(shell));
+    environment
+        .iter()
+        .find(|(name, _)| name == SHELL_VARIABLE)
+        .map(|(_, value)| value.clone())
+        .filter(runnable)
+        .or_else(|| login_shell().filter(runnable))
+        .unwrap_or_else(|| FALLBACK_SHELL.into())
+}
+
 fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
@@ -869,17 +921,24 @@ fn exit_code(status: ExitStatus) -> i32 {
 mod tests {
     use std::ffi::OsString;
     use std::fs;
+    use std::path::Path;
     use std::time::Duration;
 
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{EXIT_TTL, EXIT_TTL_ENV, Launch, Log, MAX_LOG_BYTES, TOKEN_ENV};
+    use super::{
+        EXIT_TTL, EXIT_TTL_ENV, Launch, Log, MAX_LOG_BYTES, SHELL_VARIABLE, TOKEN_ENV,
+        default_shell,
+    };
+    use crate::sys::executable;
 
     const TOKEN: &str = "secret";
     const LOG_ID: u64 = 3;
     const LOG_LINE: &str = "a line long enough to fill the log in a few thousand writes";
     const KEPT: (&str, &str) = ("TERM", "xterm-256color");
+    const RUNNABLE_SHELL: &str = "/bin/sh";
+    const MISSING_SHELL: &str = "/nonexistent/shell";
 
     fn launch(environment: &[(&str, &str)]) -> Launch {
         let args = [
@@ -917,6 +976,24 @@ mod tests {
 
         let bytes = fs::metadata(&path).unwrap().len();
         assert!(bytes > 0 && bytes <= MAX_LOG_BYTES, "{bytes}");
+    }
+
+    #[test_case(Some(RUNNABLE_SHELL), Some(RUNNABLE_SHELL) ; "runnable_shell_variable")]
+    #[test_case(Some(MISSING_SHELL), None ; "missing_shell_variable")]
+    #[test_case(Some(""), None ; "empty_shell_variable")]
+    #[test_case(None, None ; "no_shell_variable")]
+    fn default_shell_is_one_the_user_may_run(variable: Option<&str>, expected: Option<&str>) {
+        let environment: Vec<(OsString, OsString)> = variable
+            .map(|shell| (SHELL_VARIABLE.into(), shell.into()))
+            .into_iter()
+            .collect();
+
+        let shell = default_shell(&environment);
+
+        if let Some(expected) = expected {
+            assert_eq!(shell, expected);
+        }
+        assert!(executable(Path::new(&shell)), "{shell:?}");
     }
 
     #[test_case(&[(TOKEN_ENV, TOKEN), KEPT], EXIT_TTL ; "default_ttl")]

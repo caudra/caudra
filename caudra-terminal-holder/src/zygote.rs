@@ -2,15 +2,19 @@
 //! holder shares the zygote's pages instead of loading the whole binary.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::time::Instant;
 
 use libc::c_int;
 
 use crate::error::{Error, ProtocolError};
 use crate::holder::TOKEN_ENV;
-use crate::launch::{error_line, first_answer, hold, parse_answer, print_answer, ready_line};
+use crate::launch::{
+    ANSWER_TIMEOUT, error_line, first_answer, hold, parse_answer, read_answer, ready_line, relay,
+    write_answer,
+};
 use crate::protocol::{Decoder, Encoder};
 use crate::spec::Spec;
 use crate::sys;
@@ -20,6 +24,11 @@ pub const ZYGOTE_COMMAND: &str = "__terminal-zygote";
 
 const LENGTH_BYTES: usize = size_of::<u32>();
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Set in a request's environment, makes the zygote's child end without an
+/// answer, for tests.
+#[cfg(debug_assertions)]
+pub const UNANSWERED_ENV: &str = "CAUDRA_TERMINAL_HOLDER_UNANSWERED";
 
 /// One holder to fork: its arguments and its shell's environment.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,27 +43,53 @@ struct Request {
 /// in `main`: it must stay single-threaded, since every holder is a fork of
 /// it.
 pub fn zygote_main() -> ExitCode {
-    if print_answer(&ready_line(process::id())).is_err() {
+    sys::close_inherited(None);
+    let mut answers = io::stdout().lock();
+    if write_answer(&mut answers, &ready_line(process::id())).is_err() {
         return ExitCode::FAILURE;
     }
     let mut requests = io::stdin().lock();
     loop {
-        let request = match read_request(&mut requests) {
-            Ok(Some(request)) => request,
+        let answer = match read_request(&mut requests) {
+            Ok(Some(request)) => fork_hold(request),
             Ok(None) => return ExitCode::SUCCESS,
             Err(error) => {
-                print_answer(&error_line(&error)).ok();
+                write_answer(&mut answers, &error_line(&error)).ok();
                 return ExitCode::FAILURE;
             }
         };
-        match sys::fork() {
-            Err(error) => {
-                if print_answer(&error_line(&error)).is_err() {
-                    return ExitCode::FAILURE;
-                }
+        if write_answer(&mut answers, &answer).is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+}
+
+/// Forks a child that starts a holder for `request`, and says what it
+/// answered, or why it did not.
+fn fork_hold(request: Request) -> String {
+    let (reader, writer) = match io::pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return error_line(&error),
+    };
+    match sys::fork() {
+        Err(error) => error_line(&error),
+        Ok(None) => {
+            drop(reader);
+            #[cfg(debug_assertions)]
+            if request
+                .environment
+                .iter()
+                .any(|(name, _)| name == UNANSWERED_ENV)
+            {
+                sys::exit_now(libc::EXIT_FAILURE);
             }
-            Ok(None) => sys::exit_now(c_int::from(hold(request.args, request.environment))),
-            Ok(Some(child)) => sys::reap(child),
+            sys::exit_now(c_int::from(hold(request.args, request.environment, writer)))
+        }
+        Ok(Some(child)) => {
+            drop(writer);
+            let answer = relay(reader);
+            sys::reap(child);
+            answer
         }
     }
 }
@@ -131,7 +166,9 @@ impl Zygote {
 
     /// Forks a holder for `spec` whose shell gets `environment`, and waits
     /// until it listens. Returns the shell's pid. [`Error::ZygoteEnded`]
-    /// means this zygote is gone and a new one must be started.
+    /// means this zygote is gone and a new one must be started, and
+    /// [`Error::NoAnswerInTime`] that this one was killed, while the holder
+    /// it forked may still come up.
     pub fn spawn<K: AsRef<OsStr>, V: AsRef<OsStr>>(
         &mut self,
         spec: &Spec,
@@ -157,8 +194,9 @@ impl Zygote {
                 _ => error.into(),
             });
         }
-        let mut line = String::new();
-        if self.answers.read_line(&mut line)? == 0 {
+        let line = read_answer(&mut self.answers, Instant::now() + ANSWER_TIMEOUT)
+            .inspect_err(|_| drop(self.child.kill()))?;
+        if line.is_empty() {
             return Err(Error::ZygoteEnded);
         }
         parse_answer(&line)

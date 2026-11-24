@@ -14,6 +14,7 @@ mod launch;
 pub mod protocol;
 mod ring;
 mod scope;
+pub mod session;
 mod spec;
 mod sys;
 mod zygote;
@@ -29,3 +30,5 @@ pub use zygote::{ZYGOTE_COMMAND, Zygote, zygote_main};
 
 #[cfg(debug_assertions)]
 pub use holder::EXIT_TTL_ENV;
+#[cfg(debug_assertions)]
+pub use zygote::UNANSWERED_ENV;

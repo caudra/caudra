@@ -28,6 +28,8 @@ pub enum Error {
     /// The launcher ended before it answered, with what it wrote to stderr.
     #[error("the terminal launcher ended without an answer{}", said(.0))]
     NoAnswer(String),
+    #[error("the terminal launcher did not answer in time")]
+    NoAnswerInTime,
     #[error("{} is unsafe for terminal sockets: {reason}", path.display())]
     UnsafeDirectory { path: PathBuf, reason: &'static str },
     #[error("another terminal holder listens on {}", .0.display())]
