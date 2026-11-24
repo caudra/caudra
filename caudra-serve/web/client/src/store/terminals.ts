@@ -288,7 +288,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       openTerminal: async (cwd, resume, node = SELF_NODE, group) => {
         try {
           const terminal = await api(node).open(cwd, resume)
-          set({ terminals: [...get().terminals, terminal], terminalError: null })
+          const others = get().terminals.filter((known) => known.id !== terminal.id || nodeOf(known) !== node)
+          set({ terminals: [...others, terminal], terminalError: null })
           get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
           return terminal
         } catch (error) {
