@@ -68,6 +68,7 @@ use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
@@ -160,6 +161,8 @@ pub struct AcpRuntime {
     /// Collected for each session on its own model and mode. Without one a
     /// session has no plugin prompt slots.
     pub prompt_slots: Option<Arc<dyn PromptSlotSource>>,
+    /// Hears each session's turns and tool calls, such as the session's own plugin autocmds.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     /// Runs what only the session's own plugins run for a controller across a link. Without
     /// it the host refuses those asks.
     pub host_lua: Option<Arc<dyn HostLua>>,

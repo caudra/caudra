@@ -21,6 +21,7 @@ use caudra_agent::permissions::{
     PluginRuleStore, VerifiedLocalSourceLocator, canonical_json_sha256,
 };
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use caudra_agent::session::hooks::TURN_END;
 use caudra_agent::session::turn::SlotContext;
 use caudra_agent::tools::{
     DOOM_LOOP_MESSAGE, HeaderResult, PLAN_WRITE_RESTRICTED, PermissionScopes,
@@ -35,7 +36,7 @@ use serde_json::{Value, json};
 
 use caudra_config::{AgentConfig, RawConfig};
 
-use crate::api::autocmd::AutocmdStore;
+use crate::api::autocmd::{AutocmdStore, Listener, make_ev_table, take_listeners};
 use crate::api::create_caudra_global;
 use crate::api::r#fn::{JobEvent, JobOwner, JobStore, deliver_job_event};
 use crate::api::keymap::KeymapReader;
@@ -114,7 +115,6 @@ static SPAWNED_RUNTIMES: AtomicU64 = AtomicU64::new(0);
 /// seconds on a loaded debug build, and a wrongly killed restore loses the
 /// tool's rendered output.
 const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
-const TURN_END_EVENT: &str = "TurnEnd";
 
 fn plugin_implementation_digest(source: &str, plugin_dir: Option<&Path>) -> io::Result<String> {
     fn collect(
@@ -258,6 +258,10 @@ pub enum Request {
         data: Value,
         /// The directory of the session the event is about; `None` for a global UI event.
         session_dir: Option<PathBuf>,
+    },
+    /// Answered once the callbacks of every autocmd fired before it have finished.
+    SettleAutocmds {
+        reply: flume::Sender<()>,
     },
     ClickTool {
         tool_use_id: String,
@@ -1143,23 +1147,61 @@ pub(crate) fn command_depth(lua: &Lua) -> u8 {
 /// outside a tool call. Absent on a host that serves the whole process.
 struct HostSessionDir(PathBuf);
 
-/// Runs `f` with `session_dir`, when there is one, as the directory code without a task scope
-/// of its own resolves paths in, such as an autocmd callback.
-fn with_session_dir<R>(lua: &Lua, session_dir: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
-    let Some(dir) = session_dir else {
-        return f();
-    };
-    let host = lua.set_app_data(HostSessionDir(dir));
-    let out = f();
-    match host {
-        Some(host) => {
-            lua.set_app_data(host);
-        }
-        None => {
-            lua.remove_app_data::<HostSessionDir>();
+/// What the autocmd lane works through, in the order the host sent it.
+enum AutocmdJob {
+    Fire {
+        event: String,
+        data: Value,
+        session_dir: Option<PathBuf>,
+    },
+    Settle(flume::Sender<()>),
+}
+
+/// Runs the callbacks of host events one event at a time, so a callback that awaits still
+/// finishes before the next event's callbacks start.
+async fn run_autocmd_lane(lua: Lua, jobs: flume::Receiver<AutocmdJob>) {
+    while let Ok(job) = jobs.recv_async().await {
+        match job {
+            AutocmdJob::Fire {
+                event,
+                data,
+                session_dir,
+            } => {
+                fire_host_autocmd(&lua, &event, &data, session_dir).await;
+                if event == TURN_END {
+                    lua.gc_collect().ok();
+                }
+            }
+            AutocmdJob::Settle(reply) => {
+                let _ = reply.send(());
+            }
         }
     }
-    out
+}
+
+/// Runs each callback of `event` as a task of its own in `session_dir`, so it may await and its
+/// failure stays its own.
+async fn fire_host_autocmd(lua: &Lua, event: &str, data: &Value, session_dir: Option<PathBuf>) {
+    let listeners = take_listeners(lua, event, None);
+    if listeners.is_empty() {
+        return;
+    }
+    let data = json_to_lua(lua, data).unwrap_or(LuaValue::Nil);
+    for Listener {
+        id,
+        plugin,
+        callback,
+    } in listeners
+    {
+        let run = async {
+            let ev = make_ev_table(lua, id, event, None, &data)?;
+            lua.create_thread(callback)?.into_async::<()>(ev)?.await
+        };
+        let scope = TaskScope::in_session(lua, session_dir.clone());
+        if let Err(error) = run_scoped(lua, scope, run).await {
+            tracing::warn!(event, %plugin, error = %strip_traceback(&error), "autocmd callback failed");
+        }
+    }
 }
 
 /// Where a relative path resolves: the session directory of the tool call
@@ -3045,6 +3087,8 @@ pub fn spawn(
                 })
                 .detach();
             }
+            let (autocmd_tx, autocmd_rx) = flume::unbounded();
+            ex.spawn(run_autocmd_lane(rt.lua.clone(), autocmd_rx)).detach();
             let gate = Rc::new(InflightGate::new(rt.lua.clone()));
             let restores = Rc::new(RestoreTracker::default());
             let spawn_rx = rt
@@ -3322,13 +3366,14 @@ pub fn spawn(
                             data,
                             session_dir,
                         } => {
-                            let data = json_to_lua(&rt.lua, &data).unwrap_or(LuaValue::Nil);
-                            with_session_dir(&rt.lua, session_dir, || {
-                                crate::api::autocmd::dispatch(&rt.lua, &event, None, data);
+                            let _ = autocmd_tx.send(AutocmdJob::Fire {
+                                event,
+                                data,
+                                session_dir,
                             });
-                            if event == TURN_END_EVENT {
-                                rt.lua.gc_collect().ok();
-                            }
+                        }
+                        Request::SettleAutocmds { reply } => {
+                            let _ = autocmd_tx.send(AutocmdJob::Settle(reply));
                         }
                         Request::Describe {
                             plugin,

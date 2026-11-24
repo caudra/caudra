@@ -104,6 +104,7 @@ use crate::session::control::{
     SessionModel, SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
 };
 use crate::session::goal as goal_admission;
+use crate::session::hooks::{HookRelay, SessionHooks};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
@@ -1960,8 +1961,16 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     });
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
+    let (run_tx, run_rx) = flume::unbounded::<Envelope>();
 
     let session_id = SessionId::generate();
+    let hooks = params.session_hooks.take().map(|hooks| {
+        let dir = params
+            .workspace_session
+            .is_none()
+            .then(|| params.initial_wd.clone());
+        HookRelay::new(hooks, session_id, move || dir.clone())
+    });
     let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
@@ -1975,11 +1984,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             .as_ref()
             .map_or(BUILTIN_PROFILE_NAME, |profile| profile.name()),
     );
-    let task = smol::spawn({
+    let run = {
         let mcp_shutdown = params.mcp_handle.clone();
         let working_dir_path = params.initial_wd.clone();
         async move {
-            let event_tx = EventSender::new(raw_tx, 0);
+            let event_tx = EventSender::new(run_tx, 0);
             let mut model = provider_model;
             let provider: Arc<dyn Provider> =
                 match provider::from_model_async(&mut model, params.timeouts).await {
@@ -2250,6 +2259,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 handle.shutdown().await;
             }
         }
+    };
+    if let Some(hooks) = &hooks {
+        hooks.turn_started();
+    }
+    let task = smol::spawn(async move {
+        futures_lite::future::zip(run, relay_print_events(hooks, run_rx, raw_tx)).await;
     });
 
     Ok(HeadlessHandle {
@@ -2260,6 +2275,21 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         goal,
         task,
     })
+}
+
+/// Passes every envelope a print run sends on to its reader until the run ends, firing `hooks`
+/// on the way.
+async fn relay_print_events(
+    hooks: Option<HookRelay>,
+    from: Receiver<Envelope>,
+    to: Sender<Envelope>,
+) {
+    while let Ok(envelope) = from.recv_async().await {
+        if let Some(hooks) = &hooks {
+            hooks.observe(&envelope);
+        }
+        let _ = to.send(envelope);
+    }
 }
 
 fn forward_print_event(store: &mut SessionStore, envelope: Envelope, events: &EventSender) {
@@ -2338,6 +2368,9 @@ pub struct InteractiveParams {
     pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<dyn PromptSlotSource>,
+    /// What hears the session's turns and tool calls, such as the plugin autocmds of the host
+    /// running it.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub thinking: crate::ThinkingConfig,
     /// Whether prompts ask for the model's fast tier, until a controller selects otherwise.
     pub fast: bool,
@@ -6052,6 +6085,7 @@ mod tests {
             thinking: crate::ThinkingConfig::default(),
             images: Vec::new(),
             prompt_slots: ResolvedSlots::default(),
+            session_hooks: None,
             system_prompt_profile: None,
             prompt_profiles: Arc::new(PromptProfileCatalog::default()),
             excluded_tools: Vec::new(),

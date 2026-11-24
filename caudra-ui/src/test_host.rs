@@ -529,6 +529,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
     let TabParams {
         runtime,
         prompt_slots,
+        session_hooks,
         host_lua,
         mcp,
         change_stores,
@@ -570,6 +571,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         TabParams {
             runtime: hosted,
             prompt_slots,
+            session_hooks,
             host_lua,
             mcp,
             change_stores,

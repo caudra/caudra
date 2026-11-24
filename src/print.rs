@@ -411,6 +411,7 @@ pub fn run(
         thinking,
         images,
         prompt_slots,
+        session_hooks: Some(Arc::new(lua_handle)),
         system_prompt_profile,
         prompt_profiles,
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],

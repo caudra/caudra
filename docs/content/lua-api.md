@@ -672,6 +672,11 @@ Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
 `"TaskStatusChanged"`. Plugins can also fire their own events with
 `exec_autocmds`.
 
+The turn and tool events fire wherever a session runs: in the TUI,
+`caudra acp`, `caudra serve`, and `caudra -p`. Callbacks for host events
+run one at a time, in the order the events happened, and may call async
+functions such as `caudra.fs.write`.
+
 Each host event carries `data.session_id`. For `"SessionReset"` that
 is the session being left behind; the other events name the session now
 running or focused. Tool events also carry `data.tool_id` and `data.tool`.
@@ -735,7 +740,8 @@ caudra.api.exec_autocmds({event}, {opts?})
 ```
 
 Fire one or more events manually. Every matching autocmd callback
-runs synchronously before this function returns.
+runs synchronously before this function returns, so the callbacks it
+runs cannot call async functions.
 
 **Parameters:**
 

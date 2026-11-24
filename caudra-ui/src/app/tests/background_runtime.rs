@@ -4,7 +4,6 @@ use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
 use std::fs::{self, Permissions};
 use std::io;
-use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -2460,7 +2459,6 @@ const PLAN_FILE_MODE: u32 = 0o600;
 const SELECTED_THINKING: ThinkingConfig = ThinkingConfig::Budget(4_096);
 /// What the session tells its agent of a settled review run.
 const REVIEW_COMPLETION: &str = "finished with status";
-const TURN_START: &str = "TurnStart";
 const PROMPTED_RUN_BEGUN: &str =
     "a prompted run begins in the tab once, whether the tab or another controller prompted it";
 const SETTLED_AT: i64 = 0;
@@ -3650,8 +3648,6 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
         let automations = LinkedAutomations::idle(&mut app);
-        let (lua, probe) = caudra_lua::test_support::probed_event_handle();
-        app.lua_event_handle = lua;
         app.goal_deferred = true;
         app.autopilot_checkin_due = true;
 
@@ -3663,8 +3659,6 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
             app.state.session.meta.open_run.is_some(),
             app.goal_deferred || app.autopilot_checkin_due,
         );
-        let turn_started =
-            iter::from_fn(|| probe.try_recv_autocmd()).any(|(event, _)| event == TURN_START);
         let started_by = app
             .session_automations()
             .and_then(|linked| linked.signals(|signals| signals.busy.settle(SETTLED_AT)))
@@ -3677,7 +3671,6 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
             (Status::Streaming, true, false),
             "{HOST_RUN_UNBEGUN}"
         );
-        assert!(turn_started, "{HOST_RUN_UNBEGUN}");
         assert_eq!(started_by, Some(StartedBy::Mailbox), "{HOST_RUN_UNBEGUN}");
     }));
 }
@@ -3687,8 +3680,6 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
 fn a_prompted_run_begins_in_the_tab_once_whoever_prompts_it(by_controller: bool) {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
-        let (lua, probe) = caudra_lua::test_support::probed_event_handle();
-        app.lua_event_handle = lua;
 
         if by_controller {
             controller_prompt(&app, PARENT).await;
@@ -3701,13 +3692,9 @@ fn a_prompted_run_begins_in_the_tab_once_whoever_prompts_it(by_controller: bool)
             app.status.clone(),
             app.state.session.meta.open_run.is_some(),
         );
-        let turn_starts = iter::from_fn(|| probe.try_recv_autocmd())
-            .filter(|(event, _)| event == TURN_START)
-            .count();
         finish(&mut app, &handles, prompted).await;
 
         assert_eq!(begun, (Status::Streaming, true), "{PROMPTED_RUN_BEGUN}");
-        assert_eq!(turn_starts, 1, "{PROMPTED_RUN_BEGUN}");
     }));
 }
 

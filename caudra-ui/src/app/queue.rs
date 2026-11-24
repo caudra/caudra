@@ -2704,7 +2704,6 @@ impl App {
         // No workspace capture here: the agent takes one behind the first tool
         // call that could change a file, so a turn that only reads or only
         // talks costs nothing and the run starts without waiting on a walk.
-        self.fire_session_autocmd("TurnStart", serde_json::json!({}));
         // Any other run's start leaves the plan autopilot chose to the user.
         let host_implements = mem::take(&mut self.host_implements);
         let implemented = self

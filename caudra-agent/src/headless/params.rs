@@ -25,6 +25,7 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::session::changes::{ChangeStores, ReconcileReport};
 use crate::session::control::{Controller, VacateHook};
+use crate::session::hooks::SessionHooks;
 use crate::session::peer_steward::PeerHold;
 use crate::session::restore_guard::RestoreGuard;
 use crate::session::scheduler::DeliveryReport;
@@ -47,6 +48,8 @@ pub struct HeadlessParams {
     pub thinking: crate::ThinkingConfig,
     pub images: Vec<ImageSource>,
     pub prompt_slots: ResolvedSlots,
+    /// What hears the run's turn and tool calls.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub system_prompt_profile: Option<Arc<crate::prompt::profile::SystemPromptProfile>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub excluded_tools: Vec<&'static str>,

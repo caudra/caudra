@@ -1715,6 +1715,9 @@ fn interactive_params(
             .and_then(|tab| tab.prompt_slots.clone())
             .or_else(|| runtime.prompt_slots.clone())
             .unwrap_or_else(|| Arc::new(ResolvedSlots::default())),
+        session_hooks: tab
+            .and_then(|tab| tab.session_hooks.clone())
+            .or_else(|| runtime.session_hooks.clone()),
         thinking: start.thinking,
         fast,
         system_prompt_profile,

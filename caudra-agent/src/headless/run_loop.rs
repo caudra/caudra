@@ -80,6 +80,7 @@ use crate::session::control::{
     CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
+use crate::session::hooks::HookRelay;
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot, RunStop};
 use crate::session::queue::{QueueReceiver, QueueSender, queue};
 use crate::session::scheduler::{
@@ -554,12 +555,23 @@ pub(super) async fn spawn_prepared_session(
         ..SessionSnapshot::default()
     });
     events.list_queue(session_queue.clone());
+    let hooks = params.session_hooks.take().map(|hooks| {
+        let permissions = Arc::clone(&permissions);
+        let local = params.workspace_session.is_none();
+        Arc::new(HookRelay::new(hooks, store.session.id, move || {
+            local.then(|| permissions.project_cwd())
+        }))
+    });
     events.observe_with({
         let task_conversations = Arc::clone(&task_conversations);
         let task_guidance = task_guidance.clone();
+        let hooks = hooks.clone();
         Arc::new(move |envelope| {
             task_conversations.observe(envelope);
             task_guidance.observe(envelope);
+            if let Some(hooks) = &hooks {
+                hooks.observe(envelope);
+            }
         })
     });
     #[cfg(test)]
@@ -1228,6 +1240,7 @@ pub(super) async fn spawn_prepared_session(
                 held_resume,
                 held_wakes,
                 history,
+                hooks,
                 host_events,
                 #[cfg(test)]
                 idle_watch,
@@ -1542,6 +1555,7 @@ struct RunLoop<StartAt> {
     held_resume: RestoredInterruption,
     held_wakes: WakeSuppression,
     history: History,
+    hooks: Option<Arc<HookRelay>>,
     host_events: WeakSender<Envelope>,
     #[cfg(test)]
     idle_watch: Arc<IdleWatch>,
@@ -3675,6 +3689,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             goal,
             held_resume,
             held_wakes,
+            hooks,
             host_events,
             peer,
             permissions,
@@ -3788,6 +3803,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         };
         session_queue.hold_automatic_runs(*run_id);
         run_starts.publish(&started_run);
+        if let Some(hooks) = hooks {
+            hooks.turn_started();
+        }
         if let Some(steward) = peer.steward() {
             steward.started(run_kind == RunKind::PeerWake, held_wakes.suppressed());
         }
@@ -4293,6 +4311,9 @@ mod tests {
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
     };
     use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
+    use crate::session::hooks::{
+        RecordingHooks, SessionHooks, TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START,
+    };
     use crate::session::peer_steward::PeerHold;
     use crate::session::persist::{SessionWriter, turn_usage};
     use crate::session::restore_guard::{RestoreGuard, SiblingHold};
@@ -4315,9 +4336,9 @@ mod tests {
 
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::registry::BoxFuture;
-    use crate::tools::test_support::stub_ctx_with;
     #[cfg(unix)]
-    use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock};
+    use crate::tools::test_support::MOCK_TOOL_OUTPUT;
+    use crate::tools::test_support::{NamedMock, stub_ctx_with};
     use crate::tools::{PermissionScopes, TODOWRITE_TOOL_NAME, ToolRegistry};
     use crate::types::{QuestionEvent, SubagentInfo};
     use crate::workflow::store::WorkflowStore;
@@ -9709,6 +9730,77 @@ mod tests {
             let in_turn = SlotContext::new(&session.model, &AgentMode::ReadOnly);
             assert_eq!(contexts.first(), Some(&at_startup));
             assert_eq!(contexts.last(), Some(&in_turn));
+        });
+    }
+
+    /// The session itself fires its hooks, so every front end hears a turn the same way.
+    #[test_case(false ; "answered")]
+    #[test_case(true ; "failed")]
+    fn session_hooks_hear_each_turn_and_tool_once_in_order(fails: bool) {
+        const REFUSED: &str = "the model is unavailable";
+        const HOOKED_TOOL: &str = "hooked";
+        const HOOKED_CALL: &str = "hooked-call";
+        smol::block_on(async {
+            let hooks = Arc::new(RecordingHooks::default());
+            let mut session = WorkflowSession::new(false);
+            session.hooks = Some(Arc::clone(&hooks) as Arc<dyn SessionHooks>);
+            session
+                .registry
+                .register(
+                    Arc::new(NamedMock::new(HOOKED_TOOL, ToolAudience::MAIN)),
+                    NamedMock::source(),
+                )
+                .unwrap();
+            let responses = hold_requests(&session);
+            if fails {
+                session
+                    .provider
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(AgentError::Config {
+                        message: REFUSED.into(),
+                    });
+            } else {
+                responses
+                    .send(StreamResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::tool_use(
+                                HOOKED_CALL,
+                                HOOKED_TOOL,
+                                serde_json::json!({}),
+                            )],
+                            ..Default::default()
+                        },
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                responses.send(text_answer()).unwrap();
+            }
+            let handle = session.spawn(false).await;
+
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                if envelope.subagent.is_none()
+                    && matches!(
+                        envelope.event,
+                        AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                    )
+                {
+                    break;
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            let heard: &[&str] = if fails {
+                &[TURN_START, TURN_ERROR]
+            } else {
+                &[TURN_START, TOOL_START, TOOL_DONE, TURN_END]
+            };
+            assert_eq!(hooks.events(), heard);
         });
     }
 

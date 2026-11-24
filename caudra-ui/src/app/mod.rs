@@ -5986,23 +5986,6 @@ impl App {
         state
             .turn
             .record(&envelope, || Arc::make_mut(&mut state.session));
-        match &envelope.event {
-            AgentEvent::ToolStart(event) => self.fire_session_autocmd(
-                "ToolStart",
-                serde_json::json!({
-                    "tool_id": event.id,
-                    "tool": event.tool,
-                }),
-            ),
-            AgentEvent::ToolDone(event) => self.fire_session_autocmd(
-                "ToolDone",
-                serde_json::json!({
-                    "tool_id": event.id,
-                    "tool": event.tool,
-                }),
-            ),
-            _ => {}
-        }
 
         let subagent_id = envelope.subagent.as_ref().map(|s| s.task_id.clone());
         let parent_tool_use_id = envelope
@@ -6456,7 +6439,6 @@ impl App {
                     }
                     self.status = Status::Idle;
                     self.escalate_questions();
-                    self.fire_session_autocmd("TurnEnd", serde_json::json!({}));
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Success;
                     }
@@ -6481,10 +6463,6 @@ impl App {
                     self.recoverable_queue_together =
                         self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn;
                     self.queue.clear();
-                    self.fire_session_autocmd(
-                        "TurnError",
-                        serde_json::json!({ "message": message }),
-                    );
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
                     }

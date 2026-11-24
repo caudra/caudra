@@ -21,6 +21,7 @@ use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
 use crate::runtime::{self, ClickFallback, LuaThread, Request, RestoreItem};
 use caudra_agent::prompt::ResolvedSlots;
+use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::turn::{PromptSlotSource, SlotContext};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -677,6 +678,18 @@ impl EventHandle {
         self.send_autocmd(event, data, session_dir);
     }
 
+    /// Waits up to `timeout` for the callbacks of every autocmd fired so far to finish, so a
+    /// process can let them land before it stops the runtime. False only when some were still
+    /// running at the deadline.
+    pub fn settle_autocmds(&self, timeout: Duration) -> bool {
+        let (reply, settled) = flume::bounded(1);
+        self.tx.send(Request::SettleAutocmds { reply }).is_err()
+            || !matches!(
+                settled.recv_timeout(timeout),
+                Err(flume::RecvTimeoutError::Timeout)
+            )
+    }
+
     fn send_autocmd(&self, event: &str, data: serde_json::Value, session_dir: Option<PathBuf>) {
         let _ = self.tx.try_send(Request::FireAutocmd {
             event: event.to_owned(),
@@ -690,6 +703,12 @@ impl EventHandle {
         self.prio_tx
             .try_send(Request::RunKeybindCallback { id, session_dir })
             .is_ok()
+    }
+}
+
+impl SessionHooks for EventHandle {
+    fn fire(&self, event: &str, data: serde_json::Value, dir: Option<PathBuf>) {
+        self.send_autocmd(event, data, dir);
     }
 }
 

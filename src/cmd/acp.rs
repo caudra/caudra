@@ -253,6 +253,7 @@ fn runtime_resolver(
                 Ok(AcpRuntime {
                     custom_commands: Arc::from(custom_commands),
                     prompt_slots: Some(Arc::new(plugin_host.event_handle())),
+                    session_hooks: Some(Arc::new(plugin_host.event_handle())),
                     host_lua: Some(Arc::new(SessionLua {
                         lua: plugin_host.event_handle(),
                         forks: Arc::clone(&forks),
