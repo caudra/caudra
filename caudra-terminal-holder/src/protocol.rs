@@ -62,6 +62,9 @@ pub struct Info {
     pub start: u64,
     /// The offset after the newest output.
     pub end: u64,
+    /// What gives a reset terminal the modes in force where the kept output
+    /// starts, and starts the escape sequence it starts inside, if any.
+    pub restore: Vec<u8>,
     /// The shell's exit code, once it exited and its output ended.
     pub exit: Option<i32>,
     pub started_unix_ms: u64,
@@ -150,6 +153,7 @@ impl Frame {
                     .u32(info.pid)
                     .u64(info.start)
                     .u64(info.end)
+                    .bytes(&info.restore)
                     .optional_i32(info.exit)
                     .u64(info.started_unix_ms)
                     .u32(info.inputs.len() as u32);
@@ -215,6 +219,7 @@ impl Frame {
                 pid: decoder.u32()?,
                 start: decoder.u64()?,
                 end: decoder.u64()?,
+                restore: decoder.bytes()?.to_vec(),
                 exit: decoder.optional_i32()?,
                 started_unix_ms: decoder.u64()?,
                 inputs: (0..decoder.u32()?)
@@ -478,6 +483,7 @@ mod tests {
             pid: 4242,
             start: 10,
             end: 2_000_000,
+            restore: b"\x1b[?1049h\x1b[?2004h".to_vec(),
             exit,
             started_unix_ms: 1_700_000_000_000,
             inputs: vec![InputMark {

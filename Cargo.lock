@@ -1957,6 +1957,7 @@ version = "0.2.0-preview.17"
 dependencies = [
  "jiff",
  "libc",
+ "memchr",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

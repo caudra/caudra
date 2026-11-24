@@ -64,6 +64,11 @@ const STARTS_A_STUBBORN_JOB: &str =
 const WAITS: &str = "wait";
 const EXITS: &str = "exit 0";
 /// What reading a pipe nothing holds open any more gives.
+/// What `printf` writes as the alternate screen and bracketed paste set.
+const ALTERNATE_AND_PASTE: &str = "\\033[?1049h\\033[?2004h";
+const ALTERNATE_AND_PASTE_SET: &[u8] = b"\x1b[?1049h\x1b[?2004h";
+/// Past the 2 MiB of output a holder keeps.
+const PAST_THE_RING: usize = 3 * 1024 * 1024;
 const PIPE_ENDED: usize = 0;
 
 /// A fresh directory of holder sockets, and the environment shells get.
@@ -471,6 +476,26 @@ fn second_holder_on_a_live_socket_is_refused() {
     assert!(matches!(refused, Err(Error::NotStarted(_))), "{refused:?}");
     let attached = Attached::new(&spec.socket, FIRST, 0);
     assert_eq!(attached.info.pid, pid);
+}
+
+/// A program that switched modes before the output a holder keeps starts
+/// gets them back on a page that reads that output: the holder says them.
+#[test]
+fn the_modes_set_before_the_output_kept_are_said() {
+    let terminals = Terminals::new();
+    let fill = format!(
+        "printf '{ALTERNATE_AND_PASTE}'; head -c {PAST_THE_RING} /dev/zero | tr '\\0' x; exec cat"
+    );
+    let (spec, _) = terminals.spawn(1, &[SHELL, "-c", &fill]);
+    let written = (ALTERNATE_AND_PASTE_SET.len() + PAST_THE_RING) as u64;
+
+    poll_until("the shell wrote past the output kept", || {
+        query(&spec.socket).is_ok_and(|info| info.end == written)
+    });
+
+    let info = query(&spec.socket).unwrap();
+    assert!(info.start > 0, "{info:?}");
+    assert_eq!(info.restore, ALTERNATE_AND_PASTE_SET);
 }
 
 /// Only the holders a close chose by what they held end, so one started

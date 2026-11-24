@@ -443,7 +443,7 @@ impl Holding {
             rows: info.rows,
             ..START_SIZE
         };
-        shared.restart_at(info.start);
+        shared.restart_at(info.start, &info.restore);
         if scan_from <= info.start {
             shared
                 .output
@@ -888,7 +888,7 @@ impl HeldLink {
     /// have changed meanwhile. How the hold ended once the holder is gone,
     /// the tries ran out, another server attached meanwhile, or the server
     /// lets go.
-    fn reattach(&self, cursor: u64, size: Size) -> Result<Reader, Ended> {
+    fn reattach(&self, cursor: u64, size: Size) -> Result<(Reader, Info), Ended> {
         lock(&self.sending).lose();
         for (attempt, delay) in reattach_delays().enumerate() {
             if self.let_go_within(delay) {
@@ -920,7 +920,7 @@ impl HeldLink {
                         end = info.end,
                         "attached to a held terminal again"
                     );
-                    return Ok(reader);
+                    return Ok((reader, info));
                 }
                 Err(HolderError::Replaced(instance)) => return Err(Ended::Replaced(instance)),
                 Err(HolderError::Io(error)) if gone(&error) => {
@@ -984,7 +984,12 @@ fn read_held(
                 }
                 let size = holder_size(shared.screen().size);
                 match link.reattach(shared.end_offset(), size) {
-                    Ok(attached) => reader = attached,
+                    Ok((attached, info)) => {
+                        if info.start > shared.end_offset() {
+                            shared.restart_at(info.start, &info.restore);
+                        }
+                        reader = attached;
+                    }
                     Err(_) if *lock(&link.ending) => break Ended::LetGo,
                     Err(ended) => break ended,
                 }
@@ -1041,6 +1046,7 @@ mod tests {
     const ADDED: (&str, &str) = ("CAUDRA_TEST_ADDED", "added");
     const KEPT_FROM: u64 = 1_000;
     const MORE: &[u8] = b"more";
+    const ALTERNATE_SET: &[u8] = b"\x1b[?1049h";
     const SCRIPT_MODE: u32 = 0o700;
     const NO_LAUNCHER: &str = "/nonexistent/caudra";
     const REFUSAL: &str = "refused";
@@ -1267,6 +1273,22 @@ mod tests {
         assert_eq!(delays.last(), Some(&MAX_REATTACH));
     }
 
+    /// A page that reads a terminal adopted after its holder's output
+    /// wrapped gets the modes the holder said, and redraws on the alternate
+    /// screen they switch to.
+    #[test]
+    fn a_page_on_an_adopted_terminal_gets_the_modes_its_holder_said() {
+        let shared = Shared::new();
+        shared.restart_at(KEPT_FROM, ALTERNATE_SET);
+        shared.push_at(KEPT_FROM, MORE);
+
+        let resume = shared.resume(Some(0));
+
+        assert_eq!(resume.from, KEPT_FROM);
+        assert_eq!(resume.restore, ALTERNATE_SET);
+        assert!(resume.redraw);
+    }
+
     fn kept(shared: &Shared) -> (u64, u64) {
         let output = shared.output();
         (output.ring.start_offset(), output.ring.end_offset())
@@ -1278,7 +1300,7 @@ mod tests {
     #[test_case(KEPT_FROM + 4, MORE, (KEPT_FROM, KEPT_FROM + 8) ; "continues_after_earlier_output")]
     fn output_lands_at_its_offset(offset: u64, before: &[u8], expected: (u64, u64)) {
         let shared = Shared::new();
-        shared.restart_at(KEPT_FROM);
+        shared.restart_at(KEPT_FROM, &[]);
         shared.push_at(KEPT_FROM, before);
 
         shared.push_at(offset, MORE);
@@ -1289,7 +1311,7 @@ mod tests {
     #[test]
     fn output_wholly_in_the_ring_is_left_out() {
         let shared = Shared::new();
-        shared.restart_at(KEPT_FROM);
+        shared.restart_at(KEPT_FROM, &[]);
         shared.push_at(KEPT_FROM, MORE);
 
         shared.push_at(KEPT_FROM, MORE);

@@ -664,7 +664,7 @@ impl Shared {
     fn push_at(&self, offset: u64, output: &[u8]) {
         let end = self.end_offset();
         if offset > end {
-            self.restart_at(offset);
+            self.restart_at(offset, &[]);
         }
         let had = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
         if had < output.len() {
@@ -672,12 +672,14 @@ impl Shared {
         }
     }
 
-    /// Forgets the output and the screen, keeping output from `offset` on.
-    fn restart_at(&self, offset: u64) {
+    /// Forgets the output and the screen, keeping output from `offset` on,
+    /// which starts in the modes and the sequence `restore` gives a reset
+    /// xterm.
+    fn restart_at(&self, offset: u64, restore: &[u8]) {
         {
             let mut output = self.output();
             output.ring.restart_at(offset);
-            output.boundaries = Boundaries::starting_at(offset);
+            output.boundaries = Boundaries::starting_at(offset, restore);
         }
         let mut drawing = self.screen();
         let Drawing {
@@ -687,10 +689,9 @@ impl Shared {
             ..
         } = &mut *drawing;
         if let Some(drawn) = drawn {
-            *drawn = Drawn {
-                screen: Screen::new(size.rows, size.cols, pixels.clone()),
-                at: offset,
-            };
+            let mut screen = Screen::new(size.rows, size.cols, pixels.clone());
+            screen.feed(restore);
+            *drawn = Drawn { screen, at: offset };
         }
     }
 

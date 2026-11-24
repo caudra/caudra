@@ -785,6 +785,7 @@ impl Holder {
             pid: self.shell.id(),
             start: self.ring.start(),
             end: self.ring.end(),
+            restore: self.ring.restore(),
             exit: self.exit_code(),
             started_unix_ms: self.started_unix_ms,
             inputs: self.input.marks(),
