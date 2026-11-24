@@ -3256,6 +3256,12 @@ pub struct AgentConfig {
     #[config(skip, default = false)]
     pub no_memory_recall: bool,
 
+    /// Set on runs that write a project's `AGENTS.md`, which must never read
+    /// a global note: the memory tool refuses the global scope and recall
+    /// pools only the project's notes.
+    #[config(skip, default = false)]
+    pub no_global_memory: bool,
+
     #[config(skip, default = false)]
     pub no_rtk: bool,
 
@@ -3367,6 +3373,7 @@ impl AgentConfig {
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
             no_memory_recall: false,
+            no_global_memory: false,
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools,

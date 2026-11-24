@@ -114,6 +114,8 @@ const COMMANDS: &[&str] = &["view", "zoom", "search", "read", "write", "delete"]
 const SCOPES: &[&str] = &["project", "global"];
 const GLOBAL_SCOPE_PREFIX: &str = "global/";
 const GLOBAL_REMOTE: &str = "global memory is not available in a remote session";
+const GLOBAL_WITHHELD: &str =
+    "global memory is not available to this run, which writes project instructions";
 const NOT_VISIBLE: &str = "is not a collection this project sees; visible:";
 const READ_ONLY_COLLECTION: &str = "takes no changes from this project; changes go to";
 const COLLECTION_FOLDER_MISSING: &str = "its folder is missing, so these notes are as last seen";
@@ -483,6 +485,9 @@ impl MemoryCall {
     fn collection_named(&self, ctx: &ToolContext) -> Result<Collection, ToolError> {
         if ctx.workspace_session.is_some() {
             return Err(invalid(GLOBAL_REMOTE));
+        }
+        if ctx.config.no_global_memory {
+            return Err(invalid(GLOBAL_WITHHELD));
         }
         let visible = global::visible(&ctx.config.memory, self.cwd(ctx));
         let target = visible[0].clone();
@@ -2169,6 +2174,35 @@ mod tests {
             Ok(name) => assert_eq!(collection.unwrap().as_str(), name),
             Err(reason) => assert!(collection.unwrap_err().to_string().contains(reason)),
         }
+    }
+
+    #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
+    #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": TEAM_COLLECTION }) ; "read")]
+    #[test_case(json!({ "command": "search", "query": BODY, "scope": "global" }) ; "search")]
+    #[test_case(json!({ "command": "write", "path": NOTE, "content": BODY, "scope": "global" }) ; "write")]
+    fn a_run_without_global_memory_reaches_no_collection(input: Value) {
+        let cwd = tempdir();
+        let mut ctx = global_ctx(cwd.path());
+        ctx.config.no_global_memory = true;
+        let call = call_at(input, cwd.path());
+
+        let refused = call.collection_named(&ctx).unwrap_err().to_string();
+
+        assert!(refused.contains(GLOBAL_WITHHELD), "{refused}");
+        assert!(call.notes_dir(&ctx).is_none());
+        assert!(call.mutation_targets(&ctx).is_empty());
+    }
+
+    #[test]
+    fn a_run_without_global_memory_keeps_its_project_notes() {
+        let cwd = tempdir();
+        let mut ctx = global_ctx(cwd.path());
+        ctx.config.no_global_memory = true;
+        let input = json!({ "command": "write", "path": NOTE, "content": BODY });
+
+        let targets = call_at(input, cwd.path()).mutation_targets(&ctx);
+
+        assert_eq!(targets, [local_dir(cwd.path()).unwrap().join(NOTE)]);
     }
 
     #[test]

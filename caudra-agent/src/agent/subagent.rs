@@ -2168,9 +2168,13 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
 }
 
 /// The global collections a local child pools with its project's notes:
-/// those its project sees, when the user lets the decision engine read them.
+/// those its project sees, when the user lets the decision engine read them
+/// and the run may read global notes at all.
 fn recall_collections(ctx: &ToolContext) -> Vec<GlobalStore> {
-    if ctx.workspace_session.is_some() || !ctx.config.memory.global_decisions {
+    if ctx.workspace_session.is_some()
+        || ctx.config.no_global_memory
+        || !ctx.config.memory.global_decisions
+    {
         return Vec::new();
     }
     let Ok(state) = StateDir::resolve() else {
@@ -4627,5 +4631,14 @@ mod tests {
             serde_json::to_value(projected).unwrap(),
             serde_json::to_value(messages).unwrap()
         );
+    }
+
+    #[test]
+    fn a_run_without_global_memory_recalls_no_collection() {
+        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.config.memory.global_decisions = true;
+        ctx.config.no_global_memory = true;
+
+        assert!(recall_collections(&ctx).is_empty());
     }
 }
