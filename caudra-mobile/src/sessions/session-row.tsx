@@ -8,7 +8,8 @@ import { placeLabel } from "@/projects/api"
 import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, needsUser, sessionAttention, type Attention } from "@/sessions/organization"
 import { BLOCKERS, blockerDetail, finishedSinceLooked, waited, waitingSince } from "@/sessions/triage"
-import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
+import { nodeLabel, projectsOf, remoteMachines, useApp, type AppState } from "@/store"
+import { useServerName } from "~/servers/use-server-name"
 import { chatHref } from "~/navigation/routes"
 import { receiptHref } from "~/receipt/link"
 import { RECEIPT_LABEL } from "@/receipt/review"
@@ -38,11 +39,13 @@ const ATTENTION_TONES: Record<Attention, PillTone> = {
   unseen: "ok",
 }
 
-/** Where `session` works: its project and checkout, and the machine when it is not the server's own. */
-export function placeLine(state: AppState, session: ListedSession): string {
+/** Where `session` works: its project and checkout, then its machine once
+ * the server links others, the server's own by `serverName`. */
+export function placeLine(state: AppState, session: ListedSession, serverName: string): string {
   const node = nodeOf(session)
   const place = placeLabel(session.cwd, projectsOf(state, node) ?? [])
-  return node === SELF_NODE ? place : `${place}${PLACE_SEPARATOR}${nodeLabel(state, node)}`
+  if (node !== SELF_NODE) return `${place}${PLACE_SEPARATOR}${nodeLabel(state, node)}`
+  return remoteMachines(state).length > 0 ? `${place}${PLACE_SEPARATOR}${serverName}` : place
 }
 
 /** One session in the home list: its title, whether its notifications are
@@ -54,7 +57,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const pill = useApp((state) => sessionAttention(state, session.id))
   const detail = useApp((state) => blockerDetail(state.sessions[session.id]))
   const heard = useApp((state) => state.heardWaiting[session.id])
-  const place = useApp((state) => placeLine(state, session))
+  const serverName = useServerName()
+  const place = useApp((state) => placeLine(state, session, serverName))
   const changeSession = useApp((state) => state.changeSession)
   const silence = useSilence(session.id)
   const waiting = needsUser(pill)

@@ -13,6 +13,7 @@ import { GROUPING_LABELS, GROUPINGS, groupRows, TRIAGE_FILTERS, TRIAGE_LABELS, t
 import { useOrganized } from "@/sessions/use-organized"
 import { useTriage } from "@/sessions/use-triage"
 import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
+import { useServerName } from "~/servers/use-server-name"
 import { chatHref, NEW_SESSION_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
@@ -39,7 +40,6 @@ const CLEAR_SEARCH = "Clear search"
 const SEARCHING = "Searching…"
 const NO_MATCHES = "No session matches."
 const STILL_INDEXING = "Still indexing. More may match soon."
-const THIS_SERVER = "This server"
 export const SESSIONS = "Sessions"
 
 function Empty({ filter, showAll }: { filter: TriageFilter; showAll: () => void }) {
@@ -64,11 +64,11 @@ function Chip({ testID, label, icon, selected, onPress }: { testID: string; labe
 }
 
 /** The machine or the project a grouped row lists under. */
-function groupOf(state: AppState, grouping: Grouping, serverName: string | undefined, row: ListedSession): { key: string; label: string } {
+function groupOf(state: AppState, grouping: Grouping, serverName: string, row: ListedSession): { key: string; label: string } {
   const node = nodeOf(row)
-  if (grouping === "machine") return { key: node, label: node === SELF_NODE ? (serverName ?? THIS_SERVER) : nodeLabel(state, node) }
+  if (grouping === "machine") return { key: node, label: node === SELF_NODE ? serverName : nodeLabel(state, node) }
   const root = placeOf(row.cwd, projectsOf(state, node) ?? [])?.root ?? row.cwd
-  return { key: `${node}\n${root}`, label: placeLine(state, row) }
+  return { key: `${node}\n${root}`, label: placeLine(state, row, serverName) }
 }
 
 function SearchResults({ matches, indexing, error }: { matches: SessionMatch[] | null; indexing: boolean; error: string | null }) {
@@ -102,7 +102,8 @@ function SearchResults({ matches, indexing, error }: { matches: SessionMatch[] |
 /** The home's triage: what needs the user, what works, what finished since
  * anyone looked, and every session, searchable and grouped by project or
  * machine. Until the server lists its sessions, the ones the app saved of it. */
-export function SessionList({ connection, serverName }: { connection: Pick<ServerConnection, "wake">; serverName?: string }) {
+export function SessionList({ connection }: { connection: Pick<ServerConnection, "wake"> }) {
+  const serverName = useServerName()
   const online = useApp((state) => state.connection === "online")
   const unlisted = useApp((state) => state.listed === null)
   const statusLive = useApp((state) => state.statusLive)

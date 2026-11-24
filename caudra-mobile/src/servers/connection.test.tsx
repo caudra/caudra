@@ -34,6 +34,7 @@ const realSetTimeout = globalThis.setTimeout
 const REFUSED_AT_ADDRESS = "fetch failed: java.net.ConnectException: Failed to connect to /192.168.1.20:22837"
 const INFO: ServerInfo = { version: "0", pid: 1, started_at: "", ephemeral: false }
 const MACHINE = "workstation"
+const HUB_NAME = "Studio"
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
 
@@ -467,6 +468,19 @@ test("the machine's name the server reports reaches the record once", () => {
     connection.store.setState({ info: { ...INFO, host: MACHINE } })
 
     expect(changes).toEqual([{ hostName: MACHINE }])
+  } finally {
+    connection.suspend()
+  }
+})
+
+test("the name the hub goes by wins over its host name, and a rename reaches the record", () => {
+  const changes: RecordChange[] = []
+  const connection = connect(undefined, SERVER, (change) => void changes.push(change))
+  try {
+    connection.store.setState({ info: { ...INFO, host: MACHINE, name: HUB_NAME } })
+    connection.store.setState({ info: { ...INFO, host: MACHINE, name: MACHINE } })
+
+    expect(changes).toEqual([{ hostName: HUB_NAME }, { hostName: MACHINE }])
   } finally {
     connection.suspend()
   }

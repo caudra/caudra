@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
 import type { BlockKind, SessionStatus } from "@/events/stream"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS } from "@/sessions/organization"
@@ -22,8 +23,12 @@ const BLOCKED: ListedSession = { id: "blocked", cwd: "/repo", title: "Rotate the
 const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version", name: "done", updatedAt: new Date(SAVED_AT + 60_000).toISOString(), lastReply: "The version is bumped." }
 const OTHER: ListedSession = { id: "other", cwd: "/elsewhere", title: "Tidy the docs", name: "other" }
 const CONNECTION = { wake: async () => undefined }
+const mockServerName = "Studio"
+const REMOTE: LinkedNode = { id: nodeIdSchema.parse("a".repeat(43)), kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null,
+  revoked_at: null, sessions: { total: 0, offline: 0 }, scopes: [], instances: [] }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))
+jest.mock("~/servers/use-server-name", () => ({ useServerName: () => mockServerName }))
 
 function blocked(session: string, kind: BlockKind = "permission"): SessionStatus {
   return { session, state: { blocked: kind }, subagents: [], more: 0, holder: "server" }
@@ -139,4 +144,15 @@ test("grouped by project, each project's heading stays at the top while its sess
 
   expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual(["repo", "elsewhere"])
   expect(screen.getByTestId("sessions").props.stickyHeaderIndices).toHaveLength(2)
+})
+
+test("once the server links another machine, a row of its own names the server", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE] })
+  await show(store)
+  expect(screen.getByTestId(`session-${LIVE.id}`)).not.toHaveTextContent(mockServerName, { exact: false })
+
+  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [REMOTE] } }))
+
+  expect(screen.getByTestId(`session-${LIVE.id}`)).toHaveTextContent(`repo · ${mockServerName}`, { exact: false })
 })

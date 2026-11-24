@@ -8,6 +8,7 @@ import { newTerminalRefusal, remoteMachines, shownTerminals, StoreContext, termi
 import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
+import { useServerName } from "~/servers/use-server-name"
 import { TerminalPills, terminalPlace } from "~/terminal/rows"
 import { ActionMenu, type MenuAction } from "~/ui/action-menu"
 import { HeaderTitleButton } from "~/ui/header-title-button"
@@ -29,6 +30,7 @@ function isShown(terminal: TerminalInfo, { node, id }: Pick<Shown, "node" | "id"
 function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "current"> & { starting: boolean; onNew: (cwd: string) => void; onClose: () => void }) {
   const terminals = useApp(useShallow(shownTerminals))
   const remotes = useApp(useShallow(remoteMachines))
+  const serverName = useServerName()
   const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((terminal) => isShown(terminal, { node, id }))?.cwd ?? null)
   const allowed = useApp((state) => state.connection === ONLINE && newTerminalRefusal(state, node) === null)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
@@ -45,7 +47,7 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
         icon: icons.terminal,
         title: terminalLabel(terminal),
         pills: <TerminalPills terminal={terminal} />,
-        meta: terminalPlace(terminal, remotes),
+        meta: terminalPlace(terminal, remotes, serverName),
         selected: here,
         onPress: () => {
           if (!here) router.replace(terminalHref(nodeOf(terminal), terminal.id))

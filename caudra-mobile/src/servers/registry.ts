@@ -18,7 +18,7 @@ const serverSchema = z.object({
   name: z.string(),
   /** The name chosen on this phone, which no server sees. */
   label: z.string().optional(),
-  /** The machine's host name, as the server reports it. */
+  /** The name the server gives itself, its host name on a server too old to name itself. */
   hostName: z.string().optional(),
   addresses: z.array(addressSchema),
   /** The origin that answered last, which the app tries first. */

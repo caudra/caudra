@@ -372,8 +372,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   }
 
   store.subscribe(({ info }) => {
-    if (info?.host === undefined || info.host === hostName || cancelled()) return
-    hostName = info.host
+    const told = info?.name ?? info?.host
+    if (told === undefined || told === hostName || cancelled()) return
+    hostName = told
     changed({ hostName })
   })
 

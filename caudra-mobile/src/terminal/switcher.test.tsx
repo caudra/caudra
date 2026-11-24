@@ -1,14 +1,14 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
+import { createStore } from "zustand"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { StoreContext, terminalKey, type AppState } from "@/store"
+import { StoreContext, terminalKey, THIS_SERVER, type AppState } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
-import { THIS_MACHINE } from "~/sessions/new-session"
 import { ALL_TERMINALS, NEW_TERMINAL, SWITCH_TERMINAL, SwitchTerminalButton, TerminalTitle } from "~/terminal/switcher"
 import { quietStore } from "~/test/quiet-store"
 
@@ -28,9 +28,11 @@ const REFUSAL = "No such directory"
 const NEW_ROW = "switch-terminal-new"
 const ALL_ROW = "switch-terminal-all"
 const always = () => () => true
+const mockRegistry = createStore(() => ({ servers: [] }))
 
 jest.mock("expo-router", () => ({ router: { replace: jest.fn(), dismissTo: jest.fn() } }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: null }) }))
 afterEach(() => { jest.clearAllMocks(); jest.restoreAllMocks() })
 
 function row(terminal: TerminalInfo) {
@@ -51,7 +53,7 @@ async function setup(state: Partial<AppState> = {}) {
 test("the title lists every machine's terminals with the shown one marked, and a choice replaces the screen", async () => {
   const { refresh } = await setup()
   expect(refresh.mock.calls).toEqual([[]])
-  expect(row(SHOWN)).toHaveTextContent(`${THIS_MACHINE} · Login shell · ${SHOWN.cwd}`, { exact: false })
+  expect(row(SHOWN)).toHaveTextContent(`${THIS_SERVER} · Login shell · ${SHOWN.cwd}`, { exact: false })
   expect(row(OTHER)).toHaveTextContent("Exited", { exact: false })
   expect(row(REMOTE_SHELL)).toHaveTextContent(`${REMOTE.label} · Login shell · ${REMOTE_SHELL.cwd}`, { exact: false })
   expect(screen.getAllByRole("button", { selected: true })).toEqual([row(SHOWN)])

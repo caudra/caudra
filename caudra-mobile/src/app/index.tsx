@@ -44,7 +44,7 @@ export default function Home() {
         <RouteLabel connection={active} />
       </View>
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
-      <SessionList connection={active} serverName={shown && serverName(shown)} />
+      <SessionList connection={active} />
       {choosingTerminal && <NewTerminalSheet onClose={() => setChoosingTerminal(false)} />}
     </View>
   )

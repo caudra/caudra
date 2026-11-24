@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { nodeOf } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { useServerName } from "~/servers/use-server-name"
 import { linkedMachines, remoteMachines, servesTerminals, shownTerminals, terminalKey, useApp, type AppState } from "@/store"
 import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
@@ -39,10 +40,11 @@ function RunningRow({ terminal, remotes }: { terminal: TerminalInfo; remotes: Li
   const node = nodeOf(terminal)
   const key = terminalKey(terminal.id, node)
   const title = useApp((state) => state.terminalStatus[key]?.title) ?? terminalLabel(terminal)
+  const serverName = useServerName()
   return (
     <View className="border-b border-border px-3">
       <ListRow testID={`home-terminal-${key}`} icon={icons.terminal} title={title} pills={<TerminalPills terminal={terminal} />}
-        meta={terminalPlace(terminal, remotes)} onPress={() => router.push(terminalHref(node, terminal.id))} />
+        meta={terminalPlace(terminal, remotes, serverName)} onPress={() => router.push(terminalHref(node, terminal.id))} />
     </View>
   )
 }
