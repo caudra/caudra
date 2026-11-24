@@ -40,8 +40,9 @@ const encoder = new TextEncoder()
 
 type DomProps = Omit<Parameters<typeof TerminalDom>[0], "ref">
 
-const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn() }
+const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn(), setKeyboard: jest.fn() }
 const mockSight = { focused: true, server: 0 }
+const mockKeyboard = new Map<string, () => void>()
 const mockDom: { props: DomProps | null } = { props: null }
 const mockHeader: { title?: string } = {}
 
@@ -65,6 +66,15 @@ jest.mock("expo-router", () => {
   }
 })
 jest.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
+jest.mock("react-native-keyboard-controller", () => ({
+  ...jest.requireActual<object>("react-native-keyboard-controller"),
+  KeyboardEvents: {
+    addListener: (name: string, listener: () => void) => {
+      mockKeyboard.set(name, listener)
+      return { remove: () => mockKeyboard.delete(name) }
+    },
+  },
+}))
 jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}), deleteItemAsync: jest.fn(async () => {}) }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/server-screen", () => ({
@@ -101,8 +111,8 @@ function tree() {
   )
 }
 
-/** Opens the terminal on a server of its own, so no other test's answers carry over, unless `again`. */
-async function open(terminals: TerminalInfo[] = [], again = false) {
+/** Shows the terminal on a server of its own, so no other test's answers carry over, unless `again`. */
+async function mount(terminals: TerminalInfo[] = [], again = false) {
   if (!again) mockSight.server++
   store = quietStore()
   fakeLink = { input: jest.fn(() => SEQ), dispose: jest.fn(), rtt: null }
@@ -115,6 +125,12 @@ async function open(terminals: TerminalInfo[] = [], again = false) {
   })
   const view = await render(tree())
   rerender = () => act(async () => view.rerender(tree()))
+  return view
+}
+
+/** Shows the terminal, as `mount` does, and opens its screen. */
+async function open(terminals: TerminalInfo[] = [], again = false) {
+  const view = await mount(terminals, again)
   await act(() => dom().onReady())
   return view
 }
@@ -166,6 +182,19 @@ test("typed input answers the sequence the link gave it", async () => {
   expect(await dom().onInput("a", false)).toBe(SEQ)
   await dom().onInput("\xff", true)
   expect(fakeLink.input.mock.calls).toEqual([["a"], [Uint8Array.from([0xff])]])
+})
+
+test("the screen hears of the system's keyboard once ready and while in sight, and of its going as the screen leaves sight", async () => {
+  await mount()
+  expect(mockKeyboard.size).toBe(0)
+  await act(() => dom().onReady())
+  mockKeyboard.get("keyboardWillShow")?.()
+  mockKeyboard.get("keyboardWillHide")?.()
+  expect(mockHandle.setKeyboard.mock.calls).toEqual([[true], [false]])
+
+  await blur()
+  expect(mockHandle.setKeyboard.mock.calls.at(-1)).toEqual([false])
+  expect(mockKeyboard.size).toBe(0)
 })
 
 test("a program copies only once allowed, and the screen asks only once", async () => {

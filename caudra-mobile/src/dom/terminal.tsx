@@ -21,6 +21,8 @@ import { marksOf } from "~/terminal/output-batch"
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
 const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
 const SCROLL_KEPT = { preventScroll: true }
+const NO_KEYBOARD = "none"
+const TEXT_KEYBOARD = "text"
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -38,6 +40,10 @@ export interface TerminalHandle extends DOMImperativeFactory {
   setRtt: (srtt: unknown) => void
   /** Pastes `text` as the keyboard would, bracketed when the program asked for it. */
   paste: (text: unknown) => void
+  /** Whether the system shows its keyboard over the screen, so the keyboard button offers to hide
+   * one a keyboard app raised itself, as for a hardware keyboard's typing. Once it goes (Back, its
+   * own hide key, the screen leaving sight) the screen asks for none again. */
+  setKeyboard: (shown: unknown) => void
 }
 
 /**
@@ -91,7 +97,20 @@ export default function TerminalDom({
   const callbacks = useRef(props)
   callbacks.current = props
   const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false })
-  const [typing, setTyping] = useState(false)
+  // Whether the on-screen keyboard is up by the person's or a keyboard app's choice. Every tap focuses the
+  // field, which keeps the focus for a hardware keyboard and the extra keys, but asks for no on-screen
+  // keyboard until the keyboard button.
+  const [wanted, setWanted] = useState(false)
+  const latestWanted = useRef(false)
+  const want = (keyboard: boolean) => {
+    latestWanted.current = keyboard
+    setWanted(keyboard)
+  }
+  const keyboardGone = () => {
+    const textarea = terminal.current?.xterm.textarea
+    if (textarea) textarea.inputMode = NO_KEYBOARD
+    want(false)
+  }
   const hold = (latch: Latch, down: boolean) => setHeld((latches) => (latches[latch] === down ? latches : { ...latches, [latch]: down }))
 
   useDOMImperativeHandle(
@@ -111,6 +130,10 @@ export default function TerminalDom({
       },
       paste: (text) => {
         if (typeof text === "string" && text !== "") terminal.current?.xterm.paste(text)
+      },
+      setKeyboard: (shown) => {
+        if (shown === false) keyboardGone()
+        else if (shown === true) want(true)
       },
     }),
     []
@@ -136,13 +159,16 @@ export default function TerminalDom({
       openFile: (file) => void callbacks.current.onOpenFile?.(file),
     })
     terminal.current = session
-    const typed = () => setTyping(element.contains(document.activeElement))
-    element.addEventListener("focusin", typed)
-    element.addEventListener("focusout", typed)
+    keyboardGone()
+    // The page losing the window, as the app leaves the screen, must not take the keyboard back with it
+    // when the field regains the focus. The native side's word of it can come too late.
+    const away = () => {
+      if (latestWanted.current) keyboardGone()
+    }
+    window.addEventListener("blur", away)
     void callbacks.current.onReady()
     return () => {
-      element.removeEventListener("focusin", typed)
-      element.removeEventListener("focusout", typed)
+      window.removeEventListener("blur", away)
       terminal.current = null
       session.dispose()
     }
@@ -176,6 +202,16 @@ export default function TerminalDom({
   }, [fontSize])
 
   const field = () => terminal.current?.xterm.textarea
+  const askKeyboard = (keyboard: boolean) => {
+    const textarea = field()
+    if (!textarea) return
+    want(keyboard)
+    textarea.inputMode = keyboard ? TEXT_KEYBOARD : NO_KEYBOARD
+    // Android reads the keyboard a field asks for only as it gains the focus.
+    textarea.blur()
+    if (keyboard) textarea.focus(SCROLL_KEPT)
+  }
+
   return (
     <DomPage dark={dark}>
       <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black" data-testid="terminal-screen">
@@ -201,13 +237,13 @@ export default function TerminalDom({
         </button>
         <button
           type="button"
-          aria-label={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+          aria-label={wanted ? HIDE_KEYBOARD : SHOW_KEYBOARD}
           data-testid="terminal-keyboard"
           className="sticky right-0 ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center bg-background px-3 hover:bg-accent [&_svg]:size-4"
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => (typing ? field()?.blur() : field()?.focus(SCROLL_KEPT))}
+          onClick={() => askKeyboard(!wanted)}
         >
-          {typing ? <KeyboardOffIcon /> : <KeyboardIcon />}
+          {wanted ? <KeyboardOffIcon /> : <KeyboardIcon />}
         </button>
       </div>
     </DomPage>

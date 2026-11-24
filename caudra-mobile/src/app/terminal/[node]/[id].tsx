@@ -4,7 +4,7 @@ import { getStringAsync } from "expo-clipboard"
 import Constants from "expo-constants"
 import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
-import { KeyboardAvoidingView } from "react-native-keyboard-controller"
+import { KeyboardAvoidingView, KeyboardEvents } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { toBase64 } from "@/lib/base64"
@@ -113,6 +113,21 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
       batches.clear()
     }
   }, [opened, shown, id, node, linkTerminal, batches])
+
+  // Tells the screen of the system's keyboard only once it is ready, through its handle: a prop changed
+  // while the WebView starts reaches no view, and neither does a call once the screen unmounts.
+  useEffect(() => {
+    if (opened === 0) return
+    if (!shown) {
+      screen.current?.setKeyboard(false)
+      return
+    }
+    const tell = (keyboard: boolean) => () => screen.current?.setKeyboard(keyboard)
+    const listeners = [KeyboardEvents.addListener("keyboardWillShow", tell(true)), KeyboardEvents.addListener("keyboardWillHide", tell(false))]
+    return () => {
+      for (const listener of listeners) listener.remove()
+    }
+  }, [opened, shown])
 
   return (
     <View testID="terminal" className="flex-1 bg-background" style={[{ paddingBottom: insets.bottom }, fullScreenPadding(fullScreen.full, insets)]}>

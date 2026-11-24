@@ -50,6 +50,15 @@ const AM_KILL_WAIT_MS = 5_000
 const RESUME_WAIT_MS = 10_000
 const BARS_WAIT_MS = 10_000
 const LAUNCHER = "android.intent.category.LAUNCHER"
+/** Whether Gboard shows beside the emulator's hardware keyboard, which the terminal keyboard checks need. */
+const SHOW_IME_SETTING = ["secure", "show_ime_with_hard_keyboard"]
+const UNSET = "null"
+const IME_SHOWN = "mInputShown=true"
+/** How long the on-screen keyboard must stay down for a check that nothing raised it. */
+const IME_SETTLE_MS = 3_000
+const IME_WAIT_MS = 10_000
+/** What the runner types on the hardware keyboard, with `input text`'s %s for a space; terminal-keyboard-finish.yaml waits for its output. */
+const HARDWARE_LINE = "echo%shardkeys"
 /** How long pairing may take to hand the server the app's push subscription. */
 const PUSH_WAIT_MS = 60_000
 const PROGRESS_STYLE = "ProgressStyle"
@@ -380,6 +389,51 @@ async function fullScreenBars() {
   await barsShown(false, "once the app comes back")
 }
 
+async function keyboardShown(): Promise<boolean> {
+  return (await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "input_method"])).includes(IME_SHOWN)
+}
+
+/** Fails when the on-screen keyboard shows at any time in the next `IME_SETTLE_MS`. */
+async function keyboardStaysDown(when: string) {
+  const deadline = Date.now() + IME_SETTLE_MS
+  while (Date.now() < deadline) {
+    if (await keyboardShown()) throw new Error(`The on-screen keyboard showed ${when}; artifacts: ${ROOT}`)
+    await Bun.sleep(POLL_MS)
+  }
+}
+
+/**
+ * Checks that a terminal raises the on-screen keyboard only from its keyboard button: never for a tap on its screen or
+ * an extra key, nor when the app comes back, and that a tap still lets a hardware keyboard type. Maestro cannot see the
+ * keyboard, so `dumpsys input_method` does. Gboard stays down beside a hardware keyboard unless the setting allows it,
+ * and then raises itself as the hardware keyboard types, so that check comes last.
+ */
+async function terminalKeyboard(maestro: (name: string) => Promise<string>) {
+  const setting = (await run(ADB, ["-s", SERIAL, "shell", "settings", "get", ...SHOW_IME_SETTING])).trim()
+  await run(ADB, ["-s", SERIAL, "shell", "settings", "put", ...SHOW_IME_SETTING, "1"])
+  try {
+    await maestro("terminal-keyboard-tap")
+    await keyboardStaysDown("for a tap on the terminal or an extra key")
+    await maestro("terminal-keyboard-show")
+    await until("the keyboard the button raised", keyboardShown, IME_WAIT_MS)
+    await maestro("terminal-keyboard-back")
+    await keyboardStaysDown("after Back lowered it")
+    await maestro("terminal-keyboard-show")
+    await until("the keyboard the button raised again", keyboardShown, IME_WAIT_MS)
+    await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_HOME"])
+    await run(ADB, ["-s", SERIAL, "shell", "monkey", "-p", APP, "-c", LAUNCHER, "1"])
+    await until("the app's activity to resume", resumed, RESUME_WAIT_MS)
+    await keyboardStaysDown("as the app came back")
+    await maestro("terminal-keyboard-type")
+    await run(ADB, ["-s", SERIAL, "shell", "input", "text", HARDWARE_LINE])
+    await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_ENTER"])
+    await maestro("terminal-keyboard-finish")
+  } finally {
+    const restore = setting === UNSET ? ["delete", ...SHOW_IME_SETTING] : ["put", ...SHOW_IME_SETTING, setting]
+    await run(ADB, ["-s", SERIAL, "shell", "settings", ...restore])
+  }
+}
+
 /**
  * Streams the app's log, across every restart of its process, into the run's artifacts until `cleanup` stops it.
  * Reads from now on, so it holds this run's lines alone.
@@ -588,6 +642,7 @@ try {
     await killApp()
     await launch("/")
     await maestro("terminal-restore-finish")
+    await terminalKeyboard(maestro)
     await maestro("handoff-start")
     const restore = await goOffline(port)
     try {
