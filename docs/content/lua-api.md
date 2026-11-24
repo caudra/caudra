@@ -1582,6 +1582,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `owner` (`string?`) job lifetime. `"task"` (default) ends the job with
     the current call. `"plugin"` keeps it alive until the plugin unloads
     or reloads.
+  - `stdin` (`string?`) `"null"` (default) gives the process an empty stdin.
+    `"pipe"` keeps stdin open so you can write to it with `chansend`
+    and close it with `chanclose`.
 
 **Returns:** (`integer`) Job id.
 
@@ -1652,6 +1655,73 @@ local result = caudra.fn.jobwait(id, 5000)
 if result then
   print(result.stdout)
 end
+```
+
+---
+
+### `caudra.fn.chansend()` {#caudra-fn-chansend}
+
+```lua
+caudra.fn.chansend({job_id}, {data})
+```
+
+Write {data} to the stdin of a job started with `stdin = "pipe"`, like
+Neovim's `chansend()`. A list of strings is joined with newlines, so
+`{ "a", "b", "" }` sends `"a\nb\n"`. A background thread does the
+writing, so the call never waits for the process to read. Up to 8 MiB
+can wait to be written, and a send past that limit raises an error.
+
+Raises an error for an unknown job id, a job started without a stdin
+pipe, or a stdin that is closed.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|string[]`) Data to send, or lines to join with newlines.
+
+**Returns:** (`integer`) Number of bytes queued.
+
+**Example:**
+
+```lua
+local id = caudra.fn.jobstart("my-helper --serve", {
+  owner = "plugin",
+  stdin = "pipe",
+  on_stdout = function(_, line) print(line) end,
+})
+caudra.fn.chansend(id, { "ping", "" })
+```
+
+---
+
+### `caudra.fn.chanclose()` {#caudra-fn-chanclose}
+
+```lua
+caudra.fn.chanclose({job_id}, {stream?})
+```
+
+Close the stdin of a job started with `stdin = "pipe"`, like Neovim's
+`chanclose()`. Data already sent is written first, then the process
+reads end of file. Closing a stdin that is already closed does nothing.
+
+Raises an error for an unknown job id or a job started without a stdin
+pipe.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream?}` (`string?`) Stream to close. Only `"stdin"`, the default, is supported.
+
+**Returns:** (`boolean`) `true`.
+
+**Example:**
+
+```lua
+caudra.fn.chanclose(id, "stdin")
 ```
 
 ---

@@ -2075,6 +2075,261 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
     assert!(out.contains(&expected), "got: {out}");
 }
 
+#[cfg(unix)]
+mod job_stdin {
+    use super::*;
+
+    const STDIN_MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+    const STDIN_LARGE_WRITE_BYTES: usize = 1024 * 1024;
+    const STDIN_NOT_PIPED_ERR: &str = r#"was not started with stdin = "pipe""#;
+    const STDIN_CLOSED_ERR: &str = "stdin is closed";
+    const STDIN_LIMIT_ERR: &str = "-byte limit";
+    const UNKNOWN_JOB_ERR: &str = "unknown job id";
+    const UNKNOWN_STDIN_ERR: &str = "unknown stdin";
+    const UNKNOWN_STREAM_ERR: &str = "unknown stream";
+
+    fn exec_job_handler(name: &str, handler_body: &str) -> Result<String, String> {
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let src = format!(
+            r#"caudra.api.register_tool({{
+            name = "{name}",
+            description = "drives a job",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                {handler_body}
+            end
+        }})"#,
+        );
+        host.load_source(name, &src).unwrap();
+        exec_tool(&reg, name, json!({}))
+    }
+
+    #[test_case::test_case(r#""hello\n""#, "hello queued=6" ; "string")]
+    #[test_case::test_case(r#"{ "a", "b", "" }"#, "a,b queued=4" ; "lines_with_trailing_newline")]
+    #[test_case::test_case(r#"{ "a", "b" }"#, "a,b queued=3" ; "lines_without_trailing_newline")]
+    fn chansend_round_trips_through_stdin_until_chanclose(data: &str, expected: &str) {
+        let handler = format!(
+            r#"local seen = {{}}
+        local queued
+        local id = caudra.fn.jobstart("cat", {{
+            stdin = "pipe",
+            on_stdout = function(_, line) seen[#seen + 1] = line end,
+            on_exit = function(_, code)
+                ctx:finish(table.concat(seen, ",") .. " queued=" .. queued .. " exit=" .. code)
+            end,
+        }})
+        queued = caudra.fn.chansend(id, {data})
+        caudra.fn.chanclose(id, "stdin")"#
+        );
+
+        let out = exec_job_handler("stdin_round_trip", &handler).unwrap();
+
+        assert_eq!(out, format!("{expected} exit=0"));
+    }
+
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("true")
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_NOT_PIPED_ERR
+    ; "chansend_without_pipe"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("true")
+    local _, err = pcall(caudra.fn.chanclose, id)
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_NOT_PIPED_ERR
+    ; "chanclose_without_pipe"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    caudra.fn.chanclose(id)
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_CLOSED_ERR
+    ; "chansend_after_chanclose"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    caudra.fn.jobstop(id)
+    local _, err = pcall(caudra.fn.chansend, id, "x")
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    STDIN_CLOSED_ERR
+    ; "chansend_after_jobstop"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.chansend, 999999, "x")
+    return tostring(err)"#,
+    UNKNOWN_JOB_ERR
+    ; "chansend_unknown_job"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.chanclose, 999999)
+    return tostring(err)"#,
+    UNKNOWN_JOB_ERR
+    ; "chanclose_unknown_job"
+)]
+    #[test_case::test_case(
+    r#"local id = caudra.fn.jobstart("cat", { stdin = "pipe" })
+    local _, err = pcall(caudra.fn.chanclose, id, "stdout")
+    caudra.fn.chanclose(id)
+    caudra.fn.jobwait(id)
+    return tostring(err)"#,
+    UNKNOWN_STREAM_ERR
+    ; "chanclose_unknown_stream"
+)]
+    #[test_case::test_case(
+    r#"local _, err = pcall(caudra.fn.jobstart, "true", { stdin = "tty" })
+    return tostring(err)"#,
+    UNKNOWN_STDIN_ERR
+    ; "jobstart_unknown_stdin"
+)]
+    fn stdin_misuse_raises_an_error(handler: &str, expected: &str) {
+        let out = exec_job_handler("stdin_misuse", handler).unwrap();
+
+        assert!(out.contains(expected), "got: {out}");
+    }
+
+    #[test]
+    fn stdin_of_another_plugins_job_is_unreachable() {
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let owner_src = format!(
+            r#"local id = caudra.fn.jobstart("cat", {{ owner = "plugin", stdin = "pipe" }})
+        caudra.api.register_tool({{
+            name = "owner_job_id",
+            description = "reports the owner's job id",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return tostring(id) end,
+        }})
+        caudra.api.register_tool({{
+            name = "owner_send",
+            description = "sends to the owner's job",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return tostring(caudra.fn.chansend(id, "x")) end,
+        }})"#
+        );
+        let intruder_src = format!(
+            r#"caudra.api.register_tool({{
+            name = "intrude",
+            description = "tries another plugin's job",
+            schema = {STRING_NAME_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input)
+                local id = tonumber(input.name)
+                local _, send_err = pcall(caudra.fn.chansend, id, "x")
+                local _, close_err = pcall(caudra.fn.chanclose, id)
+                return tostring(send_err) .. "|" .. tostring(close_err)
+            end,
+        }})"#
+        );
+        host.load_source("stdin_owner", &owner_src).unwrap();
+        host.load_source("stdin_intruder", &intruder_src).unwrap();
+        let id = exec_tool(&reg, "owner_job_id", json!({})).unwrap();
+
+        let out = exec_tool(&reg, "intrude", json!({ "name": id })).unwrap();
+
+        let (send_err, close_err) = out.split_once('|').unwrap();
+        assert!(send_err.contains(UNKNOWN_JOB_ERR), "got: {send_err}");
+        assert!(close_err.contains(UNKNOWN_JOB_ERR), "got: {close_err}");
+        assert_eq!(exec_tool(&reg, "owner_send", json!({})).unwrap(), "1");
+    }
+
+    #[test]
+    fn plugin_owned_helper_answers_each_chansend() {
+        const EXPECTED_REPLIES: &str = "pong:one,pong:two";
+
+        let reg = fresh_registry();
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let src = format!(
+            r#"local replies = {{}}
+        local helper = caudra.fn.jobstart("while IFS= read -r line; do echo \"pong:$line\"; done", {{
+            owner = "plugin",
+            stdin = "pipe",
+            on_stdout = function(_, line) replies[#replies + 1] = line end,
+        }})
+        caudra.api.register_tool({{
+            name = "ask_helper",
+            description = "sends a line to the helper",
+            schema = {STRING_NAME_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input)
+                return tostring(caudra.fn.chansend(helper, {{ input.name, "" }}))
+            end,
+        }})
+        caudra.api.register_tool({{
+            name = "helper_replies",
+            description = "reports the helper's replies",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return table.concat(replies, ",") end,
+        }})"#
+        );
+        host.load_source("stdin_helper", &src).unwrap();
+
+        for (line, queued) in [("one", "4"), ("two", "4")] {
+            assert_eq!(
+                exec_tool(&reg, "ask_helper", json!({ "name": line })).unwrap(),
+                queued
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let replies = exec_tool(&reg, "helper_replies", json!({})).unwrap();
+            if replies == EXPECTED_REPLIES {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper did not answer: {replies}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn chansend_queues_past_the_pipe_buffer_and_refuses_past_its_limit() {
+        let handler = format!(
+            r#"local id = caudra.fn.jobstart("sleep 30", {{ stdin = "pipe" }})
+        local queued = caudra.fn.chansend(id, string.rep("x", {STDIN_LARGE_WRITE_BYTES}))
+        local _, err = pcall(caudra.fn.chansend, id, string.rep("x", {STDIN_MAX_QUEUED_BYTES}))
+        caudra.fn.jobstop(id)
+        caudra.fn.jobwait(id)
+        return queued .. "|" .. tostring(err)"#
+        );
+
+        let out = exec_job_handler("stdin_limit", &handler).unwrap();
+
+        let (queued, err) = out.split_once('|').unwrap();
+        assert_eq!(queued, STDIN_LARGE_WRITE_BYTES.to_string());
+        assert!(err.contains(STDIN_LIMIT_ERR), "got: {err}");
+    }
+
+    #[test]
+    fn chansend_to_an_exited_reader_still_delivers_exit() {
+        let handler = format!(
+            r#"local id = caudra.fn.jobstart("exit 3", {{
+            stdin = "pipe",
+            on_exit = function(_, code) ctx:finish("exit=" .. code) end,
+        }})
+        caudra.fn.chansend(id, string.rep("x", {STDIN_LARGE_WRITE_BYTES}))"#
+        );
+
+        let out = exec_job_handler("stdin_broken_pipe", &handler).unwrap();
+
+        assert_eq!(out, "exit=3");
+    }
+}
+
 #[test]
 fn async_job_exits_without_finish_is_error() {
     let reg = fresh_registry();

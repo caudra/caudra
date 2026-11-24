@@ -3367,6 +3367,7 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::r#fn::StdinMode;
     use crate::api::tool::ToolCallReply;
     use caudra_agent::cancel::CancelTrigger;
     use futures_lite::future::poll_once;
@@ -3456,6 +3457,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
             store
@@ -3469,6 +3471,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
         });
@@ -4078,6 +4081,7 @@ mod tests {
                     None,
                     Some(exit),
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
         });
@@ -4450,6 +4454,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
             })
             .unwrap();
