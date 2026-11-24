@@ -123,6 +123,8 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "conversation",
         "yesterday",
         "transcript",
+        "last time",
+        "previous session",
     ],
     namespace: HISTORY_MODULE,
     summary: "`history`: find what was said or decided in past conversations, including compacted messages and subagent turns. Use `history.search`, then `history.read` for context; `history.sessions` lists stored chats.",

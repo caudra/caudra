@@ -74,7 +74,7 @@ const ARCHIVED_PARAM: Param = Param::optional(
 );
 
 pub static DOC: ModuleDoc = ModuleDoc {
-    cues: &["kanban", "card", "ticket"],
+    cues: &["kanban", "card", "ticket", "backlog"],
     namespace: BOARD_MODULE,
     summary: "`board`: check the repository's kanban board, add a ticket, or move a card to another lane. Use `board.list`, `.read`, `.create`, `.update`, `.move`, `.link` and `.unlink`.",
     page: "The personal board shared by this repository's worktrees. Cards and lanes belong to this repository only. Reads need no approval. Writes ask permission and are unavailable in plan or read-only mode. Remote and unsaved sessions cannot use the board. Card ids look like `card_01jcz6vq8hf3t9xw2y5kbn4m7a` and lane ids like `lane_…`. Returned keys are camelCase; timestamps are Unix milliseconds. When you finish work on a card, move it to the review lane rather than a lane flagged done, and leave done to the user unless asked.",
