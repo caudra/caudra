@@ -9,7 +9,7 @@ import { Alert, BackHandler, Linking, type AlertButton } from "react-native"
 import { toBase64 } from "@/lib/base64"
 import type { NodeId } from "@/lib/node"
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
-import { StoreContext, type AppState, type AppStore } from "@/store"
+import { StoreContext, type AppState, type AppStore, type TokenStorage } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Screen, ScreenMark, TerminalLink } from "@/terminal/link"
 import type { OpenTarget } from "@/terminal/open"
@@ -40,13 +40,15 @@ const SRTT = 42
 const TARGET: OpenTarget = { worktree: "tree", root: "/repo", branch: null, loose: false, path: "src/main.rs", line: 4, column: null }
 const ECHOED: ScreenMark = { kind: "echoed", seq: SEQ }
 const WEB_LINK = "https://caudra.ai/docs"
+const DRAFT = "echo draft"
 const encoder = new TextEncoder()
 
 type DomProps = Omit<Parameters<typeof TerminalDom>[0], "ref">
 
-const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn(), setKeyboard: jest.fn(), latch: jest.fn() }
+const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn(), setKeyboard: jest.fn(), latch: jest.fn(), restoreDraft: jest.fn() }
 const mockVolume: { listener: ((event: { key: VolumeKey }) => void) | null } = { listener: null }
 const mockSight = { focused: true, server: 0 }
+const mockStorages = new Map<string, Map<string, string>>()
 const mockKeyboard = new Map<string, () => void>()
 const mockDom: { props: DomProps | null } = { props: null }
 const mockHeader: { title?: string } = {}
@@ -93,7 +95,15 @@ jest.mock("react-native-keyboard-controller", () => ({
 jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}), deleteItemAsync: jest.fn(async () => {}) }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/server-screen", () => ({
-  ServerScreen: ({ children }: { children: (connection: { id: string }) => unknown }) => children({ id: `server-${mockSight.server}` }),
+  ServerScreen: ({ children }: { children: (connection: { id: string; storage: TokenStorage }) => unknown }) => {
+    const id = `server-${mockSight.server}`
+    const items = mockStorages.get(id) ?? new Map<string, string>()
+    mockStorages.set(id, items)
+    return children({
+      id,
+      storage: { getItem: (key) => items.get(key) ?? null, setItem: (key, value) => void items.set(key, value), removeItem: (key) => void items.delete(key) },
+    })
+  },
 }))
 jest.mock("~/dom/terminal", () => {
   const { useImperativeHandle } = jest.requireActual<typeof import("react")>("react")
@@ -452,4 +462,19 @@ test.each([
   await dom().onHaptic()
   await dom().onBell?.()
   expect(terminalKeys?.tap).toHaveBeenCalledTimes(taps)
+})
+
+test("the compose field's draft outlasts the screen, and reaches only its own terminal once the next screen is ready", async () => {
+  const view = await open()
+  expect(mockHandle.restoreDraft.mock.calls).toEqual([[""]])
+  await dom().onDraft(DRAFT)
+  await view.unmount()
+
+  await mount([], true)
+  expect(mockHandle.restoreDraft.mock.calls).toEqual([[""]])
+  await act(() => dom().onReady())
+  expect(mockHandle.restoreDraft.mock.calls.at(-1)).toEqual([DRAFT])
+
+  await open()
+  expect(mockHandle.restoreDraft.mock.calls.at(-1)).toEqual([""])
 })

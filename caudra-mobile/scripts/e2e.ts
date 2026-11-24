@@ -404,9 +404,10 @@ async function keyboardStaysDown(when: string) {
 
 /**
  * Checks that a terminal raises the on-screen keyboard only from its keyboard button: never for a tap on its screen or
- * an extra key, nor when the app comes back, and that a tap still lets a hardware keyboard type. Maestro cannot see the
+ * an extra key, nor when the app comes back, and that a tap still lets a hardware keyboard type. The compose field then
+ * types into a shell, and its keyboard goes down as the field closes. Maestro cannot see the
  * keyboard, so `dumpsys input_method` does. Gboard stays down beside a hardware keyboard unless the setting allows it,
- * and then raises itself as the hardware keyboard types, so that check comes last.
+ * and then raises itself as the hardware keyboard types, so those checks come last.
  */
 async function terminalKeyboard(maestro: (name: string) => Promise<string>) {
   const setting = (await run(ADB, ["-s", SERIAL, "shell", "settings", "get", ...SHOW_IME_SETTING])).trim()
@@ -430,6 +431,9 @@ async function terminalKeyboard(maestro: (name: string) => Promise<string>) {
     await run(ADB, ["-s", SERIAL, "shell", "input", "text", HARDWARE_LINE])
     await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_ENTER"])
     await maestro("terminal-keyboard-finish")
+    await maestro("terminal-compose")
+    await keyboardStaysDown("once the compose field closed")
+    await maestro("terminal-compose-finish")
   } finally {
     const restore = setting === UNSET ? ["delete", ...SHOW_IME_SETTING] : ["put", ...SHOW_IME_SETTING, setting]
     await run(ADB, ["-s", SERIAL, "shell", "settings", ...restore])

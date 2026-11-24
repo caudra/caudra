@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { toBase64 } from "@/lib/base64"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { FULL_SCREEN } from "@/navigation/full-screen"
-import { projectsOf, terminalKey, useApp } from "@/store"
+import { projectsOf, terminalKey, useApp, type TokenStorage } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { TerminalLink } from "@/terminal/link"
 import { PING_SEEN_MS } from "@/terminal/rtt"
@@ -22,6 +22,7 @@ import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
 import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
+import { keepTerminalDraft, terminalDraft } from "~/terminal/drafts"
 import { OutputBatches, type Schedule } from "~/terminal/output-batch"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
@@ -54,7 +55,7 @@ const nextFrame: Schedule = (run) => {
  * and only while the screen has focus and the app is in the foreground: each open socket takes one of
  * the relay's connections.
  */
-function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id: number }) {
+function TerminalScreen({ server, storage, node, id }: { server: string; storage: TokenStorage; node: NodeId; id: number }) {
   const screen = useRef<TerminalHandle>(null)
   const link = useRef<TerminalLink | null>(null)
   const [batches] = useState(() => new OutputBatches(nextFrame, (write, output, marks) => screen.current?.write(write, toBase64(output), marks)))
@@ -63,7 +64,8 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const focused = useIsFocused()
   const shown = foreground && focused
   const current = useCurrentCheck(shown)
-  const signals = useTerminalSignals(shown, `${server}/${terminalKey(id, node)}`)
+  const key = terminalKey(id, node)
+  const signals = useTerminalSignals(shown, `${server}/${key}`)
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
@@ -78,7 +80,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const fontSize = useApp((state) => state.terminalFontSize)
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const info = useApp((state) => state.terminals.find((terminal) => terminal.id === id && nodeOf(terminal) === node))
-  const status = useApp((state) => state.terminalStatus[terminalKey(id, node)])
+  const status = useApp((state) => state.terminalStatus[key])
   const refreshTerminals = useApp((state) => state.refreshTerminals)
   const online = useApp((state) => state.connection === ONLINE)
   const [listed, setListed] = useState(false)
@@ -119,6 +121,10 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
       batches.clear()
     }
   }, [opened, shown, id, node, linkTerminal, batches])
+
+  useEffect(() => {
+    if (opened > 0) screen.current?.restoreDraft(terminalDraft(storage, key))
+  }, [opened, storage, key])
 
   // Tells the screen of the system's keyboard only once it is ready, through its handle: a prop changed
   // while the WebView starts reaches no view, and neither does a call once the screen unmounts.
@@ -182,6 +188,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           onProgress={async (progress) => updateStatus(id, node, { progress })}
           onNotify={async ({ title, body }) => signals.notice([title, body].filter(Boolean).join(": "))}
           onHaptic={async () => tap()}
+          onDraft={async (text) => keepTerminalDraft(storage, key, text)}
           onBell={async () => {
             tap()
             signals.notice(BELL_NOTICE)
@@ -217,5 +224,5 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
+  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} storage={connection.storage} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
 }
