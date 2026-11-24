@@ -2107,6 +2107,7 @@ impl SpawnCtx {
         );
         app.local_documents = self.local_documents.clone();
         app.summarize_memory = self.config.summarize_memory;
+        app.memory_config = self.config.memory.clone();
         app.skill_packs = self.config.builtin_skills.packs();
         app.settings.task_model_choice = self.config.task_model_choice;
         app.sandbox_live.connector = self.sandbox_connector.clone();

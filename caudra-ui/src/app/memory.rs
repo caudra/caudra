@@ -3,19 +3,24 @@
 //! own and lands on a later tick, so the loop never waits on the journal. The
 //! notes belong to the `memory` tool and the summaries to the summarizer.
 
-use std::path::PathBuf;
+use std::iter;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
+use caudra_agent::decisions::memory_scope::{self, NoteScope, ScopeAdvice, ScopedNote};
+use caudra_agent::memory::global;
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
-use caudra_agent::memory::store::{MemoryStore, note_name};
+use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
 use caudra_storage::StateDir;
 use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::EntryOrigin;
-use caudra_storage::projects::project_document_dirs;
+use caudra_storage::projects::{project_document_dirs, state_root};
 use caudra_workspace::MemoryRef;
+use serde_json::json;
 use tracing::warn;
 
 use super::App;
@@ -30,6 +35,10 @@ const DELETED: &str = "Deleted ";
 const DELETE_FAILED: &str = "Delete failed: ";
 const FORGOT: &str = "Forgot ";
 const FORGET_FAILED: &str = "Forget failed: ";
+const MOVED: &str = "Moved ";
+const MOVE_FAILED: &str = "Move failed: ";
+const SURFACE_KEY: &str = "surface";
+const SURFACE: &str = "memory_inspector";
 #[cfg(test)]
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
@@ -41,6 +50,9 @@ const REPLY_MISSING: &str = "the memory store must answer a request in flight";
 enum MemoryPlace {
     Documents(Arc<LocalDocumentStore>),
     Project(StateDir, PathBuf),
+    /// A global collection the project sees, under `[memory] global_dir`
+    /// when set.
+    Collection(StateDir, Collection, Option<PathBuf>),
 }
 
 impl MemoryPlace {
@@ -48,8 +60,28 @@ impl MemoryPlace {
         match self {
             Self::Documents(documents) => MemoryStore::for_documents(documents),
             Self::Project(state, cwd) => MemoryStore::for_cwd(state, cwd),
+            Self::Collection(state, collection, global_dir) => {
+                MemoryStore::global(state, collection, global_dir.as_deref())
+            }
         }
         .map_err(|error| error.to_string())
+    }
+
+    fn collection(&self) -> Option<&Collection> {
+        match self {
+            Self::Collection(_, collection, _) => Some(collection),
+            Self::Documents(_) | Self::Project(..) => None,
+        }
+    }
+
+    /// Where the engine would say this note lives now. `None` for a remote
+    /// session's notes, which never move.
+    fn note_scope(&self) -> Option<NoteScope> {
+        match self {
+            Self::Documents(_) => None,
+            Self::Project(..) => Some(NoteScope::Project),
+            Self::Collection(_, collection, _) => Some(NoteScope::Collection(collection.clone())),
+        }
     }
 }
 
@@ -65,15 +97,20 @@ enum MemoryReply {
     Snapshot(Result<MemorySnapshot, String>),
     Body(u64, Result<Option<String>, String>),
     Hits(String, Result<Vec<Hit>, String>),
-    /// A delete or a forget went to the journal; the words report how.
+    /// A delete, a forget or a move went to the journal; the words report how.
     Changed(String),
+    Advice(String, Option<ScopeAdvice>),
 }
 
-/// The channel answers come back through, drained each tick.
+/// The channel answers come back through, drained each tick, each with the
+/// scope it was asked in.
 pub(crate) struct MemoryReads {
-    tx: flume::Sender<MemoryReply>,
-    rx: flume::Receiver<MemoryReply>,
-    place: Option<MemoryPlace>,
+    tx: flume::Sender<(usize, MemoryReply)>,
+    rx: flume::Receiver<(usize, MemoryReply)>,
+    /// The project's memory, then each global collection it sees.
+    places: Vec<MemoryPlace>,
+    /// The index in `places` the inspector shows.
+    scope: usize,
     /// The journal changed since the inspector's last read.
     stale: bool,
 }
@@ -84,7 +121,8 @@ impl Default for MemoryReads {
         Self {
             tx,
             rx,
-            place: None,
+            places: Vec::new(),
+            scope: 0,
             stale: false,
         }
     }
@@ -95,20 +133,39 @@ impl MemoryReads {
     fn awaited(&self) -> bool {
         self.rx.sender_count() > 1
     }
+
+    fn collections(&self) -> impl Iterator<Item = &Collection> {
+        self.places.iter().filter_map(MemoryPlace::collection)
+    }
 }
 
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
-        self.memory_reads.place = match &self.workspace_session {
+        self.memory_reads.places = match &self.workspace_session {
             Some(_) => self
                 .remote_document_store()
                 .cloned()
-                .map(MemoryPlace::Documents),
-            None => Some(MemoryPlace::Project(
-                self.storage.clone(),
-                PathBuf::from(&self.state.session.cwd),
-            )),
+                .map(MemoryPlace::Documents)
+                .into_iter()
+                .collect(),
+            None => {
+                let cwd = PathBuf::from(&self.state.session.cwd);
+                let collections =
+                    global::visible(&self.memory_config, &cwd)
+                        .into_iter()
+                        .map(|collection| {
+                            MemoryPlace::Collection(
+                                self.storage.clone(),
+                                collection,
+                                self.memory_config.global_dir.clone(),
+                            )
+                        });
+                iter::once(MemoryPlace::Project(self.storage.clone(), cwd))
+                    .chain(collections)
+                    .collect()
+            }
         };
+        self.memory_reads.scope = 0;
         self.memory_reads.stale = false;
         let prompt = self.main_prompt();
         self.memory_inspector.open(
@@ -116,6 +173,9 @@ impl App {
             self.state.session.id.to_string(),
             self.summarize_memory,
         );
+        let collections = self.memory_reads.collections().map(Collection::to_string);
+        self.memory_inspector
+            .offer_collections(collections.collect());
         self.read_memory();
         Vec::new()
     }
@@ -133,13 +193,18 @@ impl App {
     /// once the workspace in front belongs to someone else, what the outline
     /// lists names nothing that may be read or changed.
     fn memory_place(&self) -> Option<MemoryPlace> {
-        match (&self.memory_reads.place, &self.workspace_session) {
-            (Some(MemoryPlace::Documents(documents)), Some(workspace))
+        self.memory_place_at(self.memory_reads.scope)
+    }
+
+    fn memory_place_at(&self, scope: usize) -> Option<MemoryPlace> {
+        let place = self.memory_reads.places.get(scope)?;
+        match (place, &self.workspace_session) {
+            (MemoryPlace::Documents(documents), Some(workspace))
                 if documents.validate_binding(workspace.binding()).is_ok() =>
             {
-                self.memory_reads.place.clone()
+                Some(place.clone())
             }
-            (Some(MemoryPlace::Project(..)), None) => self.memory_reads.place.clone(),
+            (MemoryPlace::Project(..) | MemoryPlace::Collection(..), None) => Some(place.clone()),
             _ => None,
         }
     }
@@ -158,9 +223,13 @@ impl App {
     fn ask_memory(&mut self, work: impl FnOnce(&MemoryStore) -> MemoryReply + Send + 'static) {
         let Some(place) = self.memory_place() else {
             self.flash(UNRESOLVED.into());
-            self.land_memory(MemoryReply::Snapshot(Err(UNRESOLVED.into())));
+            self.land_memory(
+                self.memory_reads.scope,
+                MemoryReply::Snapshot(Err(UNRESOLVED.into())),
+            );
             return;
         };
+        let scope = self.memory_reads.scope;
         let replies = self.memory_reads.tx.clone();
         smol::spawn(async move {
             let reply = smol::unblock(move || match place.open() {
@@ -168,7 +237,7 @@ impl App {
                 Err(error) => MemoryReply::Snapshot(Err(error)),
             })
             .await;
-            let _ = replies.send(reply);
+            let _ = replies.send((scope, reply));
         })
         .detach();
     }
@@ -177,8 +246,8 @@ impl App {
     /// or while the view waits on a summarizer.
     pub(super) fn poll_memory(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
-        while let Ok(reply) = self.memory_reads.rx.try_recv() {
-            self.land_memory(reply);
+        while let Ok((scope, reply)) = self.memory_reads.rx.try_recv() {
+            self.land_memory(scope, reply);
             dirty = Dirty::YES;
         }
         let due = self.memory_reads.stale || self.memory_inspector.reload_due();
@@ -200,8 +269,16 @@ impl App {
         self.memory_reads.stale |= self.memory_inspector.is_open();
     }
 
-    fn land_memory(&mut self, reply: MemoryReply) {
+    /// Lands `reply` unless it reads a scope the inspector left since; the
+    /// words a change reports always show.
+    fn land_memory(&mut self, scope: usize, reply: MemoryReply) {
         let action = match reply {
+            MemoryReply::Changed(report) => {
+                self.flash(escape_terminal_controls(&report));
+                self.memory_reads.stale = true;
+                MemoryAction::Consumed
+            }
+            _ if scope != self.memory_reads.scope => MemoryAction::Consumed,
             MemoryReply::Snapshot(snapshot) => {
                 let prompt = self.main_prompt();
                 self.memory_inspector.fill(
@@ -214,9 +291,8 @@ impl App {
                 MemoryAction::Consumed
             }
             MemoryReply::Hits(query, hits) => self.memory_inspector.fill_hits(&query, hits),
-            MemoryReply::Changed(report) => {
-                self.flash(escape_terminal_controls(&report));
-                self.memory_reads.stale = true;
+            MemoryReply::Advice(name, advice) => {
+                self.memory_inspector.fill_advice(name, advice);
                 MemoryAction::Consumed
             }
         };
@@ -246,8 +322,73 @@ impl App {
             MemoryAction::Forget(name) => {
                 self.ask_memory(move |store| MemoryReply::Changed(forget_note(store, &name)));
             }
+            MemoryAction::Scope(scope) => {
+                self.memory_reads.scope = scope;
+                self.read_memory();
+            }
+            MemoryAction::Advise(name) => self.advise_scope(name),
+            MemoryAction::Move { name, target } => self.move_memory_note(name, target),
         }
         Vec::new()
+    }
+
+    /// The user moves a note; the store writes it there and deletes it here
+    /// in one step.
+    fn move_memory_note(&mut self, name: String, target: usize) {
+        let Some(target) = self.memory_place_at(target) else {
+            self.flash(UNRESOLVED.into());
+            return;
+        };
+        self.ask_memory(move |store| {
+            MemoryReply::Changed(match target.open() {
+                Ok(target) => move_note(store, &name, &target),
+                Err(error) => format!("{MOVE_FAILED}{error}"),
+            })
+        });
+    }
+
+    /// Asks the decision engine where the note belongs. Only advice: the
+    /// inspector shows it beside a move and never moves anything itself. A
+    /// global note goes to the engine only under `[memory] global_decisions`.
+    fn advise_scope(&mut self, name: String) {
+        let (Some(decisions), Some(place)) = (self.permissions.decisions(), self.memory_place())
+        else {
+            return;
+        };
+        let Some(current) = place.note_scope() else {
+            return;
+        };
+        if place.collection().is_some() && !self.memory_config.global_decisions {
+            return;
+        }
+        let collections: Vec<Collection> = self.memory_reads.collections().cloned().collect();
+        let project = state_root(&self.permissions.project_cwd())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let context = self
+            .permissions
+            .decision_context(json!({ SURFACE_KEY: SURFACE }));
+        let scope = self.memory_reads.scope;
+        let replies = self.memory_reads.tx.clone();
+        smol::spawn(async move {
+            let read = name.clone();
+            let text = smol::unblock(move || live_body(&place, &read)).await;
+            let advice = match text {
+                Some(text) => {
+                    let note = ScopedNote {
+                        project: &project,
+                        current: &current,
+                        name: &name,
+                        text: &text,
+                    };
+                    memory_scope::advise(&decisions, &note, &collections, &context).await
+                }
+                None => None,
+            };
+            let _ = replies.send((scope, MemoryReply::Advice(name, advice)));
+        })
+        .detach();
     }
 
     fn search_memory(&mut self, query: String) {
@@ -275,13 +416,12 @@ impl App {
                 .map_err(|error| error.to_string()),
             Some(MemoryPlace::Project(state, cwd)) => {
                 let [_, notes] = project_document_dirs(&state, &cwd);
-                note_name(name)
-                    .ok()
-                    .map(|name| notes.join(name))
-                    .filter(|path| path.is_file())
-                    .map(NoteAt::File)
-                    .ok_or_else(|| NOTE_GONE.to_owned())
+                note_file(&notes, name)
             }
+            Some(MemoryPlace::Collection(state, collection, global_dir)) => note_file(
+                &collection_dir(&state, &collection, global_dir.as_deref()),
+                name,
+            ),
             None => Err(UNRESOLVED.to_owned()),
         }
     }
@@ -289,12 +429,37 @@ impl App {
     /// Blocks until the store answers a request in flight, and lands the answer.
     #[cfg(test)]
     pub(crate) fn await_memory_reply(&mut self) {
-        let reply = self
+        let (scope, reply) = self
             .memory_reads
             .rx
             .recv_timeout(REPLY_WAIT)
             .expect(REPLY_MISSING);
-        self.land_memory(reply);
+        self.land_memory(scope, reply);
+    }
+}
+
+fn note_file(notes: &Path, name: &str) -> Result<NoteAt, String> {
+    note_name(name)
+        .ok()
+        .map(|name| notes.join(name))
+        .filter(|path| path.is_file())
+        .map(NoteAt::File)
+        .ok_or_else(|| NOTE_GONE.to_owned())
+}
+
+/// The note's live text, for the engine to judge.
+fn live_body(place: &MemoryPlace, name: &str) -> Option<String> {
+    let store = place.open().ok()?;
+    let entry = store.journal().live(store.scope(), name).ok()??;
+    Some(entry.body)
+}
+
+/// Moved as an edit made outside Caudra: the user, not a session, did it.
+fn move_note(store: &MemoryStore, name: &str, target: &MemoryStore) -> String {
+    match store.move_to(name, target, &EntryOrigin::External) {
+        Ok(Some(_)) => format!("{MOVED}{name}"),
+        Ok(None) => NOTE_GONE.to_owned(),
+        Err(error) => format!("{MOVE_FAILED}{error}"),
     }
 }
 
@@ -349,12 +514,18 @@ mod tests {
     };
     use test_case::test_case;
 
-    use super::{DELETED, LocalDocumentStore, MemoryAction, NoteAt, UNRESOLVED};
+    use super::{
+        Collection, DELETED, EntryOrigin, LocalDocumentStore, MOVED, MemoryAction, MemoryStore,
+        NOTE_GONE, NoteAt, UNRESOLVED, collection_dir,
+    };
     use crate::app::tests::test_app;
 
     const NOTE: &str = "note.md";
+    /// The fallback collection every project sees without a rule.
+    const COLLECTION_SCOPE: usize = 1;
     const CANARY: &str = "local legacy secret";
     const REMOTE_CONTENT: &str = "remote note";
+    const MOVED_CONTENT: &str = "moved note";
 
     fn workspace(principal: &str) -> WorkspaceSession {
         let authority = AuthorityIdentity::new(
@@ -460,5 +631,37 @@ mod tests {
             fs::read_to_string(legacy.join(NOTE)).expect("local canary"),
             CANARY
         );
+    }
+
+    #[test]
+    fn a_moved_note_leaves_the_project_and_opens_from_the_collection() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).expect("project dir");
+        MemoryStore::for_cwd(&state, &project)
+            .expect("project store")
+            .write(NOTE, MOVED_CONTENT, &EntryOrigin::External)
+            .expect("note");
+        let mut app = test_app();
+        app.state.session_mut().cwd = project.to_string_lossy().into_owned();
+        app.storage = state.clone();
+
+        app.open_memory_inspector();
+        app.await_memory_reply();
+        app.handle_memory_action(MemoryAction::Move {
+            name: NOTE.to_owned(),
+            target: COLLECTION_SCOPE,
+        });
+        app.await_memory_reply();
+
+        let flash = app.status_bar.flash_text().unwrap_or_default();
+        assert!(flash.starts_with(MOVED), "{flash}");
+        assert_eq!(app.locate_note(NOTE), Err(NOTE_GONE.to_owned()));
+        app.handle_memory_action(MemoryAction::Scope(COLLECTION_SCOPE));
+        app.await_memory_reply();
+        let moved = collection_dir(&state, &Collection::fallback(), None).join(NOTE);
+        assert_eq!(app.locate_note(NOTE), Ok(NoteAt::File(moved.clone())));
+        assert_eq!(fs::read_to_string(moved).expect("moved"), MOVED_CONTENT);
     }
 }
