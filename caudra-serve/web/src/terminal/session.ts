@@ -12,7 +12,7 @@ import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, sho
 import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
-import { attachOsc, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
+import { attachOsc, capabilityAnswers, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
 import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
@@ -69,6 +69,8 @@ const QUERY_CSIS: IFunctionIdentifier[] = [
   { prefix: ">", final: "q" },
 ]
 const SETTING_QUERY: IFunctionIdentifier = { intermediates: "$", final: "q" }
+/** XTGETTCAP, which asks for terminfo capabilities by name. */
+const CAPABILITY_QUERY: IFunctionIdentifier = { intermediates: "+", final: "q" }
 /** The palette, foreground, background and cursor colours. */
 const COLOUR_OSCS = [4, 10, 11, 12]
 const QUERY_MARK = "?"
@@ -88,6 +90,9 @@ interface SessionOptions {
   keyboardAppKeys?: boolean
   /** A long press selects the word under the finger, and a tap clears the selection. */
   touchSelects?: boolean
+  /** Reports `OSC 52` through XTGETTCAP's `Ms`, so programs such as Neovim copy and paste through
+   * it, and answers a clipboard read the host refuses with an empty clipboard, so they never wait. */
+  advertisesClipboard?: boolean
 }
 
 type InputSequence = number | null | void
@@ -109,8 +114,8 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   /** A long press selected a word, where `touchSelects`. */
   selectionStarted?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
-  /** The clipboard's text for a program that asked to read `targets`, or `null` to leave it unanswered.
-   * Only the app reads it for programs. */
+  /** The clipboard's text for a program that asked to read `targets`, or `null` to refuse, which
+   * leaves it unanswered unless `advertisesClipboard`. Only the app reads it for programs. */
   clipboardRead?: (targets: string) => Promise<string | null>
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -342,6 +347,13 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       reportsChanges = false
       return false
     }),
+    ...(options.advertisesClipboard
+      ? [xterm.parser.registerDcsHandler(CAPABILITY_QUERY, (data) => {
+          const answers = capabilityAnswers(data)
+          if (live && answers !== "") void host.input(answers, false)
+          return true
+        })]
+      : []),
     // xterm tries the newest handler first, so replay swallows even the scheme query.
     ...quietQueries(xterm, () => !live),
   ]
@@ -350,7 +362,8 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   const answerClipboard = async (read: (targets: string) => Promise<string | null>, targets: string, terminator: Promise<OscTerminator>) => {
     const generationAsked = generation
     const [text, ending] = await Promise.all([read(targets), terminator])
-    const answer = text === null ? null : clipboardAnswer(targets, text, ending)
+    const given = text === null ? null : clipboardAnswer(targets, text, ending)
+    const answer = given ?? (options.advertisesClipboard ? clipboardAnswer(targets, "", ending) : null)
     if (answer !== null && generationAsked === generation) void host.input(answer, false)
   }
   const readClipboard = host.clipboardRead

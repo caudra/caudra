@@ -296,6 +296,56 @@ test("without a host that reads the clipboard, a query goes unanswered", async (
   expect(input).not.toHaveBeenCalled()
 })
 
+const ADVERTISES = { advertisesClipboard: true }
+
+test.each([
+  ["BEL", QUERY_BEL, "\x1b]52;c;\x07"],
+  ["ST", QUERY_ST, "\x1b]52;c;\x1b\\"],
+])("where the clipboard is advertised, a read the host refuses ended with %s is answered empty", async (_, query, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input, clipboardRead: async () => null }, ADVERTISES)
+  session.reset()
+  await draw(session, query)
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, query)
+  await settled()
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+const CAPABILITY_QUERY_MS = "\x1bP+q4D73\x1b\\"
+/** `\E]52;%p1%s;%p2%s\007`, as terminfo source writes it, in hex. */
+const MS_VALUE = "5C455D35323B25703125733B25703225735C303037"
+const MS_ANSWER = `\x1bP1+r4D73=${MS_VALUE}\x1b\\`
+
+test.each([
+  ["Ms is reported as OSC 52", CAPABILITY_QUERY_MS, MS_ANSWER],
+  ["Ms in lower case hex is reported with its name as asked", "\x1bP+q4d73\x1b\\", `\x1bP1+r4d73=${MS_VALUE}\x1b\\`],
+  ["another name is reported missing", "\x1bP+q5463\x1b\\", "\x1bP0+r5463\x1b\\"],
+  ["each of several names is answered in a DCS of its own", "\x1bP+q5463;4D73\x1b\\", `\x1bP0+r5463\x1b\\${MS_ANSWER}`],
+  ["a name that is not hex is skipped", "\x1bP+qMs;4D73\x1b\\", MS_ANSWER],
+])("where the clipboard is advertised, XTGETTCAP: %s", async (_, query, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  await draw(open({ input }, ADVERTISES), query)
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+test("Neovim decodes the Ms answer to an OSC 52 copy", () => {
+  // runtime/lua/vim/termcap.lua (Neovim 0.10 and 0.11) and runtime/plugin/osc52.lua's `^\027%]52` check.
+  const [, name, value] = /^\x1bP1\+r([0-9A-F]+)=([0-9A-F]+)\x1b\\$/.exec(MS_ANSWER)!
+  const decode = (hex: string) => String.fromCharCode(...hex.match(/../g)!.map((byte) => parseInt(byte, 16)))
+  const sequence = decode(value!).replaceAll("\\E", "\x1b").replace(/%p\d/g, "").replace(/\\(\d+)/g, (_, code) => String.fromCharCode(Number(code)))
+  expect([decode(name!), sequence]).toEqual(["Ms", "\x1b]52;%s;%s\x07"])
+})
+
+test("XTGETTCAP goes unanswered on the web, and while replaying where the clipboard is advertised", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  await draw(open({ input }), CAPABILITY_QUERY_MS)
+  const session = open({ input }, ADVERTISES)
+  session.reset()
+  await draw(session, CAPABILITY_QUERY_MS)
+  expect(input).not.toHaveBeenCalled()
+})
+
 const DEVICE_ATTRIBUTES = "\x1b[c"
 
 test("a replay answers none of its queries, and the live output after it does", async () => {

@@ -21,6 +21,16 @@ const CLIPBOARD_TARGETS = /^[cpqs0-7]*$/
 const OSC_START = "\x1b]"
 export const OSC_BEL = "\x07"
 export const OSC_ST = "\x1b\\"
+const DCS_START = "\x1bP"
+const CAPABILITY_FOUND = "1+r"
+const CAPABILITY_MISSING = "0+r"
+const CAPABILITY_SEPARATOR = ";"
+/** A capability name as XTGETTCAP sends it: its bytes in hex. */
+const HEX_NAME = /^(?:[0-9a-f]{2})+$/i
+/** The terminfo capability that sets the clipboard, and its value as terminfo source writes it,
+ * which Neovim decodes and checks for `OSC 52` before it copies through it. */
+const CLIPBOARD_CAPABILITY = hex("Ms")
+const CLIPBOARD_CAPABILITY_VALUE = hex("\\E]52;%p1%s;%p2%s\\007")
 /** The final byte of ST, `ESC \`, which xterm parses as an escape of its own right after the OSC it ends. */
 const ST_FINAL = "\\"
 const FILE_SCHEME = "file:"
@@ -148,6 +158,25 @@ export function clipboardAnswer(targets: string, text: string, terminator: OscTe
   const bytes = new TextEncoder().encode(text)
   if (bytes.length > MAX_CLIPBOARD_BYTES) return null
   return `${OSC_START}${OSC_CLIPBOARD};${targets};${toBase64(bytes)}${terminator}`
+}
+
+function hex(text: string): string {
+  return [...new TextEncoder().encode(text)].map((byte) => byte.toString(16).toUpperCase().padStart(2, "0")).join("")
+}
+
+/** The answers to XTGETTCAP's `DCS + q name;… ST`, one DCS per hex name, as Neovim's `vim.termcap`
+ * reads them: `DCS 1 + r name=value ST` for `Ms`, the one capability reported, and
+ * `DCS 0 + r name ST` for any other, so a program waits for none. */
+export function capabilityAnswers(data: string): string {
+  return data
+    .split(CAPABILITY_SEPARATOR)
+    .filter((name) => HEX_NAME.test(name))
+    .map((name) =>
+      name.toUpperCase() === CLIPBOARD_CAPABILITY
+        ? `${DCS_START}${CAPABILITY_FOUND}${name}=${CLIPBOARD_CAPABILITY_VALUE}${OSC_ST}`
+        : `${DCS_START}${CAPABILITY_MISSING}${name}${OSC_ST}`
+    )
+    .join("")
 }
 
 /** The directory `OSC 7 ; file://host/path` reports, whatever the host. */
