@@ -21,6 +21,7 @@ use libc::{c_int, pid_t};
 
 use crate::dir::{log_path, secure_dir};
 use crate::error::{Error, ProtocolError};
+use crate::input::Inputs;
 use crate::launch::{error_line, ready_line};
 use crate::protocol::{Frame, Info, Size, VERSION, encode_output, split_frame};
 use crate::ring::{RING_BYTES, Ring};
@@ -43,10 +44,10 @@ const EXIT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Reads from the terminal per wait, so clients are served during a flood.
 const MAX_CHUNKS_PER_WAIT: usize = 16;
-/// A client this far behind is dropped; the ring keeps the output.
-const MAX_OUTBOUND: usize = 8 * 1024 * 1024;
-/// Input waiting for the terminal beyond which the client is not read.
-const MAX_PENDING_INPUT: usize = 1024 * 1024;
+/// Output owed to the client from which the holder stops reading the
+/// terminal until the client caught up, so a flood waits in the terminal
+/// rather than costing the client its connection.
+const PAUSE_OUTBOUND: usize = 1024 * 1024;
 /// Connections waiting to say hello, and connections being sent a last frame.
 const MAX_WAITING: usize = 8;
 
@@ -132,9 +133,11 @@ pub(crate) fn run(launch: Launch, mut ready: impl Write) -> c_int {
     }
 }
 
-/// Lifecycle lines in `<dir>/<id>.log`, best effort.
+/// Lifecycle lines in `<dir>/<id>.log`, best effort, emptied once they
+/// would pass [`MAX_LOG_BYTES`].
 struct Log {
     file: Option<File>,
+    bytes: u64,
     id: u64,
     path: PathBuf,
 }
@@ -148,14 +151,28 @@ impl Log {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .ok();
-        if let Some(file) = &file
-            && file
-                .metadata()
-                .is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES)
+        let bytes = file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |metadata| metadata.len());
+        let mut log = Self {
+            file,
+            bytes,
+            id,
+            path,
+        };
+        log.make_room(0);
+        log
+    }
+
+    /// Empties the log when `more` bytes would take it past its bound.
+    fn make_room(&mut self, more: u64) {
+        if self.bytes + more > MAX_LOG_BYTES
+            && let Some(file) = &self.file
+            && file.set_len(0).is_ok()
         {
-            file.set_len(0).ok();
+            self.bytes = 0;
         }
-        Self { file, id, path }
     }
 
     /// Removes the log of a holder that ended as it should, which has
@@ -166,9 +183,15 @@ impl Log {
     }
 
     fn line(&mut self, message: fmt::Arguments) {
-        if let Some(file) = &mut self.file {
-            let line = format!("{} terminal {}: {message}\n", Timestamp::now(), self.id);
-            file.write_all(line.as_bytes()).ok();
+        if self.file.is_none() {
+            return;
+        }
+        let line = format!("{} terminal {}: {message}\n", Timestamp::now(), self.id);
+        self.make_room(line.len() as u64);
+        if let Some(file) = &mut self.file
+            && file.write_all(line.as_bytes()).is_ok()
+        {
+            self.bytes += line.len() as u64;
         }
     }
 }
@@ -263,7 +286,7 @@ struct Holder {
     status: Option<ExitStatus>,
     master_open: bool,
     finished_at: Option<Instant>,
-    input: Vec<u8>,
+    input: Inputs,
     client: Option<Client>,
     greeting: Vec<Waiting>,
     leaving: Vec<Waiting>,
@@ -324,7 +347,7 @@ impl Holder {
             status: None,
             master_open: true,
             finished_at: None,
-            input: Vec::new(),
+            input: Inputs::default(),
             client: None,
             greeting: Vec::new(),
             leaving: Vec::new(),
@@ -397,16 +420,16 @@ impl Holder {
     fn step(&mut self) -> io::Result<Option<End>> {
         let mut interest = Interest::default();
         if self.master_open {
-            interest.read(&self.master);
-            if !self.input.is_empty() {
+            if !self.paused() {
+                interest.read(&self.master);
+            }
+            if self.input.waiting() {
                 interest.write(&self.master);
             }
         }
         interest.read(&self.listener);
         if let Some(client) = &self.client {
-            if self.input.len() < MAX_PENDING_INPUT {
-                interest.read(&client.connection.stream);
-            }
+            interest.read(&client.connection.stream);
             if !client.connection.outbound.is_empty() {
                 interest.write(&client.connection.stream);
             }
@@ -434,13 +457,25 @@ impl Holder {
             self.accept();
         }
         self.serve_leaving(&interest);
-        self.serve_greeting(&interest);
+        if let Some(end) = self.serve_greeting(&interest) {
+            return Ok(Some(end));
+        }
         Ok(self.serve_client(&interest))
+    }
+
+    /// Whether the client is owed so much output that the terminal waits.
+    fn paused(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.connection.outbound.len() >= PAUSE_OUTBOUND)
     }
 
     fn read_master(&mut self) {
         let mut buffer = [0; CHUNK_BYTES];
         for _ in 0..MAX_CHUNKS_PER_WAIT {
+            if self.paused() {
+                return;
+            }
             match (&self.master).read(&mut buffer) {
                 Ok(0) => {
                     self.master_open = false;
@@ -463,16 +498,23 @@ impl Holder {
         }
     }
 
+    /// Writes the input that waits, and tells the client of each input
+    /// written.
     fn write_master(&mut self) {
-        match (&self.master).write(&self.input) {
-            Ok(written) => drop(self.input.drain(..written)),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(error) => {
-                self.log
-                    .line(format_args!("dropped input the terminal refused: {error}"));
-                self.input.clear();
+        let client = &mut self.client;
+        let written = self.input.write(&self.master, |source, seq| {
+            if let Some(client) = client {
+                Frame::Written {
+                    source: source.to_owned(),
+                    seq,
+                }
+                .encode_into(&mut client.connection.outbound);
             }
+        });
+        if let Err(error) = written {
+            self.log
+                .line(format_args!("dropped input the terminal refused: {error}"));
+            self.input.clear();
         }
     }
 
@@ -508,7 +550,9 @@ impl Holder {
         }
     }
 
-    fn serve_greeting(&mut self, interest: &Interest) {
+    /// Attaches the connections that said hello, and closes the terminal
+    /// for one that asked to.
+    fn serve_greeting(&mut self, interest: &Interest) -> Option<End> {
         for mut waiting in mem::take(&mut self.greeting) {
             let connection = &mut waiting.connection;
             if interest.readable(&connection.stream) && !connection.fill().unwrap_or(false) {
@@ -522,6 +566,10 @@ impl Holder {
                 Ok(Some(Frame::Hello {
                     instance, cursor, ..
                 })) => self.attach(waiting.connection, instance, cursor),
+                Ok(Some(Frame::Close)) => {
+                    self.close(Some(waiting.connection));
+                    return Some(End::Closed);
+                }
                 Err(ProtocolError::OtherVersion(version)) => {
                     self.refuse(waiting.connection, version)
                 }
@@ -531,6 +579,7 @@ impl Holder {
                 Err(error) => self.log.line(format_args!("dropped a connection: {error}")),
             }
         }
+        None
     }
 
     fn attach(&mut self, mut connection: Connection, instance: String, cursor: u64) {
@@ -627,12 +676,8 @@ impl Holder {
                 }
             }
         }
-        if self
-            .client
-            .as_ref()
-            .is_some_and(|client| client.connection.outbound.len() > MAX_OUTBOUND)
-        {
-            return self.drop_client(format_args!("fell too far behind"));
+        if self.master_open {
+            self.write_master();
         }
         None
     }
@@ -647,9 +692,11 @@ impl Holder {
 
     fn handle(&mut self, frame: Frame) -> Option<End> {
         match frame {
-            Frame::Input(bytes) => {
-                if self.master_open {
-                    self.input.extend_from_slice(&bytes);
+            Frame::Input { source, seq, bytes } => {
+                if self.master_open && self.input.take(source, seq, bytes).is_err() {
+                    return self.drop_client(format_args!(
+                        "sent more input than may wait for the terminal"
+                    ));
                 }
             }
             Frame::Resize(size) => match resize(&self.master, &size) {
@@ -657,7 +704,7 @@ impl Holder {
                 Err(error) => self.log.line(format_args!("resize failed: {error}")),
             },
             Frame::Close => {
-                self.close();
+                self.close(None);
                 return Some(End::Closed);
             }
             _ => return self.drop_client(format_args!("sent a frame out of turn")),
@@ -667,8 +714,9 @@ impl Holder {
 
     /// Hangs up on the shell's process group and the terminal's foreground
     /// group, kills them if the shell outlives a grace, and reports the exit
-    /// to the client.
-    fn close(&mut self) {
+    /// to the client and to `asking`, a connection that asked without
+    /// attaching.
+    fn close(&mut self, asking: Option<Connection>) {
         let shell_group = self.shell.id() as pid_t;
         let mut groups = vec![shell_group];
         groups.extend(foreground_group(&self.master).filter(|group| *group != shell_group));
@@ -693,9 +741,10 @@ impl Holder {
             self.status = self.shell.wait().ok();
         }
         let code = self.status.map_or(UNKNOWN_EXIT, exit_code);
-        if let Some(mut client) = self.client.take() {
-            Frame::Exited(code).encode_into(&mut client.connection.outbound);
-            if let Err(error) = client.connection.flush_blocking() {
+        let client = self.client.take().map(|client| client.connection);
+        for mut connection in client.into_iter().chain(asking) {
+            Frame::Exited(code).encode_into(&mut connection.outbound);
+            if let Err(error) = connection.flush_blocking() {
                 self.log
                     .line(format_args!("could not report the exit: {error}"));
             }
@@ -716,6 +765,7 @@ impl Holder {
             end: self.ring.end(),
             exit: self.exit_code(),
             started_unix_ms: self.started_unix_ms,
+            inputs: self.input.marks(),
         }
     }
 }
@@ -818,13 +868,17 @@ fn exit_code(status: ExitStatus) -> i32 {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use std::ffi::OsString;
+    use std::fs;
     use std::time::Duration;
 
+    use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{EXIT_TTL, EXIT_TTL_ENV, Launch, TOKEN_ENV};
+    use super::{EXIT_TTL, EXIT_TTL_ENV, Launch, Log, MAX_LOG_BYTES, TOKEN_ENV};
 
     const TOKEN: &str = "secret";
+    const LOG_ID: u64 = 3;
+    const LOG_LINE: &str = "a line long enough to fill the log in a few thousand writes";
     const KEPT: (&str, &str) = ("TERM", "xterm-256color");
 
     fn launch(environment: &[(&str, &str)]) -> Launch {
@@ -848,6 +902,21 @@ mod tests {
             environment.collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_log_stays_within_its_bound_while_it_is_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("3.log");
+        let mut log = Log::open(path.clone(), LOG_ID);
+        let lines = 2 * MAX_LOG_BYTES as usize / LOG_LINE.len();
+
+        for _ in 0..lines {
+            log.line(format_args!("{LOG_LINE}"));
+        }
+
+        let bytes = fs::metadata(&path).unwrap().len();
+        assert!(bytes > 0 && bytes <= MAX_LOG_BYTES, "{bytes}");
     }
 
     #[test_case(&[(TOKEN_ENV, TOKEN), KEPT], EXIT_TTL ; "default_ttl")]

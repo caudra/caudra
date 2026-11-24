@@ -41,8 +41,6 @@ use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
-#[cfg(unix)]
-use caudra_terminal_holder::Writer as HolderWriter;
 use caudra_terminal_host::host_pane_variables;
 use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -188,6 +186,8 @@ const NO_EXECUTABLE: &str =
 /// gone.
 const DELETED_SUFFIX: &str = " (deleted)";
 const OUTPUT_THREAD: &str = "caudra-terminal-output";
+/// Lets go of terminals another server took, whose threads it joins.
+const REPLACED_THREAD: &str = "caudra-terminal-replaced";
 const INPUT_THREAD: &str = "caudra-terminal-input";
 #[cfg(unix)]
 const REAPER_THREAD: &str = "caudra-terminal-reaper";
@@ -789,7 +789,7 @@ pub(crate) struct Terminal {
     /// hears of no more.
     input: Mutex<Option<mpsc::Sender<Input>>>,
     /// The pages that typed into it.
-    sources: InputSources,
+    sources: Arc<InputSources>,
     /// Which of its pages open the files its programs ask for.
     opens: Arc<Opens>,
     /// The requests to open a file read from its output, taken by the task
@@ -825,7 +825,7 @@ struct Pty {
 enum Resizing<'a> {
     Pty(MutexGuard<'a, Option<Box<dyn MasterPty + Send>>>),
     #[cfg(unix)]
-    Held(MutexGuard<'a, Option<HolderWriter>>),
+    Held(MutexGuard<'a, held::Sending>),
 }
 
 impl Backend {
@@ -833,7 +833,7 @@ impl Backend {
         match self {
             Self::Pty(pty) => Resizing::Pty(lock(&pty.master)),
             #[cfg(unix)]
-            Self::Held(held) => Resizing::Held(held.writer()),
+            Self::Held(held) => Resizing::Held(held.sending()),
         }
     }
 }
@@ -844,7 +844,7 @@ impl Resizing<'_> {
         match self {
             Self::Pty(master) => master.is_some(),
             #[cfg(unix)]
-            Self::Held(writer) => writer.is_some(),
+            Self::Held(sending) => sending.attached(),
         }
     }
 
@@ -855,10 +855,7 @@ impl Resizing<'_> {
                 None => Ok(()),
             },
             #[cfg(unix)]
-            Self::Held(writer) => match writer.as_mut() {
-                Some(writer) => Ok(writer.resize(held::holder_size(size))?),
-                None => Ok(()),
-            },
+            Self::Held(sending) => Ok(sending.resize(held::holder_size(size))?),
         }
     }
 }
@@ -925,7 +922,7 @@ impl Terminal {
             shared: Arc::clone(&shared),
             backend: Arc::clone(&backend),
             input: Mutex::new(Some(input)),
-            sources: InputSources::default(),
+            sources: Arc::default(),
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
             closed: AtomicBool::new(false),
@@ -2322,8 +2319,25 @@ impl Terminals {
         lock(&self.open)
     }
 
+    /// Tells of terminals another server took, taken out under the lock,
+    /// and lets go of them on a thread of their own, as that joins their
+    /// threads, which may wait.
+    fn drop_replaced(&self, replaced: Vec<Arc<Terminal>>) {
+        if replaced.is_empty() {
+            return;
+        }
+        self.changes.terminals();
+        let count = replaced.len();
+        if let Err(error) = thread::Builder::new()
+            .name(REPLACED_THREAD.to_owned())
+            .spawn(move || drop(replaced))
+        {
+            tracing::warn!(%error, count, "no thread let go of terminals another server took");
+        }
+    }
+
     /// Takes out the terminals whose holder another server attached to,
-    /// for the caller to drop once it let go of the lock.
+    /// for [`Self::drop_replaced`] once the caller let go of the lock.
     fn take_replaced(open: &mut Open) -> Vec<Arc<Terminal>> {
         #[cfg(unix)]
         {
@@ -2508,7 +2522,7 @@ impl Terminals {
         let replaced = Self::take_replaced(&mut open);
         if open.places.len() >= MAX_TERMINALS {
             drop(open);
-            drop(replaced);
+            self.drop_replaced(replaced);
             tracing::warn!(max = MAX_TERMINALS, "refused a terminal beyond the limit");
             return Err(TerminalRefusal::TooMany);
         }
@@ -2525,7 +2539,7 @@ impl Terminals {
             },
         );
         drop(open);
-        drop(replaced);
+        self.drop_replaced(replaced);
         Ok(Reservation {
             terminals: self,
             id,
@@ -2542,7 +2556,7 @@ impl Terminals {
                 .and_then(|place| place.terminal.clone());
             (terminal, replaced)
         };
-        drop(replaced);
+        self.drop_replaced(replaced);
         let terminal = terminal.ok_or(TerminalRefusal::Unknown(id))?;
         if self
             .roots
@@ -2570,7 +2584,7 @@ impl Terminals {
                 .collect();
             (listed, replaced)
         };
-        drop(replaced);
+        self.drop_replaced(replaced);
         listed.sort_by_key(|info| info.id.0);
         listed
     }
@@ -2740,7 +2754,8 @@ pub(crate) async fn resize(
     Path(id): Path<TerminalId>,
     Json(size): Json<TerminalSize>,
 ) -> Result<StatusCode, TerminalRefusal> {
-    state.terminals.get(id)?.resize(&size)?;
+    let terminal = state.terminals.get(id)?;
+    task::spawn_blocking(move || terminal.resize(&size)).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 

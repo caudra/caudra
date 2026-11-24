@@ -10,8 +10,9 @@ use crate::protocol::{Frame, Info, Size, VERSION, read_frame};
 /// How long a holder may take to answer `Hello`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The most input one frame carries.
-const INPUT_CHUNK_BYTES: usize = 64 * 1024;
+/// How long a write to a holder may wait: a holder always reads, so one
+/// that takes longer hangs, and the connection is lost.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -22,6 +23,8 @@ pub enum Event {
     /// The client named `instance` attached in this one's place, which the
     /// holder then dropped.
     Replaced { instance: String },
+    /// The holder wrote input `seq` of `source` to the terminal.
+    Written { source: String, seq: u64 },
 }
 
 /// Reads a holder's events.
@@ -40,6 +43,7 @@ pub fn connect(
 ) -> Result<(Reader, Writer, Info), Error> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let hello = Frame::Hello {
         version: VERSION,
         instance: instance.to_owned(),
@@ -68,6 +72,15 @@ pub fn connect(
     Ok((Reader(stream.try_clone()?), Writer(stream), info))
 }
 
+/// Asks the holder at `socket` to end its terminal's processes and then
+/// itself, without attaching, so no input waiting on an attached
+/// connection holds the request up. The attached client hears the exit.
+pub fn close(socket: &Path) -> Result<(), Error> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    Ok(stream.write_all(&Frame::Close.encode())?)
+}
+
 impl Reader {
     /// The next event. `None` means the holder hung up without an
     /// [`Event::Exited`]: the connection ended, not the shell, which may
@@ -78,6 +91,7 @@ impl Reader {
             Some(Frame::Output { offset, bytes }) => Ok(Some(Event::Output { offset, bytes })),
             Some(Frame::Exited(code)) => Ok(Some(Event::Exited(code))),
             Some(Frame::Replaced { instance }) => Ok(Some(Event::Replaced { instance })),
+            Some(Frame::Written { source, seq }) => Ok(Some(Event::Written { source, seq })),
             Some(_) => Err(ProtocolError::Unexpected.into()),
         }
     }
@@ -89,11 +103,17 @@ impl Reader {
 }
 
 impl Writer {
-    pub fn input(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
-            self.0.write_all(&Frame::Input(chunk.to_vec()).encode())?;
-        }
-        Ok(())
+    /// Sends input number `seq` of `source`, which the holder answers with
+    /// [`Event::Written`] once the terminal has it. A write that fails or
+    /// times out may have sent part of a frame, so the connection is of no
+    /// more use.
+    pub fn input(&mut self, source: &str, seq: u64, bytes: &[u8]) -> Result<(), Error> {
+        let frame = Frame::Input {
+            source: source.to_owned(),
+            seq,
+            bytes: bytes.to_vec(),
+        };
+        Ok(self.0.write_all(&frame.encode())?)
     }
 
     pub fn resize(&mut self, size: Size) -> Result<(), Error> {
@@ -101,7 +121,8 @@ impl Writer {
     }
 
     /// Ends the terminal's processes and then the holder, which answers
-    /// with [`Event::Exited`].
+    /// with [`Event::Exited`]. Waits behind input written before; [`close`]
+    /// does not.
     pub fn close(&mut self) -> Result<(), Error> {
         Ok(self.0.write_all(&Frame::Close.encode())?)
     }

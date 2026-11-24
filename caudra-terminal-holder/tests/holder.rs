@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io::Write;
+use std::mem;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -14,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use caudra_terminal_holder::protocol::{Frame, read_frame};
 use caudra_terminal_holder::{
-    Error, Event, HOLD_COMMAND, Info, Manager, Scope, Size, Spec, VERSION, Writer, ZYGOTE_COMMAND,
-    Zygote, close_all, connect, log_path, running, socket_path, sockets, spawn,
+    Error, Event, HOLD_COMMAND, Info, InputMark, Manager, Scope, Size, Spec, VERSION, Writer,
+    ZYGOTE_COMMAND, Zygote, close, close_all, connect, log_path, running, socket_path, sockets,
+    spawn,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -40,6 +42,15 @@ const SCRIPT_MODE: u32 = 0o700;
 const RUNNING_SYSTEMD_RUN: &str =
     "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
 const BUS_FAILURE: &str = "Failed to connect to bus";
+const PASTED: &str = "x";
+/// A paste of a megabyte in frames as large as a page sends.
+const PASTE_FRAME_BYTES: usize = 64 * 1024;
+const PASTE_FRAMES: usize = 16;
+/// Twice the output a holder once let a client fall behind by before it
+/// dropped it.
+const FLOOD_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const WRITTEN_FIELD: &str = "wchar:";
 
 /// A fresh directory of holder sockets, and the environment shells get.
 struct Terminals {
@@ -103,6 +114,10 @@ type Received = Result<Option<Event>, Error>;
 /// A client whose events a thread reads, checking that output is contiguous.
 struct Attached {
     info: Info,
+    instance: String,
+    sent: u64,
+    /// The inputs the holder said it wrote, in order.
+    written: Vec<u64>,
     writer: Writer,
     events: Receiver<Received>,
     output: Vec<u8>,
@@ -125,6 +140,9 @@ impl Attached {
         });
         Self {
             info,
+            instance: instance.to_owned(),
+            sent: 0,
+            written: Vec::new(),
             writer,
             events,
             output: Vec::new(),
@@ -156,23 +174,44 @@ impl Attached {
         String::from_utf8_lossy(&self.output).into_owned()
     }
 
+    /// Records output and written inputs, and answers any other event.
+    fn next_other(&mut self, deadline: Instant) -> Option<Received> {
+        match self.receive(deadline) {
+            Ok(Some(Event::Output { offset, bytes })) => self.record(offset, &bytes),
+            Ok(Some(Event::Written { source, seq })) => {
+                assert_eq!(source, self.instance);
+                self.written.push(seq);
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
     fn wait_output(&mut self, needle: &str) {
         let deadline = Instant::now() + DEADLINE;
         while !self.text().contains(needle) {
-            match self.receive(deadline) {
-                Ok(Some(Event::Output { offset, bytes })) => self.record(offset, &bytes),
-                other => panic!("expected {needle:?}, got {other:?} after {:?}", self.text()),
+            if let Some(other) = self.next_other(deadline) {
+                panic!("expected {needle:?}, got {other:?} after {:?}", self.text());
             }
         }
     }
 
-    /// Reads up to the next event that is no output.
+    /// Reads up to the next event that is no output and no written input.
     fn wait_other(&mut self) -> Received {
         let deadline = Instant::now() + DEADLINE;
         loop {
-            match self.receive(deadline) {
-                Ok(Some(Event::Output { offset, bytes })) => self.record(offset, &bytes),
-                other => return other,
+            if let Some(other) = self.next_other(deadline) {
+                return other;
+            }
+        }
+    }
+
+    /// Waits until the holder said it wrote `count` inputs.
+    fn wait_written(&mut self, count: usize) {
+        let deadline = Instant::now() + DEADLINE;
+        while self.written.len() < count {
+            if let Some(other) = self.next_other(deadline) {
+                panic!("expected {count} inputs written, got {other:?}");
             }
         }
     }
@@ -185,7 +224,10 @@ impl Attached {
     }
 
     fn send(&mut self, input: &str) {
-        self.writer.input(input.as_bytes()).unwrap();
+        self.sent += 1;
+        self.writer
+            .input(&self.instance, self.sent, input.as_bytes())
+            .unwrap();
     }
 }
 
@@ -457,4 +499,89 @@ fn a_launcher_that_ends_without_an_answer_says_why(command: &str) {
         matches!(&started, Err(Error::NoAnswer(said)) if said == BUS_FAILURE),
         "{started:?}"
     );
+}
+
+#[test_case(false ; "on_the_attached_connection")]
+#[test_case(true ; "on_a_connection_of_its_own")]
+fn close_behind_a_paste_the_program_never_reads_ends_the_holder(own_connection: bool) {
+    let terminals = Terminals::new();
+    let (spec, pid) = terminals.spawn(1, &[SHELL, "-c", "echo ready; sleep 1000"]);
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    attached.wait_output("ready");
+    let paste = PASTED.repeat(PASTE_FRAME_BYTES);
+    for _ in 0..PASTE_FRAMES {
+        attached.send(&paste);
+    }
+
+    if own_connection {
+        close(&spec.socket).unwrap();
+    } else {
+        attached.writer.close().unwrap();
+    }
+
+    attached.wait_exit();
+    poll_until("the holder removes its socket", || !spec.socket.exists());
+    poll_until("the shell is gone", || !alive(pid));
+}
+
+#[test]
+fn input_sent_again_is_answered_but_written_once() {
+    let terminals = Terminals::new();
+    let (spec, _) = terminals.spawn(
+        1,
+        &[SHELL, "-c", "while read line; do echo got-$line; done"],
+    );
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    attached.send("one\n");
+    attached.writer.input(FIRST, 1, b"one\n").unwrap();
+    attached.send("two\n");
+
+    attached.wait_written(3);
+    attached.wait_output("got-two");
+    assert_eq!(attached.written, [1, 1, 2]);
+    assert_eq!(attached.text().matches("got-one").count(), 1);
+    drop(attached);
+    let again = Attached::new(&spec.socket, SECOND, u64::MAX);
+    assert_eq!(
+        again.info.inputs,
+        [InputMark {
+            source: FIRST.into(),
+            accepted: 2,
+            written: 2,
+        }]
+    );
+}
+
+/// What `/proc/<pid>/io` says the process wrote so far.
+#[cfg(target_os = "linux")]
+fn bytes_written(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/io"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(WRITTEN_FIELD)?.trim().parse().ok())
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_waits_for_a_client_that_reads_nothing_instead_of_dropping_it() {
+    let terminals = Terminals::new();
+    let (spec, pid) = terminals.spawn(1, &[SHELL, "-c", "exec yes"]);
+    let (mut reader, _writer, _) = connect(&spec.socket, FIRST, 0).unwrap();
+    let mut seen = bytes_written(pid);
+    poll_until("the flood waits in the terminal", || {
+        let now = bytes_written(pid);
+        mem::replace(&mut seen, now) == now
+    });
+
+    let mut next = 0;
+    while next < FLOOD_BYTES {
+        match reader.next_event().unwrap() {
+            Some(Event::Output { offset, bytes }) => {
+                assert_eq!(offset, next, "output is not contiguous");
+                next += bytes.len() as u64;
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+    }
 }

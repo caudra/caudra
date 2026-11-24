@@ -101,6 +101,19 @@ const POLL: Duration = Duration::from_millis(20);
 const NEVER_PRINTED: &str = "the terminal never printed what was expected";
 const HOLDER_STAYED: &str = "the closed terminal's holder kept listening";
 const HOLDERS_LEFT: &str = "other holders than expected kept listening after the stop";
+/// Prints a marker, then reads nothing.
+const NEVER_READING: &str = "echo held-terminal-started; sleep 1000";
+const PASTED: &str = "x";
+/// A paste past the megabyte a holder lets wait for its terminal, in
+/// frames a page may send, and fewer than the server queues.
+const PASTE_FRAME_BYTES: usize = 32 * 1024;
+const PASTE_FRAMES: usize = 48;
+/// Far more than a close takes: the hangup, the kill after its grace, and
+/// the wait for the exit.
+const CLOSE_BOUND: Duration = Duration::from_secs(15);
+const SLOW_CLOSE: &str = "closing a terminal took too long";
+const SECOND_LINE: &str = "second";
+const SECOND_ANSWERED: &str = "answered-second";
 
 #[test_case(false; "offline")]
 #[test_case(true; "running")]
@@ -618,10 +631,14 @@ impl Browser {
     }
 
     fn open_terminal(&self, cwd: &Path) -> u64 {
+        self.open_running(cwd, ANSWERING)
+    }
+
+    fn open_running(&self, cwd: &Path, command: &str) -> u64 {
         let opened = self.json(
             Method::POST,
             TERMINALS_PATH,
-            Some(json!({ "cwd": cwd, "command": ANSWERING })),
+            Some(json!({ "cwd": cwd, "command": command })),
         );
         opened[ID_FIELD].as_u64().expect("a terminal id")
     }
@@ -702,7 +719,11 @@ impl TerminalSocket {
     }
 
     fn type_line(&mut self, runtime: &Runtime, line: &str) {
-        let frame = [&[OUTPUT_TAG], format!("{line}\n").as_bytes()].concat();
+        self.type_text(runtime, &format!("{line}\n"));
+    }
+
+    fn type_text(&mut self, runtime: &Runtime, text: &str) {
+        let frame = [&[OUTPUT_TAG], text.as_bytes()].concat();
         runtime
             .block_on(self.socket.send(Message::binary(frame)))
             .expect("type into the terminal");
@@ -794,4 +815,57 @@ fn a_stop_by_signal_closes_or_keeps_the_terminals(signal: libc::c_int, left_runn
 
     assert!(status.success(), "{status}");
     eventually(HOLDERS_LEFT, || running(&holders) == left_running);
+}
+
+/// A paste the terminal's program never reads holds up neither closing the
+/// terminal nor the end of its holder.
+#[test]
+fn closing_behind_a_paste_its_program_never_reads_ends_the_terminal_promptly() {
+    let runtime = Runtime::new().expect("runtime");
+    let home = Home::in_short_dir();
+    let _holders = HoldersClosed(home.holders());
+    let (_server, browser) = home.started(home.serve(), None);
+    let terminal = browser.open_running(home.0.path(), NEVER_READING);
+    let mut socket = browser.connect(&runtime, terminal);
+    socket.until_printed(&runtime, STARTED_MARKER);
+    let paste = PASTED.repeat(PASTE_FRAME_BYTES);
+    for _ in 0..PASTE_FRAMES {
+        socket.type_text(&runtime, &paste);
+    }
+
+    let closing = Instant::now();
+    browser.close_terminal(terminal);
+
+    assert!(closing.elapsed() < CLOSE_BOUND, "{SLOW_CLOSE}");
+    let holder = socket_path(&home.holders(), terminal);
+    eventually(HOLDER_STAYED, || !holder.exists());
+}
+
+/// A page that sends again an input the shell got before the server
+/// restarted, as it does with one it heard no answer for, has it run once.
+#[test]
+fn an_input_sent_again_after_a_restart_runs_once() {
+    let runtime = Runtime::new().expect("runtime");
+    let home = Home::in_short_dir();
+    let _holders = HoldersClosed(home.holders());
+    let (mut first, browser) = home.started(home.serve(), None);
+    let terminal = browser.open_terminal(home.0.path());
+    let mut socket = browser.connect(&runtime, terminal);
+    socket.until_printed(&runtime, STARTED_MARKER);
+    socket.type_line(&runtime, TYPED);
+    socket.until_printed(&runtime, ANSWERED);
+    first.stop(libc::SIGKILL);
+
+    let (_second, browser) = home.started(home.serve(), Some(&browser.token));
+    let mut socket = browser.connect(&runtime, terminal);
+    socket.type_line(&runtime, TYPED);
+    socket.type_line(&runtime, SECOND_LINE);
+    socket.until_printed(&runtime, SECOND_ANSWERED);
+
+    assert_eq!(
+        socket.output.matches(ANSWERED).count(),
+        1,
+        "{}",
+        socket.output
+    );
 }

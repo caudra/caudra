@@ -3,10 +3,12 @@
 //! The server attaches to the holder over its socket, and the next server on
 //! the same state directory adopts it under the same id.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::iter;
+use std::mem;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,17 +18,19 @@ use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
 use caudra_terminal_holder::{
-    Error as HolderError, Event, HOLD_COMMAND, Info, Reader, Scope, Size, Spec, Writer,
-    ZYGOTE_COMMAND, Zygote, connect, remove_stale_logs, socket_path, sockets,
-    spawn as spawn_holder,
+    Error as HolderError, Event, HOLD_COMMAND, Info, InputMark, Reader, Scope, Size, Spec, Writer,
+    ZYGOTE_COMMAND, Zygote, close as close_holder, connect, remove_stale_logs, socket_path,
+    sockets, spawn as spawn_holder,
 };
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Bytes;
 
+use super::acks::InputSource;
 use super::{
-    Backend, INPUT_THREAD, InputSources, JOIN_GRACE, OUTPUT_THREAD, Opens, QUEUED_ASKS,
+    Backend, INPUT_THREAD, Input, InputSources, JOIN_GRACE, OUTPUT_THREAD, Opens, QUEUED_ASKS,
     QUEUED_INPUT, START_SIZE, Scanner, Shared, Terminal, TerminalId, TerminalRefusal, Worker,
-    for_a_page, lock, spawn, write_input,
+    for_a_page, lock, spawn,
 };
 use crate::auth::random_token;
 use crate::instance::SERVE_DIRECTORY;
@@ -59,6 +63,10 @@ const REATTACH_ATTEMPTS: usize = 10;
 /// How long a close waits for holders to report their shell's exit: their
 /// hangup grace and kill, and room for the report.
 const CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// Input sent to a holder that it did not say it wrote yet, past which no
+/// more is sent: well below what a holder lets wait, so it never drops a
+/// server for sending too much.
+const MAX_UNCONFIRMED_INPUT: usize = 256 * 1024;
 
 /// Where a server's terminals run in holder processes that outlive it, so
 /// the next server on the same state directory adopts them.
@@ -374,12 +382,23 @@ impl Holding {
             rows = info.rows,
             "attached to a held terminal"
         );
+        let sources = Arc::new(InputSources::default());
+        for mark in &info.inputs {
+            sources.seed(&mark.source, mark.accepted, mark.written);
+        }
         let link = Arc::new(HeldLink {
             id,
             socket: socket_path(&self.dir, id.0),
             instance: Arc::clone(&self.instance),
             shutdown: Mutex::new(Some(writer.try_clone()?)),
-            writer: Mutex::new(Some(writer)),
+            sending: Mutex::new(Sending {
+                writer: Some(writer),
+                unconfirmed: VecDeque::new(),
+                unconfirmed_bytes: 0,
+                closed: false,
+            }),
+            room: Condvar::new(),
+            sources: Arc::clone(&sources),
             ending: Mutex::new(false),
             ending_changed: Condvar::new(),
             replaced: AtomicBool::new(false),
@@ -421,7 +440,7 @@ impl Holding {
             shared: Arc::clone(&shared),
             backend,
             input: Mutex::new(Some(input)),
-            sources: InputSources::default(),
+            sources,
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
             closed: AtomicBool::new(false),
@@ -431,7 +450,7 @@ impl Holding {
             read_held(&reading, reader, &shared, scanner);
         })?;
         let input = spawn(INPUT_THREAD, left_running, move || {
-            write_input(HeldInput(link), || Ok(true), inputs);
+            write_held(&link, inputs);
         })?;
         if let Some(held) = terminal.held() {
             *lock(&held.threads) = Some([output, input]);
@@ -553,8 +572,8 @@ pub(super) struct Held {
 }
 
 impl Held {
-    pub(super) fn writer(&self) -> MutexGuard<'_, Option<Writer>> {
-        lock(&self.link.writer)
+    pub(super) fn sending(&self) -> MutexGuard<'_, Sending> {
+        lock(&self.link.sending)
     }
 
     /// Whether another server attached to the holder in this one's place.
@@ -562,13 +581,11 @@ impl Held {
         self.link.replaced.load(Ordering::Acquire)
     }
 
-    /// Asks the holder to end the terminal's processes, and says whether
-    /// it was asked.
+    /// Asks the holder to end the terminal's processes over a connection
+    /// of its own, so no input waiting holds it up, and says whether it was
+    /// asked.
     fn close(&self) -> bool {
-        let Some(writer) = self.writer().as_mut().map(Writer::close) else {
-            return false;
-        };
-        writer
+        close_holder(&self.link.socket)
             .inspect_err(|error| {
                 tracing::debug!(terminal = self.link.id.0, %error, "a terminal holder was not asked to close");
             })
@@ -598,12 +615,13 @@ impl Held {
 /// Asks the holders of the held terminals among `terminals` to end their
 /// processes. Says how many it asked, and until when to wait for them.
 pub(super) fn close_held(terminals: &[&Terminal]) -> (usize, Instant) {
+    let deadline = Instant::now() + CLOSE_WAIT;
     let asked = terminals
         .iter()
         .filter_map(|terminal| terminal.held())
         .filter(|held| held.close())
         .count();
-    (asked, Instant::now() + CLOSE_WAIT)
+    (asked, deadline)
 }
 
 /// Lets go of held terminals, which run on, and says how many threads it
@@ -619,14 +637,115 @@ pub(super) fn detach_all(terminals: &[&Terminal]) -> usize {
         .sum()
 }
 
+/// What the server sends a holder: the connection while attached, and the
+/// inputs sent that the holder did not say it wrote yet, which the next
+/// connection sends again unless the holder took them.
+pub(super) struct Sending {
+    /// `None` while the server attaches again, and once it let go.
+    writer: Option<Writer>,
+    unconfirmed: VecDeque<Sent>,
+    unconfirmed_bytes: usize,
+    /// Set as the server lets go, after which nothing is sent.
+    closed: bool,
+}
+
+/// An input sent to a holder.
+struct Sent {
+    source: Arc<InputSource>,
+    seq: u64,
+    bytes: Bytes,
+}
+
+impl Sending {
+    pub(super) fn attached(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub(super) fn resize(&mut self, size: Size) -> Result<(), HolderError> {
+        match &mut self.writer {
+            Some(writer) => writer.resize(size).inspect_err(|_| self.lose()),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an input of `len` bytes may be sent now.
+    fn has_room(&self, len: usize) -> bool {
+        self.unconfirmed.is_empty() || self.unconfirmed_bytes + len <= MAX_UNCONFIRMED_INPUT
+    }
+
+    /// Sends `sent` while attached. A write that failed may have sent part
+    /// of a frame, so the connection ends, and the reader attaches again.
+    fn send(&mut self, sent: &Sent, terminal: TerminalId) {
+        let Some(writer) = &mut self.writer else {
+            return;
+        };
+        if let Err(error) = writer.input(sent.source.client(), sent.seq, &sent.bytes) {
+            tracing::debug!(terminal = terminal.0, seq = sent.seq, %error, "an input did not reach a terminal holder; it is sent again once attached again");
+            self.lose();
+        }
+    }
+
+    fn lose(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.detach();
+        }
+    }
+
+    /// Goes on over a new connection to the holder, which says what it
+    /// took and wrote in `marks`: answers each input it wrote, and sends
+    /// again each it never took.
+    fn resume(&mut self, marks: &[InputMark], terminal: TerminalId) {
+        let mark = |sent: &Sent| {
+            marks
+                .iter()
+                .find(|mark| mark.source == sent.source.client())
+        };
+        for sent in mem::take(&mut self.unconfirmed) {
+            let mark = mark(&sent);
+            if mark.is_some_and(|mark| mark.written >= sent.seq) {
+                self.unconfirmed_bytes -= sent.bytes.len();
+                sent.source.wrote(sent.seq);
+                continue;
+            }
+            if !mark.is_some_and(|mark| mark.accepted >= sent.seq) {
+                self.send(&sent, terminal);
+            }
+            self.unconfirmed.push_back(sent);
+        }
+    }
+
+    /// Answers input `seq` of `source`, which the holder wrote, and says
+    /// whether this server sent it.
+    fn written(&mut self, source: &str, seq: u64) -> bool {
+        let Some(index) = self
+            .unconfirmed
+            .iter()
+            .position(|sent| sent.seq == seq && sent.source.client() == source)
+        else {
+            return false;
+        };
+        for sent in self.unconfirmed.drain(..=index) {
+            self.unconfirmed_bytes -= sent.bytes.len();
+            if sent.seq == seq && sent.source.client() == source {
+                sent.source.wrote(seq);
+            }
+        }
+        true
+    }
+}
+
 /// This server's connection to a holder.
 struct HeldLink {
     id: TerminalId,
     socket: PathBuf,
     instance: Arc<str>,
-    /// `None` while the server attaches again, and once it let go.
-    writer: Mutex<Option<Writer>>,
-    /// The same connection, to end it while a write holds the writer.
+    sending: Mutex<Sending>,
+    /// Told as unconfirmed input is answered, and as the server lets go.
+    room: Condvar,
+    /// The pages that typed into the terminal, for inputs a server before
+    /// sent that the holder answers now.
+    sources: Arc<InputSources>,
+    /// The same connection, to end it while a write holds the sender.
     shutdown: Mutex<Option<Writer>>,
     /// Set as the server lets go, after which it never attaches again.
     ending: Mutex<bool>,
@@ -654,7 +773,49 @@ impl HeldLink {
             }
         }
         self.ending_changed.notify_all();
-        drop(lock(&self.writer).take());
+        {
+            let mut sending = lock(&self.sending);
+            sending.closed = true;
+            sending.writer = None;
+            sending.unconfirmed.clear();
+            sending.unconfirmed_bytes = 0;
+        }
+        self.room.notify_all();
+    }
+
+    /// Sends `input` once fewer inputs wait for the holder to write them
+    /// than [`MAX_UNCONFIRMED_INPUT`], and keeps it until the holder says
+    /// it wrote it. Says whether the server still holds the terminal.
+    fn send(&self, input: Input) -> bool {
+        let mut sending = lock(&self.sending);
+        while !sending.closed && !sending.has_room(input.bytes.len()) {
+            sending = self
+                .room
+                .wait(sending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if sending.closed {
+            return false;
+        }
+        let sent = Sent {
+            source: input.source,
+            seq: input.seq,
+            bytes: input.bytes,
+        };
+        sending.send(&sent, self.id);
+        sending.unconfirmed_bytes += sent.bytes.len();
+        sending.unconfirmed.push_back(sent);
+        true
+    }
+
+    /// Answers input `seq` of `source` the holder wrote: one this server
+    /// sent, or one a server before it sent.
+    fn written(&self, source: &str, seq: u64) {
+        if lock(&self.sending).written(source, seq) {
+            self.room.notify_all();
+        } else if let Some(page) = self.sources.get(source) {
+            page.wrote(seq);
+        }
     }
 
     /// Waits `delay`, or less once the server lets go, and says whether it
@@ -669,10 +830,12 @@ impl HeldLink {
     }
 
     /// Attaches again from `cursor` once the connection ended while the
-    /// holder may still run, backing off between tries. `None` once the
-    /// holder is gone, the tries ran out, or the server lets go.
-    fn reattach(&self, cursor: u64) -> Option<Reader> {
-        drop(lock(&self.writer).take());
+    /// holder may still run, backing off between tries, then sends the
+    /// input the holder never took and the terminal's `size`, which may
+    /// have changed meanwhile. `None` once the holder is gone, the tries
+    /// ran out, or the server lets go.
+    fn reattach(&self, cursor: u64, size: Size) -> Option<Reader> {
+        lock(&self.sending).lose();
         for (attempt, delay) in reattach_delays().enumerate() {
             if self.let_go_within(delay) {
                 return None;
@@ -685,7 +848,15 @@ impl HeldLink {
                         return None;
                     }
                     *lock(&self.shutdown) = writer.try_clone().ok();
-                    *lock(&self.writer) = Some(writer);
+                    {
+                        let mut sending = lock(&self.sending);
+                        sending.writer = Some(writer);
+                        sending.resume(&info.inputs, self.id);
+                        if let Err(error) = sending.resize(size) {
+                            tracing::debug!(terminal = self.id.0, %error, "a held terminal's size was not sent again");
+                        }
+                    }
+                    self.room.notify_all();
                     drop(ending);
                     tracing::info!(
                         terminal = self.id.0,
@@ -746,6 +917,7 @@ fn read_held(
                 }
                 shared.push_at(offset, &bytes);
             }
+            Ok(Some(Event::Written { source, seq })) => link.written(&source, seq),
             Ok(Some(Event::Exited(code))) => break Ended::Exited(code),
             Ok(Some(Event::Replaced { instance })) => break Ended::Replaced(instance),
             hung_up => {
@@ -755,7 +927,8 @@ fn read_held(
                 if *lock(&link.ending) {
                     break Ended::LetGo;
                 }
-                match link.reattach(shared.end_offset()) {
+                let size = holder_size(shared.screen().size);
+                match link.reattach(shared.end_offset(), size) {
                     Some(attached) => reader = attached,
                     None if *lock(&link.ending) => break Ended::LetGo,
                     None => break Ended::Lost,
@@ -767,25 +940,14 @@ fn read_held(
     shared.finish();
 }
 
-/// The holder's side of a terminal's input. Input the holder cannot take,
-/// as while the server attaches again, is dropped, so the thread that
-/// writes it never stops before the terminal closes.
-struct HeldInput(Arc<HeldLink>);
-
-impl Write for HeldInput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = match lock(&self.0.writer).as_mut() {
-            Some(writer) => writer.input(bytes).map_err(|error| error.to_string()),
-            None => Err(String::from("not attached")),
-        };
-        if let Err(error) = written {
-            tracing::debug!(terminal = self.0.id.0, %error, "dropped input for a held terminal");
+/// Sends each input to the holder until the server lets go. The page hears
+/// of an input once the holder wrote it, and one sent while the server
+/// attaches again is sent once attached.
+fn write_held(link: &HeldLink, mut inputs: mpsc::Receiver<Input>) {
+    while let Some(input) = inputs.blocking_recv() {
+        if !link.send(input) {
+            return;
         }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -799,18 +961,23 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, SystemTime};
 
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
     use caudra_terminal_holder::{
-        Error as HolderError, Manager, Scope, Spec, log_path, socket_path,
+        Error as HolderError, InputMark, Manager, Scope, Spec, log_path, socket_path,
     };
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio_tungstenite::tungstenite::Bytes;
 
     use super::{
-        Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, read_last_id,
-        reattach_delays, write_last_id,
+        Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, Sending, Sent,
+        read_last_id, reattach_delays, write_last_id,
     };
     use crate::node::NodeChanges;
-    use crate::terminal::Shared;
+    use crate::terminal::acks::InputSources;
+    use crate::terminal::{Shared, TerminalId};
 
     const PERMISSION_BITS: u32 = 0o777;
     const KEPT_FROM: u64 = 1_000;
@@ -822,6 +989,9 @@ mod tests {
     const HOLDER_REFUSES: &str = "#!/bin/sh\necho 'error: refused'\n";
     /// Past the week a holder's log stays after it ended abnormally.
     const LONG_AGO: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+    const PAGE: &str = "page";
+    const TYPED: &[u8] = b"ls\n";
+    const TERMINAL: TerminalId = TerminalId(1);
     const ENDED_ALONE: u64 = 5;
     const ENDED_UNADOPTED: u64 = 6;
     static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -850,6 +1020,61 @@ mod tests {
             rows: 24,
             argv: Vec::new(),
         }
+    }
+
+    /// Inputs 1 to 3 of one page sent to a holder that is not attached.
+    fn sent_three(sources: &InputSources) -> Sending {
+        let source = sources.source(PAGE);
+        let unconfirmed: VecDeque<Sent> = (1..=3)
+            .map(|seq| Sent {
+                source: Arc::clone(&source),
+                seq,
+                bytes: Bytes::from_static(TYPED),
+            })
+            .collect();
+        Sending {
+            writer: None,
+            unconfirmed_bytes: unconfirmed.len() * TYPED.len(),
+            unconfirmed,
+            closed: false,
+        }
+    }
+
+    fn unconfirmed(sending: &Sending) -> Vec<u64> {
+        sending.unconfirmed.iter().map(|sent| sent.seq).collect()
+    }
+
+    #[test]
+    fn a_new_connection_answers_inputs_the_holder_wrote_and_keeps_the_rest() {
+        let sources = InputSources::default();
+        let mut sending = sent_three(&sources);
+
+        sending.resume(
+            &[InputMark {
+                source: PAGE.into(),
+                accepted: 2,
+                written: 1,
+            }],
+            TERMINAL,
+        );
+
+        assert_eq!(unconfirmed(&sending), [2, 3]);
+        assert_eq!(sending.unconfirmed_bytes, 2 * TYPED.len());
+        assert_eq!(sources.source(PAGE).written(), 1);
+    }
+
+    #[test]
+    fn an_input_written_answers_it_and_frees_its_room() {
+        let sources = InputSources::default();
+        let mut sending = sent_three(&sources);
+
+        let ours = sending.written(PAGE, 2);
+        let other = sending.written("another page", 3);
+
+        assert!(ours && !other);
+        assert_eq!(unconfirmed(&sending), [3]);
+        assert_eq!(sending.unconfirmed_bytes, TYPED.len());
+        assert_eq!(sources.source(PAGE).written(), 2);
     }
 
     #[test]

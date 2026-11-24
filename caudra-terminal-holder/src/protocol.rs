@@ -7,6 +7,7 @@
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
+use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -30,9 +31,19 @@ const EXITED: u8 = 6;
 const CLOSE: u8 = 7;
 const REFUSED: u8 = 8;
 const REPLACED: u8 = 9;
+const WRITTEN: u8 = 10;
 
 const ABSENT: u8 = 0;
 const PRESENT: u8 = 1;
+
+/// The newest input of one source a holder took, and the newest it wrote to
+/// the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputMark {
+    pub source: String,
+    pub accepted: u64,
+    pub written: u64,
+}
 
 /// What a holder says about its terminal when a client attaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +64,8 @@ pub struct Info {
     /// The shell's exit code, once it exited and its output ended.
     pub exit: Option<i32>,
     pub started_unix_ms: u64,
+    /// The input of each source the holder heard from lately.
+    pub inputs: Vec<InputMark>,
 }
 
 /// A terminal size in cells and pixels.
@@ -76,8 +89,16 @@ pub enum Frame {
     Info(Info),
     /// Holder: terminal output starting at `offset`.
     Output { offset: u64, bytes: Vec<u8> },
-    /// Client: bytes for the terminal.
-    Input(Vec<u8>),
+    /// Client: input number `seq` of `source` for the terminal. One the
+    /// holder took before is not written again.
+    Input {
+        source: String,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    /// Holder: it wrote input `seq` of `source` to the terminal, or found
+    /// it written already. Each `Input` gets one, in the order sent.
+    Written { source: String, seq: u64 },
     /// Client: a new terminal size.
     Resize(Size),
     /// Holder: the shell exited with this code and its output ended.
@@ -108,22 +129,38 @@ impl Frame {
                 .text(instance)
                 .u64(*cursor)
                 .finish(),
-            Self::Info(info) => Encoder::start(out, INFO)
-                .u32(info.version)
-                .u64(info.id)
-                .bytes(info.cwd.as_os_str().as_bytes())
-                .optional_text(info.command.as_deref())
-                .text(&info.token)
-                .u16(info.cols)
-                .u16(info.rows)
-                .u32(info.pid)
-                .u64(info.start)
-                .u64(info.end)
-                .optional_i32(info.exit)
-                .u64(info.started_unix_ms)
-                .finish(),
+            Self::Info(info) => {
+                let mut encoder = Encoder::start(out, INFO)
+                    .u32(info.version)
+                    .u64(info.id)
+                    .bytes(info.cwd.as_os_str().as_bytes())
+                    .optional_text(info.command.as_deref())
+                    .text(&info.token)
+                    .u16(info.cols)
+                    .u16(info.rows)
+                    .u32(info.pid)
+                    .u64(info.start)
+                    .u64(info.end)
+                    .optional_i32(info.exit)
+                    .u64(info.started_unix_ms)
+                    .u32(info.inputs.len() as u32);
+                for mark in &info.inputs {
+                    encoder = encoder
+                        .text(&mark.source)
+                        .u64(mark.accepted)
+                        .u64(mark.written);
+                }
+                encoder.finish();
+            }
             Self::Output { offset, bytes } => encode_output(out, *offset, bytes),
-            Self::Input(bytes) => Encoder::start(out, INPUT).raw(bytes).finish(),
+            Self::Input { source, seq, bytes } => Encoder::start(out, INPUT)
+                .text(source)
+                .u64(*seq)
+                .raw(bytes)
+                .finish(),
+            Self::Written { source, seq } => {
+                Encoder::start(out, WRITTEN).text(source).u64(*seq).finish()
+            }
             Self::Resize(size) => Encoder::start(out, RESIZE)
                 .u16(size.cols)
                 .u16(size.rows)
@@ -169,12 +206,29 @@ impl Frame {
                 end: decoder.u64()?,
                 exit: decoder.optional_i32()?,
                 started_unix_ms: decoder.u64()?,
+                inputs: (0..decoder.u32()?)
+                    .map(|_| {
+                        Ok(InputMark {
+                            source: decoder.text()?,
+                            accepted: decoder.u64()?,
+                            written: decoder.u64()?,
+                        })
+                    })
+                    .collect::<Result<_, ProtocolError>>()?,
             }),
             OUTPUT => Self::Output {
                 offset: decoder.u64()?,
                 bytes: decoder.rest().to_vec(),
             },
-            INPUT => Self::Input(decoder.rest().to_vec()),
+            INPUT => Self::Input {
+                source: decoder.text()?,
+                seq: decoder.u64()?,
+                bytes: decoder.rest().to_vec(),
+            },
+            WRITTEN => Self::Written {
+                source: decoder.text()?,
+                seq: decoder.u64()?,
+            },
             RESIZE => Self::Resize(Size {
                 cols: decoder.u16()?,
                 rows: decoder.u16()?,
@@ -371,7 +425,7 @@ impl Decoder<'_> {
     }
 
     fn rest(&mut self) -> &[u8] {
-        std::mem::take(&mut self.0)
+        mem::take(&mut self.0)
     }
 
     pub(crate) fn finish(&self) -> Result<(), ProtocolError> {
@@ -390,8 +444,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        EXITED, Frame, HELLO, Info, MAX_FRAME_BYTES, ProtocolError, REPLACED, Size, VERSION,
-        encode_output, read_frame, split_frame,
+        EXITED, Frame, HELLO, Info, InputMark, MAX_FRAME_BYTES, ProtocolError, REPLACED, Size,
+        VERSION, encode_output, read_frame, split_frame,
     };
 
     const UNKNOWN_TAG: u8 = 42;
@@ -410,6 +464,11 @@ mod tests {
             end: 2_000_000,
             exit,
             started_unix_ms: 1_700_000_000_000,
+            inputs: vec![InputMark {
+                source: "page-1".into(),
+                accepted: 9,
+                written: 8,
+            }],
         }
     }
 
@@ -418,7 +477,8 @@ mod tests {
     #[test_case(Frame::Info(info(None, None)) ; "info_without_command_or_exit")]
     #[test_case(Frame::Output { offset: 5, bytes: b"\x1b[31mred\r\n".to_vec() } ; "output")]
     #[test_case(Frame::Output { offset: 0, bytes: Vec::new() } ; "empty_output")]
-    #[test_case(Frame::Input(b"ls\n".to_vec()) ; "input")]
+    #[test_case(Frame::Input { source: "page-1".into(), seq: 3, bytes: b"ls\n".to_vec() } ; "input")]
+    #[test_case(Frame::Written { source: "page-1".into(), seq: 3 } ; "written")]
     #[test_case(Frame::Resize(Size { cols: 100, rows: 30, pixel_width: 800, pixel_height: 600 }) ; "resize")]
     #[test_case(Frame::Exited(-1) ; "exited")]
     #[test_case(Frame::Close ; "close")]

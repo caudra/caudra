@@ -88,14 +88,19 @@ pub(super) struct Written {
 
 /// One page's inputs to a terminal, across its sockets.
 pub(super) struct InputSource {
+    /// The page's id, by which a holder keeps what it took of its inputs.
+    #[cfg(unix)]
+    client: String,
     /// The highest input handed to the shell's queue.
     queued: AtomicU64,
     written: watch::Sender<Written>,
 }
 
 impl InputSource {
-    fn new() -> Self {
+    fn new(#[cfg_attr(windows, expect(unused_variables))] client: &str) -> Self {
         Self {
+            #[cfg(unix)]
+            client: client.to_owned(),
             queued: AtomicU64::new(0),
             written: watch::Sender::new(Written {
                 seq: 0,
@@ -108,6 +113,17 @@ impl InputSource {
     /// of one the shell already has does not. It counts as queued from now.
     pub(super) fn admit(&self, seq: u64) -> bool {
         self.queued.fetch_max(seq, Ordering::SeqCst) < seq
+    }
+
+    #[cfg(unix)]
+    pub(super) fn client(&self) -> &str {
+        &self.client
+    }
+
+    /// The newest input the shell got.
+    #[cfg(all(unix, test))]
+    pub(super) fn written(&self) -> u64 {
+        self.written.borrow().seq
     }
 
     pub(super) fn wrote(&self, seq: u64) {
@@ -135,12 +151,34 @@ impl InputSources {
             Some(index) => known.remove(index).map(|(_, source)| source),
             None => None,
         }
-        .unwrap_or_else(|| Arc::new(InputSource::new()));
+        .unwrap_or_else(|| Arc::new(InputSource::new(client)));
         if known.len() == MAX_SOURCES {
             known.pop_front();
         }
         known.push_back((client.to_owned(), Arc::clone(&source)));
         source
+    }
+
+    /// The page named `client`, unless the terminal never heard from it or
+    /// forgot it.
+    #[cfg(unix)]
+    pub(super) fn get(&self, client: &str) -> Option<Arc<InputSource>> {
+        let known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        known
+            .iter()
+            .find(|(id, _)| id == client)
+            .map(|(_, source)| Arc::clone(source))
+    }
+
+    /// Takes what a holder says it took and wrote of `client`'s inputs, so
+    /// an input the page sends again after a restart is not written twice.
+    #[cfg(unix)]
+    pub(super) fn seed(&self, client: &str, accepted: u64, written: u64) {
+        let source = self.source(client);
+        source.queued.fetch_max(accepted, Ordering::SeqCst);
+        if written > source.written.borrow().seq {
+            source.wrote(written);
+        }
     }
 }
 
@@ -273,6 +311,19 @@ mod tests {
         assert_eq!(admitted, [true, true, false, false, true]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_page_a_holder_took_inputs_of_admits_only_later_ones() {
+        let sources = InputSources::default();
+        sources.seed(CLIENT, 3, 2);
+        let source = sources.source(CLIENT);
+
+        let admitted: Vec<bool> = [2, 3, 4].map(|seq| source.admit(seq)).into();
+
+        assert_eq!(admitted, [false, false, true]);
+        assert_eq!(source.written.borrow().seq, 2);
+    }
+
     #[test]
     fn a_page_keeps_its_inputs_until_more_pages_than_kept_typed_since() {
         let sources = InputSources::default();
@@ -322,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_link_acks_the_last_written_input_once_and_answers_pings() {
-        let source = InputSource::new();
+        let source = InputSource::new(CLIENT);
         let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
         let mut link = PageLink::new(&source, heard, Arc::new(Opens::new()).attach(CLIENT));
         source.wrote(1);

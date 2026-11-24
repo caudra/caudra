@@ -121,7 +121,7 @@ fn exited_by(reader: &mut Reader, deadline: Instant) -> Option<i32> {
         reader.set_timeout(Some(left)).ok()?;
         match reader.next_event().ok()?? {
             Event::Exited(code) => return Some(code),
-            Event::Output { .. } | Event::Replaced { .. } => {}
+            Event::Output { .. } | Event::Replaced { .. } | Event::Written { .. } => {}
         }
     }
 }
