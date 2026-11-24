@@ -1,0 +1,69 @@
+diff --git a/android/src/main/java/expo/modules/webview/DomWebView.kt b/android/src/main/java/expo/modules/webview/DomWebView.kt
+index 125ad1db8dc4e099b689ac45b651f142b07c728c..a339d296a5fab1fa454f4c3a07242079e38686ff 100644
+--- a/android/src/main/java/expo/modules/webview/DomWebView.kt
++++ b/android/src/main/java/expo/modules/webview/DomWebView.kt
+@@ -8,10 +8,13 @@ import android.content.Context
+ import android.graphics.Bitmap
+ import android.graphics.Color
+ import android.os.Build
++import android.text.InputType
+ import android.view.MotionEvent
+ import android.view.View
+ import android.view.View.OnTouchListener
+ import android.view.ViewGroup
++import android.view.inputmethod.EditorInfo
++import android.view.inputmethod.InputConnection
+ import android.webkit.RenderProcessGoneDetail
+ import android.webkit.WebView
+ import android.webkit.WebViewClient
+@@ -42,6 +45,10 @@ internal class DomWebView(context: Context, appContext: AppContext) : ExpoView(c
+     }
+   var nestedScrollEnabled = true
+ 
++  /** Gives a field that turns off both suggestions and autocorrect the keyboard a terminal gets, `TYPE_NULL`, as
++   * Termux does: keyboard apps then send keys and show no suggestions. */
++  var plainFieldsTakeKeys = false
++
+   var useExpoModulesBridge: Boolean = false
+     set(value) {
+       if (field == value) return
+@@ -192,7 +199,12 @@ internal class DomWebView(context: Context, appContext: AppContext) : ExpoView(c
+ 
+   @SuppressLint("SetJavaScriptEnabled")
+   private fun createWebView(): WebView {
+-    return WebView(context).apply {
++    return object : WebView(context) {
++      override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
++        super.onCreateInputConnection(outAttrs).also {
++          if (plainFieldsTakeKeys && isPlainText(outAttrs.inputType)) outAttrs.inputType = InputType.TYPE_NULL
++        }
++    }.apply {
+       setBackgroundColor(Color.TRANSPARENT)
+       settings.javaScriptEnabled = true
+       // API 30+ default disables file access; DOM bundles need it for sibling assets.
+@@ -270,5 +282,10 @@ internal class DomWebView(context: Context, appContext: AppContext) : ExpoView(c
+ 
+   companion object {
+     private val log = Logger(listOf(LogHandlers.createOSLogHandler("DomWebView")))
++
++    private fun isPlainText(inputType: Int): Boolean =
++      inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
++        inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0 &&
++        inputType and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT == 0
+   }
+ }
+diff --git a/android/src/main/java/expo/modules/webview/DomWebViewModule.kt b/android/src/main/java/expo/modules/webview/DomWebViewModule.kt
+index 790b2e05e333756a11a64712d64cc0ea8f872c38..c5325432a7ec934b526a7a704eff817716e9bff7 100644
+--- a/android/src/main/java/expo/modules/webview/DomWebViewModule.kt
++++ b/android/src/main/java/expo/modules/webview/DomWebViewModule.kt
+@@ -65,6 +65,10 @@ class DomWebViewModule : Module() {
+         view.nestedScrollEnabled = enabled
+       }
+ 
++      Prop("plainFieldsTakeKeys") { view: DomWebView, enabled: Boolean ->
++        view.plainFieldsTakeKeys = enabled
++      }
++
+       AsyncFunction("scrollTo") { view: DomWebView, param: ScrollToParam ->
+         view.scrollTo(param)
+       }

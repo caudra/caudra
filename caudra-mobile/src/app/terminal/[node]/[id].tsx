@@ -40,7 +40,9 @@ const END = "End"
 const EXITED = "The shell exited."
 const ONLINE = "online"
 const FILL = { flex: 1 }
-const DOM_STYLE = { style: FILL }
+/** Android's keyboard apps send keys to xterm's field, which turns off suggestions and corrections, as they do in
+ * Termux: no suggestions or toolbar. The compose field keeps them. */
+const DOM_PROPS = { style: FILL, plainFieldsTakeKeys: true }
 const SCREEN_KIND = "terminal"
 const LINK_FAILED = "Could not open the link."
 const RELEASE_VARIANT = "prod"
@@ -218,7 +220,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
             if (typeof target === "string") nativeNotifier.message(target)
             else router.push(fileHref(targetPlace(projects, node, target)))
           }}
-          dom={DOM_STYLE}
+          dom={DOM_PROPS}
         />
       </KeyboardAvoidingView>
       {status?.progress && !exited && <TerminalProgressBar progress={status.progress} />}
