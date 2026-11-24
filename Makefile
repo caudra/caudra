@@ -84,7 +84,7 @@ help:
 		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code (MOBILE_GOOGLE_PUSH=0 leaves out Google push)' \
 		'  make mobile-transport  Build the QUIC socket library for MOBILE_ABIS, its Kotlin bindings, and its notices' \
 		'  make mobile-ios-transport  Build the QUIC socket library as an XCFramework with its Swift bindings (macOS)' \
-		'  make mobile-android-test  Run the Android push, intents and quic modules'"'"' JVM unit tests' \
+		'  make mobile-android-test  Run the Android push, intents, quic and terminal-keys modules'"'"' JVM unit tests' \
 		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
 		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
 		'  make mobile-android-arm64  Build and check the release-like dev APK for an arm64 phone' \
@@ -332,7 +332,7 @@ mobile-android: mobile-transport
 
 mobile-android-test: mobile-transport-kotlin
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug CAUDRA_GOOGLE_PUSH=$(MOBILE_GOOGLE_PUSH) $(BUN) x expo prebuild --platform android --no-install
-	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest :quic:testDebugUnitTest
+	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest :quic:testDebugUnitTest :terminal-keys:testDebugUnitTest
 
 mobile-android-dev: mobile-transport
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev CAUDRA_GOOGLE_PUSH=$(MOBILE_GOOGLE_PUSH) $(BUN) x expo prebuild --platform android --no-install

@@ -1,0 +1,24 @@
+appId: ${APP_ID}
+---
+# The relaunched app reopens the shell it showed, still running, over the sessions list. End closes it and goes back to
+# that list, and the chat opens from there for the flows after.
+- extendedWaitUntil:
+    visible:
+      id: terminal
+    timeout: 60000
+- extendedWaitUntil:
+    visible: "reopened"
+    timeout: 30000
+- assertNotVisible: "The shell exited."
+- tapOn:
+    id: terminal-end
+- extendedWaitUntil:
+    visible:
+      id: session-${SESSION_ID}
+    timeout: 30000
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000

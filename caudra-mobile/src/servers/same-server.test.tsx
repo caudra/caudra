@@ -69,6 +69,7 @@ jest.mock("~/push/provider", () => {
     PushProvider: ({ children }: { children: unknown }) => children,
   }
 })
+jest.mock("~/navigation/remember-screen", () => ({ LastScreenOpener: () => null }))
 jest.mock("~/servers/connection", () => ({ createConnection: (server: ServerRecord, deps: ConnectionDeps) => mockConnection(server, deps) }))
 
 /** A connection to the one hub in these tests, as the device its storage signs in as. */

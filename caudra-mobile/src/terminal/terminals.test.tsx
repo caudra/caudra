@@ -5,9 +5,10 @@ import { router } from "expo-router"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { StoreContext, type AppState } from "@/store"
+import { NO_STATUS, StoreContext, terminalKey, type AppState } from "@/store"
 import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
 import type { TerminalInfo } from "@/terminal/api"
+import { progressLabel } from "@/terminal/signals"
 import TerminalsScreen from "~/app/terminals"
 import { terminalHref } from "~/navigation/routes"
 import { quietStore } from "~/test/quiet-store"
@@ -59,6 +60,15 @@ test("shows status and command on the selected machine and opens an existing ter
   await fireEvent.press(screen.getByTestId(`terminal-${RUNNING.id}`))
   expect(router.push).toHaveBeenCalledWith(terminalHref(NODE, RUNNING.id))
   expect(open).not.toHaveBeenCalled()
+})
+
+test("a running terminal's row shows the progress its program last reported, and an exited one's none", async () => {
+  const progress = { state: 1, percent: 30 } as const
+  await setup({
+    terminals: [RUNNING, EXITED],
+    terminalStatus: { [terminalKey(RUNNING.id, SELF_NODE)]: { ...NO_STATUS, progress }, [terminalKey(EXITED.id, SELF_NODE)]: { ...NO_STATUS, progress } },
+  })
+  expect(screen.getByTestId("terminal-progress-pill")).toHaveTextContent(progressLabel(progress))
 })
 
 test("End asks before closing a running terminal but closes an exited one directly", async () => {

@@ -11,9 +11,11 @@ const FLING_STOP_PX_PER_MS = 0.02
 export const FLING_DECAY_MS = 325
 /** The finger's last moves within this time give its speed as it lifts. */
 const VELOCITY_WINDOW_MS = 100
+/** How long a finger rests within the slop before it selects the word under it. */
+export const LONG_PRESS_MS = 450
 export const REDUCED_MOTION = "(prefers-reduced-motion: reduce)"
 const WHEEL_REPORTS: ReadonlySet<IModes["mouseTrackingMode"]> = new Set(["vt200", "drag", "any"])
-const SCREEN = ".xterm-screen"
+export const SCREEN = ".xterm-screen"
 
 export interface Point {
   x: number
@@ -27,10 +29,12 @@ interface Sample {
 
 export type Gesture =
   | { kind: "idle" }
-  | { kind: "pending"; start: Point; samples: Sample[] }
+  | { kind: "pending"; start: Point; since: number; samples: Sample[] }
   | { kind: "scrolling"; at: Point; carried: number; samples: Sample[] }
   | { kind: "flinging"; at: Point; carried: number; velocity: number; last: number }
   | { kind: "pinching"; distance: number; base: number; size: number }
+  /** A long press selected a word, and the finger's drag extends the selection. */
+  | { kind: "selecting" }
   /** Fingers stay down after a pinch or a sideways drag, and do nothing until all lift. */
   | { kind: "spent" }
 
@@ -39,6 +43,8 @@ export type TouchInput =
   | { kind: "move"; touches: Point[]; now: number; cellHeight: number }
   | { kind: "up"; touches: Point[]; now: number; fling: boolean }
   | { kind: "frame"; now: number; cellHeight: number }
+  /** `LONG_PRESS_MS` passed since the last finger went down, where long presses select. */
+  | { kind: "hold"; now: number }
 
 export interface Effect {
   /** Lines to scroll, toward newer output when positive, at the finger. */
@@ -48,12 +54,18 @@ export interface Effect {
   resize: number | null
   /** The font size a pinch ended on. */
   resized: number | null
-  /** The touch is a drag or a pinch, so the browser must not act on it. */
+  /** The touch is a drag, a pinch or a selection, so the browser must not act on it. */
   claimed: boolean
+  /** Selects the word at this point. */
+  select: Point | null
+  /** Extends the selection to the cell at this point. */
+  extend: Point | null
+  /** A finger tapped and lifted. */
+  tapped: boolean
 }
 
 export const IDLE: Gesture = { kind: "idle" }
-const NOTHING: Effect = { lines: 0, at: null, resize: null, resized: null, claimed: false }
+const NOTHING: Effect = { lines: 0, at: null, resize: null, resized: null, claimed: false, select: null, extend: null, tapped: false }
 
 /** Whether a touch drag scrolls the scrollback, rather than turning the wheel for the program on
  * the alternate screen or the one that takes wheel reports. */
@@ -93,7 +105,7 @@ function down(gesture: Gesture, touches: Point[], now: number, fontSize: number)
   }
   if (gesture.kind === "idle" || gesture.kind === "flinging") {
     const start = touches[0]!
-    return [{ kind: "pending", start, samples: [{ y: start.y, at: now }] }, NOTHING]
+    return [{ kind: "pending", start, since: now, samples: [{ y: start.y, at: now }] }, NOTHING]
   }
   return [gesture, NOTHING]
 }
@@ -120,6 +132,8 @@ function move(gesture: Gesture, touches: Point[], now: number, cellHeight: numbe
       const resize = size === gesture.size ? null : size
       return [{ ...gesture, size }, { ...NOTHING, resize, claimed: true }]
     }
+    case "selecting":
+      return [gesture, { ...NOTHING, extend: at, claimed: true }]
     case "spent":
       return [gesture, { ...NOTHING, claimed: true }]
     default:
@@ -133,6 +147,8 @@ function up(gesture: Gesture, touches: Point[], now: number, fling: boolean): [G
     return [touches.length === 0 ? IDLE : { kind: "spent" }, { ...NOTHING, resized }]
   }
   if (touches.length > 0) return [gesture, NOTHING]
+  if (gesture.kind === "pending") return [IDLE, { ...NOTHING, tapped: true }]
+  if (gesture.kind === "selecting") return [IDLE, { ...NOTHING, claimed: true }]
   if (gesture.kind === "scrolling") {
     const velocity = liftSpeed(gesture.samples, now)
     if (fling && Math.abs(velocity) >= FLING_MIN_PX_PER_MS) {
@@ -140,6 +156,11 @@ function up(gesture: Gesture, touches: Point[], now: number, fling: boolean): [G
     }
   }
   return [IDLE, NOTHING]
+}
+
+function hold(gesture: Gesture, now: number): [Gesture, Effect] {
+  if (gesture.kind !== "pending" || now - gesture.since < LONG_PRESS_MS) return [gesture, NOTHING]
+  return [{ kind: "selecting" }, { ...NOTHING, select: gesture.start }]
 }
 
 function frame(gesture: Gesture, now: number, cellHeight: number): [Gesture, Effect] {
@@ -162,6 +183,8 @@ export function step(gesture: Gesture, event: TouchInput): [Gesture, Effect] {
       return up(gesture, event.touches, event.now, event.fling)
     case "frame":
       return frame(gesture, event.now, event.cellHeight)
+    case "hold":
+      return hold(gesture, event.now)
   }
 }
 
@@ -173,6 +196,16 @@ export interface TouchTarget {
   resize(fontSize: number): void
   /** Keeps the font size a pinch ended on. */
   resized(fontSize: number): void
+  /** Where given, a long press selects text, even for a program that takes the mouse. */
+  selection?: TouchSelection
+}
+
+export interface TouchSelection {
+  /** Selects the word at `at`. */
+  start(at: Point): void
+  /** Extends the selection to the cell at `at`. */
+  extend(at: Point): void
+  clear(): void
 }
 
 function points(list: TouchList): Point[] {
@@ -180,44 +213,67 @@ function points(list: TouchList): Point[] {
 }
 
 /** Turns a finger's drag on `element` into scrolling, with a fling as it lifts unless the reader
- * asked for less motion, and a pinch into a font size. */
+ * asked for less motion, a pinch into a font size, and, for a target that selects, a long press
+ * into a selection and a tap into none. */
 export function attachTouch(element: HTMLElement, target: TouchTarget): { dispose: () => void } {
   let gesture = IDLE
   let pending = 0
+  let holding = 0
+  const { selection } = target
   const apply = (event: TouchInput): boolean => {
     const [next, effect] = step(gesture, event)
     gesture = next
     if (effect.lines !== 0 && effect.at !== null) target.scroll(effect.lines, effect.at)
     if (effect.resize !== null) target.resize(effect.resize)
     if (effect.resized !== null) target.resized(effect.resized)
+    if (effect.select !== null) selection?.start(effect.select)
+    if (effect.extend !== null) selection?.extend(effect.extend)
+    if (effect.tapped) selection?.clear()
     if (gesture.kind === "flinging" && pending === 0) pending = requestAnimationFrame(tick)
+    if (gesture.kind !== "pending") window.clearTimeout(holding)
     return effect.claimed
   }
   const tick = (now: number) => {
     pending = 0
     apply({ kind: "frame", now, cellHeight: target.cellHeight() })
   }
-  const started = (event: TouchEvent) =>
-    void apply({ kind: "down", touches: points(event.touches), now: performance.now(), fontSize: target.fontSize() })
+  const started = (event: TouchEvent) => {
+    apply({ kind: "down", touches: points(event.touches), now: performance.now(), fontSize: target.fontSize() })
+    if (selection && gesture.kind === "pending") {
+      window.clearTimeout(holding)
+      holding = window.setTimeout(() => apply({ kind: "hold", now: performance.now() }), LONG_PRESS_MS)
+    }
+  }
   const moved = (event: TouchEvent) => {
     if (apply({ kind: "move", touches: points(event.touches), now: performance.now(), cellHeight: target.cellHeight() })) {
       event.preventDefault()
     }
   }
-  const ended = (event: TouchEvent) =>
-    void apply({ kind: "up", touches: points(event.touches), now: performance.now(), fling: event.type === "touchend" && !matchMedia(REDUCED_MOTION).matches })
+  // A claimed lift ends a selection, which must click nothing.
+  const ended = (event: TouchEvent) => {
+    const claimed = apply({ kind: "up", touches: points(event.touches), now: performance.now(), fling: event.type === "touchend" && !matchMedia(REDUCED_MOTION).matches })
+    if (claimed && event.cancelable) event.preventDefault()
+  }
+  // The browser's own long press would focus xterm's field under the finger and offer its menu.
+  const menu = (event: Event) => {
+    event.preventDefault()
+    event.stopPropagation()
+  }
   const listening = { passive: false }
   element.addEventListener("touchstart", started, listening)
   element.addEventListener("touchmove", moved, listening)
   element.addEventListener("touchend", ended, listening)
   element.addEventListener("touchcancel", ended, listening)
+  if (selection) element.addEventListener("contextmenu", menu, true)
   return {
     dispose: () => {
       cancelAnimationFrame(pending)
+      window.clearTimeout(holding)
       element.removeEventListener("touchstart", started)
       element.removeEventListener("touchmove", moved)
       element.removeEventListener("touchend", ended)
       element.removeEventListener("touchcancel", ended)
+      element.removeEventListener("contextmenu", menu, true)
     },
   }
 }

@@ -79,7 +79,7 @@ import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
-import type { Progress } from "@/terminal/signals"
+import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
 import { FileTabTools } from "#web/workbench/file-tab-tools"
 import { dirty, SHORT_HASH } from "@/workbench/model"
@@ -90,8 +90,6 @@ export const EXITED = "Exited"
 export const NEEDS_ATTENTION = "Rang the bell"
 export const SYNC_MARK = "sync"
 export const SYNC_NOTE = "Shows the latest screen rather than every byte"
-const PROGRESS_FAILED = 2
-const PROGRESS_PAUSED = 4
 export const UNSAVED = "Unsaved changes"
 const NEW_TAB = "New tab"
 const ALL_PROJECTS = "All projects"
@@ -120,7 +118,7 @@ const VERTICAL_STEP: Record<string, (index: number, count: number) => number> = 
 
 /** A program's progress report, as its tab shows it. */
 function ProgressNote({ progress }: { progress: Progress }) {
-  const label = progress.percent === null ? "Working" : `${progress.percent}%`
+  const label = progressLabel(progress)
   return (
     <span
       className={cn(

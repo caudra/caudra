@@ -5,7 +5,6 @@ import { router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
-import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
 import { ARCHIVED_ROUTE, DEVICES_ROUTE, notificationCheckHref, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
@@ -28,14 +27,20 @@ import { ActionMenu } from "~/ui/action-menu"
 import { Button } from "~/ui/button"
 import { EmptyState } from "~/ui/empty-state"
 import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
+import type { ScreenKind } from "~/ui/screen-choices"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { chooseKeepAwake, useKeepAwakeChoice } from "~/ui/keep-awake"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
 import { SectionScroll } from "~/ui/section-scroll"
 import { Switch } from "~/ui/switch"
 import { applePush, push } from "../../modules/push"
+import { terminalKeys } from "../../modules/terminal-keys"
+import { chooseClipboardAccess, CLIPBOARD_CHOICES, clipboardAccess, type ClipboardChoice, type ClipboardUse } from "~/terminal/clipboard-access"
+import { chooseTerminalPreference, useTerminalPreference, type TerminalPreferences } from "~/terminal/preferences"
+import { ChoiceChips } from "~/ui/choice-chips"
 
 const TITLE = "Settings"
 const APP_NAME = "Caudra"
@@ -82,13 +87,35 @@ const USAGE = "Usage"
 const TERMINALS = "Terminals"
 const NOTIFICATION_POLICY = "Quiet hours and finished turns"
 const MORE_FOR = "More for"
-const FULL_SCREEN_TERMINALS = "Open terminals in full screen"
-const FULL_SCREEN_CHATS = "Open chats in full screen"
-const FULL_SCREEN_SETS = "Full screen and Exit full screen in a terminal or chat change these too."
-const FULL_SCREEN_DETAIL = Platform.select({
-  android: `${FULL_SCREEN_SETS} Swipe in from an edge of the screen to show the system bars for a moment.`,
-  default: FULL_SCREEN_SETS,
-})
+const TERMINAL = "Terminal"
+const CHATS = "Chats"
+/** What Settings calls each kind of screen, in its switches' labels and test IDs. */
+const SCREENS: Record<ScreenKind, string> = { terminal: "terminals", chat: "chats" }
+const SWIPE_FOR_BARS = Platform.select({ android: " Swipe in from an edge of the screen to show the system bars for a moment.", default: "" })
+const screenDetail = (where: string) =>
+  `The full screen and keep screen on buttons in a ${where} change these too. The screen stays on only while the ${where} is open and the app is in the foreground.${SWIPE_FOR_BARS}`
+const VOLUME_KEYS = "Volume keys as Ctrl and Fn"
+const VOLUME_KEYS_DETAIL = "Volume down holds Ctrl and volume up holds Fn for the next key. With Fn, W, A, S and D are the arrows, P and N page up and down, T is Tab, E is Escape, and the digits are F1 to F10. A hardware keyboard's own volume keys still change the volume."
+const BACK_ESCAPE = "Back sends Escape"
+const BACK_ESCAPE_DETAIL = "Back sends Escape instead of leaving the terminal or full screen. The back arrow and Exit full screen still do."
+const HAPTICS = "Haptic feedback"
+const HAPTICS_DETAIL = "The phone vibrates briefly for each extra key and for the terminal's bell, if Android's touch feedback is on."
+/** The terminal preferences this platform can keep. Only Android has the volume, Back and haptic hooks. */
+const KEY_PREFERENCES: { key: keyof TerminalPreferences; testID: string; label: string; detail: string }[] = terminalKeys
+  ? [
+      { key: "volumeKeys", testID: "terminal-volume-keys", label: VOLUME_KEYS, detail: VOLUME_KEYS_DETAIL },
+      { key: "backSendsEscape", testID: "terminal-back-escape", label: BACK_ESCAPE, detail: BACK_ESCAPE_DETAIL },
+      { key: "haptics", testID: "terminal-haptics", label: HAPTICS, detail: HAPTICS_DETAIL },
+    ]
+  : []
+const CLIPBOARD_USES: { use: ClipboardUse; label: string }[] = [
+  { use: "write", label: "Programs may copy to the clipboard" },
+  { use: "read", label: "Programs may read the clipboard" },
+]
+const CLIPBOARD_CHOICE_LABELS: Record<ClipboardChoice, string> = { ask: "Ask", always: "Always", never: "Never" }
+const CLIPBOARD_OPTIONS = CLIPBOARD_CHOICES.map((value) => ({ value, label: CLIPBOARD_CHOICE_LABELS[value] }))
+const clipboardDetail = (server: string) =>
+  `These apply to terminals on ${server}. Programs such as tmux and Neovim use OSC 52 to copy and paste. A program that reads the clipboard sees whatever you copied last, passwords included.`
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 const DEVICES_ID = "settings-devices"
@@ -233,20 +260,68 @@ function LiveProgressSettings() {
   )
 }
 
-function FullScreenSettings() {
-  const terminal = useFullScreenChoice("terminal")
-  const chat = useFullScreenChoice("chat")
+function ChoiceSwitch({ testID, label, value, onChange }: { testID: string; label: string; value: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <View className="flex-row items-center justify-between gap-4">
+      <Text className="flex-1 text-foreground">{label}</Text>
+      <Switch testID={testID} accessibilityLabel={label} value={value} onValueChange={onChange} />
+    </View>
+  )
+}
+
+/** How a kind of screen opens and whether it keeps the display on. */
+function ScreenSettings({ kind }: { kind: ScreenKind }) {
+  const full = useFullScreenChoice(kind)
+  const kept = useKeepAwakeChoice(kind)
+  const screens = SCREENS[kind]
   return (
     <View className="gap-3">
-      <View className="flex-row items-center justify-between gap-4">
-        <Text className="flex-1 text-foreground">{FULL_SCREEN_TERMINALS}</Text>
-        <Switch testID="full-screen-terminals" accessibilityLabel={FULL_SCREEN_TERMINALS} value={terminal} onValueChange={(full) => chooseFullScreen("terminal", full)} />
-      </View>
-      <View className="flex-row items-center justify-between gap-4">
-        <Text className="flex-1 text-foreground">{FULL_SCREEN_CHATS}</Text>
-        <Switch testID="full-screen-chats" accessibilityLabel={FULL_SCREEN_CHATS} value={chat} onValueChange={(full) => chooseFullScreen("chat", full)} />
-      </View>
-      <Text className="text-muted-foreground">{FULL_SCREEN_DETAIL}</Text>
+      <ChoiceSwitch testID={`full-screen-${screens}`} label={`Open ${screens} in full screen`} value={full} onChange={(value) => chooseFullScreen(kind, value)} />
+      <ChoiceSwitch testID={`keep-awake-${screens}`} label={`Keep the screen on in ${screens}`} value={kept} onChange={(value) => chooseKeepAwake(kind, value)} />
+      <Text className="text-muted-foreground">{screenDetail(kind)}</Text>
+    </View>
+  )
+}
+
+function TerminalPreferenceSwitch({ preference, testID, label, detail }: { preference: keyof TerminalPreferences; testID: string; label: string; detail: string }) {
+  const value = useTerminalPreference(preference)
+  return (
+    <View className="gap-3">
+      <ChoiceSwitch testID={testID} label={label} value={value} onChange={(chosen) => chooseTerminalPreference(preference, chosen)} />
+      <Text className="text-muted-foreground">{detail}</Text>
+    </View>
+  )
+}
+
+/** What the shown server's terminal programs may do with the clipboard, which the server's own storage keeps. */
+function TerminalClipboardSettings({ server }: { server: ServerRecord }) {
+  const { registry } = useServers()
+  const storage = registry.storageFor(server.id)
+  const [access, setAccess] = useState(() => clipboardAccess(storage))
+  // A terminal's Always allow changes it while Settings waits in the stack.
+  useFocusEffect(useCallback(() => setAccess(clipboardAccess(storage)), [storage]))
+  return (
+    <View className="gap-3">
+      {CLIPBOARD_USES.map(({ use, label }) => (
+        <View key={use} className="gap-2">
+          <Text className="text-foreground">{label}</Text>
+          <ChoiceChips testID={`terminal-clipboard-${use}`} label={label} options={CLIPBOARD_OPTIONS} chosen={access[use]} onChoose={(choice) => {
+            chooseClipboardAccess(storage, use, choice)
+            setAccess(clipboardAccess(storage))
+          }} />
+        </View>
+      ))}
+      <Text className="text-muted-foreground">{clipboardDetail(server.name)}</Text>
+    </View>
+  )
+}
+
+function TerminalSettings({ server }: { server: ServerRecord | undefined }) {
+  return (
+    <View className="gap-3">
+      <ScreenSettings kind="terminal" />
+      {KEY_PREFERENCES.map(({ key, ...preference }) => <TerminalPreferenceSwitch key={key} preference={key} {...preference} />)}
+      {server && <TerminalClipboardSettings key={server.id} server={server} />}
     </View>
   )
 }
@@ -321,7 +396,8 @@ export default function SettingsScreen() {
           </>}
         </> },
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
-        { key: "full-screen", title: FULL_SCREEN, icon: icons.fullScreen, body: <FullScreenSettings /> },
+        { key: "terminal", title: TERMINAL, icon: icons.terminal, body: <TerminalSettings server={servers.find((server) => server.id === activeId)} /> },
+        { key: "chats", title: CHATS, icon: icons.chats, body: <ScreenSettings kind="chat" /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
           {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}
           {servers.map((server) => <ServerSettings key={server.id} server={server} />)}

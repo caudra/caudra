@@ -137,3 +137,21 @@ test("a notification from a server other than the one shown switches to its serv
   expect(show).toHaveBeenCalledWith(SERVER)
   expect(show.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]!)
 })
+
+test("the tap that started the app is taken with the manager, which still opens its chat", async () => {
+  const registry = oneServer()
+  jest.mocked(router.navigate).mockClear()
+  native.pendingUnfollows.mockReturnValue([])
+  native.takeOpenedNotification.mockReturnValueOnce({ instance: SERVER, path: CHAT_PATH })
+  const manager = createPushManager(registry, () => undefined)
+  expect(manager.launched).toEqual({ instance: SERVER, path: CHAT_PATH })
+  mockNavigation = { key: "root" }
+
+  await render(
+    <PushProvider manager={manager} registry={registry} show={() => undefined}>
+      {null}
+    </PushProvider>
+  )
+
+  await waitFor(() => expect(router.navigate).toHaveBeenCalledWith(pushHref(pushTarget(CHAT_PATH))))
+})

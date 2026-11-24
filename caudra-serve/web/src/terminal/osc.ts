@@ -1,5 +1,5 @@
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm"
-import { fromBase64 } from "@/lib/base64"
+import { fromBase64, toBase64 } from "@/lib/base64"
 import type { Progress, ProgressState, PromptState } from "@/terminal/signals"
 
 /** OSC numbers the page acts on beside xterm's own titles and links. */
@@ -16,6 +16,13 @@ const RESET_FINAL = "c"
 const PROGRESS_PREFIX = "4;"
 const RXVT_NOTIFY = "notify"
 const CLIPBOARD_QUERY = "?"
+/** The selections `OSC 52` names: clipboard, primary, secondary, select, and cut buffers 0 to 7. */
+const CLIPBOARD_TARGETS = /^[cpqs0-7]*$/
+const OSC_START = "\x1b]"
+export const OSC_BEL = "\x07"
+export const OSC_ST = "\x1b\\"
+/** The final byte of ST, `ESC \`, which xterm parses as an escape of its own right after the OSC it ends. */
+const ST_FINAL = "\\"
 const FILE_SCHEME = "file:"
 export const MAX_TITLE_CHARS = 120
 export const MAX_NOTIFICATION_CHARS = 256
@@ -46,6 +53,9 @@ export interface TerminalNotification {
   body: string
 }
 
+/** How a program ended its OSC, which ends the answer to it too. */
+export type OscTerminator = typeof OSC_BEL | typeof OSC_ST
+
 /** What a terminal's programs tell the page beyond what xterm draws. */
 export interface TerminalSignals {
   title: (title: string) => void
@@ -54,6 +64,8 @@ export interface TerminalSignals {
   /** `null` clears it. */
   progress: (progress: Progress | null) => void
   clipboard: (text: string) => void
+  /** A program asked to read `targets` with `OSC 52 ; targets ; ?`, which goes unanswered without it. */
+  clipboardQuery?: (targets: string, terminator: Promise<OscTerminator>) => void
   cwd: (path: string) => void
   prompt: (state: PromptState | null) => void
 }
@@ -121,6 +133,21 @@ export function parseClipboard(data: string): string | null {
   } catch {
     return null
   }
+}
+
+/** The targets `OSC 52 ; targets ; ?` asks to read, or `null` when `data` is no such query. */
+export function parseClipboardQuery(data: string): string | null {
+  const split = data.indexOf(";")
+  if (split < 0 || data.slice(split + 1) !== CLIPBOARD_QUERY) return null
+  const targets = data.slice(0, split)
+  return CLIPBOARD_TARGETS.test(targets) ? targets : null
+}
+
+/** The answer that hands `text` to a program's query of `targets`, or `null` past [`MAX_CLIPBOARD_BYTES`]. */
+export function clipboardAnswer(targets: string, text: string, terminator: OscTerminator): string | null {
+  const bytes = new TextEncoder().encode(text)
+  if (bytes.length > MAX_CLIPBOARD_BYTES) return null
+  return `${OSC_START}${OSC_CLIPBOARD};${targets};${toBase64(bytes)}${terminator}`
 }
 
 /** The directory `OSC 7 ; file://host/path` reports, whatever the host. */
@@ -208,6 +235,16 @@ export class PromptMarks {
 /** Hands what `xterm`'s programs say through OSC and BEL to `signals`, and
  * keeps its prompt marks. OSC 8 links stay with xterm's link handler. */
 export function attachOsc(xterm: Terminal, signals: TerminalSignals, marks: PromptMarks): IDisposable {
+  // Set from a query's end until the parse that holds it is over, by when its ST would have arrived.
+  let awaitingTerminator: ((terminator: OscTerminator) => void) | null = null
+  const terminatorOfQuery = () =>
+    new Promise<OscTerminator>((resolve) => {
+      awaitingTerminator = resolve
+      queueMicrotask(() => {
+        if (awaitingTerminator === resolve) awaitingTerminator = null
+        resolve(OSC_BEL)
+      })
+    })
   const handlers = [
     xterm.onTitleChange((title) => signals.title(cleanText(title, MAX_TITLE_CHARS))),
     xterm.onBell(() => signals.bell()),
@@ -233,6 +270,11 @@ export function attachOsc(xterm: Terminal, signals: TerminalSignals, marks: Prom
       return true
     }),
     xterm.parser.registerOscHandler(OSC_CLIPBOARD, (data) => {
+      const targets = parseClipboardQuery(data)
+      if (targets !== null) {
+        signals.clipboardQuery?.(targets, terminatorOfQuery())
+        return true
+      }
       const text = parseClipboard(data)
       if (text !== null) signals.clipboard(text)
       return true
@@ -253,6 +295,11 @@ export function attachOsc(xterm: Terminal, signals: TerminalSignals, marks: Prom
       const shape = parsePointer(data)
       if (shape !== undefined) showPointer(xterm, shape)
       return true
+    }),
+    xterm.parser.registerEscHandler({ final: ST_FINAL }, () => {
+      awaitingTerminator?.(OSC_ST)
+      awaitingTerminator = null
+      return false
     }),
     xterm.parser.registerEscHandler({ final: RESET_FINAL }, () => {
       showPointer(xterm, null)

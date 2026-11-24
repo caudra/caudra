@@ -87,6 +87,7 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
   /** The last test probe that arrived while JavaScript ran. */
   const probes = createStore<{ instance: string; probe: string } | null>(() => null)
   let answer: ((id: string | null) => void) | null = null
+  const launched = notifications?.takeOpenedNotification() ?? null
   if (applePush) readAgain()
 
   function request(id: string): Send {
@@ -174,6 +175,8 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     device,
     asking,
     probes,
+    /** The tapped notification that started this process, which the provider opens and the last screen yields to. */
+    launched,
     /** Answers the channel question: the chosen id, or null for none. */
     answerChannel(id: string | null) {
       answer?.(id)
@@ -269,7 +272,7 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
   const navigation = useRootNavigationState()
-  const [opened, setOpened] = useState<OpenedNotification | null>(null)
+  const [opened, setOpened] = useState<OpenedNotification | null>(manager.launched)
   const [explain, setExplain] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const initialized = useRef(new Set<string>())
@@ -298,7 +301,8 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       else if (event.type === "unregistered") void item.unregistered()
       else item.failed(event.reason)
     })
-    setOpened(notifications.takeOpenedNotification())
+    const waiting = notifications.takeOpenedNotification()
+    if (waiting) setOpened(waiting)
     for (const id of push?.takeUnregistered() ?? []) {
       if (paired(id)) void manager.registration(id).unregistered()
     }

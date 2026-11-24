@@ -74,7 +74,61 @@ test("Alt holds for one key, alone or with Control, and tells the host", () => {
   session.press("Alt")
   session.press("PageUp")
   expect(input.mock.calls).toEqual([["\x1bb", false], ["b", false], ["\x1b\x03", false], ["\x1b\x1b", false], ["\x1b[5;3~", false]])
-  expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
+  expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true, false], [false, false]])
+})
+
+test("Fn holds for one key, follows the cursor key mode, and tells the host", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const fnHeld = mock()
+  const session = open({ input, fnHeld })
+  session.press("Fn")
+  session.xterm.input("w", true)
+  session.xterm.input("w", true)
+  await draw(session, "\x1b[?1h")
+  session.press("Fn")
+  session.press("Control")
+  session.xterm.input("s", true)
+  session.press("Fn")
+  session.press("Fn")
+  session.xterm.input("1", true)
+  expect(input.mock.calls).toEqual([["\x1b[A", false], ["w", false], ["\x1bOB", false], ["1", false]])
+  expect(fnHeld.mock.calls.slice(0, 2)).toEqual([[true, false], [false, false]])
+})
+
+test("a lock holds a latch, held or not, across keys until pressed or locked again, and a reset lets it go", () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const controlHeld = mock()
+  const session = open({ input, controlHeld })
+  session.lock("Control")
+  session.type("c")
+  session.press("ArrowLeft")
+  session.press("Alt")
+  session.type("d")
+  session.type("d")
+  session.press("Control")
+  session.type("c")
+  session.lock("Control")
+  session.lock("Control")
+  session.type("c")
+  session.press("Control")
+  session.lock("Control")
+  session.type("c")
+  session.type("c")
+  session.reset()
+  session.type("c")
+  expect(input.mock.calls).toEqual([
+    ["\x03", false], ["\x1b[1;5D", false], ["\x1b\x04", false], ["\x04", false], ["c", false], ["c", false], ["\x03", false], ["\x03", false], ["c", false],
+  ])
+  expect(controlHeld.mock.calls.slice(0, 2)).toEqual([[true, true], [false, false]])
+})
+
+test("typed text takes the latches as the keyboard's does", () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.press("Alt")
+  session.type("-")
+  session.type("/")
+  expect(input.mock.calls).toEqual([["\x1b-", false], ["/", false]])
 })
 
 test("the keyboard field asks for no suggestions or corrections", () => {
@@ -186,6 +240,60 @@ test("after a reset, the replay copies, rings and notifies nothing until its liv
   expect(bell).toHaveBeenCalledTimes(1)
   expect(notify).not.toHaveBeenCalled()
   expect(clipboard.mock.calls).toEqual([["new", "osc"]])
+})
+
+const CLIPBOARD = "copied"
+const QUERY_BEL = "\x1b]52;c;?\x07"
+const QUERY_ST = "\x1b]52;c;?\x1b\\"
+const ANSWER = `\x1b]52;c;${btoa(CLIPBOARD)}`
+
+/** Runs every pending promise job. */
+const settled = () => new Promise((done) => setTimeout(done))
+
+test.each([
+  ["BEL", [QUERY_BEL], `${ANSWER}\x07`],
+  ["ST", [QUERY_ST], `${ANSWER}\x1b\\`],
+  ["ST in a write of its own", [QUERY_ST.slice(0, -1), QUERY_ST.slice(-1)], `${ANSWER}\x1b\\`],
+])("a live clipboard query ended with %s is answered with the same end", async (_, writes, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const clipboardRead = mock(async (_targets: string) => CLIPBOARD)
+  const session = open({ input, clipboardRead })
+  await Promise.all(writes.map((output) => draw(session, output)))
+  await settled()
+  expect(clipboardRead.mock.calls).toEqual([["c"]])
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+test("a replayed clipboard query reads nothing, and one the host refuses is left unanswered", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const clipboardRead = mock(async (): Promise<string | null> => null)
+  const session = open({ input, clipboardRead })
+  session.reset()
+  await draw(session, QUERY_BEL)
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, QUERY_BEL)
+  await settled()
+  expect(clipboardRead).toHaveBeenCalledTimes(1)
+  expect(input).not.toHaveBeenCalled()
+})
+
+test("an answer read after a reset stays out of the new stream", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const read = Promise.withResolvers<string | null>()
+  const session = open({ input, clipboardRead: () => read.promise })
+  await draw(session, QUERY_BEL)
+  session.reset()
+  read.resolve(CLIPBOARD)
+  await settled()
+  expect(input).not.toHaveBeenCalled()
+})
+
+test("without a host that reads the clipboard, a query goes unanswered", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  await draw(session, QUERY_BEL)
+  await settled()
+  expect(input).not.toHaveBeenCalled()
 })
 
 const DEVICE_ATTRIBUTES = "\x1b[c"

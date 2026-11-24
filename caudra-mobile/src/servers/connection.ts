@@ -70,6 +70,8 @@ export interface MediaAccess {
 export interface ServerConnection {
   readonly id: string
   readonly store: AppStore
+  /** What the web keeps in `localStorage` for this server, which the app's screens keep their own state in too. */
+  readonly storage: TokenStorage
   readonly probeFailure: StoreApi<ConnectionFailure | null>
   /** How the last probe of each kind of address ended, for diagnostics. */
   readonly probes: StoreApi<ProbeOutcomes>
@@ -650,6 +652,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   return {
     id: server.id,
     store,
+    storage,
     probeFailure,
     probes,
     media,

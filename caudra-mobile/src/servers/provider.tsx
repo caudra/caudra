@@ -8,6 +8,8 @@ import { pairingFailureNote } from "~/servers/recovery"
 import { StoreContext } from "@/store"
 import { OUTBOX_UNSAVED } from "@/store/chat-runtime"
 import { DEVICE_TOKEN } from "@/store/shell"
+import { sharedAtLaunch } from "~/intents/launch-share"
+import { LastScreenOpener } from "~/navigation/remember-screen"
 import { SETTINGS_ROUTE } from "~/navigation/routes"
 import { pairedKind } from "~/servers/address"
 import { createConnection, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
@@ -59,6 +61,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
   const activeId = useStore(registry.state, (state) => state.activeId)
   const backgrounded = useRef(false)
   const [notifications] = useState(() => createPushManager(registry, (id) => connectionFor(id)?.request))
+  const [opensElsewhere] = useState(() => (notifications.launched === null ? sharedAtLaunch : Promise.resolve(true)))
 
   useEffect(() => sweepServerFiles(registry.state.getState().servers.map((server) => server.id)), [registry])
 
@@ -238,6 +241,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     <ServersContext.Provider value={{ registry, active, pairing, connectionFor, show, pair, signOut, merge, rename }}>
       <PushProvider manager={notifications} registry={registry} show={show} shown={active?.store}>
         <StoreContext.Provider value={active?.store ?? null}>{children}</StoreContext.Provider>
+        <LastScreenOpener registry={registry} show={show} opensElsewhere={opensElsewhere} />
       </PushProvider>
     </ServersContext.Provider>
   )

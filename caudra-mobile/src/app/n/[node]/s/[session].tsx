@@ -32,6 +32,7 @@ import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
 import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
+import { useLastScreen } from "~/navigation/remember-screen"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
@@ -39,12 +40,13 @@ import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
+import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
 
 const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
-const FULL_SCREEN_KIND = "chat"
+const SCREEN_KIND = "chat"
 
 function Conversation({
   session,
@@ -105,6 +107,7 @@ function loadFailure(state: AppState, sessionId: string): string | null {
 
 function SessionChat({ connection, node, sessionId, prompt }: { connection: ServerConnection; node: NodeId; sessionId: string; prompt: string }) {
   useLinkedPrompt(sessionId, prompt)
+  useLastScreen({ server: connection.id, kind: "chat", node, session: sessionId })
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))
@@ -115,7 +118,8 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
   const [finding, setFinding] = useState(false)
   const closeFind = useCallback(() => setFinding(false), [])
-  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
+  const fullScreen = useFullScreen(SCREEN_KIND)
+  const keepAwake = useKeepScreenOn(SCREEN_KIND)
 
   useFocusEffect(
     useCallback(() => {
@@ -155,7 +159,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
           </View>
         )
       )}
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
     </KeyboardAvoidingView>
   )
 }

@@ -1,12 +1,18 @@
 appId: ${APP_ID}
 ---
-# The upgraded app, still out of reach of the server, kept the pairing, the follow, and the waiting message.
+# The upgraded app, still out of reach of the server, kept the pairing, the follow, and the waiting message. A previous
+# build that keeps the last screen reopens the chat, and one that does not opens the sessions list.
 - extendedWaitUntil:
     visible:
-      id: session-${SESSION_ID}
+      id: (session-${SESSION_ID}|chat)
     timeout: 60000
-- tapOn:
-    id: session-${SESSION_ID}
+- runFlow:
+    when:
+      visible:
+        id: session-${SESSION_ID}
+    commands:
+      - tapOn:
+          id: session-${SESSION_ID}
 - extendedWaitUntil:
     visible:
       id: held-prompts

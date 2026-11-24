@@ -4,37 +4,44 @@ import { getStringAsync } from "expo-clipboard"
 import Constants from "expo-constants"
 import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
-import { KeyboardAvoidingView } from "react-native-keyboard-controller"
+import { KeyboardAvoidingView, KeyboardEvents } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { toBase64 } from "@/lib/base64"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { FULL_SCREEN } from "@/navigation/full-screen"
-import { projectsOf, terminalKey, useApp } from "@/store"
+import { projectsOf, terminalKey, useApp, type TokenStorage } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { TerminalLink } from "@/terminal/link"
 import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
+import { useLastScreen } from "~/navigation/remember-screen"
 import { fileHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
 import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
+import { keepTerminalDraft, terminalDraft } from "~/terminal/drafts"
 import { OutputBatches, type Schedule } from "~/terminal/output-batch"
+import { TerminalProgressBar } from "~/terminal/progress"
+import { SwitchTerminalButton, TerminalTitle } from "~/terminal/switcher"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
+import { useBackSendsEscape, useKeyTap, useVolumeLatches } from "~/terminal/use-terminal-keys"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
+import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
 
 const TITLE = "Terminal"
 const END = "End"
 const EXITED = "The shell exited."
+const ONLINE = "online"
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
-const FULL_SCREEN_KIND = "terminal"
+const SCREEN_KIND = "terminal"
 const LINK_FAILED = "Could not open the link."
 const RELEASE_VARIANT = "prod"
 /** Test builds let Maestro read the screen's rows. */
@@ -50,7 +57,7 @@ const nextFrame: Schedule = (run) => {
  * and only while the screen has focus and the app is in the foreground: each open socket takes one of
  * the relay's connections.
  */
-function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id: number }) {
+function TerminalScreen({ server, storage, node, id }: { server: string; storage: TokenStorage; node: NodeId; id: number }) {
   const screen = useRef<TerminalHandle>(null)
   const link = useRef<TerminalLink | null>(null)
   const [batches] = useState(() => new OutputBatches(nextFrame, (write, output, marks) => screen.current?.write(write, toBase64(output), marks)))
@@ -59,11 +66,13 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const focused = useIsFocused()
   const shown = foreground && focused
   const current = useCurrentCheck(shown)
-  const signals = useTerminalSignals(shown, `${server}/${terminalKey(id, node)}`)
+  const key = terminalKey(id, node)
+  const signals = useTerminalSignals(shown, `${server}/${key}`, storage)
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
-  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
+  const fullScreen = useFullScreen(SCREEN_KIND)
+  const keepAwake = useKeepScreenOn(SCREEN_KIND)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const closeTerminal = useApp((state) => state.closeTerminal)
@@ -73,7 +82,27 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const fontSize = useApp((state) => state.terminalFontSize)
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const info = useApp((state) => state.terminals.find((terminal) => terminal.id === id && nodeOf(terminal) === node))
-  const status = useApp((state) => state.terminalStatus[terminalKey(id, node)])
+  const status = useApp((state) => state.terminalStatus[key])
+  const refreshTerminals = useApp((state) => state.refreshTerminals)
+  const online = useApp((state) => state.connection === ONLINE)
+  const [listed, setListed] = useState(false)
+  const exited = info?.exited || (listed && info === undefined)
+  useLastScreen(exited ? null : { server, kind: "terminal", node, id })
+  useVolumeLatches(opened > 0 && shown, screen)
+  const backSendsEscape = useBackSendsEscape(shown, (data) => link.current?.input(data) !== undefined)
+  const tap = useKeyTap()
+
+  useEffect(() => {
+    if (!online) return
+    let current = true
+    refreshTerminals(node).then(
+      () => { if (current) setListed(true) },
+      (error: unknown) => console.debug("Caudra could not list the terminals", error)
+    )
+    return () => {
+      current = false
+    }
+  }, [online, node, refreshTerminals])
 
   useEffect(() => {
     if (opened === 0 || !shown) return
@@ -95,14 +124,35 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
     }
   }, [opened, shown, id, node, linkTerminal, batches])
 
+  useEffect(() => {
+    if (opened > 0) screen.current?.restoreDraft(terminalDraft(storage, key))
+  }, [opened, storage, key])
+
+  // Tells the screen of the system's keyboard only once it is ready, through its handle: a prop changed
+  // while the WebView starts reaches no view, and neither does a call once the screen unmounts.
+  useEffect(() => {
+    if (opened === 0) return
+    if (!shown) {
+      screen.current?.setKeyboard(false)
+      return
+    }
+    const tell = (keyboard: boolean) => () => screen.current?.setKeyboard(keyboard)
+    const listeners = [KeyboardEvents.addListener("keyboardWillShow", tell(true)), KeyboardEvents.addListener("keyboardWillHide", tell(false))]
+    return () => {
+      for (const listener of listeners) listener.remove()
+    }
+  }, [opened, shown])
+
   return (
     <View testID="terminal" className="flex-1 bg-background" style={[{ paddingBottom: insets.bottom }, fullScreenPadding(fullScreen.full, insets)]}>
       <Stack.Screen
         options={{
           title: status?.title ?? status?.cwd ?? (info ? terminalLabel(info) : TITLE),
+          headerTitle: ({ children, tintColor }) => <TerminalTitle title={children} tint={tintColor} node={node} id={id} current={current} />,
           headerShown: !fullScreen.full,
           headerRight: ({ tintColor }) => (
             <View className="flex-row">
+              <HeaderAction testID="terminal-keep-awake" label={keepAwake.label} icon={keepAwake.icon} tint={tintColor} onPress={keepAwake.toggle} />
               <HeaderAction testID="terminal-full-screen" label={FULL_SCREEN} icon={icons.fullScreen} tint={tintColor} onPress={fullScreen.enter} />
               <HeaderAction
                 testID="terminal-end"
@@ -115,7 +165,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           ),
         }}
       />
-      {info?.exited && (
+      {exited && (
         <Text testID="terminal-exited" className="px-4 py-2 text-sm text-muted-foreground">
           {EXITED}
         </Text>
@@ -140,8 +190,14 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           onCwd={async (cwd) => updateStatus(id, node, { cwd })}
           onProgress={async (progress) => updateStatus(id, node, { progress })}
           onNotify={async ({ title, body }) => signals.notice([title, body].filter(Boolean).join(": "))}
-          onBell={async () => signals.notice(BELL_NOTICE)}
+          onHaptic={async () => tap()}
+          onDraft={async (text) => keepTerminalDraft(storage, key, text)}
+          onBell={async () => {
+            tap()
+            signals.notice(BELL_NOTICE)
+          }}
           onClipboard={async (text, source) => signals.clipboard(text, source)}
+          onClipboardRead={signals.clipboardRead}
           onOpenUrl={async (url) => {
             if (!isWebLink(url)) return
             const still = current()
@@ -165,12 +221,16 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
+      {status?.progress && !exited && <TerminalProgressBar progress={status.progress} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={backSendsEscape ? undefined : fullScreen.leave} actions={<>
+        <SwitchTerminalButton node={node} id={id} current={current} />
+        <KeepAwakeButton action={keepAwake} />
+      </>} />}
     </View>
   )
 }
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
+  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} storage={connection.storage} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
 }

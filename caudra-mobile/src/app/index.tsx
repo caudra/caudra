@@ -2,6 +2,7 @@ import { View } from "react-native"
 import { Redirect, router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
+import { useLastScreen } from "~/navigation/remember-screen"
 import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { ConnectionNote } from "~/servers/connection-note"
 import { RouteLabel } from "~/servers/route-label"
@@ -17,6 +18,7 @@ const INBOX = "Inbox"
 const SETTINGS = "Settings"
 
 export default function Home() {
+  useLastScreen(null)
   const { registry, active } = useServers()
   const shown = useStore(registry.state, (state) => state.servers.find((server) => server.id === active?.id))
   if (active === null) return <Redirect href={PAIR_ROUTE} />
