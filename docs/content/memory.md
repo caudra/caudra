@@ -1,6 +1,6 @@
 ---
 title: "Memory"
-description: "Notes the agent keeps across sessions, the summary view of them in the system prompt, and the /memory inspector."
+description: "Notes the agent keeps across sessions, global collections shared across projects, the summary view of them in the system prompt, and the /memory inspector."
 ---
 
 The agent saves what it learns about a project as notes through the `memory` tool. Later sessions in the project start with a summary view of those notes. A project can collect hundreds of notes, so the view is limited to 32 KiB. Recent notes have one line each. Older notes share summary lines, with each line covering more notes as they age. When a line is relevant to its task, the model opens it to read what it summarizes.
@@ -115,6 +115,43 @@ The model can zoom into a row with `n` = 1 to read the entry whole. At the next 
 
 Subagents get the `memory` tool without the view.
 
+## Global memory
+
+Some notes hold beyond one project, such as your own habits or the conventions of every repository at work. Global collections keep these notes. A collection is a folder of notes with a journal and summary tree of its own, at `global/<collection>/memories/` in the state directory.
+
+Rules in the `[memory]` table of the global `caudra.toml` decide which collections a project sees. A project config cannot hold this table, so a repository cannot read or write your collections.
+
+```toml
+[memory]
+global_dir = "~/Sync/caudra-memory"
+
+[[memory.collections]]
+name = "work"
+projects = ["~/work/**"]
+
+[[memory.collections]]
+name = "personal"
+projects = ["**"]
+```
+
+A project sees every collection whose rule matches its root, in file order. It writes to the first one it sees and only reads the others. With the rules above, a project under `~/work/` writes to `work` and reads `personal`, and every other project writes to `personal`. A project that no rule matches sees the `default` collection, so a rule with `**` replaces `default`. A linked worktree matches as its main checkout. A name uses lowercase ASCII letters, digits and `-`, up to 64 bytes. A pattern starts with `/`, `~/` or `**`.
+
+`global_dir` keeps the collections in a folder of your choice, such as one a file sync tool keeps in step between machines. Each collection is then `<global_dir>/<collection>/memories/`. While a collection's folder is missing, for example while its drive is unmounted, its notes stay out of the view and recall, the view says that the folder is missing, and the journal keeps every entry. The notes come back with the folder.
+
+The view carries the visible collections after the project's lines, write target first, each inside `<memory collection="<name>">` tags. Together they take at most 4 KiB of the 32 KiB, and the project's lines get the rest. A collection that does not fit in the room left shows no lines.
+
+The `memory` tool takes `scope: "global"` with every command. Without `collection`, a call acts on the write target. `collection` names another visible collection to view, zoom, search or read. `write` and `delete` go only to the write target. Entries that other sessions add to a collection reach the model through the `# Memory updated` reminder, as rows that start with `[global <name>]`.
+
+A remote workspace sees no collections.
+
+The decision engine reads only project notes unless you set `global_decisions = true` in `[memory]`. Recall, search ranking and duplicate advice then cover the collections the project sees as well, and recall pools their notes with the project's. When a project note and a global note share a name, recall names the project note.
+
+### Moving a note
+
+Only you move a note between the project and a collection, or between two collections, from the [inspector](#the-inspector). The move writes the note into the target and deletes it from the source as one journal step, so a failed move changes neither. A move is refused when the target already holds a note of that name.
+
+When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. It judges a global note only while `global_decisions` is on. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
+
 ## Reminders to save notes
 
 Models seldom write the first notes in a project on their own. While a project has few notes, the main session gets a one-time `# Save what you learned` reminder right after one of these events:
@@ -183,9 +220,9 @@ New notes then show in the view by their name and first heading, as not summariz
 
 ## The inspector
 
-`/memory` opens an inspector of the current notes and summary tree.
+`/memory` opens an inspector of the current notes and summary tree. It starts on the project's notes, and `g` steps through the [global collections](#global-memory) the project sees, then back to the project. The title names the scope on screen.
 
-The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
+The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, or 4 KiB for a collection, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
 
 The outline lists the view in the order the model reads it. Each line expands one level at a time into the two lines it was made from, down to the notes. A mark in front of each line gives its state:
 
@@ -200,7 +237,7 @@ The bar after each address grows with the line's level, so a line covering 8 ent
 
 The detail pane sits beside the outline on a wide terminal and below it on a narrow one. For the selected line it shows the range of entries, the dates, the size out of 512 B, and the model that wrote it, or `verbatim`. A sentence places the line in the mechanism. For a view line it says what the line merges with next or what it waits for. For a line below the view it names the view line that holds it and the zoom that opens it. On a single entry, the pane then says who wrote it and whether it is still the newest entry of its name. The line's text follows, then a small drawing of the tree around the selection, with at most 7 boxes. In the drawing a view line has a double border, a line still waiting for its text has a dotted edge into it, and the selected line sits between `‹` and `›`. With `mermaid = "off"` under [`[ui]`](/docs/configuration/#ui), the drawing uses the outline's tree lines instead.
 
-`s` switches between two modes:
+On the project's notes, `s` switches between two modes:
 
 | Mode | Shows |
 |------|-------|
@@ -217,8 +254,10 @@ The inspector takes these keys:
 | `Enter` | Expand or collapse. On a note, open it in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts) |
 | `/` | Search the notes. `Enter` on a hit reveals it in the outline |
 | `m` | Jump to the next pair to merge |
-| `s` | Switch between Live and This session |
+| `s` | Switch between Live and This session. Project notes only |
+| `g` | Show the next scope: the project, then each global collection |
 | `y` | Copy the line text, or the note |
+| `t` | [Move](#moving-a-note) the note to another scope. Press twice. `Tab` between the presses aims at the next scope. Only on the newest entry of a note |
 | `d` | Delete the note. Press twice. Only on the newest entry of a note |
 | `x` | [Forget](#forget) the note. Press twice, after a warning. Only on the newest entry of a note |
 | `Esc` | Clear the search, then close |
