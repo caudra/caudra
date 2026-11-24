@@ -15,11 +15,13 @@ export type NodeListing = { kind: "listed"; nodes: LinkedNode[] } | { kind: "una
 /** How a linked node that holds a session reaches the page, worst first. */
 export type Reach = "revoked" | LinkEnd | "reconnecting" | "offline" | "paused" | "online"
 
-/** The linked machine a session or panel works on: its name, and how it reaches the page. */
+/** The machine a session or panel works on: its name, and how it reaches the page. */
 export interface Machine {
   node: NodeId
   label: string
   reach: Reach
+  /** The server's own machine. */
+  hub?: true
 }
 
 const SHORT_ID = 8
@@ -31,6 +33,8 @@ export const ONLINE = "Online"
 export const OFFLINE = "Offline"
 export const PAUSED = "Control paused"
 export const NO_NEW_SESSIONS = "Allows no new sessions"
+/** The hub's name while the server has not said one. */
+export const THIS_SERVER = "This server"
 
 function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return state.nodeListing?.kind === "listed" ? state.nodeListing.nodes : NO_NODES
@@ -93,10 +97,18 @@ export function nodeLabel(state: Pick<NodesState, "nodeListing">, node: NodeId):
   return listedNode(state, node)?.label ?? `${node.slice(0, SHORT_ID)}…`
 }
 
-/** The linked machine `node` names, or null for the server's own. A
- * session's own status says best whether its holder is offline. */
+/** The name the hub goes by. */
+export function hubName(state: Pick<AppState, "info">): string {
+  return state.info?.name ?? state.info?.host ?? THIS_SERVER
+}
+
+/** The machine `node` names. The server's own is named only once another
+ * machine is paired, as nothing else needs telling apart. A session's own
+ * status says best whether its holder is offline. */
 export function machineOf(state: AppState, node: NodeId, sessionId: string | null = null): Machine | null {
-  if (node === SELF_NODE) return null
+  if (node === SELF_NODE) {
+    return remoteMachines(state).length > 0 ? { node, label: hubName(state), reach: "online", hub: true } : null
+  }
   return { node, label: nodeLabel(state, node), reach: reachOf(state, node, sessionId) }
 }
 
@@ -147,6 +159,9 @@ export interface NodesState {
   hearNodes: (presences: NodePresence[]) => void
   /** False when the hub refused, which `nodesError` then names. */
   renameNode: (id: NodeId, label: string) => Promise<boolean>
+  /** Names the hub `label`, or by its host name for null; false when the
+   * hub refused, which `nodesError` then names. */
+  renameHub: (label: string | null) => Promise<boolean>
   /** Grants the node exactly `scopes`; false when the hub refused, which
    * `nodesError` then names. */
   grantNode: (id: NodeId, scopes: string[]) => Promise<boolean>
@@ -220,6 +235,15 @@ export function createNodesSlice(
           return false
         }
         await refreshNodes()
+        return true
+      },
+      renameHub: async (label) => {
+        try {
+          set({ info: await api.renameHub(label?.trim() ?? null), nodesError: null })
+        } catch (error) {
+          set({ nodesError: message(error) })
+          return false
+        }
         return true
       },
       grantNode: async (id, scopes) => {

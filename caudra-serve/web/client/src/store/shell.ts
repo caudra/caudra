@@ -20,8 +20,10 @@ export interface ServerInfo {
   ephemeral: boolean
   /** The stamp of the web UI build the server embeds. */
   web_ui?: string
-  /** The machine's host name, which the app names a server it pairs with. */
+  /** The machine's host name. */
   host?: string
+  /** The name the hub goes by, chosen or its host name; absent from a server too old to name itself. */
+  name?: string
 }
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>
