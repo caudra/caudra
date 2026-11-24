@@ -1197,6 +1197,15 @@ version = 8
 # Type: string.
 # memory_nudge = "off"
 
+# When you move a note in `/memory`, suggest where it belongs: the project,
+# this machine only (`AGENTS.local.md`), or one of the global collections the
+# project sees. The note never moves without you. Sends the project's directory
+# name, the names of those collections, and the note's name and a redacted
+# excerpt. Leaves a global note out unless `[memory] global_decisions` is on.
+# Modes: off, shadow, advise.
+# Type: string.
+# memory_scope = "advise"
+
 # During compaction, keep the tool results most relevant to the active goal,
 # open todos, and latest request instead of only the newest, and keep the most
 # relevant part of a long result. Sends redacted goal, todo, and request

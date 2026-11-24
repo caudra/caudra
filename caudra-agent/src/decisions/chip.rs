@@ -152,6 +152,7 @@ impl DecisionFeature {
             Self::GoalPrescreen => deciding("checking goal", "goal checked"),
             Self::QuestionToolNudge => deciding("checking question", "no nudge"),
             Self::MemoryNudge => deciding("checking for a correction", "no correction"),
+            Self::MemoryScope => deciding("judging where the note belongs", "no suggestion"),
             Self::CompactionRetention => deciding("picking results to keep", "kept as is"),
             Self::Code | Self::PermissionAdvice => DECIDING,
         }
