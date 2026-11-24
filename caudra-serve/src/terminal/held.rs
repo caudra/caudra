@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
 use caudra_terminal_holder::{
-    Error as HolderError, Event, HOLD_COMMAND, Info, Reader, Size, Spec, Writer, ZYGOTE_COMMAND,
-    Zygote, connect, socket_path, sockets, spawn as spawn_holder,
+    Error as HolderError, Event, HOLD_COMMAND, Info, Reader, Scope, Size, Spec, Writer,
+    ZYGOTE_COMMAND, Zygote, connect, socket_path, sockets, spawn as spawn_holder,
 };
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::mpsc;
@@ -48,6 +48,8 @@ const ROOT_DIR: &str = "/";
 const ZYGOTE_STARTS: usize = 2;
 const THROUGH_ZYGOTE: &str = "zygote";
 const THROUGH_LAUNCHER: &str = "launcher";
+/// Random characters that tell apart the scopes one server starts.
+const SCOPE_TAG_CHARS: usize = 8;
 const FIRST_REATTACH: Duration = Duration::from_millis(50);
 const MAX_REATTACH: Duration = Duration::from_secs(2);
 /// About ten seconds of tries to attach again to a holder the connection
@@ -107,6 +109,10 @@ pub(super) struct Holding {
     /// attaches.
     instance: Arc<str>,
     zygote: Mutex<Option<Zygote>>,
+    /// The systemd scope holders start in while this server runs in a
+    /// service, which kills them otherwise as it stops. `None` once
+    /// `systemd-run` failed.
+    scope: Mutex<Option<Scope>>,
 }
 
 /// What [`Holding::adopt`] found in the holders' directory.
@@ -132,11 +138,21 @@ impl Holding {
             .map_err(|error| error.to_string())
             .and_then(|()| random_token().map_err(|error| error.to_string()));
         match instance {
-            Ok(instance) => Some(Self {
-                dir: holders.dir,
-                instance: instance.into(),
-                zygote: Mutex::default(),
-            }),
+            Ok(instance) => {
+                let scope = Scope::detect();
+                if let Some(scope) = &scope {
+                    tracing::info!(
+                        manager = ?scope.manager(),
+                        "this server runs in a systemd service, so terminals start in systemd scopes of their own"
+                    );
+                }
+                Some(Self {
+                    dir: holders.dir,
+                    instance: instance.into(),
+                    zygote: Mutex::default(),
+                    scope: Mutex::new(scope),
+                })
+            }
             Err(error) => {
                 tracing::warn!(
                     dir = %holders.dir.display(),
@@ -254,7 +270,7 @@ impl Holding {
             let mut zygote = lock(&self.zygote);
             for _ in 0..ZYGOTE_STARTS {
                 if !zygote.as_mut().is_some_and(Zygote::alive) {
-                    match Zygote::start(zygote_command(launcher)) {
+                    match self.start_zygote(launcher) {
                         Ok(started) => *zygote = Some(started),
                         Err(error) => {
                             tracing::warn!(%error, launcher = %launcher.display(), "no terminal zygote started");
@@ -280,8 +296,56 @@ impl Holding {
                 }
             }
         }
-        let pid = spawn_holder(hold_command(launcher, environment), spec)?;
+        let pid = self.spawn_alone(launcher, spec, environment)?;
         Ok((pid, THROUGH_LAUNCHER))
+    }
+
+    /// Starts a zygote in a scope, or without one once that failed.
+    fn start_zygote(&self, launcher: &Path) -> Result<Zygote, HolderError> {
+        if let Some(scope) = self.scope() {
+            match Zygote::start(zygote_command(launch_command(launcher, Some(&scope)))) {
+                Ok(zygote) => return Ok(zygote),
+                Err(error) => self.unscope(&error),
+            }
+        }
+        Zygote::start(zygote_command(launch_command(launcher, None)))
+    }
+
+    /// Starts a holder on its own, in a scope unless `systemd-run` failed
+    /// before or fails now.
+    fn spawn_alone(
+        &self,
+        launcher: &Path,
+        spec: &Spec,
+        environment: &[(OsString, OsString)],
+    ) -> Result<u32, HolderError> {
+        if let Some(scope) = self.scope() {
+            let command = hold_command(launch_command(launcher, Some(&scope)), environment);
+            match spawn_holder(command, spec) {
+                Err(error @ (HolderError::NoAnswer(_) | HolderError::Io(_))) => {
+                    self.unscope(&error);
+                }
+                answered => return answered,
+            }
+        }
+        spawn_holder(
+            hold_command(launch_command(launcher, None), environment),
+            spec,
+        )
+    }
+
+    fn scope(&self) -> Option<Scope> {
+        lock(&self.scope).clone()
+    }
+
+    /// Starts holders without a scope from now on, as `systemd-run` failed.
+    fn unscope(&self, error: &HolderError) {
+        if lock(&self.scope).take().is_some() {
+            tracing::warn!(
+                %error,
+                "systemd-run did not start a scope for terminals, so they end when the service stops or restarts"
+            );
+        }
     }
 
     /// A terminal of the holder `attached` to, which reads requests to open
@@ -396,23 +460,38 @@ impl Holding {
     }
 }
 
-fn zygote_command(launcher: &Path) -> Command {
-    let mut command = Command::new(launcher);
-    command
-        .arg(ZYGOTE_COMMAND)
-        .env_clear()
-        .current_dir(ROOT_DIR);
-    command
+/// A command that runs `launcher`, in a new `scope` when given one, with
+/// only what `systemd-run` needs in its environment.
+fn launch_command(launcher: &Path, scope: Option<&Scope>) -> Command {
+    match scope {
+        Some(scope) => scope.command(launcher, &scope_tag()),
+        None => {
+            let mut command = Command::new(launcher);
+            command.env_clear();
+            command
+        }
+    }
 }
 
-fn hold_command(launcher: &Path, environment: &[(OsString, OsString)]) -> Command {
-    let mut command = Command::new(launcher);
-    command
+/// Random characters, so no scope's name repeats one a server before with
+/// the same pid left running.
+fn scope_tag() -> String {
+    let mut random = random_token().unwrap_or_default();
+    random.truncate(SCOPE_TAG_CHARS);
+    random
+}
+
+fn zygote_command(mut launch: Command) -> Command {
+    launch.arg(ZYGOTE_COMMAND).current_dir(ROOT_DIR);
+    launch
+}
+
+fn hold_command(mut launch: Command, environment: &[(OsString, OsString)]) -> Command {
+    launch
         .arg(HOLD_COMMAND)
-        .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .current_dir(ROOT_DIR);
-    command
+    launch
 }
 
 /// Whether a connection failed as no holder listens at the socket.
@@ -706,21 +785,80 @@ impl Write for HeldInput {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
+    use caudra_terminal_holder::{Error as HolderError, Manager, Scope, Spec, socket_path};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, read_last_id, reattach_delays,
-        write_last_id,
+        Holding, LAST_ID_FILE, MAX_REATTACH, PRIVATE_FILE, REATTACH_ATTEMPTS, read_last_id,
+        reattach_delays, write_last_id,
     };
     use crate::terminal::Shared;
 
     const PERMISSION_BITS: u32 = 0o777;
     const KEPT_FROM: u64 = 1_000;
     const MORE: &[u8] = b"more";
+    const SCRIPT_MODE: u32 = 0o700;
+    const NO_LAUNCHER: &str = "/nonexistent/caudra";
+    const REFUSAL: &str = "refused";
+    const SYSTEMD_RUN_FAILS: &str = "#!/bin/sh\nexit 1\n";
+    const HOLDER_REFUSES: &str = "#!/bin/sh\necho 'error: refused'\n";
+
+    /// Holders in `dir` whose scopes the script `systemd_run` starts.
+    fn scoped(dir: &Path, systemd_run: &str) -> Holding {
+        let script = dir.join("systemd-run");
+        fs::write(&script, systemd_run).unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(SCRIPT_MODE)).unwrap();
+        Holding {
+            dir: dir.to_owned(),
+            instance: "test".into(),
+            zygote: Mutex::default(),
+            scope: Mutex::new(Some(Scope::new(Manager::User, script))),
+        }
+    }
+
+    fn spec(dir: &Path) -> Spec {
+        Spec {
+            id: 1,
+            socket: socket_path(dir, 1),
+            cwd: PathBuf::from("/"),
+            command: None,
+            token: String::new(),
+            cols: 80,
+            rows: 24,
+            argv: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_zygote_systemd_run_does_not_start_starts_without_a_scope() {
+        let dir = TempDir::new().unwrap();
+        let holding = scoped(dir.path(), SYSTEMD_RUN_FAILS);
+
+        let started = holding.start_zygote(Path::new(NO_LAUNCHER));
+
+        assert!(matches!(started, Err(HolderError::Io(_))));
+        assert!(holding.scope().is_none());
+    }
+
+    #[test_case(SYSTEMD_RUN_FAILS, false ; "systemd_run_fails")]
+    #[test_case(HOLDER_REFUSES, true ; "holder_refuses")]
+    fn only_systemd_run_failing_drops_the_scope(systemd_run: &str, kept: bool) {
+        let dir = TempDir::new().unwrap();
+        let holding = scoped(dir.path(), systemd_run);
+
+        let started = holding.spawn_alone(Path::new(NO_LAUNCHER), &spec(dir.path()), &[]);
+
+        assert_eq!(holding.scope().is_some(), kept);
+        if kept {
+            assert!(matches!(started, Err(HolderError::NotStarted(reason)) if reason == REFUSAL));
+        }
+    }
 
     #[test]
     fn the_last_id_written_is_read_back_owner_only() {

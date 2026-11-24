@@ -2,7 +2,9 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs::{self, Permissions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use caudra_terminal_holder::protocol::{Frame, read_frame};
 use caudra_terminal_holder::{
-    Error, Event, HOLD_COMMAND, Info, Size, Spec, VERSION, Writer, ZYGOTE_COMMAND, Zygote,
-    close_all, connect, log_path, running, socket_path, sockets, spawn,
+    Error, Event, HOLD_COMMAND, Info, Manager, Scope, Size, Spec, VERSION, Writer, ZYGOTE_COMMAND,
+    Zygote, close_all, connect, log_path, running, socket_path, sockets, spawn,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -32,6 +34,12 @@ const FIRST: &str = "first";
 const SECOND: &str = "second";
 const SIGHUP_EXIT: i32 = 128 + libc::SIGHUP;
 const SIGKILL_EXIT: i32 = 128 + libc::SIGKILL;
+const SCOPE_TAG: &str = "test";
+const SCRIPT_MODE: u32 = 0o700;
+/// Runs what follows `--`, as `systemd-run --scope` does once the scope runs.
+const RUNNING_SYSTEMD_RUN: &str =
+    "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
+const BUS_FAILURE: &str = "Failed to connect to bus";
 
 /// A fresh directory of holder sockets, and the environment shells get.
 struct Terminals {
@@ -401,4 +409,50 @@ fn close_all_ends_every_holder_and_clears_dead_sockets() {
     for pid in pids {
         poll_until("the shell is gone", || !alive(pid));
     }
+}
+
+/// A stand-in for `systemd-run`, which runs `script`.
+fn systemd_run(terminals: &Terminals, script: &str) -> Scope {
+    let path = terminals.temp.path().join("systemd-run");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(SCRIPT_MODE)).unwrap();
+    Scope::new(Manager::User, path)
+}
+
+#[test]
+fn zygote_and_holder_start_through_a_scope() {
+    let terminals = Terminals::new();
+    let scope = systemd_run(&terminals, RUNNING_SYSTEMD_RUN);
+    let mut launcher = scope.command(Path::new(BINARY), SCOPE_TAG);
+    launcher.arg(ZYGOTE_COMMAND);
+    let mut zygote = Zygote::start(launcher).unwrap();
+    let through_zygote = terminals.spec(1, &[SHELL]);
+    zygote
+        .spawn(&through_zygote, terminals.environment())
+        .unwrap();
+    let mut launcher = scope.command(Path::new(BINARY), SCOPE_TAG);
+    launcher.arg(HOLD_COMMAND).envs(terminals.environment());
+    let alone = terminals.spec(2, &[SHELL]);
+    spawn(launcher, &alone).unwrap();
+
+    for spec in [through_zygote, alone] {
+        Attached::new(&spec.socket, FIRST, 0).wait_output(PROMPT);
+    }
+}
+
+#[test_case(ZYGOTE_COMMAND ; "zygote")]
+#[test_case(HOLD_COMMAND ; "holder")]
+fn a_launcher_that_ends_without_an_answer_says_why(command: &str) {
+    let terminals = Terminals::new();
+    let failing = format!("#!/bin/sh\necho '{BUS_FAILURE}' >&2\nexit 1\n");
+    let mut launcher = systemd_run(&terminals, &failing).command(Path::new(BINARY), SCOPE_TAG);
+    launcher.arg(command);
+    let started = match command {
+        ZYGOTE_COMMAND => Zygote::start(launcher).map(|zygote| zygote.pid()),
+        _ => spawn(launcher, &terminals.spec(1, &[SHELL])),
+    };
+    assert!(
+        matches!(&started, Err(Error::NoAnswer(said)) if said == BUS_FAILURE),
+        "{started:?}"
+    );
 }

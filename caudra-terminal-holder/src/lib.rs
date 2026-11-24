@@ -12,6 +12,7 @@ mod holder;
 mod launch;
 pub mod protocol;
 mod ring;
+mod scope;
 mod spec;
 mod sys;
 mod zygote;
@@ -21,6 +22,7 @@ pub use dir::{close_all, log_path, running, socket_path, sockets};
 pub use error::{Error, ProtocolError, SpecError};
 pub use launch::{HOLD_COMMAND, hold_main, spawn};
 pub use protocol::{Info, Size, VERSION};
+pub use scope::{Manager, Scope};
 pub use spec::Spec;
 pub use zygote::{ZYGOTE_COMMAND, Zygote, zygote_main};
 

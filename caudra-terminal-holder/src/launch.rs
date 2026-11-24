@@ -5,8 +5,8 @@
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Command, ExitCode, Stdio};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, ExitCode, Stdio};
 
 use crate::error::Error;
 use crate::holder::{self, Launch, TOKEN_ENV};
@@ -21,6 +21,8 @@ const ERROR_PREFIX: &str = "error: ";
 const ENDED_EARLY: &str = "the terminal holder ended before it was ready";
 const STARTED: u8 = 0;
 const NOT_STARTED: u8 = 1;
+/// How much of a launcher's stderr an error quotes.
+const MAX_SAID_BYTES: u64 = 4 * 1024;
 
 /// Runs [`HOLD_COMMAND`]: `args` are the arguments after it. Call it first
 /// in `main`, while the process is single-threaded.
@@ -37,14 +39,29 @@ pub fn spawn(mut launcher: Command, spec: &Spec) -> Result<u32, Error> {
         .env(TOKEN_ENV, &spec.token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = launcher.spawn()?;
-    let stdout = child.stdout.take().expect("the launcher's stdout is piped");
-    let mut line = String::new();
-    let read = BufReader::new(stdout).read_line(&mut line);
+    let mut stdout = BufReader::new(child.stdout.take().expect("the launcher's stdout is piped"));
+    let answer = first_answer(&mut child, &mut stdout);
     child.wait()?;
-    read?;
-    parse_answer(&line)
+    answer
+}
+
+/// The pid in the first line `child` printed on `stdout`, or why it did not
+/// start: what it wrote to stderr when it ended without a line.
+pub(crate) fn first_answer(child: &mut Child, stdout: &mut impl BufRead) -> Result<u32, Error> {
+    let mut line = String::new();
+    stdout.read_line(&mut line)?;
+    if !line.is_empty() {
+        return parse_answer(&line);
+    }
+    let mut said = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        stderr.take(MAX_SAID_BYTES).read_to_end(&mut said).ok();
+    }
+    Err(Error::NoAnswer(
+        String::from_utf8_lossy(&said).trim().to_owned(),
+    ))
 }
 
 /// Forks a holder off this single-threaded process and prints its answer

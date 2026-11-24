@@ -153,6 +153,20 @@ const COLORTERM_VALUE: &str = "truecolor";
 /// Tells Caudra's TUI it runs in a page, which draws iTerm2 inline images.
 const WEB_TERMINAL_VARIABLE: &str = "CAUDRA_WEB_TERMINAL";
 const WEB_TERMINAL_ON: &str = "1";
+/// What systemd tells the processes of the service the server runs in,
+/// which a terminal's programs are not.
+const SERVICE_VARIABLES: [&str; 10] = [
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
 #[cfg(unix)]
 const SHELL_VARIABLE: &str = "SHELL";
 #[cfg(unix)]
@@ -1215,7 +1229,7 @@ fn caudra_resuming(caudra: &FsPath, session: SessionId) -> CommandBuilder {
 /// page to open files with, which it answers, and the namespace the server
 /// resolved, so a Caudra started there uses the server's directories, and
 /// drops what tells a program it runs in the terminal the server was started
-/// from, which a page is not.
+/// from, or in the server's systemd service, which a page is not.
 fn for_a_page(program: &mut CommandBuilder) -> Result<String, TerminalRefusal> {
     let token = random_token().map_err(TerminalRefusal::start)?;
     let environment: Vec<(OsString, OsString)> = env::vars_os()
@@ -1227,6 +1241,9 @@ fn for_a_page(program: &mut CommandBuilder) -> Result<String, TerminalRefusal> {
         })
         .collect();
     for variable in host_pane_variables(&environment) {
+        program.env_remove(variable);
+    }
+    for variable in SERVICE_VARIABLES {
         program.env_remove(variable);
     }
     program.env(TERM_VARIABLE, TERM_VALUE);
@@ -5082,10 +5099,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_hides_the_terminal_the_server_runs_in() {
+    fn terminal_hides_the_terminal_and_the_service_the_server_runs_in() {
         let dir = TempDir::new().unwrap();
         let mut program = program(Some(PRINTS_ITS_ENVIRONMENT));
-        for variable in PANE_ENVIRONMENT.iter().chain(HOST_SET_VARIABLES) {
+        for variable in PANE_ENVIRONMENT
+            .iter()
+            .chain(HOST_SET_VARIABLES)
+            .chain(&SERVICE_VARIABLES)
+        {
             program.env(variable, HOST_VALUE);
         }
         let terminal = start_in(dir.path(), program);

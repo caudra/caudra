@@ -4,13 +4,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
 use libc::c_int;
 
 use crate::error::{Error, ProtocolError};
 use crate::holder::TOKEN_ENV;
-use crate::launch::{error_line, hold, parse_answer, print_answer};
+use crate::launch::{error_line, first_answer, hold, parse_answer, print_answer, ready_line};
 use crate::protocol::{Decoder, Encoder};
 use crate::spec::Spec;
 use crate::sys;
@@ -28,11 +28,15 @@ struct Request {
     environment: Vec<(OsString, OsString)>,
 }
 
-/// Runs [`ZYGOTE_COMMAND`]: reads one request per holder on stdin, forks a
-/// holder for each, and answers each with a `ready <pid>` or `error: ...`
-/// line on stdout. Ends with stdin. Call it first in `main`: it must stay
-/// single-threaded, since every holder is a fork of it.
+/// Runs [`ZYGOTE_COMMAND`]: says `ready <its pid>` on stdout, then reads one
+/// request per holder on stdin, forks a holder for each, and answers each
+/// with a `ready <pid>` or `error: ...` line. Ends with stdin. Call it first
+/// in `main`: it must stay single-threaded, since every holder is a fork of
+/// it.
 pub fn zygote_main() -> ExitCode {
+    if print_answer(&ready_line(process::id())).is_err() {
+        return ExitCode::FAILURE;
+    }
     let mut requests = io::stdin().lock();
     loop {
         let request = match read_request(&mut requests) {
@@ -104,20 +108,25 @@ pub struct Zygote {
 }
 
 impl Zygote {
-    /// Starts `launcher`, a command that runs [`ZYGOTE_COMMAND`].
+    /// Starts `launcher`, a command that runs [`ZYGOTE_COMMAND`], and waits
+    /// until the zygote says it runs. [`Error::NoAnswer`] holds what the
+    /// launcher wrote to stderr when it ended first.
     pub fn start(mut launcher: Command) -> Result<Self, Error> {
         launcher
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = launcher.spawn()?;
         let requests = child.stdin.take().expect("the zygote's stdin is piped");
         let answers = BufReader::new(child.stdout.take().expect("the zygote's stdout is piped"));
-        Ok(Self {
+        let mut zygote = Self {
             child,
             requests,
             answers,
-        })
+        };
+        first_answer(&mut zygote.child, &mut zygote.answers)?;
+        drop(zygote.child.stderr.take());
+        Ok(zygote)
     }
 
     /// Forks a holder for `spec` whose shell gets `environment`, and waits

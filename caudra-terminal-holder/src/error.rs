@@ -25,6 +25,9 @@ pub enum Error {
     NotStarted(String),
     #[error("the terminal zygote ended")]
     ZygoteEnded,
+    /// The launcher ended before it answered, with what it wrote to stderr.
+    #[error("the terminal launcher ended without an answer{}", said(.0))]
+    NoAnswer(String),
     #[error("{} is unsafe for terminal sockets: {reason}", path.display())]
     UnsafeDirectory { path: PathBuf, reason: &'static str },
     #[error("another terminal holder listens on {}", .0.display())]
@@ -33,6 +36,14 @@ pub enum Error {
     NotASocket(PathBuf),
     #[error("invalid terminal holder arguments: {0}")]
     Spec(#[from] SpecError),
+}
+
+fn said(stderr: &str) -> String {
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(": {stderr}")
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
