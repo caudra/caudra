@@ -4,7 +4,7 @@ import { getStringAsync, setStringAsync } from "expo-clipboard"
 import { router } from "expo-router"
 import * as SecureStore from "expo-secure-store"
 import type { ReactNode, Ref } from "react"
-import { Alert, Linking, type AlertButton } from "react-native"
+import { Alert, BackHandler, Linking, type AlertButton } from "react-native"
 
 import { toBase64 } from "@/lib/base64"
 import type { NodeId } from "@/lib/node"
@@ -23,7 +23,11 @@ import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 import { CANCEL_LINK, OPEN_LINK, OPEN_LINK_ASK } from "~/terminal/targets"
 import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS, SELECTION_SETTLE_MS } from "~/terminal/use-signals"
+import { DEFAULT_PREFERENCES, terminalPreferences } from "~/terminal/preferences"
+import { ESCAPE } from "~/terminal/use-terminal-keys"
 import { COPIED } from "~/ui/clipboard"
+import { fullScreenChoices } from "~/ui/full-screen"
+import { terminalKeys, type VolumeKey } from "../../modules/terminal-keys"
 
 const mockParams = { node: "n".repeat(43), id: "3" }
 const NODE = mockParams.node as NodeId
@@ -40,7 +44,8 @@ const encoder = new TextEncoder()
 
 type DomProps = Omit<Parameters<typeof TerminalDom>[0], "ref">
 
-const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn(), setKeyboard: jest.fn() }
+const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn(), setKeyboard: jest.fn(), latch: jest.fn() }
+const mockVolume: { listener: ((event: { key: VolumeKey }) => void) | null } = { listener: null }
 const mockSight = { focused: true, server: 0 }
 const mockKeyboard = new Map<string, () => void>()
 const mockDom: { props: DomProps | null } = { props: null }
@@ -65,6 +70,16 @@ jest.mock("expo-router", () => {
     useLocalSearchParams: () => mockParams,
   }
 })
+jest.mock("../../modules/terminal-keys", () => ({
+  terminalKeys: {
+    tap: jest.fn(async () => {}),
+    setVolumeKeys: jest.fn(),
+    addListener: (_event: string, listener: (event: { key: VolumeKey }) => void) => {
+      mockVolume.listener = listener
+      return { remove: () => { mockVolume.listener = null } }
+    },
+  },
+}))
 jest.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
 jest.mock("react-native-keyboard-controller", () => ({
   ...jest.requireActual<object>("react-native-keyboard-controller"),
@@ -140,9 +155,28 @@ async function blur() {
   await rerender()
 }
 
+type BackListener = Parameters<typeof BackHandler.addEventListener>[1]
+const BACK_PRESS: Parameters<BackListener>[0] = { type: "hardwareBackPress", timeStamp: 0 }
+let backListeners: BackListener[] = []
+
+/** Hands Back to the newest listener first, as React Native does, and answers whether one took it. */
+async function pressBack(): Promise<boolean> {
+  let taken = false
+  await act(async () => {
+    taken = backListeners.toReversed().some((listener) => listener(BACK_PRESS) === true)
+  })
+  return taken
+}
+
 beforeEach(() => {
   jest.useFakeTimers()
   mockSight.focused = true
+  terminalPreferences().setState(DEFAULT_PREFERENCES)
+  backListeners = []
+  jest.spyOn(BackHandler, "addEventListener").mockImplementation((_event, listener) => {
+    backListeners.push(listener)
+    return { remove: () => { backListeners = backListeners.filter((kept) => kept !== listener) } }
+  })
 })
 
 afterEach(() => {
@@ -364,4 +398,58 @@ test.each([
 
   expect(view.queryByTestId("terminal-exited") !== null).toBe(gone)
   expect(jest.mocked(SecureStore.deleteItemAsync).mock.calls).toEqual(gone ? [[LAST_SCREEN_KEY]] : [])
+})
+
+test("chosen volume keys hold Ctrl and Fn on the open screen, and go back to the system as the screen leaves sight", async () => {
+  terminalPreferences().setState({ volumeKeys: true })
+  await mount()
+  expect(terminalKeys?.setVolumeKeys).not.toHaveBeenCalled()
+  await act(() => dom().onReady())
+  mockVolume.listener?.({ key: "down" })
+  mockVolume.listener?.({ key: "up" })
+  expect(mockHandle.latch.mock.calls).toEqual([["Control"], ["Fn"]])
+
+  await blur()
+  expect(jest.mocked(terminalKeys!.setVolumeKeys).mock.calls).toEqual([[true], [false]])
+  expect(mockVolume.listener).toBeNull()
+})
+
+test("the volume keys stay the system's unless chosen", async () => {
+  await open()
+  expect(terminalKeys?.setVolumeKeys).not.toHaveBeenCalled()
+  expect(mockVolume.listener).toBeNull()
+})
+
+test("chosen, Back sends Escape even in full screen, and leaves once no link takes it", async () => {
+  fullScreenChoices().setState({ terminal: true })
+  terminalPreferences().setState({ backSendsEscape: true })
+  const view = await mount()
+  expect(await pressBack()).toBe(false)
+
+  await act(() => dom().onReady())
+  expect(await pressBack()).toBe(true)
+  expect(fakeLink.input.mock.calls).toEqual([[ESCAPE]])
+  expect(view.queryByTestId("terminal-end")).toBeNull()
+  fullScreenChoices().setState({ terminal: false })
+})
+
+test("unchosen, Back leaves full screen and sends nothing", async () => {
+  fullScreenChoices().setState({ terminal: true })
+  const view = await open()
+  expect(await pressBack()).toBe(true)
+  expect(view.getByTestId("terminal-end")).toBeOnTheScreen()
+  expect(fakeLink.input).not.toHaveBeenCalled()
+  fullScreenChoices().setState({ terminal: false })
+})
+
+test.each([
+  ["chosen, a key on the row and the bell tap", true, 2],
+  ["unchosen, nothing taps", false, 0],
+])("%s", async (_, haptics, taps) => {
+  terminalPreferences().setState({ haptics })
+  jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
+  await open()
+  await dom().onHaptic()
+  await dom().onBell?.()
+  expect(terminalKeys?.tap).toHaveBeenCalledTimes(taps)
 })

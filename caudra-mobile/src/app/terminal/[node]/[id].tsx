@@ -26,6 +26,7 @@ import { OutputBatches, type Schedule } from "~/terminal/output-batch"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
+import { useBackSendsEscape, useKeyTap, useVolumeLatches } from "~/terminal/use-terminal-keys"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
 import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
@@ -83,6 +84,9 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const [listed, setListed] = useState(false)
   const exited = info?.exited || (listed && info === undefined)
   useLastScreen(exited ? null : { server, kind: "terminal", node, id })
+  useVolumeLatches(opened > 0 && shown, screen)
+  const backSendsEscape = useBackSendsEscape(shown, (data) => link.current?.input(data) !== undefined)
+  const tap = useKeyTap()
 
   useEffect(() => {
     if (!online) return
@@ -177,7 +181,11 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           onCwd={async (cwd) => updateStatus(id, node, { cwd })}
           onProgress={async (progress) => updateStatus(id, node, { progress })}
           onNotify={async ({ title, body }) => signals.notice([title, body].filter(Boolean).join(": "))}
-          onBell={async () => signals.notice(BELL_NOTICE)}
+          onHaptic={async () => tap()}
+          onBell={async () => {
+            tap()
+            signals.notice(BELL_NOTICE)
+          }}
           onClipboard={async (text, source) => signals.clipboard(text, source)}
           onOpenUrl={async (url) => {
             if (!isWebLink(url)) return
@@ -202,7 +210,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={backSendsEscape ? undefined : fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
     </View>
   )
 }

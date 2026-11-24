@@ -75,10 +75,10 @@ export function fullScreenPadding(full: boolean, insets: EdgeInsets): ViewStyle 
 
 /**
  * What a screen in full screen adds: the system bars hidden while it shows, Back taking it out of full screen
- * before it leaves the screen, and a button in the top corner, clear of display cutouts, to exit, after the
- * screen's own `actions` that its hidden header would show.
+ * before it leaves the screen, unless the screen takes Back itself and passes no `onBack`, and a button in the top
+ * corner, clear of display cutouts, to exit, after the screen's own `actions` that its hidden header would show.
  */
-export function FullScreenExit({ onExit, onBack, actions }: { onExit: () => void; onBack: () => void; actions?: ReactNode }) {
+export function FullScreenExit({ onExit, onBack, actions }: { onExit: () => void; onBack?: () => void; actions?: ReactNode }) {
   const foreground = useForeground()
   const shown = useIsFocused() && foreground
   const insets = useSafeAreaInsets()
@@ -86,7 +86,7 @@ export function FullScreenExit({ onExit, onBack, actions }: { onExit: () => void
   useEffect(() => (shown ? holdBars() : undefined), [shown])
 
   useEffect(() => {
-    if (!shown) return
+    if (!shown || onBack === undefined) return
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       onBack()
       return true

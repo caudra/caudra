@@ -6,7 +6,7 @@ appId: ${APP_ID}
     id: settings
 - scrollUntilVisible:
     element:
-      id: full-screen-chats
+      id: full-screen-terminals
 - runFlow:
     when:
       visible:
@@ -15,6 +15,12 @@ appId: ${APP_ID}
     commands:
       - tapOn:
           id: full-screen-terminals
+- assertVisible:
+    id: full-screen-terminals
+    checked: false
+- scrollUntilVisible:
+    element:
+      id: full-screen-chats
 - runFlow:
     when:
       visible:
@@ -23,9 +29,6 @@ appId: ${APP_ID}
     commands:
       - tapOn:
           id: full-screen-chats
-- assertVisible:
-    id: full-screen-terminals
-    checked: false
 - assertVisible:
     id: full-screen-chats
     checked: false

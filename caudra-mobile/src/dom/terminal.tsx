@@ -23,6 +23,13 @@ const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-ac
 const SCROLL_KEPT = { preventScroll: true }
 const NO_KEYBOARD = "none"
 const TEXT_KEYBOARD = "text"
+const LATCHES = new Set<unknown>(["Control", "Alt", "Fn"] satisfies Latch[])
+/** The row while volume up holds Fn, which shows beside the other latches until the next key. */
+const FN_ROW = APP_KEY_ROW.flatMap((entry) => (entry.key === "Alt" ? [entry, { key: "Fn" as const, label: "Fn", name: "Function" }] : [entry]))
+
+function isLatch(key: unknown): key is Latch {
+  return LATCHES.has(key)
+}
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -44,6 +51,8 @@ export interface TerminalHandle extends DOMImperativeFactory {
    * one a keyboard app raised itself, as for a hardware keyboard's typing. Once it goes (Back, its
    * own hide key, the screen leaving sight) the screen asks for none again. */
   setKeyboard: (shown: unknown) => void
+  /** Holds `key`, Ctrl or Fn, for the next key, or lets it go, as the volume keys do. */
+  latch: (key: unknown) => void
 }
 
 /**
@@ -73,6 +82,8 @@ export default function TerminalDom({
   onFontSize: (size: number) => Promise<void>
   /** The Paste key: the app reads its clipboard and hands the text to `paste`. */
   onPaste: () => Promise<void>
+  /** A key on the row was pressed, for a haptic tap. */
+  onHaptic: () => Promise<void>
   onTitle?: (title: string) => Promise<void>
   onCwd?: (path: string) => Promise<void>
   onNotify?: (notification: TerminalNotification) => Promise<void>
@@ -96,7 +107,7 @@ export default function TerminalDom({
   }, [appearance])
   const callbacks = useRef(props)
   callbacks.current = props
-  const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false })
+  const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false, Fn: false })
   // Whether the on-screen keyboard is up by the person's or a keyboard app's choice. Every tap focuses the
   // field, which keeps the focus for a hardware keyboard and the extra keys, but asks for no on-screen
   // keyboard until the keyboard button.
@@ -135,6 +146,9 @@ export default function TerminalDom({
         if (shown === false) keyboardGone()
         else if (shown === true) want(true)
       },
+      latch: (key) => {
+        if (isLatch(key)) terminal.current?.press(key)
+      },
     }),
     []
   )
@@ -149,6 +163,7 @@ export default function TerminalDom({
       fontSizeSettled: (size) => void callbacks.current.onFontSize(size),
       controlHeld: (down) => hold("Control", down),
       altHeld: (down) => hold("Alt", down),
+      fnHeld: (down) => hold("Fn", down),
       title: (title) => void callbacks.current.onTitle?.(title),
       cwd: (path) => void callbacks.current.onCwd?.(path),
       notify: (notification) => void callbacks.current.onNotify?.(notification),
@@ -219,20 +234,26 @@ export default function TerminalDom({
         <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
       </div>
       <div role="group" aria-label="Terminal keys" className="flex shrink-0 overflow-x-auto border-t bg-background">
-        {APP_KEY_ROW.map(({ key, label, name }) => (
+        {(held.Fn ? FN_ROW : APP_KEY_ROW).map(({ key, label, name }) => (
           <button
             key={key}
             type="button"
             aria-label={name}
-            aria-pressed={key === "Control" || key === "Alt" ? held[key] : undefined}
+            aria-pressed={isLatch(key) ? held[key] : undefined}
             className={KEY_CLASS}
             onPointerDown={(event) => event.preventDefault()}
-            onClick={() => terminal.current?.press(key)}
+            onClick={() => {
+              void callbacks.current.onHaptic()
+              terminal.current?.press(key)
+            }}
           >
             {label}
           </button>
         ))}
-        <button type="button" className={KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => void callbacks.current.onPaste()}>
+        <button type="button" className={KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => {
+          void callbacks.current.onHaptic()
+          void callbacks.current.onPaste()
+        }}>
           {PASTE}
         </button>
         <button

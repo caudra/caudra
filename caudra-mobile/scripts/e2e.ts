@@ -425,6 +425,8 @@ async function terminalKeyboard(maestro: (name: string) => Promise<string>) {
     await until("the app's activity to resume", resumed, RESUME_WAIT_MS)
     await keyboardStaysDown("as the app came back")
     await maestro("terminal-keyboard-type")
+    // The field takes keys only once the tap's focus settled, else the line's first keys go missing.
+    await keyboardStaysDown("for the tap that hands the screen the hardware keyboard")
     await run(ADB, ["-s", SERIAL, "shell", "input", "text", HARDWARE_LINE])
     await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_ENTER"])
     await maestro("terminal-keyboard-finish")

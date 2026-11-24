@@ -5,7 +5,6 @@ import { router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
-import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
 import { ARCHIVED_ROUTE, DEVICES_ROUTE, notificationCheckHref, TERMINALS_ROUTE, USAGE_ROUTE } from "~/navigation/routes"
@@ -25,15 +24,18 @@ import { ActionMenu } from "~/ui/action-menu"
 import { Button } from "~/ui/button"
 import { EmptyState } from "~/ui/empty-state"
 import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
+import type { ScreenKind } from "~/ui/screen-choices"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
-import { chooseKeepAwake, KEEP_SCREEN_ON, useKeepAwakeChoice } from "~/ui/keep-awake"
+import { chooseKeepAwake, useKeepAwakeChoice } from "~/ui/keep-awake"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
 import { SectionScroll } from "~/ui/section-scroll"
 import { Switch } from "~/ui/switch"
 import { applePush, push } from "../../modules/push"
+import { terminalKeys } from "../../modules/terminal-keys"
+import { chooseTerminalPreference, useTerminalPreference, type TerminalPreferences } from "~/terminal/preferences"
 
 const TITLE = "Settings"
 const APP_NAME = "Caudra"
@@ -80,16 +82,27 @@ const USAGE = "Usage"
 const TERMINALS = "Terminals"
 const NOTIFICATION_POLICY = "Quiet hours and finished turns"
 const MORE_FOR = "More for"
-const FULL_SCREEN_TERMINALS = "Open terminals in full screen"
-const FULL_SCREEN_CHATS = "Open chats in full screen"
-const FULL_SCREEN_SETS = "Full screen and Exit full screen in a terminal or chat change these too."
-const FULL_SCREEN_DETAIL = Platform.select({
-  android: `${FULL_SCREEN_SETS} Swipe in from an edge of the screen to show the system bars for a moment.`,
-  default: FULL_SCREEN_SETS,
-})
-const KEEP_AWAKE_TERMINALS = "Keep the screen on in terminals"
-const KEEP_AWAKE_CHATS = "Keep the screen on in chats"
-const KEEP_AWAKE_DETAIL = "The screen stays on only while the terminal or chat is open and the app is in the foreground. Keep screen on and Let screen turn off in a terminal or chat change these too."
+const TERMINAL = "Terminal"
+const CHATS = "Chats"
+/** What Settings calls each kind of screen, in its switches' labels and test IDs. */
+const SCREENS: Record<ScreenKind, string> = { terminal: "terminals", chat: "chats" }
+const SWIPE_FOR_BARS = Platform.select({ android: " Swipe in from an edge of the screen to show the system bars for a moment.", default: "" })
+const screenDetail = (where: string) =>
+  `Full screen, Exit full screen, Keep screen on and Let screen turn off in a ${where} change these too. The screen stays on only while the ${where} is open and the app is in the foreground.${SWIPE_FOR_BARS}`
+const VOLUME_KEYS = "Volume keys as Ctrl and Fn"
+const VOLUME_KEYS_DETAIL = "Volume down holds Ctrl and volume up holds Fn for the next key. With Fn, W, A, S and D are the arrows, P and N page up and down, T is Tab, E is Escape, and the digits are F1 to F10. A hardware keyboard's own volume keys still change the volume."
+const BACK_ESCAPE = "Back sends Escape"
+const BACK_ESCAPE_DETAIL = "Back sends Escape instead of leaving the terminal or full screen. The back arrow and Exit full screen still do."
+const HAPTICS = "Haptic feedback"
+const HAPTICS_DETAIL = "The phone vibrates briefly for each extra key and for the terminal's bell, if Android's touch feedback is on."
+/** The terminal preferences this platform can keep. Only Android has the volume, Back and haptic hooks. */
+const KEY_PREFERENCES: { key: keyof TerminalPreferences; testID: string; label: string; detail: string }[] = terminalKeys
+  ? [
+      { key: "volumeKeys", testID: "terminal-volume-keys", label: VOLUME_KEYS, detail: VOLUME_KEYS_DETAIL },
+      { key: "backSendsEscape", testID: "terminal-back-escape", label: BACK_ESCAPE, detail: BACK_ESCAPE_DETAIL },
+      { key: "haptics", testID: "terminal-haptics", label: HAPTICS, detail: HAPTICS_DETAIL },
+    ]
+  : []
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 const DEVICES_ID = "settings-devices"
@@ -238,26 +251,35 @@ function ChoiceSwitch({ testID, label, value, onChange }: { testID: string; labe
   )
 }
 
-function FullScreenSettings() {
-  const terminal = useFullScreenChoice("terminal")
-  const chat = useFullScreenChoice("chat")
+/** How a kind of screen opens and whether it keeps the display on. */
+function ScreenSettings({ kind }: { kind: ScreenKind }) {
+  const full = useFullScreenChoice(kind)
+  const kept = useKeepAwakeChoice(kind)
+  const screens = SCREENS[kind]
   return (
     <View className="gap-3">
-      <ChoiceSwitch testID="full-screen-terminals" label={FULL_SCREEN_TERMINALS} value={terminal} onChange={(full) => chooseFullScreen("terminal", full)} />
-      <ChoiceSwitch testID="full-screen-chats" label={FULL_SCREEN_CHATS} value={chat} onChange={(full) => chooseFullScreen("chat", full)} />
-      <Text className="text-muted-foreground">{FULL_SCREEN_DETAIL}</Text>
+      <ChoiceSwitch testID={`full-screen-${screens}`} label={`Open ${screens} in full screen`} value={full} onChange={(value) => chooseFullScreen(kind, value)} />
+      <ChoiceSwitch testID={`keep-awake-${screens}`} label={`Keep the screen on in ${screens}`} value={kept} onChange={(value) => chooseKeepAwake(kind, value)} />
+      <Text className="text-muted-foreground">{screenDetail(kind)}</Text>
     </View>
   )
 }
 
-function KeepAwakeSettings() {
-  const terminal = useKeepAwakeChoice("terminal")
-  const chat = useKeepAwakeChoice("chat")
+function TerminalPreferenceSwitch({ preference, testID, label, detail }: { preference: keyof TerminalPreferences; testID: string; label: string; detail: string }) {
+  const value = useTerminalPreference(preference)
   return (
     <View className="gap-3">
-      <ChoiceSwitch testID="keep-awake-terminals" label={KEEP_AWAKE_TERMINALS} value={terminal} onChange={(kept) => chooseKeepAwake("terminal", kept)} />
-      <ChoiceSwitch testID="keep-awake-chats" label={KEEP_AWAKE_CHATS} value={chat} onChange={(kept) => chooseKeepAwake("chat", kept)} />
-      <Text className="text-muted-foreground">{KEEP_AWAKE_DETAIL}</Text>
+      <ChoiceSwitch testID={testID} label={label} value={value} onChange={(chosen) => chooseTerminalPreference(preference, chosen)} />
+      <Text className="text-muted-foreground">{detail}</Text>
+    </View>
+  )
+}
+
+function TerminalSettings() {
+  return (
+    <View className="gap-3">
+      <ScreenSettings kind="terminal" />
+      {KEY_PREFERENCES.map(({ key, ...preference }) => <TerminalPreferenceSwitch key={key} preference={key} {...preference} />)}
     </View>
   )
 }
@@ -332,8 +354,8 @@ export default function SettingsScreen() {
           </>}
         </> },
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
-        { key: "full-screen", title: FULL_SCREEN, icon: icons.fullScreen, body: <FullScreenSettings /> },
-        { key: "keep-awake", title: KEEP_SCREEN_ON, icon: icons.keepScreenOn, body: <KeepAwakeSettings /> },
+        { key: "terminal", title: TERMINAL, icon: icons.terminal, body: <TerminalSettings /> },
+        { key: "chats", title: CHATS, icon: icons.chats, body: <ScreenSettings kind="chat" /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
           {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}
           {servers.map((server) => <ServerSettings key={server.id} server={server} />)}

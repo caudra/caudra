@@ -139,6 +139,7 @@ export const icons = {
   queue: ListOrderedIcon,
   next: ArrowUpIcon,
   guide: MessageSquareIcon,
+  chats: MessageSquareIcon,
   usage: GaugeIcon,
   changes: GitBranchIcon,
   diff: FileDiffIcon,
