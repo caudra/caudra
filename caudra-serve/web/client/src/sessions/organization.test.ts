@@ -12,6 +12,8 @@ import {
   JUST_NOW,
   organize,
   pinOrder,
+  MAX_PLAN_STEPS,
+  planLine,
   planOf,
   railRows,
   recentGroup,
@@ -91,6 +93,62 @@ test.each<[string, Partial<SessionStatus>, boolean, { done: number; total: numbe
   const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
 
   expect(planOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toEqual(expected)
+})
+
+const LONG_PLAN_STEPS = 20
+const LONG_PLAN_FOCUS = 15
+const longPlan = Array.from({ length: LONG_PLAN_STEPS }, (_, index) => ({
+  content: `Step ${index}`,
+  priority: "high" as const,
+  status: index < LONG_PLAN_FOCUS ? ("completed" as const) : index === LONG_PLAN_FOCUS ? ("in_progress" as const) : ("pending" as const),
+}))
+const loadedWith = (plan: typeof LOADED_PLAN) => ({ [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan } })
+
+test("a loaded plan's line names its steps, and keeps one object while the list stays", () => {
+  const state = { statuses: { [ROW.id]: { ...status("working"), todos: TOLD_TODOS } }, sessions: loadedWith(LOADED_PLAN) }
+  const line = planLine(state, ROW.id)
+
+  expect(line).toEqual({
+    steps: [
+      { text: "Review", status: "completed" },
+      { text: "Merge", status: "pending" },
+    ],
+    before: 0,
+    after: 0,
+    done: 1,
+    total: 2,
+  })
+  expect(planLine(state, ROW.id)).toBe(line!)
+})
+
+test("a long loaded plan's line shows a window around the step in progress, and counts the rest", () => {
+  const line = planLine({ statuses: {}, sessions: loadedWith(longPlan) }, ROW.id)!
+
+  expect(line.steps).toHaveLength(MAX_PLAN_STEPS)
+  expect(line.before + line.steps.length + line.after).toBe(LONG_PLAN_STEPS)
+  expect(line.before).toBe(LONG_PLAN_STEPS - MAX_PLAN_STEPS)
+  expect(line.after).toBe(0)
+  expect(line.steps.some((step) => step.status === "in_progress")).toBe(true)
+  expect(line.done).toBe(LONG_PLAN_FOCUS)
+})
+
+test.each<[string, Partial<TodoSummary>, number, number]>([
+  ["at the start", { first: 0, total: 4 }, 0, 0],
+  ["in the middle", { first: 3, total: 10 }, 3, 3],
+])("a told plan's line %s keeps what the status windowed", (_, window, before, after) => {
+  const todos = { ...TOLD_TODOS, ...window }
+  const line = planLine({ statuses: { [ROW.id]: { ...status("working"), todos } }, sessions: {} }, ROW.id)!
+
+  expect(line.steps.map((step) => step.text)).toEqual(["Read", "Edit", "Test", "Ship"])
+  expect([line.before, line.after, line.done, line.total]).toEqual([before, after, TOLD_TODOS.done, window.total!])
+})
+
+test.each<[string, Partial<SessionStatus>]>([
+  ["a holder that went offline", { todos: TOLD_TODOS, offline: true }],
+  ["an emptied list", { todos: { ...TOLD_TODOS, items: [], total: 0 } }],
+  ["no list", {}],
+])("%s draws no plan line", (_, told) => {
+  expect(planLine({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions: {} }, ROW.id)).toBeNull()
 })
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }

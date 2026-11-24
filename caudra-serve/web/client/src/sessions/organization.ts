@@ -1,9 +1,12 @@
 import { isSecretAsk } from "@/chat/question"
-import { doneCount, todosOf } from "@/chat/todos/model"
+import { doneCount, firstShown, todosOf, type TodoStatus } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
+
+/** The most steps a plan line shows; the server tells as many of a session's plan. */
+export const MAX_PLAN_STEPS = 12
 
 export type Attention = "approval" | "secret" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
@@ -65,6 +68,64 @@ export function planOf(state: Pick<AppState, "statuses" | "sessions">, id: strin
   const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
   const todos = status?.offline ? undefined : status?.todos
   return todos === undefined || todos.total === 0 ? null : { done: todos.done, total: todos.total }
+}
+
+/** One step of a plan as a line of steps shows it. */
+export interface PlanStep {
+  text: string
+  status: TodoStatus
+}
+
+/** A window of a plan's steps around the one in focus, how many steps sit
+ * before and after it, and how many of all of them are done. */
+export interface PlanLine {
+  steps: PlanStep[]
+  before: number
+  after: number
+  done: number
+  total: number
+}
+
+const planLines = new WeakMap<object, PlanLine>()
+
+function memoLine(source: object, build: () => PlanLine): PlanLine {
+  let line = planLines.get(source)
+  if (line === undefined) {
+    line = build()
+    planLines.set(source, line)
+  }
+  return line
+}
+
+/** The steps of the plan of the session `id`, from the same lists as
+ * {@link planOf}: at most {@link MAX_PLAN_STEPS} around the step in focus,
+ * the same object while the list does not change. Null without a list. */
+export function planLine(state: Pick<AppState, "statuses" | "sessions">, id: string): PlanLine | null {
+  if (Object.hasOwn(state.sessions, id)) {
+    const plan = todosOf(state.sessions[id], null)
+    if (plan.length === 0) return null
+    return memoLine(plan, () => {
+      const first = firstShown(plan, MAX_PLAN_STEPS)
+      const shown = plan.slice(first, first + MAX_PLAN_STEPS)
+      return {
+        steps: shown.map(({ content, status }) => ({ text: content, status })),
+        before: first,
+        after: plan.length - first - shown.length,
+        done: doneCount(plan),
+        total: plan.length,
+      }
+    })
+  }
+  const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
+  const todos = status?.offline ? undefined : status?.todos
+  if (todos === undefined || todos.total === 0) return null
+  return memoLine(todos, () => ({
+    steps: todos.items.map(({ text, status }) => ({ text, status })),
+    before: todos.first,
+    after: Math.max(0, todos.total - todos.first - todos.items.length),
+    done: todos.done,
+    total: todos.total,
+  }))
 }
 
 /** Whether a session waits on the user rather than works or rests. */
