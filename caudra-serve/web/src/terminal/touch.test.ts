@@ -24,7 +24,8 @@ const RESTED_MS = 500
 
 const at = (dy: number, dx = 0): Point => ({ x: START.x + dx, y: START.y + dy })
 const down = (touches: Point[], now = 0): TouchInput => ({ kind: "down", touches, now, fontSize: FONT })
-const move = (touches: Point[], now = 0): TouchInput => ({ kind: "move", touches, now, cellHeight: CELL })
+const move = (touches: Point[], now = 0, sideways = false): TouchInput => ({ kind: "move", touches, now, cellHeight: CELL, sideways })
+const swipe = (touches: Point[], now = 0) => move(touches, now, true)
 const up = (touches: Point[], now: number, fling = true): TouchInput => ({ kind: "up", touches, now, fling })
 const frame = (now: number): TouchInput => ({ kind: "frame", now, cellHeight: CELL })
 
@@ -66,11 +67,68 @@ test("what falls short of a line carries over to the next move", () => {
   expect(lines(effects)).toBe(Math.trunc((SLOP_PX + 1 + 3 * (CELL / 2)) / CELL))
 })
 
-test("a sideways drag scrolls nothing until every finger lifts", () => {
+const columns = (effects: Effect[]) => effects.reduce((sum, effect) => sum + effect.columns, 0)
+
+test("a sideways drag scrolls nothing until every finger lifts, where the target does not scroll sideways", () => {
   const { gesture, effects } = run(down([START]), move([at(2, 4 * SLOP_PX)]), move([at(5 * CELL, 4 * SLOP_PX)]))
 
   expect(gesture.kind).toBe("spent")
   expect(lines(effects)).toBe(0)
+  expect(columns(effects)).toBe(0)
+})
+
+test.each([
+  ["left turns the wheel right", -(3 * CELL + 5), 3],
+  ["right turns the wheel left", 3 * CELL + 5, -3],
+])("a finger dragged sideways %s, a line's height a step", (_, dx, expected) => {
+  const { gesture, effects } = run(down([START]), swipe([at(1, dx / 2)], 10), swipe([at(2, dx)], 20))
+
+  expect(gesture.kind).toBe("sideways")
+  expect(columns(effects)).toBe(expected)
+  expect(lines(effects)).toBe(0)
+  expect(effects.at(-1)).toMatchObject({ at: at(2, dx), claimed: true })
+})
+
+test("what falls short of a sideways step carries over to the next move", () => {
+  const steps = Array.from({ length: 4 }, (_, index) => swipe([at(0, -(SLOP_PX + 1) - index * (CELL / 2))], index))
+
+  const { effects } = run(down([START]), ...steps)
+
+  expect(columns(effects)).toBe(Math.trunc((SLOP_PX + 1 + 3 * (CELL / 2)) / CELL))
+})
+
+test("a drag keeps the axis it started on", () => {
+  const sideways = run(down([START]), swipe([at(0, -2 * CELL)], 10), swipe([at(-10 * CELL, -2 * CELL)], 20))
+  const upright = run(down([START]), swipe([at(-2 * CELL)], 10), swipe([at(-2 * CELL, -10 * CELL)], 20))
+
+  expect([columns(sideways.effects), lines(sideways.effects)]).toEqual([2, 0])
+  expect([columns(upright.effects), lines(upright.effects)]).toEqual([0, 2])
+})
+
+test("a sideways drag does not fling", () => {
+  const speed = 4 * FLING_MIN_PX_PER_MS
+  const moves = [1, 2, 3].map((index) => swipe([at(0, -index * speed * FRAME_MS - SLOP_PX)], index * FRAME_MS))
+  const lifted = 3 * FRAME_MS
+
+  const { gesture, effects } = run(down([START]), ...moves, up([], lifted), frame(lifted + FRAME_MS))
+
+  expect(gesture).toEqual(IDLE)
+  expect(effects.slice(-2).every((effect) => effect.columns === 0 && effect.lines === 0)).toBe(true)
+})
+
+test("a second finger turns a sideways drag into a pinch", () => {
+  const { gesture, effects } = run(down([START]), swipe([at(0, -2 * CELL)], 10), down(apart(100), 20), swipe(apart(200), 30))
+
+  expect(gesture.kind).toBe("pinching")
+  expect(columns(effects.slice(2))).toBe(0)
+  expect(effects.at(-1)!.resize).toBe(2 * FONT)
+})
+
+test("a selection's sideways drag extends it where the target scrolls sideways", () => {
+  const { effects } = run(down([START]), hold(), swipe([at(0, -5 * CELL)], 600))
+
+  expect(extensions(effects)).toEqual([at(0, -5 * CELL)])
+  expect(columns(effects)).toBe(0)
 })
 
 /** A quick drag up that lifts at once, then the frames after it. */

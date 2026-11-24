@@ -2,7 +2,9 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { DEFAULT_FONT_SIZE } from "@/terminal/font-size"
 import type { PlacedMark } from "@/terminal/link"
+import { renderService } from "#web/terminal/measure"
 import { openTerminalSession, type TerminalSession, type TerminalSessionHost } from "#web/terminal/session"
+import type { Point } from "#web/terminal/touch"
 
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
@@ -461,6 +463,64 @@ test("a live mark written before a reset does not end the next replay", async ()
   session.reset()
   await draw(session, BELL)
   expect(bell).not.toHaveBeenCalled()
+})
+
+const CELL_WIDTH = 10
+const CELL_HEIGHT = 20
+const SWIPE_FROM: Point = { x: 200, y: 30 }
+/** Two steps of a line's height and a pixel to the left. */
+const SWIPED_LEFT: Point = { x: SWIPE_FROM.x - 2 * CELL_HEIGHT - 1, y: SWIPE_FROM.y }
+const SWIPED_RIGHT: Point = { x: SWIPE_FROM.x + 2 * CELL_HEIGHT + 1, y: SWIPE_FROM.y }
+const SIDEWAYS = { touchScrollsSideways: true }
+const WHEEL_REPORTS = "\x1b[?1000h"
+const SGR_REPORTS = "\x1b[?1006h"
+const SGR_PIXEL_REPORTS = "\x1b[?1016h"
+const ALTERNATE_SCREEN = "\x1b[?1049h"
+const APPLICATION_CURSOR = "\x1b[?1h"
+
+/** Gives the screen the cell size a browser would measure, which the test page leaves at zero. */
+function measure(session: TerminalSession) {
+  const css = renderService(session.xterm).dimensions!.css
+  Object.assign(css.cell, { width: CELL_WIDTH, height: CELL_HEIGHT })
+  Object.assign(css.canvas, { width: session.xterm.cols * CELL_WIDTH, height: session.xterm.rows * CELL_HEIGHT })
+}
+
+function swipe(session: TerminalSession, to: Point) {
+  const element = session.xterm.element!.parentElement!
+  const touches = (point: Point) => [new Touch({ identifier: 0, target: element, clientX: point.x, clientY: point.y })]
+  element.dispatchEvent(new TouchEvent("touchstart", { touches: touches(SWIPE_FROM), cancelable: true }))
+  element.dispatchEvent(new TouchEvent("touchmove", { touches: touches(to), cancelable: true }))
+  element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+}
+
+test.each<[string, string, Point, [string, boolean]]>([
+  ["SGR wheel right as the finger goes left", WHEEL_REPORTS + SGR_REPORTS, SWIPED_LEFT, ["\x1b[<67;16;2M", false]],
+  ["SGR wheel left as the finger goes right", WHEEL_REPORTS + SGR_REPORTS, SWIPED_RIGHT, ["\x1b[<66;25;2M", false]],
+  ["SGR pixel wheel right at the finger's pixel", WHEEL_REPORTS + SGR_PIXEL_REPORTS, SWIPED_LEFT, ["\x1b[<67;159;30M", false]],
+  ["default encoded wheel right", WHEEL_REPORTS, SWIPED_LEFT, ["\x1b[Mc0\"", true]],
+  ["Right arrow on the alternate screen", ALTERNATE_SCREEN, SWIPED_LEFT, ["\x1b[C", false]],
+  ["Left arrow on the alternate screen", ALTERNATE_SCREEN, SWIPED_RIGHT, ["\x1b[D", false]],
+  ["application Right arrow on the alternate screen", ALTERNATE_SCREEN + APPLICATION_CURSOR, SWIPED_LEFT, ["\x1bOC", false]],
+])("a sideways swipe sends %s, once a step", async (_, modes, to, sent) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, SIDEWAYS)
+  measure(session)
+  await draw(session, modes)
+  swipe(session, to)
+  expect(input.mock.calls).toEqual([sent, sent])
+})
+
+test.each([
+  ["on the normal screen without mouse reports", SIDEWAYS, ""],
+  ["without the option", {}, WHEEL_REPORTS + SGR_REPORTS],
+  ["on the alternate screen without the option", {}, ALTERNATE_SCREEN],
+])("a sideways swipe sends nothing %s", async (_, options, modes) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, options)
+  measure(session)
+  await draw(session, modes)
+  swipe(session, SWIPED_LEFT)
+  expect(input).not.toHaveBeenCalled()
 })
 
 test.each([

@@ -32,15 +32,19 @@ export type Gesture =
   | { kind: "pending"; start: Point; since: number; samples: Sample[] }
   | { kind: "scrolling"; at: Point; carried: number; samples: Sample[] }
   | { kind: "flinging"; at: Point; carried: number; velocity: number; last: number }
+  /** A drag wider than tall, where the target scrolls sideways, turns the wheel sideways. */
+  | { kind: "sideways"; at: Point; carried: number }
   | { kind: "pinching"; distance: number; base: number; size: number }
   /** A long press selected a word, and the finger's drag extends the selection. */
   | { kind: "selecting" }
-  /** Fingers stay down after a pinch or a sideways drag, and do nothing until all lift. */
+  /** Fingers stay down after a pinch or a sideways drag the target does not scroll, and do
+   * nothing until all lift. */
   | { kind: "spent" }
 
 export type TouchInput =
   | { kind: "down"; touches: Point[]; now: number; fontSize: number }
-  | { kind: "move"; touches: Point[]; now: number; cellHeight: number }
+  /** `sideways` where the target scrolls sideways. */
+  | { kind: "move"; touches: Point[]; now: number; cellHeight: number; sideways: boolean }
   | { kind: "up"; touches: Point[]; now: number; fling: boolean }
   | { kind: "frame"; now: number; cellHeight: number }
   /** `LONG_PRESS_MS` passed since the last finger went down, where long presses select. */
@@ -49,6 +53,8 @@ export type TouchInput =
 export interface Effect {
   /** Lines to scroll, toward newer output when positive, at the finger. */
   lines: number
+  /** Steps to turn the wheel sideways, toward the right when positive, at the finger. */
+  columns: number
   at: Point | null
   /** A font size to show while the pinch goes on. */
   resize: number | null
@@ -65,12 +71,17 @@ export interface Effect {
 }
 
 export const IDLE: Gesture = { kind: "idle" }
-const NOTHING: Effect = { lines: 0, at: null, resize: null, resized: null, claimed: false, select: null, extend: null, tapped: false }
+const NOTHING: Effect = { lines: 0, columns: 0, at: null, resize: null, resized: null, claimed: false, select: null, extend: null, tapped: false }
 
 /** Whether a touch drag scrolls the scrollback, rather than turning the wheel for the program on
  * the alternate screen or the one that takes wheel reports. */
 export function scrollsBack(buffer: IBuffer["type"], mouse: IModes["mouseTrackingMode"]): boolean {
-  return buffer === "normal" && !WHEEL_REPORTS.has(mouse)
+  return buffer === "normal" && !reportsWheel(mouse)
+}
+
+/** Whether the program asked xterm to report the wheel. */
+export function reportsWheel(mouse: IModes["mouseTrackingMode"]): boolean {
+  return WHEEL_REPORTS.has(mouse)
 }
 
 function spread([first, second]: Point[]): number {
@@ -81,12 +92,12 @@ function recent(samples: Sample[], now: number): Sample[] {
   return samples.filter((sample) => now - sample.at <= VELOCITY_WINDOW_MS)
 }
 
-/** Scrolls `carried` pixels on by `pixels`, in whole lines, keeping the rest for the next move. */
-function scrolled(carried: number, pixels: number, cellHeight: number): { lines: number; carried: number } {
+/** Scrolls `carried` pixels on by `pixels`, in whole steps of a line's height, keeping the rest for the next move. */
+function scrolled(carried: number, pixels: number, cellHeight: number): { steps: number; carried: number } {
   const total = carried + pixels
-  if (cellHeight <= 0) return { lines: 0, carried: total }
-  const lines = Math.trunc(total / cellHeight)
-  return { lines, carried: total - lines * cellHeight }
+  if (cellHeight <= 0) return { steps: 0, carried: total }
+  const steps = Math.trunc(total / cellHeight)
+  return { steps, carried: total - steps * cellHeight }
 }
 
 /** The speed the screen scrolls at as the finger lifts, in pixels per millisecond toward newer output. */
@@ -110,7 +121,7 @@ function down(gesture: Gesture, touches: Point[], now: number, fontSize: number)
   return [gesture, NOTHING]
 }
 
-function move(gesture: Gesture, touches: Point[], now: number, cellHeight: number): [Gesture, Effect] {
+function move(gesture: Gesture, touches: Point[], now: number, cellHeight: number, sideways: boolean): [Gesture, Effect] {
   const at = touches[0]
   if (at === undefined) return [gesture, NOTHING]
   switch (gesture.kind) {
@@ -118,11 +129,18 @@ function move(gesture: Gesture, touches: Point[], now: number, cellHeight: numbe
       const dx = Math.abs(at.x - gesture.start.x)
       const dy = Math.abs(at.y - gesture.start.y)
       if (Math.max(dx, dy) <= SLOP_PX) return [gesture, NOTHING]
-      if (dx > dy) return [{ kind: "spent" }, NOTHING]
-      return move({ kind: "scrolling", at: gesture.start, carried: 0, samples: gesture.samples }, touches, now, cellHeight)
+      if (dx > dy) {
+        if (!sideways) return [{ kind: "spent" }, NOTHING]
+        return move({ kind: "sideways", at: gesture.start, carried: 0 }, touches, now, cellHeight, sideways)
+      }
+      return move({ kind: "scrolling", at: gesture.start, carried: 0, samples: gesture.samples }, touches, now, cellHeight, sideways)
+    }
+    case "sideways": {
+      const { steps: columns, carried } = scrolled(gesture.carried, gesture.at.x - at.x, cellHeight)
+      return [{ kind: "sideways", at, carried }, { ...NOTHING, columns, at, claimed: true }]
     }
     case "scrolling": {
-      const { lines, carried } = scrolled(gesture.carried, gesture.at.y - at.y, cellHeight)
+      const { steps: lines, carried } = scrolled(gesture.carried, gesture.at.y - at.y, cellHeight)
       const samples = [...recent(gesture.samples, now), { y: at.y, at: now }]
       return [{ kind: "scrolling", at, carried, samples }, { ...NOTHING, lines, at, claimed: true }]
     }
@@ -167,7 +185,7 @@ function frame(gesture: Gesture, now: number, cellHeight: number): [Gesture, Eff
   if (gesture.kind !== "flinging") return [gesture, NOTHING]
   const elapsed = Math.max(0, now - gesture.last)
   const velocity = gesture.velocity * Math.exp(-elapsed / FLING_DECAY_MS)
-  const { lines, carried } = scrolled(gesture.carried, gesture.velocity * elapsed, cellHeight)
+  const { steps: lines, carried } = scrolled(gesture.carried, gesture.velocity * elapsed, cellHeight)
   const next: Gesture = Math.abs(velocity) < FLING_STOP_PX_PER_MS ? IDLE : { ...gesture, carried, velocity, last: now }
   return [next, { ...NOTHING, lines, at: gesture.at }]
 }
@@ -178,7 +196,7 @@ export function step(gesture: Gesture, event: TouchInput): [Gesture, Effect] {
     case "down":
       return down(gesture, event.touches, event.now, event.fontSize)
     case "move":
-      return move(gesture, event.touches, event.now, event.cellHeight)
+      return move(gesture, event.touches, event.now, event.cellHeight, event.sideways)
     case "up":
       return up(gesture, event.touches, event.now, event.fling)
     case "frame":
@@ -192,6 +210,9 @@ export interface TouchTarget {
   cellHeight(): number
   fontSize(): number
   scroll(lines: number, at: Point): void
+  /** Where given, a sideways drag turns the wheel `columns` steps, toward the right when positive,
+   * as a touchpad's sideways scroll does. */
+  scrollSideways?(columns: number, at: Point): void
   /** Shows `fontSize` on this terminal while a pinch goes on. */
   resize(fontSize: number): void
   /** Keeps the font size a pinch ended on. */
@@ -213,8 +234,9 @@ function points(list: TouchList): Point[] {
 }
 
 /** Turns a finger's drag on `element` into scrolling, with a fling as it lifts unless the reader
- * asked for less motion, a pinch into a font size, and, for a target that selects, a long press
- * into a selection and a tap into none. */
+ * asked for less motion, a pinch into a font size, for a target that scrolls sideways, a sideways
+ * drag into sideways wheel steps, and, for a target that selects, a long press into a selection
+ * and a tap into none. */
 export function attachTouch(element: HTMLElement, target: TouchTarget): { dispose: () => void } {
   let gesture = IDLE
   let pending = 0
@@ -224,6 +246,7 @@ export function attachTouch(element: HTMLElement, target: TouchTarget): { dispos
     const [next, effect] = step(gesture, event)
     gesture = next
     if (effect.lines !== 0 && effect.at !== null) target.scroll(effect.lines, effect.at)
+    if (effect.columns !== 0 && effect.at !== null) target.scrollSideways?.(effect.columns, effect.at)
     if (effect.resize !== null) target.resize(effect.resize)
     if (effect.resized !== null) target.resized(effect.resized)
     if (effect.select !== null) selection?.start(effect.select)
@@ -245,7 +268,7 @@ export function attachTouch(element: HTMLElement, target: TouchTarget): { dispos
     }
   }
   const moved = (event: TouchEvent) => {
-    if (apply({ kind: "move", touches: points(event.touches), now: performance.now(), cellHeight: target.cellHeight() })) {
+    if (apply({ kind: "move", touches: points(event.touches), now: performance.now(), cellHeight: target.cellHeight(), sideways: target.scrollSideways !== undefined })) {
       event.preventDefault()
     }
   }

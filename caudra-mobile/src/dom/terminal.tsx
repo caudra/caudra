@@ -234,7 +234,7 @@ export default function TerminalDom({
   useEffect(() => {
     const element = host.current
     if (element === null) return
-    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true, touchSelects: true, advertisesClipboard: true, appearance: latestAppearance.current }, {
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true, touchSelects: true, touchScrollsSideways: true, advertisesClipboard: true, appearance: latestAppearance.current }, {
       input: (data, binary) => callbacks.current.onInput(data, binary),
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),

@@ -11,12 +11,12 @@ import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
-import { measuredSize, renderService } from "#web/terminal/measure"
+import { coreMouseService, measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, capabilityAnswers, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
 import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
-import { attachTouch, REDUCED_MOTION, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
+import { attachTouch, REDUCED_MOTION, reportsWheel, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000
@@ -78,6 +78,10 @@ const OFF_LATCH = "off"
 /** Held for the next key only. */
 const ONCE_LATCH = "once"
 const LOCKED_LATCH = "locked"
+/** xterm's `CoreMouseButton.WHEEL`, and its `CoreMouseAction`s for the wheel's sideways turns. */
+const WHEEL_BUTTON = 4
+const WHEEL_LEFT = 2
+const WHEEL_RIGHT = 3
 
 type LatchState = typeof OFF_LATCH | typeof ONCE_LATCH | typeof LOCKED_LATCH
 
@@ -93,6 +97,9 @@ interface SessionOptions {
   /** Reports `OSC 52` through XTGETTCAP's `Ms`, so programs such as Neovim copy and paste through
    * it, and answers a clipboard read the host refuses with an empty clipboard, so they never wait. */
   advertisesClipboard?: boolean
+  /** A sideways drag turns the wheel sideways for a program that takes wheel reports, and sends
+   * Left or Right arrows on the alternate screen otherwise. */
+  touchScrollsSideways?: boolean
 }
 
 type InputSequence = number | null | void
@@ -450,6 +457,27 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       xterm.clearSelection()
     },
   }
+  // xterm's own wheel reports ignore `deltaX`, so the sideways turn goes to its encoder directly.
+  const scrollSideways = (columns: number, at: Point) => {
+    const turns = Math.abs(columns)
+    if (reportsWheel(xterm.modes.mouseTrackingMode)) {
+      const screen = screenGeometry()
+      if (screen === null) return
+      const { col, row } = cellAt(at, screen)
+      const pixel = (offset: number, extent: number) => Math.floor(Math.min(Math.max(offset, 0), extent - 1))
+      const x = pixel(at.x - screen.left, screen.cols * screen.cellWidth)
+      const y = pixel(at.y - screen.top, screen.rows * screen.cellHeight)
+      const action = columns > 0 ? WHEEL_RIGHT : WHEEL_LEFT
+      const mouse = coreMouseService(xterm)
+      for (let turned = 0; turned < turns; turned++) {
+        mouse.triggerMouseEvent({ col, row, x, y, button: WHEEL_BUTTON, action, ctrl: false, alt: false, shift: false })
+      }
+    } else if (xterm.buffer.active.type === ALTERNATE_BUFFER) {
+      const modes = { applicationCursor: xterm.modes.applicationCursorKeysMode, control: false, alt: false }
+      const arrow = extraKeyBytes(columns > 0 ? "ArrowRight" : "ArrowLeft", modes)
+      for (let turned = 0; turned < turns; turned++) xterm.input(arrow, true)
+    }
+  }
   const touches = attachTouch(element, {
     cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
     fontSize: () => xterm.options.fontSize ?? options.fontSize,
@@ -460,6 +488,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     resize: setFontSize,
     resized: host.fontSizeSettled,
     ...(options.touchSelects ? { selection: touchSelection } : {}),
+    ...(options.touchScrollsSideways ? { scrollSideways } : {}),
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
