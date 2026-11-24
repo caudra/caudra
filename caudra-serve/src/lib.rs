@@ -77,8 +77,8 @@ use std::pin::{Pin, pin};
 use std::process;
 #[cfg(unix)]
 use std::ptr;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -522,6 +522,7 @@ pub struct Server {
     pair_interfaces: Vec<PairInterface>,
     auth: Arc<Auth>,
     stop: CancellationToken,
+    cause: StopCause,
     runtime: Handle,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
     #[cfg(test)]
@@ -757,10 +758,12 @@ impl Server {
         let browsers = projects.browsers();
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
             signals,
             stop.clone(),
             Arc::clone(&changing),
+            cause.clone(),
         ));
         let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
             auth: Arc::clone(&auth),
@@ -854,6 +857,7 @@ impl Server {
             pair_interfaces,
             auth,
             stop,
+            cause,
             runtime: handle,
             thread: Some(thread),
             #[cfg(test)]
@@ -941,6 +945,12 @@ impl Server {
         }
     }
 
+    /// What tells, once [`Self::wait`] returned, the signal that stopped
+    /// the server.
+    pub fn stop_cause(&self) -> StopCause {
+        self.cause.clone()
+    }
+
     /// Blocks until a stop is requested and the server has wound down: its
     /// sockets closed, its sessions stopped, and its claim let go.
     pub fn wait(mut self) -> Result<(), ServeError> {
@@ -1004,32 +1014,79 @@ fn finish_worktree_changes(changing: &Changing) -> Result<(), ServeError> {
     }
 }
 
-/// Stops the server at the first stop request, and ends its wait for the
-/// worktree changes at any after it.
+/// Stops the server at the first stop request, which `cause` keeps unless
+/// the server was already stopping, and ends its wait for the worktree
+/// changes at any after it.
 async fn hear_stop_requests(
     mut requests: impl StopRequests,
     stop: CancellationToken,
     changing: Arc<Changing>,
+    cause: StopCause,
 ) {
     loop {
         let request = requests.recv().await;
         if stop.is_cancelled() {
             tracing::warn!(
-                request,
+                %request,
                 "stop requested again; not waiting for worktree changes"
             );
             changing.cut_short();
             return;
         }
-        tracing::info!(request, "stop requested");
+        tracing::info!(%request, "stop requested");
+        cause.0.get_or_init(|| request);
         stop.cancel();
     }
 }
 
 /// Where the requests to stop the server come from.
 trait StopRequests: Send + 'static {
-    /// The next request, by name.
-    fn recv(&mut self) -> impl Future<Output = &'static str> + Send;
+    fn recv(&mut self) -> impl Future<Output = StopSignal> + Send;
+}
+
+/// A signal that asks a server or node to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopSignal {
+    /// Ctrl+C in the terminal it runs in.
+    #[cfg(unix)]
+    Interrupt,
+    #[cfg(unix)]
+    Terminate,
+    #[cfg(unix)]
+    Hangup,
+    #[cfg(windows)]
+    CtrlC,
+    #[cfg(windows)]
+    ConsoleClosed,
+}
+
+impl Display for StopSignal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            #[cfg(unix)]
+            Self::Interrupt => SIGINT,
+            #[cfg(unix)]
+            Self::Terminate => SIGTERM,
+            #[cfg(unix)]
+            Self::Hangup => SIGHUP,
+            #[cfg(windows)]
+            Self::CtrlC => CTRL_C,
+            #[cfg(windows)]
+            Self::ConsoleClosed => CTRL_CLOSE,
+        })
+    }
+}
+
+/// The signal that stopped a server or node, kept for after the stop. A
+/// stop asked for any other way, such as `--replace`, `POST /api/shutdown`,
+/// or [`Server::stop`], has none.
+#[derive(Clone, Debug, Default)]
+pub struct StopCause(Arc<OnceLock<StopSignal>>);
+
+impl StopCause {
+    pub fn signal(&self) -> Option<StopSignal> {
+        self.0.get().copied()
+    }
 }
 
 /// Stops the runtime, leaving blocking work that outlasts
@@ -1518,7 +1575,7 @@ impl StopSignals {
 
 #[cfg(unix)]
 impl StopRequests for StopSignals {
-    async fn recv(&mut self) -> &'static str {
+    async fn recv(&mut self) -> StopSignal {
         let Self {
             interrupt,
             terminate,
@@ -1531,9 +1588,9 @@ impl StopRequests for StopSignals {
             }
         };
         tokio::select! {
-            _ = interrupt.recv() => SIGINT,
-            _ = terminate.recv() => SIGTERM,
-            _ = hangup => SIGHUP,
+            _ = interrupt.recv() => StopSignal::Interrupt,
+            _ = terminate.recv() => StopSignal::Terminate,
+            _ = hangup => StopSignal::Hangup,
         }
     }
 }
@@ -1598,10 +1655,10 @@ impl StopSignals {
 
 #[cfg(windows)]
 impl StopRequests for StopSignals {
-    async fn recv(&mut self) -> &'static str {
+    async fn recv(&mut self) -> StopSignal {
         tokio::select! {
-            _ = self.ctrl_c.recv() => CTRL_C,
-            _ = self.close.recv() => CTRL_CLOSE,
+            _ = self.ctrl_c.recv() => StopSignal::CtrlC,
+            _ = self.close.recv() => StopSignal::ConsoleClosed,
         }
     }
 }
@@ -1670,7 +1727,10 @@ mod tests {
     const ONE_SLOT: u32 = 1;
     const WHILE_HELD: Duration = Duration::from_millis(200);
     const HEARD_WITHIN: Duration = Duration::from_secs(30);
-    const STOP_REQUEST: &str = "test stop request";
+    #[cfg(unix)]
+    const STOP_REQUEST: StopSignal = StopSignal::Interrupt;
+    #[cfg(windows)]
+    const STOP_REQUEST: StopSignal = StopSignal::CtrlC;
     const ANSWERED_EARLY: &str = "answered while every slot was held";
     const UNFINISHED_HEAD: &str = "GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n";
     const UNREAD_REQUEST: &str = "GET /placeholder.js HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
@@ -2016,13 +2076,42 @@ mod tests {
         assert_eq!(reply.status, StatusCode::OK);
     }
 
-    impl StopRequests for UnboundedReceiver<&'static str> {
-        async fn recv(&mut self) -> &'static str {
+    impl StopRequests for UnboundedReceiver<StopSignal> {
+        async fn recv(&mut self) -> StopSignal {
             match UnboundedReceiver::recv(self).await {
                 Some(request) => request,
                 None => future::pending().await,
             }
         }
+    }
+
+    /// The cause is the signal that stopped the server, and none when a
+    /// stop asked for another way, as `--replace` does, came first.
+    #[test_case(false, Some(STOP_REQUEST) ; "signal_stops_the_server")]
+    #[test_case(true, None ; "signal_after_another_stop")]
+    fn the_stop_cause_is_the_signal_that_stopped_the_server(
+        stopped_before: bool,
+        expected: Option<StopSignal>,
+    ) {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let stop = CancellationToken::new();
+        if stopped_before {
+            stop.cancel();
+        }
+        let cause = StopCause::default();
+        let (request, requests) = unbounded_channel();
+        let hearing = runtime.spawn(hear_stop_requests(
+            requests,
+            stop,
+            Arc::default(),
+            cause.clone(),
+        ));
+
+        request.send(STOP_REQUEST).unwrap();
+        request.send(STOP_REQUEST).unwrap();
+        runtime.block_on(hearing).unwrap();
+
+        assert_eq!(cause.signal(), expected);
     }
 
     /// The first stop request stops the server and leaves its wait for the
@@ -2039,6 +2128,7 @@ mod tests {
             requests,
             stop.clone(),
             Arc::clone(&changing),
+            StopCause::default(),
         ));
         let (finished, finishing) = mpsc::channel();
 

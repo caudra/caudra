@@ -17,6 +17,8 @@ use color_eyre::eyre::Context;
 
 use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
+#[cfg(unix)]
+use super::held_terminals::{self, Stop};
 use super::link::failed;
 use super::serve::{SharedHost, told_to};
 use crate::cli::Cli;
@@ -51,12 +53,21 @@ pub fn run(
             logging,
         },
     ) = node_parts(served, roots, hubs, name)?;
+    #[cfg(unix)]
+    let holders = TerminalHolders::of_node(&parts.state_dir);
     let node = match HeadlessNode::start(store, parts) {
         Ok(node) => node,
         Err(error) => return Ok(failed(&error)),
     };
     print_line(node.ready_lines());
-    match node.wait() {
+    #[cfg(unix)]
+    let cause = node.stop_cause();
+    let waited = node.wait();
+    #[cfg(unix)]
+    if let Some(holders) = holders {
+        held_terminals::settle(holders.dir(), Stop::Signal(cause.signal()));
+    }
+    match waited {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(error) => {
             if error.sessions_may_run() {

@@ -37,6 +37,8 @@ use smol::{Timer, future};
 
 use super::HeldToExit;
 use super::acp::{self, HostForks, Served, ServedGuards};
+#[cfg(unix)]
+use super::held_terminals::{self, Stop};
 use crate::cli::{Cli, NodesAction};
 use crate::docs;
 use crate::setup;
@@ -478,7 +480,7 @@ pub fn run(
     )
     .with_code_intel(code_intel);
     #[cfg(unix)]
-    let projects = projects.holding_terminals(terminal_holders);
+    let projects = projects.holding_terminals(terminal_holders.clone());
 
     let access = Access {
         allowed_hosts: serve.allowed_hosts,
@@ -511,7 +513,14 @@ pub fn run(
     } else {
         server.ready_screen(io::stdout().is_terminal()).map(Some)
     };
-    served(server, ready, ephemeral_root, (logging, hold), held)?;
+    #[cfg(unix)]
+    let cause = server.stop_cause();
+    let served = served(server, ready, ephemeral_root, (logging, hold), held);
+    #[cfg(unix)]
+    if let Some(holders) = terminal_holders {
+        held_terminals::settle(holders.dir(), Stop::Signal(cause.signal()));
+    }
+    served?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
 }

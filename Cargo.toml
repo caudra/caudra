@@ -70,6 +70,7 @@ isahc = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 uuid = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
 flume = { workspace = true }
 open = { workspace = true }
@@ -83,7 +84,6 @@ portable-pty = { workspace = true }
 async-lock = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
-tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 wait-timeout = { workspace = true }
 

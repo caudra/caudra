@@ -22,7 +22,7 @@ use caudra_serve::{
     READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
     STOPPED_LINE, no_interface_line, no_pair_line, pid_line,
 };
-use caudra_terminal_holder::{close_all, socket_path};
+use caudra_terminal_holder::{close_all, running, socket_path};
 use futures_util::{SinkExt, StreamExt};
 use isahc::config::Configurable;
 use isahc::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
@@ -100,6 +100,7 @@ const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 const NEVER_PRINTED: &str = "the terminal never printed what was expected";
 const HOLDER_STAYED: &str = "the closed terminal's holder kept listening";
+const HOLDERS_LEFT: &str = "other holders than expected kept listening after the stop";
 
 #[test_case(false; "offline")]
 #[test_case(true; "running")]
@@ -769,4 +770,28 @@ fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
         .map(|terminal| terminal[ID_FIELD].clone())
         .collect();
     assert_eq!(ids, [fresh]);
+}
+
+/// Ctrl+C stops the server on purpose, and with no terminal to ask on, its
+/// terminals close with it. A service manager's SIGTERM keeps them for the
+/// next server.
+#[test_case(libc::SIGINT, 0 ; "interrupt_closes_them")]
+#[test_case(libc::SIGTERM, 1 ; "terminate_keeps_them")]
+fn a_stop_by_signal_closes_or_keeps_the_terminals(signal: libc::c_int, left_running: usize) {
+    let runtime = Runtime::new().expect("runtime");
+    let home = Home::in_short_dir();
+    let holders = home.holders();
+    let _holders = HoldersClosed(holders.clone());
+    let mut command = home.serve();
+    command.stdin(Stdio::null());
+    let (mut server, browser) = home.started(command, None);
+    let terminal = browser.open_terminal(home.0.path());
+    browser
+        .connect(&runtime, terminal)
+        .until_printed(&runtime, STARTED_MARKER);
+
+    let (status, _) = server.stop(signal);
+
+    assert!(status.success(), "{status}");
+    eventually(HOLDERS_LEFT, || running(&holders) == left_running);
 }
