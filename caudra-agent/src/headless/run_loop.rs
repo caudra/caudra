@@ -363,7 +363,7 @@ pub(super) async fn spawn_prepared_session(
     let code = CodeSession::new(history.as_slice());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
-            .with_disabled_tools(&params.config.disabled_tools)
+            .with_config_tools(&params.config)
             .with_elicitors(params.mcp_elicitors.clone())
             .with_actor_policy(Arc::new(
                 params

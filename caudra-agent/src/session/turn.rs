@@ -596,7 +596,7 @@ impl TurnAssembler {
             self.mcp = mcp.map(|handle| {
                 McpSession::new(handle)
                     .with_elicitors(self.elicitors.clone())
-                    .with_disabled_tools(&self.base.config.disabled_tools)
+                    .with_config_tools(&self.base.config)
                     .with_actor_policy(Arc::clone(&self.base.profile_tool_policy))
             });
         }
@@ -688,10 +688,7 @@ impl TurnAssembler {
             self.mcp =
                 mcp.map(|handle| McpSession::new(handle).with_elicitors(self.elicitors.clone()));
         }
-        self.mcp = self
-            .mcp
-            .take()
-            .map(|mcp| mcp.with_disabled_tools(&config.disabled_tools));
+        self.mcp = self.mcp.take().map(|mcp| mcp.with_config_tools(&config));
         self.base.config = config;
         self.base.prompt_profiles = prompt_profiles.keeping(self.profile.as_ref());
     }

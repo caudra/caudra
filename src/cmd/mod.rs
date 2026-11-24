@@ -137,6 +137,8 @@ struct LuaLayers {
     global: Option<RawConfig>,
     /// With the directory it was run in, since it belongs to that project only.
     project: Option<(PathBuf, RawConfig)>,
+    /// The tools they registered, which the tool lists may name.
+    tools: Vec<String>,
 }
 
 enum InitLua<'a> {
@@ -213,6 +215,7 @@ fn load_recorded_settings(
             }
         })
     })?;
+    layers.tools = plugin_host.tool_names();
     Ok((settings, layers))
 }
 
@@ -303,7 +306,7 @@ fn settings_reloader(
 ) -> SettingsReloader {
     Arc::new(move |cwd: &Path| {
         let config = reload_settings(&startup, cwd, remote, &layers)
-            .and_then(|settings| resolve_config(settings, &flags, cwd, remote))
+            .and_then(|settings| resolve_config(settings, &flags, &layers.tools, cwd, remote))
             .map_err(|error| format!("{error:#}"))?;
         configure_native_tools(&config);
         Ok(config)
@@ -316,19 +319,23 @@ fn load_config(plugin_host: &PluginHost, cli: &Cli, cwd: &Path, remote: bool) ->
     resolve_config(
         load_settings(plugin_host, &cli.startup, cwd, remote)?,
         &ConfigFlags::of(cli),
+        &plugin_host.tool_names(),
         cwd,
         remote,
     )
 }
 
+/// `plugin_tools` are the tools Lua plugins registered, which the tool lists
+/// may name alongside the built-in and MCP ones.
 fn resolve_config(
     settings: RawConfig,
     flags: &ConfigFlags,
+    plugin_tools: &[String],
     cwd: &Path,
     remote: bool,
 ) -> Result<Config> {
     let mut config = settings
-        .into_config(flags.no_rtk)
+        .into_config_with_plugin_tools(flags.no_rtk, plugin_tools)
         .context("invalid config")?;
     config.storage.snapshots.enabled &= !flags.no_snapshots;
     config.permissions = if remote {
@@ -348,7 +355,7 @@ fn resolve_config(
         config.agent.allowed_tools = flags
             .allowed_tools
             .iter()
-            .map(|t| normalize_tool_name(t))
+            .map(|t| normalize_tool_name(t, plugin_tools))
             .collect::<Result<Vec<_>>>()?;
     }
     if !flags.disallowed_tools.is_empty() {
@@ -356,7 +363,7 @@ fn resolve_config(
             flags
                 .disallowed_tools
                 .iter()
-                .map(|t| normalize_tool_name(t))
+                .map(|t| normalize_tool_name(t, plugin_tools))
                 .collect::<Result<Vec<_>>>()?,
         );
     }
@@ -829,8 +836,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use caudra_agent::tools::ToolRegistry;
-    use caudra_config::{Feature, FeatureDisabled, FeatureFlags, RawConfig};
+    use caudra_agent::tools::{ToolFilter, ToolRegistry};
+    use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
     use caudra_storage::sessions::PermissionMode;
     use clap::Parser;
     use tempfile::TempDir;
@@ -853,6 +860,37 @@ mod tests {
     const PROJECT_LUA: &str = "project/.caudra/init.lua";
     const BROKEN_LUA: &str = "error('init.lua ran')";
     const LUA_ON: FeatureFlags = FeatureFlags::NONE.with(Feature::LuaPlugins);
+    const PLUGIN_TOOL: &str = "probe_tool";
+    const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
+    const UNKNOWN_TOOL: &str = "unknown tool";
+    const MISSING_TOOL: &str = "no_such_tool";
+
+    fn plugin_tools_lua() -> String {
+        [PLUGIN_TOOL, CAPITALIZED_PLUGIN_TOOL]
+            .map(|name| {
+                format!(
+                    "caudra.api.register_tool({{ name = \"{name}\", description = \"probe\", \
+                     schema = {{ type = \"object\", properties = {{}} }}, \
+                     handler = function() return \"ok\" end }})\n"
+                )
+            })
+            .concat()
+    }
+
+    /// Config loaded with a global `init.lua` that registers the plugin tools,
+    /// under the flags `args`.
+    fn plugin_tool_config(args: &[&str], global_toml: &str) -> Result<Config> {
+        let lua = plugin_tools_lua();
+        let fixture = Fixture::new(
+            LUA_ON,
+            &[(GLOBAL_LUA, lua.as_str()), (GLOBAL_TOML, global_toml)],
+        );
+        let cli = fixture.cli(&[&["caudra"][..], args].concat());
+        let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new()))?;
+        let config = load_config(&host, &cli, &fixture.project(), false);
+        host.shutdown_checked()?;
+        config
+    }
 
     /// A global config directory and a project beside it, holding `files`.
     struct Fixture {
@@ -980,6 +1018,56 @@ mod tests {
         let host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new())).unwrap();
         let config = load_config(&host, &cli, &fixture.project(), false).unwrap();
         assert_eq!(permission_mode_seed(&config), PermissionMode::Auto);
+    }
+
+    #[test_case(PLUGIN_TOOL; "plugin_tool")]
+    #[test_case(CAPITALIZED_PLUGIN_TOOL; "plugin_tool_keeps_its_capitals")]
+    fn allowed_tools_keeps_a_plugin_tool(tool: &str) {
+        let allowed = format!("shell,{tool}");
+        let config = plugin_tool_config(&["--allowed-tools", &allowed], "").unwrap();
+        assert_eq!(config.agent.allowed_tools, ["shell", tool]);
+        assert!(ToolFilter::ceiling_from_config(&config.agent, &[]).matches(tool));
+    }
+
+    #[test_case(true; "flag")]
+    #[test_case(false; "config")]
+    fn a_plugin_tool_can_be_disabled(by_flag: bool) {
+        let config = if by_flag {
+            plugin_tool_config(&["--disallowed-tools", PLUGIN_TOOL], "")
+        } else {
+            plugin_tool_config(
+                &[],
+                &format!("[agent]\ndisabled_tools = [\"{PLUGIN_TOOL}\"]\n"),
+            )
+        }
+        .unwrap();
+        assert!(
+            config
+                .agent
+                .disabled_tools
+                .iter()
+                .any(|tool| tool == PLUGIN_TOOL)
+        );
+    }
+
+    #[test]
+    fn a_plugin_tool_is_unknown_without_plugins() {
+        let error = plugin_tool_config(&["--no-plugins", "--allowed-tools", PLUGIN_TOOL], "")
+            .err()
+            .expect(UNKNOWN_TOOL)
+            .to_string();
+        assert!(error.contains(UNKNOWN_TOOL), "{error}");
+    }
+
+    #[test]
+    fn the_unknown_tool_error_lists_plugin_tools() {
+        let error = plugin_tool_config(&["--allowed-tools", MISSING_TOOL], "")
+            .err()
+            .expect(UNKNOWN_TOOL)
+            .to_string();
+        assert!(error.contains(UNKNOWN_TOOL), "{error}");
+        assert!(error.contains(PLUGIN_TOOL), "{error}");
+        assert!(error.contains(CAPITALIZED_PLUGIN_TOOL), "{error}");
     }
 
     #[test_case(FeatureFlags::NONE, &["--name", MESSAGING_NAME], false; "name_experiment_off")]

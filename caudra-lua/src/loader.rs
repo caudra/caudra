@@ -110,6 +110,14 @@ impl PluginHost {
         self.lua.is_some()
     }
 
+    /// The tools plugins registered so far, none when Lua is off.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.lua
+            .as_ref()
+            .map(|lua| lua.registry.lua_tool_names())
+            .unwrap_or_default()
+    }
+
     fn lua(&self) -> Result<&LuaThread, PluginError> {
         self.lua.as_ref().ok_or(PluginError::Disabled)
     }

@@ -475,7 +475,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `resume_max_age_hours` | u64 | `24` | 1 | Hours after which `resume_interrupted = "auto"` asks before resuming interrupted work instead of resuming it |
 | `continual_learning` | bool | `true` | - | Learn from your conversations in the background: after enough new prompts, the Learn model reads them and keeps durable conventions, setup facts and preferences in the instruction files and memory notes. A project config can turn it off, never on |
 | `learning_targets` | string[] | `["project", "local", "global", "memory"]` | - | Where continual learning may write: `project` (the committed AGENTS.md), `local` (AGENTS.local.md), `global` (~/.config/caudra/AGENTS.md), `memory` (memory notes). A project list can only narrow the global one |
-| `disabled_tools` | string[] | `[]` | - | Tools to withhold from the model: built-in names, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one |
+| `disabled_tools` | string[] | `[]` | - | Tools to withhold from the model: built-in names, Lua plugin tools, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one |
 
 ### `agent.messaging`
 

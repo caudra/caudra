@@ -576,27 +576,38 @@ fn plugin_tools(plugin: &str) -> &'static [&'static str] {
     }
 }
 
-/// A disabled list accepts a built-in tool name, an MCP `server.tool`, or a
-/// whole server as `server.*`. A bare `*` is refused: silently dropping every
-/// tool is never what a config meant to say.
-pub fn is_disableable_tool(tool: &str) -> bool {
+/// A tool list accepts a built-in tool name, a tool a Lua plugin registered
+/// (`plugin_tools`), an MCP `server.tool`, or a whole server as `server.*`. A
+/// bare `*` is refused: silently dropping every tool is never what a config
+/// meant to say.
+pub fn is_disableable_tool(tool: &str, plugin_tools: &[String]) -> bool {
     match ToolKey::parse(tool) {
-        Ok(ToolKey::Native(name)) => is_builtin_tool(&name),
+        Ok(ToolKey::Native(name)) => {
+            is_builtin_tool(&name) || plugin_tools.iter().any(|tool| **tool == *name)
+        }
         Ok(ToolKey::McpTool { .. } | ToolKey::McpServer { .. }) => true,
         Ok(ToolKey::Wildcard) | Err(_) => false,
     }
 }
 
-fn validate_disabled_tool(tool: &str) -> Result<(), ConfigError> {
+/// The names a tool list accepts besides MCP tools, sorted for an error message.
+pub fn valid_tool_names(plugin_tools: &[String]) -> String {
+    let mut names: Vec<&str> = all_builtin_tool_names();
+    names.extend(plugin_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.join(", ")
+}
+
+fn validate_disabled_tool(tool: &str, plugin_tools: &[String]) -> Result<(), ConfigError> {
     if tool == CODE_TOOL_NAME {
         return Err(ConfigError::CodeRequired);
     }
-    if is_disableable_tool(tool) {
+    if is_disableable_tool(tool, plugin_tools) {
         return Ok(());
     }
     Err(ConfigError::UnknownTool {
         tool: tool.to_owned(),
-        valid: all_builtin_tool_names().join(", "),
+        valid: valid_tool_names(plugin_tools),
     })
 }
 
@@ -807,7 +818,7 @@ pub enum ConfigError {
     UnknownPlugin { plugin: String, valid: String },
     #[error(
         "invalid config: agent.disabled_tools: no tool is named \"{tool}\" \
-         (built-in tools: {valid}; MCP tools use `server.tool` or `server.*`)"
+         (valid tools: {valid}; MCP tools use `server.tool` or `server.*`)"
     )]
     UnknownTool { tool: String, valid: String },
     #[error("invalid config: agent.disabled_tools: {}", CODE_REQUIRED)]
@@ -1131,7 +1142,17 @@ impl RawConfig {
         }
     }
 
-    pub fn into_config(mut self, no_rtk: bool) -> Result<Config, ConfigError> {
+    pub fn into_config(self, no_rtk: bool) -> Result<Config, ConfigError> {
+        self.into_config_with_plugin_tools(no_rtk, &[])
+    }
+
+    /// `plugin_tools` are the tools Lua plugins registered, which
+    /// `agent.disabled_tools` may name alongside the built-in ones.
+    pub fn into_config_with_plugin_tools(
+        mut self,
+        no_rtk: bool,
+        plugin_tools: &[String],
+    ) -> Result<Config, ConfigError> {
         if let Some(field) = self.project_permission_mode_override {
             return Err(ConfigError::ProjectPermissionMode(field));
         }
@@ -1181,7 +1202,7 @@ impl RawConfig {
         let index_max_file_size_mb = self.index_max_file_size_mb()?;
         let task_max_concurrent = self.task_max_concurrent()?;
         let builtin_skills = self.builtin_skills()?;
-        let disabled_tools = self.resolve_disabled_tools()?;
+        let disabled_tools = self.resolve_disabled_tools(plugin_tools)?;
         let config = Config {
             models: self.models.resolve()?,
             decisions: self.decisions.resolve()?,
@@ -1250,10 +1271,10 @@ impl RawConfig {
     /// One resolved kill switch: what `agent.disabled_tools` names, plus every
     /// plugin turned off in the `plugins` table mapped to the names its tools
     /// are actually registered under.
-    fn resolve_disabled_tools(&self) -> Result<Vec<String>, ConfigError> {
+    fn resolve_disabled_tools(&self, lua_tools: &[String]) -> Result<Vec<String>, ConfigError> {
         let mut disabled: Vec<String> = Vec::new();
         for tool in self.agent.disabled_tools.iter().flatten() {
-            validate_disabled_tool(tool)?;
+            validate_disabled_tool(tool, lua_tools)?;
             if !disabled.contains(tool) {
                 disabled.push(tool.clone());
             }
@@ -3266,7 +3287,7 @@ pub struct AgentConfig {
         ty = "string[]",
         default = "Vec::new()",
         default_doc = "[]",
-        desc = "Tools to withhold from the model: built-in names, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
+        desc = "Tools to withhold from the model: built-in names, Lua plugin tools, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
     )]
     pub disabled_tools: Vec<String>,
 
@@ -5099,6 +5120,7 @@ mod tests {
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
     const DECISION_ENDPOINT_NAME: &str = "typesafe";
     const DECISION_BASE_URL: &str = "https://decisions.example.test";
+    const PLUGIN_TOOL: &str = "probe_tool";
 
     #[test_case(b"", EMPTY_SOURCE_DIGEST; "empty_source")]
     #[test_case(b"abc", ABC_SOURCE_DIGEST; "known_source")]
@@ -8714,6 +8736,29 @@ allow = [\"list_issues\"]
             .expect("unknown tool")
             .to_string();
         assert!(error.contains("no tool is named"), "{error}");
+    }
+
+    #[test_case(&[PLUGIN_TOOL.to_owned()], true ; "registered_plugin_tool")]
+    #[test_case(&[], false ; "plugins_off")]
+    fn agent_disabled_tools_accepts_a_plugin_tool(plugin_tools: &[String], accepted: bool) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[agent]\ndisabled_tools = [\"{PLUGIN_TOOL}\"]\n")).unwrap();
+        let result = raw.into_config_with_plugin_tools(false, plugin_tools);
+        assert_eq!(
+            result.map(|config| config.agent.disabled_tools).ok(),
+            accepted.then(|| vec![PLUGIN_TOOL.to_owned()])
+        );
+    }
+
+    #[test]
+    fn unknown_tool_error_lists_plugin_tools() {
+        let raw: RawConfig = toml::from_str("[agent]\ndisabled_tools = [\"file_wrte\"]\n").unwrap();
+        let error = raw
+            .into_config_with_plugin_tools(false, &[PLUGIN_TOOL.to_owned()])
+            .err()
+            .expect("unknown tool")
+            .to_string();
+        assert!(error.contains(PLUGIN_TOOL), "{error}");
     }
 
     #[test_case("[agent]\ndisabled_tools = [\"code\"]\n", None ; "global")]

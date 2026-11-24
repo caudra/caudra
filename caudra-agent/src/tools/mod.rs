@@ -54,7 +54,7 @@ use crate::code::CodeSession;
 use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
 use crate::permissions::PermissionManager;
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
@@ -316,7 +316,7 @@ impl ToolFilter {
                 config
                     .allowed_tools
                     .iter()
-                    .filter(|s| is_builtin_tool(s))
+                    .filter(|name| !name.contains(MCP_SEPARATOR))
                     .cloned()
                     .collect(),
             )
@@ -1352,6 +1352,19 @@ mod tests {
             &config.disabled_tools,
             TOOL_OUTPUT_TOOL_NAME
         ));
+    }
+
+    #[test_case("probe_tool", true ; "plugin_tool")]
+    #[test_case("ProbeTool", true ; "plugin_tool_with_capitals")]
+    #[test_case("github.create_issue", false ; "mcp_tool_is_left_to_the_mcp_session")]
+    fn ceiling_keeps_every_allowed_registry_name(name: &str, kept: bool) {
+        let config = AgentConfig {
+            allowed_tools: vec![SHELL_TOOL_NAME.into(), name.into()],
+            ..Default::default()
+        };
+        let filter = ToolFilter::ceiling_from_config(&config, &[]);
+        assert_eq!(filter.matches(name), kept);
+        assert!(filter.matches(SHELL_TOOL_NAME));
     }
 
     #[test]

@@ -21,7 +21,7 @@ The `memory` tool reads, writes, and deletes named notes in local and remote wor
 
 ## Disabling tools
 
-`agent.disabled_tools` withholds a tool from the model. Entries are built-in tool names, an MCP tool as `server.tool`, or a whole MCP server as `server.*`. An unknown name fails at startup with the list of valid names. A project list extends the global one, so a project can restrict further and cannot re-enable what the global config turned off.
+`agent.disabled_tools` withholds a tool from the model. Entries are built-in tool names, tools that Lua plugins register, an MCP tool as `server.tool`, or a whole MCP server as `server.*`. An unknown name fails at startup with the list of valid names. A project list extends the global one, so a project can restrict further and cannot re-enable what the global config turned off.
 
 ```toml
 [agent]

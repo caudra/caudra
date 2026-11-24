@@ -484,8 +484,9 @@ version = 7
 # Type: string[].
 # learning_targets = ["project", "local", "global", "memory"]
 
-# Tools to withhold from the model: built-in names, `server.tool`, or
-# `server.*` for a whole MCP server. A project list extends the global one.
+# Tools to withhold from the model: built-in names, Lua plugin tools,
+# `server.tool`, or `server.*` for a whole MCP server. A project list extends
+# the global one.
 # Type: string[].
 # disabled_tools = []
 

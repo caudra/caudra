@@ -45,7 +45,7 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
-use caudra_config::{ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
+use caudra_config::{AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};
@@ -79,7 +79,7 @@ use crate::permissions::{PermissionSubject, canonical_json_sha256};
 use crate::tools::profile_policy::{
     CEILING_DISABLED, MODE_DISABLED, PROFILE_DISABLED, PROFILE_LOADING,
 };
-use crate::tools::report::REASON_CONFIG;
+use crate::tools::report::{REASON_CONFIG, REASON_NOT_ALLOWED};
 
 pub(crate) const SEPARATOR: &str = ".";
 pub(super) const WIRE_SEPARATOR: &str = "__";
@@ -878,6 +878,9 @@ pub struct McpSession {
     /// The MCP-qualified entries of config's `disabled_tools`. Held here rather
     /// than in `ToolFilter` because MCP tools never pass through the registry.
     disabled: Arc<[String]>,
+    /// The MCP-qualified entries of config's `allowed_tools`, or `None` when
+    /// that list is empty and every MCP tool may be reached.
+    allowed: Option<Arc<[String]>>,
     profile: Arc<ProfileToolPolicy>,
     ceiling: ToolFilter,
     inherited_profiles: Vec<Arc<ProfileToolPolicy>>,
@@ -898,6 +901,7 @@ impl McpSession {
         Self {
             handle,
             disabled: Arc::from([]),
+            allowed: None,
             profile: Arc::default(),
             ceiling: ToolFilter::All,
             inherited_profiles: Vec::new(),
@@ -915,28 +919,46 @@ impl McpSession {
         self.elicitors.as_ref()?.for_call(ctx)
     }
 
+    /// Both of config's tool lists, as every session built from a config applies them.
+    pub fn with_config_tools(self, config: &AgentConfig) -> Self {
+        self.with_disabled_tools(&config.disabled_tools)
+            .with_allowed_tools(&config.allowed_tools)
+    }
+
     /// Config's `disabled_tools`, keeping only what can name an MCP tool.
     /// Built-in names are already handled by `ToolFilter`.
     pub fn with_disabled_tools(mut self, disabled_tools: &[String]) -> Self {
-        self.disabled = disabled_tools
-            .iter()
-            .filter(|name| name.contains(SEPARATOR))
-            .cloned()
-            .collect();
+        self.disabled = mcp_entries(disabled_tools);
         self
     }
 
+    /// Config's `allowed_tools`: a non-empty list admits only the MCP tools it
+    /// names, as `server.tool` or `server.*`, so a list of built-in names
+    /// alone admits none.
+    pub fn with_allowed_tools(mut self, allowed_tools: &[String]) -> Self {
+        self.allowed = (!allowed_tools.is_empty()).then(|| mcp_entries(allowed_tools));
+        self
+    }
+
+    fn outside_allowed(&self, qualified_name: &str) -> bool {
+        self.allowed
+            .as_ref()
+            .is_some_and(|allowed| !matches_any(allowed, qualified_name))
+    }
+
     pub fn is_disabled(&self, qualified_name: &str) -> bool {
-        policy_disabled(
-            &self.disabled,
-            &self.profile,
-            &self.ceiling,
-            qualified_name,
-            self.handle.is_read_only(qualified_name),
-        ) || self.inherited_profiles.iter().any(|profile| {
-            profile.exposure(qualified_name, ProfileToolSource::Mcp)
-                == Some(ProfileToolExposure::Disabled)
-        })
+        self.outside_allowed(qualified_name)
+            || policy_disabled(
+                &self.disabled,
+                &self.profile,
+                &self.ceiling,
+                qualified_name,
+                self.handle.is_read_only(qualified_name),
+            )
+            || self.inherited_profiles.iter().any(|profile| {
+                profile.exposure(qualified_name, ProfileToolSource::Mcp)
+                    == Some(ProfileToolExposure::Disabled)
+            })
     }
 
     pub fn with_profile_policy(
@@ -1022,8 +1044,10 @@ impl McpSession {
                 let name = &descriptor.qualified_name;
                 let disabled = self.is_disabled(name);
                 let reason = if disabled {
-                    Some(if is_disabled(&self.disabled, name) {
+                    Some(if matches_any(&self.disabled, name) {
                         REASON_CONFIG
+                    } else if self.outside_allowed(name) {
+                        REASON_NOT_ALLOWED
                     } else if self.ceiling.is_read_only() && !index.read_only(name) {
                         MODE_DISABLED
                     } else if !self.ceiling.matches(name) {
@@ -1056,16 +1080,24 @@ fn policy_disabled(
     name: &str,
     read_only: bool,
 ) -> bool {
-    is_disabled(patterns, name)
+    matches_any(patterns, name)
         || (ceiling.is_read_only() && !read_only)
         || !ceiling.matches(name)
         || profile.exposure(name, ProfileToolSource::Mcp) == Some(ProfileToolExposure::Disabled)
 }
 
-fn is_disabled(patterns: &[String], qualified_name: &str) -> bool {
+fn matches_any(patterns: &[String], qualified_name: &str) -> bool {
     patterns
         .iter()
         .any(|pattern| caudra_config::tool_pattern_matches(pattern, qualified_name))
+}
+
+fn mcp_entries(tools: &[String]) -> Arc<[String]> {
+    tools
+        .iter()
+        .filter(|name| name.contains(SEPARATOR))
+        .cloned()
+        .collect()
 }
 
 impl McpHandle {
@@ -3166,6 +3198,20 @@ mod tests {
             listed(&session.with_disabled_tools(disabled)),
             [format!("{OTHER_SERVER}{SEPARATOR}tool")]
         );
+    }
+
+    #[test_case(&[], &["srv.tool", "srv.added", "other.tool"] ; "no_allowlist_admits_every_tool")]
+    #[test_case(&["shell"], &[] ; "native_only_allowlist_admits_no_mcp_tool")]
+    #[test_case(&["shell", "srv.*"], &["srv.tool", "srv.added"] ; "server_wildcard_admits_that_server")]
+    #[test_case(&["srv.added"], &["srv.added"] ; "qualified_name_admits_that_tool")]
+    fn the_allowlist_limits_mcp_tools(allowed: &[&str], expected: &[&str]) {
+        let mut server = fake_entry("srv", FakeTransport::new());
+        server
+            .tools
+            .push(tool_def("srv", ADDED_TOOL, "", json!({})));
+        let (_inner, session) = setup(vec![server, fake_entry(OTHER_SERVER, FakeTransport::new())]);
+        let allowed: Vec<String> = allowed.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(listed(&session.with_allowed_tools(&allowed)), expected);
     }
 
     fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {

@@ -226,7 +226,7 @@ fn runtime_resolver(
                 )?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
-                        .into_config(false)?;
+                        .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
                 config.storage.snapshots.enabled &= !skipped.snapshots;
                 config.permissions = if runtime.is_remote() {
                     caudra_config::load_global_permissions()
@@ -371,7 +371,7 @@ pub(super) fn prepare(
 
     let mut plugin_host = super::cli_plugin_host(cli, Arc::new(ToolRegistry::default()))?;
     let mut config = super::load_settings(&plugin_host, &cli.startup, &cwd, true)?
-        .into_config(false)
+        .into_config_with_plugin_tools(false, &plugin_host.tool_names())
         .context("invalid config")?;
     config.permissions = caudra_config::load_global_permissions();
     super::apply_startup_policy(&mut config, cli.startup.features);

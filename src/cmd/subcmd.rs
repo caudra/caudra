@@ -1296,7 +1296,7 @@ pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
     let config = super::load_settings(&host, &cli.startup, &cwd, runtime.is_remote())?
-        .into_config(false)
+        .into_config_with_plugin_tools(false, &host.tool_names())
         .context("invalid config")?;
     if jobs {
         return print_model_jobs(cli.model.as_deref(), &config);
@@ -1676,7 +1676,7 @@ fn inspection_mcp(
     });
     handle.map(|handle| {
         McpSession::new(handle)
-            .with_disabled_tools(&config.disabled_tools)
+            .with_config_tools(config)
             .with_profile_policy(policy, ceiling)
     })
 }
@@ -1784,10 +1784,11 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         &AgentMode::Build,
     );
 
+    let plugin_tools = host.tool_names();
     let cli_disallowed = cli
         .disallowed_tools
         .iter()
-        .map(|tool| normalize_tool_name(tool))
+        .map(|tool| normalize_tool_name(tool, &plugin_tools))
         .collect::<Result<Vec<_>>>()?;
     let mut builtin = builtin_rows(
         reg,

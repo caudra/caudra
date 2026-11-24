@@ -350,9 +350,9 @@ These selectors also work with ACP. `--session ID` restores a saved sandbox sour
 
 ### Tool name lists
 
-`--allowed-tools` / `--disallowed-tools` accept PascalCase (`FileRead,FileEdit,Shell`) or snake_case (`file_read,file_edit,shell`). Caudra converts PascalCase to snake_case and checks the result against the built-in tool names. Unknown names fail with the complete list of valid names.
+`--allowed-tools` / `--disallowed-tools` accept PascalCase (`FileRead,FileEdit,Shell`) or snake_case (`file_read,file_edit,shell`). Caudra converts PascalCase to snake_case and checks the result against the built-in tool names. Tools that Lua plugins register match by their exact name, and only while plugins run. Unknown names fail with the complete list of valid names.
 
-`--disallowed-tools` also takes MCP names: `github.create_issue` for one tool, `github.*` for a server. Those keep their exact spelling. The persistent form of the same list is `agent.disabled_tools`, described in [Disabling tools](/docs/tools/#disabling-tools).
+Both lists also take MCP names: `github.create_issue` for one tool, `github.*` for a server. Those keep their exact spelling. Once `--allowed-tools` is set, the model sees only the MCP tools it names, so a list of built-in names alone turns every MCP tool off. The persistent form of the deny list is `agent.disabled_tools`, described in [Disabling tools](/docs/tools/#disabling-tools).
 
 ### Permission modes (SDK)
 

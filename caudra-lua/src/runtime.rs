@@ -2906,6 +2906,7 @@ pub(crate) struct LuaThread {
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
+    pub registry: Arc<ToolRegistry>,
 }
 
 /// How many Lua runtimes this process has started, so a test can prove a path
@@ -2935,12 +2936,13 @@ pub fn spawn(
     let (command_writer, command_reader) = LuaCommandWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
+    let thread_registry = Arc::clone(&registry);
 
     let handle = thread::Builder::new()
         .name("caudra-lua".to_owned())
         .spawn(move || {
             let mut rt = match LuaRuntime::new(
-                registry,
+                thread_registry,
                 tx_clone,
                 shutdown_thread,
                 lib,
@@ -3358,6 +3360,7 @@ pub fn spawn(
         keymap_reader,
         hint_reader,
         ui_action_rx,
+        registry,
     })
 }
 

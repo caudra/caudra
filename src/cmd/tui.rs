@@ -716,7 +716,13 @@ fn build_stack(
     };
     let loaded = load_recorded_settings(&plugin_host, &cli.startup, cwd, remote).and_then(
         |(settings, lua_layers)| {
-            let config = resolve_config(settings, &ConfigFlags::of(cli), cwd, remote)?;
+            let config = resolve_config(
+                settings,
+                &ConfigFlags::of(cli),
+                &lua_layers.tools,
+                cwd,
+                remote,
+            )?;
             let prompt_profiles = Arc::new(PromptProfileCatalog::discover_user(
                 config.agent.builtin_skills.pstack,
             ));

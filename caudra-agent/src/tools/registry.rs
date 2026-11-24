@@ -1155,6 +1155,15 @@ impl ToolRegistry {
             .unwrap_or_else(|| name.to_owned())
     }
 
+    pub fn lua_tool_names(&self) -> Vec<String> {
+        self.tools
+            .load()
+            .iter()
+            .filter(|t| matches!(t.source, ToolSource::Lua { .. }))
+            .map(|t| t.name().to_owned())
+            .collect()
+    }
+
     pub fn names(&self) -> Vec<Arc<str>> {
         self.tools
             .load()
