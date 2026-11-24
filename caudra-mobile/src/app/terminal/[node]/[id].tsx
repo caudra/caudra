@@ -28,6 +28,7 @@ import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
+import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
 
 const TITLE = "Terminal"
@@ -36,7 +37,7 @@ const EXITED = "The shell exited."
 const ONLINE = "online"
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
-const FULL_SCREEN_KIND = "terminal"
+const SCREEN_KIND = "terminal"
 const LINK_FAILED = "Could not open the link."
 const RELEASE_VARIANT = "prod"
 /** Test builds let Maestro read the screen's rows. */
@@ -65,7 +66,8 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
-  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
+  const fullScreen = useFullScreen(SCREEN_KIND)
+  const keepAwake = useKeepScreenOn(SCREEN_KIND)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const closeTerminal = useApp((state) => state.closeTerminal)
@@ -137,6 +139,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           headerShown: !fullScreen.full,
           headerRight: ({ tintColor }) => (
             <View className="flex-row">
+              <HeaderAction testID="terminal-keep-awake" label={keepAwake.label} icon={keepAwake.icon} tint={tintColor} onPress={keepAwake.toggle} />
               <HeaderAction testID="terminal-full-screen" label={FULL_SCREEN} icon={icons.fullScreen} tint={tintColor} onPress={fullScreen.enter} />
               <HeaderAction
                 testID="terminal-end"
@@ -199,7 +202,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
     </View>
   )
 }

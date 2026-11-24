@@ -99,6 +99,8 @@ import SquareIcon from "lucide-react-native/icons/square"
 import SquareTerminalIcon from "lucide-react-native/icons/square-terminal"
 import SquareXIcon from "lucide-react-native/icons/square-x"
 import StethoscopeIcon from "lucide-react-native/icons/stethoscope"
+import SunIcon from "lucide-react-native/icons/sun"
+import SunDimIcon from "lucide-react-native/icons/sun-dim"
 import TargetIcon from "lucide-react-native/icons/target"
 import TextQuoteIcon from "lucide-react-native/icons/text-quote"
 import TextSearchIcon from "lucide-react-native/icons/text-search"
@@ -147,6 +149,8 @@ export const icons = {
   menu: EllipsisVerticalIcon,
   fullScreen: MaximizeIcon,
   exitFullScreen: MinimizeIcon,
+  keepScreenOn: SunIcon,
+  letScreenTurnOff: SunDimIcon,
   background: ListTreeIcon,
   todos: ListChecksIcon,
   edit: PencilIcon,

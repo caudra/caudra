@@ -40,12 +40,13 @@ import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
+import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
 
 const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
-const FULL_SCREEN_KIND = "chat"
+const SCREEN_KIND = "chat"
 
 function Conversation({
   session,
@@ -117,7 +118,8 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
   const [finding, setFinding] = useState(false)
   const closeFind = useCallback(() => setFinding(false), [])
-  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
+  const fullScreen = useFullScreen(SCREEN_KIND)
+  const keepAwake = useKeepScreenOn(SCREEN_KIND)
 
   useFocusEffect(
     useCallback(() => {
@@ -157,7 +159,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
           </View>
         )
       )}
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
     </KeyboardAvoidingView>
   )
 }

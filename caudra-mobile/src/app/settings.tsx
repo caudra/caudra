@@ -28,6 +28,7 @@ import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { chooseKeepAwake, KEEP_SCREEN_ON, useKeepAwakeChoice } from "~/ui/keep-awake"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
 import { SectionScroll } from "~/ui/section-scroll"
@@ -86,6 +87,9 @@ const FULL_SCREEN_DETAIL = Platform.select({
   android: `${FULL_SCREEN_SETS} Swipe in from an edge of the screen to show the system bars for a moment.`,
   default: FULL_SCREEN_SETS,
 })
+const KEEP_AWAKE_TERMINALS = "Keep the screen on in terminals"
+const KEEP_AWAKE_CHATS = "Keep the screen on in chats"
+const KEEP_AWAKE_DETAIL = "The screen stays on only while the terminal or chat is open and the app is in the foreground. Keep screen on and Let screen turn off in a terminal or chat change these too."
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 const DEVICES_ID = "settings-devices"
@@ -225,20 +229,35 @@ function LiveProgressSettings() {
   )
 }
 
+function ChoiceSwitch({ testID, label, value, onChange }: { testID: string; label: string; value: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <View className="flex-row items-center justify-between gap-4">
+      <Text className="flex-1 text-foreground">{label}</Text>
+      <Switch testID={testID} accessibilityLabel={label} value={value} onValueChange={onChange} />
+    </View>
+  )
+}
+
 function FullScreenSettings() {
   const terminal = useFullScreenChoice("terminal")
   const chat = useFullScreenChoice("chat")
   return (
     <View className="gap-3">
-      <View className="flex-row items-center justify-between gap-4">
-        <Text className="flex-1 text-foreground">{FULL_SCREEN_TERMINALS}</Text>
-        <Switch testID="full-screen-terminals" accessibilityLabel={FULL_SCREEN_TERMINALS} value={terminal} onValueChange={(full) => chooseFullScreen("terminal", full)} />
-      </View>
-      <View className="flex-row items-center justify-between gap-4">
-        <Text className="flex-1 text-foreground">{FULL_SCREEN_CHATS}</Text>
-        <Switch testID="full-screen-chats" accessibilityLabel={FULL_SCREEN_CHATS} value={chat} onValueChange={(full) => chooseFullScreen("chat", full)} />
-      </View>
+      <ChoiceSwitch testID="full-screen-terminals" label={FULL_SCREEN_TERMINALS} value={terminal} onChange={(full) => chooseFullScreen("terminal", full)} />
+      <ChoiceSwitch testID="full-screen-chats" label={FULL_SCREEN_CHATS} value={chat} onChange={(full) => chooseFullScreen("chat", full)} />
       <Text className="text-muted-foreground">{FULL_SCREEN_DETAIL}</Text>
+    </View>
+  )
+}
+
+function KeepAwakeSettings() {
+  const terminal = useKeepAwakeChoice("terminal")
+  const chat = useKeepAwakeChoice("chat")
+  return (
+    <View className="gap-3">
+      <ChoiceSwitch testID="keep-awake-terminals" label={KEEP_AWAKE_TERMINALS} value={terminal} onChange={(kept) => chooseKeepAwake("terminal", kept)} />
+      <ChoiceSwitch testID="keep-awake-chats" label={KEEP_AWAKE_CHATS} value={chat} onChange={(kept) => chooseKeepAwake("chat", kept)} />
+      <Text className="text-muted-foreground">{KEEP_AWAKE_DETAIL}</Text>
     </View>
   )
 }
@@ -314,6 +333,7 @@ export default function SettingsScreen() {
         </> },
         ...(push ? [{ key: "live-progress", title: LIVE_PROGRESS, icon: icons.follow, body: <LiveProgressSettings /> }] : []),
         { key: "full-screen", title: FULL_SCREEN, icon: icons.fullScreen, body: <FullScreenSettings /> },
+        { key: "keep-awake", title: KEEP_SCREEN_ON, icon: icons.keepScreenOn, body: <KeepAwakeSettings /> },
         { key: "paired-servers", title: PAIRED_SERVERS, icon: icons.server, body: <>
           {sameServers.map((group) => <SameServerNotice key={group[0]!.id} group={group} />)}
           {servers.map((server) => <ServerSettings key={server.id} server={server} />)}

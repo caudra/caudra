@@ -6,9 +6,10 @@ import { StatusBar } from "expo-status-bar"
 import { BackHandler, Platform, Pressable, View } from "react-native"
 
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
-import { CHOICES_KEY, FullScreenExit, fullScreenChoices, fullScreenPadding, useFullScreen, type FullScreenChoices, type FullScreenKind } from "~/ui/full-screen"
+import { CHOICES_KEY, FullScreenExit, fullScreenChoices, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
+import type { ScreenChoices, ScreenKind } from "~/ui/screen-choices"
 
-const STORED: FullScreenChoices = { terminal: true, chat: false }
+const STORED: ScreenChoices = { terminal: true, chat: false }
 const mockInsets = { top: 32, bottom: 16, left: 40, right: 8 }
 const mockSight = { focused: true, foreground: true }
 
@@ -24,7 +25,7 @@ type BackListener = Parameters<typeof BackHandler.addEventListener>[1]
 const BACK_PRESS: Parameters<BackListener>[0] = { type: "hardwareBackPress", timeStamp: 0 }
 let pressBack: BackListener | null = null
 
-function Screen({ kind }: { kind: FullScreenKind }) {
+function Screen({ kind }: { kind: ScreenKind }) {
   const fullScreen = useFullScreen(kind)
   return (
     <View>
@@ -37,7 +38,7 @@ function Screen({ kind }: { kind: FullScreenKind }) {
 const exitButton = () => screen.queryByRole("button", { name: EXIT_FULL_SCREEN })
 const hiddenCalls = () => ({ status: jest.mocked(StatusBar.setHidden).mock.calls.map(([hidden]) => hidden), navigation: jest.mocked(NavigationBar.setHidden).mock.calls.map(([hidden]) => hidden) })
 
-async function rerender(view: Awaited<ReturnType<typeof render>>, kind: FullScreenKind) {
+async function rerender(view: Awaited<ReturnType<typeof render>>, kind: ScreenKind) {
   await act(async () => view.rerender(<Screen kind={kind} />))
 }
 
