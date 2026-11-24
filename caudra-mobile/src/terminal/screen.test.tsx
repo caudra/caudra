@@ -24,6 +24,7 @@ import { quietStore } from "~/test/quiet-store"
 import { CANCEL_LINK, OPEN_LINK, OPEN_LINK_ASK } from "~/terminal/targets"
 import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS } from "~/terminal/use-signals"
 import { DEFAULT_PREFERENCES, terminalPreferences } from "~/terminal/preferences"
+import { SWITCH_TERMINAL } from "~/terminal/switcher"
 import { ESCAPE } from "~/terminal/use-terminal-keys"
 import { COPIED } from "~/ui/clipboard"
 import { fullScreenChoices } from "~/ui/full-screen"
@@ -53,7 +54,12 @@ const mockKeyboard = new Map<string, () => void>()
 const mockDom: { props: DomProps | null } = { props: null }
 const mockHeader: { title?: string } = {}
 
-type HeaderOptions = { title?: string; headerShown?: boolean; headerRight?: (props: { tintColor?: string }) => ReactNode }
+type HeaderOptions = {
+  title?: string
+  headerShown?: boolean
+  headerTitle?: (props: { children: string; tintColor?: string }) => ReactNode
+  headerRight?: (props: { tintColor?: string }) => ReactNode
+}
 
 jest.mock("expo-clipboard", () => ({ setStringAsync: jest.fn(async () => true), getStringAsync: jest.fn(async () => "") }))
 jest.mock("expo-router", () => {
@@ -64,7 +70,7 @@ jest.mock("expo-router", () => {
         useLayoutEffect(() => {
           mockHeader.title = options.title
         })
-        return options.headerShown === false ? null : options.headerRight?.({})
+        return options.headerShown === false ? null : <>{options.headerTitle?.({ children: options.title ?? "" })}{options.headerRight?.({})}</>
       },
     },
     router: { push: jest.fn(), back: jest.fn() },
@@ -371,10 +377,13 @@ test("a bell or a notification shows a notice at most once an interval", async (
   expect(notice.mock.calls).toEqual([[BELL_NOTICE], ["Build: done"]])
 })
 
-test("Full screen hides the header until Exit full screen, and the next terminal opens in full screen", async () => {
+test("Full screen hides the header until Exit full screen, keeps a way to switch terminals, and the next terminal opens in full screen", async () => {
   const first = await open()
+  expect(first.getByTestId("terminal-switcher")).toBeOnTheScreen()
   await fireEvent.press(first.getByRole("button", { name: FULL_SCREEN }))
   expect(first.queryByTestId("terminal-end")).toBeNull()
+  expect(first.queryByTestId("terminal-switcher")).toBeNull()
+  expect(first.getByRole("button", { name: SWITCH_TERMINAL })).toBeOnTheScreen()
 
   await first.unmount()
   const next = await open([], true)

@@ -24,6 +24,7 @@ import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
 import { keepTerminalDraft, terminalDraft } from "~/terminal/drafts"
 import { OutputBatches, type Schedule } from "~/terminal/output-batch"
+import { SwitchTerminalButton, TerminalTitle } from "~/terminal/switcher"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
@@ -146,6 +147,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
       <Stack.Screen
         options={{
           title: status?.title ?? status?.cwd ?? (info ? terminalLabel(info) : TITLE),
+          headerTitle: ({ children, tintColor }) => <TerminalTitle title={children} tint={tintColor} node={node} id={id} current={current} />,
           headerShown: !fullScreen.full,
           headerRight: ({ tintColor }) => (
             <View className="flex-row">
@@ -217,7 +219,10 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
-      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={backSendsEscape ? undefined : fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={backSendsEscape ? undefined : fullScreen.leave} actions={<>
+        <SwitchTerminalButton node={node} id={id} current={current} />
+        <KeepAwakeButton action={keepAwake} />
+      </>} />}
     </View>
   )
 }

@@ -13,6 +13,7 @@ import { useCurrentCheck } from "~/navigation/use-current-check"
 import { ServerScreen } from "~/servers/server-screen"
 import { THIS_MACHINE } from "~/sessions/new-session"
 import { shellDirectories } from "~/terminal/pick"
+import { TerminalStatePill, terminalMeta } from "~/terminal/rows"
 import { ActionMenu } from "~/ui/action-menu"
 import { confirmAction } from "~/ui/confirm-action"
 import { EmptyState } from "~/ui/empty-state"
@@ -21,7 +22,6 @@ import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
-import { StatusPill } from "~/ui/status-pill"
 import { MotionView, ROW_MOTION } from "~/ui/motion"
 import { useBottomInset } from "~/ui/bottom-inset"
 
@@ -35,9 +35,6 @@ const LOADING_DIRECTORIES = "Loading directories…"
 const NO_DIRECTORIES = "No known directories."
 const OFFLINE = "The server is offline."
 const NO_TERMINALS = "No terminals on this machine."
-const LOGIN_SHELL = "Login shell · "
-const EXITED = "Exited"
-const RUNNING = "Running"
 
 function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disabled: boolean; end: () => void }) {
   const label = terminalLabel(terminal)
@@ -50,8 +47,7 @@ function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disa
   return (
     <MotionView {...ROW_MOTION} testID={`terminal-row-${terminal.id}`} className="border-b border-border py-1">
       <ListRow testID={`terminal-${terminal.id}`} icon={icons.terminal} title={label} disabled={disabled}
-        pills={<StatusPill label={terminal.exited ? EXITED : RUNNING} tone={terminal.exited ? "muted" : "ok"} />}
-        meta={terminal.command === null ? `${LOGIN_SHELL}${terminal.cwd}` : terminal.cwd}
+        pills={<TerminalStatePill terminal={terminal} />} meta={terminalMeta(terminal)}
         onPress={() => router.push(terminalHref(nodeOf(terminal), terminal.id))}
         menu={{ testID: `terminal-more-${terminal.id}`, label: `${MORE_FOR} ${label}`, onPress: () => setMenu(true) }} />
       {menu && <ActionMenu title={label} visible testID={`terminal-menu-${terminal.id}`} onClose={() => setMenu(false)}

@@ -651,6 +651,7 @@ try {
     await killApp()
     await launch("/")
     await maestro("terminal-restore-finish")
+    await maestro("terminal-switch")
     await terminalKeyboard(maestro)
     await maestro("handoff-start")
     const restore = await goOffline(port)
