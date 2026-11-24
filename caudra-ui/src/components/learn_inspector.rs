@@ -69,9 +69,9 @@ pub(crate) const REMOVED_NOTE: &str = "- note removed";
 const DROPPED_SECTION: &str = "Dropped";
 const PROPOSED: &str = "proposed";
 const APPLIED: &str = "applied";
-const IDENTICAL: &str = "identical";
+const IDENTICAL: &str = "already written";
 const CONFLICTED: &str = "conflicted";
-const SKIPPED_ITEMS: &str = "skipped";
+const SCREENED_OUT: &str = "screened out";
 const DROPPED: &str = "dropped";
 const REASON_SEPARATOR: &str = ", ";
 pub(crate) const NOTHING_SELECTED: &str = "This run changed nothing to revert";
@@ -598,7 +598,7 @@ fn count_line(run: &LearnRun) -> Option<String> {
         (APPLIED, applied),
         (IDENTICAL, identical),
         (CONFLICTED, conflicted),
-        (SKIPPED_ITEMS, skipped),
+        (SCREENED_OUT, skipped),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)
@@ -882,7 +882,7 @@ mod tests {
     #[test_case(
         RunCounts { proposed: 3, applied: 1, skipped: 4, ..RunCounts::default() },
         &[TOO_LONG_REASON, NO_EVIDENCE_REASON, NO_EVIDENCE_REASON],
-        Some("proposed 3 \u{b7} applied 1 \u{b7} skipped 4 \u{b7} dropped 3: cites no history 2, too long 1") ;
+        Some("proposed 3 \u{b7} applied 1 \u{b7} screened out 4 \u{b7} dropped 3: cites no history 2, too long 1") ;
         "what_became_of_each_item"
     )]
     fn a_run_counts_what_became_of_its_items(

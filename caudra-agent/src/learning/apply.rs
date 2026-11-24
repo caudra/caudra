@@ -36,7 +36,7 @@ pub const UNAVAILABLE: &str = "target not enabled here";
 pub const CONFLICT: &str = "the file changed while the run was learning";
 pub const BAD_NAME: &str = "not a valid note name";
 pub const DUPLICATE: &str = "repeats another bullet";
-pub const UNKNOWN_NOTE: &str = "names no memory note";
+pub const UNKNOWN_NOTE: &str = "names a memory note that does not exist";
 const COMMENT_OPEN: &str = "<!--";
 
 /// The shape a learner reports in, given to it as its `output_schema`.

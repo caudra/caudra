@@ -48,7 +48,7 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const REPORT_TIME: Duration = Duration::from_secs(3 * 60);
 pub const TOO_MANY_CALLS: &str = "the learner made too many tool calls";
 pub const TOO_MANY_TOKENS: &str = "the learner spent too many tokens";
-pub const TOO_LONG: &str = "the learner ran out of time";
+pub const TOO_LONG: &str = "the learner ran out of time to read history";
 pub const NO_REPORT: &str = "the learner sent no report";
 const LABEL: &str = "learner";
 const CALL_PREFIX: &str = "learn:";
@@ -56,7 +56,7 @@ const REPORT_CALL_SUFFIX: &str = ":report";
 pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
 Report now through `structured_output` only what the references you already read support, and \
 leave out anything you did not check. Set `reviewed_through` to the reference of the last digest \
-item you finished reviewing, counting in the digest's order: the next run starts after it.";
+item you finished reviewing, in the digest's order. The next run starts after that item.";
 const PROMPT: &str = include_str!("../prompts/learner.md");
 const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";

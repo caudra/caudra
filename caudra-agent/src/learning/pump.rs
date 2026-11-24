@@ -72,7 +72,7 @@ pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
 pub const TIMED_OUT: &str = "the learner timed out";
-pub const LEASE_LOST: &str = "another process took over the project's lease";
+pub const LEASE_LOST: &str = "another Caudra process took over learning this project";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Items one run reads, oldest first; the rest wait for the next.
 const TIMELINE_LIMIT: usize = 20_000;
