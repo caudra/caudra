@@ -1475,7 +1475,6 @@ mod tests {
     const ROW_WIDTH: u16 = 70;
     const SHORT_LABEL: &str = "  hi";
     const SHORT_DETAIL: &str = "2h ago";
-    /// A builtin workflow's description, which is longer than the row is wide.
     const LONG_DETAIL: &str =
         "Survey a change, then refute the findings and keep the ones that survive a quorum";
     const SUFFIX: &str = "Anthropic";
@@ -2489,9 +2488,6 @@ mod tests {
         }
     }
 
-    /// A workflow description is longer than the modal is wide, and a row that
-    /// spent every column on it showed no name at all: the run the reader came
-    /// to pick was invisible.
     #[test]
     fn a_detail_longer_than_the_row_gives_up_its_tail_not_the_label() {
         let row = detail_row(SHORT_LABEL, LONG_DETAIL, 0, ROW_WIDTH);

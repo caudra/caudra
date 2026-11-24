@@ -7,7 +7,7 @@ The input stays active while Caudra works. Each prompt can wait for another run,
 
 ## Send next
 
-Press `Enter` or click `next` while Caudra is working. The prompt waits until the main agent and its background tasks, shell commands, and workflows finish. Pending reports and results still wake the main agent, even with next prompts waiting. The main agent processes those results before the next prompt starts. A final response that leaves background work running does not release the queue.
+Press `Enter` or click `next` while Caudra is working. The prompt waits until the main agent, its background tasks, and its shell commands finish. Pending reports and results still wake the main agent, even with next prompts waiting. The main agent processes those results before the next prompt starts. A final response that leaves background work running does not release the queue.
 
 Queued user input takes priority over automatic `/goal` checks. If no input is waiting, the goal can be checked after the current work and result delivery finish. An [open todo reminder](/docs/context/#open-todo-items) comes before both, as part of the run that is ending.
 
@@ -29,7 +29,7 @@ When you submit in Plan while Build work is outstanding, choose:
 - **Queue in Plan** waits for existing work and its result processing to finish, then runs the prompt in Plan. Later mode cycling does not change that queued prompt.
 - **Stop work and submit in Plan** cancels and drains the current session work before starting the prompt. Other Up next prompts remain queued.
 
-Work continues while you decide. Stop includes tasks, shell jobs, and workflows, and suppresses late automatic results. It does not undo edits already made. With no conflicting work, a Plan submission starts without this choice.
+Work continues while you decide. Stop cancels tasks and shell jobs and suppresses late automatic results. It does not undo edits already made. With no conflicting work, a Plan submission starts without this choice.
 
 If stopping fails, the Plan prompt stays blocked. Retry Stop to finish draining the work before the prompt can start.
 
@@ -49,9 +49,9 @@ A prompt that is already waiting can take over the same way. Choose Replace curr
 
 Deleting a pending replacement turns the operation into a plain cancellation. Caudra waits for the old run to stop before accepting another replacement, while normal Up next prompts can still be queued.
 
-`Esc Esc` stops the main run and all session tasks and workflows, clears the queue, and suppresses automatic continuation from late reports or completion notices. To pick the cancelled turn back up later, use `/continue`, which resumes without adding a message of your own. See [Commands](/docs/commands/#resuming-after-an-interruption).
+`Esc Esc` stops the main run and all session tasks, clears the queue, and suppresses automatic continuation from late reports or completion notices. To pick the cancelled turn back up later, use `/continue`, which resumes without adding a message of your own. See [Commands](/docs/commands/#resuming-after-an-interruption).
 
-Replacing a main run also stops and drains its session tasks, shell commands, and workflows before the replacement starts. This applies while the main agent is waiting for background work too. A new user turn re-enables automatic continuation. For task-specific cancellation and promotion, see [Background tasks](/docs/sessions/#background-tasks).
+Replacing a main run also stops and drains its session tasks and shell commands before the replacement starts. This applies while the main agent is waiting for background work too. A new user turn re-enables automatic continuation. For task-specific cancellation and promotion, see [Background tasks](/docs/sessions/#background-tasks).
 
 ## Task chats
 

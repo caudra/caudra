@@ -14,7 +14,7 @@ use caudra_workspace::{
 use flume::Receiver;
 
 /// A remote workspace that resolves every directory under its root and
-/// serves one workflow asset, `source`, when it is not empty.
+/// serves one instruction asset, `source`, when it is not empty.
 pub struct ResumeService {
     pub revision: AtomicUsize,
     pub requested: Mutex<Vec<(String, String)>>,
@@ -49,16 +49,16 @@ impl ResumeService {
 
     fn asset(&self) -> ProjectAsset {
         ProjectAsset {
-            path: WorkspacePath::new(".caudra/workflows/echo.ts").unwrap(),
-            resource_id: ResourceId::new("workflow-echo").unwrap(),
+            path: WorkspacePath::new("AGENTS.md").unwrap(),
+            resource_id: ResourceId::new("instructions-agents").unwrap(),
             revision: ResourceRevision::new(format!(
                 "revision-{}-{}",
                 self.source.len(),
                 self.revision.load(Ordering::SeqCst)
             ))
             .unwrap(),
-            kind: ProjectAssetKind::Workflow,
-            trust: ProjectAssetTrust::ClientApprovalRequired,
+            kind: ProjectAssetKind::Instructions,
+            trust: ProjectAssetTrust::Declarative,
             size_bytes: self.source.len() as u64,
         }
     }
@@ -168,7 +168,7 @@ impl WorkspaceAssetService for ResumeService {
         self.pass().await?;
         self.path(binding, cursor)?;
         Ok(ProjectAssetManifest {
-            version: OperationId::new("project-assets.v1").unwrap(),
+            version: OperationId::new("project-assets.v2").unwrap(),
             revision: CollectionRevision::new(format!(
                 "revision-{}-{}",
                 self.source.len(),

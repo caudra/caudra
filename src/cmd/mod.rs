@@ -422,9 +422,6 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.plugin_dev && agent.features.enabled(Feature::LuaPlugins) {
         install_builtin_skill(caudra_lua::docs_render::plugin_dev_skill());
     }
-    if agent.builtin_skills.workflow_dev && agent.features.enabled(Feature::Workflows) {
-        install_builtin_skill(caudra_agent::workflow::workflow_dev_skill());
-    }
     if agent.builtin_skills.automation_dev && agent.features.enabled(Feature::Automations) {
         install_builtin_skill(caudra_agent::automation::skill::automation_dev_skill());
     }
@@ -966,7 +963,7 @@ mod tests {
         assert!(!remote[0].contains(PROJECT_LUA), "{remote:?}");
     }
 
-    #[test_case("[experimental]\nworkflows = true\n"; "experimental_table")]
+    #[test_case("[experimental]\nautomations = true\n"; "experimental_table")]
     #[test_case("[experimental]\n"; "empty_experimental_table")]
     fn a_project_cannot_opt_in(project: &str) {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(PROJECT_TOML, project)]);

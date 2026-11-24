@@ -1,6 +1,6 @@
+use super::dialect::ScriptedRequest;
 use caudra_decision::wire::{MAX_CHOICE_OPTIONS, MAX_QUESTIONS};
 use caudra_decision::{DecisionError, DecisionRequest, QuestionSet};
-use caudra_workflow::DecisionRequest as WorkflowRequest;
 use serde_json::{Map, Value};
 
 use super::state::MAX_STATE_BYTES;
@@ -9,26 +9,26 @@ use super::{
     rerank_budget_units,
 };
 
+/// Kept from the first scripted caller so label history stays one series.
 const QUESTION_SET_ID: &str = "workflow.v1";
-const INVALID_REQUEST: &str = "workflow decision request is invalid";
+const INVALID_REQUEST: &str = "scripted decision request is invalid";
 const UNSAFE_QUESTIONS: &str =
-    "workflow questions cannot be projected without changing answer semantics";
+    "script questions cannot be projected without changing answer semantics";
 const UNSAFE_MODEL: &str =
-    "workflow model must be a bounded identifier without credentials or control characters";
+    "script model must be a bounded identifier without credentials or control characters";
 
 impl Decisions {
-    /// A script's own request, from a workflow or a `code` run: `feature` names the
-    /// caller in the log and sets the deadline ceiling, one budget per
-    /// [`super::RERANK_BUDGET_CANDIDATES`] questions. Without a timeout, a request of more
-    /// questions than one budget covers waits the whole ceiling.
+    /// A `code` snippet's own request, logged under [`DecisionFeature::Code`] with a deadline
+    /// ceiling of one budget per [`super::RERANK_BUDGET_CANDIDATES`] questions. Without a
+    /// timeout, a request of more questions than one budget covers waits the whole ceiling.
     pub async fn scripted(
         &self,
-        feature: DecisionFeature,
-        request: &WorkflowRequest,
+        request: &ScriptedRequest,
         context: &DecisionContext,
     ) -> DecisionOutcome {
+        let feature = DecisionFeature::Code;
         let prepared = if self.enabled(&feature) {
-            self.prepare_scripted(&feature, request)
+            self.prepare_scripted(request)
         } else {
             Err(DecisionError::Unreachable)
         };
@@ -58,8 +58,7 @@ impl Decisions {
 
     fn prepare_scripted(
         &self,
-        feature: &DecisionFeature,
-        request: &WorkflowRequest,
+        request: &ScriptedRequest,
     ) -> Result<(DecisionRequest, QuestionSet, u64), DecisionError> {
         if request.state.is_null() || request.timeout_ms == Some(0) {
             return Err(DecisionError::Rejected(INVALID_REQUEST));
@@ -78,7 +77,7 @@ impl Decisions {
         };
         request_wire.validate()?;
         let asked = request_wire.questions.len();
-        let ceiling = feature.rerank_request_timeout_ms(self.config(), asked);
+        let ceiling = DecisionFeature::Code.rerank_request_timeout_ms(self.config(), asked);
         let default = match rerank_budget_units(asked) {
             1 => self.config().timeout_ms,
             _ => ceiling,
@@ -171,6 +170,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use super::super::dialect::ScriptedRequest;
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_decision::{
@@ -179,7 +179,6 @@ mod tests {
     use caudra_storage::decision_log::{DecisionLabel, DecisionLog};
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_storage::{StateDir, now_epoch};
-    use caudra_workflow::DecisionRequest as WorkflowRequest;
     use futures_lite::future;
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -192,7 +191,7 @@ mod tests {
     const SECRET: &str = "do-not-send-this-value";
     const BASE_URL: &str = "http://127.0.0.1:1";
     const MODEL: &str = "jev-1.14.0";
-    const OTHER_MODEL: &str = "other-workflow-model";
+    const OTHER_MODEL: &str = "other-script-model";
     const JEV_INPUT_RATE_PER_TOKEN: f64 = 0.042 / 1_000_000.0;
     const COST_TOLERANCE: f64 = 1e-15;
     const TIMEOUT_MS: u64 = 5_000;
@@ -200,7 +199,7 @@ mod tests {
     const LONG_RERANK_TIMEOUT_MS: u64 = TIMEOUT_MS * 3;
     const INPUT_TOKENS: u64 = 11;
     const OUTPUT_TOKENS: u64 = 3;
-    const WORKFLOW_NAME: &str = "deployment";
+    const SNIPPET_NAME: &str = "deployment";
 
     struct FakeEngine {
         calls: Arc<Mutex<Vec<(DecisionRequest, Duration)>>>,
@@ -254,8 +253,8 @@ mod tests {
         }
     }
 
-    fn request() -> WorkflowRequest {
-        WorkflowRequest {
+    fn request() -> ScriptedRequest {
+        ScriptedRequest {
             state: json!({"command": format!("TOKEN={SECRET} command")}),
             questions: json!({"credentials": {"type": "noul", "instructions": format!("Assess TOKEN={SECRET} command")}}),
             model: Some(MODEL.into()),
@@ -264,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_off_workflows_redact_log_and_price_uncached_usage_by_model() {
+    fn passive_off_scripts_redact_log_and_price_uncached_usage_by_model() {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state");
@@ -279,17 +278,15 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(service.enabled(&DecisionFeature::Workflow));
+            assert!(service.enabled(&DecisionFeature::Code));
             assert!(!service.enabled(&DecisionFeature::PermissionAdvice));
             assert!(!path.exists());
             let context = DecisionContext {
-                meta: json!({"workflow_name": WORKFLOW_NAME, "api_key": SECRET}),
+                meta: json!({"snippet_name": SNIPPET_NAME, "api_key": SECRET}),
                 ..Default::default()
             };
             let mut request = request();
-            let first = service
-                .scripted(DecisionFeature::Workflow, &request, &context)
-                .await;
+            let first = service.scripted(&request, &context).await;
             assert!(!first.result.unwrap().cache_hit);
             service
                 .attach_label(
@@ -303,16 +300,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let cached = service
-                .scripted(DecisionFeature::Workflow, &request, &context)
-                .await
-                .result
-                .unwrap();
+            let cached = service.scripted(&request, &context).await.result.unwrap();
             assert!(cached.cache_hit);
             request.model = Some(OTHER_MODEL.into());
             assert!(
                 !service
-                    .scripted(DecisionFeature::Workflow, &request, &context)
+                    .scripted(&request, &context)
                     .await
                     .result
                     .unwrap()
@@ -333,7 +326,7 @@ mod tests {
             DecisionLog::open_existing(&state_dir)
                 .unwrap()
                 .unwrap()
-                .export_jsonl(&mut output, Some("workflow"))
+                .export_jsonl(&mut output, Some("code"))
                 .unwrap();
             let exported: Value = serde_json::from_slice(&output).unwrap();
             assert_eq!(exported["state"], calls[0].0.state);
@@ -341,7 +334,7 @@ mod tests {
                 exported["questions"],
                 serde_json::to_value(&calls[0].0.questions).unwrap()
             );
-            assert_eq!(exported["caudra"]["meta"]["workflow_name"], WORKFLOW_NAME);
+            assert_eq!(exported["caudra"]["meta"]["snippet_name"], SNIPPET_NAME);
             assert!(!String::from_utf8(output).unwrap().contains(SECRET));
             let usage = UsageLedger::open(&state_dir).unwrap().lifetime().unwrap();
             assert_eq!(usage.input, INPUT_TOKENS * 2);
@@ -364,7 +357,7 @@ mod tests {
     #[test_case(None, LONG_RERANK_TIMEOUT_MS, TIMEOUT_MS; "default_stays_the_decision_timeout")]
     #[test_case(Some(TIMEOUT_MS * 2), LONG_RERANK_TIMEOUT_MS, TIMEOUT_MS * 2; "rerank_budget_raises_the_ceiling")]
     #[test_case(Some(LONG_RERANK_TIMEOUT_MS * 2), LONG_RERANK_TIMEOUT_MS, LONG_RERANK_TIMEOUT_MS; "ceiling_is_the_larger_budget")]
-    fn workflow_timeout_and_default_model_are_projected(
+    fn scripted_timeout_and_default_model_are_projected(
         timeout: Option<u64>,
         rerank_timeout_ms: u64,
         expected: u64,
@@ -387,15 +380,13 @@ mod tests {
         let mut request = request();
         request.model = None;
         request.timeout_ms = timeout;
-        let (wire, _, timeout_ms) = service
-            .prepare_scripted(&DecisionFeature::Workflow, &request)
-            .unwrap();
+        let (wire, _, timeout_ms) = service.prepare_scripted(&request).unwrap();
         assert_eq!(wire.model, model);
         assert_eq!(timeout_ms, expected);
     }
 
     #[test]
-    fn ignoring_workflow_deadline_is_still_bounded() {
+    fn ignoring_scripted_deadline_is_still_bounded() {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let service = Decisions::with_engine(
@@ -411,11 +402,7 @@ mod tests {
             request.timeout_ms = Some(1);
             assert_eq!(
                 service
-                    .scripted(
-                        DecisionFeature::Workflow,
-                        &request,
-                        &DecisionContext::default()
-                    )
+                    .scripted(&request, &DecisionContext::default())
                     .await
                     .result
                     .unwrap_err(),
@@ -425,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_requests_may_use_the_rerank_budget() {
+    fn scripted_requests_may_use_the_rerank_budget() {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let calls = Arc::new(Mutex::new(Vec::new()));
@@ -444,11 +431,7 @@ mod tests {
             let mut request = request();
             request.timeout_ms = Some(LONG_RERANK_TIMEOUT_MS);
             service
-                .scripted(
-                    DecisionFeature::Workflow,
-                    &request,
-                    &DecisionContext::default(),
-                )
+                .scripted(&request, &DecisionContext::default())
                 .await
                 .result
                 .unwrap();
@@ -470,11 +453,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 service
-                    .scripted(
-                        DecisionFeature::Workflow,
-                        &request(),
-                        &DecisionContext::default()
-                    )
+                    .scripted(&request(), &DecisionContext::default())
                     .await
                     .result
                     .unwrap_err(),
@@ -501,11 +480,7 @@ mod tests {
             let mut request = request();
             request.model = Some(format!("TOKEN={SECRET}"));
             let error = service
-                .scripted(
-                    DecisionFeature::Workflow,
-                    &request,
-                    &DecisionContext::default(),
-                )
+                .scripted(&request, &DecisionContext::default())
                 .await
                 .result
                 .unwrap_err();

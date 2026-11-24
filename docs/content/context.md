@@ -196,7 +196,7 @@ Part of what the model reads was written by Caudra rather than typed by you. The
 | Configuration change | On the first message after a config edit changes the tools or the system prompt the model was given, and again to withdraw that once they match again. See [What the model is told](/docs/configuration/#what-the-model-is-told) |
 | Goal check-in | While a goal is running, to report progress against it |
 | Continuation | After a nudge or a compaction, to say what the model should pick up |
-| Background work | Before an already-scheduled main request when task/workflow state changes or the configured response interval expires, and after successful compaction of a session with background work |
+| Background work | Before an already-scheduled main request when a task changes state or the configured response interval expires, and after successful compaction of a session with background work |
 | Open todo items | When the main agent is about to hand control back while its todo list has pending or in-progress items and no background work is running, at most once per run |
 | Stalled work | After a compaction, when a request has gone through `work_nudge_compactions` compactions with no work started |
 | Long-running shell | Every `shell_wait_nudge_minutes` while a background shell runs, to the agent waiting on it |
@@ -206,7 +206,7 @@ Part of what the model reads was written by Caudra rather than typed by you. The
 
 These runtime snapshots arrive as messages, keeping the cached system prefix stable. Most are sent only when their content changes. Background-work snapshots can also repeat at a configured interval or after compaction.
 
-The position of a reminder depends on whether another copy exists. Caudra appends standing reminders, such as the environment, a mode announcement, or an instruction change, after the message they apply to. Rewinding that message also removes the reminder because Caudra sends it again on the next turn. One-shot notices include a finished background task, a settled workflow, the output of a `/!` command, and an MCP prompt's predefined exchange. Caudra appends them before the message so a rewind preserves them. They happened before the message, and the transcript holds their only copy.
+The position of a reminder depends on whether another copy exists. Caudra appends standing reminders, such as the environment, a mode announcement, or an instruction change, after the message they apply to. Rewinding that message also removes the reminder because Caudra sends it again on the next turn. One-shot notices include a finished background task, the output of a `/!` command, and an MCP prompt's predefined exchange. Caudra appends them before the message so a rewind preserves them. They happened before the message, and the transcript holds their only copy.
 
 Compaction keeps standing reminders in force. When the summarized turns hold the latest block of a kind and the turns kept after the summary hold none, Caudra restates that block after them. A planning turn that compacts midway keeps its plan rules, and switching to build afterwards is still announced.
 
@@ -218,7 +218,7 @@ Rows about what the decision engine changed are a separate kind. The model never
 
 ### Background-work awareness
 
-Caudra keeps the main agent aware of delegated work with a compact snapshot of background tasks, its own asynchronous shell jobs, and active workflows. It includes readable IDs, short assignments, current states, and counts for entries that do not fit. Child agents receive owner-scoped command state. Their shell jobs are not repeated as independent main-agent assignments. Snapshots read runtime state without polling tools or consuming result notifications.
+Caudra keeps the main agent aware of delegated work with a compact snapshot of background tasks and its own asynchronous shell jobs. It includes readable IDs, short assignments, current states, and counts for entries that do not fit. Child agents receive owner-scoped command state. Their shell jobs are not repeated as independent main-agent assignments. Snapshots read runtime state without polling tools or consuming result notifications.
 
 Periodic refresh is disabled by default (`0`). To opt in, a conservative starting interval is 32 parent response groups:
 
@@ -237,7 +237,7 @@ Compaction preserves a Delegated work section with assignments, scope, expected 
 
 When the main agent ends its answer while its todo list still has pending or in-progress items, Caudra holds the handoff once and sends a reminder. The reminder repeats the whole list as last recorded, including completed and cancelled items. It asks the model to check each open item against the work, correct the list with `todo_write`, and continue any work it can do now. Blocked items, items waiting on you, and background work may stay open. After one more answer, control returns to you whatever the list says.
 
-Caudra checks the list before a queued next prompt starts and before an automatic `/goal` check, so both come after the model has answered the reminder. While a background task, shell job, or workflow is still running, the answer hands control back without a reminder. That work wakes the main agent when it reports, and the run it starts is checked when it ends with nothing left running. Work that ends without a report, such as work you stop, leaves no reminder behind.
+Caudra checks the list before a queued next prompt starts and before an automatic `/goal` check, so both come after the model has answered the reminder. While a background task or shell job is still running, the answer hands control back without a reminder. That work wakes the main agent when it reports, and the run it starts is checked when it ends with nothing left running. Work that ends without a report, such as work you stop, leaves no reminder behind.
 
 The reminder adds at most one request per run, whether you or a background report started it. Subagents never receive it. Runs that are cancelled, fail, or reach the turn limit end as they would without it. A resumed session reads its last list back from the stored transcript, including across compaction.
 
@@ -256,7 +256,7 @@ What counts as work depends on the mode:
 
 | Mode | Counts as work | The reminder asks for |
 |------|----------------------------|-----------------------|
-| Build | A file write, edit, or patch, including one inside a batch. Also a task that does not run in plan mode, or a started workflow | The first change, or delegation of it. If no change is needed, the answer. If the model is blocked, a specific question |
+| Build | A file write, edit, or patch, including one inside a batch. Also a task that does not run in plan mode | The first change, or delegation of it. If no change is needed, the answer. If the model is blocked, a specific question |
 | Plan | Writing the plan, or asking a question | The plan with its assumptions marked, or the question that blocks it |
 | Read-only task | Nothing | A report of what the task found and what it has not verified |
 

@@ -434,7 +434,7 @@ Viewing, zooming, searching, and reading notes with the [`memory` tool](/docs/me
 
 ## Read-only agents
 
-A read-only agent is a subagent that may not change anything: research tasks, `task` calls in plan mode, and every agent a workflow starts in `read-only` capability mode. Only audited host tools with safe call effects are eligible, and the read-only tools of a [recognised MCP server](/docs/mcp/#recognised-servers). Other MCP and plugin tools are excluded. When an audited `shell` is available, Caudra judges each command line rather than the tool as a whole.
+Research tasks and `task` calls in plan mode run as read-only subagents. Only audited host tools with safe call effects are eligible, and the read-only tools of a [recognised MCP server](/docs/mcp/#recognised-servers). Other MCP and plugin tools are excluded. When an audited `shell` is available, Caudra judges each command line rather than the tool as a whole.
 
 A line is admitted when the classifier rules every command in it a read. `git diff`, `git log`, `git grep`, `git -C <dir> status`, `rg`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, and `sha256sum` pass. Git options that only shape what is printed pass in their `=` form, such as `--format='%h %ci'`, `--date=short`, and `--since=2.weeks`. A format holding `%G` does not, because signature placeholders run gpg. The same classifier answers here and in plan mode, so a command plan mode would refuse is refused here too.
 
@@ -446,7 +446,7 @@ The check resolves symlinks first, so a link checked into the repository cannot 
 
 A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside those places, or the line asks. A glob counts only where its matches are paths to read: an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit asks. A remote workspace refuses globs, because Caudra cannot list its files.
 
-A read-only agent's file tools read the same places without asking. A task can read the session plan with the `plan` tool but cannot replace it. An agent a workflow starts while the session is in Plan can read it too. One started in Build gets no plan.
+A read-only agent's file tools read the same places without asking. A task can read the session plan with the `plan` tool but cannot replace it.
 
 Profiles cannot relax this restriction or grant write access or the main agent's right to replace the plan.
 
@@ -568,7 +568,7 @@ Project shell allows require trust before they become active. On startup, the TU
 
 The TUI also reloads both files when they change on disk, before further tool calls. Deny and ask rules apply at once. An edit to the project rules invalidates trust, so project allows stay inactive until you review them in `/permissions`. A `[review permissions]` chip in the status bar opens the review. Neither the agent nor a repository can grant access by writing the file. A file that fails to load denies every tool call until it loads again, as at startup, and a red `[permissions.toml invalid]` chip stays in the status bar meanwhile. See [Hot reload](/docs/configuration/#hot-reload).
 
-A checkout of a git repository also accepts trust granted at the same place in a linked worktree or other checkout of that repository, as long as the digest is identical. The grant itself stays with the checkout where you made it. Revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers and project workflows follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
+A checkout of a git repository also accepts trust granted at the same place in a linked worktree or other checkout of that repository, as long as the digest is identical. The grant itself stays with the checkout where you made it. Revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
 
 An unreadable or malformed permissions file fails closed. Caudra disables inherited allows and denies tool calls until the file is fixed.
 
@@ -907,7 +907,7 @@ A decision about a turn, such as memory recall, a skill or `code` module suggest
 
 The [web UI](/docs/serve/#chat) shows the same chips with the same words. Resting the mouse on them opens the decisions in a popover, and clicking them keeps it open. On a phone, tapping them opens a sheet from the bottom. Neither changes whether the card is folded. Each scored candidate has a bar, dimmed when the candidate fell short. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
 
-A feature in `shadow` mode shows its decision marked `shadow` with what it would have done, and changes nothing. When an enabled feature's call fails or times out, a warning says the default applied. It appears once per feature, until the engine answers that feature again, so an engine that stays down does not fill the transcript. Cancelled calls, calls made stale by a mode or configuration change, and answers that changed nothing show no decision, and a waiting chip on their card goes away. Permission advice stays in the permission prompt, and workflow `decide()` and `rerank()` calls show in the [workflow inspector](/docs/workflows/).
+A feature in `shadow` mode shows its decision marked `shadow` with what it would have done, and changes nothing. When an enabled feature's call fails or times out, a warning says the default applied. It appears once per feature, until the engine answers that feature again, so an engine that stays down does not fill the transcript. Cancelled calls, calls made stale by a mode or configuration change, and answers that changed nothing show no decision, and a waiting chip on their card goes away. Permission advice stays in the permission prompt.
 
 Decisions are saved with the session and return to their cards and rows when you reopen it. They are display only: the model never sees them, and they are separate from the opt-in decision log that `/decisions` reads. Set `ui.show_decisions = false` to hide them. Cards drop their chips and decision lines as soon as you save the file, and new decisions are not shown. Earlier rows stay until you reload. Turning the setting back on brings back the chips of cards already in the transcript at once. The decisions are still saved, so running `/reload` also shows the decisions made while it was off. The web UI reads the setting when it opens a session, and hides or shows every decision in it at once, so a change applies after you reload the page.
 

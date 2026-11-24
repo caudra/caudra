@@ -569,7 +569,6 @@ mod tests {
             steering: None,
             task_event: None,
             peer_event: None,
-            workflow_event: None,
             automation_event: None,
             autopilot_event: None,
             standing_reminder: None,

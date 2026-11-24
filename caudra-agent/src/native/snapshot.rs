@@ -58,14 +58,12 @@ impl FromWire for Envelope {
             event,
             subagent,
             run_id,
-            workflow,
             task,
         } = wire;
         Ok(Self {
             event: FromWire::from_wire(event)?,
             subagent: FromWire::from_wire(subagent)?,
             run_id,
-            workflow,
             task: FromWire::from_wire(task)?,
         })
     }
@@ -287,8 +285,7 @@ impl WireSessionSnapshot {
         let main = envelope.run_id >= self.first_run_id
             && envelope.run_id < LEARNING_EVENT_RUN_ID
             && envelope.subagent.is_none()
-            && envelope.task.is_none()
-            && envelope.workflow.is_none();
+            && envelope.task.is_none();
         self.sequence = sequence;
         if main {
             self.run_id = self.run_id.max(envelope.run_id);
@@ -537,7 +534,6 @@ pub(crate) mod tests {
             event,
             subagent: None,
             run_id,
-            workflow: None,
             task: None,
         }
     }
@@ -779,7 +775,6 @@ pub(crate) mod tests {
             execution_mode: WireSelectedMode::Build,
             restored: WireRestored { reopened: None },
             tasks: None,
-            workflows: None,
             automations: None,
             transcript: WireTranscriptRef {
                 epoch: 0,

@@ -1387,7 +1387,7 @@ mod tests {
         assert_eq!(manager.persisted_mode(), stored);
     }
 
-    /// Subagents, workflow agents and background tasks hold the root manager
+    /// Subagents and background tasks hold the root manager
     /// itself, while another session gets a fork.
     #[test]
     fn autopilot_reaches_agents_sharing_the_manager_but_never_a_fork() {

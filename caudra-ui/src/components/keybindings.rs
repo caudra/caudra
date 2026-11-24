@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::components::{
     audit_log, automation_inspector, autopilot_panel, decisions_modal, env_modal, goal_panel,
-    settings_modal, workflow_inspector,
+    settings_modal,
 };
 
 /// Spelled once because three tables quote it.
@@ -405,7 +405,6 @@ pub mod leader {
     pub const UNANSWERED_QUESTION: Bind = leader_bind!('u');
     pub const VIEW_TOGGLE: Bind = leader_bind!('v');
     pub const WORKBENCH: Bind = leader_bind!('w');
-    pub const WORKFLOWS: Bind = leader_bind!('k');
     pub const INTERRUPT_PROMPT: Bind = leader_bind!('x');
     pub const COPY_MESSAGE: Bind = leader_bind!('y');
     pub const HELP: Bind = leader_bind!('?');
@@ -414,7 +413,6 @@ pub mod leader {
     /// press. The panel itself lists them in `KEYBINDS` order.
     pub const ALL: &[Bind] = &[
         TASKS,
-        WORKFLOWS,
         SCROLL_BOTTOM,
         CYCLE_FAVORITE,
         CYCLE_DECISION,
@@ -470,8 +468,6 @@ pub enum KeybindContext {
     SessionRelocation,
     WorktreePicker,
     PeerManager,
-    WorkflowInspector,
-    WorkflowCatalogPicker,
     AutomationInspector,
     Decisions,
     AutopilotPanel,
@@ -516,8 +512,6 @@ impl KeybindContext {
             Self::SessionRelocation => "Session Relocation",
             Self::WorktreePicker => "Worktree Picker",
             Self::PeerManager => "Peer Manager",
-            Self::WorkflowInspector => "Workflow Inspector",
-            Self::WorkflowCatalogPicker => "Workflow Catalog",
             Self::AutomationInspector => "Automation Inspector",
             Self::Decisions => "Decisions",
             Self::AutopilotPanel => "Autopilot Panel",
@@ -537,7 +531,6 @@ impl KeybindContext {
     pub const fn feature(self) -> Option<Feature> {
         match self {
             Self::PeerManager => Some(Feature::AgentMessaging),
-            Self::WorkflowInspector | Self::WorkflowCatalogPicker => Some(Feature::Workflows),
             Self::AutomationInspector => Some(Feature::Automations),
             Self::SandboxManager | Self::WorkbenchTransfer => Some(Feature::Sandboxes),
             _ => None,
@@ -560,8 +553,6 @@ impl KeybindContext {
             | Self::SessionRelocation
             | Self::WorktreePicker
             | Self::PeerManager
-            | Self::WorkflowInspector
-            | Self::WorkflowCatalogPicker
             | Self::AutomationInspector
             | Self::Decisions
             | Self::AutopilotPanel
@@ -680,18 +671,11 @@ pub struct Keybind {
 }
 
 /// Chords in a shared context that still open one experiment's surface.
-const FEATURE_CHORDS: &[(KeybindContext, &str, Feature)] = &[
-    (
-        KeybindContext::General,
-        leader::WORKFLOWS.label,
-        Feature::Workflows,
-    ),
-    (
-        KeybindContext::Workbench,
-        wb::VIEW_TRANSFER.label,
-        Feature::Sandboxes,
-    ),
-];
+const FEATURE_CHORDS: &[(KeybindContext, &str, Feature)] = &[(
+    KeybindContext::Workbench,
+    wb::VIEW_TRANSFER.label,
+    Feature::Sandboxes,
+)];
 
 impl Keybind {
     /// Whether help and the leader panel list this binding: it needs no
@@ -913,11 +897,6 @@ pub const KEYBINDS: &[Keybind] = &[
     Keybind {
         label: KeyLabel::Single(leader::TASKS.label),
         description: "Open tasks",
-        context: KeybindContext::General,
-    },
-    Keybind {
-        label: KeyLabel::Single(leader::WORKFLOWS.label),
-        description: "Open the workflow inspector",
         context: KeybindContext::General,
     },
     Keybind {
@@ -1842,71 +1821,6 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::PeerManager,
     },
     Keybind {
-        label: KeyLabel::Single(workflow_inspector::PAUSE_LABEL),
-        description: "Pause the selected run",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::RESUME_LABEL),
-        description: "Resume the selected run",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::STOP_LABEL),
-        description: "Stop the selected run",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Alt("Tab", SHIFT_TAB_LABEL),
-        description: "Next or previous section",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single("1-4"),
-        description: "Jump to a section",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Alt("Left", "Right"),
-        description: "Focus the run list or the section",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single("Enter"),
-        description: "Open the row under the cursor: a phase's agents, a scratch file, or a call's prompt and result",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::TRANSCRIPT_LABEL),
-        description: "Open the transcript of the agent under the cursor",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::SCRIPT_LABEL),
-        description: "Open the script the selected run executed",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::EXPORT_LABEL),
-        description: "Copy the whole run as markdown, every prompt and result included",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::COPY_LABEL),
-        description: "Copy the visible section",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single(workflow_inspector::FILTER_LABEL),
-        description: "Filter the run list",
-        context: KeybindContext::WorkflowInspector,
-    },
-    Keybind {
-        label: KeyLabel::Single("Enter"),
-        description: "Launch a trusted workflow, or trust an untrusted one",
-        context: KeybindContext::WorkflowCatalogPicker,
-    },
-    Keybind {
         label: KeyLabel::Single("Enter"),
         description: "Open the row under the cursor: a firing's trace, an action's request and result, or a JSON node",
         context: KeybindContext::AutomationInspector,
@@ -2689,7 +2603,6 @@ mod tests {
         }
     }
 
-    #[test_case(KeybindContext::General, leader::WORKFLOWS.label, Feature::Workflows; "workflow_chord")]
     #[test_case(KeybindContext::Workbench, wb::VIEW_TRANSFER.label, Feature::Sandboxes; "transfer_view")]
     fn a_binding_that_opens_an_experiment_hides_with_it(
         context: KeybindContext,
@@ -2702,19 +2615,6 @@ mod tests {
             .unwrap();
         assert!(binding.is_visible(FeatureFlags::NONE.with(feature)));
         assert!(!binding.is_visible(FeatureFlags::all().without(feature)));
-    }
-
-    #[test]
-    fn the_leader_panel_drops_a_chord_whose_experiment_is_off() {
-        let workflows = leader_suffix(leader::WORKFLOWS.label).unwrap();
-        let keys = |features| {
-            leader_chords(&[KeybindContext::General], features)
-                .into_iter()
-                .map(|chord| chord.key)
-                .collect::<Vec<_>>()
-        };
-        assert!(keys(FeatureFlags::all()).contains(&workflows));
-        assert!(!keys(FeatureFlags::NONE).contains(&workflows));
     }
 
     #[test]

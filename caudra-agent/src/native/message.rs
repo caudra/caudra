@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, ContentBlock, DocumentSource, ImageSource, Message,
     MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
-    StandingReminderKind, SteeringOrigin, TaskEventOrigin, WorkflowEventOrigin,
+    StandingReminderKind, SteeringOrigin, TaskEventOrigin,
 };
 use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
@@ -152,7 +152,6 @@ wire_struct!(
     kind: MessageKind,
     steering: Option<SteeringOrigin>,
     task_event: Option<TaskEventOrigin>,
-    workflow_event: Option<WorkflowEventOrigin>,
     automation_event: Option<AutomationEventOrigin>,
     autopilot_event: Option<AutopilotOrigin>,
     peer_event: Option<PeerMessageOrigin>,

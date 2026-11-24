@@ -61,7 +61,6 @@ const SEPARATOR: &str = " · ";
 const CANCELLING: &str = "cancelling";
 const MAIN_OWNER: &str = "main";
 const AGENT_OWNER: &str = "agent";
-const WORKFLOW_OWNER: &str = "workflow";
 const FOREGROUND: &str = "foreground";
 const BACKGROUND: &str = "background";
 const LOCAL: &str = "local";
@@ -833,14 +832,10 @@ fn build_items(inputs: &ShellInputs) -> Vec<ShellItem> {
 }
 
 fn foreground_owner(owner: &ShellExecutionOwner) -> String {
-    let agent = match (&owner.task_id, &owner.job) {
+    match (&owner.task_id, &owner.job) {
         (Some(task_id), _) => task_id.clone(),
         (None, JobOwner::Main) => MAIN_OWNER.to_owned(),
         (None, JobOwner::Child { .. }) => AGENT_OWNER.to_owned(),
-    };
-    match owner.workflow {
-        Some(_) => format!("{agent}{SEPARATOR}{WORKFLOW_OWNER}"),
-        None => agent,
     }
 }
 

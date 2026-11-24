@@ -46,5 +46,5 @@ pub use turn::{
 };
 pub use work::{
     ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,
-    SessionAutomations, SessionRuntimes, SessionSave, WeakRuntimes, WorkStart, WorkflowStart,
+    SessionAutomations, SessionRuntimes, SessionSave, WeakRuntimes, WorkStart,
 };

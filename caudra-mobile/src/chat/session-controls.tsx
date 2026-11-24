@@ -1,7 +1,7 @@
 import { useContext, useState } from "react"
 import { Text, TextInput, View } from "react-native"
 
-import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE, WORKFLOW_FEATURE } from "@/acp/controls"
+import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
 import { brief } from "@/chat/budget"
 import { itemsOf } from "@/chat/reducer"
 import { offersActions } from "@/chat/row-actions"
@@ -27,7 +27,7 @@ import { ChatActions } from "~/workbench/chat-actions"
 export const PROMPTS_LABEL = "Prompts"
 /** How many of the latest prompts the sheet lists. */
 const LISTED_PROMPTS = 10
-const BACKGROUND_FEATURES = [LIST_FEATURE, WORKFLOW_FEATURE, AUTOMATION_FEATURE]
+const BACKGROUND_FEATURES = [LIST_FEATURE, AUTOMATION_FEATURE]
 
 /** The session's prompts that take actions in a session that lists `features`, latest first. */
 function prompts(session: ChatSession, features: readonly string[]): MessageItem[] {

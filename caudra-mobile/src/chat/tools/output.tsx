@@ -23,7 +23,7 @@ import { McpBody } from "~/chat/tools/mcp"
 import { IndexBody, ReadCodeBody } from "~/chat/tools/read"
 import { GraphBody, GrepBody } from "~/chat/tools/search"
 import { ShellBody } from "~/chat/tools/shell"
-import { PeersBody, TasksBody, WorkflowBody } from "~/chat/tools/task"
+import { PeersBody, TasksBody } from "~/chat/tools/task"
 import { AnswersBody, EnvironmentBody, InstructionsBody, MarkdownBody, MemoryBody, PlainBody, SkillBody, TodoBody } from "~/chat/tools/text"
 import { CodeBlock } from "~/markdown/code-block"
 import { toolIcons } from "~/ui/icons"
@@ -57,7 +57,6 @@ const BODIES: { [K in Exclude<OutputKind, MediaKind>]: Body<K> } = {
   Environment: EnvironmentBody,
   Batch: BatchBody,
   Instructions: InstructionsBody,
-  WorkflowRun: WorkflowBody,
   Tasks: TasksBody,
   Peers: PeersBody,
   Mcp: McpBody,

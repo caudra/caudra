@@ -37,14 +37,12 @@ use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
-use caudra_agent::session::control::{ModeModel, WorkflowControl};
+use caudra_agent::session::control::ModeModel;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
-use caudra_agent::types::{
-    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, TaskProvenance, WorkflowProvenance,
-};
+use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, TaskProvenance};
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, GoalHandle, GoalResult,
     GoalSnapshot, GoalStatus, GoalVerdict, PermissionsConfig, QueuePosition, StoredSession,
@@ -60,8 +58,7 @@ use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, Rout
 use caudra_providers::model::Model;
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, Billing, HistoryItem, ImageSource, Message,
-    StopReason, ThinkingConfig, Timeouts, TokenUsage, WorkflowEventOrigin, add_cost,
-    with_inline_images,
+    StopReason, ThinkingConfig, Timeouts, TokenUsage, add_cost, with_inline_images,
 };
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{
@@ -80,9 +77,6 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workcell::automation_http_client;
-use caudra_workflow::{
-    LaunchRequest, WorkflowError, WorkflowEvent, WorkflowRequest, WorkflowResponse,
-};
 use caudra_workspace::PlanRef;
 use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
@@ -96,38 +90,11 @@ use tracing::warn;
 use crate::cli::Cli;
 
 pub(crate) const AUTO_PERMISSION_MODE: &str = "auto";
-const WORKFLOW_SYSTEM_SUBTYPE: &str = "workflow";
 const MODEL_VALUE_EXPECTED: &str = "model must be a model id or null";
 const TASK_CONTROLS: &[&str] = &["task_list", "task_status", "task_cancel", "task_promote"];
 const STALE_TASK_INVOCATION: &str = "Task invocation is no longer current";
 /// The `type` of an image source that names a file in Caudra's media store.
 const STORED_MEDIA_TYPE: &str = "media";
-const WORKFLOW_LIST: &str = "workflow_list";
-const WORKFLOW_VALIDATE: &str = "workflow_validate";
-const WORKFLOW_START: &str = "workflow_start";
-const WORKFLOW_STATUS: &str = "workflow_status";
-const WORKFLOW_INSPECT: &str = "workflow_inspect";
-const WORKFLOW_HISTORY: &str = "workflow_history";
-const WORKFLOW_PAUSE: &str = "workflow_pause";
-const WORKFLOW_RESUME: &str = "workflow_resume";
-const WORKFLOW_STOP: &str = "workflow_stop";
-const WORKFLOW_TRUST: &str = "workflow_trust";
-const WORKFLOW_ACK: &str = "workflow_ack";
-/// Every `control_request` subtype the workflow runtime answers, as the
-/// init message advertises them.
-const WORKFLOW_CONTROLS: &[&str] = &[
-    WORKFLOW_LIST,
-    WORKFLOW_VALIDATE,
-    WORKFLOW_START,
-    WORKFLOW_STATUS,
-    WORKFLOW_INSPECT,
-    WORKFLOW_HISTORY,
-    WORKFLOW_PAUSE,
-    WORKFLOW_RESUME,
-    WORKFLOW_STOP,
-    WORKFLOW_TRUST,
-    WORKFLOW_ACK,
-];
 const GOAL_SYSTEM_SUBTYPE: &str = "goal";
 const GOAL_SET: &str = "goal_set";
 const GOAL_CLEAR: &str = "goal_clear";
@@ -358,9 +325,6 @@ struct AssistantPayload {
     message: AssistantMessage,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_tool_use_id: Option<String>,
-    /// Set on an agent a workflow run launched, as `workflow_*` keys.
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    workflow: Option<WorkflowProvenance>,
 }
 
 #[derive(Serialize)]
@@ -380,8 +344,6 @@ struct UserPayload {
     message: UserMessage,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_tool_use_id: Option<String>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    workflow: Option<WorkflowProvenance>,
 }
 
 /// The `system` / `api_retry` body. `parent_tool_use_id` names the subagent
@@ -433,15 +395,6 @@ pub(crate) struct ModelReroutedPayload<'a> {
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
 
-/// The `system` / `workflow` body: the run's event plus the envelope's
-/// `workflow_*` provenance keys, so a client can key it by run.
-#[derive(Serialize)]
-struct WorkflowSystemPayload<'a> {
-    event: &'a WorkflowEvent,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    workflow: Option<&'a WorkflowProvenance>,
-}
-
 /// The `system` / `automation_fired` body: a firing that ended, under the
 /// summary's own names, and the earlier quiet skip it absorbed, whose row a
 /// client drops.
@@ -465,7 +418,7 @@ struct AutomationNoticePayload {
 }
 
 /// The `system` / `goal` body: one goal event, named by `kind`. Only the main
-/// agent pursues the session goal, so no run or workflow keys come with it.
+/// agent pursues the session goal, so no run keys come with it.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum GoalSystemPayload<'a> {
@@ -1116,7 +1069,6 @@ struct RunInfo {
     run_id: u64,
     automatic: bool,
     task_event_ids: Vec<String>,
-    workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation messages the run took: the claims it started with,
     /// then the guide items injected into it, in order.
     automation_events: Vec<AutomationEventOrigin>,
@@ -1128,7 +1080,6 @@ impl From<&InteractiveRun> for RunInfo {
             run_id: run.run_id,
             automatic: run.automatic,
             task_event_ids: run.task_event_ids.clone(),
-            workflow_events: run.workflow_events.clone(),
             automation_events: run.automation_events.clone(),
         }
     }
@@ -1761,9 +1712,9 @@ pub fn run(params: SdkParams) -> Result<()> {
         resolved_permission_requests: HashSet::new(),
         mode: AgentMode::Build,
     }));
-    // Workflow agents start under whatever mode the client last set, which
-    // may be long after the prompt that launched their run.
-    let workflow_mode = Arc::new({
+    // Automations and autopilot act under whatever mode the client last set,
+    // which may be long after the prompt that started the session.
+    let client_mode = Arc::new({
         let shared = Arc::clone(&shared);
         move || shared.lock().unwrap().mode.clone()
     });
@@ -1807,7 +1758,7 @@ pub fn run(params: SdkParams) -> Result<()> {
             .features
             .enabled(Feature::Automations)
             .then(|| AutomationParams {
-                mode: workflow_mode.clone(),
+                mode: client_mode.clone(),
                 fast,
                 config: automations,
                 clock: Arc::new(SystemClock::new()),
@@ -1818,10 +1769,9 @@ pub fn run(params: SdkParams) -> Result<()> {
             }),
         autopilot: Some(AutopilotParams {
             limits: autopilot,
-            mode: workflow_mode.clone(),
+            mode: client_mode,
             fast,
         }),
-        workflow_mode: Some(workflow_mode),
         workspace_binding: workspace_binding.clone(),
         remote_environment: remote_environment.clone(),
         workspace_session,
@@ -1904,7 +1854,6 @@ pub fn run(params: SdkParams) -> Result<()> {
                 "slash_commands": [],
                 "output_style": "default",
             }),
-            handle.workflow().is_some(),
             handle.automations.current().is_some(),
             handle.autopilot.as_ref(),
             &config,
@@ -2554,25 +2503,11 @@ fn handle_control_request(
                     handle.automations.current().as_ref(),
                 );
             }
-            match workflow_request(other, &cr.request.extra) {
-                Some(Ok(request)) => {
-                    forward_control(
-                        writer,
-                        &cr.request_id,
-                        handle.workflow_control(request),
-                        workflow_control_response,
-                    );
-                    Ok(())
-                }
-                Some(Err(message)) => {
-                    writer.emit_control_response(&cr.request_id, None, Some(message))
-                }
-                None => writer.emit_control_response(
-                    &cr.request_id,
-                    None,
-                    Some(format!("unsupported: {other}")),
-                ),
-            }
+            writer.emit_control_response(
+                &cr.request_id,
+                None,
+                Some(format!("unsupported: {other}")),
+            )
         }
     }
 }
@@ -2902,14 +2837,12 @@ fn goal_log(
 }
 
 /// The init message with what the session can do beyond the Claude Code
-/// shape: `workflows` and `automations` say whether those runtimes are
-/// attached, and `workflow_controls`, `automation_controls` and
-/// `goal_controls` name the `control_request` subtypes the runtimes and the
-/// session goal answer. With an autopilot attached, `autopilot_controls`
+/// shape: `automations` says whether that runtime is attached, and
+/// `automation_controls` and `goal_controls` name the `control_request`
+/// subtypes the runtime and the session goal answer. With an autopilot attached, `autopilot_controls`
 /// names autopilot's and `autopilot` is its status.
 fn init_payload(
     mut payload: Value,
-    workflows: bool,
     automations: bool,
     autopilot: Option<&AutopilotHandle>,
     config: &AgentConfig,
@@ -2919,14 +2852,11 @@ fn init_payload(
         payload["autopilot_controls"] = serde_json::json!(AUTOPILOT_CONTROLS);
         payload["autopilot"] = status;
     }
-    let workflow_controls: &[&str] = if workflows { WORKFLOW_CONTROLS } else { &[] };
     let automation_controls: &[&str] = if automations {
         AUTOMATION_CONTROLS
     } else {
         &[]
     };
-    payload["workflows"] = Value::Bool(workflows);
-    payload["workflow_controls"] = serde_json::json!(workflow_controls);
     payload["automations"] = Value::Bool(automations);
     payload["automation_controls"] = serde_json::json!(automation_controls);
     payload["goal_controls"] = serde_json::json!(GOAL_CONTROLS);
@@ -2949,65 +2879,6 @@ fn init_payload(
     payload
 }
 
-/// `None` when `subtype` is not a workflow control; `Some(Err)` names the
-/// field a workflow control lacks.
-fn workflow_request(subtype: &str, extra: &Value) -> Option<Result<WorkflowRequest, String>> {
-    let text = |field: &str| {
-        extra
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{subtype} requires a string {field}"))
-    };
-    let agent_budget = || {
-        extra
-            .get("agent_budget")
-            .and_then(Value::as_u64)
-            .map(|budget| u32::try_from(budget).unwrap_or(u32::MAX))
-    };
-    let request = match subtype {
-        WORKFLOW_LIST => Ok(WorkflowRequest::List),
-        WORKFLOW_VALIDATE => text("name").map(|name| WorkflowRequest::Validate { name }),
-        WORKFLOW_START => text("name").map(|name| {
-            WorkflowRequest::Start(LaunchRequest {
-                name,
-                args: match extra.get("args") {
-                    Some(args @ Value::Object(_)) => args.clone(),
-                    _ => Value::Object(serde_json::Map::new()),
-                },
-                agent_budget: agent_budget(),
-            })
-        }),
-        WORKFLOW_STATUS => Ok(WorkflowRequest::Status {
-            run_id: text("run_id").ok(),
-        }),
-        WORKFLOW_INSPECT => text("run_id").map(|run_id| WorkflowRequest::Inspect { run_id }),
-        WORKFLOW_HISTORY => Ok(WorkflowRequest::History {
-            limit: extra
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)),
-        }),
-        WORKFLOW_PAUSE => text("run_id").map(|run_id| WorkflowRequest::Pause { run_id }),
-        WORKFLOW_RESUME => text("run_id").map(|run_id| WorkflowRequest::Resume {
-            run_id,
-            agent_budget: agent_budget(),
-        }),
-        WORKFLOW_STOP => text("run_id").map(|run_id| WorkflowRequest::Stop { run_id }),
-        WORKFLOW_TRUST => text("name")
-            .and_then(|name| text("digest").map(|digest| WorkflowRequest::Trust { name, digest })),
-        WORKFLOW_ACK => text("run_id").and_then(|run_id| {
-            extra
-                .get("revision")
-                .and_then(Value::as_u64)
-                .map(|revision| WorkflowRequest::AckCompletion { run_id, revision })
-                .ok_or_else(|| format!("{subtype} requires an integer revision"))
-        }),
-        _ => return None,
-    };
-    Some(request)
-}
-
 /// A control's answer as the response or the error its reply carries.
 fn control_reply(answer: Result<Value, String>) -> (Option<Value>, Option<String>) {
     match answer {
@@ -3016,9 +2887,9 @@ fn control_reply(answer: Result<Value, String>) -> (Option<Value>, Option<String
     }
 }
 
-/// Answers off the stdin thread: a workflow pause or stop waits for the run's
-/// agents to stop, and the client's permission replies must keep flowing
-/// meanwhile.
+/// Answers off the stdin thread: a log read waits for the session's writes
+/// and an automation control for its runtime, and the client's permission
+/// replies must keep flowing meanwhile.
 fn forward_control<T: 'static>(
     writer: &SdkWriter,
     request_id: &str,
@@ -3182,21 +3053,6 @@ fn automation_control_response(
         ),
         Err(error) => (
             Some(serde_json::json!({ AUTOMATION_ERROR_REPLY: error })),
-            Some(error.to_string()),
-        ),
-    }
-}
-
-/// A success carries the runtime's answer under `workflow`; a failure is an
-/// error response whose message is the error's text, with the structured
-/// error under `workflow_error`.
-fn workflow_control_response(
-    answer: Result<WorkflowResponse, WorkflowError>,
-) -> (Option<Value>, Option<String>) {
-    match answer {
-        Ok(response) => (Some(serde_json::json!({ "workflow": response })), None),
-        Err(error) => (
-            Some(serde_json::json!({ "workflow_error": error })),
             Some(error.to_string()),
         ),
     }
@@ -3496,22 +3352,20 @@ impl EventPump {
         for run in self.run_rx.try_iter() {
             self.pending_runs.insert(run.run_id, run);
         }
-        let parent_event =
-            envelope.subagent.is_none() && envelope.workflow.is_none() && envelope.task.is_none();
+        let parent_event = envelope.subagent.is_none() && envelope.task.is_none();
         if parent_event && let Some(run) = self.pending_runs.remove(&envelope.run_id) {
             self.reset_turn();
             self.writer
                 .emit_system("turn_start", serde_json::to_value(RunInfo::from(&run))?)?;
             self.run = Some(run);
         }
-        let detached = envelope.workflow.is_some()
-            || envelope.task.as_ref().is_some_and(|child| {
-                self.background.as_ref().is_some_and(|tasks| {
-                    tasks
-                        .status(&child.task_id)
-                        .is_ok_and(|task| task.background)
-                })
-            });
+        let detached = envelope.task.as_ref().is_some_and(|child| {
+            self.background.as_ref().is_some_and(|tasks| {
+                tasks
+                    .status(&child.task_id)
+                    .is_ok_and(|task| task.background)
+            })
+        });
         let parent_tool_use_id = envelope
             .subagent
             .as_ref()
@@ -3692,18 +3546,8 @@ impl EventPump {
                     serde_json::json!({
                         "task": task,
                         "parent_tool_use_id": parent_tool_use_id.as_deref().unwrap_or(&task.call_id),
-                        "workflow": envelope.workflow,
                         "run_id": envelope.run_id,
                     }),
-                )?;
-            }
-            AgentEvent::Workflow(event) => {
-                self.writer.emit_system(
-                    WORKFLOW_SYSTEM_SUBTYPE,
-                    serde_json::to_value(WorkflowSystemPayload {
-                        event,
-                        workflow: envelope.workflow.as_ref(),
-                    })?,
                 )?;
             }
             AgentEvent::StreamReset => {
@@ -3776,7 +3620,6 @@ impl EventPump {
                         usage: tc.usage,
                     },
                     parent_tool_use_id,
-                    workflow: envelope.workflow.clone(),
                 }))?;
             }
             AgentEvent::ModelUsage {
@@ -3796,7 +3639,6 @@ impl EventPump {
                     serde_json::json!({
                         "accounting": envelope.event,
                         "parent_tool_use_id": parent_tool_use_id,
-                        "workflow": envelope.workflow,
                         "run_id": envelope.run_id,
                         "background": detached,
                         "task": envelope.task,
@@ -3811,7 +3653,6 @@ impl EventPump {
                         content: serde_json::to_value(with_inline_images(&message.content))?,
                     },
                     parent_tool_use_id,
-                    workflow: envelope.workflow.clone(),
                 }))?;
             }
             AgentEvent::PermissionRequest(request) => {
@@ -3840,7 +3681,6 @@ impl EventPump {
                                 event: AgentEvent::PermissionRequest(request.clone()),
                                 subagent: envelope.subagent.clone(),
                                 run_id: envelope.run_id,
-                                workflow: envelope.workflow.clone(),
                                 task: envelope.task.clone(),
                             },
                         ),
@@ -3958,8 +3798,7 @@ mod tests {
     use caudra_agent::automation::catalog::UNAVAILABLE_IN_SDK;
     use caudra_agent::automation::frontend::set_claimed_goal;
     use caudra_agent::automation::manager::{AutomationRuntime, PAUSED_BY_SDK, RuntimeDeps};
-    use caudra_agent::automation::testing::{AutomationFixture, FakeWorkflows};
-    use caudra_agent::automation::workflows::Workflows;
+    use caudra_agent::automation::testing::AutomationFixture;
     use caudra_agent::autopilot::ActionName;
     use caudra_agent::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use caudra_agent::permissions::PermissionRequest;
@@ -3967,7 +3806,7 @@ mod tests {
     use caudra_agent::session::control::QueueItem;
     use caudra_agent::session::queue::{QueueReceiver, queue};
     use caudra_agent::tools::PermissionScopes;
-    use caudra_agent::types::{Answerer, HOST_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID};
+    use caudra_agent::types::{Answerer, HOST_EVENT_RUN_ID};
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::autopilot::AutopilotBudget;
     use std::iter;
@@ -3980,8 +3819,8 @@ mod tests {
     use caudra_automation::event::{ArmedReason, Event, EventDetail};
     use caudra_automation::host::ActionKind;
     use caudra_automation::meta::TriggerKind;
-    use caudra_automation::replay::{Answer, DRY_RUN_ID};
-    use caudra_automation::request::{GoalClaim, REPLAY_NOT_FINISHED, UNAVAILABLE};
+    use caudra_automation::replay::Answer;
+    use caudra_automation::request::{GoalClaim, UNAVAILABLE};
     use caudra_automation::snapshot::{ErrorView, FiringStatus, StateOutcome};
     use caudra_providers::{AutopilotOrigin, ContentBlock, Message, Role};
     use caudra_storage::background::{JobPayload, ShellJobMetadata, TaskRecord};
@@ -3990,7 +3829,6 @@ mod tests {
     };
     use caudra_storage::tool_outputs::{ToolOutputRef, ToolOutputStore};
     use caudra_storage::usage_ledger::LedgerPurpose;
-    use caudra_workflow::{RunSnapshot, RunStatus, RunUsage, SourceKind};
     use clap::Parser;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4001,7 +3839,7 @@ mod tests {
     const REPAIR_INPUT: u64 = 17;
     const REPAIR_PARENT: &str = "repair-parent";
     const REPAIR_FAILURE: &str = "transport failed";
-    const STOP_FAILURE: &str = "the workflow runtime is unavailable";
+    const STOP_FAILURE: &str = "the background work did not stop";
     const RETRY_PARENT: &str = "toolu_task_1";
     const RETRY_ERROR: &str = "overloaded";
     const RETRY_DELAY_MS: u64 = 1_000;
@@ -4020,7 +3858,7 @@ mod tests {
     #[test_case(true; "persistent_frontend")]
     fn init_execution_capabilities_follow_the_frontend(jobs: bool) {
         let config = AgentConfig::default();
-        let payload = init_payload(serde_json::json!({}), false, false, None, &config, jobs);
+        let payload = init_payload(serde_json::json!({}), false, None, &config, jobs);
         assert!(payload.get("task_execution").is_none());
         assert_eq!(
             payload["shell_execution"],
@@ -4194,7 +4032,6 @@ mod tests {
             subagent: None,
             run_id: 1,
             task: None,
-            workflow: None,
         })
         .unwrap();
         let message = next_message(&out);
@@ -4231,7 +4068,6 @@ mod tests {
             },
             subagent: None,
             run_id: BACKGROUND_EVENT_RUN_ID,
-            workflow: None,
             task: Some(Arc::new(TaskProvenance {
                 session_id: session.id,
                 task_id: PHRASE_TASK.into(),
@@ -4256,7 +4092,6 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            workflow_events: Vec::new(),
             automation_events: Vec::new(),
             mode: AgentMode::Build,
         });
@@ -4271,7 +4106,6 @@ mod tests {
             subagent: None,
             run_id: RUN,
             task: None,
-            workflow: None,
         })
         .unwrap();
         let message = next_message(&out);
@@ -4410,7 +4244,6 @@ mod tests {
                 subagent: None,
                 run_id: 1,
                 task: None,
-                workflow: None,
             })
             .unwrap();
             assert_eq!(shared.lock().unwrap().pending.len(), 1);
@@ -4433,7 +4266,6 @@ mod tests {
     fn admission_metadata_correlates_start_and_result(automatic: bool) {
         const RUN: u64 = 42;
         const EVENT: &str = "task-report-event";
-        const WORKFLOW_RUN: &str = "workflow-run";
         let (mut pump, out, _) =
             permission_event_pump(permission_manager(), PermissionMode::Default);
         let (tx, rx) = flume::unbounded();
@@ -4445,10 +4277,6 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: vec![EVENT.into()],
-            workflow_events: vec![WorkflowEventOrigin {
-                run_id: WORKFLOW_RUN.into(),
-                revision: RUN,
-            }],
             automation_events: Vec::new(),
             mode: AgentMode::Build,
         })
@@ -4462,7 +4290,6 @@ mod tests {
             subagent: None,
             run_id: RUN,
             task: None,
-            workflow: None,
         })
         .unwrap();
         let start = next_message(&out);
@@ -4472,10 +4299,6 @@ mod tests {
         assert_eq!(result["run"]["run_id"], RUN);
         assert_eq!(result["run"]["automatic"], automatic);
         assert_eq!(result["run"]["task_event_ids"], serde_json::json!([EVENT]));
-        assert_eq!(
-            result["run"]["workflow_events"],
-            serde_json::json!([{ "run_id": WORKFLOW_RUN, "revision": RUN }])
-        );
     }
 
     #[test_case(false; "missing_provenance")]
@@ -4490,7 +4313,6 @@ mod tests {
             },
             subagent: None,
             run_id: BACKGROUND_EVENT_RUN_ID,
-            workflow: None,
             task: tagged.then(|| {
                 Arc::new(TaskProvenance {
                     session_id: SessionRef::generate().id(),
@@ -4518,7 +4340,6 @@ mod tests {
             subagent: None,
             run_id: HOST_EVENT_RUN_ID,
             task: None,
-            workflow: None,
         };
         for event in [
             AgentEvent::ModelUsage {
@@ -4651,7 +4472,6 @@ mod tests {
                 subagent,
                 run_id: 1,
                 task: None,
-                workflow: None,
             })
             .unwrap();
         }
@@ -4687,7 +4507,6 @@ mod tests {
             subagent: None,
             run_id: 1,
             task: None,
-            workflow: None,
         })
         .unwrap();
         let result: Value = serde_json::from_str(&out.recv().unwrap()).unwrap();
@@ -4778,7 +4597,6 @@ mod tests {
                 content: serde_json::to_value(&message.content).unwrap(),
             },
             parent_tool_use_id: None,
-            workflow: None,
         };
 
         let json = serde_json::to_value(payload).unwrap();
@@ -5079,7 +4897,6 @@ mod tests {
             subagent: None,
             run_id: 0,
             task: None,
-            workflow: None,
         })
         .unwrap();
         pump.handle(Envelope {
@@ -5087,7 +4904,6 @@ mod tests {
             subagent: None,
             run_id: 0,
             task: None,
-            workflow: None,
         })
         .unwrap();
 
@@ -5535,7 +5351,6 @@ mod tests {
             subagent: None,
             run_id: 0,
             task: None,
-            workflow: None,
         })
         .unwrap();
 
@@ -5568,7 +5383,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
         }
@@ -5811,119 +5625,8 @@ mod tests {
         assert_eq!(mapped[2]["name"], "unknown_native");
     }
 
-    const RUN_ID: &str = "run-1";
-    const WORKFLOW_NAME: &str = "review";
-    const DIGEST: &str = "sha256:abc";
-    const EPOCH: u64 = 2;
-    const CALL_KEY: u64 = 7;
-    const PHASE: &str = "Gather";
-    const REVISION: u64 = 3;
-    const AGENT_BUDGET: u32 = 4;
-    const UNKNOWN_RUN_MESSAGE: &str = "unknown workflow run \"run-1\"";
-
-    fn provenance() -> WorkflowProvenance {
-        WorkflowProvenance {
-            run_id: RUN_ID.into(),
-            epoch: EPOCH,
-            call_key: CALL_KEY,
-            phase: Some(PHASE.into()),
-        }
-    }
-
-    fn snapshot() -> RunSnapshot {
-        RunSnapshot {
-            run_id: RUN_ID.into(),
-            display_name: WORKFLOW_NAME.into(),
-            workflow_name: WORKFLOW_NAME.into(),
-            source_kind: SourceKind::Project,
-            source_path: None,
-            objective: None,
-            status: RunStatus::Completed,
-            pause_kind: None,
-            pause_message: None,
-            revision: REVISION,
-            execution_epoch: EPOCH,
-            phase: Some(PHASE.into()),
-            phases: vec![PHASE.into()],
-            phase_history: Vec::new(),
-            agent_budget: AGENT_BUDGET,
-            usage: RunUsage::default(),
-            roster: Vec::new(),
-            result: None,
-            error: None,
-            logs: Vec::new(),
-            outbox_pending: true,
-            created_at: 0,
-            updated_at: 0,
-        }
-    }
-
-    fn workflow_envelope(event: AgentEvent, subagent: Option<SubagentInfo>) -> Envelope {
-        Envelope {
-            event,
-            subagent,
-            run_id: WORKFLOW_EVENT_RUN_ID,
-            task: None,
-            workflow: Some(provenance()),
-        }
-    }
-
     fn next_message(out_rx: &Receiver<String>) -> Value {
         serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn a_workflow_snapshot_is_a_system_workflow_message_keyed_by_run() {
-        let (mut pump, out_rx, _) =
-            permission_event_pump(permission_manager(), PermissionMode::Default);
-
-        pump.handle(workflow_envelope(
-            AgentEvent::Workflow(Box::new(WorkflowEvent::Snapshot(Box::new(snapshot())))),
-            None,
-        ))
-        .unwrap();
-
-        let message = next_message(&out_rx);
-        assert_eq!(message["type"], "system");
-        assert_eq!(message["subtype"], WORKFLOW_SYSTEM_SUBTYPE);
-        assert_eq!(message["event"]["kind"], "snapshot");
-        assert_eq!(message["event"]["run_id"], RUN_ID);
-        assert_eq!(message["event"]["status"], "completed");
-        assert_eq!(message["workflow_run_id"], RUN_ID);
-        assert_eq!(message["workflow_epoch"], EPOCH);
-        assert_eq!(message["workflow_call_key"], CALL_KEY);
-        assert_eq!(message["workflow_phase"], PHASE);
-        assert!(out_rx.is_empty());
-    }
-
-    #[test]
-    fn a_workflow_child_event_keeps_its_parent_and_workflow_keys() {
-        let (mut pump, out_rx, _) =
-            permission_event_pump(permission_manager(), PermissionMode::Default);
-
-        pump.handle(workflow_envelope(
-            AgentEvent::ToolResultsSubmitted {
-                message: Box::new(Message::user("done".into())),
-            },
-            Some(SubagentInfo {
-                parent_tool_use_id: "wf-call".into(),
-                task_id: "task-1".into(),
-                name: "worker".into(),
-                prompt: None,
-                model: None,
-                thinking: None,
-                fast: false,
-                steer_tx: None,
-                control: None,
-            }),
-        ))
-        .unwrap();
-
-        let message = next_message(&out_rx);
-        assert_eq!(message["type"], "user");
-        assert_eq!(message["parent_tool_use_id"], "wf-call");
-        assert_eq!(message["workflow_run_id"], RUN_ID);
-        assert_eq!(message["workflow_epoch"], EPOCH);
     }
 
     /// A consumer cannot otherwise tell a task's backoff from the main
@@ -5954,7 +5657,6 @@ mod tests {
             }),
             run_id: 1,
             task: None,
-            workflow: None,
         })
         .unwrap();
 
@@ -5995,7 +5697,6 @@ mod tests {
             }),
             run_id: 1,
             task: None,
-            workflow: None,
         })
         .unwrap();
 
@@ -6012,86 +5713,6 @@ mod tests {
             .map(|id| id.as_str().expect("serialized as a string").to_owned())
     }
 
-    #[test_case(WORKFLOW_LIST, serde_json::json!({}) => WorkflowRequest::List; "list")]
-    #[test_case(WORKFLOW_VALIDATE, serde_json::json!({"name": WORKFLOW_NAME}) => WorkflowRequest::Validate { name: WORKFLOW_NAME.into() }; "validate")]
-    #[test_case(WORKFLOW_START, serde_json::json!({"name": WORKFLOW_NAME, "args": {"branch": "main"}, "agent_budget": AGENT_BUDGET}) => WorkflowRequest::Start(LaunchRequest { name: WORKFLOW_NAME.into(), args: serde_json::json!({"branch": "main"}), agent_budget: Some(AGENT_BUDGET) }); "start")]
-    #[test_case(WORKFLOW_START, serde_json::json!({"name": WORKFLOW_NAME}) => WorkflowRequest::Start(LaunchRequest { name: WORKFLOW_NAME.into(), args: serde_json::json!({}), agent_budget: None }); "start_defaults_to_empty_args")]
-    #[test_case(WORKFLOW_STATUS, serde_json::json!({}) => WorkflowRequest::Status { run_id: None }; "status_all")]
-    #[test_case(WORKFLOW_STATUS, serde_json::json!({"run_id": RUN_ID}) => WorkflowRequest::Status { run_id: Some(RUN_ID.into()) }; "status_one")]
-    #[test_case(WORKFLOW_INSPECT, serde_json::json!({"run_id": RUN_ID}) => WorkflowRequest::Inspect { run_id: RUN_ID.into() }; "inspect")]
-    #[test_case(WORKFLOW_HISTORY, serde_json::json!({"limit": 5}) => WorkflowRequest::History { limit: Some(5) }; "history_with_limit")]
-    #[test_case(WORKFLOW_HISTORY, serde_json::json!({}) => WorkflowRequest::History { limit: None }; "history_defaults")]
-    #[test_case(WORKFLOW_PAUSE, serde_json::json!({"run_id": RUN_ID}) => WorkflowRequest::Pause { run_id: RUN_ID.into() }; "pause")]
-    #[test_case(WORKFLOW_RESUME, serde_json::json!({"run_id": RUN_ID, "agent_budget": AGENT_BUDGET}) => WorkflowRequest::Resume { run_id: RUN_ID.into(), agent_budget: Some(AGENT_BUDGET) }; "resume")]
-    #[test_case(WORKFLOW_STOP, serde_json::json!({"run_id": RUN_ID}) => WorkflowRequest::Stop { run_id: RUN_ID.into() }; "stop")]
-    #[test_case(WORKFLOW_TRUST, serde_json::json!({"name": WORKFLOW_NAME, "digest": DIGEST}) => WorkflowRequest::Trust { name: WORKFLOW_NAME.into(), digest: DIGEST.into() }; "trust")]
-    #[test_case(WORKFLOW_ACK, serde_json::json!({"run_id": RUN_ID, "revision": REVISION}) => WorkflowRequest::AckCompletion { run_id: RUN_ID.into(), revision: REVISION }; "ack")]
-    fn workflow_controls_map_to_runtime_requests(subtype: &str, extra: Value) -> WorkflowRequest {
-        workflow_request(subtype, &extra).unwrap().unwrap()
-    }
-
-    #[test_case(WORKFLOW_VALIDATE, serde_json::json!({}); "validate_without_name")]
-    #[test_case(WORKFLOW_TRUST, serde_json::json!({"name": WORKFLOW_NAME}); "trust_without_digest")]
-    #[test_case(WORKFLOW_ACK, serde_json::json!({"run_id": RUN_ID}); "ack_without_revision")]
-    #[test_case(WORKFLOW_INSPECT, serde_json::json!({}); "inspect_without_run_id")]
-    #[test_case(WORKFLOW_STOP, serde_json::json!({"run_id": 7}); "stop_with_a_non_string_run_id")]
-    fn a_workflow_control_missing_a_field_is_refused_by_name(subtype: &str, extra: Value) {
-        let message = workflow_request(subtype, &extra).unwrap().unwrap_err();
-        assert!(message.starts_with(subtype), "got: {message}");
-    }
-
-    #[test]
-    fn a_non_workflow_subtype_is_not_a_workflow_control() {
-        assert!(workflow_request("interrupt", &serde_json::json!({})).is_none());
-    }
-
-    #[test]
-    fn a_runtime_error_is_an_error_control_response_with_the_structured_error() {
-        let (out_tx, out_rx) = flume::unbounded();
-        let writer = SdkWriter {
-            session_id: SessionRef::generate(),
-            out_tx,
-        };
-        let (response, error) = workflow_control_response(Err(WorkflowError::UnknownRun {
-            run_id: RUN_ID.into(),
-        }));
-
-        writer
-            .emit_control_response("req_9", response, error)
-            .unwrap();
-
-        let message = next_message(&out_rx);
-        assert_eq!(message["type"], "control_response");
-        assert_eq!(message["response"]["subtype"], "error");
-        assert_eq!(message["response"]["request_id"], "req_9");
-        assert_eq!(message["response"]["error"], UNKNOWN_RUN_MESSAGE);
-        assert_eq!(
-            message["response"]["response"]["workflow_error"],
-            serde_json::json!({"kind": "unknown_run", "detail": {"run_id": RUN_ID}})
-        );
-    }
-
-    #[test]
-    fn a_runtime_answer_is_a_success_control_response_under_workflow() {
-        let (out_tx, out_rx) = flume::unbounded();
-        let writer = SdkWriter {
-            session_id: SessionRef::generate(),
-            out_tx,
-        };
-        let (response, error) = workflow_control_response(Ok(WorkflowResponse::Acked(true)));
-
-        writer
-            .emit_control_response("req_9", response, error)
-            .unwrap();
-
-        let message = next_message(&out_rx);
-        assert_eq!(message["response"]["subtype"], "success");
-        assert_eq!(
-            message["response"]["response"]["workflow"],
-            serde_json::json!({"kind": "acked", "detail": true})
-        );
-    }
-
     #[test]
     fn a_control_without_a_runtime_answers_unavailable() {
         let (out_tx, out_rx) = flume::unbounded();
@@ -6103,8 +5724,8 @@ mod tests {
         forward_control(
             &writer,
             "req_1",
-            async { Err(WorkflowError::Unavailable) },
-            workflow_control_response,
+            async { Err(AutomationError::Unavailable) },
+            automation_control_response,
         );
 
         let message: Value =
@@ -6112,16 +5733,14 @@ mod tests {
         assert_eq!(message["response"]["subtype"], "error");
         assert_eq!(
             message["response"]["error"],
-            WorkflowError::Unavailable.to_string()
+            AutomationError::Unavailable.to_string()
         );
     }
 
-    #[test_case(true => (true, WORKFLOW_CONTROLS.len()); "with_a_runtime")]
-    #[test_case(false => (false, 0); "without_a_runtime")]
-    fn init_advertises_workflow_support(workflows: bool) -> (bool, usize) {
+    #[test]
+    fn init_keeps_the_payload_and_advertises_goal_controls() {
         let payload = init_payload(
             serde_json::json!({"cwd": "/tmp"}),
-            workflows,
             false,
             None,
             &AgentConfig::default(),
@@ -6132,10 +5751,6 @@ mod tests {
             payload["goal_controls"],
             serde_json::json!([GOAL_SET, GOAL_CLEAR, GOAL_STATUS, GOAL_LOG])
         );
-        (
-            payload["workflows"].as_bool().unwrap(),
-            payload["workflow_controls"].as_array().unwrap().len(),
-        )
     }
 
     const GOAL_CONDITION: &str = "the suite passes";
@@ -6370,7 +5985,6 @@ mod tests {
             subagent: None,
             run_id: 1,
             task: None,
-            workflow: None,
         })
         .unwrap();
 
@@ -6555,8 +6169,6 @@ mod tests {
     const PUMP_WRITING: &str = "the pump must keep writing while the session runs";
     const GOAL_KEPT: &str = "an active goal must refuse a claim that does not replace it";
     const EVENTS_OPEN: &str = "the runtime's events must stay open while the test reads them";
-    const START_HELD: &str = "the running firing must wait on its workflow start";
-    const QUEUED_BEHIND: &str = "arming again while a firing runs must queue its event";
     const NOT_A_DRY_RUN: &str = "a dry run of a finished firing must answer with its detail";
     const NOT_CONTROLS: &str = "a pause and a resume must answer with the session's controls";
     const LATCHED: &str = "automation_pause must set the latch";
@@ -6643,7 +6255,6 @@ mod tests {
     }
 
     #[test_case(INTERRUPT; "a_session_control")]
-    #[test_case(WORKFLOW_LIST; "a_workflow_control")]
     fn a_subtype_outside_the_automation_controls_is_not_one(subtype: &str) {
         assert!(automation_request(subtype, &serde_json::json!({})).is_none());
     }
@@ -6827,7 +6438,6 @@ mod tests {
     fn init_advertises_automation_support(automations: bool) -> (bool, Value) {
         let payload = init_payload(
             serde_json::json!({}),
-            false,
             automations,
             None,
             &AgentConfig::default(),
@@ -7017,7 +6627,6 @@ mod tests {
             subagent,
             run_id,
             task: None,
-            workflow: None,
         }
     }
 
@@ -7040,7 +6649,6 @@ mod tests {
                 started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
-                workflow_events: Vec::new(),
                 automation_events: vec![claim.clone()],
                 mode: AgentMode::Build,
             })
@@ -7072,7 +6680,6 @@ mod tests {
                 subagent: None,
                 run_id: RUN,
                 task: None,
-                workflow: None,
             },
         ] {
             pump.handle(envelope).unwrap();
@@ -7102,7 +6709,6 @@ mod tests {
             subagent: None,
             run_id: 1,
             task: None,
-            workflow: None,
         }
     }
 
@@ -7121,7 +6727,6 @@ mod tests {
             subagent: None,
             run_id: HOST_EVENT_RUN_ID,
             task: None,
-            workflow: None,
         }
     }
 
@@ -7407,57 +7012,9 @@ mod tests {
         };
         let kinds: Vec<ActionKind> = detail.trace.actions.iter().map(|row| row.kind).collect();
         assert_eq!(detail.fire_id, fired.fire_id);
-        assert_eq!(detail.trace.firing.fire_id, DRY_RUN_ID);
         assert_eq!(detail.trace.firing.automation, AUTOMATION_NAME);
         assert_eq!(kinds, [ActionKind::Notify]);
         assert_eq!(detail.answers, [Answer::Recorded]);
-    }
-
-    /// An event that waits behind its automation's running firing has not finished, so it
-    /// cannot run again yet.
-    #[test]
-    fn automation_dry_run_refuses_a_queued_firing_as_not_replayable() {
-        let fixture = AutomationFixture::default();
-        fixture.script(
-            &fixture.user_scripts(),
-            AUTOMATION_NAME,
-            &format!(r#"{ARMED_TRIGGER}, workflows: ["{WORKFLOW_NAME}"]"#),
-            &format!(r#"await start_workflow("{WORKFLOW_NAME}", {{}});"#),
-        );
-        let (workflows, starts, _settles) = FakeWorkflows::new();
-        let wired = WiredRuntime::spawn(
-            &fixture,
-            RuntimeDeps {
-                workflows: Some(workflows as Arc<dyn Workflows>),
-                ..sdk_deps(&fixture)
-            },
-        );
-        let arm = serde_json::json!({"name": AUTOMATION_NAME});
-
-        wired.control(AUTOMATION_ARM, arm.clone());
-        let held = starts.recv().expect(START_HELD);
-        wired.control(AUTOMATION_ARM, arm);
-        let queued = wired
-            .runtime
-            .handle()
-            .state()
-            .recent
-            .iter()
-            .find(|firing| firing.status == FiringStatus::Queued)
-            .expect(QUEUED_BEHIND)
-            .fire_id
-            .clone();
-        let reply = wired.control(AUTOMATION_DRY_RUN, serde_json::json!({"fire_id": queued}));
-        drop(starts);
-        drop(held);
-        smol::block_on(wired.runtime.shutdown());
-
-        let refusal = AutomationError::NotReplayable {
-            fire_id: queued,
-            reason: REPLAY_NOT_FINISHED.into(),
-        };
-        assert_eq!(reply["response"]["error"], refusal.to_string());
-        assert_eq!(answered(&reply), Err(refusal));
     }
 
     /// `automation_pause` sets the latch as the SDK's. `automation_resume` lifts it without a
@@ -7865,7 +7422,6 @@ mod tests {
             subagent: None,
             run_id: 1,
             task: None,
-            workflow: None,
         }
     }
 
@@ -8330,7 +7886,6 @@ mod tests {
         let autopilot = engaged_autopilot(false);
         let payload = init_payload(
             serde_json::json!({}),
-            false,
             false,
             on.then_some(&autopilot),
             &AgentConfig::default(),

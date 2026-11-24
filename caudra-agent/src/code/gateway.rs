@@ -266,7 +266,6 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::host(ctx)),
-        Arc::new(ToolModule::workflow(ctx)),
         Arc::new(ToolModule::automation(ctx)),
         Arc::new(ToolModule::browser(ctx)),
     ];
@@ -1158,8 +1157,8 @@ fn unknown_names(errors: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a hosted tool would call `input` anything but a read. A read-only policy admits only
-/// reads here, stricter than dispatch's gate: a workflow a call starts runs in the session's
-/// mode, not the caller's, so an orchestrating call is no read. An input the tool cannot parse is
+/// reads here, stricter than dispatch's gate: work an orchestrating call starts runs in the
+/// session's mode, not the caller's, so such a call is no read. An input the tool cannot parse is
 /// left for dispatch to refuse with its own reason.
 fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     ctx.registry.get(tool).is_some_and(|entry| {
@@ -1277,7 +1276,6 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
-    use caudra_workflow::WorkflowResponse;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
     use tempfile::TempDir;
@@ -1308,11 +1306,10 @@ mod tests {
     use std::borrow::Cow;
 
     use crate::EventSender;
-    use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, WORKFLOW_MODULE};
+    use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::tools::native::automation::AutomationTool;
     use crate::tools::native::image_generate::ImageGenerate;
-    use crate::tools::native::workflow::WorkflowTool;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
         ToolInvocation, ToolRegistry,
@@ -1320,7 +1317,6 @@ mod tests {
     use crate::tools::test_support::{stub_ctx, stub_ctx_with, stub_ctx_with_permissions};
     use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
     use crate::types::ToolOutput;
-    use crate::workflow::WorkflowHandle;
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
@@ -1335,7 +1331,7 @@ mod tests {
     const RESUME: &str = "resume";
     const AUTOMATION_NAME: &str = "reviewed-script";
     const AUTOMATION_ARM_SCOPE: &str = "arm:reviewed-script";
-    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }, workflows: ["review"]"#;
+    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }"#;
     const AUTOMATION_PROMPT: &str = "the automation must wait for permission";
 
     #[derive(Debug, PartialEq)]
@@ -2451,12 +2447,8 @@ mod tests {
     const HOSTED_OWNER: &str = "test";
     const ENVIRONMENT_METHOD: &str = "environment";
     const ENVIRONMENT_CALL: &str = "host.environment()";
-    const WORKFLOW_NAME: &str = "review";
     const LIST: &str = "list";
-    const STATUS: &str = "status";
     const HISTORY: &str = "history";
-    const START: &str = "start";
-    const STOP: &str = "stop";
     const ARM: &str = "arm";
     const DISARM: &str = "disarm";
     const DELETE: &str = "delete";
@@ -2657,7 +2649,6 @@ mod tests {
                 );
                 assert_eq!(input["capabilities"]["secrets"], json!(["EXAMPLE_TOKEN"]));
                 assert_eq!(input["capabilities"]["messaging"]["reply"], true);
-                assert_eq!(input["capabilities"]["workflows"], json!(["review"]));
                 for field in [
                     "action",
                     "name",
@@ -2669,7 +2660,6 @@ mod tests {
                     "network",
                     "secrets",
                     "messaging",
-                    "workflows",
                     "args",
                 ] {
                     assert!(
@@ -2820,52 +2810,6 @@ mod tests {
             )
             .unwrap();
         registry
-    }
-
-    /// A read-only policy runs a workflow's reads and refuses every call that starts or ends a
-    /// run, since a run works in the session's mode rather than the caller's: the runtime never
-    /// hears of it.
-    #[test_case(AgentMode::ReadOnly, LIST, None, true ; "read_only_lists")]
-    #[test_case(AgentMode::ReadOnly, STATUS, None, true ; "read_only_reads_a_status")]
-    #[test_case(AgentMode::ReadOnly, START, Some(WORKFLOW_NAME), false ; "read_only_refuses_a_start")]
-    #[test_case(AgentMode::ReadOnly, STOP, Some(RUN_ID), false ; "read_only_refuses_a_stop")]
-    #[test_case(AgentMode::Build, START, Some(WORKFLOW_NAME), true ; "build_starts")]
-    fn a_read_only_policy_reaches_only_workflow_reads(
-        mode: AgentMode,
-        method: &str,
-        argument: Option<&str>,
-        runs: bool,
-    ) {
-        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
-        let mut ctx = stub_ctx_with_permissions(&mode, permissions);
-        ctx.config.features = FeatureFlags::all();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let received = Arc::clone(&requests);
-        ctx.workflow = Some(WorkflowHandle::scripted(move |_| {
-            received.fetch_add(1, Ordering::SeqCst);
-            Ok(WorkflowResponse::Ack)
-        }));
-        ctx.registry = native_registry(Arc::new(WorkflowTool), ToolEffect::Orchestrator);
-        let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::workflow(&ctx))]);
-        help(&gateway, Some(WORKFLOW_MODULE)).unwrap();
-        let reply = smol::block_on(invoke(
-            &gateway,
-            ScriptCall {
-                namespace: Some(WORKFLOW_MODULE.to_owned()),
-                name: method.to_owned(),
-                args: argument.into_iter().map(Value::from).collect(),
-                kwargs: Map::new(),
-            },
-        ));
-        assert_eq!(reply.is_ok(), runs, "{reply:?}");
-        assert_eq!(requests.load(Ordering::SeqCst), usize::from(runs));
-        if let Err(error) = reply {
-            assert_eq!(error.kind, ScriptErrorKind::Permission);
-            assert!(
-                error.message.starts_with(READ_ONLY_TOOL_RESTRICTED),
-                "{error:?}"
-            );
-        }
     }
 
     /// A read-only policy reads automations and refuses to arm, disarm or delete one, even in

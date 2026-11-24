@@ -97,7 +97,7 @@ impl SkillServe {
 /// A skill Caudra ships rather than discovers. `caudra-lua` installs the
 /// plugin-authoring skill here at startup: it is generated from the live Lua
 /// API docs, which only that crate can render, and `caudra-agent` must not
-/// depend on it. The workflow-authoring skill is installed the same way.
+/// depend on it.
 pub struct BuiltinSkill {
     pub name: String,
     pub description: String,

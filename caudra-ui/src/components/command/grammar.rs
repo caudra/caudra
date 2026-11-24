@@ -58,8 +58,6 @@ pub enum Source {
     ThinkingLevels,
     Tasks,
     TasksOrShells,
-    WorkflowNames,
-    WorkflowRuns,
     Automations,
     Directories,
     Files,

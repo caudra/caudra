@@ -995,7 +995,6 @@ mod tests {
             }),
             run_id: 0,
             task: None,
-            workflow: None,
         }
     }
 
@@ -1014,7 +1013,6 @@ mod tests {
             subagent: None,
             run_id: 0,
             task: None,
-            workflow: None,
         }
     }
 

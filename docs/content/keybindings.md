@@ -42,7 +42,6 @@ Holding `Alt` while turning the wheel scrolls four times as far. A middle-click 
 | `Ctrl+X t` | Toggle plan / todo panel |
 | `Ctrl+X u` | Open the oldest unanswered question |
 | `Ctrl+X a` | Open tasks |
-| `Ctrl+X k` | Open the workflow inspector (needs `experimental.workflows`) |
 | `Ctrl+X l` | Browse sessions |
 | `Ctrl+X n` | Start a new session |
 | `Ctrl+X v` | Toggle compact / expanded transcript |
@@ -315,19 +314,6 @@ Some pickers add extra bindings on top of the defaults:
 | Peer Manager | `p` | Open This session: its name, inbound policy, subscriptions, and broadcasts |
 | Peer Manager | `a` | Apply the selected policy, confirming any relaxation |
 | Peer Manager | `Esc` | Cancel confirmation, clear the pattern field, or leave This session; then return to the list and close |
-| Workflow Inspector | `p` | Pause the selected run |
-| Workflow Inspector | `r` | Resume the selected run |
-| Workflow Inspector | `s` | Stop the selected run |
-| Workflow Inspector | `Tab` / `Shift+Tab` | Next or previous section |
-| Workflow Inspector | `1-4` | Jump to a section |
-| Workflow Inspector | `Left` / `Right` | Focus the run list or the section |
-| Workflow Inspector | `Enter` | Open the row under the cursor: a phase's agents, a scratch file, or a call's prompt and result |
-| Workflow Inspector | `t` | Open the transcript of the agent under the cursor |
-| Workflow Inspector | `o` | Open the script the selected run executed |
-| Workflow Inspector | `e` | Copy the whole run as markdown, every prompt and result included |
-| Workflow Inspector | `y` | Copy the visible section |
-| Workflow Inspector | `/` | Filter the run list |
-| Workflow Catalog | `Enter` | Launch a trusted workflow, or trust an untrusted one |
 | Automation Inspector | `Enter` | Open the row under the cursor: a firing's trace, an action's request and result, or a JSON node |
 | Automation Inspector | `Space` | Arm or disarm the selected automation |
 | Automation Inspector | `e` | Edit the selected automation's state or args |
@@ -430,8 +416,6 @@ Some pickers add extra bindings on top of the defaults:
 Some of these contexts belong to an [experimental feature](/docs/configuration/#experimental-features) and exist only while its switch is on:
 
 - Peer Manager: `agent_messaging`
-- Workflow Inspector: `workflows`
-- Workflow Catalog: `workflows`
 - Automation Inspector: `automations`
 - Workbench Transfer: `sandboxes`
 
@@ -439,7 +423,7 @@ Some of these contexts belong to an [experimental feature](/docs/configuration/#
 
 Child contexts inherit their parent's bindings and add their own.
 
-- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Workflow Inspector, Workflow Catalog, Automation Inspector, Decisions, Autopilot Panel, Goal Panel
+- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Automation Inspector, Decisions, Autopilot Panel, Goal Panel
 - **Workbench** is the base for: Workbench Explorer, Workbench Editor, Workbench Source Control, Workbench Search, Workbench Transfer
 
 ## Overriding Keybindings

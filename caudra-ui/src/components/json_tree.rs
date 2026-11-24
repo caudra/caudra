@@ -1,7 +1,7 @@
-//! JSON an inspector shows, such as a workflow call's request and result or an
-//! automation's event and state, as rows a reader can fold. Such a value is
-//! often a deep object, and one long pretty-printed dump buries every row
-//! under it, so each container is a row that can be closed.
+//! JSON an inspector shows, such as an automation's event and state, as rows a
+//! reader can fold. Such a value is often a deep object, and one long
+//! pretty-printed dump buries every row under it, so each container is a row
+//! that can be closed.
 //!
 //! A node is named by where it sits in a walk of the whole value, so the name
 //! does not move when an ancestor closes and the fold survives a redraw. The
@@ -48,16 +48,6 @@ pub(crate) struct JsonRow {
 /// the caller keeps whatever it was showing before.
 pub(crate) fn rows(value: &Value, folded: &HashSet<usize>) -> Option<Vec<JsonRow>> {
     Some(paint(drafts(value, folded)?))
-}
-
-/// The nodes a reader can reach, in the order they draw. Painting is what
-/// costs, and a caller placing a cursor does not need it.
-pub(crate) fn folds(value: &Value, folded: &HashSet<usize>) -> Vec<usize> {
-    drafts(value, folded)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|draft| draft.fold)
-        .collect()
 }
 
 fn drafts(value: &Value, folded: &HashSet<usize>) -> Option<Vec<Draft>> {

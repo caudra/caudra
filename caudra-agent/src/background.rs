@@ -1768,7 +1768,6 @@ impl BackgroundTasks {
             model: Default::default(),
             output_schema: None,
             call_id: id.into(),
-            provenance: None,
         };
         let TaskDelivery::Background(card) = self.execute(&ctx, request, true).await? else {
             return Err(RESUME_NOT_BACKGROUND.into());
@@ -1787,7 +1786,9 @@ impl BackgroundTasks {
         Ok(card.task_id)
     }
 
-    pub async fn workflow_admission(&self) -> Result<MutexGuardArc<()>, String> {
+    /// Holds the gate that admits background work, refused while the tasks are closed,
+    /// stopping, failed or held for a transition.
+    pub async fn admission(&self) -> Result<MutexGuardArc<()>, String> {
         let generation = self.lock().generation;
         let guard = self.0.gate.lock_arc().await;
         let state = self.lock();
@@ -3319,7 +3320,6 @@ impl BackgroundTasks {
             model: Default::default(),
             output_schema: None,
             call_id: request_id.clone(),
-            provenance: None,
         };
         let ctx = ToolContext {
             tool_use_id: Some(request_id.clone()),
@@ -3511,9 +3511,7 @@ impl BackgroundTasks {
         }
         admission.check()?;
         let task_id = match &request.task {
-            TaskIdentity::Continue(id) | TaskIdentity::Fresh(id) | TaskIdentity::Exact(id) => {
-                id.clone()
-            }
+            TaskIdentity::Continue(id) | TaskIdentity::Exact(id) => id.clone(),
             TaskIdentity::Reserved(lease) => lease.task_id().to_owned(),
             TaskIdentity::Derive => return Err("task identity was not reserved".into()),
         };
@@ -5996,7 +5994,6 @@ mod tests {
             let context = BackgroundReminderContext {
                 background: Some(&fixture.tasks),
                 jobs: None,
-                workflow: None,
                 automation: None,
             };
             context.refresh(&mut history, &fixture.ctx.event_tx, 0, false);
@@ -6029,7 +6026,6 @@ mod tests {
                 BackgroundReminderContext {
                     background: Some(&fixture.tasks),
                     jobs: None,
-                    workflow: None,
                     automation: None,
                 },
                 None,
@@ -6137,7 +6133,6 @@ mod tests {
             let context = BackgroundReminderContext {
                 background: Some(&fixture.tasks),
                 jobs: None,
-                workflow: None,
                 automation: None,
             };
             let mut history = History::default();
@@ -7016,7 +7011,6 @@ mod tests {
             model: Default::default(),
             output_schema: None,
             call_id: call_id.into(),
-            provenance: None,
         }
     }
 

@@ -30,7 +30,7 @@ const SUMMARY_SEPARATOR: &str = ": ";
 const TARGET_SEPARATOR: &str = " ";
 const METHOD_FIELD: &str = "method";
 /// Request fields naming where an action goes, in the order a summary prefers them.
-const TARGET_FIELDS: [&str; 5] = ["to", "topic", "url", "url_env", "name"];
+const TARGET_FIELDS: [&str; 4] = ["to", "topic", "url", "url_env"];
 /// Request fields carrying an action's text, in the order a summary prefers them.
 const TEXT_FIELDS: [&str; 3] = ["text", "condition", "reason"];
 
@@ -250,8 +250,6 @@ pub struct Capabilities {
     /// Environment variables `http()` may read.
     pub secrets: Vec<String>,
     pub messaging: MessagingCaps,
-    /// Workflows `start_workflow` may launch.
-    pub workflows: Vec<String>,
 }
 
 /// One catalog name as this session sees it: the script, its arming and what it is doing. The
@@ -405,7 +403,7 @@ pub struct ActionRow {
     /// What the request asked for, as [`request_summary`] puts it.
     pub summary: String,
     pub error: Option<String>,
-    /// The run id, the message id, the item it was deduplicated into, or the origin an `http`
+    /// The message id, the item it was deduplicated into, or the origin an `http`
     /// request went to.
     pub target: Option<String>,
     pub delivery: Option<DeliveryMode>,
@@ -714,7 +712,6 @@ mod tests {
                     send: vec!["@reviewer".into()],
                     publish: Vec::new(),
                 },
-                workflows: vec!["review".into()],
             },
             host_functions: vec!["message".into(), "http".into()],
             warnings: Vec::new(),
@@ -893,7 +890,6 @@ mod tests {
     #[test_case(json!({"kind": "publish", "topic": "ci.failures", "text": "red"}), "ci.failures: red"; "publish")]
     #[test_case(json!({"kind": "http", "method": "POST", "url": "https://api.example.com/x", "timeout": "30s"}), "POST https://api.example.com/x"; "http")]
     #[test_case(json!({"kind": "http", "method": "GET", "url_env": "CI_URL"}), "GET CI_URL"; "secret_url")]
-    #[test_case(json!({"kind": "start_workflow", "name": "review", "args": {}}), "review"; "start_workflow")]
     #[test_case(json!({"kind": "pause", "reason": "budget spent"}), "budget spent"; "pause")]
     #[test_case(json!({"kind": "message", "text": "\n  first\nsecond"}), "first…"; "multi_line_text")]
     #[test_case(json!("{\"kind\":\"message\",\"text\":\"cut"), "{\"kind\":\"message\",\"text\":\"cut"; "cut_preview")]

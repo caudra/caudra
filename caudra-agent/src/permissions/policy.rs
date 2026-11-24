@@ -94,7 +94,6 @@ pub(super) const TRUSTED_UNSCOPED_TOOLS: &[&str] = &[
     "task",
     "todo_write",
     "tool_output",
-    "workflow",
 ];
 
 pub(super) fn validate_compiled_templates(

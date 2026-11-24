@@ -19,7 +19,7 @@ use super::{
     AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark,
 };
 #[cfg(debug_assertions)]
-use crate::agent::task_runner::WorkflowHostContext;
+use crate::agent::task_runner::TaskHostContext;
 use crate::cancel::{CancelToken, CancelTrigger};
 #[cfg(debug_assertions)]
 use crate::context::MainPrefix;
@@ -256,7 +256,7 @@ impl SessionAsides {
     /// whose events go to `events`, for a front end's tests to ask on.
     #[cfg(debug_assertions)]
     pub fn for_tests(
-        host: Arc<WorkflowHostContext>,
+        host: Arc<TaskHostContext>,
         conversation: SharedHistory,
         events: WeakSender<Envelope>,
         ledger: Ledger,

@@ -35,7 +35,6 @@ use crate::command::{
 use crate::decisions::PERMISSION_QUESTION_FILE;
 use crate::prompt::profile::PROFILE_DIR;
 use crate::tools::native::skill::{GLOBAL_SKILL_DIRS, PROJECT_SKILL_DIRS, SKILLS_SUBDIR};
-use crate::workflow::catalog::WORKFLOWS_SUBDIR;
 
 const THREAD_NAME: &str = "caudra-config-watch";
 /// How long the sources have to stay quiet before a change is reported.
@@ -78,7 +77,6 @@ const GLOBAL_RULES: &[Rule] = &[
     (SKILLS_SUBDIR, &[ConfigSource::Skills]),
     (PROFILE_DIR, &[ConfigSource::PromptProfiles]),
     (COMMANDS_SUBDIR, &[ConfigSource::Commands]),
-    (WORKFLOWS_SUBDIR, &[ConfigSource::Workflows]),
     (AUTOMATIONS_SUBDIR, &[ConfigSource::Automations]),
 ];
 /// Under the working directory's `.caudra`, the only project directory these
@@ -91,7 +89,6 @@ const PROJECT_RULES: &[Rule] = &[
     (INIT_LUA_FILE, &[ConfigSource::InitLua]),
     (LUA_MODULES_DIR, &[ConfigSource::InitLua]),
     (ENV.name, &[ConfigSource::ProjectEnv]),
-    (WORKFLOWS_SUBDIR, &[ConfigSource::Workflows]),
     (AUTOMATIONS_SUBDIR, &[ConfigSource::Automations]),
 ];
 /// Read under every project ancestor.
@@ -126,7 +123,6 @@ pub enum ConfigSource {
     Skills,
     PromptProfiles,
     Commands,
-    Workflows,
     Automations,
     /// `init.lua` and the modules it requires.
     InitLua,
@@ -142,7 +138,6 @@ impl ConfigSource {
             Self::Skills
             | Self::PromptProfiles
             | Self::Commands
-            | Self::Workflows
             | Self::Automations
             | Self::InitLua => true,
             Self::Settings
@@ -565,7 +560,6 @@ mod tests {
     use crate::decisions::PERMISSION_QUESTION_FILE;
     use crate::prompt::profile::PROFILE_DIR;
     use crate::tools::native::skill::{GLOBAL_SKILL_DIRS, PROJECT_SKILL_DIRS, SKILLS_SUBDIR};
-    use crate::workflow::catalog::WORKFLOWS_SUBDIR;
 
     /// Bounds a failure rather than pacing a success: a working watch answers
     /// within the debounce window and the test ends there.
@@ -613,7 +607,6 @@ mod tests {
         ConfigSource::Mcp,
         ConfigSource::Skills,
         ConfigSource::Commands,
-        ConfigSource::Workflows,
         ConfigSource::Automations,
         ConfigSource::InitLua,
         ConfigSource::ProjectEnv,
@@ -697,7 +690,6 @@ mod tests {
     #[test_case(Base::Global, &[SKILLS_SUBDIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "global_skill")]
     #[test_case(Base::Global, &[PROFILE_DIR, PROFILE], &[ConfigSource::PromptProfiles]; "global_prompt_profile")]
     #[test_case(Base::Global, &[COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "global_command")]
-    #[test_case(Base::Global, &[WORKFLOWS_SUBDIR, SCRIPT], &[ConfigSource::Workflows]; "global_workflow")]
     #[test_case(Base::Global, &[AUTOMATIONS_SUBDIR, SCRIPT], &[ConfigSource::Automations]; "global_automation")]
     #[test_case(Base::Global, &[SWAP], &[]; "global_swap_file")]
     #[test_case(Base::Global, &[BACKUP], &[]; "global_backup_file")]
@@ -712,7 +704,6 @@ mod tests {
     #[test_case(Base::Cwd, &[PROJECT_DIR, INIT_LUA_FILE], &[ConfigSource::InitLua]; "project_init_lua")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, LUA_MODULES_DIR, MODULE], &[ConfigSource::InitLua]; "project_lua_module")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, ENV.name], &[ConfigSource::ProjectEnv]; "project_env_feeds_nothing_else")]
-    #[test_case(Base::Cwd, &[PROJECT_DIR, WORKFLOWS_SUBDIR, SCRIPT], &[ConfigSource::Workflows]; "project_workflow")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, AUTOMATIONS_SUBDIR, SCRIPT], &[ConfigSource::Automations]; "project_automation")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, SKILLS_SUBDIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "project_skill")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "project_command")]
@@ -794,7 +785,6 @@ mod tests {
     #[test_case(ConfigSource::Skills; "skills")]
     #[test_case(ConfigSource::PromptProfiles; "prompt_profiles")]
     #[test_case(ConfigSource::Commands; "commands")]
-    #[test_case(ConfigSource::Workflows; "workflows")]
     #[test_case(ConfigSource::Automations; "automations")]
     #[test_case(ConfigSource::InitLua; "init_lua")]
     fn a_directory_source_lists_no_files(source: ConfigSource) {
@@ -838,11 +828,11 @@ mod tests {
             (cwd.clone(), Some(RecursiveMode::NonRecursive)),
             (cwd.join(PROJECT_DIR), Some(RecursiveMode::NonRecursive)),
             (
-                cwd.join(PROJECT_DIR).join(WORKFLOWS_SUBDIR),
+                cwd.join(PROJECT_DIR).join(AUTOMATIONS_SUBDIR),
                 Some(RecursiveMode::Recursive),
             ),
             (
-                under(&roots, Base::Ancestor, &[PROJECT_DIR, WORKFLOWS_SUBDIR]),
+                under(&roots, Base::Ancestor, &[PROJECT_DIR, AUTOMATIONS_SUBDIR]),
                 None,
             ),
         ];

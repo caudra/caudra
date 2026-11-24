@@ -22,8 +22,7 @@ use caudra_agent::session::control::{
     ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, ModeModel,
     QueueControl, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
     SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt, WorkflowControl,
-    WorkflowFuture,
+    TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use caudra_agent::session::transition::Swap;
@@ -33,7 +32,6 @@ use caudra_agent::tools::native::task::configure_background;
 use caudra_agent::types::{
     Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, QUESTION_DISMISSED_REPLY,
 };
-use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, GoalHandle, PromptAdmission,
     QueueDelivery, QueueItemId, SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard,
@@ -43,7 +41,7 @@ use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput}
 use caudra_automation::event::StartedBy;
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
-use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ResumeInterrupted};
+use caudra_config::{AutopilotConfig, FeatureFlags, ResumeInterrupted};
 use caudra_lua::EventHandle;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -58,7 +56,6 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::{StateDir, StorageError, now_epoch};
-use caudra_workflow::{LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -116,8 +113,6 @@ const ENVIRONMENT_RESTATED: &str =
 const SNAPSHOT_STAYS_LAST: &str =
     "restated reminders land before the background snapshot, which stays last";
 const COMPACT_COMMAND: &str = "/compact";
-const REVIEW_WORKFLOW: &str = "review-changes";
-const WORKFLOW_BUDGET: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const COPIED_WITHIN: Duration = Duration::from_secs(5);
 const STOP_UNSETTLED: &str = "a tab sees its session's stopped tasks settle";
@@ -232,7 +227,7 @@ fn live_config() -> AgentConfig {
         generate_titles: false,
         summarize_memory: false,
         compaction_requirements: false,
-        features: FeatureFlags::NONE.with(Feature::Workflows),
+        features: FeatureFlags::NONE,
         ..Default::default()
     }
 }
@@ -536,7 +531,6 @@ impl Fixture {
                 ..subagent_info(TASK, TASK)
             }),
             run_id: BACKGROUND_EVENT_RUN_ID,
-            workflow: None,
             task: Some(Arc::new(TaskProvenance {
                 session_id: self.app.state.session.id,
                 task_id: task.task_id,
@@ -2437,17 +2431,6 @@ const AFTER_BOUNDARY: &str = "The first answer after the boundary.";
 const HOST_RUN_HIDDEN: &str = "a run the session starts on its own reaches the tab";
 const HOST_RUN_UNBEGUN: &str =
     "a run the session starts on its own begins in the tab as a run the tab starts does";
-const HOST_CLAIM_UNACCEPTED: &str =
-    "a completion a run the session started took in is accepted once the session saved it";
-const LATER_COMPLETION_LOST: &str =
-    "a completion that settles during a woken run wakes the session once it took in the first";
-const HELD_PROMPT_BLOCKED_WAKE: &str = "a prompt waiting for the tab to let its turn go runs after the wake that settles what holds it";
-const UNPROMPTED_COMPLETION_IGNORED: &str =
-    "a completion that settles before anyone prompted the tab wakes its session";
-const OLDER_SAVE_CLEARED_NEWER: &str =
-    "the tab saving an older revision of a run leaves the newer one owed to the next run";
-const READ_COMPLETION_KEPT_SETTLING: &str =
-    "a completion the session took in leaves nothing settling";
 const PLAN_UNREAD: &str = "a run the session starts on its own reads the plan the tab plans in";
 const SELECTION_UNAPPLIED: &str =
     "a run the session starts on its own thinks as the tab last selected";
@@ -2459,7 +2442,6 @@ const PLAN_FILE: &str = "plan.md";
 const PLAN_FILE_MODE: u32 = 0o600;
 const SELECTED_THINKING: ThinkingConfig = ThinkingConfig::Budget(4_096);
 /// What the session tells its agent of a settled review run.
-const REVIEW_COMPLETION: &str = "finished with status";
 const TURN_START: &str = "TurnStart";
 const PROMPTED_RUN_BEGUN: &str =
     "a prompted run begins in the tab once, whether the tab or another controller prompted it";
@@ -2494,7 +2476,7 @@ fn submit(app: &mut App, handles: &AgentHandles, text: &str) {
 }
 
 fn at_top_level(envelope: &Envelope) -> bool {
-    envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
+    envelope.subagent.is_none() && envelope.task.is_none()
 }
 
 /// Reads the session's events into `app` until one `reached` returns true for, and returns
@@ -2601,48 +2583,6 @@ async fn read_until_ended(app: &mut App, handles: &AgentHandles, run_id: u64) {
                 envelope.event,
                 AgentEvent::Done { .. } | AgentEvent::Error { .. }
             )
-    })
-    .await;
-}
-
-/// Reads the session's events into `app` until its queue drained after `run_id`, which the
-/// session reports once it settled what that run delivered.
-async fn read_until_drained(app: &mut App, handles: &AgentHandles, run_id: u64) {
-    read_until(app, handles, |envelope| {
-        envelope.run_id == run_id && matches!(envelope.event, AgentEvent::QueueDrained)
-    })
-    .await;
-}
-
-/// Starts the review workflow and fails its one agent, so the run settles owing the session
-/// its completion. Returns the workflow run's id.
-async fn settle_review(workflow: &WorkflowHandle, requests: &flume::Receiver<Request>) -> String {
-    let WorkflowResponse::Started(run) = workflow
-        .request(WorkflowRequest::Start(LaunchRequest {
-            name: REVIEW_WORKFLOW.into(),
-            args: json!({"scope": PARENT}),
-            agent_budget: Some(WORKFLOW_BUDGET),
-        }))
-        .await
-        .unwrap()
-    else {
-        panic!("workflow was not started");
-    };
-    let child = requests.recv_async().await.unwrap();
-    child.reply.send(Err(AgentError::Channel)).unwrap();
-    run.run_id
-}
-
-/// Reads the session's events into `app` until the workflow run `run_id` owes its completion.
-async fn read_until_owed(app: &mut App, handles: &AgentHandles, run_id: &str) {
-    read_until(app, handles, |envelope| {
-        matches!(
-            &envelope.event,
-            AgentEvent::Workflow(event) if matches!(
-                event.as_ref(),
-                WorkflowEvent::Snapshot(run) if run.run_id == run_id && run.outbox_pending
-            )
-        )
     })
     .await;
 }
@@ -3315,7 +3255,6 @@ fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
                 }),
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
 
@@ -3708,239 +3647,6 @@ fn a_prompted_run_begins_in_the_tab_once_whoever_prompts_it(by_controller: bool)
 
         assert_eq!(begun, (Status::Streaming, true), "{PROMPTED_RUN_BEGUN}");
         assert_eq!(turn_starts, 1, "{PROMPTED_RUN_BEGUN}");
-    }));
-}
-
-#[test]
-fn a_completion_a_run_the_session_started_took_in_is_accepted_once_saved() {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
-        submit(&mut app, &handles, PARENT);
-        let request = requests.recv_async().await.unwrap();
-        let prompted = answer(&mut app, &handles, request, FINAL).await;
-        finish(&mut app, &handles, prompted).await;
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        settle_review(&workflow, &requests).await;
-
-        let request = requests.recv_async().await.unwrap();
-        let woken = answer(&mut app, &handles, request, WOKEN).await;
-        read_until_drained(&mut app, &handles, woken).await;
-
-        assert_eq!(workflow.pending_completions(), 0, "{HOST_CLAIM_UNACCEPTED}");
-    }));
-}
-
-#[test]
-fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_it_took_in_the_first() {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
-        submit(&mut app, &handles, PARENT);
-        let request = requests.recv_async().await.unwrap();
-        let prompted = answer(&mut app, &handles, request, FINAL).await;
-        finish(&mut app, &handles, prompted).await;
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        settle_review(&workflow, &requests).await;
-        let first = requests.recv_async().await.unwrap();
-        let later = settle_review(&workflow, &requests).await;
-        read_until_owed(&mut app, &handles, &later).await;
-
-        let woken = answer(&mut app, &handles, first, WOKEN).await;
-        read_until_ended(&mut app, &handles, woken).await;
-        handles.allow_automatic_runs(&app);
-        let second = requests.recv_async().await.unwrap();
-        let rewoken = answer(&mut app, &handles, second, WOKEN).await;
-        finish(&mut app, &handles, rewoken).await;
-        read_until_drained(&mut app, &handles, rewoken).await;
-
-        assert!(rewoken > woken, "{LATER_COMPLETION_LOST}");
-        assert_eq!(workflow.pending_completions(), 0, "{LATER_COMPLETION_LOST}");
-    }));
-}
-
-/// The revision `run_id` owes the session, if it owes one.
-fn owed_revision(workflow: &WorkflowHandle, run_id: &str) -> Option<u64> {
-    workflow
-        .state()
-        .runs
-        .iter()
-        .find(|run| run.run_id == run_id && run.outbox_pending)
-        .map(|run| run.revision)
-}
-
-/// The pause owes the session one revision of the review, and the resume a newer one while
-/// the run woken by the pause is still going.
-#[test]
-fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
-        submit(&mut app, &handles, PARENT);
-        let request = requests.recv_async().await.unwrap();
-        let prompted = answer(&mut app, &handles, request, FINAL).await;
-        finish(&mut app, &handles, prompted).await;
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        let WorkflowResponse::Started(run) = workflow
-            .request(WorkflowRequest::Start(LaunchRequest {
-                name: REVIEW_WORKFLOW.into(),
-                args: json!({"scope": PARENT}),
-                agent_budget: Some(WORKFLOW_BUDGET),
-            }))
-            .await
-            .unwrap()
-        else {
-            panic!("workflow was not started");
-        };
-        let run_id = run.run_id;
-        let held = requests.recv_async().await.unwrap();
-        workflow
-            .request(WorkflowRequest::Pause {
-                run_id: run_id.clone(),
-            })
-            .await
-            .unwrap();
-        drop(held);
-        let first = requests.recv_async().await.unwrap();
-        let older = owed_revision(&workflow, &run_id).unwrap();
-        workflow
-            .request(WorkflowRequest::Resume {
-                run_id: run_id.clone(),
-                agent_budget: Some(WORKFLOW_BUDGET),
-            })
-            .await
-            .unwrap();
-        read_until(&mut app, &handles, |envelope| {
-            matches!(
-                &envelope.event,
-                AgentEvent::Workflow(event) if matches!(
-                    event.as_ref(),
-                    WorkflowEvent::Snapshot(run)
-                        if run.run_id == run_id && run.outbox_pending && run.revision > older
-                )
-            )
-        })
-        .await;
-
-        let woken = answer(&mut app, &handles, first, WOKEN).await;
-        read_until_ended(&mut app, &handles, woken).await;
-        handles.allow_automatic_runs(&app);
-        let left_owed = owed_revision(&workflow, &run_id);
-        handles.allow_automatic_runs(&app);
-        let second = requests.recv_async().await.unwrap();
-        let took_in = mentions(&second, REVIEW_COMPLETION);
-        let rewoken = answer(&mut app, &handles, second, WOKEN).await;
-        finish(&mut app, &handles, rewoken).await;
-        read_until_drained(&mut app, &handles, rewoken).await;
-
-        assert!(
-            left_owed.is_some_and(|newer| newer > older),
-            "{OLDER_SAVE_CLEARED_NEWER}"
-        );
-        assert!(took_in, "{OLDER_SAVE_CLEARED_NEWER}");
-        assert_eq!(
-            owed_revision(&workflow, &run_id),
-            None,
-            "{OLDER_SAVE_CLEARED_NEWER}"
-        );
-    }));
-}
-
-#[test]
-fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
-        submit(&mut app, &handles, PARENT);
-        let request = requests.recv_async().await.unwrap();
-        submit(&mut app, &handles, QUEUED_BEHIND);
-        let prompted = answer(&mut app, &handles, request, FINAL).await;
-        // The tab keeps the queued turn held while session work settles, as its loop does.
-        read_until_ended(&mut app, &handles, prompted).await;
-        handles.allow_automatic_runs(&app);
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        settle_review(&workflow, &requests).await;
-
-        let request = requests.recv_async().await.unwrap();
-        let woke_first = !mentions(&request, QUEUED_BEHIND);
-        let woken = answer(&mut app, &handles, request, WOKEN).await;
-        read_until_ended(&mut app, &handles, woken).await;
-        let_next_turn_go(&handles).await;
-        handles.allow_automatic_runs(&app);
-        let request = requests.recv_async().await.unwrap();
-        let asked = mentions(&request, QUEUED_BEHIND);
-        let answered = answer(&mut app, &handles, request, FINAL).await;
-        finish(&mut app, &handles, answered).await;
-
-        assert!(woke_first, "{HELD_PROMPT_BLOCKED_WAKE}");
-        assert!(asked, "{HELD_PROMPT_BLOCKED_WAKE}");
-    }));
-}
-
-#[test_case(false; "fresh_tab")]
-#[test_case(true; "reopened_tab")]
-fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(reopened: bool) {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(
-            false,
-            |_| {},
-            |app| {
-                if reopened {
-                    crate::push_history_message(
-                        app.state.session_mut(),
-                        Message::user(PARENT.into()),
-                    );
-                    app.storage_writer
-                        .save_sync(Arc::clone(&app.state.session))
-                        .unwrap();
-                }
-            },
-        );
-        handles.allow_automatic_runs(&app);
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        settle_review(&workflow, &requests).await;
-
-        let request = requests.recv_async().await.unwrap();
-        let took_in = mentions(&request, REVIEW_COMPLETION);
-        let woken = answer(&mut app, &handles, request, WOKEN).await;
-        finish(&mut app, &handles, woken).await;
-        read_until_drained(&mut app, &handles, woken).await;
-
-        assert!(took_in, "{UNPROMPTED_COMPLETION_IGNORED}");
-        assert!(shown(&mut app, WOKEN), "{UNPROMPTED_COMPLETION_IGNORED}");
-        assert_eq!(
-            workflow.pending_completions(),
-            0,
-            "{UNPROMPTED_COMPLETION_IGNORED}"
-        );
-    }));
-}
-
-#[test]
-fn a_completion_the_session_took_in_leaves_nothing_settling() {
-    smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app(false);
-        submit(&mut app, &handles, PARENT);
-        // The tab holds the runs nobody prompted while its own runs.
-        handles.allow_automatic_runs(&app);
-        let request = requests.recv_async().await.unwrap();
-        let prompted = answer(&mut app, &handles, request, FINAL).await;
-        read_until_ended(&mut app, &handles, prompted).await;
-        let_next_turn_go(&handles).await;
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        let review = settle_review(&workflow, &requests).await;
-        read_until_owed(&mut app, &handles, &review).await;
-        handles.allow_automatic_runs(&app);
-
-        let request = requests.recv_async().await.unwrap();
-        let took_in = mentions(&request, REVIEW_COMPLETION);
-        let woken = answer(&mut app, &handles, request, WOKEN).await;
-        finish(&mut app, &handles, woken).await;
-        read_until_drained(&mut app, &handles, woken).await;
-
-        assert!(took_in, "{READ_COMPLETION_KEPT_SETTLING}");
-        assert_eq!(
-            workflow.pending_completions(),
-            0,
-            "{READ_COMPLETION_KEPT_SETTLING}"
-        );
-        assert!(!app.has_session_work(), "{READ_COMPLETION_KEPT_SETTLING}");
     }));
 }
 
@@ -4808,12 +4514,6 @@ impl TaskControl for CommandHook {
     }
 }
 
-impl WorkflowControl for CommandHook {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        self.runtime.workflow_control(request)
-    }
-}
-
 impl AutomationControl for CommandHook {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
         self.runtime.automation_control(request)
@@ -5198,7 +4898,6 @@ fn a_finished_task_settles_a_call_whose_end_never_arrived(cancelled: bool) {
                 control: None,
             }),
             run_id: fixture.app.run_id,
-            workflow: None,
         })));
         let task_chat = |app: &App| {
             app.chats
@@ -5286,34 +4985,12 @@ fn a_task_output_landing_while_the_runtime_stands_still_is_reconciled() {
     }));
 }
 
-#[test_case(false, false; "hidden_task")]
-#[test_case(true, false; "visible_task")]
-#[test_case(false, true; "hidden_task_and_workflow")]
-#[test_case(true, true; "visible_task_and_workflow")]
-fn idle_compact_samples_finished_background_work_before_done(
-    show_reminders: bool,
-    with_workflow: bool,
-) {
+#[test_case(false; "hidden_task")]
+#[test_case(true; "visible_task")]
+fn idle_compact_samples_finished_background_work_before_done(show_reminders: bool) {
     smol::block_on(bounded(async {
         let mut fixture = Fixture::after_final_with_reminders(show_reminders).await;
         let background = fixture.runtime_tasks();
-        let workflow = fixture.tab.runtime_workflow(&fixture.handles).unwrap();
-        let workflow_child = if with_workflow {
-            let WorkflowResponse::Started(run) = workflow
-                .request(WorkflowRequest::Start(LaunchRequest {
-                    name: REVIEW_WORKFLOW.into(),
-                    args: json!({"scope": PARENT}),
-                    agent_budget: Some(WORKFLOW_BUDGET),
-                }))
-                .await
-                .unwrap()
-            else {
-                panic!("workflow was not started");
-            };
-            Some((run.run_id, fixture.requests.recv_async().await.unwrap()))
-        } else {
-            None
-        };
         let request = fixture.compact().await;
         let history = fixture.tab.runtime_session_history(&fixture.handles);
         let before = history.load_full();
@@ -5323,30 +5000,12 @@ fn idle_compact_samples_finished_background_work_before_done(
         assert_eq!(
             fixture.app.task_activity(),
             TaskActivity {
-                agents: 1 + usize::from(with_workflow),
+                agents: 1,
                 shells: 0
             }
         );
         fixture.child.reply.send(final_response()).unwrap();
         background.notified().await;
-        if let Some((run_id, child)) = workflow_child {
-            child.reply.send(Err(AgentError::Channel)).unwrap();
-            loop {
-                let envelope = fixture.handles.agent_rx.recv_async().await.unwrap();
-                let finished = matches!(
-                    &envelope.event,
-                    AgentEvent::Workflow(event) if matches!(
-                        event.as_ref(),
-                        WorkflowEvent::Snapshot(run) if run.run_id == run_id && run.status == RunStatus::Completed
-                    )
-                );
-                fixture.app.update(Msg::Agent(Box::new(envelope)));
-                if finished {
-                    break;
-                }
-            }
-        }
-        assert_eq!(workflow.active_count(), 0);
         assert_eq!(background.active_count(), 0);
         copy_holds(fixture.app.runtime_in_process, || {
             fixture.app.task_activity() == TaskActivity::default()
@@ -5789,17 +5448,6 @@ fn a_checkpoint_leaves_a_runtime_written_record_to_the_runtime() {
     handles.cancel();
 }
 
-#[test]
-fn workflow_runtime_is_bound_to_the_session_supervisor_before_tools() {
-    smol::block_on(bounded(async {
-        let fixture = Fixture::after_final().await;
-        let background = fixture.runtime_tasks();
-        let workflow = fixture.tab.runtime_workflow(&fixture.handles).unwrap();
-        assert!(workflow.bind_background(background).await.is_err());
-        fixture.close().await;
-    }));
-}
-
 #[test_case(false; "live_invocation_receives_auth_reply")]
 #[test_case(true; "stopped_invocation_rejects_queued_auth_reply")]
 fn interaction_response_rechecks_invocation_liveness(stopped: bool) {
@@ -5833,7 +5481,7 @@ fn task_picker_mutations_are_async_and_fenced(generation_changed: bool) {
         let mut task = background.list().remove(0);
         let id = task.task_id.clone();
         let before = background.status(&id).unwrap().state;
-        let admission = background.workflow_admission().await.unwrap();
+        let admission = background.admission().await.unwrap();
         if !generation_changed {
             task.invocation_id.push_str("-obsolete");
         }
@@ -6116,7 +5764,6 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
                 event,
                 subagent: owner_info.clone(),
                 run_id: BACKGROUND_EVENT_RUN_ID,
-                workflow: None,
                 task: Some(Arc::clone(&provenance)),
             }))
         };
@@ -6143,7 +5790,6 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
             ),
             subagent: owner_info.clone(),
             run_id: BACKGROUND_EVENT_RUN_ID,
-            workflow: None,
             task: Some(Arc::new(stale)),
         })));
         assert!(!super::rendered(&mut fixture.app).contains(STALE_SHELL_PROGRESS));

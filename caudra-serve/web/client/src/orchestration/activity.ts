@@ -13,8 +13,6 @@ const AGENT_KIND = "agent"
 const SHELL_KIND = "shell"
 const CANCELLING = "cancelling"
 const RUNNING = "running"
-const ACTIVE_RUN = "active"
-const WORKING_ROSTER = new Set(["pending", "running"])
 const MS_PER_SECOND = 1000
 
 /** A subagent still at work, as a row of the running list shows it. */
@@ -88,13 +86,6 @@ function claim(claims: Claims, taskId: string, row: RunningAgent | null) {
   if (!claims.has(taskId)) claims.set(taskId, row)
 }
 
-function rosterEntry(entry: unknown): { taskId: string; label: string; state: string } | null {
-  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null
-  const { task_id: taskId, label, state } = entry as Record<string, unknown>
-  if (typeof taskId !== "string" || typeof state !== "string") return null
-  return { taskId, label: typeof label === "string" ? label : taskId, state }
-}
-
 /** Whether a subagent runs in the background by what `said` of it: so where
  * any says it does, not where one says it holds its turn, else unknown. A
  * chat row that never moved says nothing, as a child can start in the background. */
@@ -104,13 +95,12 @@ function modeOf(said: readonly (boolean | undefined)[]): boolean | null {
 }
 
 /** Each subagent at work, once, by the first source that names it: the task
- * runtime, then a workflow run's roster, then the chat, then the event
+ * runtime, then the chat, then the event
  * stream. A source that names one as no longer working claims it too, and
  * a listed task claims the row of its live child. */
 function runningAgents(session: ChatSession | undefined, listed: TaskList | null, status: SessionStatus | undefined): RunningAgent[] {
   const claims: Claims = new Map()
   const rows = session?.subagents ?? []
-  const rowOf = (id: string) => rows.find((row) => row.id === id)
   const toldOf = (id: string) => status?.subagents.find((told) => told.id === id)
   for (const task of listed?.tasks ?? []) {
     if (task.kind !== AGENT_KIND) continue
@@ -120,15 +110,6 @@ function runningAgents(session: ChatSession | undefined, listed: TaskList | null
     const background = modeOf([task.background, live?.background, toldOf(open)?.background, toldOf(task.task_id)?.background])
     claim(claims, task.task_id, working ? { taskId: task.task_id, open, label: task.label, state: task.state, startedAt: task.created_at * MS_PER_SECOND, activity: live?.activity ?? null, background } : null)
     if (open !== task.task_id) claim(claims, open, null)
-  }
-  for (const run of listed?.workflows ?? []) {
-    for (const entry of run.roster.map(rosterEntry)) {
-      if (entry === null) continue
-      const working = run.status === ACTIVE_RUN && WORKING_ROSTER.has(entry.state)
-      const row = rowOf(entry.taskId)
-      const background = modeOf([row?.background, toldOf(entry.taskId)?.background])
-      claim(claims, entry.taskId, working ? { ...entry, open: entry.taskId, startedAt: null, activity: row?.activity ?? null, background } : null)
-    }
   }
   for (const row of rows) {
     const working = row.state === "working"

@@ -14,7 +14,7 @@ use super::{
 use crate::CancelToken;
 use crate::permissions::PermissionManager;
 
-pub use caudra_workflow::decision::MAX_RERANK_BATCH;
+pub use super::dialect::MAX_RERANK_BATCH;
 
 const _: () = assert!(MAX_RERANK_BATCH <= MAX_QUESTIONS);
 /// The candidates a tool-call surface hands the engine: one request's worth.

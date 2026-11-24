@@ -1521,7 +1521,6 @@ fn builtin_rows(
     let ctx = DescriptionContext {
         filter,
         audience: ToolAudience::MAIN,
-        workflows_available: false,
     };
     let mut rows: Vec<ToolRow> = registry
         .iter()
@@ -1760,7 +1759,6 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
     let ctx = DescriptionContext {
         filter: &filter,
         audience: ToolAudience::MAIN,
-        workflows_available: false,
     };
     let vars = if runtime.is_remote() {
         template::env_vars()
@@ -2024,7 +2022,6 @@ pub fn prompt(
     let ctx = DescriptionContext {
         filter: &filter,
         audience,
-        workflows_available: false,
     };
     let definitions = inspection_definitions(
         reg,
@@ -2544,7 +2541,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             &config.agent,
             &model,
@@ -2602,7 +2598,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             &config.agent,
             &model,
@@ -2645,7 +2640,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience,
-                workflows_available: false,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2697,7 +2691,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             &config,
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2730,7 +2723,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2763,7 +2755,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             &config.agent,
             &model,

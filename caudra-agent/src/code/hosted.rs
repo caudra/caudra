@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use super::names::{
     AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, MESSAGING_MODULE, RENDER_MODULE,
-    WORKFLOW_MODULE,
 };
 use crate::tools::native::peers::{
     COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, READ_NAME, SEND_NAME, WORK_NAME,
@@ -35,7 +34,6 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         HOST_MODULE,
         "await host.environment()",
     ),
-    ("workflow", WORKFLOW_MODULE, "await workflow.<action>(...)"),
     (
         "automation",
         AUTOMATION_MODULE,

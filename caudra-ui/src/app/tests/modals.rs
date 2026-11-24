@@ -366,14 +366,10 @@ fn main_only_commands_still_run_from_the_main_composer() {
 
     assert!(actions.iter().any(|a| matches!(a, Action::Compact)));
 }
-
-#[test_case("/workflow", Feature::Workflows; "workflow")]
-#[test_case("/workflows", Feature::Workflows; "workflows")]
 #[test_case("/peers", Feature::AgentMessaging; "peers")]
 #[test_case("/messages", Feature::AgentMessaging; "messages")]
 #[test_case("/topics", Feature::AgentMessaging; "topics")]
 #[test_case("/groups", Feature::AgentMessaging; "groups")]
-#[test_case("/deep-research", Feature::Workflows; "workflow_shortcut")]
 #[test_case("/automations", Feature::Automations; "automations")]
 #[test_case("/sandbox", Feature::Sandboxes; "sandbox")]
 fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Feature) {
@@ -1539,7 +1535,6 @@ fn clicking_completed_task_in_main_chat_focuses_its_stable_chat() {
         event: AgentEvent::TextDelta { text: "hi".into() },
         subagent: Some(info),
         run_id: 1,
-        workflow: None,
     })));
     finish_subagent(&mut app, PARENT_TOOL_ID, false);
 

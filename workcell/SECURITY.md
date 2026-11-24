@@ -203,7 +203,7 @@ I/O kind, and numeric OS error. Native error messages and path lists are never s
 
 Project-asset discovery is a fixed, versioned server allowlist. It covers recognized project
 instruction files, one-level skill `SKILL.md` sources in the documented compatibility directories,
-`.caudra/workflows/*.ts` and `*.js`, immediate Markdown files in exactly `.caudra/commands`,
+immediate Markdown files in exactly `.caudra/commands`,
 `.claude/commands`, and `.opencode/commands`, and the exact `.caudra/permissions.toml` source; it has no
 project-controlled extension mechanism. Discovery and reads reuse confined traversal, stat, symlink
 rejection, protected-path policy, text bounds, and content revisions. Discovery admits at most 256
@@ -214,8 +214,8 @@ reads retain their charge. Exhausting this independent hash budget rejects the d
 returning a partial manifest. A bounded partial scan is rejected.
 `.env`, `init.lua`, MCP configuration, plugin configuration or source, general or remote configuration,
 and arbitrary scripts are excluded. The server does not parse, load, execute, or grant trust to any
-discovered source. Instructions, skills, and commands are labeled `declarative`; workflow bytes are
-labeled `clientApprovalRequired`. Permissions are labeled `mixedReviewRequired`, allowing a client to
+discovered source. Instructions, skills, and commands are labeled `declarative`.
+Permissions are labeled `mixedReviewRequired`, allowing a client to
 apply denies immediately while requiring review of allows against the returned revision.
 
 Prepared workspace create, revision-matched write, mkdir, revision-matched rename, and

@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `caudra-workflow-dev`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
 
@@ -75,7 +75,7 @@ caudra skills --dirs          # candidate directories: selected, superseded, or 
 
 ## The builtins
 
-Caudra ships four skills. Each is a normal entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-workflow-dev`, `caudra-automation-dev` and `caudra-plugin-dev` also need their [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
+Each builtin skill has an entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-automation-dev` and `caudra-plugin-dev` also need their [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
 
 ### caudra-docs
 
@@ -91,12 +91,6 @@ It is on by default. It holds this manual as it was when your binary was built, 
 An address follows the site URL: a link to `/docs/permissions/#plan-mode` is `caudra-docs/permissions#plan-mode`. A search ignores case and matches inside words, so `config` finds `configuration`. A misspelt word of five or more letters also matches the closest words in the docs, and the result names the correction.
 
 Until the agent loads it, the skill costs one line in the `skill` tool's list. `/context` and `/skills` count every page and search it loads under `caudra-docs`. Nothing is written to disk, so the skill works the same in remote workspaces, headless runs and subagents. [`/docs`](/docs/commands/#docs) shows you the same pages in the TUI.
-
-### caudra-workflow-dev
-
-It needs `experimental.workflows`. With workflows on, it is on by default. It is the complete authoring guide for [workflows](/docs/workflows/): where a script goes and which scope to choose, the `meta` header rules, every host function with its result shape and failure modes, the TypeScript checks that trip people up, how replay and resume constrain a script, prompt patterns for untrusted agent output, three complete worked scripts, and a table of common errors with their fixes. With it loaded, "write me a workflow that reviews a branch with three readers and verifies their findings" produces a file the agent can validate and start in the same session. The examples in the guide are type-checked and smoke-run by Caudra's own test suite, so they cannot drift from the engine.
-
-The agent writes to the project directory when the plan belongs to the repository and to your user directory when it is personal. A project script still needs your approval in `/workflows` before it can start. The agent cannot grant that.
 
 ### caudra-automation-dev
 
@@ -177,7 +171,7 @@ Both packs can be on at once, and each keeps its own commands, including `/pstac
 | Work | pstack | mattpocock |
 |---|---|---|
 | Tests | `tdd` writes tests first only when you ask, and may skip tests that are impractical | `tdd` agrees the seams up front and builds in vertical slices |
-| Bugs | the bug-fix playbook, alongside Caudra's `/root-cause` | `diagnosing-bugs`: a feedback loop first, then minimise, hypothesise and instrument |
+| Bugs | the bug-fix playbook | `diagnosing-bugs`: a feedback loop first, then minimise, hypothesise and instrument |
 | Review | `interrogate` reviews adversarially across several models | `code-review` checks the change against standards and against the spec in parallel |
 | Architecture | `architect` designs and builds alternatives, and `how` explains existing code | `improve-codebase-architecture` surveys where modules could be deeper |
 | Interviews and specs | `in-your-own-words` restates what you asked for | grilling, domain modeling with a glossary and ADRs, specs, tickets and questionnaires |
@@ -220,7 +214,6 @@ emil = true
 mattpocock = true
 plugin_dev = true
 pstack = true
-workflow_dev = false
 ```
 
-`automation_dev`, `plugin_dev` and `workflow_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false` or `emil = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock` or `emil` applies as soon as you save the file.
+`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false` or `emil = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock` or `emil` applies as soon as you save the file.

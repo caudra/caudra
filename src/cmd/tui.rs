@@ -1927,7 +1927,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 let description = DescriptionContext {
                     filter: &tool_filter,
                     audience: ToolAudience::MAIN,
-                    workflows_available: config.features.enabled(Feature::Workflows),
                 };
                 let tool_filter = registry.profile_filter(
                     &description,

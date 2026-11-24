@@ -258,7 +258,6 @@ fn a_code_hosted_tool_stays_callable_without_a_declaration() {
         &DescriptionContext {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
         },
         false,
     );

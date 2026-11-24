@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
@@ -20,7 +20,6 @@ use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workflow::WorkflowEvent;
 use flume::{Receiver, Sender, WeakSender};
 use futures_lite::future;
 use smol::{Task, Timer};
@@ -31,19 +30,18 @@ use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
     Adoption, AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams,
     BackgroundDelivery, Broadcast, CloseAnswers, FileScope, ForwarderFlush, GoalDeferral,
-    InteractiveModeRoute, InteractiveModelRoute, InteractiveRun, InteractiveStartError,
-    LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes,
-    PERSIST_FAILED, PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES,
-    RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction,
-    RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving,
-    SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
-    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
-    WorkStop, WorkTest, acknowledge_workflow_messages, announce_goal, announce_host,
-    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    InteractiveModeRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
+    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
+    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
+    RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction, RewindError,
+    RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations,
+    Selected, SelectionNews, SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger,
+    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
+    announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
     count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
     lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
-    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
-    record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_plan,
+    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, restored_modes, resume_choice, routed_mode, save_mode_in_force,
     serve_host_events, session_permissions, session_save, session_title, session_vars,
     settle_saved_delivery, start_background, start_interrupted, starts_in_plan, store_run,
@@ -52,12 +50,10 @@ use super::{
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
-use super::{HeldSteers, PickHold, Refusable, refused, spawn_apart};
+use super::{HeldSteers, PickHold, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
-use crate::agent::task_runner::{
-    HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
-};
+use crate::agent::task_runner::{HostExtras, ModeResolver, ModelResolver, TaskHostContext};
 use crate::agent::{self, History};
 use crate::automation::frontend::{run_end as run_outcome, wake_origin};
 use crate::automation::outbox::claim_message;
@@ -88,7 +84,9 @@ use crate::session::scheduler::{
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::sidecars::{slot_resolver, task_host};
-use crate::session::transition::{LiveSession, Swap, TransitionHold, WorkspaceReservation};
+use crate::session::transition::{
+    LiveSession, Swap, TransitionHold, WorkspaceRebind, WorkspaceReservation,
+};
 use crate::session::turn::{
     ModelSlot, RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
     run_inputs, spawn_mcp_oauth,
@@ -98,13 +96,12 @@ use crate::session::{
     Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, RunningBuffers,
     SaveResponder, Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
     SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSidecars, SessionSnapshot,
-    SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
+    SessionState, SessionStateChange, SidecarDeps, WorkStart, compact_between_runs,
 };
 use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
 use crate::types::{BACKGROUND_EVENT_RUN_ID, CompactOutcome};
-use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelToken,
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, InterruptSource, McpHandle,
@@ -112,9 +109,6 @@ use crate::{
     ThinkingConfig,
 };
 
-/// How often a move into plan looks again at a workflow's results waiting for delivery, which
-/// nothing announces leaving outside a run.
-const PLAN_SETTLE_POLL: Duration = Duration::from_secs(1);
 /// Logged as an event fails to record, before the background is stopped for it.
 const RECORD_FAILED: &str = "an event failed to record";
 /// Logged once that stop returned, with the flushes it let go meanwhile.
@@ -240,9 +234,9 @@ fn restart_host(
     assembler: &TurnAssembler,
     model: ModelResolver,
     answers: &Arc<AnswerBroker>,
-) -> WorkflowHostContext {
+) -> TaskHostContext {
     let in_force = assembler.shared_mode();
-    WorkflowHostContext::from_agent_params(
+    TaskHostContext::from_agent_params(
         assembler.base(),
         HostExtras {
             mcp: assembler.mcp().cloned(),
@@ -280,7 +274,7 @@ async fn switch_profile(
 
 fn task_restarter(
     background: &BackgroundTasks,
-    host: WorkflowHostContext,
+    host: TaskHostContext,
     agent_tx: &Sender<Envelope>,
     state_dir: &StateDir,
     selection: Option<RestartSelection>,
@@ -356,8 +350,6 @@ pub(super) async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    let workflows_available =
-        params.workflow_mode.is_some() && params.config.features.enabled(Feature::Workflows);
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
     let code = CodeSession::new(history.as_slice());
@@ -415,7 +407,6 @@ pub(super) async fn spawn_prepared_session(
     let choices = SessionChoices::new(&params, &model, &state_dir);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
-    let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
     let (in_force, selected) = restored_modes(&store.session.meta)
         .filter(|_| params.tab.mode_adoption == AdoptionPolicy::Immediate)
         .unwrap_or((AgentMode::Build, None));
@@ -474,27 +465,18 @@ pub(super) async fn spawn_prepared_session(
     };
     // The mode a goal's check-in starts in once its wait is over, when no
     // prompt set the session's mode since it was resumed.
-    let wait_fallback = autopilot_fallback
-        .clone()
-        .or_else(|| {
-            params
-                .automations
-                .as_ref()
-                .filter(|_| params.config.features.enabled(Feature::Automations))
-                .map(|automations| {
-                    (
-                        routed_mode(&mode_route, Arc::clone(&automations.mode)),
-                        automations.fast,
-                    )
-                })
-        })
-        .or_else(|| {
-            params
-                .workflow_mode
-                .clone()
-                .filter(|_| workflows_available)
-                .map(|mode| (routed_mode(&mode_route, mode), false))
-        });
+    let wait_fallback = autopilot_fallback.clone().or_else(|| {
+        params
+            .automations
+            .as_ref()
+            .filter(|_| params.config.features.enabled(Feature::Automations))
+            .map(|automations| {
+                (
+                    routed_mode(&mode_route, Arc::clone(&automations.mode)),
+                    automations.fast,
+                )
+            })
+    });
     let mut automation_launch = params
         .automations
         .take()
@@ -519,7 +501,6 @@ pub(super) async fn spawn_prepared_session(
                 session,
                 binding,
                 cwd: params.initial_wd.to_string_lossy().into_owned(),
-                features: params.config.features,
             }))
         });
 
@@ -564,7 +545,7 @@ pub(super) async fn spawn_prepared_session(
     });
     #[cfg(test)]
     let automation_events = events.subscribe_envelopes();
-    // Workflow agents and memory summaries resolve the provider when they
+    // Memory summaries resolve the provider when they
     // start work, so a model switched mid-session reaches work that outlives
     // the turn which switched it.
     let live_model = Arc::new(ArcSwap::from_pointee((
@@ -643,7 +624,6 @@ pub(super) async fn spawn_prepared_session(
                 .unwrap_or_default(),
         ),
         model_policy: Arc::clone(&params.model_policy),
-        workflow: None,
         background: background.clone(),
         jobs: None,
         task_id: None,
@@ -674,7 +654,6 @@ pub(super) async fn spawn_prepared_session(
         append_system: params.append_system_prompt.take(),
         local_tools: Arc::clone(&params.local_tools),
         main_prefix: Some(Arc::clone(&main_prefix)),
-        workflows_available,
         prefix_hook: Some(prefix.hook()),
     });
     assembler
@@ -692,60 +671,6 @@ pub(super) async fn spawn_prepared_session(
         .detach();
     }
 
-    let workflow_start_at = {
-        let workflow_mode = params.workflow_mode.take();
-        let mode_route = Arc::clone(&mode_route);
-        let mcp = mcp.clone();
-        let answers = Arc::clone(&answer_rx);
-        let state_dir = state_dir.clone();
-        let events = agent_tx.downgrade();
-        let permissions = Arc::clone(&permissions);
-        let live_resolver = live_resolver.clone();
-        let keep_record = record_keeper(&store);
-        move |assembler: &TurnAssembler, cwd: PathBuf| {
-            let features = assembler.base().config.features;
-            if !features.enabled(Feature::Workflows) {
-                return None;
-            }
-            #[cfg(debug_assertions)]
-            if refused(Refusable::Workflows) {
-                return None;
-            }
-            let (mode, events) = (workflow_mode.clone()?, events.upgrade()?);
-            let mode = routed_mode(&mode_route, mode);
-            let subagent_cancels = Arc::new(CancelMap::new());
-            let host = WorkflowHostContext::from_agent_params(
-                assembler.base(),
-                HostExtras {
-                    mcp: mcp.clone(),
-                    loaded_instructions: assembler.loaded_instructions().clone(),
-                    answers: Some(Arc::clone(&answers)),
-                },
-                live_resolver(assembler.effective_model_slot()),
-                Arc::clone(&mode),
-                Arc::clone(&subagent_cancels),
-            );
-            // A runtime that fails to open leaves the `workflow` tool reporting
-            // unavailable rather than taking the session down.
-            Some(WorkflowStart {
-                deps: RuntimeDeps {
-                    state_dir: state_dir.clone(),
-                    session_id,
-                    cwd,
-                    user_config_dir: None,
-                    remote_project_context: assembler.base().remote_project_context.clone(),
-                    runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events: events.into(),
-                    mode,
-                    subagent_cancels,
-                    features,
-                    keep_record: Some(Arc::clone(&keep_record)),
-                },
-                decisions: permissions.decisions(),
-            })
-        }
-    };
-    let workflow_start = workflow_start_at(&assembler, params.initial_wd.clone());
     let save = SaveResponder::Await(session_save(&store, raw_tx.clone()));
     let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
@@ -754,20 +679,11 @@ pub(super) async fn spawn_prepared_session(
     } else {
         HeldAutomationEvents::default()
     };
-    if let Err(error) = work
-        .start(WorkStart {
-            workflow: workflow_start,
-            background: background.clone(),
-            automations: None,
-        })
-        .await
-    {
-        if let Err(error) = work.shutdown(|| ()).await {
-            warn!(%error, "background shutdown after workflow binding failure failed");
-        }
-        return Err(InteractiveStartError(error.to_string()));
-    }
-    let workflow = work.workflow();
+    work.start(WorkStart {
+        background: background.clone(),
+        automations: None,
+    })
+    .await;
     let automations = match (pending_automations, store.lock().await.as_mut()) {
         (Some(pending), Some(session_store)) => pending
             .start(&work, session_store, autopilot.clone())
@@ -845,18 +761,6 @@ pub(super) async fn spawn_prepared_session(
     let live_mcp = Live::from(params.mcp_handle.clone());
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     let automation_rewake = automation_wake_tx.clone();
-    if background_enabled
-        && workflow
-            .as_ref()
-            .is_some_and(|workflow| workflow.pending_completions() > 0)
-    {
-        let _ = workflow_wake_tx.try_send(());
-    }
-    let model_route = workflow.as_ref().map(|_| InteractiveModelRoute {
-        model: Arc::clone(&live_model),
-        timeouts: params.timeouts,
-    });
-    assembler.base_mut().workflow = workflow.clone();
     if !code_reports.is_empty() {
         smol::spawn(interrupted_code::redeliver(
             state_dir.clone(),
@@ -890,7 +794,7 @@ pub(super) async fn spawn_prepared_session(
     };
     restored_interruption.hold(held);
     let aside_source = AsideSource::new(
-        Arc::new(WorkflowHostContext::from_agent_params(
+        Arc::new(TaskHostContext::from_agent_params(
             assembler.base(),
             HostExtras {
                 mcp: mcp.clone(),
@@ -951,7 +855,6 @@ pub(super) async fn spawn_prepared_session(
         history: Arc::clone(&conversation),
         answers: Arc::clone(&answers),
         background: background.clone(),
-        workflow: workflow.clone(),
     };
     let resources = match params.tab.resources.clone() {
         Some(slot) => {
@@ -991,7 +894,6 @@ pub(super) async fn spawn_prepared_session(
         session_id,
         work: work.clone(),
         resources: resources.clone(),
-        workflow_start_at,
         automation_launch,
         store: Arc::clone(&store),
         mode_route: Arc::clone(&mode_route),
@@ -1042,7 +944,6 @@ pub(super) async fn spawn_prepared_session(
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
-        let workflow = workflow.clone();
         let work = work.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
@@ -1066,7 +967,6 @@ pub(super) async fn spawn_prepared_session(
                 let forward_hold = Arc::clone(&forward_hold);
                 let raw_tx = raw_tx.clone();
                 let resources = owed.resources.clone();
-                let workflow_wake_tx = workflow_wake_tx.clone();
                 let goal = goal.clone();
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let run_end = Arc::clone(&run_end);
@@ -1125,11 +1025,6 @@ pub(super) async fn spawn_prepared_session(
                             None
                         };
                         let run_id = envelope.run_id;
-                        if background_enabled
-                            && matches!(&envelope.event, AgentEvent::Workflow(event) if matches!(event.as_ref(), WorkflowEvent::Snapshot(snapshot) if snapshot.outbox_pending))
-                        {
-                            let _ = workflow_wake_tx.try_send(());
-                        }
                         if let Some(error) = &persistence_error {
                             warn!(run_id, %error, "{RECORD_FAILED}");
                         }
@@ -1147,7 +1042,6 @@ pub(super) async fn spawn_prepared_session(
                                     subagent: None,
                                     run_id,
                                     task: None,
-                                    workflow: None,
                                 })
                                 .await;
                             if let Some(background) = resources.load().background.clone() {
@@ -1281,9 +1175,6 @@ pub(super) async fn spawn_prepared_session(
                 wait_fallback,
                 work,
                 work_stop,
-                workflow,
-                workflow_wake_rx,
-                workflow_wake_tx,
                 run_id: 0,
                 continuation: None,
                 run_epoch: 0,
@@ -1330,7 +1221,6 @@ pub(super) async fn spawn_prepared_session(
         cancel_tx,
         subagent_cancels,
         model_tx,
-        model_route,
         context,
         tools_preview,
         btw_prompt,
@@ -1490,10 +1380,9 @@ impl Picked {
     }
 }
 
-/// What a run takes up beside its input: workflow completions, background task messages, and
-/// the automation item it claimed.
+/// What a run takes up beside its input: background task messages and the automation item it
+/// claimed.
 struct Deliveries {
-    workflow_delivery: Vec<Message>,
     delivery: Option<BackgroundDelivery>,
     claim: Option<OutboxClaim>,
 }
@@ -1502,7 +1391,7 @@ struct Deliveries {
 ///
 /// Fields drop in order, as the loop's locals did: the queue receiver, the render host, the
 /// swaps and the answers first.
-struct RunLoop<StartAt> {
+struct RunLoop {
     queue_rx: Arc<QueueReceiver>,
     _render_host: Option<RenderHost>,
     _swaps_ended: SwapsEnded,
@@ -1544,7 +1433,7 @@ struct RunLoop<StartAt> {
     mailbox: Option<SessionMailbox>,
     mode_route: Arc<InteractiveModeRoute>,
     model_rx: Receiver<Model>,
-    owed: OwedRuntimes<StartAt>,
+    owed: OwedRuntimes,
     params: LoopParams,
     peer: PeerSlot,
     permissions: Arc<PermissionManager>,
@@ -1572,23 +1461,19 @@ struct RunLoop<StartAt> {
     subagent_cancels: Arc<CancelMap<String>>,
     swap_ledger: Arc<SwapLedger>,
     /// What the tab's task continuations start on, which a tab's resume restarts work on too.
-    task_host: Option<Arc<WorkflowHostContext>>,
+    task_host: Option<Arc<TaskHostContext>>,
     transition_rx: Receiver<TransitionRequest>,
     wait_fallback: Option<(ModeResolver, bool)>,
     work: SessionRuntimes,
     work_stop: WorkStop,
-    workflow: Option<WorkflowHandle>,
-    workflow_wake_rx: Receiver<()>,
-    workflow_wake_tx: Sender<()>,
     run_id: u64,
     continuation: Option<(AgentMode, ThinkingConfig, bool)>,
     /// The control epoch the last run started under: a stop, an interrupt or a mode change
     /// since then calls its check-in off, as stopping work does in the TUI.
     run_epoch: u64,
     retry: DeliveryRetry,
-    /// The run whose save failed after it took deliveries, and the workflow completions it
-    /// took, acknowledged once a save goes through.
-    owed_save: Option<(u64, Vec<Message>)>,
+    /// The run whose save failed after it took deliveries, settled once a save goes through.
+    owed_save: Option<u64>,
     /// The run id the loop last started from.
     drain_mark: u64,
     /// The last run that ended since the queue was last seen empty.
@@ -1598,7 +1483,7 @@ struct RunLoop<StartAt> {
     last_run: Option<u64>,
 }
 
-impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<StartAt> {
+impl RunLoop {
     /// Takes turns until the session closes, then stops its work and saves it.
     async fn run(mut self, event_forwarder: Task<()>, host_relay: Option<Task<()>>) {
         while self.turn().await != ControlFlow::Break(Cut::Close) {}
@@ -1684,12 +1569,12 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     .await;
                 return ControlFlow::Break(Cut::NextTurn);
             }
-            NextInput::Background | NextInput::Workflow => {
+            NextInput::Background => {
                 let continuation = self.continued().await;
                 let Some(background) = &self.background else {
                     return ControlFlow::Break(Cut::NextTurn);
                 };
-                match background.workflow_admission().await {
+                match background.admission().await {
                     Ok(permit) => drop(permit),
                     Err(_) => return ControlFlow::Break(Cut::NextTurn),
                 }
@@ -1725,7 +1610,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             && !picked.resumes
             && !picked.peer_woken
             && input.preamble.is_empty()
-            && deliveries.workflow_delivery.is_empty()
             && deliveries
                 .delivery
                 .as_ref()
@@ -1767,9 +1651,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 stop.cancel().await;
                 run.finish();
                 self.cancel_rx.drain();
-                self.work_stop
-                    .stop(self.background.as_ref(), self.workflow.as_ref())
-                    .await;
+                self.work_stop.stop(self.background.as_ref()).await;
                 self.last_run = Some(self.run_id);
                 self.run_id += 1;
                 return ControlFlow::Break(Cut::NextTurn);
@@ -1850,7 +1732,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     fn work_test(&self) -> WorkTest<'_> {
         WorkTest {
             background: self.background.as_ref(),
-            workflow: self.workflow.as_ref(),
             subagents: &self.subagent_cancels,
             mailbox: self.mailbox.as_ref(),
             wakes_deliver: self.background_enabled && !self.held_wakes.suppressed(),
@@ -1903,9 +1784,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if self.work.plan_entry() == PlanEntry::Drain
             && (self.work_stop.latch.refusal().is_some() || self.work_test().finishing())
         {
-            self.work_stop
-                .stop_live(self.background.as_ref(), self.workflow.as_ref())
-                .await?;
+            self.work_stop.stop_live(self.background.as_ref()).await?;
         } else if let Err(error) = self.work.enter_plan().await {
             warn!(%error, "the move into plan did not stop the session's work");
         }
@@ -1927,17 +1806,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     /// awaits.
     async fn pick(&mut self) -> (NextInput, Option<ArmedRun>) {
         let (next, armed, reserved) = self.wait_for_pick().await;
-        // A wake for a settled workflow waited on its signal, which a pick that starts no
-        // run takes with it, so it is sent again.
-        if !next.starts_run()
-            && self.background_enabled
-            && self
-                .workflow
-                .as_ref()
-                .is_some_and(|workflow| workflow.pending_completions() > 0)
-        {
-            let _ = self.workflow_wake_tx.try_send(());
-        }
         // The run takes the id held for it as it was picked, which a boundary opened
         // meanwhile comes after.
         if next.starts_run() {
@@ -2004,8 +1872,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             transition_rx,
             wait_fallback,
             work_stop,
-            workflow,
-            workflow_wake_rx,
             run_id,
             continuation,
             run_epoch,
@@ -2018,7 +1884,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let goal_mode_ready = || goal_gate.is_none_or(|gate| session_queue.heard_from(gate));
         let work = WorkTest {
             background: background.as_ref(),
-            workflow: workflow.as_ref(),
             subagents: subagent_cancels,
             mailbox: mailbox.as_ref(),
             wakes_deliver: *background_enabled && !held_wakes.suppressed(),
@@ -2035,11 +1900,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         // What the scheduler weighs between runs: none is running, and
         // none waits on a person.
         let admitted = |input: AutomaticInput| {
-            let captured = SessionWork::capture(
-                background.as_ref(),
-                workflow.as_ref(),
-                subagent_cancels.active_count(),
-            );
+            let captured =
+                SessionWork::capture(background.as_ref(), subagent_cancels.active_count());
             let facts = SessionFacts {
                 // A prompt that waits for its controller to let the turn go, or for the work
                 // outside plan, starts after the wakes that settle what holds it.
@@ -2110,17 +1972,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         };
         // What keeps the session from settling, as its automations see it.
         let settle_blockers = |automations: &SessionAutomations| {
-            let work = SessionWork::capture(
-                background.as_ref(),
-                workflow.as_ref(),
-                subagent_cancels.active_count(),
-            );
+            let work = SessionWork::capture(background.as_ref(), subagent_cancels.active_count());
             let completions = background
                 .as_ref()
-                .is_some_and(BackgroundTasks::has_pending)
-                || workflow
-                    .as_ref()
-                    .is_some_and(|workflow| workflow.pending_completions() > 0);
+                .is_some_and(BackgroundTasks::has_pending);
             let wakes_deliver = *background_enabled && !held_wakes.suppressed();
             automations.blockers(
                 work_unsettles(&work, completions, wakes_deliver),
@@ -2177,20 +2032,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 }
                 _ => futures_lite::future::pending().await,
             }
-        };
-        let workflow_wake = async {
-            if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
-                futures_lite::future::pending::<()>().await;
-            }
-            until_due(
-                wake_due,
-                goal_deferral,
-                goal,
-                background.as_ref(),
-                subagent_cancels,
-            )
-            .await;
-            NextInput::Workflow
         };
         let mailbox_wake = async {
             let Some(mailbox) = &mailbox else {
@@ -2254,7 +2095,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             held_resume
                 .owed(|| {
                     let host = match task_host {
-                        Some(host) => WorkflowHostContext::clone(host),
+                        Some(host) => TaskHostContext::clone(host),
                         None => restart_host(
                             assembler,
                             work_model(
@@ -2277,7 +2118,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         opts,
                         route: Arc::clone(mode_route),
                         store: Arc::downgrade(store),
-                        workflow: workflow.clone(),
                     };
                     Some(task_restarter(
                         background.as_ref()?,
@@ -2378,10 +2218,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             futures_lite::future::or(
                 futures_lite::future::or(
                     background_wake,
-                    futures_lite::future::or(
-                        workflow_wake,
-                        futures_lite::future::or(mailbox_wake, peer_wake),
-                    ),
+                    futures_lite::future::or(mailbox_wake, peer_wake),
                 ),
                 futures_lite::future::or(resume, futures_lite::future::or(goal_turn, automation)),
             )
@@ -2447,16 +2284,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             loop {
                 let routed = mode_route.changed.listen();
                 let shells = background.as_ref().map(|tasks| tasks.shells().listen());
-                let mut settled = workflow.as_ref().map(WorkflowHandle::observe_settled);
                 if plan_settles() {
                     return NextInput::PlanSettled;
                 }
-                // Nothing tells of a workflow's outbox emptying outside a run.
-                let undelivered = (mode_route.plan_pending() || gate_was_closed)
-                    && work.wakes_deliver
-                    && workflow
-                        .as_ref()
-                        .is_some_and(|workflow| workflow.pending_completions() > 0);
                 futures_lite::future::or(
                     futures_lite::future::or(
                         until_due(
@@ -2468,26 +2298,12 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         ),
                         routed,
                     ),
-                    futures_lite::future::or(
-                        async {
-                            match shells {
-                                Some(shells) => shells.await,
-                                None => futures_lite::future::pending().await,
-                            }
-                        },
-                        async {
-                            if let Some(settled) = &mut settled
-                                && settled.next().await.is_some()
-                            {
-                                return;
-                            }
-                            if undelivered {
-                                Timer::after(PLAN_SETTLE_POLL).await;
-                            } else {
-                                futures_lite::future::pending::<()>().await;
-                            }
-                        },
-                    ),
+                    async {
+                        match shells {
+                            Some(shells) => shells.await,
+                            None => futures_lite::future::pending().await,
+                        }
+                    },
                 )
                 .await;
             }
@@ -2703,7 +2519,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             session_queue,
             store,
             work_stop,
-            workflow,
             run_id,
             ..
         } = self;
@@ -2725,7 +2540,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 message: format!("{PERSIST_FAILED}: {error}"),
             });
         }
-        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+        work_stop.stop(background.as_ref()).await;
         if let Some(steward) = peer.steward() {
             steward.rest(&session_title(store).await, held_wakes.suppressed());
         }
@@ -2743,12 +2558,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             saved_run,
             store,
             work_stop,
-            workflow,
             retry,
             owed_save,
             ..
         } = self;
-        let Some((owed_run, owed_workflow)) = owed_save.take() else {
+        let Some(owed_run) = owed_save.take() else {
             return;
         };
         let staged = store.lock().await.as_mut().map(|store| {
@@ -2769,10 +2583,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             Ok(()) => {
                 settle_saved_delivery(
                     background.as_ref(),
-                    workflow.as_ref(),
                     peer.current().as_ref(),
                     history,
-                    &owed_workflow,
                     retry,
                     &EventSender::new(raw_tx.clone(), owed_run),
                     work_stop,
@@ -2781,7 +2593,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
             Err(error) => {
                 owe_save(retry, &error, &work_stop.reports);
-                *owed_save = Some((owed_run, owed_workflow));
+                *owed_save = Some(owed_run);
             }
         }
     }
@@ -2815,7 +2627,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             store,
             wait_fallback,
             work_stop,
-            workflow,
             run_id,
             continuation,
             last_run,
@@ -2934,7 +2745,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 });
             }
             cancel_rx.drain();
-            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+            work_stop.stop(background.as_ref()).await;
             return;
         }
         sidecars.after_compaction(assembler, history);
@@ -3096,7 +2907,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             store,
             subagent_cancels,
             swap_ledger,
-            workflow,
             run_id,
             ..
         } = self;
@@ -3158,18 +2968,12 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             _ => Some(false),
         };
         if let Some(relocated) = owed_at {
-            owed.start(
-                assembler,
-                background,
-                workflow,
-                params.initial_wd.clone(),
-                relocated,
-            )
-            .await;
+            owed.start(assembler, background).await;
             owed.restart_automations(
                 automations,
                 peer.current().as_ref(),
                 params.initial_wd.clone(),
+                relocated,
             )
             .await;
         }
@@ -3334,21 +3138,14 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             )));
                             return Cut::NextTurn;
                         }
-                        if !queue_rx.is_empty()
-                            || subagent_cancels.active_count() > 0
-                            || workflow
-                                .as_ref()
-                                .is_some_and(|workflow| workflow.active_count() > 0)
-                        {
+                        if !queue_rx.is_empty() || subagent_cancels.active_count() > 0 {
                             reply.send(Err(ControlError::Failed(LOCAL_CD_BUSY.into())));
                             return Cut::NextTurn;
                         }
                         // Boxed: inline, these futures grow the session loop's future
                         // past an ACP session thread's stack.
-                        let (held_background, held_workflow) =
-                            held.map_or((None, None), TransitionHold::into_parts);
+                        let held_background = held.and_then(TransitionHold::into_background);
                         let moved = Box::pin(async {
-                            let _workflow = held_workflow;
                             let _background =
                                 prepare_background_transition(background.as_ref(), held_background)
                                     .await
@@ -3389,10 +3186,14 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                                     previous.shutdown().await;
                                 }
                             }
-                            owed.start(live.assembler, background, workflow, cwd.clone(), true)
-                                .await;
-                            owed.restart_automations(automations, peer.current().as_ref(), cwd)
-                                .await;
+                            owed.start(live.assembler, background).await;
+                            owed.restart_automations(
+                                automations,
+                                peer.current().as_ref(),
+                                cwd,
+                                true,
+                            )
+                            .await;
                             Ok(receipt)
                         })
                         .await;
@@ -3422,16 +3223,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     )));
                     return Cut::NextTurn;
                 }
-                let rebind = || WorkspaceRebind {
-                    workspace: workspace.clone(),
-                    context: Arc::clone(&context),
-                    cwd: cwd.clone(),
-                };
-                let reservation = match WorkspaceReservation::hold(
+                let _reservation = match WorkspaceReservation::hold(
                     background.as_ref(),
-                    workflow.as_ref(),
                     subagent_cancels.active_count(),
-                    rebind(),
+                    &cwd,
                     held,
                 )
                 .await
@@ -3472,8 +3267,13 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         if let Some(environment) = &mut params.remote_environment {
                             environment.cwd = cwd.clone();
                         }
-                        let receipt = live.transition(Swap::Remote(rebind())).await;
-                        reservation.commit().await.map(|()| receipt)
+                        Ok(live
+                            .transition(Swap::Remote(WorkspaceRebind {
+                                workspace: workspace.clone(),
+                                context: Arc::clone(&context),
+                                cwd: cwd.clone(),
+                            }))
+                            .await)
                     }
                     Err(error) => Err(error),
                 };
@@ -3578,29 +3378,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             goal,
             host_events,
             store,
-            work_stop,
-            workflow,
             run_id,
             last_run,
             ..
         } = self;
-        let workflow_delivery = match &workflow {
-            Some(workflow) => match completion_messages(workflow).await {
-                Ok(messages) => messages,
-                Err(message) => {
-                    let _ = EventSender::new(agent_tx.clone(), *run_id)
-                        .send(AgentEvent::Error { message });
-                    work_stop.stop(background.as_ref(), Some(workflow)).await;
-                    if let Some(run) = armed.take() {
-                        run.finish();
-                    }
-                    *last_run = Some(*run_id);
-                    *run_id += 1;
-                    return ControlFlow::Break(Cut::NextTurn);
-                }
-            },
-            None => Vec::new(),
-        };
         let delivery = match &background {
             Some(tasks) => match tasks.claim_messages() {
                 Ok(messages) => Some(BackgroundDelivery {
@@ -3643,11 +3424,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
             input.preamble.push(claim_message(claim));
         }
-        ControlFlow::Continue(Deliveries {
-            workflow_delivery,
-            delivery,
-            claim,
-        })
+        ControlFlow::Continue(Deliveries { delivery, claim })
     }
 
     /// Records the run's start and announces it.
@@ -3691,11 +3468,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             run_kind,
             ..
         } = picked;
-        let Deliveries {
-            workflow_delivery,
-            delivery,
-            claim,
-        } = deliveries;
+        let Deliveries { delivery, claim } = deliveries;
         *resumed_checkin = false;
         if autopilots_run && let Some(autopilot) = &autopilot {
             count_autopilot_continuation(autopilot, host_events);
@@ -3711,7 +3484,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .preamble
                 .splice(0..0, delivery.messages.iter().cloned());
         }
-        input.preamble.extend(workflow_delivery.iter().cloned());
         let closes_interruption = run_notice.close();
         held_resume.supersede();
         let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
@@ -3749,9 +3521,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 automation,
                 fire_id,
             },
-            None => origin.unwrap_or_else(|| {
-                wake_origin(woken, workflow_delivery.len(), background_messages)
-            }),
+            None => origin.unwrap_or_else(|| wake_origin(woken, background_messages)),
         };
         let started_run = InteractiveRun {
             run_id: *run_id,
@@ -3768,10 +3538,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         .as_ref()
                         .map(|origin| origin.event_id.clone())
                 })
-                .collect(),
-            workflow_events: workflow_delivery
-                .iter()
-                .filter_map(|message| message.workflow_event.clone())
                 .collect(),
             automation_events: input
                 .preamble
@@ -3920,7 +3686,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             cancels,
             sidecars,
             work_stop,
-            workflow,
             ..
         } = self;
         // A stop that lands as the run ends is still a stop.
@@ -3932,7 +3697,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
             cancels.bump_epoch();
             cancel_rx.drain();
-            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+            work_stop.stop(background.as_ref()).await;
         }
         cancelled
     }
@@ -3950,7 +3715,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let Self {
             assembler,
             background,
-            background_enabled,
             #[cfg(test)]
             forward_hold,
             forwarder_flush,
@@ -3963,19 +3727,13 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             saved_run,
             store,
             work_stop,
-            workflow,
-            workflow_wake_tx,
             run_id,
             retry,
             owed_save,
             last_run,
             ..
         } = self;
-        let Deliveries {
-            workflow_delivery,
-            mut delivery,
-            ..
-        } = deliveries;
+        let Deliveries { mut delivery, .. } = deliveries;
         forwarder_flush.flushed().await;
         let staged = if let Some(store) = &mut *store.lock().await {
             store.set_mode(&input_mode);
@@ -4020,14 +3778,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         }
         match saved {
             Some(true) => {
-                let mut claimed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
-                claimed.extend(workflow_delivery);
+                owed_save.take();
                 settle_saved_delivery(
                     background.as_ref(),
-                    workflow.as_ref(),
                     peer.current().as_ref(),
                     history,
-                    &claimed,
                     retry,
                     error_tx,
                     work_stop,
@@ -4039,9 +3794,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 if let Some(delivery) = &mut delivery {
                     delivery.messages.clear();
                 }
-                let mut owed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
-                owed.extend(workflow_delivery);
-                *owed_save = Some((*run_id, owed));
+                *owed_save = Some(*run_id);
             }
             None => {
                 if let Some(tasks) = &background {
@@ -4051,23 +3804,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     let _ = error_tx.send(AgentEvent::Error {
                         message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
                     });
-                    work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                }
-                if let Some(workflow) = &workflow
-                    && let Err(message) =
-                        acknowledge_workflow_messages(workflow, &workflow_delivery).await
-                {
-                    let _ = error_tx.send(AgentEvent::Error { message });
-                    work_stop.stop(background.as_ref(), Some(workflow)).await;
+                    work_stop.stop(background.as_ref()).await;
                 }
             }
-        }
-        if *background_enabled
-            && workflow
-                .as_ref()
-                .is_some_and(|workflow| workflow.pending_completions() > 0)
-        {
-            let _ = workflow_wake_tx.try_send(());
         }
         if let Some(steward) = peer.steward() {
             steward.rest(&session_title(store).await, held_wakes.suppressed());
@@ -4192,9 +3931,7 @@ mod tests {
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
-    use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_storage::{StateDir, StorageError, now_epoch};
-    use caudra_workflow::RunStatus;
     use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
 
     use flume::Receiver;
@@ -4224,7 +3961,7 @@ mod tests {
     use crate::background::{TaskDelivery, UNDELIVERED_GUIDANCE_FIELD};
     use crate::cancel::CancelToken;
     #[cfg(unix)]
-    use crate::code::names::WORKFLOW_MODULE;
+    use crate::code::names::AUTOMATION_MODULE;
     use crate::code::output::CANCELLED;
     use crate::code::resume::begin_test_run;
     use crate::code::runner::{
@@ -4246,10 +3983,10 @@ mod tests {
         NO_CONTROLS, NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID, OTHER_GOAL, PEER_DIRECTORY_MODE,
         PEER_REQUEST, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PICK_NOT_STORED,
         PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_FILE_NAME, PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE,
-        PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, REMOTE_PLATFORM, REPORTED_ONCE, RETRIED_PROMPT,
+        PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, REMOTE_PLATFORM, RETRIED_PROMPT,
         RETRY_UNREPORTED, SECOND_PROMPT, SELECTED_MODEL_ID, SESSION_NEVER_STOPPED,
         STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED, SWAP_TAKEN, SWAPPED_ROOT, SettingsPath,
-        TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, WATCHER, WorkflowSession, admit_background_child,
+        TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession, WATCHER, admit_background_child,
         assistant, autopilot_params, await_control, background_child, barrier, child,
         claimed_texts, command, commit_pick, control_handle, controller, controller_pick,
         defer_goal_check_past_an_empty_pick, defer_goal_check_past_an_empty_pick_after, displayed,
@@ -4257,12 +3994,11 @@ mod tests {
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
         last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
         notice, pending_permission, permission_manager, picked, picked_selection, plan_ready,
-        profile_taken_up, prompt, queue_request, run_ended, run_turn, select_plan, sender,
-        server_config, server_name, session_id, set_goal, shutdown_interactive, state_changes,
+        prompt, queue_request, run_ended, run_turn, select_plan, sender, server_config,
+        server_name, session_id, set_goal, shutdown_interactive, state_changes,
         status_after_shutdown, store_in, stored_as, stored_reopening, stored_selection,
-        submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
-        turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
-        wait_for_turn, within,
+        submit_interrupt, tab_session, text_answer, told, tool_done, transition, turn_events,
+        turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_turn, within,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
@@ -4300,7 +4036,7 @@ mod tests {
     use crate::session_fork::{BeforePrompt, last_prompt};
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
-    use crate::tools::WORKFLOW_TOOL_NAME;
+    use crate::tools::AUTOMATION_TOOL_NAME;
     #[cfg(unix)]
     use crate::{
         template::Vars,
@@ -4314,7 +4050,6 @@ mod tests {
     use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock};
     use crate::tools::{PermissionScopes, TODOWRITE_TOOL_NAME, ToolRegistry};
     use crate::types::{QuestionEvent, SubagentInfo};
-    use crate::workflow::store::WorkflowStore;
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
         McpServerStatus, PermissionsConfig, PromptAdmission, QueueChangeRefusal, QueueDelivery,
@@ -4669,7 +4404,7 @@ mod tests {
             });
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(true).await;
+            let handle = session.spawn().await;
             let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
 
             hand_over(
@@ -5156,7 +4891,7 @@ mod tests {
             reopened.subagent_history.selected_version(TASK).as_deref(),
             Some(version.as_str())
         );
-        let provider = WorkflowSession::new(false);
+        let provider = TestSession::new(false);
         let mode = AgentMode::Build;
         let mut ctx = stub_ctx_with(&mode, None, Some(NEXT));
         ctx.subagent_history = reopened.subagent_history.clone();
@@ -5174,7 +4909,6 @@ mod tests {
                 profile: None,
                 model: Default::default(),
                 output_schema: None,
-                provenance: None,
             },
             false,
         ));
@@ -5253,10 +4987,6 @@ mod tests {
 
     const TASK_INJECTION_MISSING: &str = "turn ended without task injection";
 
-    const AGENT_NEVER_STARTED: &str = "the workflow agent never reached the provider";
-
-    const UPDATED_MODEL_ID: &str = "updated-chat-model";
-
     const TITLE_STILL_ASKED: &str =
         "the session must stop while its title request is still unanswered";
 
@@ -5305,8 +5035,8 @@ mod tests {
     #[test]
     fn interactive_events_broadcast_to_a_second_native_subscriber() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, false).await;
             let observer = handle.events.subscribe();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, async {
@@ -5332,8 +5062,8 @@ mod tests {
     #[test]
     fn interactive_session_publishes_its_context_at_init_and_after_a_turn() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let latest = || {
                 handle
                     .context_store()
@@ -5358,8 +5088,8 @@ mod tests {
     #[test]
     fn interactive_session_previews_its_own_tools() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let preview = handle.tools_preview();
             assert!(Arc::ptr_eq(&preview.registry, &session.registry));
             assert_eq!(
@@ -5375,8 +5105,8 @@ mod tests {
     #[test]
     fn a_users_guidance_a_task_never_read_comes_back_with_its_result() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             within(
@@ -5417,7 +5147,7 @@ mod tests {
                 guidance_end: GuidanceEnd::Withdraw,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             within(
@@ -5496,10 +5226,10 @@ mod tests {
         interrupt: bool,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (unanswered, scripted) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(scripted);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -5544,8 +5274,8 @@ mod tests {
         admission: PromptAdmission,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let (queue, _receiver) = steering_queue();
             announce_live_subagent(&handle, &queue);
             let receipt = request_guide(&handle, CHILD_TASK, interrupt)
@@ -5582,7 +5312,6 @@ mod tests {
                 }),
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
     }
@@ -5605,7 +5334,6 @@ mod tests {
                 subagent: None,
                 run_id: 0,
                 task: None,
-                workflow: None,
             })
             .unwrap();
     }
@@ -5617,8 +5345,8 @@ mod tests {
     #[test_case(false; "its_queue_is_no_longer_read")]
     fn a_guide_after_a_live_subagent_closes_takes_the_stored_path(history: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let (queue, receiver) = steering_queue();
             announce_live_subagent(&handle, &queue);
             if history {
@@ -5651,8 +5379,8 @@ mod tests {
     #[test]
     fn a_live_subagent_is_reached_through_the_registry_after_a_continuation() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let (ended, ended_receiver) = steering_queue();
             announce_live_subagent(&handle, &ended);
             drop(ended_receiver);
@@ -5680,9 +5408,9 @@ mod tests {
     #[test]
     fn a_users_message_continues_a_failed_background_task_for_its_subscribers() {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.tab.task_host = true;
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
 
@@ -5719,9 +5447,9 @@ mod tests {
     #[test]
     fn a_users_message_continues_a_task_a_stop_cancelled_and_reopens_admission() {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.tab.task_host = true;
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CANCELLED_TASK_ID).await;
             tasks.stop().await.unwrap();
@@ -5751,8 +5479,8 @@ mod tests {
         const CHILD: &str = "reminder-child";
         const RESPONSE_GROUPS: u32 = 16;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_child, _, task_id) = background_child(tasks, CHILD).await;
             for index in 0..=RESPONSE_GROUPS {
@@ -5800,8 +5528,8 @@ mod tests {
         const SIBLING: &str = "detached-sibling";
         const REPORT_CALL: &str = "report-call";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -5888,8 +5616,8 @@ mod tests {
     fn a_failed_background_task_wakes_its_idle_parent() {
         const CHILD: &str = "failing-child";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -5923,8 +5651,8 @@ mod tests {
     fn a_background_task_wakes_a_session_nobody_prompted() {
         const CHILD: &str = "unprompted-child";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let task_id =
                 admit_background_child(tasks, CHILD, AgentMode::Build, Arc::new(FailingChild))
@@ -5966,10 +5694,10 @@ mod tests {
     fn a_turn_whose_client_stream_drops_is_ledgered_once_and_saved() {
         const INPUT_TOKENS: u64 = 120;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, scripted) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(scripted);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             drop(handle.event_rx);
@@ -6015,8 +5743,8 @@ mod tests {
     #[test_case(true; "sdk_opt_in")]
     fn background_capability_requires_explicit_session_opt_in(enabled: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, enabled).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, enabled).await;
             assert_eq!(handle.background.is_some(), enabled);
             shutdown_interactive(handle).await;
         });
@@ -6025,13 +5753,13 @@ mod tests {
     #[test]
     fn a_session_stops_without_waiting_for_its_title() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 titles: true,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (hold, held) = flume::bounded(0);
             *session.provider.title_hold.lock().unwrap() = Some(hold);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             within(TITLE_NEVER_ASKED, held.recv_async()).await.unwrap();
@@ -6045,11 +5773,11 @@ mod tests {
     #[test]
     fn a_title_answered_before_the_session_stops_is_stored() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 titles: true,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let titled = within(TITLE_NEVER_ARRIVED, async {
                 loop {
@@ -6076,10 +5804,10 @@ mod tests {
         const CHILD: &str = "busy-child";
         const REPORT_CALL: &str = "busy-report";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let tasks = handle.background.as_ref().unwrap();
@@ -6159,8 +5887,8 @@ mod tests {
     fn stopping_background_work_suppresses_late_wakes_and_next_user_turn_is_not_cancelled() {
         const CHILD: &str = "stopped-child";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let tasks = handle.background.as_ref().unwrap();
@@ -6193,8 +5921,8 @@ mod tests {
     #[test_case(|handle| handle.run_command(AgentCommand::CancelAll).unwrap() ; "cancelling_every_run")]
     fn a_prompt_sent_right_after_an_idle_stop_runs(stop: fn(&InteractiveHandle)) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             let _child = background_child(tasks, STOPPED_CHILD).await;
             let (held, release) = handle.pick_hold.arm_claim();
@@ -6219,8 +5947,8 @@ mod tests {
     #[test]
     fn a_stop_sent_after_a_prompt_was_queued_cancels_its_run() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let (held, release) = handle.pick_hold.arm_claim();
             handle.queue.sender().wake_dispatch();
             within(STOP_NEVER_HELD, held.recv_async()).await.unwrap();
@@ -6238,7 +5966,7 @@ mod tests {
             let session = tab_session(TabRuntime::default());
             let (_responses, answers) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(answers);
-            let handle = session.spawn(true).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.stop_work().unwrap();
@@ -6260,10 +5988,10 @@ mod tests {
     #[test]
     fn a_steer_waiting_when_a_profile_switch_ends_the_run_runs_next() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, answers) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(answers);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.steer(prompt(SECOND_PROMPT)).unwrap();
@@ -6294,7 +6022,7 @@ mod tests {
     #[test_case(RestoreKind::Revert; "revert")]
     fn a_restore_moves_the_queue_past_the_run_before_it(kind: RestoreKind) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, message) = spawn_after_a_prompt(&session).await;
             let item = stored_prompt_item(&session.state_dir, message);
             let ran = handle.queue.generations().current();
@@ -6346,8 +6074,8 @@ mod tests {
     #[test]
     fn a_mailbox_wake_starts_one_run_and_is_never_delivered_twice() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -6377,10 +6105,10 @@ mod tests {
     #[test]
     fn a_wake_that_arrives_with_a_queued_prompt_rides_with_the_prompt() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -6412,10 +6140,10 @@ mod tests {
         const CHILD: &str = "queued-behind-child";
         const REPORTED: &str = "the flaky test is fixed";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
@@ -6462,7 +6190,7 @@ mod tests {
     #[test]
     fn a_suppressed_session_holds_wakes_until_a_prompt_clears_it() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let mut stored = SessionStore::open_in(
                 session.state_dir.clone(),
                 session_id(),
@@ -6475,7 +6203,7 @@ mod tests {
             held.save(&mut stored.session.meta);
             stored.save().unwrap();
             drop(stored);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6502,8 +6230,8 @@ mod tests {
     #[test]
     fn a_stop_suppresses_wakes_and_saves_the_suppression() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.stop_work().unwrap();
@@ -6534,9 +6262,9 @@ mod tests {
     #[test_case(true ; "mid_run")]
     fn the_stop_that_closes_a_session_leaves_its_wakes_free(mid_run: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let _responses = mid_run.then(|| hold_requests(&session));
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             if mid_run {
                 session.started.recv_async().await.unwrap();
@@ -6562,8 +6290,8 @@ mod tests {
     #[test]
     fn a_stop_and_the_prompt_after_it_publish_the_wakes_the_session_holds() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             for _ in 0..2 {
                 loop_rested(&handle).await;
                 handle.stop_work().unwrap();
@@ -6613,7 +6341,7 @@ mod tests {
     #[test]
     fn a_failed_run_and_the_prompt_after_it_publish_the_wakes_the_session_holds() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             session
                 .provider
                 .errors
@@ -6622,7 +6350,7 @@ mod tests {
                 .push(AgentError::Config {
                     message: PROVIDER_FAILED.into(),
                 });
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let failed = within(WAKES_UNPUBLISHED, next_wakes(&handle.event_rx)).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -6651,7 +6379,7 @@ mod tests {
             let session = tab_session(TabRuntime::default());
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(true).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             SessionWriter::shared(&session.state_dir)
@@ -6694,7 +6422,7 @@ mod tests {
     }
 
     /// A session reopened on a turn a stop cut off, as the store keeps it.
-    fn store_interrupted(session: &WorkflowSession) {
+    fn store_interrupted(session: &TestSession) {
         let mut stored = SessionStore::open_in(
             session.state_dir.clone(),
             session_id(),
@@ -6713,12 +6441,12 @@ mod tests {
     #[test]
     fn an_interrupted_turn_resumes_on_load_once() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             wait_for_turn(&handle.event_rx).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6745,13 +6473,13 @@ mod tests {
     #[test]
     fn an_interrupted_turn_a_tab_asks_the_session_to_resume_runs_once() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
                 resume_interrupted: ResumeInterrupted::Ask,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.restored.resume().unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.restored.resume().unwrap();
@@ -6779,13 +6507,13 @@ mod tests {
         resume_interrupted: ResumeInterrupted,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
                 resume_interrupted,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let (open_before, _) = handle.interrupted.read(false);
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6806,13 +6534,13 @@ mod tests {
     #[test]
     fn a_prompt_before_any_resume_ends_the_resume_tabs_offer() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
                 resume_interrupted: ResumeInterrupted::Ask,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let offer = handle.restored.resume_offer();
@@ -6882,12 +6610,12 @@ mod tests {
     #[test]
     fn a_resume_without_a_tab_task_host_restarts_in_the_sessions_mode_and_plan() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 resume_interrupted: ResumeInterrupted::Ask,
                 seed_store: Some(cut_off_task),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let planning = AgentMode::Plan(session.project.join(PLAN_FILE));
             handle
                 .shares()
@@ -7042,9 +6770,9 @@ mod tests {
     /// A session reopened on a cut-off task and resumed while every admission is held, so its
     /// restart waits for its admission until the guard drops.
     async fn resumed_with_admissions_held(
-        session: &WorkflowSession,
+        session: &TestSession,
     ) -> (InteractiveHandle, BackgroundTasks, MutexGuardArc<()>) {
-        let handle = session.spawn_session(false, None, true).await;
+        let handle = session.spawn_session(None, true).await;
         let background = handle.background.clone().expect(RESTART_UNHELD);
         within(RESTART_UNHELD, loop_rested(&handle)).await;
         let admissions = background.hold_admissions().await;
@@ -7053,11 +6781,11 @@ mod tests {
         (handle, background, admissions)
     }
 
-    fn resumable_cut_off_task() -> WorkflowSession {
-        WorkflowSession {
+    fn resumable_cut_off_task() -> TestSession {
+        TestSession {
             resume_interrupted: ResumeInterrupted::Ask,
             seed_store: Some(cut_off_task),
-            ..WorkflowSession::new(false)
+            ..TestSession::new(false)
         }
     }
 
@@ -7070,7 +6798,7 @@ mod tests {
     #[test_case(true, true; "as_a_front_end_selecting_it_at_its_start")]
     fn a_reopened_pending_plan_is_adopted(recovered: bool, selects_own_mode: bool) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(match recovered {
                     true => plan_pending_with_a_cut_off_task,
                     false => plan_pending,
@@ -7079,11 +6807,11 @@ mod tests {
                     selects_own_mode,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             if selects_own_mode {
                 handle
@@ -7144,15 +6872,15 @@ mod tests {
         planning: bool,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(seed),
                 tab: TabRuntime {
                     selects_own_mode,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             within(NOTHING_TO_RESTORE, loop_rested(&handle)).await;
             let seeded = (
                 handle.mode_route.mode.load_full(),
@@ -7188,19 +6916,19 @@ mod tests {
     ) {
         smol::block_on(async {
             let controller = ControllerId::generate();
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(seed),
                 tab: TabRuntime {
                     controller: Some(controller),
                     selects_own_mode: true,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session
-                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .spawn_with(None, false, None, Some(autopilot_params()))
                 .await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             let named = (mode == StoredMode::Plan)
@@ -7250,14 +6978,14 @@ mod tests {
     #[test]
     fn a_fresh_start_selecting_the_mode_in_force_saves_nothing() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 tab: TabRuntime {
                     selects_own_mode: true,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             within(SELECTION_SAVED, loop_rested(&handle)).await;
             let paused = handle.writer.upgrade().unwrap().pause();
             within(
@@ -7300,16 +7028,16 @@ mod tests {
         selects: bool,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
                 seed_store: Some(seed),
                 tab: TabRuntime {
                     selects_own_mode: true,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             within(UNSELECTED_RUN, loop_rested(&handle)).await;
             let unselected = session.provider.requests.lock().unwrap().len();
             let selected = within(
@@ -7346,13 +7074,13 @@ mod tests {
     #[test_case(false; "while_wakes_are_held")]
     fn a_mailed_report_holds_a_move_into_plan_until_a_run_takes_it(wakes_deliver: bool) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: (!wakes_deliver).then_some(wakes_suppressed as fn(&mut SessionStore)),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             let selecting =
                 handle.select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None);
@@ -7471,7 +7199,7 @@ mod tests {
         smol::block_on(async {
             let (parks, parked) = flume::unbounded();
             install(Arc::new(ParkedRunner(parks)));
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![
                     Message::user(PROMPT.into()),
                     Message {
@@ -7485,9 +7213,9 @@ mod tests {
                     },
                 ],
                 seed_store: Some(seed),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let background = handle.background.clone().expect(CODE_RUN_UNENDED);
             within(CODE_RUN_UNENDED, parked.recv_async()).await.unwrap();
             within(CODE_RUN_UNENDED, loop_rested(&handle)).await;
@@ -7525,14 +7253,14 @@ mod tests {
     fn a_held_selection_is_saved_before_it_answers(run_current: bool) {
         smol::block_on(async {
             let session = match run_current {
-                true => WorkflowSession::new(false),
+                true => TestSession::new(false),
                 false => resumable_cut_off_task(),
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
             let (handle, admissions) = match run_current {
                 true => {
-                    let handle = session.spawn_session(false, None, true).await;
+                    let handle = session.spawn_session(None, true).await;
                     handle.queue.prompt(prompt(PROMPT)).unwrap();
                     within(HELD_SELECTION_UNSAVED, session.started.recv_async())
                         .await
@@ -7672,7 +7400,7 @@ mod tests {
     }
 
     /// Each main request: whether it ran in plan, and which of `texts` it carried.
-    fn requests_carrying(session: &WorkflowSession, texts: &[&str]) -> Vec<(bool, Vec<bool>)> {
+    fn requests_carrying(session: &TestSession, texts: &[&str]) -> Vec<(bool, Vec<bool>)> {
         session
             .provider
             .requests
@@ -7691,7 +7419,7 @@ mod tests {
             .collect()
     }
 
-    async fn until_requested(session: &WorkflowSession, text: &str) {
+    async fn until_requested(session: &TestSession, text: &str) {
         while !session
             .provider
             .requests
@@ -7706,9 +7434,9 @@ mod tests {
 
     /// A session with a background task running and a move into plan pending on it.
     async fn plan_pending_on_a_task(
-        session: &WorkflowSession,
+        session: &TestSession,
     ) -> (InteractiveHandle, flume::Sender<StreamResponse>) {
-        let handle = session.spawn_session(false, None, true).await;
+        let handle = session.spawn_session(None, true).await;
         let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
         let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
         let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
@@ -7721,7 +7449,7 @@ mod tests {
     #[test]
     fn a_waiting_plan_prompt_lets_reports_run_first() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, child) = plan_pending_on_a_task(&session).await;
             handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
             within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
@@ -7758,7 +7486,7 @@ mod tests {
     #[test]
     fn a_build_prompt_behind_a_waiting_plan_prompt_neither_starts_nor_blocks_reports() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, child) = plan_pending_on_a_task(&session).await;
             handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
             handle
@@ -7807,14 +7535,14 @@ mod tests {
     #[test]
     fn an_sdk_plan_prompt_waits_for_background_work() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 tab: TabRuntime {
                     selects_own_mode: true,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
             let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
@@ -7848,7 +7576,7 @@ mod tests {
     #[test]
     fn two_waiting_plan_prompts_batch_once_open() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, child) = plan_pending_on_a_task(&session).await;
             handle
                 .queue
@@ -7892,7 +7620,7 @@ mod tests {
         edited: bool,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, child) = plan_pending_on_a_task(&session).await;
             let kept = handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
             handle
@@ -7946,7 +7674,7 @@ mod tests {
     #[test]
     fn a_held_plan_prompt_is_not_sent_on_after_a_switch_back() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, child) = plan_pending_on_a_task(&session).await;
             let kept = handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
             handle
@@ -7994,62 +7722,6 @@ mod tests {
         });
     }
 
-    const HELD_WORKFLOW_REPORT_GATED: &str = "with wakes held, a finished workflow's report \
-        must not hold a prompt in plan, which runs in plan and carries the report";
-
-    /// No wake delivers the report while wakes are held, so the prompt in plan takes it.
-    #[test]
-    fn a_plan_prompt_carries_a_workflow_report_held_wakes_never_deliver() {
-        smol::block_on(async {
-            let session = WorkflowSession {
-                seed_store: Some(wakes_suppressed),
-                ..WorkflowSession::new(false)
-            };
-            let handle = session.spawn_session(true, None, true).await;
-            let workflow = handle.workflow().expect(NO_RUNTIME);
-            let run = trust_and_start(&workflow).await;
-            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
-            let undelivered = workflow.pending_completions();
-            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
-            handle.set_mode(plan, PermissionMode::Ask).await.unwrap();
-            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
-
-            within(
-                HELD_WORKFLOW_REPORT_GATED,
-                until_requested(&session, PLANNING_PROMPT),
-            )
-            .await;
-            within(HELD_WORKFLOW_REPORT_GATED, loop_rested(&handle)).await;
-            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
-            let prompted: Vec<_> = session
-                .provider
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|request| mentions(request, PLANNING_PROMPT) > 0)
-                .map(|request| {
-                    (
-                        runs_in_plan(request),
-                        request.iter().any(|message| {
-                            message
-                                .workflow_event
-                                .as_ref()
-                                .is_some_and(|origin| origin.run_id == run.run_id)
-                        }),
-                    )
-                })
-                .collect();
-            shutdown_interactive(handle).await;
-
-            assert_eq!(
-                (undelivered, runs, prompted),
-                (1, vec![false], vec![(true, true)]),
-                "{HELD_WORKFLOW_REPORT_GATED}"
-            );
-        });
-    }
-
     /// A record saved while a move into plan waited on a task a shutdown cut off, with a
     /// prompt in plan that was still queued.
     fn plan_pending_with_a_cut_off_task_and_a_plan_prompt(store: &mut SessionStore) {
@@ -8067,13 +7739,13 @@ mod tests {
     #[test]
     fn a_restored_plan_prompt_waits_for_recovered_tasks() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(plan_pending_with_a_cut_off_task_and_a_plan_prompt),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let background = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
             within(PLAN_PROMPT_UNHELD, restarted(&background)).await;
             within(PLAN_PROMPT_UNHELD, session.started.recv_async())
@@ -8130,7 +7802,7 @@ mod tests {
         smol::block_on(async {
             let (parks, parked) = flume::unbounded();
             install(Arc::new(ParkedRunner(parks)));
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![
                     Message::user(PROMPT.into()),
                     Message {
@@ -8144,9 +7816,9 @@ mod tests {
                     },
                 ],
                 seed_store: Some(plan_pending_with_a_code_run),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             within(PLAN_PROMPT_UNHELD, parked.recv_async())
                 .await
                 .unwrap();
@@ -8186,17 +7858,17 @@ mod tests {
     #[test]
     fn a_startup_selection_overrides_the_seed() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(plan_pending_with_a_cut_off_task),
                 tab: TabRuntime {
                     selects_own_mode: true,
                     ..TabRuntime::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let background = handle.background.clone().expect(SEED_NOT_OVERRIDDEN);
             let restarts = within(SEED_NOT_OVERRIDDEN, restarted(&background)).await;
             within(SEED_NOT_OVERRIDDEN, session.started.recv_async())
@@ -8242,11 +7914,11 @@ mod tests {
         refusal: Option<&str>,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(seed),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let background = handle.background.clone().expect(MOVE_OUT_OF_PLAN);
             let restarts = within(MOVE_OUT_OF_PLAN, restarted(&background)).await;
             shutdown_interactive(handle).await;
@@ -8284,15 +7956,15 @@ mod tests {
                 .unwrap();
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
-            let session = WorkflowSession {
+            let session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
                 messaging: MessagingConfig {
                     inbound: caudra_config::InboundPolicy::Accept,
                     ..MessagingConfig::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let sender = host
                 .register(PeerDescriptor {
                     session_id: SessionId::generate(),
@@ -8386,12 +8058,12 @@ mod tests {
     #[test]
     fn a_move_handed_a_links_hold_takes_the_tasks_over_and_lets_go() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.clone().expect(NO_RUNTIME);
-            let held = TransitionHold::hold(Some(&tasks), None).await.unwrap();
+            let held = TransitionHold::hold(Some(&tasks)).await.unwrap();
 
             let moved = transition(
                 &handle,
@@ -8412,22 +8084,16 @@ mod tests {
         });
     }
 
-    /// A remote move a link hands its hold to takes the session's tasks and workflow runtime
-    /// over from that hold, binding the held runtime to where it moves, and lets go once it
-    /// ends (R-6HOLD).
+    /// A remote move a link hands its hold to takes the session's tasks over from that hold,
+    /// and lets go once it ends (R-6HOLD).
     #[test]
     fn a_remote_move_handed_a_links_hold_takes_the_work_over_and_lets_go() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
-            let handle = session
-                .spawn_with(true, Some(workspace), true, None, None)
-                .await;
+            let handle = session.spawn_with(Some(workspace), true, None, None).await;
             let tasks = handle.background.clone().expect(NO_RUNTIME);
-            let workflow = handle.resources.load().workflow.clone().expect(NO_RUNTIME);
-            let held = TransitionHold::hold(Some(&tasks), Some(&workflow))
-                .await
-                .unwrap();
+            let held = TransitionHold::hold(Some(&tasks)).await.unwrap();
             let (previous, change) = handle
                 .remote_directories()
                 .unwrap()
@@ -8447,12 +8113,10 @@ mod tests {
             )
             .await;
             let tasks_let_go = tasks.suspend().is_ok();
-            let workflow_let_go = workflow.suspend().await.is_ok();
             shutdown_interactive(handle).await;
 
             assert!(moved.is_ok(), "{HELD_MOVE_REFUSED}: {moved:?}");
             assert!(tasks_let_go, "{HELD_MOVE_KEPT}");
-            assert!(workflow_let_go, "{HELD_MOVE_KEPT}");
         });
     }
 
@@ -8461,13 +8125,13 @@ mod tests {
     fn a_local_cd_moves_the_sessions_peer_entry() {
         smol::block_on(async {
             let (_directory, host, cwd) = messaging_host();
-            let session = WorkflowSession {
+            let session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let sender = sender(&host, cwd);
 
             transition(
@@ -8498,13 +8162,13 @@ mod tests {
     fn a_local_cd_registers_the_sessions_peer_again_where_it_moved() {
         smol::block_on(async {
             let (_directory, host, cwd) = messaging_host();
-            let session = WorkflowSession {
+            let session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let sender = sender(&host, cwd);
             let before = session_target(&sender, &handle).await;
 
@@ -8551,11 +8215,11 @@ mod tests {
     fn a_move_onto_a_remote_workspace_closes_the_sessions_peer_until_it_moves_back() {
         smol::block_on(async {
             let (_directory, host, _cwd) = messaging_host();
-            let session = WorkflowSession {
+            let session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let id = handle.peer().current().unwrap().session_id();
             let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
 
@@ -8591,9 +8255,9 @@ mod tests {
     fn a_session_that_cannot_message_registers_no_peer(unmessaged: Unmessaged) {
         smol::block_on(async {
             let (_directory, host, _cwd) = messaging_host();
-            let mut session = WorkflowSession {
+            let mut session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             match unmessaged {
                 Unmessaged::Off => {
@@ -8601,7 +8265,7 @@ mod tests {
                 }
                 Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
             }
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let registered = handle.peer().current().is_some();
             shutdown_interactive(handle).await;
 
@@ -8614,16 +8278,16 @@ mod tests {
     fn a_local_cd_starts_the_mcp_servers_of_the_new_directory() {
         smol::block_on(async {
             let (started_tx, started) = flume::unbounded();
-            let session = WorkflowSession {
+            let session = TestSession {
                 mcp_start: Some(Arc::new(move |cwd: PathBuf| {
                     started_tx.send(cwd.clone()).unwrap();
                     Box::pin(async move { start_with_config(server_config(&cwd)) })
                 })),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             transition(
                 &handle,
@@ -8656,10 +8320,10 @@ mod tests {
     #[test]
     fn a_local_cd_publishes_where_the_session_moved_at_its_boundary() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let watcher = handle.events.subscribe();
 
             transition(
@@ -8691,10 +8355,10 @@ mod tests {
     fn a_deferred_goal_checks_in_once_its_work_settles() {
         const CHILD: &str = "goal-child";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.goal.set(GOAL).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -8743,10 +8407,10 @@ mod tests {
     #[test]
     fn a_prompt_sent_during_a_goal_run_starts_first_and_its_run_evaluates_the_goal() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.goal.set(GOAL).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
@@ -8817,10 +8481,10 @@ mod tests {
     #[test]
     fn of_two_goals_set_at_once_the_later_replaces_the_earlier_and_kicks_off_after_its_run() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let controllers = [handle.events.subscribe(), handle.events.subscribe()];
             let barrier = std::sync::Barrier::new(controllers.len());
 
@@ -8895,10 +8559,10 @@ mod tests {
     #[test]
     fn a_goal_set_while_an_automatic_run_is_picked_waits_for_that_run() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let (held, release) = handle.pick_hold.arm();
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             held.recv_async().await.unwrap();
@@ -8938,8 +8602,8 @@ mod tests {
     #[test]
     fn a_run_the_session_picks_shows_as_processing_from_its_pick() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let (held, release) = handle.pick_hold.arm();
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             held.recv_async().await.unwrap();
@@ -8955,10 +8619,10 @@ mod tests {
     #[test]
     fn prompts_queued_during_a_run_start_after_it_in_order() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -8980,10 +8644,10 @@ mod tests {
     #[test]
     fn together_next_turn_hands_the_waiting_prompts_to_one_run() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -9018,10 +8682,10 @@ mod tests {
     #[test]
     fn an_interrupt_replaces_the_running_turn_and_keeps_the_queue() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -9066,10 +8730,10 @@ mod tests {
     #[test_case(InterruptStops::Question ; "a_pending_question")]
     fn a_controller_interrupt_stops_the_session_work_the_tui_stops(stops: InterruptStops) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let (trigger, subagent) = CancelToken::new();
@@ -9100,10 +8764,10 @@ mod tests {
     fn a_second_interrupt_replaces_the_first_before_it_runs() {
         const FIRST_INTERRUPT: &str = "the interrupt a second one replaces";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -9160,9 +8824,9 @@ mod tests {
         expected: QueueChangeRefusal,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let _responses = hold_requests(&session);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let route = |mode: AgentMode| handle.mode_route.mode.store(Some(Arc::new(mode)));
@@ -9208,10 +8872,10 @@ mod tests {
     #[test_case(Run::Going, &[PROMPT, SECOND_PROMPT] ; "of_the_running_run")]
     fn a_taken_over_prompt_runs_exactly_once(taken_over: Run, expected: &[&str]) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             if !matches!(taken_over, Run::Idle) {
                 handle.queue.prompt(prompt(PROMPT)).unwrap();
                 session.started.recv_async().await.unwrap();
@@ -9255,8 +8919,8 @@ mod tests {
     fn an_interrupt_while_idle_stops_background_work() {
         const CHILD: &str = "idle-interrupt-child";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, true).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child = background_child(tasks, CHILD).await;
 
@@ -9273,10 +8937,10 @@ mod tests {
     #[test]
     fn a_steer_reaches_the_running_turn_only_in_its_mode() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.steer(prompt(SECOND_PROMPT)).unwrap();
@@ -9313,8 +8977,8 @@ mod tests {
     fn a_compaction_queued_between_two_prompts_runs_between_them() {
         const COMPACTED: &str = "/compact";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let compaction = MessageId::generate();
@@ -9348,13 +9012,13 @@ mod tests {
     #[test_case(false ; "after_it_ended")]
     fn a_tab_refuses_a_cancel_naming_a_run_it_has_not_shown(running: bool) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 handed: true,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let first = handle.cancels.current().unwrap();
@@ -9438,11 +9102,11 @@ mod tests {
         switch: fn() -> Transition,
     ) -> bool {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 handed,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let (sender, _events) = flume::unbounded();
             let question = if asking {
                 let events = EventSender::new(sender, CONTROL_RUN_ID);
@@ -9466,8 +9130,8 @@ mod tests {
     #[test]
     fn queued_prompts_survive_a_save_and_come_back_held() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -9489,7 +9153,7 @@ mod tests {
             );
             assert!(saved.queued_messages_together);
 
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let listing = handle.queue.listing();
             shutdown_interactive(handle).await;
 
@@ -9523,13 +9187,13 @@ mod tests {
     #[test]
     fn a_saved_queue_comes_back_while_the_runtime_writes_the_record() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             shutdown_interactive(handle).await;
 
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let listing = handle.queue.listing();
             shutdown_interactive(handle).await;
 
@@ -9551,7 +9215,7 @@ mod tests {
         const SESSION_TOOL: &str = "session_scoped";
         const SESSION_CALL: &str = "session-call";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let other = Arc::new(ToolRegistry::default());
             let holder = if own { &session.registry } else { &other };
             holder
@@ -9560,7 +9224,7 @@ mod tests {
                     NamedMock::source(),
                 )
                 .unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             assert_eq!(
                 handle.tool_names.iter().any(|name| name == SESSION_TOOL),
                 own
@@ -9649,10 +9313,10 @@ mod tests {
         const PREFIX_KEPT: &str = "a turn that keeps the prefix keeps its system prompt";
         const REBUILT: &str = "a rebuild takes the slots collected for it";
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             let slots = Arc::new(CountingSlots::default());
             session.slots = Arc::clone(&slots) as Arc<dyn PromptSlotSource>;
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let mut turns = Vec::new();
             for mode in [AgentMode::Build, AgentMode::Build, AgentMode::ReadOnly] {
                 let mut input = prompt(PROMPT);
@@ -9679,18 +9343,18 @@ mod tests {
         });
     }
 
-    /// Runs every snippet as one `workflow.list()`, asking again when the first call raises with
-    /// the module's reference, and hands the test what the call answered.
+    /// Runs every snippet as one `automation.list()`, asking again when the first call raises
+    /// with the module's reference, and hands the test what the call answered.
     #[cfg(unix)]
-    struct WorkflowListRunner(flume::Sender<Result<Value, String>>);
+    struct AutomationListRunner(flume::Sender<Result<Value, String>>);
 
     #[cfg(unix)]
-    impl WorkflowListRunner {
+    impl AutomationListRunner {
         const ACTION: &str = "list";
 
         async fn list(run: &ScriptRun) -> ScriptReply {
             let call = run.host.call(ScriptCall {
-                namespace: Some(WORKFLOW_MODULE.to_owned()),
+                namespace: Some(AUTOMATION_MODULE.to_owned()),
                 name: Self::ACTION.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
@@ -9703,7 +9367,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    impl ScriptRunner for WorkflowListRunner {
+    impl ScriptRunner for AutomationListRunner {
         fn run(&self, run: ScriptRun) -> RunFuture {
             let replies = self.0.clone();
             Box::pin(async move {
@@ -9721,20 +9385,21 @@ mod tests {
     #[test]
     fn a_code_hosted_tool_stays_callable_without_a_declaration() {
         const CODE_CALL: &str = "code-call";
-        const SNIPPET: &str = "await workflow.list()";
+        const SNIPPET: &str = "await automation.list()";
         const HOSTED_REFUSED: &str = "the turn's filter refused the hosted tool";
         smol::block_on(async {
             let (replies, listed) = flume::unbounded();
-            install(Arc::new(WorkflowListRunner(replies)));
-            let session = WorkflowSession::new(false);
+            install(Arc::new(AutomationListRunner(replies)));
+            let automated = AutomatedSession::new();
+            let session = &automated.session;
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
-            let handle = session.spawn(true).await;
+            let handle = automated.spawn(AutomationsConfig::default()).await;
             assert!(handle.tool_names.iter().any(|name| name == CODE_TOOL_NAME));
             assert!(
                 !handle
                     .tool_names
                     .iter()
-                    .any(|name| name == WORKFLOW_TOOL_NAME)
+                    .any(|name| name == AUTOMATION_TOOL_NAME)
             );
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
@@ -9772,7 +9437,7 @@ mod tests {
         const SESSION_TOOL: &str = "session_scoped";
         const SESSION_CALL: &str = "session-call";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             session
                 .registry
                 .register(
@@ -9780,7 +9445,7 @@ mod tests {
                     NamedMock::source(),
                 )
                 .unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             if let Some(path) = reload {
                 let settings = SessionSettings {
                     config: AgentConfig {
@@ -9827,7 +9492,7 @@ mod tests {
         const FRAMING_KEPT: &str = "the refreshed prefix must keep the session's own system prompt";
         const NOTICE_MISSING: &str = "the refresh must withdraw notices the custom prompt replaced";
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.system_override = Some(SYSTEM_OVERRIDE.into());
             session.append_system = Some(SYSTEM_APPEND.into());
             session.history = vec![
@@ -9841,7 +9506,7 @@ mod tests {
                     crate::prompt::MEMORY_UPDATED_MARKER
                 )),
             ];
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.queue.compact(None, None).unwrap();
@@ -9873,8 +9538,8 @@ mod tests {
     #[test]
     fn a_compaction_republishes_the_aside_prefix_and_the_context_snapshot() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let aside = handle.aside.as_ref().unwrap().source();
@@ -9987,7 +9652,7 @@ mod tests {
         ended
     }
 
-    fn last_request(session: &WorkflowSession) -> Vec<Message> {
+    fn last_request(session: &TestSession) -> Vec<Message> {
         session
             .provider
             .requests
@@ -10005,8 +9670,8 @@ mod tests {
     fn the_runtime_answers_side_questions_in_retained_threads() {
         const FRESH: &str = "start over: what is the entry point?";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             assert!(
                 handle
                     .capabilities()
@@ -10044,8 +9709,8 @@ mod tests {
     #[test]
     fn controllers_racing_for_a_side_question_take_turns() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let (_unanswered, stopped_responses) = flume::unbounded();
@@ -10126,7 +9791,7 @@ mod tests {
     #[test_case(true; "catch_up")]
     fn the_front_end_asking_stops_a_controllers_side_question(catch_up: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let _unanswered = hold_requests(&session);
             let controller = Controller {
@@ -10171,7 +9836,7 @@ mod tests {
     fn a_controllers_completion_carries_its_answer_and_the_thread_keeps_it(answers: bool) {
         const ASIDE_FAILURE: &str = "the side question's provider failed";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             if !answers {
                 session
@@ -10220,7 +9885,7 @@ mod tests {
     #[test]
     fn a_side_run_stops_once_and_only_by_its_own_id() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let asides = handle.aside.clone().unwrap();
             let _held = hold_requests(&session);
@@ -10274,14 +9939,14 @@ mod tests {
         const PRICE: f64 = 3.0;
         const ASIDE_TOKENS: u64 = 2_000;
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.pricing = ModelPricing {
                 input: PRICE,
                 output: PRICE,
                 ..ModelPricing::default()
             };
             let handle = session
-                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .spawn_with(None, false, None, Some(autopilot_params()))
                 .await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -10336,8 +10001,8 @@ mod tests {
         const TASK: &str = "survey-task";
         const TASK_PROMPT: &str = "survey the parser";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             {
@@ -10475,8 +10140,8 @@ mod tests {
             .expect(ASIDE_EVENT_MISSING)
     }
 
-    async fn spawn_after_a_turn(session: &WorkflowSession) -> InteractiveHandle {
-        let handle = session.spawn(false).await;
+    async fn spawn_after_a_turn(session: &TestSession) -> InteractiveHandle {
+        let handle = session.spawn().await;
         handle.queue.prompt(prompt(PROMPT)).unwrap();
         within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
         handle
@@ -10487,7 +10152,7 @@ mod tests {
     #[test]
     fn a_side_question_asks_apart_from_its_header_with_its_attachments() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let ask = AsideAsk {
                 header: ASIDE_HEADER.into(),
@@ -10529,7 +10194,7 @@ mod tests {
     fn a_clarification_asks_in_a_thread_of_its_own(remote: bool) {
         const CLARIFY: &str = "what does the second option change?";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let controller = remote.then(|| Controller {
                 id: ControllerId::generate(),
@@ -10567,7 +10232,7 @@ mod tests {
         const UNREADABLE_TASK: &str = "unreadable-task";
         const SILENT_TASK: &str = "silent-task";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let mut duplicated = expand_message(&Message::user(PROMPT.into()), None);
             duplicated.extend(duplicated.first().cloned());
@@ -10619,7 +10284,7 @@ mod tests {
     #[test]
     fn a_side_run_says_where_its_thread_forks() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let ask = |question: &str| {
                 ask_aside(&handle, None, AsidePrompt::Question(question.into()), None)
@@ -10657,7 +10322,7 @@ mod tests {
     #[test]
     fn only_the_live_side_run_draws_its_steps_and_its_spend_is_billed_once() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let asides = handle.aside.clone().unwrap();
             let _held = hold_requests(&session);
@@ -10744,7 +10409,7 @@ mod tests {
     #[test]
     fn stopping_a_side_run_withdraws_its_approvals_at_once() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let asides = handle.aside.clone().unwrap();
             let _held = hold_requests(&session);
@@ -10806,7 +10471,7 @@ mod tests {
     #[test]
     fn forgetting_a_side_thread_stops_it_and_starts_afresh() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
 
             let first =
@@ -10854,13 +10519,13 @@ mod tests {
     #[test_case(false => false ; "a_session_without_a_tab")]
     fn a_tab_fork_keeps_its_item_ids(handed: bool) -> bool {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 handed,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             responses.send(text_answer()).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -10880,13 +10545,13 @@ mod tests {
     fn a_runtime_fork_keeps_the_mode_and_profile_and_copies_the_plan() {
         const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             std::fs::set_permissions(
                 session.state_dir.persistent_path(),
                 Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
             )
             .unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let ModeSelected { mode: planned, .. } =
                 command(&handle, |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
@@ -10928,10 +10593,10 @@ mod tests {
     #[test]
     fn a_fork_during_a_run_leaves_it_behind_and_drafts_its_prompt() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             responses.send(text_answer()).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -10968,8 +10633,8 @@ mod tests {
     #[test]
     fn a_fork_while_a_cancel_drains_is_refused() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let run = handle.cancels.arm(handle.cancels.min_run_id());
             handle.cancels.cancel(CancelTarget::Current);
 
@@ -10992,7 +10657,7 @@ mod tests {
     fn a_fork_over_a_failed_save_of_its_session_fails() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle
                 .writer
                 .upgrade()
@@ -11013,10 +10678,10 @@ mod tests {
     #[test]
     fn a_restore_during_a_run_is_refused_as_busy() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let message = MessageId::generate();
             handle
                 .queue
@@ -11173,8 +10838,8 @@ mod tests {
     }
 
     /// A session after a turn on the prompt it hands back the ID of.
-    async fn spawn_after_a_prompt(session: &WorkflowSession) -> (InteractiveHandle, MessageId) {
-        let handle = session.spawn(false).await;
+    async fn spawn_after_a_prompt(session: &TestSession) -> (InteractiveHandle, MessageId) {
+        let handle = session.spawn().await;
         let message = MessageId::generate();
         handle
             .queue
@@ -11192,7 +10857,7 @@ mod tests {
     #[test_case(RestoreKind::Unrevert; "unrevert")]
     fn a_restore_while_a_workspace_sibling_works_is_refused_as_busy(kind: RestoreKind) {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.tab.restore_guard = Some(Arc::new(SiblingWorks));
             let (handle, message) = spawn_after_a_prompt(&session).await;
             let item = stored_prompt_item(&session.state_dir, message);
@@ -11220,7 +10885,7 @@ mod tests {
         pending_before: bool,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (handle, message) = spawn_after_a_prompt(&session).await;
             let item = stored_prompt_item(&session.state_dir, message);
             if pending_before {
@@ -11250,7 +10915,7 @@ mod tests {
     #[test_case(RestoreKind::Revert; "revert")]
     fn a_restore_holds_its_workspace_siblings_until_it_is_stored(kind: RestoreKind) {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             let stored_at_release = Arc::default();
             session.tab.restore_guard = Some(Arc::new(SiblingsQuiet {
                 state_dir: session.state_dir.clone(),
@@ -11284,13 +10949,13 @@ mod tests {
         const PLAN_KEPT: &str = "a return to plan mode revises the same plan";
         const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             std::fs::set_permissions(
                 session.state_dir.persistent_path(),
                 Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
             )
             .unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let select = |mode| {
                 let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
@@ -11364,13 +11029,13 @@ mod tests {
         const PLAN_KEPT: &str = "a return to plan mode before any run revises the same plan";
         const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             std::fs::set_permissions(
                 session.state_dir.persistent_path(),
                 Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
             )
             .unwrap();
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let select = |mode| {
                 let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
@@ -11409,7 +11074,7 @@ mod tests {
                 mode_adoption: policy,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle
                 .shares()
                 .execution_mode
@@ -11603,7 +11268,7 @@ mod tests {
             });
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle
                 .shares()
                 .execution_mode
@@ -11630,9 +11295,9 @@ mod tests {
     fn selected_thinking_reaches_the_next_prompt() {
         const SELECTED: &str = "high";
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             let thinking = command(&handle, |reply| SessionCommand::SetThinking {
                 thinking: SELECTED.into(),
@@ -11663,9 +11328,9 @@ mod tests {
         const SELECTED: &str = "high";
         const SELECTION_UNAPPLIED: &str = "a woken run thinks as the session last selected";
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
@@ -11704,8 +11369,8 @@ mod tests {
     #[test]
     fn a_picked_model_joins_the_recent_models() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
 
             command(&handle, |reply| SessionCommand::SetModel {
                 spec: PICKED_SPEC.into(),
@@ -11737,7 +11402,7 @@ mod tests {
     #[test]
     fn a_picked_model_is_remembered_against_the_selected_mode() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             std::fs::set_permissions(
                 session.state_dir.persistent_path(),
                 Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
@@ -11746,7 +11411,7 @@ mod tests {
             caudra_storage::model::persist_model(&session.state_dir, StoredMode::Build, MODEL_SPEC);
             let (respond, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             command(&handle, |reply| SessionCommand::SetMode {
@@ -11782,10 +11447,10 @@ mod tests {
     #[test]
     fn a_mode_switch_moves_to_the_model_that_mode_remembers() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             plan_ready(&session);
             caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let events = handle.events.subscribe();
 
             let selected = select_plan(&handle).await;
@@ -11803,10 +11468,10 @@ mod tests {
     #[test]
     fn a_bound_plan_job_leaves_the_mode_switch_model_alone() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             plan_ready(&session);
             caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let previous = model_registry::binding(ModelPurpose::Plan);
             model_registry::set_binding_and_persist(
                 ModelPurpose::Plan,
@@ -11838,10 +11503,10 @@ mod tests {
     #[test]
     fn a_disallowed_remembered_model_is_not_asked_for() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             plan_ready(&session);
             caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
-            let mut handle = session.spawn(false).await;
+            let mut handle = session.spawn().await;
             handle.choices.models = ModelChoice::new(
                 Arc::new(ModelPolicy::new(&[MODEL_SPEC.into()], &[]).unwrap()),
                 Timeouts::default(),
@@ -11857,10 +11522,10 @@ mod tests {
     #[test]
     fn a_prompted_run_takes_a_picked_model_at_its_next_request() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (respond, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
 
@@ -11888,11 +11553,11 @@ mod tests {
     #[test]
     fn a_level_picked_during_a_prompted_run_reaches_its_next_request() {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
             let (respond, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
 
@@ -11925,9 +11590,9 @@ mod tests {
     #[test]
     fn a_level_picked_while_idle_waits_for_the_next_run() {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             command(&handle, |reply| SessionCommand::SetThinking {
                 thinking: LIVE_LEVEL.into(),
@@ -11948,10 +11613,10 @@ mod tests {
     fn a_compaction_before_any_prompt_leaves_the_selected_reasoning_in_force() {
         const SELECTED: &str = "high";
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
             session.history = vec![Message::user(PROMPT.into())];
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             let thinking = command(&handle, |reply| SessionCommand::SetThinking {
                 thinking: SELECTED.into(),
@@ -11976,8 +11641,8 @@ mod tests {
         const TITLE_COLLAPSED: &str =
             "a title must be named and stored with its whitespace collapsed, as the TUI names it";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let controller = handle.events.subscribe();
             let padded = format!(
                 "{}{}",
@@ -12007,8 +11672,8 @@ mod tests {
         const RECOVERED: &str = "a prompt the runtime let go of";
         const TITLE: &str = "saved again after the client state";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let state = ClientState {
                 draft: Some(DRAFT.into()),
                 draft_images: Vec::new(),
@@ -12082,8 +11747,8 @@ mod tests {
     fn a_selection_the_session_cannot_run_is_refused() {
         const UNKNOWN_SPEC: &str = "nowhere/no-such-model";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
 
             let model = command(&handle, |reply| SessionCommand::SetModel {
                 spec: UNKNOWN_SPEC.into(),
@@ -12113,7 +11778,7 @@ mod tests {
         const PRICE: f64 = 3.0;
         const SUMMARY_TOKENS: u64 = 1_000;
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.pricing = ModelPricing {
                 input: PRICE,
                 output: PRICE,
@@ -12121,7 +11786,7 @@ mod tests {
             };
             session.history = vec![Message::user(PROMPT.into())];
             let handle = session
-                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .spawn_with(None, false, None, Some(autopilot_params()))
                 .await;
             let autopilot = handle.autopilot.clone().unwrap();
             autopilot.engage(false, None);
@@ -12149,16 +11814,14 @@ mod tests {
         });
     }
 
-    #[test_case(false, PermissionLifetime::Once; "acp_once")]
-    #[test_case(false, PermissionLifetime::Conversation; "acp_conversation")]
-    #[test_case(true, PermissionLifetime::Conversation; "headless_conversation")]
+    #[test_case(PermissionLifetime::Once; "once")]
+    #[test_case(PermissionLifetime::Conversation; "conversation")]
     fn interactive_permission_approval_and_revocation_survive_restart(
-        workflows: bool,
         lifetime: PermissionLifetime,
     ) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(workflows).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle
                 .permissions
                 .set_session_mode(Some(PermissionMode::Ask));
@@ -12208,7 +11871,7 @@ mod tests {
                 approved.revision.generation
             );
 
-            let handle = session.spawn(workflows).await;
+            let handle = session.spawn().await;
             assert!(!handle.permissions.is_yolo());
             assert_eq!(
                 handle.permissions.conversation_permission_snapshot(),
@@ -12246,7 +11909,7 @@ mod tests {
                 revoked.revision.generation
             );
 
-            let handle = session.spawn(workflows).await;
+            let handle = session.spawn().await;
             assert_eq!(
                 handle.permissions.conversation_permission_snapshot(),
                 Some(revoked)
@@ -12293,8 +11956,8 @@ mod tests {
     fn a_restore_takes_up_its_history_in_place_and_saves_it() {
         const RESTORED_GENERATION: u64 = 7;
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let first_run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
 
@@ -12327,8 +11990,8 @@ mod tests {
         const PROFILE: &str = "review";
         const PROFILE_BODY: &str = "Review every change twice.";
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let profile =
@@ -12357,34 +12020,12 @@ mod tests {
     }
 
     #[test]
-    fn workflow_model_route_updates_without_another_main_prompt() {
-        smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(true).await;
-            let workflow = handle.workflow().expect(NO_RUNTIME);
-            let route = handle.model_route.as_ref().expect(NO_RUNTIME);
-            let mut model = Model::from_spec(MODEL_SPEC).unwrap();
-            model.id = UPDATED_MODEL_ID.into();
-            route.install(Arc::clone(&session.provider) as Arc<dyn Provider>, model);
-
-            let run = trust_and_start(&workflow).await;
-            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
-            session.started.try_recv().expect(AGENT_NEVER_STARTED);
-
-            assert_eq!(session.provider.models(), vec![UPDATED_MODEL_ID]);
-            let InteractiveHandle { open, task, .. } = handle;
-            drop(open);
-            task.await;
-        });
-    }
-
-    #[test]
     fn interactive_policy_is_installed_before_dispatch_removed_and_failed_closed_on_refresh() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (workspace, service) =
                 crate::remote_project_context::tests::AssetService::permission_fixture();
-            let handle = session.spawn_in(false, Some(workspace)).await;
+            let handle = session.spawn_in(Some(workspace)).await;
             let (events, _) = flume::unbounded();
             let events = EventSender::new(events, 0);
             let check = || async {
@@ -12434,9 +12075,9 @@ mod tests {
     #[test_case(false, true; "active_children_block_remote_transition_and_are_cancelled")]
     fn manual_compaction_refreshes_remote_policy_without_another_prompt(corrupt: bool, busy: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (workspace, service) = AssetService::permission_fixture();
-            let handle = session.spawn_in(false, Some(workspace)).await;
+            let handle = session.spawn_in(Some(workspace)).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let before = {
@@ -12523,193 +12164,6 @@ mod tests {
             }
             drop(_turn);
             shutdown_interactive(handle).await;
-        });
-    }
-
-    #[test_case(false; "acp_does_not_wake")]
-    #[test_case(true; "sdk_wakes_without_task_events")]
-    fn workflow_completion_after_parent_done_respects_background_capability(enabled: bool) {
-        smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(true, None, enabled).await;
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            if enabled {
-                assert!(!handle.run_rx.recv_async().await.unwrap().automatic);
-            }
-            let workflow = &handle.workflow().unwrap();
-            let run = trust_and_start(workflow).await;
-            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
-            if enabled {
-                wait_for_turn(&handle.event_rx).await;
-                let automatic = handle.run_rx.recv_async().await.unwrap();
-                assert!(automatic.automatic);
-                assert!(automatic.task_event_ids.is_empty());
-                assert_eq!(automatic.workflow_events.len(), 1);
-                assert_eq!(automatic.workflow_events[0].run_id, run.run_id);
-            } else {
-                assert_eq!(workflow.pending_completions(), 1);
-                assert_eq!(session.provider.requests.lock().unwrap().len(), 2);
-                handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
-                wait_for_turn(&handle.event_rx).await;
-            }
-            {
-                let _turn = handle.mode_route.turn.lock().await;
-                assert_eq!(workflow.pending_completions(), 0);
-                let requests = session.provider.requests.lock().unwrap();
-                let report = requests
-                    .last()
-                    .unwrap()
-                    .iter()
-                    .find(|message| {
-                        message
-                            .workflow_event
-                            .as_ref()
-                            .is_some_and(|origin| origin.run_id == run.run_id)
-                    })
-                    .unwrap();
-                assert!(report.is_observation());
-                assert!(report.task_event.is_none());
-            }
-            shutdown_interactive(handle).await;
-        });
-    }
-
-    #[test]
-    fn saved_workflow_receipt_prevents_reinjection_after_compaction_and_recovery() {
-        const SUMMARY: &str = "Compacted workflow conversation";
-        smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(true).await;
-            let workflow = &handle.workflow().unwrap();
-            let run = trust_and_start(workflow).await;
-            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
-            let claims = completion_messages(workflow).await.unwrap();
-            assert_eq!(claims.len(), 1);
-            acknowledge_workflow_messages(workflow, &claims)
-                .await
-                .unwrap();
-            assert_eq!(workflow.pending_completions(), 1);
-            shutdown_interactive(handle).await;
-            {
-                let mut store = SessionStore::open_in(
-                    session.state_dir.clone(),
-                    session_id(),
-                    &session.project.to_string_lossy(),
-                    MODEL_SPEC,
-                )
-                .unwrap();
-                let permissions = permission_manager();
-                store
-                    .record_turn(
-                        &History::new(claims.clone()),
-                        MODEL_SPEC.into(),
-                        &permissions,
-                    )
-                    .unwrap();
-                let compacted = History::new(vec![Message::observation(SUMMARY.into())]);
-                store
-                    .record_turn(&compacted, MODEL_SPEC.into(), &permissions)
-                    .unwrap();
-            }
-            let handle = session.spawn(true).await;
-            let workflow = &handle.workflow().unwrap();
-            assert!(
-                workflow
-                    .received_completion(claims[0].workflow_event.clone().unwrap())
-                    .await
-                    .unwrap()
-            );
-            acknowledge_workflow_messages(workflow, &claims)
-                .await
-                .unwrap();
-            assert!(completion_messages(workflow).await.unwrap().is_empty());
-            assert_eq!(workflow.pending_completions(), 0);
-            shutdown_interactive(handle).await;
-        });
-    }
-
-    #[test]
-    fn a_report_undelivered_at_exit_reaches_the_restored_session_once() {
-        smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(true).await;
-            let run = trust_and_start(handle.workflow().as_ref().expect(NO_RUNTIME)).await;
-            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
-            shutdown_interactive(handle).await;
-
-            let handle = session.spawn(true).await;
-            let workflow = handle.workflow().expect(NO_RUNTIME);
-            assert_eq!(workflow.pending_completions(), 1);
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            let reports = session
-                .provider
-                .requests
-                .lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .iter()
-                .filter(|message| {
-                    message
-                        .workflow_event
-                        .as_ref()
-                        .is_some_and(|origin| origin.run_id == run.run_id)
-                })
-                .count();
-            assert_eq!(reports, 1, "{REPORTED_ONCE}");
-            assert_eq!(workflow.pending_completions(), 0);
-            shutdown_interactive(handle).await;
-
-            let handle = session.spawn(true).await;
-            let workflow = handle.workflow().expect(NO_RUNTIME);
-            assert_eq!(workflow.pending_completions(), 0, "{REPORTED_ONCE}");
-            shutdown_interactive(handle).await;
-        });
-    }
-
-    #[test]
-    fn client_eof_interrupts_an_active_run_before_the_session_closes() {
-        smol::block_on(async {
-            let session = WorkflowSession::new(true);
-            let handle = session.spawn(true).await;
-            let workflow = handle.workflow().expect(NO_RUNTIME);
-            let run = trust_and_start(&workflow).await;
-            session
-                .started
-                .recv_async()
-                .await
-                .expect(AGENT_NEVER_STARTED);
-            assert_eq!(workflow.active_count(), 1);
-
-            let InteractiveHandle { open, task, .. } = handle;
-            drop(open);
-            task.await;
-
-            let store = WorkflowStore::spawn(session.state_dir.clone(), session_id()).unwrap();
-            let row = store.load_run(run.run_id).await.unwrap().unwrap();
-            store.shutdown().await;
-            assert_eq!(row.status, WorkflowRunStatus::Interrupted);
-        });
-    }
-
-    #[test_case(false, FeatureFlags::all(); "without_workflow_mode")]
-    #[test_case(true, FeatureFlags::all().without(Feature::Workflows); "with_workflows_off")]
-    fn a_session_without_workflows_attaches_no_runtime(
-        workflow_mode: bool,
-        features: FeatureFlags,
-    ) {
-        smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
-            session.features = features;
-            let handle = session.spawn(workflow_mode).await;
-            assert!(handle.workflow().is_none());
-            let InteractiveHandle { open, task, .. } = handle;
-            drop(open);
-            task.await;
         });
     }
 
@@ -12987,9 +12441,9 @@ mod tests {
                 .unwrap();
             let work = receipt.queued[0].work.clone();
             let session = AutomatedSession {
-                session: WorkflowSession {
+                session: TestSession {
                     peer_host: Some(Arc::clone(&host)),
-                    ..WorkflowSession::new(false)
+                    ..TestSession::new(false)
                 },
                 ..AutomatedSession::new()
             };
@@ -13098,7 +12552,7 @@ mod tests {
                 permissions: Some(Arc::clone(&permissions)),
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let before_run = permissions.is_published();
 
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -13114,7 +12568,7 @@ mod tests {
     #[test]
     fn a_resumed_engagement_keeps_its_budget_and_owes_its_goal_one_checkin() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let mut stored = SessionStore::open_in(
@@ -13141,7 +12595,7 @@ mod tests {
             drop(stored);
 
             let handle = session
-                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .spawn_with(None, false, None, Some(autopilot_params()))
                 .await;
             let autopilot = handle.autopilot.clone().expect(NO_AUTOPILOT);
             session.started.recv_async().await.unwrap();
@@ -13198,8 +12652,8 @@ mod tests {
     #[test_case(false ; "without_a_gate_the_next_turn_goes_at_once")]
     fn a_gating_controller_holds_each_next_turn(gated: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let controller = ControllerId::generate();
             if gated {
                 handle.queue.allow_next_turn(controller, true);
@@ -13266,7 +12720,7 @@ mod tests {
                 submission_refusal: Some(choice),
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.goal.set(GOAL).unwrap();
 
             let admitted = command(&handle, |reply| {
@@ -13303,7 +12757,7 @@ mod tests {
                 submission_refusal: Some(refusal),
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             let admitted = queue_request(&handle, |reply| QueueRequest::Submit {
                 prompt: QueuePrompt::Prepared(Box::new(prompt(PROMPT))),
@@ -13332,7 +12786,7 @@ mod tests {
             "a continuation limit is stored by whoever writes the session, as it is set";
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             let answered = command(&handle, |reply| {
                 SessionCommand::Goal(GoalRequest::SetContinuationLimit {
@@ -13378,7 +12832,7 @@ mod tests {
     fn a_pick_no_run_took_is_stored_as_it_is_committed() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
 
             let answered = commit_pick(&handle).await;
             let after = stored_selection(&session);
@@ -13401,7 +12855,7 @@ mod tests {
     fn picks_reach_the_record_in_the_order_they_are_committed() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let store = handle.store.upgrade().unwrap();
             let mut held = store.lock().await;
 
@@ -13451,7 +12905,7 @@ mod tests {
             if matches!(pick, ControllerPick::Mode) {
                 plan_ready(&session);
             }
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let before = stored_reopening(&session);
 
             let answered = controller_pick(&handle, &pick).await;
@@ -13477,7 +12931,7 @@ mod tests {
     #[test_case(false ; "an_idle_live_switch_applies_to_the_next_run")]
     fn a_pick_pending_as_a_run_starts(tab_holds_the_slot: bool) {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
             let provider: Arc<dyn Provider> = session.provider.clone();
             let slot = ModelSlot {
@@ -13485,14 +12939,14 @@ mod tests {
                 provider,
                 home: None,
             };
-            let session = WorkflowSession {
+            let session = TestSession {
                 tab: TabRuntime {
                     model: tab_holds_the_slot.then(|| Arc::new(ArcSwap::from_pointee(slot))),
                     ..TabRuntime::default()
                 },
                 ..session
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
             command(&handle, |reply| SessionCommand::SwitchConversation {
@@ -13533,7 +12987,7 @@ mod tests {
                 announce_drain,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
             let drained: Vec<u64> = ended_events(handle)
@@ -13556,7 +13010,7 @@ mod tests {
                 render_html,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let while_open = crate::code::render::available(session_id());
             shutdown_interactive(handle).await;
 
@@ -13569,7 +13023,7 @@ mod tests {
     #[test_case(false ; "headless_fails_to_start")]
     fn a_history_that_fails_to_restore(open_on_restore_error: bool) {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into()), assistant(ANSWER)],
                 duplicated_history: true,
                 ..tab_session(TabRuntime {
@@ -13577,7 +13031,7 @@ mod tests {
                     ..TabRuntime::default()
                 })
             };
-            let spawned = session.try_spawn_with(false, None, false, None, None).await;
+            let spawned = session.try_spawn_with(None, false, None, None).await;
             if !open_on_restore_error {
                 assert!(
                     spawned.is_err_and(|error| error.0.starts_with(RESTORE_FAILED)),
@@ -13621,7 +13075,7 @@ mod tests {
                 task_host,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let built = handle.task_host().is_some();
             shutdown_interactive(handle).await;
 
@@ -13632,8 +13086,8 @@ mod tests {
     #[test]
     fn the_handle_reads_what_the_sidecars_publish() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let system = handle.btw_prompt().load().system.clone();
             shutdown_interactive(handle).await;
 
@@ -13654,7 +13108,7 @@ mod tests {
     fn a_run_takes_the_id_the_runtime_gives_it() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.sender().push(QueueItem::prepared(
                 prompt(PROMPT),
                 CLIENT_RUN,
@@ -13676,7 +13130,7 @@ mod tests {
                 announce_drain: true,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             handle.queue.compact(None, None).unwrap();
@@ -13722,7 +13176,7 @@ mod tests {
             "a goal set or cleared must never wait on the record or a save to answer";
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.goal.set(GOAL).unwrap();
             let store = handle.store.upgrade().unwrap();
             let held = if record_held {
@@ -13764,7 +13218,7 @@ mod tests {
         const RETARGETED: &str = "a stopped task must keep a switch for its next continuation";
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let history = handle.shares.subagent_history.clone();
             history.reserve(STOPPED_TASK).unwrap().complete(Vec::new());
 
@@ -13800,7 +13254,7 @@ mod tests {
     fn a_task_switch_answers_what_it_did(running: bool) {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let history = handle.shares.subagent_history.clone();
             history.reserve(CHILD_TASK).unwrap().complete(Vec::new());
             let control = ConversationControl::default();
@@ -13815,7 +13269,6 @@ mod tests {
                     }),
                     run_id: CONTROL_RUN_ID,
                     task: None,
-                    workflow: None,
                 });
             }
 
@@ -13843,7 +13296,7 @@ mod tests {
     fn a_session_writes_its_record() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
@@ -13875,22 +13328,16 @@ mod tests {
             });
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(true).await;
-            let writer = SessionWriter::shared(&session.state_dir);
-            let fail_next_save = || {
-                writer.fail_next_save_sync(
-                    StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into(),
-                );
-            };
-            let next_report = || within(REARM_KEPT_THE_BACKOFF, received.recv_async());
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
-            fail_next_save();
+            SessionWriter::shared(&session.state_dir)
+                .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
             responses.send(text_answer()).unwrap();
-            let owed = next_report().await.unwrap();
-            handle.runtimes().abandon_workflow();
-            handle.stop_work().unwrap();
-            let stop_failed = next_report().await.unwrap();
+            let owed = within(REARM_KEPT_THE_BACKOFF, received.recv_async())
+                .await
+                .unwrap();
+            handle.work_stop.latch.latch(true);
             let (held, release) = handle.pick_hold.arm();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             within(REARM_KEPT_THE_BACKOFF, held.recv_async())
@@ -13900,26 +13347,21 @@ mod tests {
             // after the loop refused that prompt and took up whatever was due.
             let idle = handle.idle_watch.arm();
             release.send(()).unwrap();
-            let refused = next_report().await.unwrap();
             within(REARM_KEPT_THE_BACKOFF, idle.recv_async())
                 .await
                 .unwrap();
             let saved = handle.saved_run.snapshot().1;
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            let refused_again = next_report().await.unwrap();
+            let refused = iter::from_fn(|| handle.event_rx.try_recv().ok()).any(|envelope| {
+                matches!(&envelope.event, AgentEvent::Error { message } if message.contains(STOP_FAILED_REFUSAL))
+            });
             shutdown_interactive(handle).await;
 
-            let attempt = |report: &DeliveryReport| match report {
+            let attempt = match owed {
                 DeliveryReport::Retrying { retry, .. } => Some(retry.attempt),
                 _ => None,
             };
-            assert_eq!(attempt(&owed), Some(1), "{RETRY_UNREPORTED}: {owed:?}");
-            assert!(
-                [&stop_failed, &refused, &refused_again]
-                    .iter()
-                    .all(|report| matches!(report, DeliveryReport::StopFailed(_))),
-                "{STOP_FAILURE_UNREPORTED}: {stop_failed:?} {refused:?} {refused_again:?}"
-            );
+            assert_eq!(attempt, Some(1), "{RETRY_UNREPORTED}");
+            assert!(refused, "{STOP_FAILURE_UNREPORTED}");
             assert!(saved.is_some(), "{REARM_KEPT_THE_BACKOFF}");
         });
     }
@@ -13988,13 +13430,13 @@ mod tests {
         smol::block_on(async {
             let hold = Arc::new(ForwardHold::default());
             hold.arm();
-            let mut session = WorkflowSession::new(false);
+            let mut session = TestSession::new(false);
             session.tab.forward_hold = Some(hold);
             let (responses, answers) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(answers);
             let unopenable = session._temp.path().join(UNOPENABLE_STATE);
             fs::write(&unopenable, PROMPT).unwrap();
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let stops = handle
                 .background
                 .as_ref()
@@ -14045,8 +13487,8 @@ mod tests {
     #[test_case(false ; "without_background_delivery")]
     fn every_reader_of_run_starts_sees_each_run(background: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn_session(false, None, background).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, background).await;
             let readers = [handle.run_starts.subscribe(), handle.run_starts.subscribe()];
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -14064,13 +13506,13 @@ mod tests {
         smol::block_on(async {
             let tab = TabRuntime::default();
             let reader = tab.run_starts.subscribe();
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![Message::user(PROMPT.into())],
                 tab,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
@@ -14103,8 +13545,8 @@ mod tests {
     #[test]
     fn a_prompt_its_client_already_shows_runs_unannounced() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             handle
                 .queue
                 .sender()
@@ -14139,7 +13581,7 @@ mod tests {
     #[test_case(true ; "a_gating_controller_finds_it_paused")]
     fn a_failed_run_pauses_the_queue_for_a_gating_controller(gated: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             session
                 .provider
                 .errors
@@ -14148,7 +13590,7 @@ mod tests {
                 .push(AgentError::Config {
                     message: RUN_FAILED.into(),
                 });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let controller = gated.then(ControllerId::generate);
             if let Some(controller) = controller {
                 handle.queue.allow_next_turn(controller, true);
@@ -14202,15 +13644,15 @@ mod tests {
                 .unwrap();
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
-            let session = WorkflowSession {
+            let session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
                 messaging: MessagingConfig {
                     inbound: caudra_config::InboundPolicy::Accept,
                     ..MessagingConfig::default()
                 },
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let (held, release) = handle.pick_hold.arm();
             let sender = host
                 .register(PeerDescriptor {
@@ -14260,7 +13702,7 @@ mod tests {
     fn a_prompt_nobody_wrote_takes_the_selected_route() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let shares = handle.shares();
             let slot = |id: &str| {
                 let current = shares.model_slot.load_full();
@@ -14298,7 +13740,7 @@ mod tests {
         "a compaction between runs summarizes on the model the tab picked";
 
     /// A tab session over `session`'s provider that hands over its model slot, and the slot.
-    fn slotted(mut session: WorkflowSession) -> (WorkflowSession, Arc<ArcSwap<ModelSlot>>) {
+    fn slotted(mut session: TestSession) -> (TestSession, Arc<ArcSwap<ModelSlot>>) {
         let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
             model: session.model.clone(),
             provider: Arc::clone(&session.provider) as Arc<dyn Provider>,
@@ -14315,7 +13757,7 @@ mod tests {
                 task_host: true,
                 ..TabRuntime::default()
             }));
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let shares = handle.shares();
             shares.effective_model_slot.store(picked(&slot));
             let task_host = shares.task_host.clone().unwrap();
@@ -14332,7 +13774,7 @@ mod tests {
             let (session, slot) = slotted(tab_session(TabRuntime::default()));
             let (respond, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, session.started.recv_async())
                 .await
@@ -14362,7 +13804,7 @@ mod tests {
     fn a_compaction_summarizes_on_the_model_a_tab_picked() {
         smol::block_on(async {
             let (session, slot) = slotted(tab_session(TabRuntime::default()));
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             slot.store(picked(&slot));
@@ -14395,8 +13837,8 @@ mod tests {
     #[test]
     fn a_tab_reads_what_its_sessions_turn_left() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
-            let handle = session.spawn(false).await;
+            let session = TestSession::new(false);
+            let handle = session.spawn().await;
             let shares = handle.shares();
             shares
                 .subagent_history
@@ -14435,7 +13877,7 @@ mod tests {
                 task_host: true,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let shares = handle.shares();
             handle
                 .queue
@@ -14480,12 +13922,9 @@ mod tests {
             .unwrap();
         let cwd = resolved.resource.path.as_ref().unwrap().to_string();
         let workspace = workspace.with_cursor(resolved).unwrap();
-        let context = crate::remote_project_context::load_remote_project_context(
-            &workspace,
-            FeatureFlags::all(),
-        )
-        .await
-        .unwrap();
+        let context = crate::remote_project_context::load_remote_project_context(&workspace)
+            .await
+            .unwrap();
         Swap::Remote(WorkspaceRebind {
             workspace,
             context,
@@ -14506,10 +13945,7 @@ mod tests {
             let remote = matches!(swapped, Swapped::Remote)
                 .then(|| crate::stored_session::tests::remote_workspace(NESTED, ""));
             let handle = session
-                .spawn_in(
-                    false,
-                    remote.as_ref().map(|(workspace, _)| workspace.clone()),
-                )
+                .spawn_in(remote.as_ref().map(|(workspace, _)| workspace.clone()))
                 .await;
             let swap = match swapped {
                 Swapped::History => Swap::History {
@@ -14542,7 +13978,6 @@ mod tests {
                     swap,
                     changes: None,
                     runtimes: Some(SwapRuntimes {
-                        workflow: None,
                         background: None,
                         install: Box::new({
                             let installed = Arc::clone(&installed);
@@ -14606,7 +14041,7 @@ mod tests {
     fn the_profile_a_tab_reads_follows_the_sessions_swaps_and_settings() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn_in(false, None).await;
+            let handle = session.spawn_in(None).await;
             let settings = handle.shares().settings.clone();
             let body = || settings.profile().map(|profile| profile.body().to_owned());
 
@@ -14646,8 +14081,6 @@ mod tests {
     const BACKGROUND_RECOVERED: &str =
         "the session's readers follow the background tasks a later boundary started";
 
-    const WORKFLOW_ENABLED: &str = "a boundary starts the workflow runtime the config now enables";
-
     const LOST_RESULT_RECOVERED: &str =
         "an open recovers a task result an earlier build lost and lets its held wakes go";
 
@@ -14661,8 +14094,8 @@ mod tests {
     fn readers_follow_background_tasks_a_boundary_recovered_and_keep_them_afterward() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let refused = Refuse::next(Refusable::Background);
-            let handle = session.spawn_session(false, None, true).await;
+            let refused = Refuse::next();
+            let handle = session.spawn_session(None, true).await;
             drop(refused);
             let readers = handle.resources.clone();
             let opened_without = handle.background.is_none() && readers.load().background.is_none();
@@ -14679,35 +14112,6 @@ mod tests {
                 kept.is_some_and(|kept| kept.same_runtime(&recovered)),
                 "{BACKGROUND_RECOVERED}"
             );
-        });
-    }
-
-    #[test]
-    fn a_boundary_starts_the_workflow_runtime_the_config_newly_enables() {
-        smol::block_on(async {
-            let session = WorkflowSession {
-                features: FeatureFlags::all().without(Feature::Workflows),
-                ..WorkflowSession::new(false)
-            };
-            let handle = session.spawn(true).await;
-            let opened_without = handle.workflow().is_none();
-            handle.shares().settings.publish(SessionSettings {
-                config: AgentConfig {
-                    features: FeatureFlags::all(),
-                    ..session.config()
-                },
-                prompt_profiles: Arc::new(PromptProfileCatalog::default()),
-                mcp: None,
-            });
-
-            profile_taken_up(&handle, BUILTIN_PROFILE_NAME).await;
-            let started = handle.workflow();
-            let read = handle.resources.load().workflow.clone();
-            shutdown_interactive(handle).await;
-
-            assert!(opened_without, "{WORKFLOW_ENABLED}");
-            assert!(started.is_some(), "{WORKFLOW_ENABLED}");
-            assert!(read.is_some(), "{WORKFLOW_ENABLED}");
         });
     }
 
@@ -14754,11 +14158,11 @@ mod tests {
     #[test]
     fn an_open_recovers_a_lost_task_result_and_lets_the_wakes_held_for_it_go() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 seed_store: Some(lost_result),
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let (work, _) = handle.restored.take().expect(LOST_RESULT_RECOVERED);
             shutdown_interactive(handle).await;
             let meta = StoredSession::load(session_id(), &session.state_dir)
@@ -14799,7 +14203,7 @@ mod tests {
                 permissions: handed.then(|| Arc::clone(&tab_permissions)),
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let checks_with = Arc::clone(&handle.permissions);
             shutdown_interactive(handle).await;
 
@@ -14820,7 +14224,7 @@ mod tests {
     #[test]
     fn a_session_runs_on_the_model_slot_its_tab_holds() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let provider: Arc<dyn Provider> = session.provider.clone();
             let slot = |model: &Model| {
                 Arc::new(ModelSlot {
@@ -14830,14 +14234,14 @@ mod tests {
                 })
             };
             let tab_slot = Arc::new(ArcSwap::new(slot(&session.model)));
-            let session = WorkflowSession {
+            let session = TestSession {
                 tab: TabRuntime {
                     model: Some(Arc::clone(&tab_slot)),
                     ..TabRuntime::default()
                 },
                 ..session
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let shares = handle.shares();
             let model = Model::from_spec(TAB_MODEL_SPEC).unwrap();
             tab_slot.store(slot(&model));
@@ -14874,7 +14278,6 @@ mod tests {
                 history: SharedHistory::default(),
                 answers: Arc::default(),
                 background: None,
-                workflow: None,
             });
             let session = tab_session(TabRuntime {
                 path_locks: handed.then(|| Arc::clone(&locks)),
@@ -14887,7 +14290,7 @@ mod tests {
                 task_host: true,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let shares = handle.shares();
             let resources = handle.resources.clone();
             shutdown_interactive(handle).await;
@@ -14914,19 +14317,19 @@ mod tests {
     #[test]
     fn each_run_records_with_the_recorder_its_tab_slot_holds() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = TestSession::new(false);
             let changes = Arc::new(FakeChanges::default());
             let opened = changes.recorder(&session.project);
             let swapped = changes.recorder(&session.project);
             let slot: RecorderSlot = Arc::new(ArcSwapOption::from(Some(Arc::new(opened.clone()))));
-            let session = WorkflowSession {
+            let session = TestSession {
                 tab: TabRuntime {
                     changes: Some(Arc::clone(&slot)),
                     ..TabRuntime::default()
                 },
                 ..session
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             slot.store(Some(Arc::new(swapped.clone())));
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -14939,7 +14342,7 @@ mod tests {
     #[test]
     fn a_session_hands_what_it_restored_cut_off_to_one_reader() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 history: vec![
                     Message::user(PROMPT.into()),
                     Message {
@@ -14953,9 +14356,9 @@ mod tests {
                     },
                 ],
                 resume_interrupted: ResumeInterrupted::Off,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let first = handle.restored.take();
             let again = handle.restored.take();
             shutdown_interactive(handle).await;
@@ -14986,7 +14389,7 @@ mod tests {
                 without_background,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn_session(false, None, true).await;
+            let handle = session.spawn_session(None, true).await;
             let started = handle.background.is_some();
             shutdown_interactive(handle).await;
 
@@ -14997,11 +14400,11 @@ mod tests {
     #[test]
     fn an_attached_session_keeps_its_record_where_its_front_end_keeps_it() {
         smol::block_on(async {
-            let session = WorkflowSession {
+            let session = TestSession {
                 handed: true,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
@@ -15030,11 +14433,11 @@ mod tests {
                 FeatureFlags::NONE.with(Feature::AgentMessaging),
             )
             .unwrap();
-            let session = WorkflowSession {
+            let session = TestSession {
                 registry: Arc::new(registry),
                 peer_host: Some(Arc::clone(&host)),
                 handed: true,
-                ..WorkflowSession::new(false)
+                ..TestSession::new(false)
             };
             let descriptor = |session_id, name: &str, cwd: PathBuf| PeerDescriptor {
                 session_id,
@@ -15046,7 +14449,7 @@ mod tests {
                 blocked: false,
                 busy: false,
             };
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let observer = host
@@ -15075,7 +14478,6 @@ mod tests {
                 &DescriptionContext {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
-                    workflows_available: false,
                 },
                 false,
             );
@@ -15097,7 +14499,7 @@ mod tests {
         smol::block_on(async {
             let source = crate::peers::WorkSource::new().await;
             let session = group_member(&source, false);
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             source.publish().await;
             within(GROUP_WORK_TAKEN, session.started.recv_async())
                 .await
@@ -15120,7 +14522,7 @@ mod tests {
             let hold = PeerHold::default();
             let mut session = group_member(&source, false);
             session.tab.peer_hold = Some(hold.clone());
-            let handle = session.spawn(false).await;
+            let handle = session.spawn().await;
             let peer = handle.peer().current().expect(HOLD_TOLD);
             for blocked in [true, false] {
                 hold.set(blocked, false);

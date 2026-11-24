@@ -1,13 +1,6 @@
 import { expect, test } from "bun:test"
 
-import type { OutputOf } from "@/chat/tools/output"
-
-import { commandLine, hasArguments, mediaBlockLine, phaseLine, rangeLine } from "./bodies"
-
-const RUN: OutputOf<"WorkflowRun"> = {
-  run_id: "run-1", display_name: "Review", workflow_name: "review", status: "active", phase: "Check", phases: ["Plan", "Check"],
-  phase_history: [{ title: "Plan", started_at: 1 }], agent_budget: 4, usage: { agents_admitted: 1, tokens_used: 10 }, roster: [], logs: [], created_at: 1, updated_at: 2,
-}
+import { commandLine, hasArguments, mediaBlockLine, rangeLine } from "./bodies"
 
 test.each<[string, number, number, number, string]>([
   ["a range", 12, 4, 88, "Lines 12–15 of 88"],
@@ -18,10 +11,6 @@ test.each<[string, number, number, number, string]>([
 
 test("a command the environment lacks is marked missing, with no version", () => {
   expect(commandLine({ id: "rg", available: false, version: null })).toBe("× rg ")
-})
-
-test("a workflow phase is marked once the run reached it", () => {
-  expect(RUN.phases.map((phase) => phaseLine(RUN, phase))).toEqual(["✓ Plan", "○ Check"])
 })
 
 test("an MCP image names its size and type, and a sound without a type its size alone", () => {

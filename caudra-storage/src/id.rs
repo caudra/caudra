@@ -319,14 +319,12 @@ macro_rules! slug_kinds {
 }
 
 slug_kinds! {
-    /// A subagent, workflow agent or background job: `tsk_find-the-callers`.
+    /// A subagent or background job: `tsk_find-the-callers`.
     Task / TaskId,
     /// A saved tool output: `out_cargo-test`.
     Output / OutputId,
     /// A message between peer sessions: `pmsg_quiet-amber-otter`.
     PeerMessage / PeerMessageId,
-    /// A workflow run: `run_quiet-amber-otter`.
-    WorkflowRun / WorkflowRunId,
 }
 
 impl SlugKind for Task {
@@ -345,18 +343,6 @@ impl SlugKind for Output {
         let legacy =
             || decode_base58(body).is_ok_and(|bytes| bs58::encode(bytes).into_string() == body);
         (is_slug(body) || legacy()).then(|| body.to_owned())
-    }
-}
-
-impl SlugKind for WorkflowRun {
-    const PREFIX: &'static str = ScriptRun::PREFIX;
-
-    /// A slug, or the TypeID of a run that is a 16-byte id.
-    fn canonical_body(body: &str) -> Option<String> {
-        match parse_bytes(Self::PREFIX, body) {
-            Ok(bytes) => Some(encode_typeid(&bytes)),
-            Err(_) => is_slug(body).then(|| body.to_owned()),
-        }
     }
 }
 
@@ -800,15 +786,6 @@ mod tests {
         if let Ok(id) = parsed {
             assert_eq!(id.as_str(), format!("out_{LEGACY_OUTPUT}"));
         }
-    }
-
-    #[test]
-    fn a_workflow_run_of_sixteen_bytes_reads_as_its_typeid() {
-        let bytes = *SessionId::generate().as_bytes();
-        let legacy = bs58::encode(bytes).into_string();
-        let id: WorkflowRunId = legacy.parse().unwrap();
-        assert_eq!(id.as_str(), format!("run_{}", encode_typeid(&bytes)));
-        assert_eq!(id.as_str().parse::<WorkflowRunId>().unwrap(), id);
     }
 
     #[test_case("tsk_find-the-callers", "tsk_find-the-callers" ; "prefixed")]

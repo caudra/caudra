@@ -12,7 +12,7 @@ use smol::Task;
 
 use super::{AsideQuestion, run_aside};
 use crate::agent::budget::{record_spend, spend_event};
-use crate::agent::task_runner::WorkflowHostContext;
+use crate::agent::task_runner::TaskHostContext;
 use crate::context::{MainPrefix, RequestPrefix};
 use crate::memory::compactor::Ledger;
 use crate::types::{AgentEvent, Envelope, HOST_EVENT_RUN_ID, TurnCompleteEvent};
@@ -32,7 +32,7 @@ pub type AsideReply = (Vec<Message>, Result<DoneReason, String>);
 /// restored session only references is loaded first, so it goes out
 /// attached.
 pub async fn answer_aside(
-    host: &WorkflowHostContext,
+    host: &TaskHostContext,
     prefix: &RequestPrefix,
     mut messages: Vec<Message>,
     store: &MediaStore,
@@ -53,7 +53,7 @@ pub async fn answer_aside(
 /// A headless session's main conversation, as a side question reads it.
 #[derive(Clone)]
 pub struct AsideSource {
-    host: Arc<WorkflowHostContext>,
+    host: Arc<TaskHostContext>,
     conversation: SharedHistory,
     prefix: MainPrefix,
     /// The session's own events, weak so a side question never keeps the
@@ -64,7 +64,7 @@ pub struct AsideSource {
 
 impl AsideSource {
     pub(crate) fn new(
-        host: Arc<WorkflowHostContext>,
+        host: Arc<TaskHostContext>,
         conversation: SharedHistory,
         prefix: MainPrefix,
         events: WeakSender<Envelope>,
@@ -199,7 +199,7 @@ mod tests {
         let ctx = stub_ctx(&AgentMode::Build);
         let provider = Arc::clone(&ctx.provider);
         let model = Arc::clone(&ctx.model);
-        let host = WorkflowHostContext::from_tool_context(
+        let host = TaskHostContext::from_tool_context(
             &ctx,
             Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
             Arc::new(|| AgentMode::Build),

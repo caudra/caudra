@@ -13,7 +13,6 @@ pub const DECISIONS_MODULE: &str = "decisions";
 pub const IMAGE_MODULE: &str = "image";
 pub const RENDER_MODULE: &str = "render";
 pub const HOST_MODULE: &str = "host";
-pub const WORKFLOW_MODULE: &str = "workflow";
 pub const AUTOMATION_MODULE: &str = "automation";
 pub const BROWSER_MODULE: &str = "browser";
 pub const SEARCH_HELPER: &str = "search";
@@ -232,8 +231,7 @@ mod tests {
                 "messaging.publish",
                 "messaging.commission",
                 "image.generate",
-                "render.html",
-                "workflow.start"
+                "render.html"
             ]
         );
         for doc in MODULE_DOCS {

@@ -214,10 +214,10 @@ const RUNNING_SHELL_STARTED: &str = "running-shell.started";
 const RUNNING_SHELL_MARKER: &str = "running-shell.marker";
 const RUNNING_SHELL_PEER: &str = "running-shell.peer";
 const RUNNING_SHELL_OUTPUT: &str = "the marker arrived while this shell ran";
-/// The main agent's `{cwd}` is a local path and a workflow agent's is the
+/// The main agent's `{cwd}` is a local path and a task agent's may be the
 /// workspace path, so one remote file must not be keyed by either.
 const TASK_CWD_VAR: &str = "{cwd}";
-const WORKFLOW_TASK_CWD: &str = ".";
+const SUBAGENT_TASK_CWD: &str = ".";
 const BESIDE_UNCERTAIN_SHELL: &str = "beside-uncertain-shell.txt";
 const BESIDE_UNCERTAIN_WRITE: &str = "beside-uncertain-write.txt";
 const BESIDE_UNCERTAIN_CONTENT: &str = "ran beside an uncertain operation";
@@ -1868,10 +1868,10 @@ async fn concurrent_registry_regressions(
     );
     let beside_running = async {
         fs::write(root.join(SHARED_EDIT_FILE), SHARED_EDIT_ORIGINAL).unwrap();
-        let mut workflow_ctx = ctx.clone();
-        workflow_ctx.task_environment = workflow_ctx
+        let mut subagent_ctx = ctx.clone();
+        subagent_ctx.task_environment = subagent_ctx
             .task_environment
-            .set(TASK_CWD_VAR, WORKFLOW_TASK_CWD);
+            .set(TASK_CWD_VAR, SUBAGENT_TASK_CWD);
         let (first_done, second_done) = futures_lite::future::zip(
             run("edit-first-line", "file_edit", &first_edit),
             tool_dispatch::run(
@@ -1880,7 +1880,7 @@ async fn concurrent_registry_regressions(
                 "edit-second-line".into(),
                 "file_edit",
                 &second_edit,
-                &workflow_ctx,
+                &subagent_ctx,
                 Emit::Notify,
             ),
         )
@@ -3655,12 +3655,9 @@ fn authenticated_local() {
             cursor.clone(),
         )
         .unwrap();
-        let context = caudra_agent::remote_project_context::load_remote_project_context(
-            &session,
-            FeatureFlags::all(),
-        )
-        .await
-        .unwrap();
+        let context = caudra_agent::remote_project_context::load_remote_project_context(&session)
+            .await
+            .unwrap();
         assert_eq!(context.skills().len(), 1);
         assert!(context.skipped().is_empty(), "{:?}", context.skipped());
         // The overlay layers on top of the ranked file rather than displacing

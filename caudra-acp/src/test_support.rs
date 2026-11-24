@@ -170,7 +170,6 @@ pub(crate) fn hold_task(
             control: None,
         }),
         run_id: 1,
-        workflow: None,
     });
     (queue, reader)
 }
@@ -1106,7 +1105,6 @@ impl AgentQueue {
                 },
                 run_id,
                 subagent: None,
-                workflow: None,
                 task: None,
             })
             .unwrap();
@@ -1130,7 +1128,6 @@ impl AgentQueue {
                 },
                 run_id,
                 subagent: None,
-                workflow: None,
                 task: None,
             })
             .unwrap();
@@ -1158,7 +1155,6 @@ impl AgentQueue {
                     },
                     run_id: HOST_EVENT_RUN_ID,
                     subagent: None,
-                    workflow: None,
                     task: None,
                 });
             }));

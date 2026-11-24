@@ -12,9 +12,9 @@ use std::{fmt, str::FromStr};
 use rusqlite::{Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{CommissionId, ItemId, SessionId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Markers each session keeps. An insert past it drops the oldest.
 pub const MAX_COMMISSION_SPANS_PER_SESSION: usize = 1000;

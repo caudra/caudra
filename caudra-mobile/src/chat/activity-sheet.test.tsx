@@ -21,7 +21,7 @@ const AGENT_TASK: Task = {
   background: true, mode: "build", generation: 1, created_at: 1, updated_at: 2, result_truncated: false, reports_truncated: false,
 }
 const SHELL_TASK: Task = { ...AGENT_TASK, kind: "shell", task_id: "shell-1", invocation_id: "invocation-2", call_id: "call-2", label: "bun run dev" }
-const LIST: TaskList = { tasks: [AGENT_TASK, SHELL_TASK], workflows: [] }
+const LIST: TaskList = { tasks: [AGENT_TASK, SHELL_TASK] }
 const FOREGROUND_CALL = "call-3"
 const TOLD: SessionStatus = {
   session: SESSION, state: null, subagents: [{ id: WORKER.id, name: WORKER.label, started_at_ms: 1000 }], more: 2, holder: null, shells: 2,

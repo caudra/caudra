@@ -413,7 +413,6 @@ impl App {
             event: answer,
             subagent: envelope.subagent.clone(),
             run_id: envelope.run_id,
-            workflow: envelope.workflow.clone(),
             task: envelope.task.clone(),
         };
         self.session_asks.insert(request_id, answer);

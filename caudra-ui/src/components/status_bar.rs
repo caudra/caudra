@@ -7,7 +7,7 @@ use super::command::ChatScope;
 use super::gauge::{EMPTY_CELL, FULL_CELL, GAUGE_CLOSE, GAUGE_OPEN, PARTIAL_CELLS};
 use super::keybindings::leader;
 use super::tooltip::{Anchor, Tip, TipKey};
-use super::{RetryInfo, Status, escape_terminal_controls, format_elapsed, hover_style};
+use super::{RetryInfo, Status, format_elapsed, hover_style};
 
 use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
@@ -27,7 +27,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::repaint::{Cadence, Dirty};
 use caudra_agent::GoalSnapshot;
-use caudra_workflow::{RunSnapshot, RunStatus};
 
 const TRUNCATE_PREFIX: &str = "..";
 const HOME_ABBREVIATION: &str = "~";
@@ -72,10 +71,6 @@ const AUTOPILOT_SHORT_BELOW_WIDTH: u16 = 80;
 /// click does, and the seconds left stop mattering once you mean to skip them.
 const RETRY_NOW_LABEL: &str = " · retry now";
 const FAST_LABEL: &str = " [fast]";
-const WORKFLOW_PREFIX: &str = " [wf:";
-const WORKFLOW_WAITING_SEPARATOR: &str = "+";
-const WORKFLOW_PHASE_SEPARATOR: &str = " \u{b7} ";
-const WORKFLOW_SUFFIX: &str = "]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_SHORT_LABEL: &str = " [!]";
 const AUTO_LABEL: &str = " [auto]";
@@ -168,7 +163,6 @@ const CLICK_GOAL: &str = "Click to open the goal";
 const CLICK_BROWSE: &str = "Click to browse them";
 const CLICK_CONTEXT: &str = "Click for the breakdown";
 const CLICK_USAGE: &str = "Click for usage and limits";
-const CLICK_WORKFLOWS: &str = "Click to open workflows";
 const CLICK_RETRY: &str = "Click to retry now";
 const CLICK_ASK: &str = "Click to go back to Ask";
 const CLICK_FAST: &str = "Click to turn it off";
@@ -187,14 +181,6 @@ const GAUGE_CELLS: u8 = 10;
 const CELL_EIGHTHS: u8 = 8;
 const GAUGE_EIGHTHS: u8 = GAUGE_CELLS * CELL_EIGHTHS;
 const GAUGE_TICK: &str = "\u{2502}";
-
-/// What the bar says about the session's runs: the chip that names what is
-/// going on, and the count it falls back to when the columns run out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowChip {
-    pub named: String,
-    pub counts: String,
-}
 
 /// What the bar says about the session's automations: how many are armed,
 /// and how many firings failed since the inspector was last opened.
@@ -232,48 +218,6 @@ impl PendingTrust {
             (false, false) => None,
         }
     }
-}
-
-/// `[wf: deep-research · Research 2/4]` for the one run working now,
-/// `[wf:2+1 · Research]` once there are several or some are parked waiting on
-/// someone, with the newest run's phase; `[wf:2+1]` is the count alone.
-/// Nothing while the session has neither. Runs come newest first.
-pub fn workflow_chip(runs: &[RunSnapshot]) -> Option<WorkflowChip> {
-    let active: Vec<&RunSnapshot> = runs
-        .iter()
-        .filter(|run| run.status == RunStatus::Active)
-        .collect();
-    let waiting = runs
-        .iter()
-        .filter(|run| matches!(run.status, RunStatus::Paused | RunStatus::BudgetLimited))
-        .count();
-    if active.is_empty() && waiting == 0 {
-        return None;
-    }
-    let mut count = active.len().to_string();
-    if waiting > 0 {
-        count.push_str(WORKFLOW_WAITING_SEPARATOR);
-        count.push_str(&waiting.to_string());
-    }
-    let head = match active.as_slice() {
-        [only] if waiting == 0 => format!(" {}", escape_terminal_controls(&only.display_name)),
-        _ => count.clone(),
-    };
-    let mut named = format!("{WORKFLOW_PREFIX}{head}");
-    if let Some(run) = active.first()
-        && let Some(phase) = &run.phase
-    {
-        named.push_str(WORKFLOW_PHASE_SEPARATOR);
-        named.push_str(&escape_terminal_controls(phase));
-        if let Some((at, of)) = run.phase_position() {
-            named.push_str(&format!(" {at}/{of}"));
-        }
-    }
-    named.push_str(WORKFLOW_SUFFIX);
-    Some(WorkflowChip {
-        named,
-        counts: format!("{WORKFLOW_PREFIX}{count}{WORKFLOW_SUFFIX}"),
-    })
 }
 
 /// What the bar's cost slot draws, at both of its widths.
@@ -347,7 +291,6 @@ pub enum StatusBarHitTarget {
     Shells,
     Context,
     Usage,
-    Workflows,
     Retry,
     ChatName,
     Cwd,
@@ -413,7 +356,6 @@ impl StatusBarHitTarget {
             | Self::Retry => ChatScope::Any,
             Self::Mode
             | Self::Goal
-            | Self::Workflows
             | Self::Automations
             | Self::Autopilot
             | Self::Account
@@ -509,9 +451,6 @@ pub struct StatusBarContext<'a> {
     /// compact chip such as `[xhigh]`.
     pub thinking: Option<Cow<'static, str>>,
     pub fast: bool,
-    /// Already rendered by [`workflow_chip`], so fitting the bar measures
-    /// strings rather than formatting one per rung.
-    pub workflows: Option<WorkflowChip>,
     pub permission_mode: PermissionMode,
     /// `None` while decisions are off.
     pub decisions: Option<DecisionsChip<'a>>,
@@ -544,14 +483,6 @@ enum ModelTier {
     Full,
     Leaf,
     Chopped,
-}
-
-/// `[wf: deep-research · Research 2/4]`, squeezed to `[wf:1]`, or nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkflowTier {
-    Named,
-    Counts,
-    Hidden,
 }
 
 /// `[yolo]` spelled out, squeezed to `[!]`, or nothing.
@@ -627,7 +558,6 @@ enum Reduction {
     DropCompactionBorder,
     CompactContext,
     ShortThinking,
-    ShortWorkflows,
     ShortPermission,
     DropTransition,
     ShortSpend,
@@ -636,7 +566,6 @@ enum Reduction {
     DropSpend,
     DropContext,
     DropFast,
-    DropWorkflows,
     DropThinking,
     ChopModel,
     DropPermission,
@@ -667,13 +596,11 @@ impl Reduction {
             Self::DropGauge
             | Self::DropCompactionBorder
             | Self::CompactContext
-            | Self::ShortWorkflows
             | Self::ShortSpend
             | Self::ShortAccount
             | Self::DropAccount
             | Self::DropSpend
-            | Self::DropContext
-            | Self::DropWorkflows => Band::Live,
+            | Self::DropContext => Band::Live,
         }
     }
 }
@@ -686,26 +613,18 @@ impl Reduction {
 /// the chips are already abbreviating, the model the next turn runs on is worth
 /// more than the one it is leaving.
 ///
-/// The three abbreviations go in order of what they cost to read. A reasoning
-/// level is a setting, and the chip's presence already carries the load-bearing
-/// half of it, so the depth is the cheapest word on the bar to shorten. A
-/// workflow phase is live state, but it is also on screen in the workflow view
-/// and its counts survive. Yolo is a warning, and `[!]` is the only rung that
-/// leaves a chip with no word at all.
-///
 /// A session that mixes payers gives up its smaller figure before it gives up
 /// the price altogether. The account sits between the two: its quota is the
 /// half of the chip worth keeping, and the price outranks which account pays.
 ///
 /// A split footer walks this same ladder once per row, skipping the rungs of
 /// the other [`Band`], so both layouts give up their chips in one order.
-const LADDER: [Reduction; 18] = [
+const LADDER: [Reduction; 16] = [
     Reduction::DropGauge,
     Reduction::LeafModel,
     Reduction::DropCompactionBorder,
     Reduction::CompactContext,
     Reduction::ShortThinking,
-    Reduction::ShortWorkflows,
     Reduction::ShortPermission,
     Reduction::DropTransition,
     Reduction::ShortSpend,
@@ -714,7 +633,6 @@ const LADDER: [Reduction; 18] = [
     Reduction::DropSpend,
     Reduction::DropContext,
     Reduction::DropFast,
-    Reduction::DropWorkflows,
     Reduction::DropThinking,
     Reduction::ChopModel,
     Reduction::DropPermission,
@@ -867,7 +785,6 @@ struct Fit {
     model: ModelTier,
     transition: bool,
     fast: bool,
-    workflows: WorkflowTier,
     permission: PermissionTier,
     account: AccountSlot,
 }
@@ -883,7 +800,6 @@ impl Fit {
         model: ModelTier::Full,
         transition: true,
         fast: true,
-        workflows: WorkflowTier::Named,
         permission: PermissionTier::Named,
     };
 
@@ -894,7 +810,6 @@ impl Fit {
             Reduction::DropCompactionBorder => self.compaction_border = false,
             Reduction::CompactContext => self.context = ContextTier::Percent,
             Reduction::ShortThinking => self.thinking = ThinkingTier::Short,
-            Reduction::ShortWorkflows => self.workflows = WorkflowTier::Counts,
             Reduction::ShortPermission => self.permission = PermissionTier::Sigil,
             Reduction::DropTransition => self.transition = false,
             Reduction::ShortSpend => self.short_spend = true,
@@ -903,7 +818,6 @@ impl Fit {
             Reduction::DropSpend => self.spend = false,
             Reduction::DropContext => self.context = ContextTier::Hidden,
             Reduction::DropFast => self.fast = false,
-            Reduction::DropWorkflows => self.workflows = WorkflowTier::Hidden,
             Reduction::DropThinking => self.thinking = ThinkingTier::Hidden,
             Reduction::ChopModel => self.model = ModelTier::Chopped,
             Reduction::DropPermission => self.permission = PermissionTier::Hidden,
@@ -936,8 +850,7 @@ impl Fit {
     }
 
     fn live_width(self, ctx: &StatusBarContext<'_>, spend: &SpendText) -> usize {
-        self.workflow_label(ctx).map_or(0, UnicodeWidthStr::width)
-            + self.spend_width(spend)
+        self.spend_width(spend)
             + self
                 .account_label(ctx)
                 .map_or(0, |label| GAP.width() + label.width())
@@ -974,15 +887,6 @@ impl Fit {
             Some(pair) => pair,
             None if self.model == ModelTier::Full => ctx.model_id,
             None => model_leaf(ctx.model_id),
-        }
-    }
-
-    fn workflow_label<'a>(self, ctx: &'a StatusBarContext<'_>) -> Option<&'a str> {
-        let chip = ctx.workflows.as_ref()?;
-        match self.workflows {
-            WorkflowTier::Named => Some(&chip.named),
-            WorkflowTier::Counts => Some(&chip.counts),
-            WorkflowTier::Hidden => None,
         }
     }
 
@@ -1426,7 +1330,6 @@ impl StatusBar {
         };
         let budget = width.saturating_sub(activity.width() + messages.width());
         let (fit, _) = fit_right(ctx, &spend, None, budget, Some(Band::Live));
-        push_workflows(&mut activity, ctx, fit);
         activity.append(messages.text);
         activity.append(messages.alerts);
         let mut meters = Strip::default();
@@ -1809,17 +1712,6 @@ fn push_link(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, status: Option<&
     }
 }
 
-fn push_workflows(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, fit: Fit) {
-    if let Some(label) = fit.workflow_label(ctx) {
-        strip.padded(
-            ctx,
-            StatusBarHitTarget::Workflows,
-            label,
-            control_style(ctx, StatusBarHitTarget::Workflows),
-        );
-    }
-}
-
 fn push_meters(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, fit: Fit, spend: &SpendText) {
     let counters = Style::new().fg(theme::current().foreground);
     if let Some(text) = fit.context_text(spend) {
@@ -1929,7 +1821,7 @@ fn right_side<'a>(ctx: &'a StatusBarContext<'_>, cwd_label: &'a str, budget: usi
     right_side_animated(ctx, cwd_label, budget, None, false)
 }
 
-/// On a split footer the workflow chip and the meters belong to the live row,
+/// On a split footer the meters belong to the live row,
 /// so the settings row fits and draws the rest alone.
 fn right_side_animated<'a>(
     ctx: &'a StatusBarContext<'_>,
@@ -1959,9 +1851,6 @@ fn right_side_animated<'a>(
             FAST_LABEL,
             control_style(ctx, StatusBarHitTarget::Fast),
         );
-    }
-    if !split {
-        push_workflows(&mut chips, ctx, fit);
     }
     if let Some(label) = fit.permission_label(ctx) {
         let (target, style) = if ctx.permission_mode == PermissionMode::Yolo {
@@ -2143,7 +2032,6 @@ fn chip_body(
         StatusBarHitTarget::Shells => format!("{} {TIP_SHELLS}", ctx.active_shells),
         StatusBarHitTarget::Context => context_tip(&ctx.stats),
         StatusBarHitTarget::Usage => usage_tip(&ctx.stats)?,
-        StatusBarHitTarget::Workflows => ctx.workflows.as_ref()?.named.trim().to_owned(),
         StatusBarHitTarget::Retry => {
             let retry = ctx.retry_info?;
             format!("{TIP_RETRY}{}: {}", retry.attempt, retry.message)
@@ -2193,7 +2081,6 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Tasks | StatusBarHitTarget::Shells => CLICK_BROWSE,
         StatusBarHitTarget::Context => CLICK_CONTEXT,
         StatusBarHitTarget::Usage => CLICK_USAGE,
-        StatusBarHitTarget::Workflows => CLICK_WORKFLOWS,
         StatusBarHitTarget::Retry => CLICK_RETRY,
         StatusBarHitTarget::Yolo | StatusBarHitTarget::Auto => CLICK_ASK,
         StatusBarHitTarget::Fast => CLICK_FAST,
@@ -2999,17 +2886,10 @@ mod tests {
     const PAIR_KEPT: &str = "the pair must go before the model it is arriving on is shortened";
     const PAIR_RETURNED: &str = "a narrower bar must never show the pair again";
     const LADDER_THINKING: &str = "xhigh";
-    const LADDER_WORKFLOWS_ACTIVE: usize = 2;
-    const LADDER_WORKFLOWS_WAITING: usize = 1;
-    const LADDER_WORKFLOW_CHIP: &str = "[wf:2+1 \u{b7} Research 2/3]";
-    const LADDER_WORKFLOW_COUNTS: &str = "[wf:2+1]";
-    const RUN_NAME: &str = "deep-research";
-    const RUN_PHASE: &str = "Research";
-    const SHORT_WORKFLOWS_MSG: &str = "a squeezed workflow chip must fall back to its counts";
     const LADDER_CWD: &str = "~/projects/caudra:main";
     const PERCENT_MARK: &str = "%";
     /// A budget that keeps the compact thinking control on a squeezed bar.
-    const SHORT_THINKING_BUDGET: usize = 36;
+    const SHORT_THINKING_BUDGET: usize = 30;
     const FULL_THINKING_CHIP: &str = "[xhigh]";
     const SHORT_THINKING_CHIP: &str = "[xh]";
     const LEVEL_COLLISION_MSG: &str = "two catalog levels squeeze to the same spelling";
@@ -3148,46 +3028,6 @@ mod tests {
             .unwrap()
     }
 
-    fn run(status: RunStatus, phase: Option<&str>) -> RunSnapshot {
-        RunSnapshot {
-            run_id: RUN_NAME.into(),
-            display_name: RUN_NAME.into(),
-            workflow_name: RUN_NAME.into(),
-            source_kind: caudra_workflow::SourceKind::Builtin,
-            source_path: None,
-            objective: None,
-            status,
-            pause_kind: None,
-            pause_message: None,
-            revision: 1,
-            execution_epoch: 1,
-            phase: phase.map(str::to_owned),
-            phases: vec!["Plan".into(), RUN_PHASE.into(), "Report".into()],
-            phase_history: Vec::new(),
-            agent_budget: 8,
-            usage: caudra_workflow::RunUsage::default(),
-            roster: Vec::new(),
-            result: None,
-            error: None,
-            logs: Vec::new(),
-            outbox_pending: false,
-            created_at: 0,
-            updated_at: 0,
-        }
-    }
-
-    /// `active` runs in their research phase ahead of `waiting` paused ones.
-    fn runs(active: usize, waiting: usize) -> Vec<RunSnapshot> {
-        std::iter::repeat_with(|| run(RunStatus::Active, Some(RUN_PHASE)))
-            .take(active)
-            .chain(std::iter::repeat_with(|| run(RunStatus::Paused, None)).take(waiting))
-            .collect()
-    }
-
-    fn ladder_workflows() -> Option<WorkflowChip> {
-        workflow_chip(&runs(LADDER_WORKFLOWS_ACTIVE, LADDER_WORKFLOWS_WAITING))
-    }
-
     /// Everything the bar's tests vary, defaulting to a plain idle bar at
     /// `BAR_WIDTH`, so each test names only what it actually exercises.
     struct Fixture<'a> {
@@ -3214,7 +3054,6 @@ mod tests {
         background_waiting: bool,
         lagging: bool,
         retry_info: Option<&'a RetryInfo>,
-        workflows: Option<WorkflowChip>,
         automations: AutomationChip,
         main_chat: bool,
         model_id: &'a str,
@@ -3250,7 +3089,6 @@ mod tests {
                 background_waiting: false,
                 lagging: false,
                 retry_info: None,
-                workflows: None,
                 automations: AutomationChip::default(),
                 main_chat: true,
                 model_id: MODEL_ID,
@@ -3290,7 +3128,6 @@ mod tests {
                 retry_info: self.retry_info,
                 thinking: Some(THINKING_LEVEL.into()),
                 fast: self.fast,
-                workflows: self.workflows,
                 permission_mode: self.permission_mode,
                 decisions: self.decisions,
                 account: self.account,
@@ -3540,7 +3377,6 @@ mod tests {
             retry_info: None,
             thinking: Some(LADDER_THINKING.into()),
             fast: true,
-            workflows: ladder_workflows(),
             permission_mode: PermissionMode::Yolo,
             decisions: None,
             account: None,
@@ -3565,7 +3401,6 @@ mod tests {
     enum Chip {
         Thinking,
         Fast,
-        Workflows,
         Yolo,
         Context,
     }
@@ -3598,24 +3433,17 @@ mod tests {
     /// one way and draws another still counts as absent.
     fn visible_chips(side: &Strip<'_>) -> Vec<Chip> {
         let text = side_text(side);
-        [
-            Chip::Thinking,
-            Chip::Fast,
-            Chip::Workflows,
-            Chip::Yolo,
-            Chip::Context,
-        ]
-        .into_iter()
-        .filter(|chip| match chip {
-            Chip::Thinking => text.contains(LADDER_THINKING),
-            Chip::Fast => text.contains(FAST_LABEL.trim()),
-            Chip::Workflows => text.contains(WORKFLOW_PREFIX.trim()),
-            Chip::Yolo => {
-                text.contains(YOLO_LABEL.trim()) || text.contains(YOLO_SHORT_LABEL.trim())
-            }
-            Chip::Context => text.contains(PERCENT_MARK),
-        })
-        .collect()
+        [Chip::Thinking, Chip::Fast, Chip::Yolo, Chip::Context]
+            .into_iter()
+            .filter(|chip| match chip {
+                Chip::Thinking => text.contains(LADDER_THINKING),
+                Chip::Fast => text.contains(FAST_LABEL.trim()),
+                Chip::Yolo => {
+                    text.contains(YOLO_LABEL.trim()) || text.contains(YOLO_SHORT_LABEL.trim())
+                }
+                Chip::Context => text.contains(PERCENT_MARK),
+            })
+            .collect()
     }
 
     /// An overdrawn bar does not fail on screen: ratatui clips it, and the
@@ -3656,67 +3484,6 @@ mod tests {
             assert!(
                 fewer.iter().all(|chip| more.contains(chip)),
                 "{MONOTONE_MSG}: {fewer:?} at {narrow}, {more:?} at {wide}"
-            );
-        });
-    }
-
-    #[test_case(0, 0 => None ; "nothing_running_draws_nothing")]
-    #[test_case(1, 0 => Some((" [wf: deep-research \u{b7} Research 2/3]".to_owned(), " [wf:1]".to_owned())) ; "one_active_run_is_named_with_its_phase")]
-    #[test_case(3, 0 => Some((" [wf:3 \u{b7} Research 2/3]".to_owned(), " [wf:3]".to_owned())) ; "several_active_runs_are_counted_with_the_newest_phase")]
-    #[test_case(0, 2 => Some((" [wf:0+2]".to_owned(), " [wf:0+2]".to_owned())) ; "waiting_alone_keeps_the_active_count")]
-    #[test_case(2, 1 => Some((format!(" {LADDER_WORKFLOW_CHIP}"), format!(" {LADDER_WORKFLOW_COUNTS}"))) ; "both")]
-    fn the_workflow_chip_names_the_runs_and_counts_them(
-        active: usize,
-        waiting: usize,
-    ) -> Option<(String, String)> {
-        workflow_chip(&runs(active, waiting)).map(|chip| (chip.named, chip.counts))
-    }
-
-    #[test]
-    fn a_run_without_a_declared_phase_is_named_alone() {
-        let chip = workflow_chip(&[run(RunStatus::Active, None)]).unwrap();
-
-        assert_eq!(chip.named, " [wf: deep-research]");
-    }
-
-    #[test]
-    fn a_wide_bar_draws_the_workflow_chip() {
-        with_ladder_ctx(|ctx| {
-            let side = right_side(ctx, LADDER_CWD, WIDE_BUDGET);
-            assert!(side_text(&side).contains(LADDER_WORKFLOW_CHIP));
-        });
-    }
-
-    /// Narrowing the bar squeezes the named chip to its counts before it
-    /// drops the chip, so the tiers seen walking down are named, then counts,
-    /// then nothing, with the counts tier actually visited.
-    #[test]
-    fn a_narrowing_bar_squeezes_the_workflow_chip_before_dropping_it() {
-        with_ladder_ctx(|ctx| {
-            let tiers: Vec<WorkflowTier> = (0..=WIDE_BUDGET)
-                .rev()
-                .map(|budget| {
-                    let text = side_text(&right_side(ctx, LADDER_CWD, budget));
-                    if text.contains(LADDER_WORKFLOW_CHIP) {
-                        WorkflowTier::Named
-                    } else if text.contains(LADDER_WORKFLOW_COUNTS) {
-                        WorkflowTier::Counts
-                    } else {
-                        WorkflowTier::Hidden
-                    }
-                })
-                .collect();
-            let mut seen = tiers.clone();
-            seen.dedup();
-
-            assert_eq!(
-                seen,
-                vec![
-                    WorkflowTier::Named,
-                    WorkflowTier::Counts,
-                    WorkflowTier::Hidden
-                ],
-                "{SHORT_WORKFLOWS_MSG}: {tiers:?}"
             );
         });
     }
@@ -3767,7 +3534,6 @@ mod tests {
     /// two are one control.
     #[test_case(StatusBarHitTarget::Context, GAUGE_COUNTS_GLYPHS ; "gauge_and_counter_open_context")]
     #[test_case(StatusBarHitTarget::Usage, SESSION_COST_TEXT ; "money_opens_usage")]
-    #[test_case(StatusBarHitTarget::Workflows, LADDER_WORKFLOW_CHIP ; "workflow_chip_opens_runs")]
     fn a_figure_is_hit_on_its_own_glyphs(target: StatusBarHitTarget, expected: &str) {
         with_ladder_ctx(|ctx| {
             let side = right_side(ctx, LADDER_CWD, WIDE_BUDGET);
@@ -4048,7 +3814,7 @@ mod tests {
                 ),
                 (
                     LIVE_ROW,
-                    [LADDER_WORKFLOW_CHIP, GAUGE_COUNTS_GLYPHS, SESSION_COST_TEXT].as_slice(),
+                    [GAUGE_COUNTS_GLYPHS, SESSION_COST_TEXT].as_slice(),
                 ),
             ] {
                 for chip in chips {
@@ -4076,7 +3842,6 @@ mod tests {
             goal: Some(&goal),
             active_tasks: 1,
             active_shells: 1,
-            workflows: ladder_workflows(),
             auto_scroll: false,
             ..Default::default()
         });
@@ -4961,7 +4726,7 @@ mod tests {
     }
 
     #[test_case(false; "plain")]
-    #[test_case(true; "goal_retry_workflows_sandbox")]
+    #[test_case(true; "goal_retry_sandbox")]
     fn activity_hits_follow_mode_shortening_and_never_claim_clipped_chips(crowded: bool) {
         let goal = active_goal();
         let retry = RetryInfo {
@@ -4977,7 +4742,6 @@ mod tests {
                 active_shells: 2,
                 goal: crowded.then_some(&goal),
                 retry_info: crowded.then_some(&retry),
-                workflows: crowded.then(ladder_workflows).flatten(),
                 sandbox: crowded.then_some(SANDBOX_NAME),
                 ..Default::default()
             });
@@ -5005,7 +4769,6 @@ mod tests {
                     StatusBarHitTarget::Tasks,
                     StatusBarHitTarget::Shells,
                     StatusBarHitTarget::Retry,
-                    StatusBarHitTarget::Workflows,
                     StatusBarHitTarget::Sandbox,
                 ] {
                     assert!(hits.iter().any(|hit| hit.target == target), "{target:?}");
@@ -6043,7 +5806,6 @@ mod tests {
             });
             let busy = render_at(Fixture {
                 width,
-                workflows: ladder_workflows(),
                 permission_mode: PermissionMode::Yolo,
                 ..Fixture::default()
             });
@@ -6071,7 +5833,7 @@ mod tests {
         );
     }
 
-    const ALL_CONTROLS: [StatusBarHitTarget; 11] = [
+    const ALL_CONTROLS: [StatusBarHitTarget; 10] = [
         StatusBarHitTarget::BackToMain,
         StatusBarHitTarget::Mode,
         StatusBarHitTarget::Model,
@@ -6080,7 +5842,6 @@ mod tests {
         StatusBarHitTarget::Autopilot,
         StatusBarHitTarget::Context,
         StatusBarHitTarget::Usage,
-        StatusBarHitTarget::Workflows,
         StatusBarHitTarget::Automations,
         StatusBarHitTarget::Retry,
     ];
@@ -6098,8 +5859,8 @@ mod tests {
     /// from the hits is one the scope refused rather than one the width dropped.
     const TASK_BAR_WIDTH: u16 = 200;
 
-    /// A task's bar still draws the session's workflow count and goal, because
-    /// they describe the run the task belongs to. Only the controls that read
+    /// A task's bar still draws the session's goal, because
+    /// it describes the run the task belongs to. Only the controls that read
     /// the transcript in front of you, leave it, or move the task itself to
     /// another model, level or retry answer the pointer.
     #[test]
@@ -6117,7 +5878,6 @@ mod tests {
             goal: Some(&goal),
             autopilot: Some(&autopilot),
             retry_info: Some(&retry),
-            workflows: ladder_workflows(),
             automations: AutomationChip {
                 armed: ARMED_AUTOMATIONS,
                 unseen_failures: 0,
@@ -6138,14 +5898,13 @@ mod tests {
     /// Every control that opens a command carries that command's scope, so the
     /// bar cannot refuse a click the palette accepts. `Mode`, `BackToMain`,
     /// `Retry` and `Thinking` are absent because their click runs no command.
-    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 11] = [
+    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 10] = [
         (StatusBarHitTarget::Account, "/accounts"),
         (StatusBarHitTarget::Model, "/model"),
         (StatusBarHitTarget::Goal, "/goal"),
         (StatusBarHitTarget::Autopilot, "/autopilot"),
         (StatusBarHitTarget::Context, "/context"),
         (StatusBarHitTarget::Usage, "/usage"),
-        (StatusBarHitTarget::Workflows, "/workflows"),
         (StatusBarHitTarget::Automations, "/automations"),
         (StatusBarHitTarget::Decisions, "/decisions"),
         (StatusBarHitTarget::TrustReview, "/mcp"),

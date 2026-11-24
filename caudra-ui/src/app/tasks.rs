@@ -26,7 +26,6 @@ use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::SessionId;
 use caudra_storage::messages::{Commission, CommissionState};
 use caudra_terminal_host::status::PaneSubagent;
-use caudra_workflow::{AgentRosterEntry, RosterState, RunSnapshot, RunStatus};
 use flume::{Receiver, TryRecvError};
 use serde::Serialize;
 use tracing::warn;
@@ -224,21 +223,10 @@ pub(crate) struct TaskInfo {
     pub(crate) focused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) runtime: Option<TaskCard>,
-    /// Set only on the picker's rows for workflow agents without a chat.
-    #[serde(skip)]
-    pub(crate) workflow: Option<WorkflowTask>,
     /// Set only on the picker's rows for commissions the main chat's agent requested, as its
     /// latest commission call saw each.
     #[serde(skip)]
     pub(crate) commission: Option<Box<WatchRequest>>,
-}
-
-/// A workflow agent the picker lists without a chat: the run that opens in
-/// the workflow inspector, and the roster state shown in place of a card's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkflowTask {
-    pub(crate) run_id: String,
-    pub(crate) state: &'static str,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -248,13 +236,9 @@ pub(super) struct TaskActivity {
 }
 
 impl TaskActivity {
-    /// Agents are counted once each, trusting the runtime over a workflow
-    /// roster over a chat, the same order the `/tasks` rows use. Shells are
-    /// counted as the Shell modal lists them.
     fn new<'a>(
         runtime: &[TaskCard],
         shells: Option<&ShellSnapshot>,
-        workflows: &[RunSnapshot],
         chats: impl Iterator<Item = TaskState<'a>>,
     ) -> Self {
         let mut tasks: HashMap<_, _> = runtime
@@ -262,11 +246,6 @@ impl TaskActivity {
             .filter(|task| task.kind == JobKind::Agent)
             .map(|task| (task.task_id.as_str(), task.active()))
             .collect();
-        for (run, agent, id) in roster_agents(workflows) {
-            tasks
-                .entry(id)
-                .or_insert(roster_status(run, agent) == TaskStatus::Working);
-        }
         for chat in chats {
             tasks
                 .entry(chat.id.as_ref())
@@ -279,39 +258,6 @@ impl TaskActivity {
                 .count(),
             shells: shell_modal::active_count(shells, runtime),
         }
-    }
-}
-
-/// Every workflow agent with a task id, newest run first.
-fn roster_agents(
-    workflows: &[RunSnapshot],
-) -> impl Iterator<Item = (&RunSnapshot, &AgentRosterEntry, &str)> {
-    workflows.iter().flat_map(|run| {
-        run.roster
-            .iter()
-            .filter_map(move |agent| Some((run, agent, agent.task_id.as_deref()?)))
-    })
-}
-
-/// Only an active run keeps its agents working: a paused or stopped one has
-/// nothing running under it, whatever its roster last said.
-fn roster_status(run: &RunSnapshot, agent: &AgentRosterEntry) -> TaskStatus {
-    match agent.state {
-        RosterState::Pending | RosterState::Running if run.status == RunStatus::Active => {
-            TaskStatus::Working
-        }
-        RosterState::Completed => TaskStatus::Done,
-        _ => TaskStatus::Error,
-    }
-}
-
-/// The roster state, or the run's when the run stopped under a live agent.
-fn roster_state(run: &RunSnapshot, agent: &AgentRosterEntry) -> &'static str {
-    match agent.state {
-        RosterState::Pending | RosterState::Running if run.status != RunStatus::Active => {
-            run.status.as_str()
-        }
-        state => state.as_str(),
     }
 }
 
@@ -829,23 +775,16 @@ impl App {
     }
 
     pub(crate) fn session_work(&self) -> SessionWork {
-        let workflow = self.workflow.runtime_handle();
         let foreground_tasks = self
             .chats
             .iter()
             .filter(|chat| chat.task_id().is_some() && chat.task_status() == TaskStatus::Working)
             .count();
-        let mut work = SessionWork::capture(None, workflow.as_ref(), foreground_tasks).with(
+        SessionWork::capture(None, foreground_tasks).with(
             self.session_tasks()
                 .map(SessionTasks::work)
                 .unwrap_or_default(),
-        );
-        work.running |= self
-            .workflow
-            .runs()
-            .iter()
-            .any(|run| run.status == RunStatus::Active);
-        work
+        )
     }
 
     /// Whether a run nobody prompted may start as far as the app knows: none of its own runs or
@@ -1018,7 +957,6 @@ impl App {
         TaskActivity::new(
             runtime.as_ref().map_or(&[], |runtime| runtime.cards()),
             self.shell_snapshot.get(),
-            self.workflow.runs(),
             self.chats.iter().filter_map(|chat| {
                 Some(TaskState {
                     id: chat.task_id()?,
@@ -1053,7 +991,6 @@ impl App {
                         .map(|_| card.map_or_else(|| chat.task_status(), runtime_status)),
                     focused: idx == self.active_chat,
                     runtime: card.cloned(),
-                    workflow: None,
                     commission: None,
                 }
             })
@@ -1075,64 +1012,31 @@ impl App {
                     status: Some(runtime_status(&task)),
                     focused: false,
                     runtime: Some(task),
-                    workflow: None,
                     commission: None,
                 }),
         );
         tasks
     }
 
-    /// The `/tasks` rows: every chat, then every workflow agent no chat here
-    /// stands for, then every commission the main chat's agent requested. A
-    /// chat without a runtime card takes its status from the roster first, as
-    /// [`TaskActivity`] counts it.
     pub(crate) fn picker_tasks(&self) -> Vec<TaskInfo> {
         let runtime = self.runtime_tasks();
         let mut tasks = self.chat_tasks(&runtime);
-        let mut rows: HashMap<Arc<str>, usize> = HashMap::with_capacity(tasks.len());
-        for (index, task) in tasks.iter().enumerate() {
-            rows.entry(Arc::clone(&task.id)).or_insert(index);
-        }
-        let mut seen = HashSet::new();
+        let mut rows: HashSet<_> = tasks.iter().map(|task| Arc::clone(&task.id)).collect();
         let listed = |card: &&TaskCard| match card.kind {
             JobKind::Agent => true,
             JobKind::Question => card.active(),
             JobKind::Shell => false,
         };
         for card in runtime.iter().filter(listed) {
-            if !rows.contains_key(card.task_id.as_str()) {
-                rows.insert(Arc::from(card.task_id.as_str()), tasks.len());
+            if rows.insert(Arc::from(card.task_id.as_str())) {
                 tasks.push(TaskInfo {
                     id: Arc::from(card.task_id.as_str()),
                     name: card.label.clone(),
                     status: Some(runtime_status(card)),
                     focused: false,
                     runtime: Some(card.clone()),
-                    workflow: None,
                     commission: None,
                 });
-            }
-        }
-        for (run, agent, id) in roster_agents(self.workflow.runs()) {
-            if !seen.insert(id) {
-                continue;
-            }
-            let status = roster_status(run, agent);
-            match rows.get(id).map(|&index| &mut tasks[index]) {
-                Some(task) if task.runtime.is_none() => task.status = Some(status),
-                Some(_) => {}
-                None => tasks.push(TaskInfo {
-                    id: Arc::from(id),
-                    name: agent.label.clone(),
-                    status: Some(status),
-                    focused: false,
-                    runtime: None,
-                    workflow: Some(WorkflowTask {
-                        run_id: run.run_id.clone(),
-                        state: roster_state(run, agent),
-                    }),
-                    commission: None,
-                }),
             }
         }
         tasks.extend(
@@ -1150,7 +1054,6 @@ impl App {
                         status: Some(commission_status(seen)),
                         focused: false,
                         runtime: None,
-                        workflow: None,
                         commission: Some(Box::new(request)),
                     })
                 }),
@@ -1210,14 +1113,14 @@ impl App {
 /// than a rebuild of every chat's row.
 pub(super) struct PickerInputs {
     runtime: Option<(SessionId, u64, u64)>,
-    stamps: [u64; 3],
+    stamps: [u64; 2],
     focused: usize,
     selected: Option<String>,
     chats: Vec<(Option<Arc<str>>, String, TaskStatus)>,
 }
 
 impl PickerInputs {
-    fn scalars(app: &App) -> (Option<(SessionId, u64, u64)>, [u64; 3]) {
+    fn scalars(app: &App) -> (Option<(SessionId, u64, u64)>, [u64; 2]) {
         let runtime = app.session_tasks().map(|runtime| {
             (
                 runtime.session_id(),
@@ -1225,8 +1128,7 @@ impl PickerInputs {
                 runtime.snapshot().revision(),
             )
         });
-        let [cards, detail] = app.task_history.stamps();
-        (runtime, [cards, detail, app.workflow.runs_stamp()])
+        (runtime, app.task_history.stamps())
     }
 
     fn capture(app: &App) -> Self {
@@ -1380,7 +1282,6 @@ pub(super) fn task_response_current(
             },
             subagent: None,
             run_id: BACKGROUND_EVENT_RUN_ID,
-            workflow: None,
             task: Some(Arc::clone(origin)),
         })
     })
@@ -1536,12 +1437,6 @@ impl App {
                     self.preview_task(&id);
                 }
             }
-            TaskPickerAction::Inspect { run_id, origin } => {
-                if let Some(id) = origin {
-                    self.preview_task(&id);
-                }
-                self.open_workflow_inspector(Some(&run_id));
-            }
             TaskPickerAction::Watch { request, origin } => {
                 if let Some(id) = origin {
                     self.preview_task(&id);
@@ -1556,15 +1451,7 @@ impl App {
     /// composer's top row advertises the picker as the way back out to every
     /// other task. Shell commands are not tasks and stay out of the count.
     pub(crate) fn task_hint_text(&self) -> Option<String> {
-        let mut roster_only: HashSet<_> = roster_agents(self.workflow.runs())
-            .map(|(_, _, id)| id)
-            .collect();
-        for chat in &self.chats {
-            if let Some(id) = chat.task_id() {
-                roster_only.remove(id.as_ref());
-            }
-        }
-        let count = self.chats.len().saturating_sub(1) + roster_only.len();
+        let count = self.chats.len().saturating_sub(1);
         if count == 0 {
             return None;
         }
@@ -1677,7 +1564,7 @@ mod tests {
             activity_card(OTHER_ID, status, JobKind::Shell),
         ];
         assert_eq!(
-            TaskActivity::new(&cards, None, &[], std::iter::empty()),
+            TaskActivity::new(&cards, None, std::iter::empty()),
             TaskActivity {
                 agents: usize::from(active),
                 shells: usize::from(active),
@@ -1693,7 +1580,7 @@ mod tests {
         let cards = [activity_card(TASK_ID, status, JobKind::Agent)];
         let chats = [state(&id, chat_status), state(&id, chat_status)];
         assert_eq!(
-            TaskActivity::new(&cards, None, &[], chats.into_iter()),
+            TaskActivity::new(&cards, None, chats.into_iter()),
             TaskActivity { agents, shells: 0 }
         );
     }
@@ -1717,61 +1604,14 @@ mod tests {
             state(&finished, TaskStatus::Error),
         ];
         assert_eq!(
-            TaskActivity::new(&cards, None, &[], chats.into_iter()),
+            TaskActivity::new(&cards, None, chats.into_iter()),
             TaskActivity {
                 agents: 1,
                 shells: 2
             }
         );
         assert_eq!(
-            TaskActivity::new(&[], None, &[], std::iter::empty()),
-            TaskActivity::default()
-        );
-    }
-
-    #[test_case(RosterState::Pending, true; "queued_agent")]
-    #[test_case(RosterState::Running, true; "running_agent")]
-    #[test_case(RosterState::Completed, false; "completed_agent")]
-    #[test_case(RosterState::Failed, false; "failed_agent")]
-    #[test_case(RosterState::Cancelled, false; "cancelled_agent")]
-    fn activity_counts_workflow_agents_not_runs(status: RosterState, active: bool) {
-        let mut run: RunSnapshot = serde_json::from_value(serde_json::json!({
-            "run_id": OTHER_ID, "display_name": BUILD_NAME, "workflow_name": BUILD_NAME,
-            "source_kind": "builtin", "status": "active", "revision": 1,
-            "execution_epoch": 1, "agent_budget": 1, "created_at": 0, "updated_at": 0,
-            "roster": [{
-                "call_key": 1, "label": BUILD_NAME, "task_id": TASK_ID,
-                "state": status, "tokens_used": 0, "duration_ms": 0
-            }]
-        }))
-        .unwrap();
-        let id = Arc::from(TASK_ID);
-        let count = |run: &RunSnapshot, runtime: &[TaskCard]| {
-            TaskActivity::new(
-                runtime,
-                None,
-                std::slice::from_ref(run),
-                [state(&id, TaskStatus::Working)].into_iter(),
-            )
-        };
-        assert_eq!(count(&run, &[]).agents, usize::from(active));
-        let terminal = [activity_card(TASK_ID, "cancelled", JobKind::Agent)];
-        assert_eq!(count(&run, &terminal), TaskActivity::default());
-        for status in [
-            RunStatus::Paused,
-            RunStatus::BudgetLimited,
-            RunStatus::Interrupted,
-            RunStatus::Completed,
-            RunStatus::Cancelled,
-            RunStatus::Failed,
-        ] {
-            run.status = status;
-            assert_eq!(count(&run, &[]), TaskActivity::default());
-        }
-        run.status = RunStatus::Active;
-        run.roster.clear();
-        assert_eq!(
-            TaskActivity::new(&[], None, &[run], std::iter::empty()),
+            TaskActivity::new(&[], None, std::iter::empty()),
             TaskActivity::default()
         );
     }

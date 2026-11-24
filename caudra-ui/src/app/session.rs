@@ -309,9 +309,9 @@ fn appended_len(merged: &HistorySnapshot, snapshot: &HistorySnapshot) -> Option<
     appended.then_some(known)
 }
 
-/// Whether `envelope` comes from the session's own run, not a task, workflow or subagent's.
+/// Whether `envelope` comes from the session's own run, not a task or subagent's.
 fn at_top_level(envelope: &Envelope) -> bool {
-    envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
+    envelope.subagent.is_none() && envelope.task.is_none()
 }
 
 impl App {
@@ -1237,8 +1237,7 @@ impl App {
         for envelope in running.envelopes() {
             let chat = match &envelope.task {
                 Some(task) => self.chat_for_task(&task.task_id),
-                None => (envelope.subagent.is_none() && envelope.workflow.is_none())
-                    .then_some(MAIN_CHAT),
+                None => (envelope.subagent.is_none()).then_some(MAIN_CHAT),
             };
             if let Some(chat) = chat {
                 let _ = self.chats[chat].handle_event(envelope.event, None);

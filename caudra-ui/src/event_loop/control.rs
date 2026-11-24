@@ -273,7 +273,7 @@ impl SessionControls<'_> {
                 }
             };
             if same_workspace {
-                held.push((runtime.id(), runtime.handles.transition_source(true)));
+                held.push((runtime.id(), runtime.handles.transition_source()));
             }
         }
         Ok(async move {
@@ -406,10 +406,8 @@ pub(super) fn prepare_workspace_rebind(
         .iter()
         .map(|&index| {
             let handles = &sessions[index].handles;
-            smol::block_on(SessionTransition::reserve_held(
-                handles.transition_source(true),
-            ))
-            .map_err(ControlError::Failed)
+            smol::block_on(SessionTransition::reserve_held(handles.transition_source()))
+                .map_err(ControlError::Failed)
         })
         .collect()
 }
@@ -1838,7 +1836,7 @@ mod tests {
         QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored,
         RunControl, STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest,
         TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
-        Transition, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+        Transition, WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1859,7 +1857,7 @@ mod tests {
     };
     use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{Feature, FeatureFlags, ModelPolicy, PermissionsConfig};
+    use caudra_config::{ModelPolicy, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
@@ -1879,7 +1877,6 @@ mod tests {
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_storage::{StateDir, model, state};
     use caudra_terminal_host::status::PaneState;
-    use caudra_workflow::WorkflowRequest;
     use caudra_workspace::{DirectoryNavigation, WorkspaceChangeService};
     use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
@@ -1930,9 +1927,7 @@ mod tests {
     };
     use crate::loading_screen::LoadProgress;
     #[cfg(unix)]
-    use crate::test_host::{
-        capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
-    };
+    use crate::test_host::{capped, joined_opener_on, opener_hosted, serving_host};
     use crate::test_host::{
         runtime_cancels, runtime_events, runtime_history, runtime_learner, runtime_queue,
         runtime_stored_history,
@@ -2869,7 +2864,6 @@ mod tests {
             event: AgentEvent::SessionState(Box::new(SessionStateChange::Selection(earlier))),
             subagent: None,
             run_id: runtime.app.run_id,
-            workflow: None,
             task: None,
         })));
         runtime.commit_selection();
@@ -3437,10 +3431,7 @@ mod tests {
         runtime.app.state.session = Arc::new(session);
         runtime.app.workspace_session = Some(workspace.clone());
         let context = smol::block_on(
-            caudra_agent::remote_project_context::load_remote_project_context(
-                &workspace,
-                FeatureFlags::all(),
-            ),
+            caudra_agent::remote_project_context::load_remote_project_context(&workspace),
         )
         .unwrap();
         runtime.app.remote_project_context = Some(Arc::clone(&context));
@@ -3555,12 +3546,6 @@ mod tests {
     impl TaskControl for Gated {
         fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
             self.runtime.task_control(target, operation)
-        }
-    }
-
-    impl WorkflowControl for Gated {
-        fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-            self.runtime.workflow_control(request)
         }
     }
 
@@ -3735,55 +3720,6 @@ mod tests {
 
         assert!(!watchdog.join().unwrap(), "{TITLE_STALLED}");
         assert!(taken, "{KEY_UNTAKEN_WHILE_NAMING}");
-        drive_while(&mut event_loop, |event_loop| {
-            event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
-        });
-        assert_eq!(
-            event_loop.sessions[0].app.state.session.title, LOCAL_TITLE,
-            "{TITLE_UNLANDED}"
-        );
-        event_loop.sessions.remove(0).handles.cancel();
-    }
-
-    const TITLE_WAITED_OUT_REWIND: &str =
-        "a title landing during a rewind must not wait on the loop for the rewind";
-    const PARK_NEVER_ENTERED: &str = "the workflow runtime never took the parking request";
-    const REWIND_UNSTARTED: &str = "the tab never started its rewind";
-
-    /// A generated title lands while the tab's runtime rewinds it and waits on a busy workflow
-    /// runtime for its workspace's tabs: the loop names the tab and paints without waiting the
-    /// rewind out, and the rewind lands once the workflow runtime is free.
-    #[test]
-    fn a_title_landing_during_a_rewind_never_waits_the_rewind_out() {
-        let (runtime, ctx, _turns, _changes) = runtime_scripted_tab(|_, _, ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        let id = runtime.id();
-        let workflow = runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded::<()>(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let park_entered = parked.recv_timeout(REPLY_DEADLINE);
-        let (named, watchdog) = release_after(lift);
-
-        event_loop.start_restore(0, Restore::Rewind { message: None });
-        let rewinding = event_loop.sessions[0].stepping();
-        event_loop
-            .handle_wake(Wake::Title(GeneratedTitle {
-                id,
-                result: Ok(LOCAL_TITLE.into()),
-            }))
-            .unwrap();
-        event_loop.paint().unwrap();
-        let _ = named.send(());
-
-        assert!(!watchdog.join().unwrap(), "{TITLE_WAITED_OUT_REWIND}");
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
-        assert!(rewinding, "{REWIND_UNSTARTED}");
-        land_step(&mut event_loop);
         drive_while(&mut event_loop, |event_loop| {
             event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
         });
@@ -3970,7 +3906,7 @@ mod tests {
                 branch: None,
                 changes: Changes::None,
             })),
-            _workflows: Vec::new(),
+            _holds: Vec::new(),
         });
 
         let exited = event_loop.shutdown(PaneState::Idle);
@@ -4648,10 +4584,8 @@ mod tests {
             .input_box
             .set_input(GUARDED_DRAFT.into());
         let handles = &event_loop.sessions[0].handles;
-        let reserved = smol::block_on(SessionTransition::reserve_held(
-            handles.transition_source(true),
-        ))
-        .unwrap();
+        let reserved =
+            smol::block_on(SessionTransition::reserve_held(handles.transition_source())).unwrap();
         event_loop.sessions[0].restore_transitions.push(reserved);
         let deadline = Instant::now() + REPLY_DEADLINE;
         while !event_loop.sessions[0].restore_transitions.is_empty() {
@@ -5852,7 +5786,6 @@ mod tests {
                 control: None,
             }),
             task: None,
-            workflow: None,
             run_id: runtime.app.run_id,
         });
         assert!(published.is_ok());
@@ -5987,7 +5920,7 @@ mod tests {
         resources.background = Some(tasks.clone());
         runtime.handles.read_resources.replace(Arc::new(resources));
         runtime.app.background = Some(tasks.clone());
-        let gate = smol::block_on(tasks.workflow_admission()).unwrap();
+        let gate = smol::block_on(tasks.admission()).unwrap();
         let (returned, finished) = flume::bounded(1);
         let watchdog = thread::spawn(move || {
             let stalled = finished.recv_timeout(REPLY_DEADLINE).is_err();
@@ -6290,7 +6223,6 @@ mod tests {
 
         use caudra_acp::{AcpHost, TabOpen};
         use caudra_agent::permissions::PermissionAnswer;
-        use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
             Controller, QueueRequest, SessionCommand, Transition, TransitionReceipt,
@@ -6301,14 +6233,13 @@ mod tests {
         use caudra_agent::{
             AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, SubagentInfo, steering_queue,
         };
-        use caudra_config::{Feature, PermissionsConfig, ToolKey};
+        use caudra_config::{PermissionsConfig, ToolKey};
         use caudra_providers::{
             ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage,
         };
         use caudra_storage::id::{ItemId, MessageId};
         use caudra_storage::sessions::PermissionMode;
         use caudra_storage::usage_ledger::LedgerPurpose;
-        use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
         use crossterm::event::KeyCode;
         use futures_lite::{
             future,
@@ -6318,7 +6249,7 @@ mod tests {
         use smol::{Async, Timer};
         use test_case::test_case;
 
-        use crate::agent::{ModelSlot, Settings};
+        use crate::agent::ModelSlot;
         use crate::app::App;
         use crate::app::tests::{BtwScript, btw_reply, gated_provider};
         use crate::components::permission_prompt::PermissionDecision;
@@ -6336,8 +6267,8 @@ mod tests {
             EDITED_PROMPT, GOAL_CONDITION, HISTORY_REPLY, INPUT_TEXT, LIVE_TASK, LOCAL_PROMPT,
             LoadProgress, Mode, Msg, NO_REPLACEMENT, OTHER_TASK, REMOTE_PROMPT, REPLY_DEADLINE,
             SessionRuntime, SessionTab, SpawnCtx, Status, gated_runtime, idle_runtime_with_context,
-            key, own_queue, queue_agrees, queue_revision, queue_runtime, queue_submit,
-            queued_message, stored_runtime_prepared,
+            key, queue_agrees, queue_revision, queue_runtime, queue_submit, queued_message,
+            stored_runtime_prepared,
         };
 
         const INITIALIZE: u64 = 1;
@@ -6361,7 +6292,6 @@ mod tests {
         const SECOND_PROMPT: u64 = 24;
         const SECOND_REMOTE: &str = "second remote prompt";
         const SCRIPTED_REPLY: &str = "scripted owner answer";
-        const NO_BOUNDARY: &str = "the session never took up the boundary";
         const QUESTION: &str = "which configuration should this session use?";
         const PRIVATE_REPLY: &str = "private configuration answer";
         const LOSING_REPLY: &str = "late losing answer";
@@ -6376,10 +6306,9 @@ mod tests {
         const CONTROLLER_PREFIX: &str = "ACP ";
         const BOUNDARY: &str = "_caudra/session/boundary";
         const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
-        const WORKFLOW_FEATURE: &str = "workflow";
         const AUTOMATION_FEATURE: &str = "automation";
         const RUNTIME_FEATURES: &str =
-            "a tab advertises what its runtime runs, and this one runs no workflows or automations";
+            "a tab advertises what its runtime runs, and this one runs no automations";
         const RETRY_NOW: &str = "_caudra/session/retryNow";
         const STRUCTURED_EVENT: &str = "_caudra/event";
         const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
@@ -6387,9 +6316,6 @@ mod tests {
         const STOPPED_TASK_RETRIED: &str =
             "a controller's retry of a task that is not running must be an error";
         const AFTER_BOUNDARY: &str = "do not show this before a reload";
-        const REVIEW_WORKFLOW: &str = "review-changes";
-        const WORKFLOW_BUDGET: u32 = 1;
-        const WORKING_DIRECTORY: &str = "Working directory: ";
         const IMAGE_SIDE: u32 = 4;
         const PNG_MIME: &str = "image/png";
         const SIDE_CALL: &str = "side-call";
@@ -6642,7 +6568,6 @@ mod tests {
                     event,
                     run_id,
                     subagent: None,
-                    workflow: None,
                     task: None,
                 })
                 .unwrap();
@@ -7262,7 +7187,6 @@ mod tests {
                             control: None,
                         }),
                         task: None,
-                        workflow: None,
                     })
                     .unwrap();
                 emit(
@@ -7457,44 +7381,6 @@ mod tests {
             let loaded = service(runtime, ctx, client.response(LOAD)).await;
             assert!(loaded.get("error").is_none(), "{loaded}");
             receipt
-        }
-
-        /// Applies `transition` and waits for the session to take up the boundary it opened.
-        async fn taken_up(runtime: &mut SessionRuntime, ctx: &SpawnCtx, transition: Transition) {
-            let watcher = runtime.handles.events.subscribe();
-            let receipt = runtime
-                .own(
-                    |reply| SessionCommand::Transition { transition, reply },
-                    ctx,
-                )
-                .unwrap();
-            drive(runtime, async {
-                while let Ok(event) = watcher.recv_event_async().await {
-                    if let SessionEvent::Boundary(snapshot) = event
-                        && snapshot.first_run_id == receipt.boundary_run_id
-                    {
-                        return;
-                    }
-                }
-                panic!("{NO_BOUNDARY}");
-            })
-            .await;
-        }
-
-        /// Has the tab's session take up `ctx`'s config, as a config reload does.
-        fn enable_workflows(runtime: &mut SessionRuntime, ctx: &mut SpawnCtx) {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-            let settings = Box::new(Settings {
-                config: ctx.config.clone(),
-                prompt_profiles: Arc::clone(&ctx.prompt_profiles),
-                mcp: runtime.mcp.handle.clone(),
-            });
-            runtime
-                .control(
-                    |reply| SessionCommand::ReloadSettings { settings, reply },
-                    ctx,
-                )
-                .unwrap();
         }
 
         fn restore() -> Transition {
@@ -7801,87 +7687,6 @@ mod tests {
         }
 
         #[test]
-        fn a_published_tab_lists_workflows_started_by_a_replacement_runtime() {
-            smol::block_on(Box::pin(async {
-                let (mut runtime, mut ctx) = idle_runtime_with_context();
-                let _receiver = own_queue(&mut runtime);
-                runtime.app.status = Status::Streaming;
-                let mut runtime = Box::new(runtime);
-                let served = host_for(&mut runtime, &mut ctx);
-                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
-                assert!(runtime.handles.read_resources.load().workflow.is_none());
-                enable_workflows(&mut runtime, &mut ctx);
-                runtime
-                    .app
-                    .permissions
-                    .set_session_mode(Some(PermissionMode::Yolo));
-                transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
-                let workflow = runtime.handles.workflow_handle().unwrap();
-                let started = workflow
-                    .request(WorkflowRequest::Start(LaunchRequest {
-                        name: REVIEW_WORKFLOW.into(),
-                        args: json!({"scope": LOCAL_PROMPT}),
-                        agent_budget: Some(WORKFLOW_BUDGET),
-                    }))
-                    .await
-                    .unwrap();
-                let WorkflowResponse::Started(started) = started else {
-                    panic!("expected a workflow run")
-                };
-                client.send(json!({"id": LIST, "method": "_caudra/task/list", "params": {"sessionId": runtime.id()}})).await;
-                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
-                assert_eq!(listed["result"]["workflows"].as_array().unwrap().len(), 1);
-                assert_eq!(
-                    listed["result"]["workflows"][0]["run_id"],
-                    json!(started.run_id)
-                );
-                leave(&mut runtime, &ctx, served).await;
-                runtime.handles.cancel();
-            }));
-        }
-
-        #[test]
-        fn a_local_cd_restarts_workflows_where_the_session_now_is() {
-            smol::block_on(Box::pin(async {
-                let (mut runtime, mut ctx, script) = scripted_runtime();
-                enable_workflows(&mut runtime, &mut ctx);
-                runtime
-                    .app
-                    .permissions
-                    .set_session_mode(Some(PermissionMode::Yolo));
-                taken_up(&mut runtime, &ctx, restore()).await;
-                assert!(runtime.handles.workflow_handle().is_some());
-                let destination = tempfile::tempdir().unwrap();
-                let cwd = destination.path().canonicalize().unwrap();
-                let cd = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
-                    cwd: cwd.clone(),
-                    permissions: PermissionsConfig::default(),
-                }));
-                taken_up(&mut runtime, &ctx, cd).await;
-                let workflow = runtime.handles.workflow_handle().unwrap();
-                let started = workflow
-                    .request(WorkflowRequest::Start(LaunchRequest {
-                        name: REVIEW_WORKFLOW.into(),
-                        args: json!({"scope": LOCAL_PROMPT}),
-                        agent_budget: Some(WORKFLOW_BUDGET),
-                    }))
-                    .await
-                    .unwrap();
-                assert!(matches!(started, WorkflowResponse::Started(_)));
-                let request = drive(&mut runtime, script.requests.recv_async())
-                    .await
-                    .unwrap();
-                let working_directory = format!("{WORKING_DIRECTORY}{}", cwd.display());
-                assert!(request.messages.iter().any(|message| {
-                    message
-                        .first_text_content()
-                        .is_some_and(|text| text.contains(&working_directory))
-                }));
-                runtime.handles.close();
-            }));
-        }
-
-        #[test]
         fn a_hub_aside_uses_the_replacement_apps_context() {
             smol::block_on(Box::pin(async {
                 let (mut runtime, mut ctx, _script) = scripted_runtime();
@@ -7993,12 +7798,10 @@ mod tests {
                 let features = features.as_array().unwrap();
                 assert!(features.contains(&json!("session/fork")));
                 assert!(features.contains(&json!("promptRetry")));
-                for absent in [WORKFLOW_FEATURE, AUTOMATION_FEATURE] {
-                    assert!(
-                        !features.contains(&json!(absent)),
-                        "{RUNTIME_FEATURES}: {absent}"
-                    );
-                }
+                assert!(
+                    !features.contains(&json!(AUTOMATION_FEATURE)),
+                    "{RUNTIME_FEATURES}"
+                );
                 let unsupported: Vec<_> = ControlCapabilities::all()
                     .iter()
                     .map(|capability| ControlError::Unsupported(capability.clone()).to_string())

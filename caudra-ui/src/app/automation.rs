@@ -607,10 +607,6 @@ impl App {
                 }
             }
             AutomationAction::Flash(message) => self.flash(escape_terminal_controls(&message)),
-            AutomationAction::OpenWorkflowRun(run_id) => {
-                self.automation_inspector.close();
-                self.open_workflow_inspector(Some(&run_id));
-            }
         }
     }
 

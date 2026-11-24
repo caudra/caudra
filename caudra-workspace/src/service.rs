@@ -937,7 +937,6 @@ pub enum ProjectAssetKind {
     Instructions,
     Skill,
     Command,
-    Workflow,
     Permissions,
 }
 
@@ -945,7 +944,6 @@ pub enum ProjectAssetKind {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectAssetTrust {
     Declarative,
-    ClientApprovalRequired,
     MixedReviewRequired,
 }
 

@@ -321,7 +321,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::task_runner::WorkflowHostContext;
+    use crate::agent::task_runner::TaskHostContext;
     use crate::agent::tool_dispatch::{MCP_NAME_SEPARATOR, MCP_THROUGH_CODE, TOOL_DISABLED_SUFFIX};
     use crate::background::BackgroundTasks;
     use crate::cancel::{CancelMap, CancelToken};
@@ -918,7 +918,7 @@ mod tests {
         fixture.prefix.model.supports_pdf = true;
         let provider = Arc::clone(&fixture.ctx.provider);
         let model = Arc::clone(&fixture.ctx.model);
-        let host = WorkflowHostContext::from_tool_context(
+        let host = TaskHostContext::from_tool_context(
             &fixture.ctx,
             Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
             Arc::new(|| AgentMode::Build),

@@ -15,13 +15,10 @@ use crate::event::{Audience, Event};
 use crate::host::{
     ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, GitCompare, GoalSet,
     HostError, HostResult, HttpResponse, Interruption, PublishReceipt, SendReceipt, SendStatus,
-    WorkflowStarted,
 };
 use crate::limits::LimitRefusal;
 use crate::untrusted::{UNTRUSTED_TAG, wrapped};
 
-/// The run id `start_workflow` answers in a dry run.
-pub const DRY_RUN_ID: &str = "dry-run";
 /// The message id replies, sends and publications answer in a dry run.
 pub const DRY_MESSAGE_ID: &str = "dry-run";
 /// The status of an `http` request the journal does not hold.
@@ -214,10 +211,6 @@ impl DryRunHost<'_> {
             }
             ActionRequest::Publish { .. } => published(Audience::Topic),
             ActionRequest::Broadcast { .. } => published(Audience::Broadcast),
-            ActionRequest::StartWorkflow(run) => ActionReply::WorkflowStarted(WorkflowStarted {
-                run_id: DRY_RUN_ID.to_owned(),
-                name: run.name.clone(),
-            }),
             ActionRequest::Message(_)
             | ActionRequest::Notify { .. }
             | ActionRequest::Pause { .. }

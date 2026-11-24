@@ -1,19 +1,18 @@
-//! What scripts write and read for decisions, in workflows and in code mode alike.
+//! What scripts write and read for decisions in the `code` tool.
 //!
 //! The questions and answers follow OpenAI Decisions: a list of named `predicate`, `choice`, and
 //! `score` questions, answered by a list in the same order. They are translated to the internal
-//! request at the edge, so the journal, redaction, the decision log, and both wire protocols keep
-//! the one internal shape. Reranking is built on the same internal questions.
+//! request at the edge, so redaction, the decision log, and both wire protocols keep the one
+//! internal shape. Reranking is built on the same internal questions.
 
 use std::ops::RangeInclusive;
 
 use serde_json::{Map, Value, json};
 
-use crate::host::{
-    DecisionRequest, MAX_DECISION_CHOICE_OPTIONS, MAX_DECISION_QUESTIONS,
-    MAX_DECISION_SCORE_LEVELS, MIN_DECISION_SCORE_LEVELS,
-};
-
+pub const MAX_DECISION_QUESTIONS: usize = 64;
+pub const MAX_DECISION_CHOICE_OPTIONS: usize = 255;
+pub const MIN_DECISION_SCORE_LEVELS: usize = 2;
+pub const MAX_DECISION_SCORE_LEVELS: usize = 10;
 pub const PREDICATE: &str = "predicate";
 pub const CHOICE: &str = "choice";
 pub const SCORE: &str = "score";
@@ -90,6 +89,15 @@ pub const RERANK_THRESHOLD_RANGE: &str = "rerank threshold must be a number from
 pub const RERANK_TOP_K_TYPE: &str = "rerank top_k must be a positive integer";
 pub const RERANK_ANSWER_MISSING: &str = "rerank got no relevance probability for candidate";
 const ANSWER_MISSING: &str = "the decision service gave no usable answer for";
+
+/// A decision in the internal shape: `questions` maps each id to its definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptedRequest {
+    pub state: Value,
+    pub questions: Value,
+    pub model: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
 
 /// The questions a script asked, kept to map the internal answers back in the script's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -352,7 +360,7 @@ pub struct RerankRequest {
 }
 
 /// One internal decision request per batch of [`MAX_RERANK_BATCH`] candidates, with its label.
-pub fn rerank_batches(request: &RerankRequest) -> Vec<(DecisionRequest, String)> {
+pub fn rerank_batches(request: &RerankRequest) -> Vec<(ScriptedRequest, String)> {
     let state = json!({ QUERY_FIELD: request.query });
     let batches = request.candidates.len().div_ceil(MAX_RERANK_BATCH);
     request
@@ -366,7 +374,7 @@ pub fn rerank_batches(request: &RerankRequest) -> Vec<(DecisionRequest, String)>
                 .map(|(offset, candidate)| (candidate_id(offset), rerank_question(candidate)))
                 .collect();
             (
-                DecisionRequest {
+                ScriptedRequest {
                     state: state.clone(),
                     questions: Value::Object(questions),
                     model: request.model.clone(),

@@ -155,12 +155,11 @@ Supported remote assets are:
 | Instructions | `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and `CODING_AGENT.md`, plus `.github/copilot-instructions.md` and `.caudra/instructions`. Directory scope decides where each applies |
 | Skills       | One-level `<name>/SKILL.md` under `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`                                                                                                                                                                 |
 | Commands     | Immediate Markdown files under `.caudra/commands`, `.claude/commands`, or `.opencode/commands`. They are prompt templates, not client shell scripts                                                                                                                           |
-| Workflows    | `.caudra/workflows/*.ts` and `*.js`, loaded only while `experimental.workflows` is on. Scripts require client approval before execution                                                                                                                                       |
 | Permissions  | The exact `.caudra/permissions.toml` file. Restrictive rules apply immediately. Allow rules require review                                                                                                                                                                    |
 
 Skill and command directories follow the order above, and Caudra uses the highest-priority remote tier. Project entries override same-named global entries. Instructions and skill text are model context, not permission grants.
 
-Workflow approval and permission-allow trust bind to the remote authority, authenticated principal, project, resource identity, revision, and source digest. Editing the asset invalidates its prior approval. A local checkout's trust does not authorize an identically named remote file. Invalid or stale assets fail closed. Caudra approvals cannot override server policy.
+Trust for permission allow rules binds to the remote authority, authenticated principal, project, resource identity, revision, and source digest. Editing the asset invalidates its prior approval. A local checkout's trust does not authorize an identically named remote file. Invalid or stale assets fail closed. Caudra approvals cannot override server policy.
 
 An asset Caudra does not recognise and a path the host cannot read are both skipped, and the session warns you with their paths. `.caudra/permissions.toml` fails the session instead when it is unreadable or invalid. [Context](/docs/context/#in-a-sandbox) describes how workspace and client instruction files combine.
 

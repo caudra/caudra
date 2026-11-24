@@ -15,12 +15,12 @@ use std::str::FromStr;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{AgentId, SessionId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
 use crate::topics::{MAX_PATTERNS, parse_pattern};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 use crate::{StateDir, StorageError};
 
 /// Schema 58: identities split from their aliases, definition revisions with

@@ -12,7 +12,6 @@ use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::MessageId;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
-use caudra_workflow::WorkflowEvent;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
@@ -37,7 +36,7 @@ use crate::learning::LearnedNotice;
 use crate::permissions::PermissionRequest;
 use crate::types::{
     AbandonReason, AgentEvent, Answerer, Envelope, PatchedFile, QuestionEvent, QueueConsumedItem,
-    SubagentInfo, TaskCard, TaskProvenance, TodoItem, WorkflowProvenance,
+    SubagentInfo, TaskCard, TaskProvenance, TodoItem,
 };
 
 /// An [`AgentEvent`] as a remote front end reads it. The tag is `type`, and
@@ -353,7 +352,6 @@ pub enum WireEvent {
         total: u32,
         cache: u32,
     },
-    Workflow(Box<WorkflowEvent>),
     CommissionSpan(Box<CommissionSpan>),
 }
 
@@ -540,7 +538,6 @@ pub struct WireEnvelope {
     pub event: WireEvent,
     pub subagent: Option<WireSubagentInfo>,
     pub run_id: u64,
-    pub workflow: Option<WorkflowProvenance>,
     pub task: Option<TaskProvenance>,
 }
 
@@ -550,14 +547,12 @@ impl From<&Envelope> for WireEnvelope {
             event,
             subagent,
             run_id,
-            workflow,
             task,
         } = envelope;
         Self {
             event: event.project(),
             subagent: subagent.project(),
             run_id: *run_id,
-            workflow: workflow.clone(),
             task: task.project(),
         }
     }
@@ -1027,7 +1022,6 @@ impl Project for AgentEvent {
                 total: *total,
                 cache: *cache,
             },
-            Self::Workflow(event) => WireEvent::Workflow(event.clone()),
             Self::CommissionSpan(span) => WireEvent::CommissionSpan(span.clone()),
         }
     }
@@ -1466,7 +1460,6 @@ impl FromWire for AgentEvent {
                 total,
                 cache,
             },
-            WireEvent::Workflow(event) => Self::Workflow(FromWire::from_wire(event)?),
             WireEvent::CommissionSpan(span) => Self::CommissionSpan(span),
         })
     }
@@ -1531,7 +1524,7 @@ pub(crate) mod tests {
     const MODEL_SUFFIX: &str = "(suffix)";
     const DOCUMENT_URL: &str = "https://example.com/a.pdf";
     const DECISION_CAUSE: &str = "slow engine";
-    const STOP_FAILURE: &str = "the workflow runtime is unavailable";
+    const STOP_FAILURE: &str = "the background runtime is unavailable";
     const REWRITE_GENERATION: u64 = 4;
     const DURATION_MS: u64 = 1_500;
     const MODEL_TOKENS: u32 = 321;
@@ -1548,7 +1541,6 @@ pub(crate) mod tests {
             event,
             subagent: None,
             run_id: RUN_ID,
-            workflow: None,
             task: None,
         }
     }
@@ -2207,12 +2199,6 @@ pub(crate) mod tests {
                 total: 2,
                 cache: 0,
             },
-            AgentEvent::Workflow(Box::new(WorkflowEvent::Log {
-                run_id: TASK_ID.to_owned(),
-                revision: 1,
-                at: 2,
-                message: TEXT.to_owned(),
-            })),
             AgentEvent::CommissionSpan(Box::new(CommissionSpan {
                 anchor: ItemId::generate(),
                 commission: CommissionId::generate(),
@@ -2259,12 +2245,6 @@ pub(crate) mod tests {
                 control: None,
             }),
             run_id: RUN_ID,
-            workflow: Some(WorkflowProvenance {
-                run_id: TASK_ID.to_owned(),
-                epoch: 1,
-                call_key: 2,
-                phase: None,
-            }),
             task: Some(Arc::new(TaskProvenance {
                 session_id: SessionId::generate(),
                 task_id: TASK_ID.to_owned(),
@@ -2338,11 +2318,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_envelope_carries_its_task_and_workflow() {
+    fn an_envelope_carries_its_task() {
         let sent = wire_json(&task_envelope());
         assert_eq!(sent["envelope"]["subagent"]["task_id"], TASK_ID);
         assert_eq!(sent["envelope"]["subagent"]["fast"], true);
-        assert_eq!(sent["envelope"]["workflow"]["workflow_call_key"], 2);
         assert_eq!(sent["envelope"]["task"]["task_id"], TASK_ID);
         assert_eq!(sent["envelope"]["run_id"], RUN_ID);
     }

@@ -115,8 +115,7 @@ pub(crate) const FEATURES: [&str; 31] = [
     SHELL_CONTROL_FEATURE,
 ];
 
-const SESSION_CONTROLS: [&str; 12] = [
-    "workflow",
+const SESSION_CONTROLS: [&str; 11] = [
     "automation",
     "goal",
     "autopilot",
@@ -191,7 +190,6 @@ fn session_features(
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
                 "session/rename" => &[UnsupportedControl::Title],
                 "task/guide" => &[UnsupportedControl::TaskGuidance],
-                "workflow" => &[UnsupportedControl::Workflow],
                 "automation" => &[UnsupportedControl::Automation],
                 "goal" => &[
                     UnsupportedControl::GoalState,
@@ -736,7 +734,6 @@ mod tests {
             BTW_NEW_THREAD_FEATURE,
             BTW_CLARIFY_FEATURE,
             BTW_CATCH_UP_FEATURE,
-            "workflow",
             "automation",
         ] {
             assert!(!features.contains(&feature), "{feature}");

@@ -1,9 +1,9 @@
 ---
 title: "Code"
-description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, workflows, and the decision engine through modules."
+description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, and the decision engine through modules."
 ---
 
-The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation, the host description, workflows, and automations](#tools-reached-from-code), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
+The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation, the host description, and automations](#tools-reached-from-code), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
 
 ```ts
 const { hits } = await history.search("flaky retry test", { since: "2026-09-01" });
@@ -45,7 +45,6 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
-| `workflow` | `list`, `validate`, `start`, `status`, `inspect`, `history`, `pause`, `resume`, `stop` |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
@@ -54,15 +53,15 @@ A call takes its required arguments in order, then one object of options, as in 
 `help` is available alongside `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
 
 - `await help()` lists every module, and whether this session can reach it now.
-- `await help("workflow")` returns a module's page with every call's signature.
+- `await help("history")` returns a module's page with every call's signature.
 - `await help("image.generate")` returns one call's full reference.
 - `await help("github")` returns an MCP server's tools and their signatures.
 
-The snippet returns or prints the page to read it, as in `return await help("workflow")`.
+The snippet returns or prints the page to read it, as in `return await help("history")`.
 
 A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
 
-Four calls require the model to read their reference first because their arguments are easy to get wrong: `history.search`, `history.read`, `image.generate`, and `workflow.start`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Every other call runs without this requirement.
+Some calls require the model to read their reference first, including `history.search`, `history.read`, and `image.generate`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Calls without this mark run without a reference check.
 
 ## Run time
 
@@ -110,7 +109,7 @@ Caudra does not resume a run whose `timeoutSec` deadline passed while it was sto
 
 Snippets run on QuickJS, compiled to WebAssembly and built into Caudra. The language is ES2022 with its standard built-ins, such as `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, and `Promise`. There is no Node.js or browser API: no `require`, `import`, `fetch`, `setTimeout`, `Intl`, file system, or network.
 
-A snippet cannot sleep or wait for time to pass. To follow something slow, such as a workflow run, the model starts it and checks on it in a later run, or waits for the report Caudra sends when the run finishes.
+A snippet cannot sleep or wait for time to pass.
 
 `Date.now()` and `new Date()` read a clock that starts at the time the run started and moves forward only when a call's answer arrives. A loop that reads the clock never sees it advance. The time zone is UTC. `Math.random()` is seeded for each run. Caudra records the seed and the time each answer arrived, so a [resumed run](#runs-that-caudra-stopped) sees the same values.
 
@@ -257,7 +256,7 @@ return ranked.map((entry) => issues[entry.index].number);
 | `await decisions.decide(input, questions, { model, timeout_ms })` | `{ model, answers, by_name }`: typed answers about `input` |
 | `await decisions.rerank(query, candidates, { threshold, top_k, model, timeout_ms })` | `[{ index, score }]`: the candidates relevant to `query`, best first |
 
-`decide()` takes the same questions as a workflow's [`decide()`](/docs/workflows/#typed-decisions): a list of `predicate`, `choice`, and `score` questions in the shape of OpenAI Decisions, each with a `name`. `input` is the state the questions are about, and it must stay within 1,500 bytes as JSON. Read an answer by its question's name, as in `result.by_name.urgent.probability`.
+`decide()` takes a list of `predicate`, `choice`, and `score` questions in the shape of OpenAI Decisions, each with a `name`. `input` is the state the questions are about, and it must stay within 1,500 bytes as JSON. Read an answer by its question's name, as in `result.by_name.urgent.probability`.
 
 `rerank()` judges up to 256 candidates, each a string or a small object. `index` is a candidate's position in `candidates`, and `score` is the probability that it is relevant. `threshold` drops candidates below it, and `top_k` keeps at most that many. Candidates go out 64 to a request, with up to 4 requests at once. Each request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) for every 16 candidates it holds, like Caudra's own reranking, unless the call passes a shorter `timeout_ms`. A `decide()` call waits up to `timeout_ms` from the configuration. An empty list returns `[]` without a request.
 
@@ -284,7 +283,6 @@ These built-in tools are not offered to the model on their own. The model calls 
 |---|---|
 | `await image.generate(prompt, out, { quality, size, images, aspect_ratio, seed })` | `image_generate` |
 | `await host.environment()` | `execution_environment` |
-| `await workflow.<action>(...)` | `workflow` |
 | `await automation.<action>(...)` | `automation` |
 | `await messaging.sessions()` | `list_sessions` |
 | `await messaging.send(target, text, { reply_to })` | `send_message` |
@@ -293,7 +291,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
 | `await messaging.commission(target, text)`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the workflow and automation runtime's own records, or the peer tools' answers.
+A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
 
 A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
 
@@ -338,7 +336,7 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
-| `image`, `host`, `workflow`, `automation` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
+| `image`, `host`, `automation` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |

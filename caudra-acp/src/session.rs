@@ -41,7 +41,6 @@ use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
     Abandonment, AgentEvent, Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, CompactOutcome,
     HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
-    WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
@@ -119,8 +118,7 @@ pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource t
 const UNTYPED_BLOB: &str = "no MIME type";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
-const BETWEEN_TURNS: [u64; 5] = [
-    WORKFLOW_EVENT_RUN_ID,
+const BETWEEN_TURNS: [u64; 4] = [
     BACKGROUND_EVENT_RUN_ID,
     MEMORY_EVENT_RUN_ID,
     HOST_EVENT_RUN_ID,
@@ -133,9 +131,8 @@ pub(crate) enum Submission {
     Compact,
 }
 
-/// The session's mode as its client last set it, which workflow agents,
-/// automation runs and autopilot's check-ins start in until a prompt sets
-/// the agent's own.
+/// The session's mode as its client last set it, which automation runs and
+/// autopilot's check-ins start in until a prompt sets the agent's own.
 #[derive(Clone, Default)]
 pub(crate) struct LiveMode(Arc<Mutex<AgentMode>>);
 
@@ -1168,13 +1165,11 @@ impl EventPump {
                 event,
                 subagent,
                 run_id,
-                workflow,
                 task,
             } = match wake {
                 Ok(envelope)
                     if envelope.subagent.is_none()
                         && envelope.task.is_none()
-                        && envelope.workflow.is_none()
                         && envelope.run_id < first_run_id =>
                 {
                     continue;
@@ -1609,7 +1604,7 @@ impl EventPump {
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
                         turn.update(plan, answers, run);
                     }
-                    if task.is_none() && workflow.is_none() {
+                    if task.is_none() {
                         outbound.todo_call_done(&event);
                     }
                     translate::tool_done(&event, &cwd, home.as_deref())
@@ -2587,7 +2582,6 @@ mod tests {
             task: None,
             subagent: None,
             run_id: ENVELOPE_RUN,
-            workflow: None,
         }
     }
 
@@ -2706,7 +2700,6 @@ mod tests {
                     history: Arc::default(),
                     answers: Arc::default(),
                     background: None,
-                    workflow: None,
                 }),
                 media: MediaStore::new(&state_dir()),
                 tab: false,
@@ -2845,7 +2838,6 @@ mod tests {
                     }),
                     run_id: PROMPTED_RUN,
                     task: None,
-                    workflow: None,
                 })
                 .unwrap();
             events
@@ -4967,7 +4959,6 @@ mod tests {
                     task: None,
                     subagent: subagent.clone(),
                     run_id: 0,
-                    workflow: None,
                 })
                 .unwrap();
 
@@ -4993,7 +4984,6 @@ mod tests {
                     task: None,
                     subagent,
                     run_id: 0,
-                    workflow: None,
                 })
                 .unwrap();
             let update = out_rx.recv_async().await.unwrap().message();
@@ -5045,7 +5035,6 @@ mod tests {
                         task: None,
                         subagent: None,
                         run_id: 0,
-                        workflow: None,
                     })
                     .unwrap();
                 feeds.push(event_tx);
@@ -5387,7 +5376,6 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            workflow_events: Vec::new(),
             automation_events: Vec::new(),
             mode: AgentMode::Build,
         }

@@ -3,9 +3,7 @@
 //! and the session runtime. [`manager::AutomationRuntime`] arms scripts, routes session signals
 //! to them, runs each firing on its own thread through the [`host`] bridge, performs `http()`
 //! off the actor through the [`http::HttpClient`] it is given, takes part in agent
-//! messaging through the session's [`messaging::Messaging`], starts workflow runs and fires
-//! `workflow_finished` through the session's [`workflows::Workflows`], and journals everything it
-//! does;
+//! messaging through the session's [`messaging::Messaging`], and journals everything it does;
 //! [`handle::AutomationHandle`] is its cloneable face, found by session id
 //! through [`handle::AutomationHandle::lookup`], and claims [`outbox`] deliveries without waiting
 //! on the runtime. [`busy`] derives a busy period's idle report for the frontend, and
@@ -33,4 +31,3 @@ pub mod store;
 #[cfg(debug_assertions)]
 pub mod testing;
 mod work_finished;
-pub mod workflows;

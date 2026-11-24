@@ -20,7 +20,6 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 use flume::TryRecvError;
 use serde::{Deserialize, Serialize};
@@ -44,7 +43,6 @@ use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
 use crate::tools::native::plan::PlanTarget;
 use crate::types::Answerer;
-use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource,
     McpCommand, McpHandle, Mention, PromptAdmission, QueueChangeRefusal, QueueDelivery,
@@ -137,8 +135,6 @@ pub enum UnsupportedControl {
     TaskGuidance,
     #[error("change goal continuation settings")]
     GoalState,
-    #[error("control workflows")]
-    Workflow,
     #[error("control automations")]
     Automation,
     #[error("cancel a specific run")]
@@ -253,8 +249,6 @@ pub enum ControlError {
     #[error(transparent)]
     Rewind(#[from] RewindError),
     #[error(transparent)]
-    Workflow(#[from] WorkflowError),
-    #[error(transparent)]
     Automation(#[from] AutomationError),
 }
 
@@ -265,18 +259,6 @@ impl ControlError {
         match self {
             Self::Closed | Self::BeingRemoved => QueueChangeRefusal::Closed.into(),
             error => error,
-        }
-    }
-}
-
-impl From<ControlError> for WorkflowError {
-    fn from(error: ControlError) -> Self {
-        match error {
-            ControlError::Closed | ControlError::Unsupported(UnsupportedControl::Workflow) => {
-                Self::Unavailable
-            }
-            ControlError::Workflow(error) => error,
-            error => Self::Internal(error.to_string()),
         }
     }
 }
@@ -374,20 +356,6 @@ impl TaskControl for BackgroundTasks {
             }
             .map_err(ControlError::Failed)
         })
-    }
-}
-
-pub type WorkflowFuture =
-    Pin<Box<dyn Future<Output = Result<WorkflowResponse, WorkflowError>> + Send>>;
-
-pub trait WorkflowControl: Send + Sync {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture;
-}
-
-impl WorkflowControl for WorkflowHandle {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let handle = self.clone();
-        Box::pin(async move { handle.request(request).await })
     }
 }
 
@@ -1069,13 +1037,12 @@ pub enum SessionCommand {
         worktree: Option<PathBuf>,
         reply: ControlReply<bool>,
     },
-    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
-    /// for a workspace transition the tab runs, answering once they are held. Without `hold` it
-    /// lets them go. Only a host serving the session across a link takes it: a tab running the
-    /// session in process holds its runtimes itself.
+    /// Holds the session's background tasks still for a workspace transition the tab runs,
+    /// answering once they are held. Without `hold` it lets them go. Only a host serving the
+    /// session across a link takes it: a tab running the session in process holds its runtimes
+    /// itself.
     HoldTransition {
         hold: bool,
-        workflow: bool,
         reply: ControlReply<()>,
     },
     /// Keeps `state` in the session's record from now on, and answers once it is stored.
@@ -1189,10 +1156,6 @@ pub enum SessionRequest {
     /// under the gate a task's kill takes.
     ResumeInterrupted {
         reply: ControlReply<()>,
-    },
-    Workflow {
-        request: WorkflowRequest,
-        reply: ControlReply<WorkflowResponse>,
     },
     Automation {
         request: AutomationRequest,
@@ -1433,7 +1396,6 @@ impl SessionRequest {
             Self::Task { .. } | Self::ShellStop { .. } | Self::ResumeInterrupted { .. } => {
                 UnsupportedControl::Tasks
             }
-            Self::Workflow { .. } => UnsupportedControl::Workflow,
             Self::Automation { .. } => UnsupportedControl::Automation,
         }
     }
@@ -1445,13 +1407,12 @@ impl SessionRequest {
             Self::ShellStop { reply, .. } | Self::ResumeInterrupted { reply } => {
                 reply.send(Err(error))
             }
-            Self::Workflow { reply, .. } => reply.send(Err(error)),
             Self::Automation { reply, .. } => reply.send(Err(error)),
         }
     }
 }
 
-pub trait SessionControl: RunControl + TaskControl + WorkflowControl + AutomationControl {
+pub trait SessionControl: RunControl + TaskControl + AutomationControl {
     fn capabilities(&self) -> ControlCapabilities;
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
     /// Forks the session on the host that runs it in another process, which runs the fork
@@ -1516,21 +1477,6 @@ impl TaskControl for SessionController {
                 .recv_async()
                 .await
                 .map_err(|_| ControlError::Closed)?
-        })
-    }
-}
-
-impl WorkflowControl for SessionController {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let controller = self.clone();
-        Box::pin(async move {
-            let (reply, response) = ControlReply::channel();
-            controller.request(SessionRequest::Workflow { request, reply })?;
-            response
-                .recv_async()
-                .await
-                .map_err(|_| WorkflowError::Unavailable)?
-                .map_err(Into::into)
         })
     }
 }
@@ -2099,7 +2045,6 @@ mod tests {
         AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
     };
     use caudra_automation::snapshot::PauseSource;
-    use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
     use futures_lite::future;
     use smol::Timer;
     use test_case::test_case;
@@ -2107,13 +2052,11 @@ mod tests {
     use super::{
         AgentCommand, AutomationControl, ControlCapabilities, ControlError, ControlReply,
         RunControl, RunController, SessionCommand, SessionControl, SessionController,
-        SessionRequest, UnsupportedControl, WorkflowControl,
+        SessionRequest, UnsupportedControl,
     };
 
-    const WORKFLOW_RUN: &str = "controlled-workflow";
-    const WORKFLOW_STORAGE_ERROR: &str = "workflow storage unavailable";
+    const TITLE: &str = "controlled-session";
     const REPLY_DEADLINE: Duration = Duration::from_secs(5);
-    const NO_WORKFLOW_REPLY: &str = "workflow control did not reply";
     const AUTOMATION_NAME: &str = "controlled-automation";
     const AUTOMATION_STORAGE_ERROR: &str = "automation storage unavailable";
     const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
@@ -2130,7 +2073,7 @@ mod tests {
         controller
             .request(
                 SessionCommand::SetTitle {
-                    title: WORKFLOW_RUN.into(),
+                    title: TITLE.into(),
                     reply,
                 }
                 .into(),
@@ -2142,7 +2085,7 @@ mod tests {
             else {
                 panic!("declared title control did not reach its owner");
             };
-            assert_eq!(title, WORKFLOW_RUN);
+            assert_eq!(title, TITLE);
             assert!(response.is_empty());
             reply.send(Ok(()));
             assert!(matches!(response.try_recv(), Ok(Ok(()))));
@@ -2164,10 +2107,6 @@ mod tests {
     fn unavailable_runtime_capabilities_keep_their_typed_domain_error() {
         let (controller, requests) = SessionController::channel(ControlCapabilities::default());
         assert_eq!(
-            smol::block_on(controller.workflow_control(WorkflowRequest::List)),
-            Err(WorkflowError::Unavailable)
-        );
-        assert_eq!(
             smol::block_on(controller.automation_control(AutomationRequest::List)),
             Err(AutomationError::Unavailable)
         );
@@ -2184,57 +2123,6 @@ mod tests {
             control.run_command(AgentCommand::CancelAll),
             Err(ControlError::Closed)
         ));
-    }
-
-    #[test_case(Ok(WorkflowResponse::Ack); "success")]
-    #[test_case(Err(WorkflowError::Storage(WORKFLOW_STORAGE_ERROR.into())); "typed_failure")]
-    fn workflow_control_keeps_the_request_and_typed_result(
-        expected: Result<WorkflowResponse, WorkflowError>,
-    ) {
-        let (controller, requests) = SessionController::channel(ControlCapabilities::all());
-        let control: &dyn SessionControl = &controller;
-        let result = smol::block_on(future::race(
-            async {
-                let (result, ()) = future::zip(
-                    control.workflow_control(WorkflowRequest::Stop {
-                        run_id: WORKFLOW_RUN.into(),
-                    }),
-                    async {
-                        let SessionRequest::Workflow { request, reply } =
-                            requests.recv_async().await.unwrap()
-                        else {
-                            panic!("workflow request changed its kind");
-                        };
-                        assert_eq!(
-                            request,
-                            WorkflowRequest::Stop {
-                                run_id: WORKFLOW_RUN.into()
-                            }
-                        );
-                        reply.send(expected.clone().map_err(Into::into));
-                    },
-                )
-                .await;
-                result
-            },
-            async {
-                Timer::after(REPLY_DEADLINE).await;
-                panic!("{NO_WORKFLOW_REPLY}");
-            },
-        ));
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn workflow_controller_reports_closed_receiver() {
-        let (controller, receiver) = SessionController::channel(ControlCapabilities::all());
-        drop(receiver);
-        let control: &dyn SessionControl = &controller;
-
-        assert_eq!(
-            smol::block_on(control.workflow_control(WorkflowRequest::List)),
-            Err(WorkflowError::Unavailable),
-        );
     }
 
     #[test_case(Ok(AutomationResponse::Ack); "success")]

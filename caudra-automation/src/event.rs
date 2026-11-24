@@ -9,8 +9,6 @@ use crate::untrusted::Untrusted;
 
 /// The most of a turn's final response an `idle` event carries.
 pub const MAX_LAST_RESPONSE_BYTES: usize = 32 * 1024;
-/// The most of a workflow report a `workflow_finished` event carries.
-pub const MAX_REPORT_BYTES: usize = 256 * 1024;
 /// The most of a commission's result or reason a `commission_finished` event carries.
 pub const MAX_COMMISSION_TEXT_BYTES: usize = 4 * 1024;
 /// The most evidence references a `commission_finished` event carries.
@@ -47,7 +45,6 @@ pub enum EventDetail {
     GoalFinished(GoalFinishedDetail),
     MessageReceived(MessageDetail),
     WorkFinished(WorkFinishedDetail),
-    WorkflowFinished(WorkflowFinishedDetail),
     CommissionFinished(CommissionFinishedDetail),
     Schedule {
         /// Unix seconds.
@@ -155,7 +152,6 @@ pub enum StartedBy {
         topic: Option<String>,
     },
     Background,
-    Workflow,
     Goal,
     Mailbox,
     /// Autopilot's implement turn, or its check-in on a resumed session.
@@ -222,20 +218,6 @@ pub struct WorkFinishedDetail {
     pub member: Option<String>,
     pub pause_reason: Option<PauseReason>,
     pub detail: Option<Untrusted>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowFinishedDetail {
-    pub run_id: String,
-    pub name: String,
-    pub workflow: String,
-    pub status: WorkflowStatus,
-    pub report: Option<Untrusted>,
-    pub result: Option<Untrusted>,
-    pub error: Option<Untrusted>,
-    pub scratch_dir: Option<String>,
-    pub agents: u32,
-    pub tokens: u64,
 }
 
 /// How a commission the session's agent requested finished, as the hub attests it.
@@ -383,21 +365,12 @@ pub enum CommissionOutcome {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowStatus {
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
 impl Event {
     pub fn to_tagged(&self) -> Value {
         serde_json::to_value(self).expect(PLAIN_JSON)
     }
 
-    /// Cuts the largest untrusted texts, reading a structured `result` as its JSON text, until
+    /// Cuts the largest untrusted texts, reading structured values as JSON text, until
     /// the compact tagged JSON takes at most `max_bytes`. Returns whether anything was cut.
     pub fn fit(&mut self, max_bytes: usize) -> bool {
         let mut cut = false;
@@ -449,11 +422,6 @@ impl Event {
                 );
             }
             EventDetail::WorkFinished(work) => texts.extend(work.detail.as_mut()),
-            EventDetail::WorkflowFinished(run) => texts.extend(
-                [run.report.as_mut(), run.result.as_mut(), run.error.as_mut()]
-                    .into_iter()
-                    .flatten(),
-            ),
             EventDetail::CommissionFinished(commission) => {
                 texts.extend(
                     [commission.result.as_mut(), commission.reason.as_mut()]
@@ -509,13 +477,8 @@ mod tests {
     const REASON: &str = "the runner is offline";
     const CWD: &str = "/srv/ci";
     const TEXT: &str = "build 812 failed";
-    const RUN_ID: &str = "run-1";
-    const WORKFLOW: &str = "triage";
-    const REPORT: &str = "two flaky tests";
-    const SCRATCH: &str = "/tmp/run-1";
     const COUNT: u32 = 2;
     const SECONDS: u64 = 30;
-    const TOKENS: u64 = 1_200;
     const COST: f64 = 0.25;
     const COMMISSION: &str = "com_01m7qdst9te079p239c89w1thb";
     const ASSIGNEE: &str = "@builder";
@@ -668,25 +631,6 @@ mod tests {
         })
     }
 
-    fn workflow_finished_detail() -> EventDetail {
-        workflow_finished_with(Untrusted::Json(json!({"passed": true})))
-    }
-
-    fn workflow_finished_with(result: Untrusted) -> EventDetail {
-        EventDetail::WorkflowFinished(WorkflowFinishedDetail {
-            run_id: RUN_ID.to_owned(),
-            name: WORKFLOW.to_owned(),
-            workflow: WORKFLOW.to_owned(),
-            status: WorkflowStatus::Interrupted,
-            report: Some(Untrusted::text(REPORT)),
-            result: Some(result),
-            error: None,
-            scratch_dir: Some(SCRATCH.to_owned()),
-            agents: COUNT,
-            tokens: TOKENS,
-        })
-    }
-
     fn commission_finished_detail() -> EventDetail {
         EventDetail::CommissionFinished(CommissionFinishedDetail {
             commission: COMMISSION.to_owned(),
@@ -805,19 +749,6 @@ mod tests {
         "pause_reason": "session_closed",
         "detail": { UNTRUSTED_TAG: DETAIL },
     }); "work_finished")]
-    #[test_case(workflow_finished_detail() => json!({
-        "trigger": "workflow_finished",
-        "run_id": RUN_ID,
-        "name": WORKFLOW,
-        "workflow": WORKFLOW,
-        "status": "interrupted",
-        "report": { UNTRUSTED_TAG: REPORT },
-        "result": { UNTRUSTED_TAG: {"passed": true} },
-        "error": null,
-        "scratch_dir": SCRATCH,
-        "agents": COUNT,
-        "tokens": TOKENS,
-    }); "workflow_finished")]
     #[test_case(commission_finished_detail() => json!({
         "trigger": "commission_finished",
         "commission": COMMISSION,
@@ -864,7 +795,6 @@ mod tests {
         "topic": null,
     }); "work")]
     #[test_case(StartedBy::Background => json!({"kind": "background"}); "background")]
-    #[test_case(StartedBy::Workflow => json!({"kind": "workflow"}); "workflow")]
     #[test_case(StartedBy::Goal => json!({"kind": "goal"}); "goal")]
     #[test_case(StartedBy::Mailbox => json!({"kind": "mailbox"}); "mailbox")]
     #[test_case(StartedBy::Autopilot => json!({"kind": "autopilot"}); "autopilot")]
@@ -919,7 +849,6 @@ mod tests {
     #[test_case(goal_finished_detail(); "goal_finished")]
     #[test_case(message_received_detail(); "message_received")]
     #[test_case(work_finished_detail(); "work_finished")]
-    #[test_case(workflow_finished_detail(); "workflow_finished")]
     #[test_case(commission_finished_detail(); "commission_finished")]
     #[test_case(schedule_detail(); "schedule")]
     fn stored_events_round_trip(detail: EventDetail) {
@@ -964,15 +893,16 @@ mod tests {
     }
 
     #[test]
-    fn fit_reads_a_structured_result_as_text() {
+    fn fit_reads_a_structured_value_as_text() {
         let items = vec![Value::from(FILLER); MAX_EVENT_BYTES];
-        let mut event = event(workflow_finished_with(Untrusted::Json(Value::Array(items))));
+        let mut event = event(idle_with(Untrusted::Json(Value::Array(items))));
         assert!(event.fit(MAX_EVENT_BYTES));
         let tagged = event.to_tagged();
         assert!(tagged.to_string().len() <= MAX_EVENT_BYTES);
-        let result = tagged["result"][UNTRUSTED_TAG].as_str().expect(NOT_TEXT);
+        let result = tagged["last_response"][UNTRUSTED_TAG]
+            .as_str()
+            .expect(NOT_TEXT);
         assert!(result.ends_with(CUT_MARKER));
-        assert_eq!(tagged["report"][UNTRUSTED_TAG], REPORT);
     }
 
     #[test]

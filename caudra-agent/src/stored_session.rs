@@ -547,7 +547,6 @@ pub(crate) mod tests {
             event,
             subagent: None,
             run_id: 0,
-            workflow: None,
             task: None,
         }
     }
