@@ -5,6 +5,7 @@ mod content;
 pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
+pub(crate) mod learning_salience;
 pub(crate) mod memory_nudge;
 mod note;
 pub(crate) mod output_pointers;
@@ -114,11 +115,12 @@ pub enum DecisionFeature {
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
+    LearningSalience,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -136,6 +138,7 @@ impl DecisionFeature {
         Self::CompactionRetention,
         Self::OutputPointers,
         Self::SourceCodeContext,
+        Self::LearningSalience,
         Self::Code,
     ];
 
@@ -161,6 +164,7 @@ impl DecisionFeature {
             Self::CompactionRetention => "compaction_retention",
             Self::OutputPointers => "output_pointers",
             Self::SourceCodeContext => "source_code_context",
+            Self::LearningSalience => "learning_salience",
         }
     }
 
@@ -187,6 +191,7 @@ impl DecisionFeature {
             Self::CompactionRetention => Some("compaction_retention"),
             Self::OutputPointers => Some("output_pointers"),
             Self::SourceCodeContext => Some("source_code_context"),
+            Self::LearningSalience => Some("learning_salience"),
         }
     }
 
@@ -229,6 +234,7 @@ impl DecisionFeature {
             Self::CompactionRetention => &features.compaction_retention,
             Self::OutputPointers => &features.output_pointers,
             Self::SourceCodeContext => &features.source_code_context,
+            Self::LearningSalience => &features.learning_salience,
         }
     }
 
@@ -254,7 +260,8 @@ impl DecisionFeature {
             | Self::SubagentRouting
             | Self::QuestionToolNudge
             | Self::MemoryRecall
-            | Self::MemoryNudge => config.timeout_ms,
+            | Self::MemoryNudge
+            | Self::LearningSalience => config.timeout_ms,
         }
     }
 
@@ -287,7 +294,8 @@ impl DecisionFeature {
             | Self::GoalPrescreen
             | Self::SubagentRouting
             | Self::QuestionToolNudge
-            | Self::MemoryNudge => None,
+            | Self::MemoryNudge
+            | Self::LearningSalience => None,
         }
     }
 }
@@ -583,6 +591,21 @@ impl Decisions {
             self.0.engine.clone(),
             self.0.key_source,
             Some(session),
+            self.0.permission_questions.clone(),
+            self.0.limits.clone(),
+        )
+    }
+
+    /// The same service with a spend queue of its own, for a caller that
+    /// books what its calls spent itself rather than leaving it to the
+    /// session's next turn.
+    pub fn apart(&self) -> Self {
+        Self::build(
+            self.0.config.clone(),
+            &self.0.state_dir,
+            self.0.engine.clone(),
+            self.0.key_source,
+            self.0.session,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
         )

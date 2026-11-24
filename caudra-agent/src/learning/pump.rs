@@ -11,22 +11,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::LearningTarget;
+use caudra_config::decisions::FeatureMode;
+use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
 use caudra_storage::learning::{FinishedRun, LearningProject, LearningRun, LearningStore};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
+use serde_json::json;
 use smol::Task;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::apply::{self, ApplyError, Evidence, Report};
-use super::digest::{self, Digest};
+use super::apply::{self, ApplyError, Evidence, Report, RunCounts};
+use super::digest::{self, Digest, Entry};
 use super::runner::{self, Shown, Spend};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
+use crate::decisions::DecisionFeature;
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::session::control::LearnerControl;
@@ -58,6 +63,9 @@ pub const PARTIAL: &str = "partial";
 /// Finished, but a file changed under it, so its history is read again.
 pub const CONFLICT: &str = "conflict";
 pub const FAILED: &str = "failed";
+/// The pre-screen judged every item routine, so no learner ran.
+pub const SKIPPED: &str = "skipped";
+pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
 pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
@@ -65,6 +73,9 @@ pub const TIMED_OUT: &str = "the learner timed out";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Items one run reads, oldest first; the rest wait for the next.
 const TIMELINE_LIMIT: usize = 20_000;
+/// Items the pre-screen scores per run, oldest first; the rest keep their
+/// signal's priority.
+const MAX_SCREENED: usize = 128;
 
 /// Whether a project's learner takes the empty-memory pace.
 fn early(empty_memory: bool, runs_today: usize) -> bool {
@@ -344,21 +355,23 @@ impl Shared {
             true => items.last().map_or(unsigned(until), |item| item.at_ms),
             false => unsigned(until),
         };
-        let mut digest = Digest::build(&items, window_end);
+        let screened = self.screen(begun.id, digest::entries(&items)).await;
+        let mut digest = Digest::pack(screened.entries, window_end);
         digest.truncated |= window_end < unsigned(until);
-        info!(%project, run = begun.id, typed, empty_memory, exchanges = digest.exchanges, truncated = digest.truncated, "continual learning run started");
-        let finished = match digest.exchanges {
-            0 => FinishedRun {
-                outcome: LEARNED.to_owned(),
-                model: String::new(),
-                tokens: 0,
-                summary: String::new(),
-                dropped: "[]".to_owned(),
-                through_ms: Some(signed(digest.through_ms)),
-                edits: Vec::new(),
-                transcript: None,
-            },
-            _ => self.learn(begun.id, &digest, &scope).await,
+        let skipped = screened.skipped;
+        info!(%project, run = begun.id, typed, empty_memory, items = digest.items, skipped, truncated = digest.truncated, "continual learning run started");
+        let finished = match (digest.items, skipped) {
+            (0, 0) => idle(LEARNED, String::new(), &digest, RunCounts::default()),
+            (0, _) => idle(
+                SKIPPED,
+                NOTHING_SALIENT.to_owned(),
+                &digest,
+                RunCounts {
+                    skipped,
+                    ..RunCounts::default()
+                },
+            ),
+            _ => self.learn(begun.id, &digest, &scope, skipped).await,
         };
         let notice = notice(begun.id, &finished);
         let store = self.store().await?;
@@ -385,8 +398,74 @@ impl Shared {
             .filter(|_| self.deps.targets.contains(&LearningTarget::Memory))
     }
 
-    /// Runs the learner on `digest` and applies what passes.
-    async fn learn(&self, run_id: i64, digest: &Digest, scope: &HistoryScope) -> FinishedRun {
+    /// Scores `entries` when the pre-screen is on. Enforced, it leaves out
+    /// the items judged routine and keeps the scores the digest packs by;
+    /// advised, it only logs what it would leave out.
+    async fn screen(&self, run_id: i64, mut entries: Vec<Entry>) -> Screened {
+        let feature = DecisionFeature::LearningSalience;
+        let Some(decisions) = self
+            .host
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&feature))
+        else {
+            return Screened {
+                entries,
+                skipped: 0,
+            };
+        };
+        let decisions = decisions.apart();
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"learning_run": run_id}));
+        for entry in entries.iter_mut().take(MAX_SCREENED) {
+            entry.salience = decisions.learning_salience(entry, &context).await;
+        }
+        for ((provider, model), spent) in decisions.take_spend() {
+            self.deps.spend.events.try_send(AgentEvent::ModelUsage {
+                usage: spent.usage,
+                cost: spent.cost,
+                billing: Billing::Api,
+                provider,
+                model,
+                purpose: LedgerPurpose::Decision,
+                account: None,
+            });
+        }
+        let threshold = decisions.config().thresholds.routing_confidence;
+        let routine = |entry: &Entry| {
+            entry
+                .salience
+                .is_some_and(|salience| salience.routine >= threshold)
+        };
+        let skipped = entries.iter().filter(|entry| routine(entry)).count();
+        let mode = decisions.mode(&feature);
+        if *mode == FeatureMode::Enforce {
+            entries.retain(|entry| !routine(entry));
+            return Screened { entries, skipped };
+        }
+        if *mode == FeatureMode::Advise {
+            info!(project = %self.project.label, run = run_id, would_skip = skipped, of = entries.len(), would_skip_run = skipped == entries.len(), "learning salience advice");
+        }
+        for entry in &mut entries {
+            entry.salience = None;
+        }
+        Screened {
+            entries,
+            skipped: 0,
+        }
+    }
+
+    /// Runs the learner on `digest` and applies what passes. `skipped` items
+    /// were left out by the pre-screen.
+    async fn learn(
+        &self,
+        run_id: i64,
+        digest: &Digest,
+        scope: &HistoryScope,
+        skipped: usize,
+    ) -> FinishedRun {
         let files = self.files().await;
         let memory = self.memory();
         let memory_view = match &memory {
@@ -420,6 +499,10 @@ impl Shared {
             },
         )
         .await;
+        let skipped_only = RunCounts {
+            skipped,
+            ..RunCounts::default()
+        };
         let failed =
             |summary: String, model: String, tokens: u64, transcript: Option<String>| FinishedRun {
                 outcome: FAILED.to_owned(),
@@ -427,6 +510,8 @@ impl Shared {
                 tokens,
                 summary,
                 dropped: "[]".to_owned(),
+                counts: skipped_only.json(),
+                contradicted: "[]".to_owned(),
                 through_ms: None,
                 edits: Vec::new(),
                 transcript,
@@ -436,6 +521,7 @@ impl Shared {
             model,
             tokens,
             transcript,
+            stopped,
         }) = ran
         else {
             return failed(TIMED_OUT.to_owned(), String::new(), 0, None);
@@ -444,9 +530,16 @@ impl Shared {
             Ok(report) => report,
             Err(error) => return failed(error, model, tokens, transcript),
         };
+        let (through_ms, truncated) = match stopped {
+            None => (Some(digest.through_ms), digest.truncated),
+            Some(cap) => {
+                info!(project = %self.project.label, run = run_id, cap, "the learner reported after reaching its budget");
+                (digest.read_through(&report.cited()), true)
+            }
+        };
         match self.apply(run_id, &report, files, memory, scope).await {
-            Ok((applied, dropped)) => FinishedRun {
-                outcome: match (applied.conflicts.is_empty(), digest.truncated) {
+            Ok(applied) => FinishedRun {
+                outcome: match (applied.applied.conflicts.is_empty(), truncated) {
                     (false, _) => CONFLICT,
                     (true, true) => PARTIAL,
                     (true, false) => LEARNED,
@@ -455,12 +548,17 @@ impl Shared {
                 model,
                 tokens,
                 summary: report.summary.trim().to_owned(),
-                dropped,
-                through_ms: applied
-                    .conflicts
-                    .is_empty()
-                    .then_some(signed(digest.through_ms)),
-                edits: applied.edits,
+                dropped: applied.dropped,
+                counts: RunCounts {
+                    skipped,
+                    ..applied.applied.counts
+                }
+                .json(),
+                contradicted: applied.contradicted,
+                through_ms: through_ms
+                    .filter(|_| applied.applied.conflicts.is_empty())
+                    .map(signed),
+                edits: applied.applied.edits,
                 transcript,
             },
             Err(error) => failed(error.to_string(), model, tokens, transcript),
@@ -474,7 +572,7 @@ impl Shared {
         files: Vec<InstructionFile>,
         memory: Option<Arc<MemoryStore>>,
         scope: &HistoryScope,
-    ) -> Result<(apply::Applied, String), LearnError> {
+    ) -> Result<Recorded, LearnError> {
         let evidence = self.evidence(report, scope).await?;
         let plan = apply::validate(report, &files, memory.is_some(), &evidence);
         let writes: Vec<LockKey> = files
@@ -483,9 +581,14 @@ impl Shared {
             .collect();
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
         let dropped = serde_json::to_string(&plan.dropped).unwrap_or_default();
+        let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
         let applied =
             smol::unblock(move || apply::apply(&plan, &files, memory.as_deref(), run_id)).await?;
-        Ok((applied, dropped))
+        Ok(Recorded {
+            applied,
+            dropped,
+            contradicted,
+        })
     }
 
     /// The cited references that name a stored session of this project.
@@ -554,6 +657,37 @@ impl Shared {
     }
 }
 
+/// The digest's items once the pre-screen had its say.
+struct Screened {
+    entries: Vec<Entry>,
+    /// Items left out as routine.
+    skipped: usize,
+}
+
+/// What applying a report changed, with what it refused and the notes it
+/// found contradicted, as the run row keeps them.
+struct Recorded {
+    applied: apply::Applied,
+    dropped: String,
+    contradicted: String,
+}
+
+/// A run that needed no learner: the cursor moves to the digest's end.
+fn idle(outcome: &str, summary: String, digest: &Digest, counts: RunCounts) -> FinishedRun {
+    FinishedRun {
+        outcome: outcome.to_owned(),
+        model: String::new(),
+        tokens: 0,
+        summary,
+        dropped: "[]".to_owned(),
+        counts: counts.json(),
+        contradicted: "[]".to_owned(),
+        through_ms: Some(signed(digest.through_ms)),
+        edits: Vec::new(),
+        transcript: None,
+    }
+}
+
 fn notice(run_id: i64, finished: &FinishedRun) -> LearnedNotice {
     let count = |target: LearningTarget| {
         finished
@@ -604,6 +738,8 @@ mod tests {
             tokens: 0,
             summary: String::new(),
             dropped: String::new(),
+            counts: String::new(),
+            contradicted: String::new(),
         }
     }
 

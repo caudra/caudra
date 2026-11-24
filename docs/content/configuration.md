@@ -835,6 +835,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `compaction_retention` | `enforce` | `off`, `shadow`, `enforce` | During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts. |
 | `output_pointers` | `advise` | `off`, `shadow`, `advise` | When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines. |
 | `source_code_context` | `enforce` | `off`, `shadow`, `enforce` | In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text. |
+| `learning_salience` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a learning run, score each item of its digest by how likely a later session would act differently for knowing it. `enforce` leaves out the items judged routine at `routing_confidence`, fills the digest with the likeliest first, and skips the run, with no learner model call, when nothing is left. `advise` only logs what it would leave out. Sends a redacted excerpt of each item. |
 
 #### `decisions.thresholds`
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::history::HistoryProject;
-use caudra_agent::learning::apply::{self, Dropped, Reverted};
+use caudra_agent::learning::apply::{self, Dropped, Reverted, RunCounts};
 use caudra_agent::learning::pump::FAILED;
 use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
 use caudra_agent::memory::store::{MemoryStore, now_ms};
@@ -333,6 +333,7 @@ fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, Session
             Ok(LearnRun {
                 edits: store.edits(run.id)?,
                 dropped: serde_json::from_str::<Vec<Dropped>>(&run.dropped).unwrap_or_default(),
+                counts: serde_json::from_str::<RunCounts>(&run.counts).unwrap_or_default(),
                 run,
             })
         })
@@ -386,6 +387,7 @@ mod tests {
 
     use super::{
         LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, REVERTED, RUN_ENDED, RUN_STARTED,
+        RunCounts,
     };
     use crate::app::App;
     use crate::app::permission_editor::ConversationPermissions;
@@ -424,6 +426,8 @@ mod tests {
             tokens: 0,
             summary: String::new(),
             dropped: NO_EVIDENCE.to_owned(),
+            counts: RunCounts::default().json(),
+            contradicted: "[]".to_owned(),
             through_ms: Some(2),
             edits: vec![LearningEdit {
                 target: LearningTarget::Project.as_str().to_owned(),

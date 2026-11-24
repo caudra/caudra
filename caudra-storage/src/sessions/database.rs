@@ -161,6 +161,15 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 61.
+#[cfg(test)]
+macro_rules! learning_outcomes_downgrade {
+    () => {
+        "ALTER TABLE learning_runs DROP COLUMN kind; ALTER TABLE learning_runs DROP COLUMN counts; \
+         ALTER TABLE learning_runs DROP COLUMN contradicted;"
+    };
+}
+
 /// Undoes schema 60.
 #[cfg(test)]
 macro_rules! workflows_downgrade {
@@ -180,7 +189,8 @@ macro_rules! workflows_downgrade {
     };
 }
 #[cfg(test)]
-pub(crate) const WORKFLOWS_DOWNGRADE: &str = workflows_downgrade!();
+pub(crate) const WORKFLOWS_DOWNGRADE: &str =
+    concat!(learning_outcomes_downgrade!(), workflows_downgrade!());
 
 /// Undoes schema 59.
 #[cfg(test)]
@@ -257,12 +267,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 60 to 52, for the tests here and in the modules below that
+/// Undoes schemas 61 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            learning_outcomes_downgrade!(),
             workflows_downgrade!(),
             worktree_origins_downgrade!(),
             messaging_downgrade!(),
@@ -329,7 +340,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 60;
+const SCHEMA_VERSION: i64 = 61;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1232,6 +1243,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 60,
         sql: DROP_WORKFLOWS,
     },
+    Migration {
+        from: 60,
+        to: 61,
+        sql: crate::learning::RUN_OUTCOME_COLUMNS,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1600,7 +1616,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1631,7 +1647,8 @@ fn full_schema() -> String {
         crate::commit_origins::TABLE,
         crate::board::TABLES,
         MESSAGING_SCHEMA.concat(),
-        crate::worktree_origins::TABLE
+        crate::worktree_origins::TABLE,
+        crate::learning::RUN_OUTCOME_COLUMNS
     )
 }
 
@@ -8743,10 +8760,17 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const WORKTREE_ORIGINS_DOWNGRADE: &str =
-        concat!(workflows_downgrade!(), worktree_origins_downgrade!());
+    const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        learning_outcomes_downgrade!(),
+        workflows_downgrade!(),
+        worktree_origins_downgrade!()
+    );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
+    const LEARNING_OUTCOMES_DOWNGRADE: &str = learning_outcomes_downgrade!();
+    const LEARNING_OUTCOMES_PREVIOUS_SCHEMA: i64 = 60;
+    const OLD_RUN_KEPT: &str = "a run stored before schema 61 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!()
@@ -8759,6 +8783,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -8767,6 +8792,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -8776,6 +8802,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -16577,6 +16604,53 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn learning_outcomes_migration_keeps_old_runs() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(LEARNING_OUTCOMES_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO learning_runs (project, started_ms, from_ms, through_ms, outcome) \
+                 VALUES ('/p', 1, 0, 0, 'learned')",
+                [],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", LEARNING_OUTCOMES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let row: (String, String, String) = migrated
+            .connection
+            .query_row(
+                "SELECT kind, counts, contradicted FROM learning_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("learn".to_owned(), "{}".to_owned(), "[]".to_owned()),
+            "{OLD_RUN_KEPT}"
+        );
+    }
+
+    #[test]
     fn worktree_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -16651,6 +16725,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                learning_outcomes_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),
                 messaging_downgrade!(),
@@ -17678,6 +17753,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
                     .replace(SESSIONS_LISTING_INDEX, "")
@@ -17808,6 +17884,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
                     .replace(SESSIONS_LISTING_INDEX, "")

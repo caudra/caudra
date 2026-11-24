@@ -1231,6 +1231,15 @@ version = 8
 # Type: string.
 # source_code_context = "enforce"
 
+# Before a learning run, score each item of its digest by how likely a later
+# session would act differently for knowing it. `enforce` leaves out the items
+# judged routine at `routing_confidence`, fills the digest with the likeliest
+# first, and skips the run, with no learner model call, when nothing is left.
+# `advise` only logs what it would leave out. Sends a redacted excerpt of each
+# item. Modes: off, shadow, advise, enforce.
+# Type: string.
+# learning_salience = "enforce"
+
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
 # goal prescreening skips at or below its own, and enforcing rerank features

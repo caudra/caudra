@@ -23,11 +23,28 @@ The first run in a project reads the last 7 days. Each later run reads from wher
 
 ## What it reads
 
-The learner starts from a digest of the project's conversations since its last run. It includes every message you typed, the answer you replied to, and whether you cut that answer off, refused a call, or a tool failed. Caudra redacts the digest before the model sees it. The digest holds at most 48 KiB, and each exchange carries a history reference.
+The learner starts from a digest of the project's conversations since its last run. Each item in the digest carries a history reference and is one of these:
 
-The learner is a read-only subagent on the **Learn** model job. It checks each candidate against the project's history with `history.search` and `history.read` in [`code`](/docs/code/), and against what memory and the instruction files already say. Its history access is held to the current project, so a fact from another project can never reach a committed file. Its own conversation is kept in memory only, and later runs never read it.
+- An exchange: a message you typed and the answer you replied to.
+- A correction: an exchange where you cut the answer off or refused a call.
+- A discovery: a tool call that failed and a later call of the same tool in that turn that worked, with short excerpts of both calls and the error. A turn contributes at most 3.
+- The summary Caudra wrote when it compacted a conversation.
 
-A run stops, and changes nothing, after 40 tool calls, 300,000 tokens, or 20 minutes.
+Caudra redacts the digest before the model sees it. The digest holds at most 48 KiB. When the history is longer, the oldest items fill the first half, and corrections, then discoveries, then plain exchanges fill the rest. After the [pre-screen](#the-pre-screen), the items it scored highest go first instead. The items stay in time order, and the next run starts from the oldest item left out.
+
+The main session already writes memory notes as it works, so the learner looks for what it missed: a correction nobody wrote down, a fix that took several attempts, a preference you repeated.
+
+### The pre-screen
+
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `learning_salience` decision feature scores the first 128 items of each run before the learner starts, from routine to worth keeping. It sends redacted excerpts of each item. An item is routine when its probability of being routine is at or above `thresholds.routing_confidence`.
+
+In `enforce`, the default, Caudra leaves routine items out of the digest. When every item is routine, the run is recorded as `skipped` without a model call, and the next run starts after this history. In `advise`, Caudra keeps every item and only logs what it would have left out. The spend is recorded under the `decision` purpose in `/usage`.
+
+### The run
+
+The learner is a read-only subagent on the **Learn** model job. It checks each candidate against the project's history with `history.search` and `history.read` in [`code`](/docs/code/), looking for the same fact in another session and for later history that contradicts it. It also checks what memory and the instruction files already say. Its history access is held to the current project, so a fact from another project can never reach a committed file. Its own conversation is kept in memory only, and later runs never read it.
+
+A run has a budget of 40 tool calls and 300,000 tokens. When it runs out, the learner gets one more turn without tools to report what it found so far, and the next run starts after the last item that report cites. A run that lasts 20 minutes stops and changes nothing.
 
 ## Where it writes
 
@@ -60,6 +77,8 @@ Caudra applies these rules:
 - A file is created only when the learner has something to write to it.
 - Before it writes `AGENTS.local.md`, Caudra adds the file to the `.gitignore` beside it, creating `.gitignore` if there is none, even outside a git repository. It skips this when git already ignores the file. The line stays when you revert a change, and `/learn` does not list it.
 
+The learner can also report a memory note that later history contradicts, with the references that show it. Caudra records it with the run and changes nothing.
+
 Caudra drops an item that breaks a rule, records the reason, and applies the remaining items. Before each write, it compares the file with the copy the learner was shown. If you changed the file meanwhile, Caudra leaves it alone and reads that history again on the next run.
 
 Memory notes the learner writes are journaled with the origin `learner:<run>`, so the [`/memory` inspector](/docs/memory/#the-inspector) shows where they came from.
@@ -68,7 +87,7 @@ Memory notes the learner writes are journaled with the origin `learner:<run>`, s
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
 
-`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons.
+`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons. Under each run, a line counts the items the learner proposed, applied, found already written, dropped by reason, and left out because the file changed, and the digest items the pre-screen left out.
 
 | Key | Action |
 | --- | --- |

@@ -22,8 +22,8 @@ const PAUSE_OPERATION: &str = "learning pause";
 const REVERT_OPERATION: &str = "learning edit revert";
 const RUNNING: &str = "running";
 const INTERRUPTED: &str = "interrupted";
-const RUN_COLUMNS: &str =
-    "id, started_ms, finished_ms, from_ms, through_ms, outcome, model, tokens, summary, dropped";
+const RUN_COLUMNS: &str = "id, started_ms, finished_ms, from_ms, through_ms, outcome, model, tokens, \
+     summary, dropped, counts, contradicted";
 const EDIT_COLUMNS: &str = "run_id, seq, target, path, before, after, evidence, reverted_ms";
 const TRANSCRIPT_FIELD: &str = "learning_transcripts.body";
 /// Runs per project whose transcript is kept; older ones lose it.
@@ -65,6 +65,14 @@ CREATE TABLE learning_edits (
     reverted_ms INTEGER,
     PRIMARY KEY(run_id, seq)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// Schema 61: the kind of run, what became of each item it proposed, and the
+/// notes it found contradicted by later history.
+pub(crate) const RUN_OUTCOME_COLUMNS: &str = r#"
+ALTER TABLE learning_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'learn';
+ALTER TABLE learning_runs ADD COLUMN counts TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE learning_runs ADD COLUMN contradicted TEXT NOT NULL DEFAULT '[]';
 "#;
 
 /// Each run's learner conversation, a zstd-compressed JSON array of its
@@ -117,6 +125,10 @@ pub struct FinishedRun {
     pub summary: String,
     /// JSON array of the items the run proposed and Caudra refused, with why.
     pub dropped: String,
+    /// JSON object counting what became of the items the run proposed.
+    pub counts: String,
+    /// JSON array of the notes the run found contradicted by later history.
+    pub contradicted: String,
     pub through_ms: Option<i64>,
     pub edits: Vec<LearningEdit>,
     /// The learner's conversation as a JSON array of messages, when it had one.
@@ -135,6 +147,8 @@ pub struct LearningRun {
     pub tokens: u64,
     pub summary: String,
     pub dropped: String,
+    pub counts: String,
+    pub contradicted: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +257,8 @@ impl LearningStore {
         let through = finished.through_ms;
         transaction.execute(
             "UPDATE learning_runs SET finished_ms = ?2, outcome = ?3, model = ?4, tokens = ?5, \
-             summary = ?6, dropped = ?7, through_ms = coalesce(?8, through_ms) WHERE id = ?1",
+             summary = ?6, dropped = ?7, through_ms = coalesce(?8, through_ms), counts = ?9, \
+             contradicted = ?10 WHERE id = ?1",
             params![
                 run_id,
                 now_ms,
@@ -253,6 +268,8 @@ impl LearningStore {
                 finished.summary,
                 finished.dropped,
                 through,
+                finished.counts,
+                finished.contradicted,
             ],
         )?;
         for (seq, edit) in finished.edits.iter().enumerate() {
@@ -410,6 +427,8 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<LearningRun> {
         tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or_default(),
         summary: row.get(8)?,
         dropped: row.get(9)?,
+        counts: row.get(10)?,
+        contradicted: row.get(11)?,
     })
 }
 
@@ -447,6 +466,8 @@ mod tests {
     const NOTE: &str = "flaky-tests.md";
     const BLOCKED: &str = "another owner's live lease blocks a second run";
     const TRANSCRIPT: &str = r#"[{"role":"user","content":"learn"}]"#;
+    const COUNTS: &str = r#"{"proposed":2,"applied":1}"#;
+    const CONTRADICTED: &str = r#"[{"name":"build.md","evidence":[],"reason":"moved"}]"#;
 
     fn store() -> (TempDir, LearningStore) {
         let temp = TempDir::new().unwrap();
@@ -461,6 +482,8 @@ mod tests {
             tokens: 1_200,
             summary: String::new(),
             dropped: "[]".to_owned(),
+            counts: COUNTS.to_owned(),
+            contradicted: CONTRADICTED.to_owned(),
             through_ms,
             edits: vec![LearningEdit {
                 target: "memory".to_owned(),
@@ -515,6 +538,11 @@ mod tests {
         let project = store.project(PROJECT).unwrap().unwrap();
         assert_eq!(project.through_ms, expected);
         assert_eq!(project.lease_owner, None);
+        let run = store.runs(PROJECT, 1).unwrap().remove(0);
+        assert_eq!(
+            (run.counts.as_str(), run.contradicted.as_str()),
+            (COUNTS, CONTRADICTED)
+        );
         let edits = store.edits(begun.id).unwrap();
         assert_eq!(edits[0].edit.path, NOTE);
         assert!(store.mark_reverted(begun.id, 0, NOW_MS).unwrap());

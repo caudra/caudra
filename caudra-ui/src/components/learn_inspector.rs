@@ -2,10 +2,11 @@
 //! run opened under its row to show what it changed and what it dropped.
 //! Reads and writes go through the app, which answers on a later tick.
 
+use std::collections::BTreeMap;
 use std::mem;
 use std::ops::Range;
 
-use caudra_agent::learning::apply::Dropped;
+use caudra_agent::learning::apply::{Dropped, RunCounts};
 use caudra_agent::learning::pump::{CONFLICT, FAILED, LEARNED, PARTIAL};
 use caudra_agent::learning::targets::bullets;
 use caudra_config::LearningTarget;
@@ -66,6 +67,13 @@ pub(crate) const NEW_NOTE: &str = "+ new note";
 pub(crate) const REWROTE_NOTE: &str = "~ note rewritten";
 pub(crate) const REMOVED_NOTE: &str = "- note removed";
 const DROPPED_SECTION: &str = "Dropped";
+const PROPOSED: &str = "proposed";
+const APPLIED: &str = "applied";
+const IDENTICAL: &str = "identical";
+const CONFLICTED: &str = "conflicted";
+const SKIPPED_ITEMS: &str = "skipped";
+const DROPPED: &str = "dropped";
+const REASON_SEPARATOR: &str = ", ";
 pub(crate) const NOTHING_SELECTED: &str = "This run changed nothing to revert";
 pub(crate) const ALREADY_REVERTED: &str = "That change is already reverted";
 pub(crate) const PAUSED_NO_RUN: &str = "Learning is paused for this project; press p to resume";
@@ -79,12 +87,14 @@ const HINTS: &[Hint] = &[
     Hint::key("Esc", KeyCode::Esc, "close"),
 ];
 
-/// A run with what it changed and what it dropped.
+/// A run with what it changed, what it dropped, and what became of the
+/// items it proposed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LearnRun {
     pub run: LearningRun,
     pub edits: Vec<StoredEdit>,
     pub dropped: Vec<Dropped>,
+    pub counts: RunCounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -573,7 +583,46 @@ fn edit_counts(edits: &[StoredEdit]) -> String {
     }
 }
 
-/// Pushes the run's summary, changes and dropped items.
+/// `proposed 4 · applied 2 · dropped 2: cites no history 1, too long 1`,
+/// leaving out what is zero. `None` when everything is.
+fn count_line(run: &LearnRun) -> Option<String> {
+    let RunCounts {
+        proposed,
+        applied,
+        identical,
+        conflicted,
+        skipped,
+    } = run.counts;
+    let mut parts: Vec<String> = [
+        (PROPOSED, proposed),
+        (APPLIED, applied),
+        (IDENTICAL, identical),
+        (CONFLICTED, conflicted),
+        (SKIPPED_ITEMS, skipped),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(label, count)| format!("{label} {count}"))
+    .collect();
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for dropped in &run.dropped {
+        *reasons.entry(dropped.reason.as_str()).or_default() += 1;
+    }
+    if !reasons.is_empty() {
+        let reasons: Vec<String> = reasons
+            .into_iter()
+            .map(|(reason, count)| format!("{} {count}", escape_terminal_controls(reason)))
+            .collect();
+        parts.push(format!(
+            "{DROPPED} {}: {}",
+            run.dropped.len(),
+            reasons.join(REASON_SEPARATOR)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(SEPARATOR))
+}
+
+/// Pushes the run's summary, counts, changes and dropped items.
 fn detail_lines(run: &LearnRun, selected: usize, theme: &Theme, body: &mut Body) {
     if !run.run.summary.is_empty() {
         body.push(
@@ -584,6 +633,12 @@ fn detail_lines(run: &LearnRun, selected: usize, theme: &Theme, body: &mut Body)
                 ),
                 theme.tool_dim,
             ),
+            None,
+        );
+    }
+    if let Some(counts) = count_line(run) {
+        body.push(
+            Line::styled(format!("{EDIT_INDENT}{counts}"), theme.status_dim),
             None,
         );
     }
@@ -705,11 +760,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ADDED, ALREADY_REVERTED, DETAIL_INDENT, H_PAD, HINTS, KeyCode, KeyEvent, LEARNED,
+        ADDED, ALREADY_REVERTED, DETAIL_INDENT, Dropped, H_PAD, HINTS, KeyCode, KeyEvent, LEARNED,
         LearnAction, LearnInspector, LearnRun, LearnSnapshot, LearningProject, LearningRun,
         LearningTarget, Line, Modal, MouseButton, MouseEvent, MouseEventKind, NEW_NOTE, NO_CHANGES,
         NO_RUNS, NOTHING_SELECTED, PAUSED_NO_RUN, Position, REMOVED, REWROTE_NOTE, Rect, RowTarget,
-        StoredEdit, WIDTH_PERCENT, diff_lines, run_line, theme,
+        RunCounts, StoredEdit, WIDTH_PERCENT, count_line, diff_lines, run_line, theme,
     };
     use crate::components::hint_hits;
 
@@ -728,6 +783,8 @@ mod tests {
     const NARROW_TERMINAL: u16 = 80;
     const GROUP_HINT: usize = 0;
     const NOT_DRAWN: &str = "the row was drawn";
+    const TOO_LONG_REASON: &str = "too long";
+    const NO_EVIDENCE_REASON: &str = "cites no history";
 
     fn block(bullets: &[&str]) -> String {
         let body: String = bullets
@@ -768,9 +825,12 @@ mod tests {
                 tokens: 0,
                 summary: String::new(),
                 dropped: "[]".to_owned(),
+                counts: "{}".to_owned(),
+                contradicted: "[]".to_owned(),
             },
             edits,
             dropped: Vec::new(),
+            counts: RunCounts::default(),
         }
     }
 
@@ -816,6 +876,31 @@ mod tests {
         assert!(row.ends_with("project 1 \u{b7} memory 2"), "{row}");
         let empty = text(&[run_line(&run(Vec::new()), false, &theme::current())]);
         assert!(empty.ends_with(NO_CHANGES), "{empty}");
+    }
+
+    #[test_case(RunCounts::default(), &[], None ; "nothing_to_count")]
+    #[test_case(
+        RunCounts { proposed: 3, applied: 1, skipped: 4, ..RunCounts::default() },
+        &[TOO_LONG_REASON, NO_EVIDENCE_REASON, NO_EVIDENCE_REASON],
+        Some("proposed 3 \u{b7} applied 1 \u{b7} skipped 4 \u{b7} dropped 3: cites no history 2, too long 1") ;
+        "what_became_of_each_item"
+    )]
+    fn a_run_counts_what_became_of_its_items(
+        counts: RunCounts,
+        reasons: &[&str],
+        expected: Option<&str>,
+    ) {
+        let mut counted = run(Vec::new());
+        counted.counts = counts;
+        counted.dropped = reasons
+            .iter()
+            .map(|reason| Dropped {
+                target: LearningTarget::Memory.as_str().to_owned(),
+                item: NOTE.to_owned(),
+                reason: (*reason).to_owned(),
+            })
+            .collect();
+        assert_eq!(count_line(&counted).as_deref(), expected);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! One learner run: a headless, read-only child agent on the Learn job that
 //! reads the digest, corroborates it through `history` in `code`, and reports
-//! through `structured_output`. Its conversation never reaches the session:
+//! through `structured_output`. A run that reaches its budget is stopped and
+//! asked once more, with no tools left, for the report it can support so far.
+//! Its conversation never reaches the session:
 //! its history lives in memory only, its events reach the frontends only as
 //! [`LearnerActivity`] to watch live, and its transcript is kept with the run.
 
@@ -22,7 +24,9 @@ use crate::AgentMode;
 pub use crate::agent::budget::Spend;
 use crate::agent::budget::{Overrun, RunBudget};
 use crate::agent::subagent::{TaskIdentity, TaskModel};
-use crate::agent::task_runner::{SubagentTaskRunner, TaskHostContext, TaskRequest, TaskRunner};
+use crate::agent::task_runner::{
+    SubagentTaskRunner, TaskHostContext, TaskOutcome, TaskRequest, TaskRunner,
+};
 use crate::cancel::CancelToken;
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::tools::{MEMORY_TOOL_NAME, ToolFilter};
@@ -34,11 +38,17 @@ pub const MAX_TOOL_CALLS: usize = 40;
 /// stopped.
 pub const MAX_TOKENS: u64 = 300_000;
 const BUDGET: RunBudget = RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS);
+/// The final turn may call `structured_output` and retry it once.
+const REPORT_BUDGET: RunBudget = RunBudget::new(2, MAX_TOKENS / 4);
 pub const TOO_MANY_CALLS: &str = "the learner made too many tool calls";
 pub const TOO_MANY_TOKENS: &str = "the learner spent too many tokens";
 pub const NO_REPORT: &str = "the learner sent no report";
 const LABEL: &str = "learner";
 const CALL_PREFIX: &str = "learn:";
+const REPORT_CALL_SUFFIX: &str = ":report";
+pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
+Report now through `structured_output` only what the references you already read support, and \
+leave out anything you did not check.";
 const PROMPT: &str = include_str!("../prompts/learner.md");
 const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";
@@ -100,8 +110,8 @@ pub fn prompt(shown: &Shown<'_>) -> String {
     }
     let _ = write!(
         prompt,
-        "## Digest\n\n{} exchanges from {} sessions, oldest first.\n\n{}",
-        shown.digest.exchanges, shown.digest.sessions, shown.digest.text
+        "## Digest\n\n{} items from {} sessions, oldest first.\n\n{}",
+        shown.digest.items, shown.digest.sessions, shown.digest.text
     );
     prompt
 }
@@ -114,17 +124,65 @@ pub struct Ran {
     pub tokens: u64,
     /// The learner's conversation as JSON messages, when the child closed.
     pub transcript: Option<String>,
+    /// The cap that stopped the learner before it reported on its own.
+    pub stopped: Option<&'static str>,
+}
+
+/// The learner's host for its final turn: `structured_output` only.
+fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
+    let mut host = host.clone();
+    host.tool_ceiling = ToolFilter::Only(Vec::new());
+    host
 }
 
 /// Runs the learner on `host` with `prompt`, stopping it at the first cap it
-/// reaches.
+/// reaches and then asking it once, with no tools, for its report.
 pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend: &Spend) -> Ran {
-    let (events_tx, events_rx) = flume::unbounded();
-    let (trigger, cancel) = CancelToken::new();
-    let request = TaskRequest {
-        prompt: Some(prompt),
+    let call_id = format!("{CALL_PREFIX}{run_id}");
+    let first = request(Some(prompt), TaskIdentity::Derive, call_id.clone());
+    let mut watched = Watched::new(spend, run_id, BUDGET);
+    let (outcome, stopped) = watched.run(Arc::clone(&host), first).await;
+    let stopped = stopped.filter(|_| !outcome.success);
+    let mut tokens = watched.budget.tokens().max(outcome.tokens_used);
+    let (outcome, transcript) = match (stopped, &outcome.task_id) {
+        (Some(_), Some(task_id)) => {
+            let last_turn = request(
+                Some(REPORT_NOW.to_owned()),
+                TaskIdentity::Continue(task_id.clone()),
+                format!("{call_id}{REPORT_CALL_SUFFIX}"),
+            );
+            let mut reporting = Watched::new(spend, run_id, REPORT_BUDGET);
+            let (last, over) = reporting
+                .run(Arc::new(reporting_host(&host)), last_turn)
+                .await;
+            tokens += reporting.budget.tokens().max(last.tokens_used);
+            let transcript = reporting.transcript.or(watched.transcript);
+            match over {
+                None => (last, transcript),
+                Some(_) => (outcome, transcript),
+            }
+        }
+        _ => (outcome, watched.transcript),
+    };
+    let report = match (outcome.success, stopped) {
+        (true, _) => serde_json::from_value(outcome.output).map_err(|error| error.to_string()),
+        (false, Some(reason)) => Err(reason.to_owned()),
+        (false, None) => Err(outcome.error.unwrap_or_else(|| NO_REPORT.to_owned())),
+    };
+    Ran {
+        report,
+        model: outcome.model.unwrap_or_default(),
+        tokens,
+        transcript,
+        stopped,
+    }
+}
+
+fn request(prompt: Option<String>, task: TaskIdentity, call_id: String) -> TaskRequest {
+    TaskRequest {
+        prompt,
         label: LABEL.to_owned(),
-        task: TaskIdentity::Derive,
+        task,
         mode: Some(SubagentTaskMode::Plan),
         profile: None,
         model: TaskModel {
@@ -132,44 +190,7 @@ pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend:
             ..TaskModel::default()
         },
         output_schema: Some(Value::clone(&OUTPUT_SCHEMA)),
-        call_id: format!("{CALL_PREFIX}{run_id}"),
-    };
-    let runner = SubagentTaskRunner::new(host);
-    let task = runner.run(request, cancel, EventSender::new(events_tx, 0));
-    let mut watched = Watched {
-        spend,
-        run_id,
-        budget: BUDGET,
-        transcript: None,
-    };
-    let mut stopped: Option<&str> = None;
-    let mut trigger = Some(trigger);
-    let watch = async {
-        while let Ok(envelope) = events_rx.recv_async().await {
-            watched.take(envelope.event).await;
-            if let Some(reason) = watched.over()
-                && let Some(trigger) = trigger.take()
-            {
-                stopped = Some(reason);
-                trigger.cancel();
-            }
-        }
-        future::pending().await
-    };
-    let outcome = future::or(task, watch).await;
-    while let Ok(envelope) = events_rx.try_recv() {
-        watched.take(envelope.event).await;
-    }
-    let report = match (stopped, outcome.success) {
-        (Some(reason), _) => Err(reason.to_owned()),
-        (None, false) => Err(outcome.error.unwrap_or_else(|| NO_REPORT.to_owned())),
-        (None, true) => serde_json::from_value(outcome.output).map_err(|error| error.to_string()),
-    };
-    Ran {
-        report,
-        model: outcome.model.unwrap_or_default(),
-        tokens: watched.budget.tokens().max(outcome.tokens_used),
-        transcript: watched.transcript,
+        call_id,
     }
 }
 
@@ -183,7 +204,50 @@ struct Watched<'a> {
     transcript: Option<String>,
 }
 
-impl Watched<'_> {
+impl<'a> Watched<'a> {
+    fn new(spend: &'a Spend, run_id: i64, budget: RunBudget) -> Self {
+        Self {
+            spend,
+            run_id,
+            budget,
+            transcript: None,
+        }
+    }
+
+    /// Runs `request` on `host` until it ends or goes past the budget, and
+    /// says which cap stopped it.
+    async fn run(
+        &mut self,
+        host: Arc<TaskHostContext>,
+        request: TaskRequest,
+    ) -> (TaskOutcome, Option<&'static str>) {
+        let (events_tx, events_rx) = flume::unbounded();
+        let (trigger, cancel) = CancelToken::new();
+        let runner = SubagentTaskRunner::new(host);
+        let task = runner.run(request, cancel, EventSender::new(events_tx, 0));
+        let mut stopped = None;
+        let mut trigger = Some(trigger);
+        let outcome = {
+            let watch = async {
+                while let Ok(envelope) = events_rx.recv_async().await {
+                    self.take(envelope.event).await;
+                    if let Some(reason) = self.over()
+                        && let Some(trigger) = trigger.take()
+                    {
+                        stopped = Some(reason);
+                        trigger.cancel();
+                    }
+                }
+                future::pending().await
+            };
+            future::or(task, watch).await
+        };
+        while let Ok(envelope) = events_rx.try_recv() {
+            self.take(envelope.event).await;
+        }
+        (outcome, stopped.or_else(|| self.over()))
+    }
+
     async fn take(&mut self, event: AgentEvent) {
         self.budget.observe(&event);
         match &event {

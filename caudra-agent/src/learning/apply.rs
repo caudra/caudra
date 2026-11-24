@@ -74,6 +74,18 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 "type": "object",
                 "properties": {"project": block, "local": block, "global": block},
             },
+            "contradicted": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "evidence": evidence,
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["name", "evidence", "reason"],
+                },
+            },
             "summary": {"type": "string"},
         },
         "required": ["summary"],
@@ -86,8 +98,21 @@ pub struct Report {
     pub memory: Vec<NoteItem>,
     #[serde(default)]
     pub instructions: Blocks,
+    /// Memory notes later history contradicts, for dreaming to settle.
+    #[serde(default)]
+    pub contradicted: Vec<Contradiction>,
     #[serde(default)]
     pub summary: String,
+}
+
+/// A memory note later history contradicts, and the history that does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contradiction {
+    pub name: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,7 +152,8 @@ impl Report {
             .blocks()
             .flat_map(|(_, block)| &block.bullets)
             .flat_map(|bullet| &bullet.evidence);
-        notes.chain(bullets).cloned().collect()
+        let contradicted = self.contradicted.iter().flat_map(|note| &note.evidence);
+        notes.chain(bullets).chain(contradicted).cloned().collect()
     }
 
     fn blocks(&self) -> impl Iterator<Item = (LearningTarget, &Block)> {
@@ -200,6 +226,8 @@ pub struct BlockPlan {
     pub target: LearningTarget,
     pub bullets: Vec<String>,
     pub evidence: Vec<String>,
+    /// Bullets the block did not hold before.
+    pub added: usize,
 }
 
 /// What passed validation, and what did not.
@@ -207,7 +235,30 @@ pub struct BlockPlan {
 pub struct Plan {
     pub notes: Vec<NotePlan>,
     pub blocks: Vec<BlockPlan>,
+    pub contradicted: Vec<Contradiction>,
     pub dropped: Vec<Dropped>,
+    /// Notes and bullets the report proposed, not counting bullets it kept.
+    pub proposed: usize,
+}
+
+/// What became of the items one run proposed, for `/learn` to show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunCounts {
+    pub proposed: usize,
+    pub applied: usize,
+    /// Notes the run wrote as they already were.
+    pub identical: usize,
+    /// Bullets left out because their file changed during the run.
+    pub conflicted: usize,
+    /// Digest items the pre-screen judged routine and left out.
+    pub skipped: usize,
+}
+
+impl RunCounts {
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
 }
 
 /// Checks the report against the files the learner was shown and the
@@ -221,6 +272,7 @@ pub fn validate(
     let mut plan = Plan::default();
     for (target, block) in report.blocks() {
         let Some(file) = files.iter().find(|file| file.target == target) else {
+            plan.proposed += block.bullets.len();
             plan.dropped.extend(
                 block
                     .bullets
@@ -229,10 +281,16 @@ pub fn validate(
             );
             continue;
         };
+        let existing = file.bullets();
+        plan.proposed += block
+            .bullets
+            .iter()
+            .filter(|bullet| !existing.iter().any(|old| old == bullet_text(&bullet.text)))
+            .count();
         plan.blocks.push(validate_block(
             target,
             block,
-            &file.bullets(),
+            &existing,
             evidence,
             &mut plan.dropped,
         ));
@@ -248,6 +306,7 @@ pub fn validate(
             _ if redact_text(content) != content => Some(SECRET),
             _ => None,
         };
+        plan.proposed += 1;
         let (sessions, cited) = evidence.sessions(&note.evidence);
         match reason.or((sessions == 0).then_some(NO_EVIDENCE)) {
             Some(reason) => plan.dropped.push(Dropped::new(target, &note.name, reason)),
@@ -255,6 +314,26 @@ pub fn validate(
                 name: note.name.clone(),
                 content: format!("{content}\n"),
                 evidence: cited,
+            }),
+        }
+    }
+    for note in &report.contradicted {
+        let (sessions, cited) = evidence.sessions(&note.evidence);
+        let reason = match () {
+            _ if !memory_enabled => Some(UNAVAILABLE),
+            _ if note_name(&note.name).is_err() => Some(BAD_NAME),
+            _ if sessions == 0 => Some(NO_EVIDENCE),
+            _ => None,
+        };
+        match reason {
+            Some(reason) => {
+                plan.dropped
+                    .push(Dropped::new(LearningTarget::Memory, &note.name, reason))
+            }
+            None => plan.contradicted.push(Contradiction {
+                name: note.name.clone(),
+                evidence: cited,
+                reason: redact_text(note.reason.trim()),
             }),
         }
     }
@@ -272,9 +351,10 @@ fn validate_block(
         target,
         bullets: Vec::new(),
         evidence: Vec::new(),
+        added: 0,
     };
     for bullet in &block.bullets {
-        let text = bullet.text.trim().trim_start_matches("- ").trim();
+        let text = bullet_text(&bullet.text);
         let kept = existing.iter().any(|old| old == text);
         let (sessions, cited) = evidence.sessions(&bullet.evidence);
         let needed = match target {
@@ -302,12 +382,17 @@ fn validate_block(
         match reason {
             Some(reason) => dropped.push(Dropped::new(target, text, reason)),
             None => {
+                plan.added += usize::from(!kept);
                 plan.bullets.push(text.to_owned());
                 plan.evidence.extend(cited);
             }
         }
     }
     plan
+}
+
+fn bullet_text(text: &str) -> &str {
+    text.trim().trim_start_matches("- ").trim()
 }
 
 #[derive(Debug, Error)]
@@ -326,6 +411,7 @@ pub struct Applied {
     pub edits: Vec<LearningEdit>,
     /// Targets left alone because they changed while the run was learning.
     pub conflicts: Vec<LearningTarget>,
+    pub counts: RunCounts,
 }
 
 impl Applied {
@@ -347,6 +433,7 @@ pub fn apply(
     run: i64,
 ) -> Result<Applied, ApplyError> {
     let mut applied = Applied::default();
+    applied.counts.proposed = plan.proposed;
     for block in &plan.blocks {
         let Some(file) = files.iter().find(|file| file.target == block.target) else {
             continue;
@@ -359,14 +446,20 @@ pub fn apply(
             ensure_ignored(&file.path)?;
         }
         match file.write_if_unchanged(&after)? {
-            Written::Conflict => applied.conflicts.push(block.target),
-            Written::Wrote => applied.edits.push(LearningEdit {
-                target: block.target.as_str().to_owned(),
-                path: file.path.display().to_string(),
-                before: file.content.clone(),
-                after: Some(after),
-                evidence: evidence_json(&block.evidence),
-            }),
+            Written::Conflict => {
+                applied.conflicts.push(block.target);
+                applied.counts.conflicted += block.added;
+            }
+            Written::Wrote => {
+                applied.counts.applied += block.added;
+                applied.edits.push(LearningEdit {
+                    target: block.target.as_str().to_owned(),
+                    path: file.path.display().to_string(),
+                    before: file.content.clone(),
+                    after: Some(after),
+                    evidence: evidence_json(&block.evidence),
+                });
+            }
         }
     }
     let Some(memory) = memory else {
@@ -376,8 +469,11 @@ pub fn apply(
         let before = note_body(memory, &note.name)?;
         if memory
             .write(&note.name, &note.content, &EntryOrigin::Learner(run))?
-            .is_some()
+            .is_none()
         {
+            applied.counts.identical += 1;
+        } else {
+            applied.counts.applied += 1;
             applied.edits.push(LearningEdit {
                 target: LearningTarget::Memory.as_str().to_owned(),
                 path: note_name(&note.name)?,
@@ -471,6 +567,9 @@ mod tests {
     const HAND_WRITTEN: &str = "# Project\n";
     const GITIGNORE: &str = ".gitignore";
     const IGNORE_LINE: &str = "AGENTS.local.md\n";
+    const OTHER_NOTE: &str = "build.md";
+    const UNSUPPORTED_NOTE: &str = "guess.md";
+    const CONTRADICTION: &str = "the team moved to make test";
 
     fn reference(session: SessionId) -> HistoryRef {
         HistoryRef {
@@ -579,6 +678,7 @@ mod tests {
         let applied = apply(&plan, &files, None, 1).unwrap();
 
         assert_eq!(applied.conflicts, vec![LearningTarget::Project]);
+        assert_eq!(applied.counts.conflicted, 1);
         assert_eq!(applied.count(LearningTarget::Local), 1);
         assert_eq!(fs::read_to_string(&files[0].path).unwrap(), OTHER_RULE);
     }
@@ -672,5 +772,79 @@ mod tests {
         let reverted = revert(&applied.edits[0], Some(&memory), &EntryOrigin::External);
         assert_eq!(reverted.unwrap(), Reverted::Reverted);
         assert!(note_body(&memory, NOTE).unwrap().is_none());
+    }
+
+    fn note(name: &str, evidence: Vec<String>) -> NoteItem {
+        NoteItem {
+            name: name.to_owned(),
+            content: NOTE_BODY.to_owned(),
+            evidence,
+        }
+    }
+
+    #[test]
+    fn counts_say_what_became_of_each_item() {
+        let dir = TempDir::new().unwrap();
+        let state = caudra_storage::StateDir::from_path(dir.path().to_path_buf());
+        let memory = MemoryStore::for_cwd(&state, &PathBuf::from("/work/project")).unwrap();
+        memory
+            .write(NOTE, &format!("{NOTE_BODY}\n"), &EntryOrigin::External)
+            .unwrap();
+        let existing = file(&dir, LearningTarget::Project, None).rewritten(&[RULE.to_owned()]);
+        let files = [file(&dir, LearningTarget::Project, Some(&existing))];
+        let (evidence, refs) = evidence();
+        let mut report = block_report(LearningTarget::Project, RULE, Vec::new());
+        if let Some(block) = &mut report.instructions.project {
+            block.bullets.push(Bullet {
+                text: OTHER_RULE.to_owned(),
+                evidence: refs.clone(),
+            });
+        }
+        report.memory = vec![
+            note(NOTE, refs.clone()),
+            note(OTHER_NOTE, refs),
+            note(UNSUPPORTED_NOTE, Vec::new()),
+        ];
+        let plan = validate(&report, &files, true, &evidence);
+
+        let applied = apply(&plan, &files, Some(&memory), 1).unwrap();
+
+        assert_eq!(
+            applied.counts,
+            RunCounts {
+                proposed: 4,
+                applied: 2,
+                identical: 1,
+                ..RunCounts::default()
+            }
+        );
+        assert_eq!(plan.dropped[0].reason, NO_EVIDENCE);
+    }
+
+    #[test_case(true, false, true ; "cited")]
+    #[test_case(false, false, false ; "uncited")]
+    #[test_case(true, true, false ; "a_bad_name")]
+    fn a_contradicted_note_needs_evidence(cited: bool, bad_name: bool, kept: bool) {
+        let (evidence, refs) = evidence();
+        let report = Report {
+            contradicted: vec![Contradiction {
+                name: match bad_name {
+                    true => "../escape".to_owned(),
+                    false => NOTE.to_owned(),
+                },
+                evidence: match cited {
+                    true => refs[..1].to_vec(),
+                    false => Vec::new(),
+                },
+                reason: CONTRADICTION.to_owned(),
+            }],
+            ..Report::default()
+        };
+
+        let plan = validate(&report, &[], true, &evidence);
+
+        assert_eq!(plan.contradicted.len(), usize::from(kept));
+        assert_eq!(plan.dropped.len(), usize::from(!kept));
+        assert_eq!(plan.proposed, 0);
     }
 }

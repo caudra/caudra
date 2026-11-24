@@ -12,6 +12,8 @@ pub mod targets;
 
 #[cfg(test)]
 mod end_to_end_tests;
+#[cfg(test)]
+mod eval;
 
 use serde::{Deserialize, Serialize};
 

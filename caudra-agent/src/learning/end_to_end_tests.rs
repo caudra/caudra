@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,19 +17,21 @@ use caudra_providers::{
     Role, StopReason, StreamResponse, TokenUsage,
 };
 use caudra_storage::StateDir;
-use caudra_storage::history_search::{HistoryQuery, HistoryScope};
+use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::learning::LearningStore;
+use caudra_storage::learning::{LearningRun, LearningStore};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
+use flume::Receiver;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
+use super::apply::RunCounts;
 use super::digest::KINDS;
-use super::pump::LEARNED;
-use super::runner::Spend;
+use super::pump::{LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
+use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
 use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerStep};
 use crate::AgentMode;
@@ -41,18 +43,20 @@ use crate::code::runner::{
     RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply, ScriptRun,
     ScriptRunner, ScriptStatus, install,
 };
+use crate::decisions::Decisions;
+use crate::decisions::learning_salience::tests::routine_decisions;
 use crate::history::HistoryProject;
 use crate::history::tests::{seed, seeded_text, stamped};
 use crate::memory::compactor::Ledger;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::permissions::{PermissionManager, PermissionMode};
 use crate::session::control::LearnerControl;
-use crate::tools::native;
 use crate::tools::test_support::stub_ctx_with_permissions;
-use crate::types::{AgentEvent, EventSender};
+use crate::tools::{MEMORY_TOOL_NAME, native};
+use crate::types::{AgentEvent, Envelope, EventSender};
 
 const ISOLATED_ENV: &str = "CAUDRA_LEARNING_E2E_CHILD";
-const TEST_NAME: &str = "learning::end_to_end_tests::a_forced_run_learns_from_two_sessions";
+const TEST_PREFIX: &str = "learning::end_to_end_tests::";
 const XDG_DIRS: [&str; 4] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -75,6 +79,7 @@ const RUN_WAIT: Duration = Duration::from_secs(60);
 const STARTED: &str = "started";
 const TOOL_STARTED: &str = "tool started";
 const INDEX_BUDGET: Duration = Duration::from_secs(5);
+const SEEDED_MESSAGES: usize = 4;
 const TURN: TokenUsage = TokenUsage {
     input: 100,
     output: 20,
@@ -82,10 +87,26 @@ const TURN: TokenUsage = TokenUsage {
     cache_read: 0,
 };
 
+/// What the learner's model answers: `responses` in order, and `report_turn` in order once
+/// it was asked for its report after its budget ran out.
+#[derive(Default)]
+struct Script {
+    responses: Vec<StreamResponse>,
+    report_turn: Vec<StreamResponse>,
+}
+
 /// Answers each request with the next scripted response, keeping what it was sent.
 struct ScriptedProvider {
-    responses: Mutex<Vec<StreamResponse>>,
+    script: Mutex<Script>,
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
+}
+
+/// Whether `messages` hold the request for a report that ends a run past its budget.
+fn asks_for_report(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(REPORT_NOW)))
 }
 
 impl Provider for ScriptedProvider {
@@ -101,7 +122,11 @@ impl Provider for ScriptedProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             self.requests.lock().unwrap().push(messages.to_vec());
-            let mut responses = self.responses.lock().unwrap();
+            let mut script = self.script.lock().unwrap();
+            let responses = match asks_for_report(messages) {
+                true => &mut script.report_turn,
+                false => &mut script.responses,
+            };
             match responses.is_empty() {
                 true => Err(AgentError::Config {
                     message: "script exhausted".into(),
@@ -167,21 +192,30 @@ fn response(content: Vec<ContentBlock>, stop: StopReason) -> StreamResponse {
 
 /// The learner's script: one `code` call that searches history, then its report citing an item
 /// from each of the two sessions, then an empty close.
-fn script(evidence: &[String]) -> Vec<StreamResponse> {
+fn script(evidence: &[String]) -> Script {
     let report = json!({
         "memory": [{"name": NOTE, "content": NOTE_BODY, "evidence": evidence}],
         "instructions": {"project": {"bullets": [{"text": RULE, "evidence": evidence}]}},
         "summary": SUMMARY,
     });
-    vec![
-        response(
-            vec![ContentBlock::tool_use(
-                "c1",
-                CODE_TOOL_NAME,
-                json!({"code": SNIPPET}),
-            )],
-            StopReason::ToolUse,
-        ),
+    let mut responses = vec![response(
+        vec![ContentBlock::tool_use(
+            "c1",
+            CODE_TOOL_NAME,
+            json!({"code": SNIPPET}),
+        )],
+        StopReason::ToolUse,
+    )];
+    responses.extend(reported(report));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// `report` through `structured_output`, then an empty close.
+fn reported(report: Value) -> [StreamResponse; 2] {
+    [
         response(
             vec![ContentBlock::tool_use("r1", STRUCTURED_OUTPUT_TOOL, report)],
             StopReason::ToolUse,
@@ -195,11 +229,11 @@ fn script(evidence: &[String]) -> Vec<StreamResponse> {
     ]
 }
 
-/// Re-runs this test in a child whose home and XDG directories are `home`.
-fn run_isolated(home: &Path) {
+/// Re-runs `test` in a child whose home and XDG directories are `home`.
+fn run_isolated(test: &str, home: &Path) {
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", TEST_NAME, "--nocapture"])
+        .args(["--exact", &format!("{TEST_PREFIX}{test}"), "--nocapture"])
         .env_clear()
         .env(ISOLATED_ENV, "1")
         .env("HOME", home)
@@ -226,11 +260,11 @@ fn seed_sessions(state: &StateDir, project: &str) -> Vec<SessionId> {
         .collect()
 }
 
-/// One reference into each seeded session, as the learner would cite them.
-fn evidence(state: &StateDir, project: &Path) -> Vec<String> {
+/// The project's history, oldest first.
+fn timeline(state: &StateDir, project: &Path) -> Vec<TimelineItem> {
     let database = SessionDatabase::open_state(state).unwrap();
     let scope = HistoryScope::Project(HistoryProject::local(project).scope);
-    let items = database
+    database
         .history_timeline(
             &scope,
             &KINDS,
@@ -238,10 +272,14 @@ fn evidence(state: &StateDir, project: &Path) -> Vec<String> {
             u64::try_from(now_ms()).unwrap(),
             TIMELINE_LIMIT,
         )
-        .unwrap();
+        .unwrap()
+}
+
+/// One reference into each seeded session, as the learner would cite them.
+fn evidence(state: &StateDir, project: &Path) -> Vec<String> {
     let mut cited: Vec<String> = Vec::new();
     let mut sessions = Vec::new();
-    for item in items {
+    for item in timeline(state, project) {
         if !sessions.contains(&item.reference.session) {
             sessions.push(item.reference.session);
             cited.push(item.reference.to_string());
@@ -273,68 +311,147 @@ fn code_results(requests: &[Vec<Message>]) -> String {
         .collect()
 }
 
+/// A project with two seeded sessions and a learner whose model answers from a script.
+struct Fixture {
+    state: StateDir,
+    project: PathBuf,
+    cited: Vec<String>,
+    memory: Arc<MemoryStore>,
+    learner: Learner,
+    events: Receiver<Envelope>,
+    requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    _dirs: [TempDir; 2],
+}
+
+impl Fixture {
+    /// The learner's model answers `script(cited)`, and `decisions` is the session's engine.
+    fn new(script: fn(&[String]) -> Script, decisions: Option<Decisions>) -> Self {
+        install(Arc::new(HistoryRunner));
+        let home = env::var_os("HOME").unwrap();
+        let project_dir = TempDir::new_in(&home).unwrap();
+        let config_dir = TempDir::new_in(&home).unwrap();
+        let project = canonicalize_clean(project_dir.path());
+        let project_text = project.display().to_string();
+        fs::write(project.join(INSTRUCTION_FILE), HAND_WRITTEN).unwrap();
+        let state = StateDir::resolve().unwrap();
+        let sessions = seed_sessions(&state, &project_text);
+        let cited = evidence(&state, &project);
+        assert_eq!(cited.len(), sessions.len());
+
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            project.clone(),
+            Arc::default(),
+        ));
+        permissions.set_session_mode(Some(PermissionMode::Yolo));
+        permissions.set_decisions(decisions);
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        let requests = Arc::default();
+        ctx.provider = Arc::new(ScriptedProvider {
+            script: Mutex::new(script(&cited)),
+            requests: Arc::clone(&requests),
+        });
+        ctx.session_id = Some(SessionRef::from_id(sessions[0]));
+        native::register(&ctx.registry, FeatureFlags::default()).unwrap();
+        let model: ModelResolver = Arc::new({
+            let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
+            move || (Arc::clone(&provider), Arc::clone(&model))
+        });
+        let host = TaskHostContext::from_tool_context(
+            &ctx,
+            model,
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        );
+        let memory = MemoryStore::for_cwd(&state, &project).unwrap();
+        let (events_tx, events) = flume::unbounded();
+        let learner = Learner::start(LearnerDeps {
+            state: state.clone(),
+            cwd: project.clone(),
+            config_dir: Some(config_dir.path().to_path_buf()),
+            host,
+            memory: Some(Arc::clone(&memory)),
+            targets: vec![LearningTarget::Project, LearningTarget::Memory],
+            spend: Spend {
+                events: EventSender::new(events_tx, 0),
+                ledger: Some(Ledger {
+                    state: state.clone(),
+                    cwd: project_text,
+                }),
+            },
+        });
+        Self {
+            state,
+            project,
+            cited,
+            memory,
+            learner,
+            events,
+            requests,
+            _dirs: [project_dir, config_dir],
+        }
+    }
+
+    /// Forces a run and returns the run row once it finished, with the purposes its spend was
+    /// filed under.
+    fn run(&self) -> (LearningRun, Vec<LedgerPurpose>) {
+        assert!(self.learner.handle().run_now());
+        let mut usage = Vec::new();
+        loop {
+            match self.events.recv_timeout(RUN_WAIT).unwrap().event {
+                AgentEvent::ModelUsage { purpose, .. } => usage.push(purpose),
+                AgentEvent::LearnerActivity(activity)
+                    if matches!(activity.step, LearnerStep::Finished { .. }) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (self.last_run(), usage)
+    }
+
+    fn last_run(&self) -> LearningRun {
+        LearningStore::open(&self.state)
+            .unwrap()
+            .runs(self.learner.handle().project(), 1)
+            .unwrap()
+            .remove(0)
+    }
+
+    fn cursor(&self) -> i64 {
+        LearningStore::open(&self.state)
+            .unwrap()
+            .project(self.learner.handle().project())
+            .unwrap()
+            .unwrap()
+            .through_ms
+    }
+}
+
 /// A forced run reads two sessions through `history.search`, reports, and lands the report:
 /// the project block, a memory note journaled as the run's, a `Learned` event, its spend under
 /// `learning`, and an advanced cursor, while its own conversation stays out of history.
 #[test]
 fn a_forced_run_learns_from_two_sessions() {
     if env::var_os(ISOLATED_ENV).is_none() {
-        run_isolated(TempDir::new().unwrap().path());
+        run_isolated(
+            "a_forced_run_learns_from_two_sessions",
+            TempDir::new().unwrap().path(),
+        );
         return;
     }
-    install(Arc::new(HistoryRunner));
-    let home = env::var_os("HOME").unwrap();
-    let project_dir = TempDir::new_in(&home).unwrap();
-    let config_dir = TempDir::new_in(&home).unwrap();
-    let project = canonicalize_clean(project_dir.path());
-    let project_text = project.display().to_string();
-    fs::write(project.join(INSTRUCTION_FILE), HAND_WRITTEN).unwrap();
-    let state = StateDir::resolve().unwrap();
-    let sessions = seed_sessions(&state, &project_text);
-    let cited = evidence(&state, &project);
-    assert_eq!(cited.len(), sessions.len());
-
-    let permissions = Arc::new(PermissionManager::new_nonpersistent(
-        PermissionsConfig::default(),
-        project.clone(),
-        Arc::default(),
-    ));
-    permissions.set_session_mode(Some(PermissionMode::Yolo));
-    let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
-    let requests = Arc::default();
-    ctx.provider = Arc::new(ScriptedProvider {
-        responses: Mutex::new(script(&cited)),
-        requests: Arc::clone(&requests),
-    });
-    ctx.session_id = Some(SessionRef::from_id(sessions[0]));
-    native::register(&ctx.registry, FeatureFlags::default()).unwrap();
-    let model: ModelResolver = Arc::new({
-        let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
-        move || (Arc::clone(&provider), Arc::clone(&model))
-    });
-    let host = TaskHostContext::from_tool_context(
-        &ctx,
-        model,
-        Arc::new(|| AgentMode::Build),
-        Arc::new(CancelMap::new()),
-    );
-    let memory = MemoryStore::for_cwd(&state, &project).unwrap();
-    let (events_tx, events) = flume::unbounded();
-    let learner = Learner::start(LearnerDeps {
-        state: state.clone(),
-        cwd: project.clone(),
-        config_dir: Some(config_dir.path().to_path_buf()),
-        host,
-        memory: Some(Arc::clone(&memory)),
-        targets: vec![LearningTarget::Project, LearningTarget::Memory],
-        spend: Spend {
-            events: EventSender::new(events_tx, 0),
-            ledger: Some(Ledger {
-                state: state.clone(),
-                cwd: project_text.clone(),
-            }),
-        },
-    });
+    let fixture = Fixture::new(script, None);
+    let Fixture {
+        state,
+        project,
+        cited,
+        memory,
+        learner,
+        events,
+        requests,
+        ..
+    } = &fixture;
 
     assert!(learner.handle().run_now());
     let mut usage = Vec::new();
@@ -359,14 +476,16 @@ fn a_forced_run_learns_from_two_sessions() {
         }
     };
 
-    let store = LearningStore::open(&state).unwrap();
-    let run = store.runs(learner.handle().project(), 1).unwrap().remove(0);
+    let store = LearningStore::open(state).unwrap();
+    let run = fixture.last_run();
     assert_eq!(run.outcome, LEARNED, "{}", run.summary);
     assert_eq!(
         (notice.run_id, notice.project, notice.notes),
         (run.id, 1, 1)
     );
     assert_eq!(notice.summary, SUMMARY);
+    let counts: RunCounts = serde_json::from_str(&run.counts).unwrap();
+    assert_eq!((counts.proposed, counts.applied), (2, 2), "{}", run.counts);
     assert!(watched.iter().all(|(run_id, _)| *run_id == run.id));
     let steps: Vec<&str> = watched.iter().map(|(_, step)| step.as_str()).collect();
     assert_eq!(steps.first(), Some(&STARTED), "{steps:?}");
@@ -392,7 +511,7 @@ fn a_forced_run_learns_from_two_sessions() {
             .iter()
             .all(|purpose| *purpose == LedgerPurpose::Learning)
     );
-    let ledger = UsageLedger::open(&state).unwrap().buckets(None).unwrap();
+    let ledger = UsageLedger::open(state).unwrap().buckets(None).unwrap();
     assert!(!ledger.is_empty());
     assert!(
         ledger
@@ -400,9 +519,97 @@ fn a_forced_run_learns_from_two_sessions() {
             .all(|bucket| bucket.purpose == LedgerPurpose::Learning.storage_name())
     );
 
-    let cursor = store.project(learner.handle().project()).unwrap().unwrap();
-    assert!(cursor.through_ms > 0);
-    assert_eq!(cursor.through_ms, run.through_ms);
-    assert_eq!(hits(&state, LEARNER_ONLY_WORD), 0);
-    assert!(hits(&state, QUERY) > 0);
+    let cursor = fixture.cursor();
+    assert!(cursor > 0);
+    assert_eq!(cursor, run.through_ms);
+    assert_eq!(hits(state, LEARNER_ONLY_WORD), 0);
+    assert!(hits(state, QUERY) > 0);
+}
+
+/// The learner's first request spends past the token cap, then its final turn reports a note
+/// citing only the first session.
+fn over_budget(evidence: &[String]) -> Script {
+    let report = json!({
+        "memory": [{"name": NOTE, "content": NOTE_BODY, "evidence": &evidence[..1]}],
+        "summary": SUMMARY,
+    });
+    let mut spent = response(
+        vec![ContentBlock::tool_use(
+            "m1",
+            MEMORY_TOOL_NAME,
+            json!({"command": "view"}),
+        )],
+        StopReason::ToolUse,
+    );
+    spent.usage.output = MAX_TOKENS + 1;
+    Script {
+        responses: vec![spent],
+        report_turn: reported(report).into(),
+    }
+}
+
+/// A learner stopped at its budget is asked once more for its report, with no tools: what it
+/// reports lands, and the cursor moves past the newest item it cited, not to the end.
+#[test]
+fn a_run_stopped_at_its_budget_still_reports() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_run_stopped_at_its_budget_still_reports",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(over_budget, None);
+
+    let (run, _) = fixture.run();
+
+    assert_eq!(run.outcome, PARTIAL, "{}", run.summary);
+    assert_eq!(run.summary, SUMMARY);
+    let entries = fixture
+        .memory
+        .journal()
+        .current(fixture.memory.scope())
+        .unwrap();
+    assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(run.id));
+    let newest = timeline(&fixture.state, &fixture.project)
+        .last()
+        .map(|item| i64::try_from(item.at_ms).unwrap())
+        .unwrap();
+    let cursor = fixture.cursor();
+    assert!(cursor > 0 && cursor <= newest, "{cursor} past {newest}");
+    assert_eq!(cursor, run.through_ms);
+    let last_request = fixture.requests.lock().unwrap().last().cloned().unwrap();
+    let asked: String = last_request.iter().filter_map(Message::user_text).collect();
+    assert!(asked.contains(REPORT_NOW), "{asked}");
+}
+
+/// When the enforced pre-screen judges every item routine, the run is recorded as skipped with
+/// no learner call, its decisions are billed, and the cursor still moves past what it read.
+#[test]
+fn a_run_with_nothing_salient_is_skipped() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_run_with_nothing_salient_is_skipped",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let state = StateDir::resolve().unwrap();
+    let fixture = Fixture::new(script, Some(routine_decisions(&state)));
+
+    let (run, usage) = fixture.run();
+
+    assert_eq!(run.outcome, SKIPPED, "{} {}", run.summary, run.counts);
+    assert_eq!(run.summary, NOTHING_SALIENT);
+    let counts: RunCounts = serde_json::from_str(&run.counts).unwrap();
+    assert_eq!(counts.skipped, SEEDED_MESSAGES, "{}", run.counts);
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert!(!usage.is_empty());
+    assert!(
+        usage
+            .iter()
+            .all(|purpose| *purpose == LedgerPurpose::Decision)
+    );
+    assert!(fixture.cursor() > 0);
+    assert_eq!(fixture.cursor(), run.through_ms);
 }
