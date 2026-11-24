@@ -331,11 +331,13 @@ Read or replace this session's plan. Use action='read' to inspect it or action='
 
 ### `memory` {#memory}
 
-Persistent, project-scoped memory across sessions. The main session's system prompt carries it as a view of one-line summaries, oldest first, and `view` shows it as it stands now.
+Persistent memory across sessions: the project's notes, and global notes this project shares with others. The main session's system prompt carries them as a view of one-line summaries, oldest first, and `view` shows it as it stands now.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `command` | string | yes | - `view`: the memory view as it stands now.<br>- `zoom id n`: line id+n opened into the two lines it was made from; n=1 gives the entry whole.<br>- `search query`: the current notes holding the query's words, best first.<br>- `read path`: one note as it stands.<br>- `write path content`: create a note, or rewrite it whole.<br>- `delete path` |
+| `scope` | string | no | `project` (default) or `global`. |
+| `collection` | string | no | With global scope, another collection the view names, to read from. Writes always go to the first. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `content` | string | no | The note's whole text. |
 | `query` | string | no | Words to find in the notes' names and text. |
