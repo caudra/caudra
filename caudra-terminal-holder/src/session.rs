@@ -259,7 +259,9 @@ mod tests {
     use std::process::{ExitStatus, Output};
     use std::sync::Mutex;
     #[cfg(target_os = "linux")]
-    use std::{fs, path::PathBuf, process::Command, thread, time::Duration, time::Instant};
+    use std::{
+        fs, path::PathBuf, process, process::Command, thread, time::Duration, time::Instant,
+    };
 
     use libc::{c_int, pid_t};
     #[cfg(target_os = "linux")]
@@ -429,7 +431,7 @@ mod tests {
         }
 
         let zombie_runs = threads_run(&exited);
-        let this_runs = threads_run(&PathBuf::from(format!("/proc/{}", std::process::id())));
+        let this_runs = threads_run(&PathBuf::from(format!("/proc/{}", process::id())));
         exits.wait().unwrap();
 
         assert!(!zombie_runs);

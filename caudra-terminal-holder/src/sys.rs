@@ -7,9 +7,11 @@ use std::mem;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::process::ExitStatus;
 use std::ptr;
@@ -298,10 +300,17 @@ pub(crate) fn resize(master: &File, size: &Size) -> io::Result<()> {
     check(unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &window) }).map(drop)
 }
 
+/// Has `command` start a session of its own whose controlling terminal is
+/// its stdin.
+pub(crate) fn in_a_terminal_session(command: &mut Command) -> &mut Command {
+    // SAFETY: `become_terminal_session` makes only async-signal-safe calls.
+    unsafe { command.pre_exec(become_terminal_session) }
+}
+
 /// In a child between fork and exec: starts a session whose controlling
 /// terminal is stdin, and restores the signals the holder ignores, which a
 /// shell could not undo.
-pub(crate) fn become_terminal_session() -> io::Result<()> {
+fn become_terminal_session() -> io::Result<()> {
     // SAFETY: signal, setsid and ioctl are async-signal-safe.
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_DFL);

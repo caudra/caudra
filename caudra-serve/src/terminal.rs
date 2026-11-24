@@ -352,6 +352,7 @@ impl RingBuffer {
     }
 
     /// Empties the ring, whose output goes on from `offset`.
+    #[cfg(unix)]
     fn restart_at(&mut self, offset: u64) {
         self.bytes.clear();
         self.end_offset = offset;
@@ -661,6 +662,7 @@ impl Shared {
     /// Adds output that starts at `offset` of all the terminal wrote,
     /// leaving out what the ring has, and keeping it from `offset` on when
     /// output before it is missing.
+    #[cfg(unix)]
     fn push_at(&self, offset: u64, output: &[u8]) {
         let end = self.end_offset();
         if offset > end {
@@ -675,6 +677,7 @@ impl Shared {
     /// Forgets the output and the screen, keeping output from `offset` on,
     /// which starts in the modes and the sequence `restore` gives a reset
     /// xterm.
+    #[cfg(unix)]
     fn restart_at(&self, offset: u64, restore: &[u8]) {
         {
             let mut output = self.output();

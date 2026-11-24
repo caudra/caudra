@@ -26,8 +26,13 @@ workspace-hack.workspace = true
 tempfile = { workspace = true }
 test-case = { workspace = true }
 
-# The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+# The workspace lints, except `unsafe_code`, which they forbid: only `sys` makes libc calls, each
+# in a block that says why it is sound.
+[lints.rust]
+unsafe_code = "deny"
+
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

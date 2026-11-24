@@ -30,6 +30,7 @@ pub mod session;
 #[cfg(unix)]
 mod spec;
 #[cfg(unix)]
+#[allow(unsafe_code)]
 mod sys;
 #[cfg(unix)]
 mod zygote;

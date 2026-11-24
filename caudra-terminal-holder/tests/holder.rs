@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// The tests look at the processes they start through libc.
+#![allow(unsafe_code)]
 
 use std::env;
 use std::ffi::OsString;
@@ -9,16 +11,16 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
-use caudra_terminal_holder::UNANSWERED_ENV;
 use caudra_terminal_holder::protocol::{Frame, read_frame};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caudra_terminal_holder::session;
+#[cfg(debug_assertions)]
+use caudra_terminal_holder::{EXIT_TTL_ENV, UNANSWERED_ENV};
 use caudra_terminal_holder::{
     Error, Event, HOLD_COMMAND, Identity, Info, InputMark, Manager, Scope, Size, Spec, VERSION,
     Writer, ZYGOTE_COMMAND, Zygote, close, close_all, close_these, connect, holders, lock_dir,
@@ -69,6 +71,12 @@ const ALTERNATE_AND_PASTE: &str = "\\033[?1049h\\033[?2004h";
 const ALTERNATE_AND_PASTE_SET: &[u8] = b"\x1b[?1049h\x1b[?2004h";
 /// Past the 2 MiB of output a holder keeps.
 const PAST_THE_RING: usize = 3 * 1024 * 1024;
+const READY_TO_CLOSE: &str = "ready-to-close";
+const SLEEPS: &str = "echo ready-to-close; sleep 1000";
+const IGNORES_HANGUPS: &str = "trap '' HUP; echo ready-to-close; sleep 1000";
+/// How long a holder in a test keeps an exit no client collected.
+#[cfg(debug_assertions)]
+const SHORT_EXIT_TTL_MS: &str = "100";
 const PIPE_ENDED: usize = 0;
 
 /// A fresh directory of holder sockets, and the environment shells get.
@@ -307,7 +315,7 @@ fn holder_outlives_its_launcher_and_its_client() {
     assert_eq!(first.info.pid, pid);
     assert_eq!(first.info.token, spec.token);
     assert_eq!(session_of(pid), pid as libc::pid_t);
-    assert_ne!(session_of(pid), session_of(std::process::id()));
+    assert_ne!(session_of(pid), session_of(process::id()));
     drop(first);
 
     let mut second = Attached::new(&spec.socket, SECOND, 0);
@@ -380,12 +388,15 @@ fn exit_while_detached_reaches_the_next_client() {
     assert!(!log_path(&terminals.dir, spec.id).exists());
 }
 
-#[test_case("sleep 1000", SIGHUP_EXIT ; "hangup")]
-#[test_case("trap '' HUP; sleep 1000", SIGKILL_EXIT ; "kill_after_grace")]
+/// Each shell says it is ready once it set what a hangup does, so the close
+/// never comes first.
+#[test_case(SLEEPS, SIGHUP_EXIT ; "hangup")]
+#[test_case(IGNORES_HANGUPS, SIGKILL_EXIT ; "kill_after_grace")]
 fn close_ends_the_shell_and_the_holder(command: &str, expected: i32) {
     let terminals = Terminals::new();
     let (spec, pid) = terminals.spawn(1, &[SHELL, "-c", command]);
     let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    attached.wait_output(READY_TO_CLOSE);
     attached.writer.close().unwrap();
     assert_eq!(attached.wait_exit(), expected);
     poll_until("the holder removes its socket", || !spec.socket.exists());
@@ -437,7 +448,7 @@ fn uncollected_exit_ends_the_holder_after_its_ttl() {
     let terminals = Terminals::new();
     let spec = terminals.spec(1, &[SHELL, "-c", "exit 0"]);
     let mut launcher = terminals.launcher(HOLD_COMMAND);
-    launcher.env(caudra_terminal_holder::EXIT_TTL_ENV, "100");
+    launcher.env(EXIT_TTL_ENV, SHORT_EXIT_TTL_MS);
     spawn(launcher, &spec).unwrap();
     poll_until("the holder gives up on its exit", || !spec.socket.exists());
     assert!(log_path(&terminals.dir, spec.id).exists());

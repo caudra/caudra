@@ -30,7 +30,7 @@ use crate::spec::Spec;
 #[cfg(target_os = "linux")]
 use crate::sys::exited_unreaped;
 use crate::sys::{
-    Interest, become_terminal_session, effective_uid, executable, login_shell, open_pty, peer_uid,
+    Interest, effective_uid, executable, in_a_terminal_session, login_shell, open_pty, peer_uid,
     resize,
 };
 
@@ -919,9 +919,7 @@ fn spawn_shell(
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
-    // SAFETY: `become_terminal_session` makes only async-signal-safe calls.
-    unsafe { command.pre_exec(become_terminal_session) };
-    command.spawn()
+    in_a_terminal_session(&mut command).spawn()
 }
 
 /// `$SHELL` when it names a program the user may run, else the user's
