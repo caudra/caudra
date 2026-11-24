@@ -1,4 +1,4 @@
-use crate::{TaskCard, workflow::WorkflowHandle};
+use crate::TaskCard;
 
 use super::{BackgroundTasks, deliverable, eligible, wakes_held};
 
@@ -13,17 +13,10 @@ pub struct SessionWork {
 }
 
 impl SessionWork {
-    pub fn capture(
-        background: Option<&BackgroundTasks>,
-        workflow: Option<&WorkflowHandle>,
-        foreground_tasks: usize,
-    ) -> Self {
+    pub fn capture(background: Option<&BackgroundTasks>, foreground_tasks: usize) -> Self {
         let mut work = background.map(BackgroundTasks::work).unwrap_or_default();
         work.running |= foreground_tasks > 0;
-        match workflow {
-            Some(workflow) => work.with(workflow.work()),
-            None => work,
-        }
+        work
     }
 
     /// This work and `other`'s together.

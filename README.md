@@ -224,7 +224,7 @@ The rest of a modern coding agent ships in the same binary, designed and release
 - **[Models and setup](https://caudra.ai/features/models/).** 17 providers, local models, and the instruction files, skills, and MCP servers you already have.
 - **[Accounts and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider, and a conversation that moves before the quota runs out.
 - **[Privacy](https://caudra.ai/features/privacy/).** Your history stays on your machine, and telemetry is off unless you run a collector.
-- **[Experimental lab](https://caudra.ai/features/experimental/).** Durable workflows, VM sandboxes, and more, each off until you switch it on.
+- **[Experimental lab](https://caudra.ai/features/experimental/).** Try VM sandboxes and other features that are off by default.
 
 [Every feature, page by page](https://caudra.ai/features/)
 
@@ -265,7 +265,6 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Requirements tracking with `/extract`](https://caudra.ai/docs/commands/#requirements)
 - [Resume a stopped turn with `/continue`](https://caudra.ai/docs/commands/#resuming-after-an-interruption)
 - [Work cut off by a crash resumes on reopen](https://caudra.ai/docs/sessions/#resuming-after-a-restart)
-- [Durable workflows](https://caudra.ai/docs/workflows/) (experimental)
 
 </details>
 <details>
@@ -615,10 +614,9 @@ A feature build runs bun again only when `caudra-serve/web/src`, `index.html`, `
 
 Caudra was created by [Thorsten Born](https://thorstenborn.com), who develops and maintains it. It stands on the shoulders of [Maki](https://github.com/tontinton/maki) and has grown in its own direction since the fork. The repository keeps Maki's history and includes work by Maki contributors. Caudra is independently maintained and is not affiliated with or endorsed by the original project.
 
-The projects whose ideas Caudra builds on are listed [above](#the-last-coding-agent-i-needed-to-install). Caudra also adapts code from two projects:
+The projects whose ideas Caudra builds on are listed [above](#the-last-coding-agent-i-needed-to-install).
 
-- Most of Workcell's filter rules are copied from [RTK](https://www.rtk-ai.app/docs/) under the Apache License 2.0.
-- The built-in `deep-research` workflow is adapted from [Grok Build](https://x.ai/news/workflows) under the Apache License 2.0.
+Most of Workcell's filter rules are copied from [RTK](https://www.rtk-ai.app/docs/) under the Apache License 2.0.
 
 The file, shell, web, source code, and code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell), released under the Apache License 2.0 and developed in this workspace under `workcell/`. The `code` tool runs JavaScript on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [rquickjs](https://github.com/DelSkayn/rquickjs), inside [Wasmtime](https://wasmtime.dev), and compiles TypeScript with Microsoft's [TypeScript](https://github.com/microsoft/TypeScript) compiler.
 

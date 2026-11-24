@@ -1,7 +1,7 @@
 import type { z } from "zod"
 
 import type { Subagent } from "@/chat/types"
-import { currentTaskId, PREFIX_SEPARATOR, prefixedLegacyId } from "@/lib/typeid"
+import { currentTaskId, prefixedLegacyId } from "@/lib/typeid"
 import type {
   taskBackgroundResultSchema,
   taskGuideResultSchema,
@@ -12,7 +12,6 @@ import type {
 
 export type TaskList = z.infer<typeof taskListResultSchema>
 export type Task = TaskList["tasks"][number]
-export type Workflow = TaskList["workflows"][number]
 export type Guidance = z.infer<typeof taskGuideResultSchema>
 export type BackgroundAnswer = z.infer<typeof taskBackgroundResultSchema>
 export type TranscriptPage = z.infer<typeof taskTranscriptResultSchema>
@@ -49,9 +48,7 @@ export const LOADING_TASKS = "Loading tasks…"
 export const NO_TASKS = "No tasks yet. Subagents and background commands appear here when this session starts them."
 export const READ_ONLY_TASKS = "This session is read-only. You can inspect its tasks but not guide or stop them."
 export const ACTIVE_STATES = new Set(["queued", "running"])
-const WORKFLOW_SELECTION = "workflow:"
 const INVOCATION_PREFIX = "inv"
-const RUN_PREFIX = "run"
 const RUN_SEPARATOR = "@"
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
   completed: "completed",
@@ -127,11 +124,6 @@ export function flattened(nodes: TaskNode[]): { node: TaskNode; depth: number }[
   return rows
 }
 
-/** What the Tasks panel's address selects to show `workflow`. */
-export function workflowSelection(workflow: Pick<Workflow, "run_id">): string {
-  return `${WORKFLOW_SELECTION}${workflow.run_id}`
-}
-
 /** Whether the Tasks panel's address `selection` names `task`, or a link
  * from before ids had prefixes does: a bare task slug or base58 invocation. */
 export function selectsTask(task: Pick<Task, "task_id" | "invocation_id">, selection: string): boolean {
@@ -141,13 +133,6 @@ export function selectsTask(task: Pick<Task, "task_id" | "invocation_id">, selec
     task.task_id === currentTaskId(selection) ||
     task.invocation_id === prefixedLegacyId(INVOCATION_PREFIX, selection)
   )
-}
-
-/** Whether `selection` names `workflow`, or a link from before run ids had prefixes does. */
-export function selectsWorkflow(workflow: Pick<Workflow, "run_id">, selection: string): boolean {
-  if (!selection.startsWith(WORKFLOW_SELECTION)) return false
-  const run = selection.slice(WORKFLOW_SELECTION.length)
-  return workflow.run_id === run || workflow.run_id === `${RUN_PREFIX}${PREFIX_SEPARATOR}${run}`
 }
 
 /** The run of `tasks` the Tasks panel's address `selection` names: the run
@@ -214,17 +199,6 @@ export function guideTransition(state: GuideState, event: GuideEvent): GuideStat
         ? { kind: "editing", error }
         : { kind: event.interrupt ? "confirming" : "sending" }
     }
-  }
-}
-
-export function agentBudget(workflow: Workflow) {
-  const used = workflow.usage.agents_admitted
-  const limit = workflow.agent_budget
-  return {
-    used,
-    limit,
-    percent: limit > 0 ? Math.min(100, (used / limit) * 100) : 0,
-    remaining: Math.max(0, limit - used)
   }
 }
 

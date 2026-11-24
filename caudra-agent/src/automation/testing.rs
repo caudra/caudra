@@ -1,16 +1,13 @@
 //! A real automation runtime in a temporary directory, for tests beyond the runtime's own: a
 //! saved session, project and user script directories, and a fake clock. Its peers are a
-//! [`FakeMessaging`], and a [`FakePeer`] makes the messages it offers the observer. A
-//! [`FakeWorkflows`] stands in for the session's workflow runtime.
+//! [`FakeMessaging`], and a [`FakePeer`] makes the messages it offers the observer.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use caudra_automation::event::{SessionStatus, SessionView, WorkView};
-use caudra_automation::host::{WorkflowRequest, WorkflowStarted};
 use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{ArmOrigin, AutomationState};
 use caudra_automation::untrusted::Untrusted;
@@ -18,8 +15,6 @@ use caudra_config::{AutomationsConfig, FeatureFlags};
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_workflow::{RunSnapshot, RunStatus, RunUsage, SourceKind, WorkflowError, WorkflowState};
-use futures_lite::stream::{self, StreamExt};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -28,7 +23,6 @@ use super::clock::{Clock, FakeClock};
 use super::handle::AutomationHandle;
 use super::manager::{AutomationRuntime, LaunchArming, RuntimeDeps};
 use super::messaging::{Messaging, MessagingFuture, ReleaseError};
-use super::workflows::{SettleFeed, StartFuture, Workflows};
 use crate::StoredSession;
 use crate::peers::{
     HistoryVersion, MessageKey, ObservedMessage, ObservedSender, PeerSession, PublishReceipt,
@@ -58,8 +52,6 @@ const PEER_PERMISSION: &str = "ask";
 const DELIVERY_SHAPE: &str = "a fake delivery must read as the peers runtime stores one";
 pub const RELEASE_REFUSED: &str = "the session is closed";
 const NO_PUBLISHER: &str = "the fake session published no work";
-const START_DROPPED: &str = "the runtime must never drop a workflow start it sent";
-const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once";
 
 static BOOT_GATES: Gates = Gates::new();
 
@@ -363,142 +355,6 @@ pub fn delivery(message: &ObservedMessage) -> String {
     serde_json::to_string(&message.delivery).expect(DELIVERY_SHAPE)
 }
 
-/// A workflow start the runtime made, which waits until the test answers it.
-pub struct HeldStart {
-    pub request: WorkflowRequest,
-    reply: flume::Sender<Result<WorkflowStarted, WorkflowError>>,
-}
-
-impl HeldStart {
-    /// Panics when the runtime dropped the start, which it must never do.
-    pub fn answer(&self, answer: Result<WorkflowStarted, WorkflowError>) {
-        self.reply.send(answer).expect(START_DROPPED);
-    }
-}
-
-/// The runs that settle in a [`FakeWorkflows`], as the test pushes them.
-pub struct SettleSource {
-    runs: flume::Sender<Vec<RunSnapshot>>,
-    dropped: flume::Receiver<()>,
-}
-
-impl SettleSource {
-    pub fn settle(&self, runs: Vec<RunSnapshot>) {
-        let _ = self.runs.send(runs);
-    }
-
-    /// Ends the feed, and returns once the runtime dropped it.
-    pub async fn close(self) {
-        let Self { runs, dropped } = self;
-        drop(runs);
-        let _ = dropped.recv_async().await;
-    }
-
-    /// Returns once the runtime dropped the feed.
-    pub async fn dropped(&self) {
-        let _ = self.dropped.recv_async().await;
-    }
-}
-
-/// A session's workflow runtime: each start waits for the test's answer, the runs that settle
-/// are those the test pushes, and the published state is the one it sets.
-pub struct FakeWorkflows {
-    starts: flume::Sender<HeldStart>,
-    settles: flume::Receiver<Vec<RunSnapshot>>,
-    /// Moves into the first feed, so dropping that feed disconnects [`SettleSource::dropped`].
-    observed: Mutex<Option<flume::Sender<()>>>,
-    state: ArcSwap<WorkflowState>,
-}
-
-impl FakeWorkflows {
-    /// The fake, the starts it holds in the order the runtime made them, and its settle feed.
-    pub fn new() -> (Arc<Self>, flume::Receiver<HeldStart>, SettleSource) {
-        let (starts, held) = flume::unbounded();
-        let (runs, settles) = flume::unbounded();
-        let (observed, dropped) = flume::bounded(0);
-        let workflows = Self {
-            starts,
-            settles,
-            observed: Mutex::new(Some(observed)),
-            state: ArcSwap::from_pointee(WorkflowState::default()),
-        };
-        (Arc::new(workflows), held, SettleSource { runs, dropped })
-    }
-
-    /// Publishes `runs` as the workflow runtime's state.
-    pub fn publish(&self, runs: Vec<RunSnapshot>) {
-        self.state.store(Arc::new(WorkflowState { runs }));
-    }
-}
-
-impl Workflows for FakeWorkflows {
-    fn start(&self, request: WorkflowRequest) -> StartFuture {
-        let (reply, answered) = flume::bounded(1);
-        let _ = self.starts.send(HeldStart { request, reply });
-        Box::pin(async move {
-            answered
-                .recv_async()
-                .await
-                .unwrap_or(Err(WorkflowError::Unavailable))
-        })
-    }
-
-    fn observe(&self) -> SettleFeed {
-        let observed = self
-            .observed
-            .lock()
-            .ok()
-            .and_then(|mut observed| observed.take())
-            .expect(FEED_OBSERVED_ONCE);
-        stream::unfold(
-            (self.settles.clone(), observed),
-            |(settles, observed)| async move {
-                let runs = settles.recv_async().await.ok()?;
-                Some((runs, (settles, observed)))
-            },
-        )
-        .boxed()
-    }
-
-    fn state(&self) -> Arc<WorkflowState> {
-        self.state.load_full()
-    }
-}
-
-/// Run `run_id` of `workflow`, named after it, in `status` at `execution_epoch`.
-pub fn settled_run(
-    run_id: &str,
-    workflow: &str,
-    status: RunStatus,
-    execution_epoch: u64,
-) -> RunSnapshot {
-    RunSnapshot {
-        run_id: run_id.to_owned(),
-        display_name: workflow.to_owned(),
-        workflow_name: workflow.to_owned(),
-        source_kind: SourceKind::User,
-        source_path: None,
-        objective: None,
-        status,
-        pause_kind: None,
-        pause_message: None,
-        revision: 0,
-        execution_epoch,
-        phase: None,
-        phases: Vec::new(),
-        phase_history: Vec::new(),
-        agent_budget: 1,
-        usage: RunUsage::default(),
-        roster: Vec::new(),
-        result: None,
-        error: None,
-        logs: Vec::new(),
-        outbox_pending: false,
-        created_at: 0,
-        updated_at: 0,
-    }
-}
-
 pub struct AutomationFixture {
     temp: TempDir,
     state_dir: StateDir,
@@ -617,7 +473,6 @@ impl AutomationFixture {
             },
             clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             http: None,
-            workflows: None,
         }
     }
 
@@ -634,8 +489,7 @@ impl AutomationFixture {
         runtime
     }
 
-    /// The user's config directory, whose `automations/` and `workflows/` scopes the runtimes
-    /// scan.
+    /// The user's config directory, whose `automations/` scope the runtimes scan.
     pub fn config_dir(&self) -> PathBuf {
         self.temp.path().join(CONFIG_DIR)
     }

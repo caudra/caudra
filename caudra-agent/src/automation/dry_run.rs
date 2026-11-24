@@ -16,9 +16,7 @@ use caudra_automation::host::{ActionRequest, HttpRequest, HttpTarget};
 use caudra_automation::limits::LimitRefusal;
 use caudra_automation::matcher::first_match;
 use caudra_automation::meta::Trigger;
-use caudra_automation::replay::{
-    Answer, DRY_RUN_ID, DryAction, DryRun, JournalEntry, dry_run, journal_digest,
-};
+use caudra_automation::replay::{Answer, DryAction, DryRun, JournalEntry, dry_run, journal_digest};
 use caudra_automation::request::{
     AutomationError, AutomationResponse, REPLAY_EVENT_CUT, REPLAY_EVENT_UNREADABLE,
     REPLAY_NO_TRIGGER, REPLAY_NOT_FINISHED,
@@ -40,6 +38,8 @@ use crate::cancel::{CancelToken, CancelTrigger};
 
 /// Dry runs that run at once in one session; later ones wait their turn off the actor.
 const MAX_DRY_RUNS: usize = 1;
+/// The fire id a dry run's firing and the messages it would send carry.
+pub(super) const DRY_FIRE_ID: &str = "dry-run";
 
 /// The dry runs of one runtime. One runs at a time, and once the runtime drops this, however it
 /// stops, each one still running or waiting answers `Unavailable` at once, so no caller waits for
@@ -188,7 +188,7 @@ impl DryRunJob {
         };
         let actions = action_rows(&report.actions, &journal, &event, &original.automation, at);
         let firing = FiringSummary {
-            fire_id: DRY_RUN_ID.to_owned(),
+            fire_id: DRY_FIRE_ID.to_owned(),
             automation: original.automation,
             digest: entry.digest,
             trigger: original.trigger,
@@ -238,7 +238,6 @@ fn keeps_its_entry(trigger: &Trigger, detail: &EventDetail) -> bool {
         | EventDetail::GoalFinished(_)
         | EventDetail::MessageReceived(_)
         | EventDetail::WorkFinished(_)
-        | EventDetail::WorkflowFinished(_)
         | EventDetail::CommissionFinished(_) => false,
     }
 }
@@ -307,12 +306,10 @@ fn journaled_failure(
         .map(ToString::to_string)
 }
 
-/// What a real row names as the action's target, with the placeholder for a run id: the run,
-/// the recipient or topic of a message, or the origin of an `http` request to a URL the script
-/// gave. A `url_env` origin stays unread.
+/// What a real row names as the action's target: the recipient or topic of a message, or the
+/// origin of an `http` request to a URL the script gave. A `url_env` origin stays unread.
 fn target(request: &ActionRequest, event: &Event, automation: &str, seq: u64) -> Option<String> {
     match request {
-        ActionRequest::StartWorkflow(_) => Some(DRY_RUN_ID.to_owned()),
         ActionRequest::Http(HttpRequest {
             target: HttpTarget::Url(url),
             ..
@@ -323,7 +320,7 @@ fn target(request: &ActionRequest, event: &Event, automation: &str, seq: u64) ->
         | ActionRequest::Send(_)
         | ActionRequest::Publish { .. }
         | ActionRequest::Broadcast { .. } => {
-            Outgoing::new(request, event, automation, DRY_RUN_ID, seq)
+            Outgoing::new(request, event, automation, DRY_FIRE_ID, seq)
                 .ok()?
                 .target()
         }

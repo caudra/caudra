@@ -34,7 +34,7 @@ use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerStep};
 use crate::AgentMode;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
-use crate::agent::task_runner::{ModelResolver, WorkflowHostContext};
+use crate::agent::task_runner::{ModelResolver, TaskHostContext};
 use crate::cancel::CancelMap;
 use crate::code::names::HISTORY_MODULE;
 use crate::code::runner::{
@@ -312,7 +312,7 @@ fn a_forced_run_learns_from_two_sessions() {
         let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
         move || (Arc::clone(&provider), Arc::clone(&model))
     });
-    let host = WorkflowHostContext::from_tool_context(
+    let host = TaskHostContext::from_tool_context(
         &ctx,
         model,
         Arc::new(|| AgentMode::Build),

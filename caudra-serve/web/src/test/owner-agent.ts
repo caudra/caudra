@@ -23,7 +23,6 @@ export const HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES = [
   "session/cancel",
 ]
 export const ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF = [
-  "workflow",
   "automation",
   "goal",
   "autopilot",

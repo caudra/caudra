@@ -59,13 +59,6 @@ fn trigger_matches(trigger: &Trigger, detail: &EventDetail, topics: &dyn TopicMa
             listed_or_all(groups, &work.group) && states.contains(&work.state)
         }
         (
-            Trigger::WorkflowFinished {
-                workflows,
-                statuses,
-            },
-            EventDetail::WorkflowFinished(run),
-        ) => listed_or_all(workflows, &run.workflow) && statuses.contains(&run.status),
-        (
             Trigger::CommissionFinished { assignees, states },
             EventDetail::CommissionFinished(commission),
         ) => {
@@ -133,9 +126,9 @@ mod tests {
 
     use super::*;
     use crate::event::{
-        Admission, ArmedReason, Audience, Delivery, GoalFinishedDetail, GoalVerdict, IdleDetail,
-        CommissionFinishedDetail, CommissionOutcome, InputKind, StartedBy, TurnOutcome,
-        WorkFinishedDetail, WorkState, WorkflowFinishedDetail, WorkflowStatus,
+        Admission, ArmedReason, Audience, CommissionFinishedDetail, CommissionOutcome, Delivery,
+        GoalFinishedDetail, GoalVerdict, IdleDetail, InputKind, StartedBy, TurnOutcome,
+        WorkFinishedDetail, WorkState,
     };
     use crate::meta::{Cadence, CatchUp, Schedule};
 
@@ -149,8 +142,6 @@ mod tests {
     const OTHER_LABEL: &str = "pre-commit";
     const GROUP: &str = "swarm-tasks";
     const OTHER_GROUP: &str = "review-queue";
-    const WORKFLOW: &str = "deep-research";
-    const OTHER_WORKFLOW: &str = "root-cause";
     const MESSAGE_ID: &str = "message-1";
     const TEXT: &str = "CI failed on main";
     const POLL_EVERY: Duration = Duration::from_mins(5);
@@ -252,21 +243,6 @@ mod tests {
         })
     }
 
-    fn workflow_finished(workflow: &str, status: WorkflowStatus) -> EventDetail {
-        EventDetail::WorkflowFinished(WorkflowFinishedDetail {
-            run_id: MESSAGE_ID.to_owned(),
-            name: workflow.to_owned(),
-            workflow: workflow.to_owned(),
-            status,
-            report: None,
-            result: None,
-            error: None,
-            scratch_dir: None,
-            agents: 0,
-            tokens: 0,
-        })
-    }
-
     fn commission_finished(assignee: &str, state: CommissionOutcome) -> EventDetail {
         EventDetail::CommissionFinished(CommissionFinishedDetail {
             commission: MESSAGE_ID.to_owned(),
@@ -365,27 +341,6 @@ mod tests {
             states: vec![WorkState::Completed, WorkState::Failed],
         };
         first_match(&[trigger], &work_finished(group, state), &ExactTopics).is_some()
-    }
-
-    #[test_case(&[WORKFLOW], WORKFLOW, WorkflowStatus::Completed => true; "listed_workflow")]
-    #[test_case(&[], OTHER_WORKFLOW, WorkflowStatus::Failed => true; "any_workflow")]
-    #[test_case(&[WORKFLOW], OTHER_WORKFLOW, WorkflowStatus::Completed => false; "unlisted_workflow")]
-    #[test_case(&[], WORKFLOW, WorkflowStatus::Interrupted => false; "unlisted_status")]
-    fn workflow_finished_filters_by_workflow_and_status(
-        workflows: &[&str],
-        workflow: &str,
-        status: WorkflowStatus,
-    ) -> bool {
-        let trigger = Trigger::WorkflowFinished {
-            workflows: strings(workflows),
-            statuses: vec![WorkflowStatus::Completed, WorkflowStatus::Failed],
-        };
-        first_match(
-            &[trigger],
-            &workflow_finished(workflow, status),
-            &ExactTopics,
-        )
-        .is_some()
     }
 
     #[test_case(&[WORKERS], WORKER, CommissionOutcome::DeadlineExceeded => true; "a_matching_assignee")]

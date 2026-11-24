@@ -34,7 +34,6 @@ use super::registry;
 use super::reminder::Reminder;
 use super::store::{AutomationStore, Mirrored};
 use super::work_finished::WorkChecked;
-use super::workflows::Settled;
 use crate::peers::{MessageObserver, PeerSession};
 
 /// Events a frontend has not taken yet; past this the oldest news is dropped, and the mirror
@@ -45,8 +44,7 @@ pub(super) type Reply<T> = flume::Sender<Result<T, AutomationError>>;
 
 /// What reaches the actor: requests, signals and claims from the frontends and the agent loop,
 /// host calls and endings from firing threads, the messages the observer matched and the peers
-/// to answer them through, the workflow runs that settled, and the ends of what runs off the
-/// actor.
+/// to answer them through, and the ends of what runs off the actor.
 pub(super) enum Command {
     Review(AutomationRequest, Reply<AutomationSnapshot>),
     Request {
@@ -73,18 +71,15 @@ pub(super) enum Command {
         fire_id: String,
         outcome: FiringOutcome,
     },
-    /// An `http()` request, a message or a workflow start that ended off the actor: the actor
-    /// journals `end`, then sends `answer` on `reply`, which the firing waits on. A start whose
-    /// firing a stop already released has no `reply`.
+    /// An `http()` request or a message that ended off the actor: the actor journals `end`, then
+    /// sends `answer` on `reply`, which the firing waits on.
     ActionDone {
         fire_id: String,
         seq: u64,
         end: AutomationActionEnd,
         answer: HostResult<ActionReply>,
-        reply: Option<flume::Sender<HostResult<ActionReply>>>,
+        reply: flume::Sender<HostResult<ActionReply>>,
     },
-    /// A workflow run of the session that settled.
-    WorkflowSettled(Box<Settled>),
     /// A message the session offered the observer, which matched it.
     Observed(Box<Observed>),
     /// A commission the session's agent requested finished, as its outcome mail told the

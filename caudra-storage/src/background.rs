@@ -484,9 +484,7 @@ impl SessionDatabase {
             "SELECT EXISTS(SELECT 1 FROM subagent_streams WHERE session_id = ?1 AND subagent_id = ?2)
              OR EXISTS(SELECT 1 FROM subagents WHERE session_id = ?1 AND tool_use_id = ?2)
              OR EXISTS(SELECT 1 FROM background_tasks WHERE session_id = ?1 AND json_extract(payload, '$.task_id') = ?2)
-             OR EXISTS(SELECT 1 FROM job_owner_checkpoints WHERE session_id = ?1 AND task_id = ?2)
-             OR EXISTS(SELECT 1 FROM workflow_calls c JOIN workflow_runs r USING(run_id) WHERE r.session_id = ?1 AND c.task_id = ?2)
-             OR EXISTS(SELECT 1 FROM workflow_runs r, json_each(r.roster) entry WHERE r.session_id = ?1 AND json_extract(entry.value, '$.task_id') = ?2)",
+             OR EXISTS(SELECT 1 FROM job_owner_checkpoints WHERE session_id = ?1 AND task_id = ?2)",
             params![session.as_bytes().as_slice(), task_id],
             |row| row.get(0),
         )?)
@@ -1703,10 +1701,9 @@ mod tests {
         );
     }
 
-    #[test_case(false, false; "background_record")]
-    #[test_case(true, false; "historical_stream")]
-    #[test_case(false, true; "workflow_roster_only")]
-    fn task_identity_lookup_retains_completed_ids_after_reopen(stream: bool, roster: bool) {
+    #[test_case(false; "background_record")]
+    #[test_case(true; "historical_stream")]
+    fn task_identity_lookup_retains_completed_ids_after_reopen(stream: bool) {
         let temp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
         let mut session = TestSession::new(MODEL, CWD);
@@ -1714,15 +1711,7 @@ mod tests {
         {
             let db = SessionDatabase::open(&dir).unwrap();
             assert!(!db.task_identity_exists(session.id, TASK).unwrap());
-            if roster {
-                db.connection().execute(
-                    "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, source_kind, \
-                     source_digest, language_version, abi_version, source, args, launch_mode, status, \
-                     agent_budget, usage, roster, created_at, updated_at) \
-                     VALUES (?1, ?2, ?1, ?1, 'project', ?1, 1, 1, '', '{}', 'build', 'completed', 1, '{}', ?3, 0, 0)",
-                    rusqlite::params![INVOCATION, session.id.as_bytes().as_slice(), json!([{"task_id":TASK}]).to_string()],
-                ).unwrap();
-            } else if stream {
+            if stream {
                 db.connection()
                     .execute(
                         "INSERT INTO subagent_streams(session_id, subagent_id) VALUES (?1, ?2)",

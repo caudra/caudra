@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use caudra_storage::id::SessionId;
+use caudra_workspace::{WorkspacePath, WorkspaceSession};
 use tracing::warn;
 
 use super::control::TransitionReceipt;
@@ -20,10 +21,30 @@ use crate::code::CodeSession;
 use crate::headless::prepare_background_transition;
 use crate::mcp::McpHandle;
 use crate::prompt::profile::SystemPromptProfile;
-use crate::workflow::{
-    WorkflowHandle, WorkflowTransition, WorkspaceRebind, prepare_workspace_transition,
-};
+use crate::remote_project_context::RemoteProjectContext;
 use crate::{AgentEvent, EventSender, History};
+
+const AGENTS_NOT_QUIESCENT: &str =
+    "background agents must be quiescent before changing workspace context";
+
+/// Where a remote session's workspace moved: the workspace, its project
+/// context and the cursor in it.
+pub struct WorkspaceRebind {
+    pub workspace: WorkspaceSession,
+    pub context: Arc<RemoteProjectContext>,
+    pub cwd: String,
+}
+
+/// Refuses a workspace move while subagents still work, or to a `cwd` that is
+/// no workspace path.
+pub(crate) fn check_workspace_transition(active_agents: usize, cwd: &str) -> Result<(), String> {
+    if active_agents != 0 {
+        return Err(AGENTS_NOT_QUIESCENT.into());
+    }
+    WorkspacePath::new(cwd)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
 
 /// What the session takes up at the boundary.
 pub enum Swap {
@@ -56,7 +77,6 @@ pub struct BoundarySwap {
 /// Session runtimes the turns reach from a boundary on, and the read
 /// resources that name them, installed as the boundary is published.
 pub struct SwapRuntimes {
-    pub workflow: Option<WorkflowHandle>,
     pub background: Option<BackgroundTasks>,
     pub install: Box<dyn FnOnce() + Send>,
 }
@@ -103,7 +123,6 @@ impl LiveSession<'_> {
     ) -> TransitionReceipt {
         self.assembler.base_mut().changes = changes;
         let install = runtimes.map(|runtimes| {
-            self.assembler.set_workflow(runtimes.workflow);
             self.assembler.base_mut().background = runtimes.background;
             runtimes.install
         });
@@ -177,78 +196,50 @@ impl LiveSession<'_> {
     }
 }
 
-/// The session's background tasks and workflow runtime held still for a workspace
-/// transition its front end runs, until dropped.
+/// The session's background tasks held still for a workspace transition its
+/// front end runs, until dropped.
 pub struct TransitionHold {
     background: Option<BackgroundTransition>,
-    workflow: Option<WorkflowTransition>,
 }
 
 impl TransitionHold {
-    /// Holds `background` still once its running tasks drained, then `workflow`, which answers
-    /// once the request it runs is done.
-    pub async fn hold(
-        background: Option<&BackgroundTasks>,
-        workflow: Option<&WorkflowHandle>,
-    ) -> Result<Self, String> {
+    /// Holds `background` still once its running tasks drained.
+    pub async fn hold(background: Option<&BackgroundTasks>) -> Result<Self, String> {
         let background = match background {
             Some(tasks) => Some(tasks.suspend_settled().await?),
             None => None,
         };
-        let workflow = match workflow {
-            Some(workflow) => Some(
-                workflow
-                    .suspend()
-                    .await
-                    .map_err(|error| error.to_string())?,
-            ),
-            None => None,
-        };
-        Ok(Self {
-            background,
-            workflow,
-        })
+        Ok(Self { background })
     }
 
-    /// What it holds still of the background tasks and of the workflow runtime.
-    pub(crate) fn into_parts(self) -> (Option<BackgroundTransition>, Option<WorkflowTransition>) {
-        (self.background, self.workflow)
+    /// What it holds still of the background tasks.
+    pub(crate) fn into_background(self) -> Option<BackgroundTransition> {
+        self.background
     }
 }
 
-/// The session's background tasks and workflow runs held still while its
-/// workspace moves, the workflow runtime already bound to the new one.
+/// The session's background tasks held still while its workspace moves.
 pub struct WorkspaceReservation {
     _background: Option<BackgroundTransition>,
-    workflow: Option<WorkflowTransition>,
 }
 
 impl WorkspaceReservation {
-    /// Refused while background tasks or subagents are still working. What `held` holds
-    /// still already stays held through the move.
+    /// Refused while background tasks or subagents are still working, or when `cwd` is no
+    /// workspace path. What `held` holds still already stays held through the move.
     pub async fn hold(
         background: Option<&BackgroundTasks>,
-        workflow: Option<&WorkflowHandle>,
         active_agents: usize,
-        rebind: WorkspaceRebind,
+        cwd: &str,
         held: Option<TransitionHold>,
     ) -> Result<Self, String> {
-        let (held_background, held_workflow) =
-            held.map_or((None, None), TransitionHold::into_parts);
-        let background = prepare_background_transition(background, held_background).await?;
-        let workflow =
-            prepare_workspace_transition(workflow, active_agents, rebind, held_workflow).await?;
+        let background = prepare_background_transition(
+            background,
+            held.and_then(TransitionHold::into_background),
+        )
+        .await?;
+        check_workspace_transition(active_agents, cwd)?;
         Ok(Self {
             _background: background,
-            workflow,
         })
-    }
-
-    /// Lets the workflow runtime go on in the workspace it was bound to.
-    pub async fn commit(self) -> Result<(), String> {
-        match self.workflow {
-            Some(workflow) => workflow.commit().await.map_err(|error| error.to_string()),
-            None => Ok(()),
-        }
     }
 }

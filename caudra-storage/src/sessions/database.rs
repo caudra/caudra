@@ -56,6 +56,132 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// The run tables schema 5 created and schema 60 drops.
+macro_rules! workflow_tables {
+    () => {
+        r#"
+CREATE TABLE workflow_runs (
+    run_id           TEXT PRIMARY KEY,
+    session_id       BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    display_name     TEXT NOT NULL,
+    workflow_name    TEXT NOT NULL,
+    source_kind      TEXT NOT NULL CHECK(source_kind IN ('builtin', 'project', 'user')),
+    source_path      TEXT,
+    source_digest    TEXT NOT NULL,
+    language_version INTEGER NOT NULL,
+    abi_version      INTEGER NOT NULL,
+    source           TEXT NOT NULL,
+    args             TEXT NOT NULL CHECK(json_valid(args)),
+    objective        TEXT,
+    launch_mode      TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK(status IN ('active', 'paused', 'budget_limited', 'interrupted', 'completed', 'cancelled', 'failed')),
+    pause_kind       TEXT,
+    pause_message    TEXT,
+    revision         INTEGER NOT NULL DEFAULT 0,
+    execution_epoch  INTEGER NOT NULL DEFAULT 0,
+    phase            TEXT,
+    agent_budget     INTEGER NOT NULL,
+    agents_admitted  INTEGER NOT NULL DEFAULT 0,
+    usage            TEXT NOT NULL CHECK(json_valid(usage)),
+    roster           TEXT NOT NULL CHECK(json_valid(roster)),
+    result           TEXT CHECK(result IS NULL OR json_valid(result)),
+    error            TEXT,
+    outbox_pending   INTEGER NOT NULL DEFAULT 0 CHECK(outbox_pending IN (0, 1)),
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    bytes            INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(run_id AS BLOB)) + length(CAST(display_name AS BLOB))
+        + length(CAST(workflow_name AS BLOB)) + coalesce(length(CAST(source_path AS BLOB)), 0)
+        + length(CAST(source_digest AS BLOB)) + length(CAST(source AS BLOB))
+        + length(CAST(args AS BLOB)) + coalesce(length(CAST(objective AS BLOB)), 0)
+        + length(CAST(launch_mode AS BLOB)) + coalesce(length(CAST(pause_kind AS BLOB)), 0)
+        + coalesce(length(CAST(pause_message AS BLOB)), 0) + coalesce(length(CAST(phase AS BLOB)), 0)
+        + length(CAST(usage AS BLOB)) + length(CAST(roster AS BLOB))
+        + coalesce(length(CAST(result AS BLOB)), 0) + coalesce(length(CAST(error AS BLOB)), 0)
+    ) STORED
+) STRICT;
+
+CREATE INDEX workflow_runs_by_session ON workflow_runs(session_id, created_at);
+
+CREATE TABLE workflow_calls (
+    run_id       TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+    call_key     INTEGER NOT NULL,
+    kind         TEXT NOT NULL CHECK(kind IN ('agent', 'parallel', 'scratch_file', 'decision')),
+    request_hash TEXT NOT NULL,
+    request      TEXT NOT NULL CHECK(json_valid(request)),
+    state        TEXT NOT NULL CHECK(state IN ('started', 'completed', 'failed')),
+    result       TEXT CHECK(result IS NULL OR json_valid(result)),
+    error        TEXT,
+    task_id      TEXT,
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    tokens_used  INTEGER NOT NULL DEFAULT 0,
+    duration_ms  INTEGER NOT NULL DEFAULT 0,
+    bytes        INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(run_id AS BLOB)) + length(CAST(request_hash AS BLOB))
+        + length(CAST(request AS BLOB)) + coalesce(length(CAST(result AS BLOB)), 0)
+        + coalesce(length(CAST(error AS BLOB)), 0) + coalesce(length(CAST(task_id AS BLOB)), 0)
+    ) STORED,
+    PRIMARY KEY(run_id, call_key)
+) STRICT;
+"#
+    };
+}
+
+/// The receipts table schema 13 created and schema 60 drops.
+macro_rules! workflow_receipts_table {
+    () => {
+        "
+CREATE TABLE workflow_receipts (
+    session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision >= 0),
+    PRIMARY KEY(session_id, run_id, revision)
+) WITHOUT ROWID;
+"
+    };
+}
+
+/// The run timeline schema 6 created and schema 60 drops.
+macro_rules! workflow_events_table {
+    () => {
+        r#"
+CREATE TABLE workflow_run_events (
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+    seq    INTEGER NOT NULL,
+    at     INTEGER NOT NULL,
+    kind   TEXT NOT NULL CHECK(kind IN ('phase', 'log')),
+    text   TEXT NOT NULL,
+    bytes  INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(run_id AS BLOB)) + length(CAST(text AS BLOB))
+    ) STORED,
+    PRIMARY KEY(run_id, seq)
+) STRICT;
+"#
+    };
+}
+
+/// Undoes schema 60.
+#[cfg(test)]
+macro_rules! workflows_downgrade {
+    () => {
+        concat!(
+            crate::automation::rebuild_firings!(
+                v59,
+                v59,
+                "automation_firings_v60",
+                "automation_actions_v60"
+            ),
+            crate::script_runs::rebuild_runs!(v59, "v60"),
+            workflow_tables!(),
+            workflow_events_table!(),
+            workflow_receipts_table!()
+        )
+    };
+}
+#[cfg(test)]
+pub(crate) const WORKFLOWS_DOWNGRADE: &str = workflows_downgrade!();
+
 /// Undoes schema 59.
 #[cfg(test)]
 macro_rules! worktree_origins_downgrade {
@@ -69,7 +195,7 @@ macro_rules! worktree_origins_downgrade {
 macro_rules! messaging_downgrade {
     () => {
         concat!(
-            crate::automation::rebuild_firings!(v57, "automation_firings_v58", "automation_actions_v58"),
+            crate::automation::rebuild_firings!(v57, v59, "automation_firings_v58", "automation_actions_v58"),
         "DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
          DROP TABLE commission_notes; DROP TABLE commissions; \
          DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
@@ -131,12 +257,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 59 to 52, for the tests here and in the modules below that
+/// Undoes schemas 60 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            workflows_downgrade!(),
             worktree_origins_downgrade!(),
             messaging_downgrade!(),
             sessions_listing_downgrade!(),
@@ -192,10 +319,6 @@ use crate::tool_ledger::{Latency, ToolOutcome};
 use crate::tool_outputs::{copy_saved_outputs, delete_session_outputs};
 use crate::turn_totals::TurnTotals;
 use crate::usage_ledger::LedgerPurpose;
-use crate::workflow::{
-    SESSION_WORKFLOW_BYTES, WorkflowRunStatus, interrupt_runs, trim_workflow_runs, workflow_totals,
-};
-use crate::workflow_scratch::{remove_session as remove_scratch_session, session_scratch_bytes};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
     StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
@@ -206,7 +329,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 59;
+const SCHEMA_VERSION: i64 = 60;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -299,16 +422,15 @@ const CHANGE_RECORDS_CLEANUP: &str = "change_records";
 /// Queued before change records. Prune removes the snapshot directories these
 /// named whole, so a pending one is dropped.
 const LEGACY_SNAPSHOT_CLEANUP: &str = "snapshot";
-const ARTIFACT_CLEANUP_KINDS: [&str; 3] = ["archive", CHANGE_RECORDS_CLEANUP, "workflow_scratch"];
+const ARTIFACT_CLEANUP_KINDS: [&str; 2] = ["archive", CHANGE_RECORDS_CLEANUP];
 const SESSION_AUTOMATIONS_CLEANUP: &str = "session_automations";
 const SESSION_SECRETS_CLEANUP: &str = "session_secrets";
 /// Kinds that belong to the session itself, so trimming it keeps them.
 const DELETION_ONLY_CLEANUP_KINDS: [&str; 2] =
     [SESSION_AUTOMATIONS_CLEANUP, SESSION_SECRETS_CLEANUP];
-const DELETION_CLEANUP_KINDS: [&str; 5] = [
+const DELETION_CLEANUP_KINDS: [&str; 4] = [
     "archive",
     CHANGE_RECORDS_CLEANUP,
-    "workflow_scratch",
     SESSION_AUTOMATIONS_CLEANUP,
     SESSION_SECRETS_CLEANUP,
 ];
@@ -355,7 +477,6 @@ const URI_HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 const INVALID_SQLITE_URI_PATH: &str = "SQLite URI paths must be valid UTF-8 on this platform";
 const RELOCATION_REMOTE: &str = "remote sessions cannot be relocated";
 const RELOCATION_PENDING_REVERT: &str = "the source workspace has a pending revert or restore";
-const RELOCATION_WORKFLOW: &str = "stop active or resumable workflows before relocating";
 const RELOCATION_AUTOMATION: &str = "stop running automation firings before relocating";
 /// The character after [`MAIN_SEPARATOR`], so every path below a directory
 /// sorts before `<directory>` followed by this.
@@ -658,72 +779,7 @@ const SESSION_TOOL_LATENCY: &str = "session_tool_usage.latency";
 /// Durable workflow runs and the journal of host calls each one made. Runs
 /// belong to a session and go with it; calls belong to a run. `bytes` is
 /// generated so the accounting can never drift from the row it describes.
-const WORKFLOW_TABLES: &str = r#"
-CREATE TABLE workflow_runs (
-    run_id           TEXT PRIMARY KEY,
-    session_id       BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    display_name     TEXT NOT NULL,
-    workflow_name    TEXT NOT NULL,
-    source_kind      TEXT NOT NULL CHECK(source_kind IN ('builtin', 'project', 'user')),
-    source_path      TEXT,
-    source_digest    TEXT NOT NULL,
-    language_version INTEGER NOT NULL,
-    abi_version      INTEGER NOT NULL,
-    source           TEXT NOT NULL,
-    args             TEXT NOT NULL CHECK(json_valid(args)),
-    objective        TEXT,
-    launch_mode      TEXT NOT NULL,
-    status           TEXT NOT NULL CHECK(status IN ('active', 'paused', 'budget_limited', 'interrupted', 'completed', 'cancelled', 'failed')),
-    pause_kind       TEXT,
-    pause_message    TEXT,
-    revision         INTEGER NOT NULL DEFAULT 0,
-    execution_epoch  INTEGER NOT NULL DEFAULT 0,
-    phase            TEXT,
-    agent_budget     INTEGER NOT NULL,
-    agents_admitted  INTEGER NOT NULL DEFAULT 0,
-    usage            TEXT NOT NULL CHECK(json_valid(usage)),
-    roster           TEXT NOT NULL CHECK(json_valid(roster)),
-    result           TEXT CHECK(result IS NULL OR json_valid(result)),
-    error            TEXT,
-    outbox_pending   INTEGER NOT NULL DEFAULT 0 CHECK(outbox_pending IN (0, 1)),
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL,
-    bytes            INTEGER NOT NULL GENERATED ALWAYS AS (
-        length(CAST(run_id AS BLOB)) + length(CAST(display_name AS BLOB))
-        + length(CAST(workflow_name AS BLOB)) + coalesce(length(CAST(source_path AS BLOB)), 0)
-        + length(CAST(source_digest AS BLOB)) + length(CAST(source AS BLOB))
-        + length(CAST(args AS BLOB)) + coalesce(length(CAST(objective AS BLOB)), 0)
-        + length(CAST(launch_mode AS BLOB)) + coalesce(length(CAST(pause_kind AS BLOB)), 0)
-        + coalesce(length(CAST(pause_message AS BLOB)), 0) + coalesce(length(CAST(phase AS BLOB)), 0)
-        + length(CAST(usage AS BLOB)) + length(CAST(roster AS BLOB))
-        + coalesce(length(CAST(result AS BLOB)), 0) + coalesce(length(CAST(error AS BLOB)), 0)
-    ) STORED
-) STRICT;
-
-CREATE INDEX workflow_runs_by_session ON workflow_runs(session_id, created_at);
-
-CREATE TABLE workflow_calls (
-    run_id       TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-    call_key     INTEGER NOT NULL,
-    kind         TEXT NOT NULL CHECK(kind IN ('agent', 'parallel', 'scratch_file', 'decision')),
-    request_hash TEXT NOT NULL,
-    request      TEXT NOT NULL CHECK(json_valid(request)),
-    state        TEXT NOT NULL CHECK(state IN ('started', 'completed', 'failed')),
-    result       TEXT CHECK(result IS NULL OR json_valid(result)),
-    error        TEXT,
-    task_id      TEXT,
-    started_at   INTEGER NOT NULL,
-    finished_at  INTEGER,
-    tokens_used  INTEGER NOT NULL DEFAULT 0,
-    duration_ms  INTEGER NOT NULL DEFAULT 0,
-    bytes        INTEGER NOT NULL GENERATED ALWAYS AS (
-        length(CAST(run_id AS BLOB)) + length(CAST(request_hash AS BLOB))
-        + length(CAST(request AS BLOB)) + coalesce(length(CAST(result AS BLOB)), 0)
-        + coalesce(length(CAST(error AS BLOB)), 0) + coalesce(length(CAST(task_id AS BLOB)), 0)
-    ) STORED,
-    PRIMARY KEY(run_id, call_key)
-) STRICT;
-"#;
+const WORKFLOW_TABLES: &str = workflow_tables!();
 
 const WORKFLOW_CALLS_ADD_DECISION: &str = r#"
 ALTER TABLE workflow_calls RENAME TO workflow_calls_v14;
@@ -761,30 +817,11 @@ FROM workflow_calls_v14;
 DROP TABLE workflow_calls_v14;
 "#;
 
-const WORKFLOW_RECEIPTS_TABLE: &str = "
-CREATE TABLE workflow_receipts (
-    session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    run_id TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK(revision >= 0),
-    PRIMARY KEY(session_id, run_id, revision)
-) WITHOUT ROWID;
-";
+const WORKFLOW_RECEIPTS_TABLE: &str = workflow_receipts_table!();
 
 /// The timeline of a run: every phase it entered and every line it logged,
 /// in the order they happened. Viewing data only; replay never reads it.
-const WORKFLOW_EVENTS_TABLE: &str = r#"
-CREATE TABLE workflow_run_events (
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-    seq    INTEGER NOT NULL,
-    at     INTEGER NOT NULL,
-    kind   TEXT NOT NULL CHECK(kind IN ('phase', 'log')),
-    text   TEXT NOT NULL,
-    bytes  INTEGER NOT NULL GENERATED ALWAYS AS (
-        length(CAST(run_id AS BLOB)) + length(CAST(text AS BLOB))
-    ) STORED,
-    PRIMARY KEY(run_id, seq)
-) STRICT;
-"#;
+const WORKFLOW_EVENTS_TABLE: &str = workflow_events_table!();
 
 /// Payload columns become compressed blobs. The three tables are `WITHOUT
 /// ROWID`, so each is rebuilt rather than altered, and the rows are copied by
@@ -1128,7 +1165,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 46,
         to: 47,
-        sql: crate::script_runs::TABLES,
+        sql: crate::script_runs::TABLES_V47,
     },
     Migration {
         from: 47,
@@ -1138,7 +1175,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 48,
         to: 49,
-        sql: crate::workflow::DROP_RHAI_RUNS,
+        sql: DROP_RHAI_RUNS,
     },
     Migration {
         from: 49,
@@ -1190,7 +1227,63 @@ const MIGRATIONS: &[Migration] = &[
         to: 59,
         sql: crate::worktree_origins::TABLE,
     },
+    Migration {
+        from: 59,
+        to: 60,
+        sql: DROP_WORKFLOWS,
+    },
 ];
+
+/// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
+/// can never resume. Its call rows were the Rhai journal, so they go for every
+/// Rhai run; a run that had not completed goes whole.
+const DROP_RHAI_RUNS: &str = "
+DELETE FROM workflow_calls
+    WHERE run_id IN (SELECT run_id FROM workflow_runs WHERE language_version = 1);
+DELETE FROM workflow_run_events
+    WHERE run_id IN (SELECT run_id FROM workflow_runs
+        WHERE language_version = 1 AND status <> 'completed');
+DELETE FROM workflow_receipts
+    WHERE run_id IN (SELECT run_id FROM workflow_runs
+        WHERE language_version = 1 AND status <> 'completed');
+DELETE FROM workflow_runs WHERE language_version = 1 AND status <> 'completed';
+";
+
+/// Schema 60 drops the run tables and every row that names a run, a run
+/// trigger or action, scratch cleanup, or run trust, children first. A firing
+/// goes whole when its trigger, its event, or any of its actions is one this
+/// build cannot read. The automation and script tables are then rebuilt so
+/// their CHECKs refuse the dropped values.
+const DROP_WORKFLOWS: &str = concat!(
+    "
+CREATE TEMP TABLE dropped_firings AS
+    SELECT fire_id FROM automation_firings
+        WHERE trigger_kind = 'workflow_finished'
+            OR json_extract(event, '$.started_by.kind') = 'workflow'
+    UNION SELECT fire_id FROM automation_actions WHERE kind = 'start_workflow';
+DELETE FROM automation_actions WHERE fire_id IN (SELECT fire_id FROM temp.dropped_firings);
+DELETE FROM automation_firings WHERE fire_id IN (SELECT fire_id FROM temp.dropped_firings);
+DROP TABLE temp.dropped_firings;
+DELETE FROM script_calls
+    WHERE run_id IN (SELECT run_id FROM script_runs WHERE surface = 'workflow');
+DELETE FROM script_reports
+    WHERE run_id IN (SELECT run_id FROM script_runs WHERE surface = 'workflow');
+DELETE FROM script_runs WHERE surface = 'workflow';
+DELETE FROM cleanup_jobs WHERE kind = 'workflow_scratch';
+DELETE FROM state WHERE key = 'workflow.trust';
+DROP TABLE workflow_receipts;
+DROP TABLE workflow_run_events;
+DROP TABLE workflow_calls;
+DROP TABLE workflow_runs;
+",
+    crate::automation::rebuild_firings!(
+        current,
+        current,
+        "automation_firings_v59",
+        "automation_actions_v59"
+    ),
+    crate::script_runs::rebuild_runs!(current, "v59")
+);
 
 /// Every column a list of sessions reads, so listing them scans this index
 /// instead of the rows with their large columns.
@@ -1507,7 +1600,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1766,9 +1859,6 @@ pub struct SessionStorageStats {
     pub tool_output_count: u64,
     pub subagent_item_count: u64,
     pub logical_bytes: u64,
-    pub workflow_run_count: u64,
-    pub workflow_call_count: u64,
-    pub workflow_bytes: u64,
     pub automation_firing_count: u64,
     pub automation_action_count: u64,
     pub automation_bytes: u64,
@@ -1793,10 +1883,6 @@ pub struct SessionStorageStats {
 pub struct TrimReport {
     pub tool_output_rows: u64,
     pub tool_output_row_bytes: u64,
-    pub workflow_call_rows: u64,
-    pub workflow_call_bytes: u64,
-    pub workflow_event_rows: u64,
-    pub workflow_event_bytes: u64,
     pub automation_firing_rows: u64,
     pub automation_action_rows: u64,
     pub automation_source_rows: u64,
@@ -1861,7 +1947,6 @@ struct PreparedPayload {
 /// transaction. Receipt validation that needs the database stays inside it.
 struct PreparedHistory {
     payload: PreparedPayload,
-    workflow_receipt: Option<(String, i64)>,
     task_event: Option<Value>,
 }
 
@@ -2929,7 +3014,6 @@ impl SessionDatabase {
         let pending_cleanup_jobs: i64 =
             self.connection
                 .query_row("SELECT count(*) FROM cleanup_jobs", [], |row| row.get(0))?;
-        let workflow = workflow_totals(&self.connection)?;
         let automation = automation_totals(&self.connection)?;
         let (background_invocation_count, background_bytes) = self.connection.query_row(
             "SELECT count(*), coalesce(sum(bytes), 0) + (SELECT coalesce(sum(length(event_id)), 0) FROM background_receipts) + (SELECT coalesce(sum(byte_count + length(CAST(invocation_id AS BLOB)) + length(CAST(task_id AS BLOB))), 0) FROM job_owner_checkpoints) + (SELECT coalesce(sum(byte_count), 0) FROM background_transcripts) FROM background_tasks",
@@ -2959,9 +3043,6 @@ impl SessionDatabase {
             tool_output_count: from_i64(tool_output_count, "tool output count")?,
             subagent_item_count: from_i64(subagent_item_count, "subagent item count")?,
             logical_bytes: from_i64(logical_bytes, "logical bytes")?,
-            workflow_run_count: workflow.run_count,
-            workflow_call_count: workflow.call_count,
-            workflow_bytes: workflow.bytes,
             automation_firing_count: automation.firing_count,
             automation_action_count: automation.action_count,
             automation_bytes: automation.bytes,
@@ -3191,12 +3272,12 @@ impl SessionDatabase {
     }
 
     /// Scalar facts for every session, or for one working directory. Payload
-    /// tables are never joined to plan retention; workflow and automation rows
-    /// contribute their accounted size only.
+    /// tables are never joined to plan retention; automation rows contribute
+    /// their accounted size only.
     pub fn session_facts(&self, cwd: Option<&str>) -> Result<Vec<SessionFacts>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, title, cwd, created_at, updated_at, last_opened_at, pinned, trimmed_at,\
-                    logical_bytes + {SESSION_WORKFLOW_BYTES} + {SESSION_AUTOMATION_BYTES} \
+                    logical_bytes + {SESSION_AUTOMATION_BYTES} \
                     + {SESSION_SCRIPT_BYTES} + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
                     json_extract(metadata, '$.pending_revert') IS NOT NULL \
              FROM sessions WHERE ?1 IS NULL OR cwd = ?1 \
@@ -3268,7 +3349,6 @@ impl SessionDatabase {
             "DELETE FROM tool_outputs WHERE session_id = ?1 AND byte_count > ?2",
             params![id.as_bytes().as_slice(), TRIM_KEEP_OUTPUT_BYTES],
         )?;
-        let workflow = trim_workflow_runs(&transaction, id)?;
         let automation = trim_automations(&transaction, id)?;
         trim_script_runs(&transaction, id)?;
         let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
@@ -3310,10 +3390,6 @@ impl SessionDatabase {
         Ok(TrimReport {
             tool_output_rows: from_i64(rows, "trimmed tool output rows")?,
             tool_output_row_bytes: from_i64(bytes, "trimmed tool output bytes")?,
-            workflow_call_rows: workflow.call_rows,
-            workflow_call_bytes: workflow.call_bytes,
-            workflow_event_rows: workflow.event_rows,
-            workflow_event_bytes: workflow.event_bytes,
             automation_firing_rows: automation.firing_rows,
             automation_action_rows: automation.action_rows,
             automation_source_rows: automation.source_rows,
@@ -3333,7 +3409,7 @@ impl SessionDatabase {
             .join(super::SESSIONS_DIR)
             .join(super::ARCHIVE_DIR)
             .join(id.to_string());
-        directory_bytes(&archive) + session_scratch_bytes(&self.state_dir, id)
+        directory_bytes(&archive)
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -3498,8 +3574,8 @@ impl SessionDatabase {
         &self.state_dir
     }
 
-    /// Payload bounds shared with the workflow repository, which lives outside
-    /// this module: byte size against the canonical payload limit, then
+    /// Payload bounds shared with the repositories that live outside this
+    /// module: byte size against the canonical payload limit, then
     /// nesting depth.
     pub(crate) fn validate_payload_json(
         kind: &'static str,
@@ -4183,18 +4259,6 @@ impl SessionDatabase {
                     reason: RELOCATION_PENDING_REVERT,
                 });
             }
-            let workflow_pending: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE session_id = ?1 \
-                 AND status IN ('active', 'paused', 'budget_limited'))",
-                params![expected.id.as_bytes().as_slice()],
-                |row| row.get(0),
-            )?;
-            if workflow_pending {
-                return Err(SessionError::RelocationBlocked {
-                    id: expected.id,
-                    reason: RELOCATION_WORKFLOW,
-                });
-            }
             if automation_running(&transaction, expected.id)? {
                 return Err(SessionError::RelocationBlocked {
                     id: expected.id,
@@ -4230,11 +4294,6 @@ impl SessionDatabase {
             if changed != 1 {
                 return Err(SessionError::RelocationSelectionChanged);
             }
-            interrupt_runs(
-                &transaction,
-                expected.id,
-                &[WorkflowRunStatus::Failed, WorkflowRunStatus::Cancelled],
-            )?;
             relocate_automations(&transaction, expected.id)?;
             sources
                 .entry(&expected.cwd)
@@ -4730,7 +4789,6 @@ impl SessionDatabase {
                 Some(stores) => release_everywhere(stores.as_ref(), &self.state_dir, id),
                 None => Err(io::Error::other(NO_CHANGE_STORES)),
             },
-            "workflow_scratch" => remove_scratch_session(&self.state_dir, id),
             _ => unreachable!("cleanup kind validated"),
         };
         match cleanup {
@@ -6032,24 +6090,8 @@ impl PreparedPayload {
 impl PreparedHistory {
     fn new(payload: &str) -> Result<Self, SessionError> {
         let message: Value = serde_json::from_str(payload).map_err(StorageError::from)?;
-        let workflow_receipt = match message.get("workflow_event").map(|origin| {
-            (
-                origin.get("run_id").and_then(Value::as_str),
-                origin.get("revision").and_then(Value::as_u64),
-            )
-        }) {
-            Some((Some(run_id), Some(revision))) => {
-                validate_identifier("workflow receipt run id", run_id)?;
-                Some((
-                    run_id.to_owned(),
-                    to_i64(revision, "workflow receipt revision")?,
-                ))
-            }
-            _ => None,
-        };
         Ok(Self {
             payload: PreparedPayload::new(payload)?,
-            workflow_receipt,
             task_event: message.get("task_event").is_some().then_some(message),
         })
     }
@@ -7952,12 +7994,6 @@ fn insert_history(
     ordinal: usize,
     history: &PreparedHistory,
 ) -> Result<(), SessionError> {
-    if let Some((run_id, revision)) = &history.workflow_receipt {
-        transaction.execute(
-            "INSERT OR IGNORE INTO workflow_receipts(session_id, run_id, revision) VALUES (?1, ?2, ?3)",
-            params![session_id.as_bytes().as_slice(), run_id, revision],
-        )?;
-    }
     if let Some(message) = &history.task_event {
         accept_owned_job_event(transaction, session_id, &JobOwner::Main, message)?;
     }
@@ -8568,10 +8604,6 @@ mod tests {
     use crate::state::{WorkspaceTabs, project_scope, read_workspace_tabs, write_workspace_tabs};
     use crate::tool_calls::Provenance;
     use crate::usage_ledger::BUCKET_SECONDS;
-    use crate::workflow::{
-        WorkflowCallKind, WorkflowEventKind, WorkflowRunPatch, WorkflowRunRow, WorkflowUpdate,
-    };
-    use crate::workflow_scratch::WORKFLOW_SCRATCH_DIR;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
         SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
@@ -8620,8 +8652,6 @@ mod tests {
     const SMALL_OUTPUT_ID: &str = "small";
     const TOMBSTONES_TABLE: &str = "session_tombstones";
     const LEDGER_TABLE: &str = "usage_ledger";
-    const WORKFLOW_RUNS_TABLE: &str = "workflow_runs";
-    const WORKFLOW_EVENTS_TABLE_NAME: &str = "workflow_run_events";
     const TOOL_LEDGER_TABLE_NAME: &str = "tool_ledger";
     const TOOL_NAME: &str = "file_read";
     const TOOL_SOURCE: &str = "native";
@@ -8684,7 +8714,6 @@ mod tests {
     const RELOCATION_DRAFT: &str = "draft with /project/reference";
     const RELOCATION_PLAN: &str = "/project/plan.md";
     const RELOCATION_FAILURE: &str = "injected relocation failure";
-    const RELOCATION_RUN: &str = "run_relocation-run";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
     const COMMISSION_FIRING: &str = "commission-firing";
@@ -8714,10 +8743,14 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const WORKTREE_ORIGINS_DOWNGRADE: &str = worktree_origins_downgrade!();
+    const WORKTREE_ORIGINS_DOWNGRADE: &str =
+        concat!(workflows_downgrade!(), worktree_origins_downgrade!());
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const MESSAGING_DOWNGRADE: &str =
-        concat!(worktree_origins_downgrade!(), messaging_downgrade!());
+    const MESSAGING_DOWNGRADE: &str = concat!(
+        workflows_downgrade!(),
+        worktree_origins_downgrade!(),
+        messaging_downgrade!()
+    );
     const MESSAGING_PREVIOUS_SCHEMA: i64 = 57;
     const MESSAGING_TABLES: [&str; 4] = ["agents", "mail_queue", "mail_tokens", "commissions"];
     const PIN_ALIAS: &str = "ci-watcher";
@@ -8726,6 +8759,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
         sessions_listing_downgrade!(),
@@ -8733,6 +8767,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
         sessions_listing_downgrade!(),
@@ -8741,6 +8776,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
         sessions_listing_downgrade!(),
@@ -8770,13 +8806,11 @@ mod tests {
     const RENAMED: &str = "renamed";
     const PINS_KEPT_NEWEST_FIRST: &str =
         "schema 52 must keep every pin, ordering the existing ones newest first";
-    const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
-    const RHAI_LANGUAGE_VERSION: u32 = 1;
-    const SCRIPT_LANGUAGE_VERSION: u32 = 2;
-    const MIGRATED_RUN: &str = "run_run-before-49";
-    const MIGRATED_LOG: &str = "logged before 49";
-    const WORKFLOW_CHILD_TABLES: [&str; 3] =
-        ["workflow_calls", "workflow_run_events", "workflow_receipts"];
+    const WORKFLOWS_PREVIOUS_SCHEMA: i64 = 59;
+    const CHECK_FAILED: &str = "CHECK constraint failed";
+    const WORKFLOW_VALUES_REFUSED: &str = "schema 60 must refuse every value it dropped";
+    const WORKFLOW_ROWS_DROPPED: &str =
+        "schema 60 must drop every row this build cannot read and keep the rest";
     const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
     const SCRIPT_REPORTS_PREVIOUS_SCHEMA: i64 = 50;
     const SCRIPT_REPORTS_DOWNGRADE: &str = concat!(
@@ -9071,15 +9105,6 @@ CREATE TABLE usage_ledger (
     );
     const SHARED_REPOSITORIES_PREVIOUS_SCHEMA: i64 = 18;
     const OWNER_CHECKPOINT_PREVIOUS_SCHEMA: i64 = 13;
-    const WORKFLOW_DECISION_PREVIOUS_SCHEMA: i64 = 14;
-    const WORKFLOW_CALL_HASH: &str = "call-hash";
-    const WORKFLOW_CALL_REQUEST: &str = r#"{"question":"évaluer"}"#;
-    const WORKFLOW_CALL_RESULT: &str = r#"{"answer":true}"#;
-    const WORKFLOW_CALL_ERROR: &str = "retained error";
-    const WORKFLOW_CALL_TASK: &str = "tsk_retained-task";
-    const INVALID_CALL_KIND: &str = "unknown_call_kind";
-    const DECISION_CALL_KEY: i64 = 4;
-    const MISSING_WORKFLOW_RUN: &str = "missing-workflow-run";
     const SHELL_INVOCATION: &str = "shell-invocation";
     const SHELL_TASK: &str = "tsk_shell-task";
     const SHELL_EVENT: &str = "shell-event";
@@ -9446,14 +9471,12 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.delete(session.id, Some(0)).unwrap();
         database
             .connection
-            .execute(
-                "DELETE FROM cleanup_jobs WHERE kind != 'workflow_scratch'",
-                [],
-            )
+            .execute("DELETE FROM cleanup_jobs WHERE kind != 'archive'", [])
             .unwrap();
         let artifact = state
             .path()
-            .join(WORKFLOW_SCRATCH_DIR)
+            .join(super::super::SESSIONS_DIR)
+            .join(super::super::ARCHIVE_DIR)
             .join(session.id.to_string());
         fs::create_dir_all(&artifact).unwrap();
         fs::write(artifact.join(ARTIFACT_NAME), ARTIFACT_NAME).unwrap();
@@ -9894,7 +9917,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let removed = removed_session.id;
         let artifact = state_dir
             .path()
-            .join(WORKFLOW_SCRATCH_DIR)
+            .join(super::super::SESSIONS_DIR)
+            .join(super::super::ARCHIVE_DIR)
             .join(removed.to_string());
         fs::create_dir_all(&artifact).unwrap();
         fs::write(artifact.join(ARTIFACT_NAME), ARTIFACT_NAME).unwrap();
@@ -11748,29 +11772,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
-    fn relocation_workflow(
-        database: &SessionDatabase,
-        session_id: SessionId,
-        status: WorkflowRunStatus,
-    ) -> WorkflowRunRow {
-        database.connection.execute(
-            "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, source_kind, \
-             source_digest, language_version, abi_version, source, args, launch_mode, status, \
-             agent_budget, usage, roster, result, error, created_at, updated_at) \
-             VALUES (?1, ?2, ?1, ?1, 'project', ?1, ?6, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
-            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE, SCRIPT_LANGUAGE_VERSION],
-        ).unwrap();
-        database.connection.execute(
-            "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, result, started_at) \
-             VALUES (?1, 1, 'agent', ?1, '{}', 'completed', '{}', 0)",
-            params![RELOCATION_RUN],
-        ).unwrap();
-        database
-            .append_workflow_event(RELOCATION_RUN, WorkflowEventKind::Log, RELOCATION_DRAFT)
-            .unwrap();
-        database.load_workflow_run(RELOCATION_RUN).unwrap().unwrap()
-    }
-
     fn ledger_entry(cwd: &str) -> LedgerEntry<'_> {
         LedgerEntry {
             bucket_start: 0,
@@ -12539,25 +12540,17 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(database.usage_buckets(None).unwrap(), usage_before);
     }
 
-    #[test_case(Some(LEDGER_TABLE), WorkflowRunStatus::Failed; "ledger_failure_failed_run")]
-    #[test_case(Some(LEDGER_TABLE), WorkflowRunStatus::Cancelled; "ledger_failure_cancelled_run")]
-    #[test_case(None, WorkflowRunStatus::Failed; "session_failure_failed_run")]
-    #[test_case(None, WorkflowRunStatus::Cancelled; "session_failure_cancelled_run")]
-    #[test_case(Some(CWD), WorkflowRunStatus::Failed; "source_layout_failure_failed_run")]
-    #[test_case(Some(CWD), WorkflowRunStatus::Cancelled; "source_layout_failure_cancelled_run")]
-    #[test_case(Some(RELOCATION_DESTINATION), WorkflowRunStatus::Failed; "destination_layout_failure_failed_run")]
-    #[test_case(Some(RELOCATION_DESTINATION), WorkflowRunStatus::Cancelled; "destination_layout_failure_cancelled_run")]
-    fn relocation_database_failure_rolls_back_sessions_and_tabs(
-        failure_scope: Option<&str>,
-        status: WorkflowRunStatus,
-    ) {
+    #[test_case(Some(LEDGER_TABLE); "ledger_failure")]
+    #[test_case(None; "session_failure")]
+    #[test_case(Some(CWD); "source_layout_failure")]
+    #[test_case(Some(RELOCATION_DESTINATION); "destination_layout_failure")]
+    fn relocation_database_failure_rolls_back_sessions_and_tabs(failure_scope: Option<&str>) {
         let (_temp, state_dir) = state_dir();
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         database.save(&TestSession::new(MODEL, CWD), None).unwrap();
         database.save(&TestSession::new(MODEL, CWD), None).unwrap();
         let usage_before = seed_colliding_usage(&database);
         let request = relocation_request(&database, CWD, true);
-        let workflow = relocation_workflow(&database, request.sessions[0].id, status);
         let tabs = WorkspaceTabs {
             open: request.sessions.iter().map(|session| session.id).collect(),
             focused: Some(request.sessions[0].id),
@@ -12608,10 +12601,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
         assert_eq!(database.local_session_locations().unwrap(), before);
         assert_eq!(database.usage_buckets(None).unwrap(), usage_before);
-        assert_eq!(
-            database.load_workflow_run(RELOCATION_RUN).unwrap().unwrap(),
-            workflow
-        );
         assert_eq!(
             read_workspace_tabs(&state_dir, Path::new(CWD)).unwrap(),
             Some(tabs)
@@ -12731,82 +12720,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test_case(WorkflowRunStatus::Active, true, false; "active")]
-    #[test_case(WorkflowRunStatus::Paused, true, false; "paused")]
-    #[test_case(WorkflowRunStatus::BudgetLimited, true, false; "budget_limited")]
-    #[test_case(WorkflowRunStatus::Completed, false, false; "completed")]
-    #[test_case(WorkflowRunStatus::Cancelled, false, false; "cancelled")]
-    #[test_case(WorkflowRunStatus::Failed, false, false; "failed")]
-    #[test_case(WorkflowRunStatus::Interrupted, false, false; "interrupted")]
-    #[test_case(WorkflowRunStatus::Cancelled, false, true; "cancelled_noop")]
-    #[test_case(WorkflowRunStatus::Failed, false, true; "failed_noop")]
-    fn relocation_invalidates_only_moved_resumable_terminal_runs(
-        status: WorkflowRunStatus,
-        blocked: bool,
-        noop: bool,
-    ) {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let session = TestSession::new(MODEL, CWD);
-        database.save(&session, None).unwrap();
-        let mut workflow = relocation_workflow(&database, session.id, status);
-        let calls = database.load_workflow_calls(RELOCATION_RUN).unwrap();
-        let events = database.load_workflow_events(RELOCATION_RUN).unwrap();
-        let mut request = relocation_request(&database, CWD, false);
-        if noop {
-            request.destination = CWD.into();
-        }
-        let result = database.relocate_sessions(&request);
-        if blocked {
-            assert!(matches!(
-                result,
-                Err(SessionError::RelocationBlocked {
-                    reason: RELOCATION_WORKFLOW,
-                    ..
-                })
-            ));
-            assert_eq!(
-                database.local_session_locations().unwrap(),
-                request.sessions
-            );
-        } else {
-            assert_eq!(result.unwrap().sessions_moved, usize::from(!noop));
-        }
-        let moved = database.load_workflow_run(RELOCATION_RUN).unwrap().unwrap();
-        if !noop
-            && matches!(
-                status,
-                WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
-            )
-        {
-            assert_eq!(
-                database
-                    .update_workflow_run(
-                        RELOCATION_RUN,
-                        workflow.revision,
-                        workflow.execution_epoch,
-                        &WorkflowRunPatch {
-                            status: Some(WorkflowRunStatus::Active),
-                            ..WorkflowRunPatch::default()
-                        },
-                    )
-                    .unwrap(),
-                WorkflowUpdate::Stale
-            );
-            workflow.status = WorkflowRunStatus::Interrupted;
-            workflow.revision += 1;
-            workflow.execution_epoch += 1;
-            workflow.outbox_pending = true;
-            workflow.updated_at = moved.updated_at;
-        }
-        assert_eq!(moved, workflow);
-        assert_eq!(database.load_workflow_calls(RELOCATION_RUN).unwrap(), calls);
-        assert_eq!(
-            database.load_workflow_events(RELOCATION_RUN).unwrap(),
-            events
-        );
-    }
-
     #[test_case(false; "waiting")]
     #[test_case(true; "running_blocks")]
     fn relocation_settles_automations_or_waits_for_a_running_firing(running: bool) {
@@ -12901,26 +12814,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 "{RELOCATION_SETTLES_AUTOMATIONS}"
             );
         }
-    }
-
-    #[test_case(WorkflowRunStatus::Failed; "failed")]
-    #[test_case(WorkflowRunStatus::Cancelled; "cancelled")]
-    fn relocation_preserves_unselected_workflows(status: WorkflowRunStatus) {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        database.save(&TestSession::new(MODEL, CWD), None).unwrap();
-        let request = relocation_request(&database, CWD, false);
-        let sibling = TestSession::new(MODEL, CWD);
-        database.save(&sibling, None).unwrap();
-        let workflow = relocation_workflow(&database, sibling.id, status);
-        assert_eq!(
-            database.relocate_sessions(&request).unwrap().sessions_moved,
-            1
-        );
-        assert_eq!(
-            database.load_workflow_run(RELOCATION_RUN).unwrap().unwrap(),
-            workflow
-        );
     }
 
     #[test]
@@ -14614,19 +14507,15 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(database_file_snapshot(&state_dir), before);
     }
 
-    fn artifact_paths(state_dir: &StateDir, id: SessionId) -> [PathBuf; 2] {
-        let name = id.to_string();
-        [
-            state_dir
-                .path()
-                .join(super::super::SESSIONS_DIR)
-                .join(super::super::ARCHIVE_DIR)
-                .join(&name),
-            state_dir.path().join(WORKFLOW_SCRATCH_DIR).join(&name),
-        ]
+    fn artifact_paths(state_dir: &StateDir, id: SessionId) -> [PathBuf; 1] {
+        [state_dir
+            .path()
+            .join(super::super::SESSIONS_DIR)
+            .join(super::super::ARCHIVE_DIR)
+            .join(id.to_string())]
     }
 
-    fn seed_artifacts(state_dir: &StateDir, id: SessionId) -> [PathBuf; 2] {
+    fn seed_artifacts(state_dir: &StateDir, id: SessionId) -> [PathBuf; 1] {
         let paths = artifact_paths(state_dir, id);
         for path in &paths {
             fs::create_dir_all(path).unwrap();
@@ -16226,74 +16115,86 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
-    fn rows_for_run(connection: &Connection, table: &str) -> u32 {
-        connection
-            .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE run_id = ?1"),
-                params![MIGRATED_RUN],
-                |row| row.get(0),
-            )
-            .unwrap()
+    fn count_rows(connection: &Connection, query: &str) -> u32 {
+        connection.query_row(query, [], |row| row.get(0)).unwrap()
     }
 
-    /// Run row, then one count per `WORKFLOW_CHILD_TABLES` entry.
-    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (false, [0, 0, 0]); "unfinished_rhai_run_goes_whole")]
-    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Failed => (false, [0, 0, 0]); "failed_rhai_run_goes_whole")]
-    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Completed => (true, [0, 1, 1]); "completed_rhai_run_keeps_all_but_its_journal")]
-    #[test_case(SCRIPT_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (true, [1, 1, 1]); "script_run_is_untouched")]
-    fn rhai_runs_migration_drops_the_rhai_journal(
-        language_version: u32,
-        status: WorkflowRunStatus,
-    ) -> (bool, [u32; 3]) {
+    /// Each query counts the rows of one kind the schema 60 step must drop,
+    /// then the rows of the same table it must keep.
+    #[test]
+    fn workflows_migration_drops_every_workflow_row() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(WORKFLOWS_DOWNGRADE)
+            .unwrap();
         let session_id = session.id.as_bytes();
+        for insert in [
+            "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, \
+             source_kind, source_digest, language_version, abi_version, source, args, \
+             launch_mode, status, agent_budget, usage, roster, created_at, updated_at) \
+             VALUES ('run', ?1, 'run', 'run', 'user', 'run', 2, 1, '', '{}', 'build', \
+             'paused', 1, '{}', '[]', 0, 0)",
+            "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, 'run', 0)",
+            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+             VALUES ('finished', ?1, 'a', 'a', 'workflow_finished', 0, 0, 'queued', 0, 0, '{}'), \
+             ('starts', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, '{}'), \
+             ('after_run', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, \
+             '{\"trigger\":\"idle\",\"started_by\":{\"kind\":\"workflow\"}}'), \
+             ('kept', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, \
+             '{\"trigger\":\"idle\",\"started_by\":{\"kind\":\"user\"}}')",
+            "INSERT INTO script_runs (run_id, session_id, surface, start, status, created_at, \
+             updated_at) VALUES ('workflow', ?1, 'workflow', '{}', 'running', 0, 0), \
+             ('code', ?1, 'code', '{}', 'running', 0, 0)",
+            "INSERT INTO cleanup_jobs (session_id, kind, next_attempt_ms) \
+             VALUES (?1, 'workflow_scratch', 0)",
+        ] {
+            database
+                .connection
+                .execute(insert, params![session_id.as_slice()])
+                .unwrap();
+        }
         database
             .connection
-            .execute(
-                "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, \
-                 source_kind, source_digest, language_version, abi_version, source, args, \
-                 launch_mode, status, agent_budget, usage, roster, created_at, updated_at) \
-                 VALUES (?1, ?2, ?1, ?1, 'user', ?1, ?3, 1, '', '{}', 'build', ?4, 1, '{}', '[]', 0, 0)",
-                params![
-                    MIGRATED_RUN,
-                    session_id.as_slice(),
-                    language_version,
-                    status.as_str()
-                ],
-            )
-            .unwrap();
-        database
-            .connection
-            .execute(
+            .execute_batch(
                 "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, \
-                 result, started_at) VALUES (?1, 1, 'agent', ?1, '{}', 'completed', '{}', 0)",
-                params![MIGRATED_RUN],
+                 started_at) VALUES ('run', 1, 'agent', 'run', '{}', 'started', 0);
+                 INSERT INTO workflow_run_events (run_id, seq, at, kind, text) \
+                 VALUES ('run', 0, 0, 'log', 'run');
+                 INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 status, started_ms, request) VALUES \
+                 ('finished', 0, 'message', '', 0, 'queued', 0, '{}'), \
+                 ('starts', 0, 'message', '', 0, 'queued', 0, '{}'), \
+                 ('starts', 1, 'start_workflow', '', 0, 'queued', 0, '{}'), \
+                 ('after_run', 0, 'message', '', 0, 'queued', 0, '{}'), \
+                 ('kept', 0, 'message', '', 0, 'queued', 0, '{}');
+                 INSERT INTO script_calls (run_id, call_id, name, request, replay_safe) \
+                 VALUES ('workflow', 0, 'agent', '{}', 1), ('code', 0, 'agent', '{}', 1);
+                 INSERT INTO script_reports (run_id) VALUES ('workflow'), ('code');
+                 INSERT INTO state (scope, key, value, updated_at) VALUES \
+                 ('project', 'workflow.trust', '{}', 0), ('project', 'automation.trust', '{}', 0);",
             )
-            .unwrap();
-        database
-            .append_workflow_event(MIGRATED_RUN, WorkflowEventKind::Log, MIGRATED_LOG)
             .unwrap();
         database
             .connection
             .execute(
-                "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, ?2, 0)",
-                params![session_id.as_slice(), MIGRATED_RUN],
+                "INSERT INTO cleanup_jobs (session_id, kind, next_attempt_ms) \
+                 VALUES (?1, 'archive', ?2)",
+                params![session_id.as_slice(), i64::MAX],
             )
             .unwrap();
         database
             .connection
-            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", RHAI_RUNS_PREVIOUS_SCHEMA)
+            .pragma_update(None, "user_version", WORKFLOWS_PREVIOUS_SCHEMA)
             .unwrap();
         drop(database);
 
         let migrated = SessionDatabase::open_state(&state).unwrap();
+
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         let kept: TestSession = migrated.load(session.id).unwrap();
         assert_eq!(kept.id, session.id);
@@ -16304,19 +16205,84 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
-            "{SESSIONS_DB_FILE}.v{RHAI_RUNS_PREVIOUS_SCHEMA}.bak"
-        )))
-        .unwrap();
+        let remaining = [
+            "SELECT count(*) FROM automation_firings",
+            "SELECT count(*) FROM automation_actions",
+            "SELECT count(*) FROM script_runs",
+            "SELECT count(*) FROM script_calls",
+            "SELECT count(*) FROM script_reports",
+            "SELECT count(*) FROM cleanup_jobs",
+            "SELECT count(*) FROM state WHERE key LIKE '%.trust'",
+        ]
+        .map(|query| count_rows(&migrated.connection, query));
+        assert_eq!(remaining, [1; 7], "{WORKFLOW_ROWS_DROPPED}");
         assert_eq!(
-            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&backup, table)),
-            [1, 1, 1],
-            "{BACKUP_KEEPS_ORIGIN}"
+            count_rows(
+                &migrated.connection,
+                "SELECT fire_id = 'kept' FROM automation_firings"
+            ),
+            1,
+            "{WORKFLOW_ROWS_DROPPED}"
         );
-        (
-            migrated.load_workflow_run(MIGRATED_RUN).unwrap().is_some(),
-            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&migrated.connection, table)),
-        )
+    }
+
+    #[test_case(false ; "fresh")]
+    #[test_case(true ; "upgraded")]
+    fn schema_refuses_workflow_values(upgraded: bool) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        if upgraded {
+            database
+                .connection
+                .execute_batch(WORKFLOWS_DOWNGRADE)
+                .unwrap();
+            database
+                .connection
+                .pragma_update(None, "user_version", WORKFLOWS_PREVIOUS_SCHEMA)
+                .unwrap();
+            drop(database);
+            database = SessionDatabase::open_state(&state).unwrap();
+        }
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let session_id = session.id.as_bytes();
+        database
+            .connection
+            .execute(
+                "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+                 trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+                 VALUES ('kept', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, '{}')",
+                params![session_id.as_slice()],
+            )
+            .unwrap();
+        for (insert, value) in [
+            (
+                "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+                 trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+                 VALUES ('finished', ?1, 'a', 'a', ?2, 0, 0, 'queued', 0, 0, '{}')",
+                "workflow_finished",
+            ),
+            (
+                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 status, started_ms, request) \
+                 SELECT 'kept', 0, ?2, '', 0, 'queued', 0, '{}' WHERE ?1 IS NOT NULL",
+                "start_workflow",
+            ),
+            (
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
+                 created_at, updated_at) VALUES ('run', ?1, ?2, '{}', 'running', 0, 0)",
+                "workflow",
+            ),
+        ] {
+            let error = database
+                .connection
+                .execute(insert, params![session_id.as_slice(), value])
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(CHECK_FAILED),
+                "{WORKFLOW_VALUES_REFUSED}: {value}: {error}"
+            );
+        }
     }
 
     fn automation_rows(connection: &Connection) -> [u32; 4] {
@@ -16685,6 +16651,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                workflows_downgrade!(),
                 worktree_origins_downgrade!(),
                 messaging_downgrade!(),
                 sessions_listing_downgrade!()
@@ -17180,91 +17147,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn schema_twelve_migrates_workflow_receipts() {
-        const PREVIOUS_SCHEMA: i64 = 12;
-        const RUN_ID: &str = "receipt-migration-run";
-        let (_temp, state_dir) = state_dir();
-        let database = SessionDatabase::open(&state_dir).unwrap();
-        database
-            .connection
-            .execute_batch(&format!("DROP TABLE workflow_receipts; DROP TABLE job_owner_checkpoints; DROP TABLE shell_executions; {BACKGROUND_ARCHIVE_DOWNGRADE}{SHARED_REPOSITORIES_DOWNGRADE} DROP TABLE shell_durations;"))
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-        let database = SessionDatabase::open(&state_dir).unwrap();
-        assert_eq!(database.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert!(
-            !database
-                .workflow_receipt_exists(SessionId::generate(), RUN_ID, 0)
-                .unwrap()
-        );
-    }
-
-    fn insert_workflow_call_fixture(
-        database: &SessionDatabase,
-        run_id: &str,
-        call_key: i64,
-        kind: &str,
-    ) -> Result<usize, SqliteError> {
-        database.connection.execute(
-            "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, \
-             result, error, task_id, started_at, finished_at, tokens_used, duration_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'failed', ?6, ?7, ?8, 10, 20, 12, 34)",
-            params![
-                run_id,
-                call_key,
-                kind,
-                WORKFLOW_CALL_HASH,
-                WORKFLOW_CALL_REQUEST,
-                WORKFLOW_CALL_RESULT,
-                WORKFLOW_CALL_ERROR,
-                WORKFLOW_CALL_TASK,
-            ],
-        )
-    }
-
-    #[test_case(false; "fresh_schema")]
-    #[test_case(true; "migrated_schema_15")]
-    fn shell_duration_schema_preserves_workflow_decisions(migrate: bool) {
-        let (_temp, state) = state_dir();
-        let (_fresh_temp, fresh_state) = state_dir();
-        let mut database = SessionDatabase::open(&state).unwrap();
-        let mut session = TestSession::new(MODEL, CWD);
-        session.push_message(TestMessage(ARTIFACT_NAME.into()));
-        database.save(&session, None).unwrap();
-        relocation_workflow(&database, session.id, WorkflowRunStatus::Completed);
-        insert_workflow_call_fixture(
-            &database,
-            RELOCATION_RUN,
-            DECISION_CALL_KEY,
-            WorkflowCallKind::Decision.as_str(),
-        )
-        .unwrap();
-        let calls = database.load_workflow_calls(RELOCATION_RUN).unwrap();
-        if migrate {
-            database
-                .connection
-                .execute_batch(&format!("DROP TABLE shell_executions; {BACKGROUND_ARCHIVE_DOWNGRADE}{SHARED_REPOSITORIES_DOWNGRADE} DROP TABLE shell_durations;"))
-                .unwrap();
-            database
-                .connection
-                .pragma_update(None, "user_version", 15)
-                .unwrap();
-        }
-        drop(database);
-        let database = SessionDatabase::open(&state).unwrap();
-        let fresh = SessionDatabase::open(&fresh_state).unwrap();
-        assert_eq!(database.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(schema_objects(&database), schema_objects(&fresh));
-        assert_eq!(database.load_workflow_calls(RELOCATION_RUN).unwrap(), calls);
-        let loaded: TestSession = database.load(session.id).unwrap();
-        assert_eq!(loaded.messages, session.messages);
-    }
-
-    #[test]
     fn schema_seventeen_preserves_background_payloads_as_hot_records() {
         const PREVIOUS_SCHEMA: i64 = 17;
         const INVOCATION: &str = "migration-invocation";
@@ -17368,149 +17250,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(
             database
                 .shell_executions(session.id, None, MAX_SHELL_EXECUTIONS)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test_case(false; "fresh_schema")]
-    #[test_case(true; "migrated_schema_14")]
-    fn workflow_decision_schema_preserves_calls_and_constraints(migrate: bool) {
-        let (_temp, state) = state_dir();
-        let (_fresh_temp, fresh_state) = state_dir();
-        let mut database = SessionDatabase::open(&state).unwrap();
-        if migrate {
-            let current_sql: String = database
-                .connection
-                .query_row(
-                    "SELECT sql FROM sqlite_schema WHERE name = 'workflow_calls'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let legacy_sql = current_sql.replace(", 'decision'", "");
-            assert_ne!(legacy_sql, current_sql);
-            database
-                .connection
-                .execute_batch(&format!("DROP TABLE workflow_calls; DROP TABLE shell_executions; {BACKGROUND_ARCHIVE_DOWNGRADE}{SHARED_REPOSITORIES_DOWNGRADE} DROP TABLE shell_durations;"))
-                .unwrap();
-            database.connection.execute_batch(&legacy_sql).unwrap();
-            database
-                .connection
-                .pragma_update(None, "user_version", WORKFLOW_DECISION_PREVIOUS_SCHEMA)
-                .unwrap();
-        }
-        let session = TestSession::new(MODEL, CWD);
-        if migrate {
-            save_below_purpose_usage(&mut database, &session);
-        } else {
-            database.save(&session, None).unwrap();
-        }
-        let run = relocation_workflow(&database, session.id, WorkflowRunStatus::Completed);
-        for (call_key, kind) in [
-            (2, WorkflowCallKind::Parallel),
-            (3, WorkflowCallKind::ScratchFile),
-        ] {
-            insert_workflow_call_fixture(&database, RELOCATION_RUN, call_key, kind.as_str())
-                .unwrap();
-        }
-        if migrate {
-            let error = insert_workflow_call_fixture(
-                &database,
-                RELOCATION_RUN,
-                DECISION_CALL_KEY,
-                WorkflowCallKind::Decision.as_str(),
-            )
-            .unwrap_err();
-            assert_eq!(
-                error.sqlite_extended_error_code(),
-                Some(ffi::SQLITE_CONSTRAINT_CHECK)
-            );
-        }
-        let calls = database.load_workflow_calls(RELOCATION_RUN).unwrap();
-        let events = database.load_workflow_events(RELOCATION_RUN).unwrap();
-        let bytes = database.workflow_bytes(session.id).unwrap();
-        drop(database);
-
-        let database = SessionDatabase::open(&state).unwrap();
-        let fresh = SessionDatabase::open(&fresh_state).unwrap();
-        assert_eq!(database.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(schema_objects(&database), schema_objects(&fresh));
-        assert_eq!(database.load_workflow_calls(RELOCATION_RUN).unwrap(), calls);
-        assert_eq!(
-            database.load_workflow_run(RELOCATION_RUN).unwrap(),
-            Some(run)
-        );
-        assert_eq!(
-            database.load_workflow_events(RELOCATION_RUN).unwrap(),
-            events
-        );
-        assert_eq!(database.workflow_bytes(session.id).unwrap(), bytes);
-
-        insert_workflow_call_fixture(
-            &database,
-            RELOCATION_RUN,
-            DECISION_CALL_KEY,
-            WorkflowCallKind::Decision.as_str(),
-        )
-        .unwrap();
-        let call = database
-            .load_workflow_call(RELOCATION_RUN, DECISION_CALL_KEY as u64)
-            .unwrap()
-            .unwrap();
-        assert_eq!(call.kind, WorkflowCallKind::Decision);
-        let expected_bytes = [
-            RELOCATION_RUN,
-            WORKFLOW_CALL_HASH,
-            WORKFLOW_CALL_REQUEST,
-            WORKFLOW_CALL_RESULT,
-            WORKFLOW_CALL_ERROR,
-            WORKFLOW_CALL_TASK,
-        ]
-        .iter()
-        .map(|value| value.len() as u64)
-        .sum::<u64>();
-        assert_eq!(call.bytes, expected_bytes);
-        for (run_id, call_key, kind, code) in [
-            (
-                RELOCATION_RUN,
-                DECISION_CALL_KEY + 1,
-                INVALID_CALL_KIND,
-                ffi::SQLITE_CONSTRAINT_CHECK,
-            ),
-            (
-                RELOCATION_RUN,
-                DECISION_CALL_KEY,
-                WorkflowCallKind::Decision.as_str(),
-                ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
-            ),
-            (
-                MISSING_WORKFLOW_RUN,
-                DECISION_CALL_KEY,
-                WorkflowCallKind::Decision.as_str(),
-                ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
-            ),
-        ] {
-            let error =
-                insert_workflow_call_fixture(&database, run_id, call_key, kind).unwrap_err();
-            assert_eq!(error.sqlite_extended_error_code(), Some(code));
-        }
-        database
-            .connection
-            .execute(
-                "DELETE FROM workflow_runs WHERE run_id = ?1",
-                [RELOCATION_RUN],
-            )
-            .unwrap();
-        assert!(
-            database
-                .load_workflow_calls(RELOCATION_RUN)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            database
-                .load_workflow_events(RELOCATION_RUN)
                 .unwrap()
                 .is_empty()
         );
@@ -17833,7 +17572,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    /// A database as the release before workflow storage left it: schema 4.
+    /// A database as schema 4 left it.
     fn seed_v4_database(state_dir: &StateDir) {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
@@ -17859,7 +17598,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         drop(connection);
     }
 
-    /// A database as the release before the workflow timeline left it: schema 5.
+    /// A database as schema 5 left it.
     fn seed_v5_database(state_dir: &StateDir) {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
@@ -17974,9 +17713,11 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::background::ARCHIVE_SCHEMA, "")
                     .replace(crate::shell_history::TABLES, "")
                     .replace(JOB_OWNER_CHECKPOINTS_TABLE, "")
-                    .replace(crate::background::TABLES, "")
-                    .replace(WORKFLOW_RECEIPTS_TABLE, ""),
+                    .replace(crate::background::TABLES, ""),
             )
+            .unwrap();
+        connection
+            .execute_batch(concat!(workflow_tables!(), workflow_events_table!()))
             .unwrap();
         connection
             .execute_batch(HISTORY_TABLES_BEFORE_COMPRESSION)
@@ -18102,9 +17843,11 @@ CREATE TABLE subagents (
                     .replace(crate::background::ARCHIVE_SCHEMA, "")
                     .replace(crate::shell_history::TABLES, "")
                     .replace(JOB_OWNER_CHECKPOINTS_TABLE, "")
-                    .replace(crate::background::TABLES, "")
-                    .replace(WORKFLOW_RECEIPTS_TABLE, ""),
+                    .replace(crate::background::TABLES, ""),
             )
+            .unwrap();
+        connection
+            .execute_batch(concat!(workflow_tables!(), workflow_events_table!()))
             .unwrap();
         connection
             .execute_batch(SUBAGENTS_BEFORE_REQUEST_COLUMNS)
@@ -18619,15 +18362,10 @@ CREATE TABLE subagents (
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        assert!(
-            schema_objects(&fresh)
-                .iter()
-                .any(|(_, name, _)| name == WORKFLOW_RUNS_TABLE)
-        );
     }
 
     #[test]
-    fn migrating_a_v5_database_adds_the_workflow_timeline() {
+    fn migrating_a_v5_database_yields_the_fresh_schema() {
         let (_migrated_temp, migrated_dir) = state_dir();
         let (_fresh_temp, fresh_dir) = state_dir();
         seed_v5_database(&migrated_dir);
@@ -18640,11 +18378,6 @@ CREATE TABLE subagents (
             schema_objects(&migrated),
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
-        );
-        assert!(
-            schema_objects(&fresh)
-                .iter()
-                .any(|(_, name, _)| name == WORKFLOW_EVENTS_TABLE_NAME)
         );
         assert!(
             schema_objects(&migrated)

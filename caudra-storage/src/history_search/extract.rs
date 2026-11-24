@@ -35,10 +35,9 @@ const STATE_FIELD: &str = "state";
 const INTERRUPTED_STATE: &str = "interrupted";
 const REFUSED_CALLS_FIELD: &str = "refused_calls";
 const IS_ERROR_FIELD: &str = "is_error";
-const NOT_AUTHORED_FIELDS: [&str; 7] = [
+const NOT_AUTHORED_FIELDS: [&str; 6] = [
     "steering",
     "task_event",
-    "workflow_event",
     "automation_event",
     "autopilot_event",
     "peer_event",

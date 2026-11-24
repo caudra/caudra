@@ -52,13 +52,6 @@ impl App {
                 values.extend(self.shell_values());
                 values
             }
-            Source::WorkflowNames => self.workflow_names(),
-            Source::WorkflowRuns => self
-                .workflow
-                .runs()
-                .iter()
-                .map(|run| SourceValue::new(&run.display_name, &run.workflow_name))
-                .collect(),
             Source::Automations => self.automation_values(),
             Source::DocsAddresses => docs_addresses(self.docs_modal.library()),
             Source::PeerReviewed

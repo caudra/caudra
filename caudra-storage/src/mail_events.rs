@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::agents::agent_id;
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Schema 58.
 pub(crate) const TABLES: &str = r#"

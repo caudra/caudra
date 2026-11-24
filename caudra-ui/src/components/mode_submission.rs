@@ -20,7 +20,7 @@ const QUEUE_LABEL: &str = "Queue in Plan";
 const STOP_LABEL: &str = "Stop work and submit in Plan";
 const INFO_TEXT: &str = "Current Build work continues until you choose.\n\
 Queue waits for work and result processing.\n\
-Stop cancels session tasks, shells, and workflows and suppresses late automatic results. \
+Stop cancels session tasks and shells and suppresses late automatic results. \
 It does not undo edits.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

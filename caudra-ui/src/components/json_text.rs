@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_details_use_workflow_key_and_scalar_styles() {
+    fn mixed_details_use_json_key_and_scalar_styles() {
         refresh_syntax_theme();
         let rendered: Vec<_> = MIXED.split('\n').map(line).collect();
         let key = rendered[2]
@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_scalar_budget_retains_the_complete_value() {
+    fn json_scalar_budget_retains_the_complete_value() {
         let value = format!("\"{}\"", "界".repeat(MAX_LINE_BYTES));
         let spans = scalar_spans(&value);
         assert_eq!(

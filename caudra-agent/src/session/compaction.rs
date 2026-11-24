@@ -201,7 +201,6 @@ async fn compact(
         BackgroundReminderContext {
             background: base.background.as_ref(),
             jobs: None,
-            workflow: base.workflow.as_ref(),
             automation: automation.as_ref(),
         },
     )?;

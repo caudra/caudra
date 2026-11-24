@@ -9,7 +9,7 @@ First-party file, web, shell, index, code, and environment tools run through pro
 
 Remote Workcell selection replaces the first-party execution backend. Startup requires the complete compatible catalog and workspace capabilities, even when a tool is disabled for the model. A missing or incompatible remote tool never falls back to local execution. Direct Workcell connections are experimental and require `experimental.remote_workcell = true` and a server compatible with Caudra's pinned Workcell contracts. A matching version label alone does not establish compatibility. See [Remote Workspaces](/docs/remote-workspaces/).
 
-The single `plan` tool reads or replaces this session's plan in local and remote workspaces. Use `{"action":"read"}` to read it or `{"action":"write","content":"Complete plan document"}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. An agent a workflow starts while the session is in Plan can read it too. One started in Build gets no plan. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `requires a session plan`.
+The single `plan` tool reads or replaces this session's plan in local and remote workspaces. Use `{"action":"read"}` to read it or `{"action":"write","content":"Complete plan document"}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `requires a session plan`.
 
 Implement and Clear-and-Implement capture the validated content before they switch to Build or clear the session. The model-visible Build request opens with "Implement the plan from `<path>`." for a local plan or "Implement this session's plan." for a remote one, followed by the content, so implementation does not need a tool call to read the plan. A capture failure leaves the plan available and does not start implementation.
 
@@ -46,7 +46,6 @@ Every tool the model can call is declared in the request upfront. These built-in
 | `html_render` | `await render.html(html, { title })` |
 | `image_generate` | `await image.generate(prompt, out)` |
 | `execution_environment` | `await host.environment()` |
-| `workflow` | `await workflow.<action>(...)` |
 | `automation` | `await automation.<action>(...)` |
 | `list_sessions` | `await messaging.sessions()` |
 | `send_message` | `await messaging.send(target, text, { reply_to })` |

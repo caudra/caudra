@@ -6,7 +6,6 @@ use crate::automation::handle::AutomationHandle;
 use crate::{
     AgentEvent, EventSender, History,
     background::{BackgroundTasks, JobScope},
-    workflow::WorkflowHandle,
 };
 
 pub(crate) const MAX_BACKGROUND_ROWS: usize = 8;
@@ -26,7 +25,6 @@ const UNKNOWN: &str =
 pub struct BackgroundReminderContext<'a> {
     pub background: Option<&'a BackgroundTasks>,
     pub jobs: Option<&'a JobScope>,
-    pub workflow: Option<&'a WorkflowHandle>,
     pub automation: Option<&'a AutomationHandle>,
 }
 
@@ -91,25 +89,17 @@ impl RuntimeSnapshot {
 }
 
 impl BackgroundReminderContext<'_> {
-    fn snapshots(&self) -> (Option<RuntimeSnapshot>, Option<RuntimeSnapshot>) {
-        (
-            self.jobs
-                .map(JobScope::reminder_snapshot)
-                .or_else(|| self.background.map(BackgroundTasks::reminder_snapshot)),
-            self.workflow.map(WorkflowHandle::reminder_snapshot),
-        )
+    fn snapshot(&self) -> Option<RuntimeSnapshot> {
+        self.jobs
+            .map(JobScope::reminder_snapshot)
+            .or_else(|| self.background.map(BackgroundTasks::reminder_snapshot))
     }
 
     pub(crate) fn had_context(&self, history: &History) -> bool {
-        let (tasks, workflows) = self.snapshots();
-        tasks
-            .iter()
-            .chain(workflows.iter())
-            .any(|snapshot| snapshot.had_context)
+        self.snapshot().is_some_and(|snapshot| snapshot.had_context)
             || history.as_slice().iter().any(|message| {
                 message.standing_reminder == Some(StandingReminderKind::BackgroundWork)
                     || message.task_event.is_some()
-                    || message.workflow_event.is_some()
             })
     }
 
@@ -123,8 +113,7 @@ impl BackgroundReminderContext<'_> {
         if !force && let Some(automation) = self.automation {
             automation.refresh_reminder(history, event_tx, force);
         }
-        let (tasks, workflows) = self.snapshots();
-        if let Some(message) = reminder(history, tasks.as_ref(), workflows.as_ref(), turns, force) {
+        if let Some(message) = reminder(history, self.snapshot().as_ref(), turns, force) {
             let text = message.first_text_content().unwrap_or_default().to_owned();
             history.push(message);
             let _ = event_tx.send(AgentEvent::Injected {
@@ -180,21 +169,15 @@ pub(crate) fn stopped_tasks(tasks: &[(String, String)]) -> String {
     text
 }
 
-pub(crate) fn render(
-    tasks: Option<&RuntimeSnapshot>,
-    workflows: Option<&RuntimeSnapshot>,
-) -> (String, usize, bool) {
+pub(crate) fn render(tasks: Option<&RuntimeSnapshot>) -> (String, usize, bool) {
     let mut header = String::from(OPEN);
     let mut counts = BTreeMap::new();
     let mut rows = Vec::new();
     let mut unknown = false;
-    for (name, snapshot) in [("Tasks", tasks), ("Workflows", workflows)] {
-        let Some(snapshot) = snapshot else { continue };
-        header.push_str(&format!("{name} runtime: {}.\n", snapshot.health.label()));
-        unknown |= snapshot.health != RuntimeHealth::Current;
-        for (state, count) in &snapshot.counts {
-            *counts.entry(*state).or_insert(0) += count;
-        }
+    if let Some(snapshot) = tasks {
+        header.push_str(&format!("Tasks runtime: {}.\n", snapshot.health.label()));
+        unknown = snapshot.health != RuntimeHealth::Current;
+        counts.clone_from(&snapshot.counts);
         rows.extend(snapshot.rows.iter().map(|(_, row)| row.as_str()));
     }
     let total: usize = counts.values().sum();
@@ -229,7 +212,6 @@ pub(crate) fn render(
 fn reminder(
     history: &History,
     tasks: Option<&RuntimeSnapshot>,
-    workflows: Option<&RuntimeSnapshot>,
     turns: u32,
     force: bool,
 ) -> Option<Message> {
@@ -238,12 +220,12 @@ fn reminder(
             message.standing_reminder == Some(StandingReminderKind::BackgroundWork)
         });
     let unavailable = RuntimeSnapshot::new(RuntimeHealth::Unavailable, true);
-    let tasks = if tasks.is_none() && workflows.is_none() && (previous.is_some() || force) {
+    let tasks = if tasks.is_none() && (previous.is_some() || force) {
         Some(&unavailable)
     } else {
         tasks
     };
-    let (text, active, unknown) = render(tasks, workflows);
+    let (text, active, unknown) = render(tasks);
     if !force {
         if active == 0
             && (previous.is_none()
@@ -314,7 +296,6 @@ fn response_groups_since_reminder(history: &History) -> usize {
 mod tests {
     use caudra_providers::{
         AssistantTextState, ContentBlock, HistoryItemKind, Role, TaskEventOrigin,
-        WorkflowEventOrigin,
     };
     use serde_json::json;
     use test_case::test_case;
@@ -352,7 +333,7 @@ mod tests {
 
     fn initial(snapshot: &RuntimeSnapshot) -> History {
         History::new(vec![
-            reminder(&History::default(), Some(snapshot), None, 8, false).unwrap(),
+            reminder(&History::default(), Some(snapshot), 8, false).unwrap(),
         ])
     }
 
@@ -390,7 +371,7 @@ mod tests {
         let history = History::restored(history.into_items()).unwrap();
         assert_eq!(response_groups_since_reminder(&history), groups);
         assert_eq!(
-            reminder(&history, Some(&snapshot), None, turns, false).is_some(),
+            reminder(&history, Some(&snapshot), turns, false).is_some(),
             expected
         );
     }
@@ -411,17 +392,10 @@ mod tests {
                 invocation_id: EVENT.into(),
             },
         ));
-        history.push(Message::workflow_observation(
-            REPLY.into(),
-            WorkflowEventOrigin {
-                run_id: TASK.into(),
-                revision: 1,
-            },
-        ));
         assert_eq!(response_groups_since_reminder(&history), 0);
         history.push(response());
         assert_eq!(response_groups_since_reminder(&history), 1);
-        assert!(reminder(&history, Some(&snapshot), None, 2, false).is_none());
+        assert!(reminder(&history, Some(&snapshot), 2, false).is_none());
     }
 
     #[test_case(false; "reasoning_with_padding")]
@@ -450,33 +424,33 @@ mod tests {
         )));
         let history = History::restored(history.into_items()).unwrap();
         assert_eq!(response_groups_since_reminder(&history), 1);
-        assert!(reminder(&history, Some(&snapshot), None, 1, false).is_some());
+        assert!(reminder(&history, Some(&snapshot), 1, false).is_some());
     }
 
     #[test]
     fn typed_provenance_not_copied_text_controls_deduplication() {
         let snapshot = snapshot(1);
-        let text = render(Some(&snapshot), None).0;
+        let text = render(Some(&snapshot)).0;
         let history = History::new(vec![Message::observation(text)]);
-        assert!(reminder(&history, Some(&snapshot), None, 0, false).is_some());
+        assert!(reminder(&history, Some(&snapshot), 0, false).is_some());
         let history = initial(&snapshot);
-        assert!(reminder(&history, Some(&snapshot), None, 0, false).is_none());
+        assert!(reminder(&history, Some(&snapshot), 0, false).is_none());
     }
 
     #[test]
     fn empty_transitions_clear_once_and_compaction_can_force_again() {
         let active = snapshot(1);
         let empty = snapshot(0);
-        assert!(reminder(&History::default(), Some(&empty), None, 1, false).is_none());
+        assert!(reminder(&History::default(), Some(&empty), 1, false).is_none());
         let mut history = initial(&active);
-        let clearing = reminder(&history, Some(&empty), None, 0, false).unwrap();
+        let clearing = reminder(&history, Some(&empty), 0, false).unwrap();
         assert!(clearing.first_text_content().unwrap().contains(NO_ACTIVE));
         history.push(clearing);
-        assert!(reminder(&history, Some(&empty), None, 1, false).is_none());
-        history.push(reminder(&history, Some(&empty), None, 0, true).unwrap());
-        assert!(reminder(&history, Some(&empty), None, 1, false).is_none());
+        assert!(reminder(&history, Some(&empty), 1, false).is_none());
+        history.push(reminder(&history, Some(&empty), 0, true).unwrap());
+        assert!(reminder(&history, Some(&empty), 1, false).is_none());
         assert!(
-            reminder(&history, None, None, 0, false)
+            reminder(&history, None, 0, false)
                 .unwrap()
                 .first_text_content()
                 .unwrap()
@@ -490,12 +464,12 @@ mod tests {
         let mut history = initial(&active);
         let mut hidden_identity = snapshot(MAX_BACKGROUND_ROWS + 1);
         hidden_identity.add(TASK, "z-hidden", RUNNING, LABEL, None);
-        assert!(reminder(&history, Some(&hidden_identity), None, 0, false).is_none());
+        assert!(reminder(&history, Some(&hidden_identity), 0, false).is_none());
         hidden_identity.add(TASK, "zz-hidden", QUEUED, LABEL, None);
-        history.push(reminder(&history, Some(&hidden_identity), None, 0, false).unwrap());
-        assert!(reminder(&history, Some(&hidden_identity), None, 0, false).is_none());
+        history.push(reminder(&history, Some(&hidden_identity), 0, false).unwrap());
+        assert!(reminder(&history, Some(&hidden_identity), 0, false).is_none());
         hidden_identity.health = RuntimeHealth::Unavailable;
-        assert!(reminder(&history, Some(&hidden_identity), None, 0, false).is_some());
+        assert!(reminder(&history, Some(&hidden_identity), 0, false).is_some());
     }
 
     #[test]
@@ -510,8 +484,8 @@ mod tests {
                 Some(&UNSAFE.repeat(20)),
             );
         }
-        let (text, total, _) = render(Some(&snapshot), Some(&snapshot));
-        assert_eq!(total, 64);
+        let (text, total, _) = render(Some(&snapshot));
+        assert_eq!(total, 32);
         assert!(text.len() <= MAX_BACKGROUND_BYTES);
         assert_eq!(text.matches("<system-reminder>").count(), 1);
         assert_eq!(text.matches("</system-reminder>").count(), 1);
@@ -529,7 +503,7 @@ mod tests {
         let snapshot = snapshot(1);
         let mut history = initial(&snapshot);
         history.push(response());
-        history.push(reminder(&history, Some(&snapshot), None, 0, true).unwrap());
+        history.push(reminder(&history, Some(&snapshot), 0, true).unwrap());
         assert_eq!(
             history
                 .as_slice()
@@ -540,6 +514,6 @@ mod tests {
             2
         );
         assert_eq!(response_groups_since_reminder(&history), 0);
-        assert!(reminder(&history, Some(&snapshot), None, 1, false).is_none());
+        assert!(reminder(&history, Some(&snapshot), 1, false).is_none());
     }
 }

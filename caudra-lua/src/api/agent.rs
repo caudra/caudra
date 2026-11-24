@@ -225,7 +225,6 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
     let ctx_desc = DescriptionContext {
         filter: &filter,
         audience,
-        workflows_available: false,
         permissions: None,
     };
     // MCP servers reach the model through the `code` tool and its reminder,

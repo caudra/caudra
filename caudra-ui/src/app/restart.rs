@@ -325,7 +325,6 @@ impl App {
             return;
         };
         let plan = self.state.plan.target();
-        let workflow = self.workflow.runtime_handle();
         let opts = RequestOptions {
             thinking: self.state.thinking.clone(),
             fast: self.state.fast,
@@ -337,7 +336,7 @@ impl App {
             let (_trigger, cancel) = CancelToken::new();
             let resumed = async {
                 let mut ctx =
-                    crate::agent::task_context(&host, workflow.as_ref(), cancel, events, &call_id)
+                    crate::agent::task_context(&host, cancel, events, &call_id)
                         .await?;
                 ctx.plan = plan;
                 ctx.opts = opts;
@@ -364,14 +363,12 @@ impl App {
             return;
         };
         let plan = self.state.plan.target();
-        let workflow = self.workflow.runtime_handle();
         let state_dir = self.storage.clone();
         let session = self.state.session.id;
         smol::spawn(async move {
             let (_trigger, cancel) = CancelToken::new();
             let context = crate::agent::task_context(
                 &host,
-                workflow.as_ref(),
                 cancel,
                 events,
                 &code_resume.call_id,

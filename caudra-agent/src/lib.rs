@@ -93,7 +93,6 @@ pub use tools::ToolFilter;
 pub mod automation;
 pub mod autopilot;
 pub mod types;
-pub mod workflow;
 pub mod workspace_transfer;
 pub mod worktree;
 pub use stored_session::{

@@ -760,7 +760,6 @@ mod tests {
             event,
             run_id,
             subagent: None,
-            workflow: None,
             task: None,
         }
     }
@@ -1128,7 +1127,7 @@ mod tests {
     /// Plan, is answered with why as `stopFailed`.
     #[test]
     fn a_failed_plan_stop_answers_the_prompt_stop_failed() {
-        const STOP_FAILURE: &str = "the workflow runtime is unavailable";
+        const STOP_FAILURE: &str = "the background work did not stop";
         let (mut test, inputs, events) = running();
         let sid = test.sid.clone();
         test.server

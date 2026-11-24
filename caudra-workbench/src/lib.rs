@@ -4686,8 +4686,8 @@ impl Workbench {
     }
 
     /// Goes where the path itself lives rather than where the session does: a
-    /// remote session still keeps files of this machine, such as the plan or a
-    /// workflow, and those read and write here.
+    /// remote session still keeps files of this machine, such as the plan, and
+    /// those read and write here.
     fn open_workbench_path(&mut self, path: &WorkbenchPath, purpose: OpenPurpose) {
         let path = match path {
             WorkbenchPath::Remote(_) if self.remote_backend.is_none() => {

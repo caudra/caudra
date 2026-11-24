@@ -19,7 +19,6 @@ use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
     MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
     ResponsesReasoning, Role, StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage,
-    WorkflowEventOrigin,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::background::{JobKind, JobOwner};
@@ -33,7 +32,6 @@ use caudra_storage::sessions::{
 use caudra_storage::shell_history::ShellExecutionRecord;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
-use caudra_workflow::{WorkflowEvent, WorkflowState};
 use caudra_workspace::PlanRef;
 use serde_json::Value;
 
@@ -51,7 +49,6 @@ use crate::tools::{ToolEffect, ToolFailure};
 use crate::types::{
     AbandonReason, Answerer, BatchToolStatus, PatchedFile, Provenance, QuestionEvent,
     QuestionOption, SnapshotSpan, TaskCard, TaskProvenance, TodoItem, ToolInput,
-    WorkflowProvenance,
 };
 
 pub trait Project {
@@ -195,7 +192,6 @@ carried!(
     McpHelper,
     McpInteraction,
     AutomationEvent,
-    WorkflowEvent,
     RoutedAccount,
     AccountSwitch,
     AccountExhaustion,
@@ -212,12 +208,10 @@ carried!(
     PlanRef,
     PlanWriteResult,
     TaskProvenance,
-    WorkflowProvenance,
     TaskEventOrigin,
     PeerMessageOrigin,
     AutomationEventOrigin,
     AutopilotOrigin,
-    WorkflowEventOrigin,
     SteeringOrigin,
     StandingReminderKind,
     ReasoningSource,
@@ -245,7 +239,6 @@ carried!(
     ShellExecutionRecord,
     StoredPeerControls,
     InboundPolicy,
-    WorkflowState,
     PendingConversationRevert,
 );
 

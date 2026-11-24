@@ -4,11 +4,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use caudra_config::config_version::{ConfigVersion, ConfigVersionError};
 use caudra_config::migration::{self, MigrationError};
 use caudra_config::{
-    DefaultEffect, Effect, Feature, FeatureFlags, McpPermissionRule, McpPermissions,
-    PERMISSIONS_FORMAT, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey,
+    DefaultEffect, Effect, McpPermissionRule, McpPermissions, PERMISSIONS_FORMAT,
+    PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey,
 };
-use caudra_workflow::meta::MAX_SOURCE_BYTES;
-use caudra_workflow::{WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION, WorkflowMeta, parse_meta};
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, CollectionRevision, ProjectAsset,
     ProjectAssetKind, ProjectAssetTrust, ProjectIdentity, ResourceId, ResourceRevision,
@@ -22,7 +20,7 @@ use crate::agent::{INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE};
 use crate::command::{CustomCommand, parse_remote_command};
 use crate::tools::native::skill::parse_frontmatter;
 
-const MANIFEST_VERSION: &str = "project-assets.v1";
+const MANIFEST_VERSION: &str = "project-assets.v2";
 const MAX_ASSETS: usize = 256;
 const MAX_CONTEXTS: usize = 16;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
@@ -133,14 +131,6 @@ pub struct RemoteSkill {
     pub content: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteWorkflow {
-    pub source: RemoteAssetIdentity,
-    pub meta: WorkflowMeta,
-    pub content: String,
-    pub digest: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemotePermissionDeclarations {
     pub restrictive_rules: Vec<PermissionRule>,
@@ -191,7 +181,6 @@ pub struct RemoteProjectContext {
     instructions: Vec<RemoteInstruction>,
     commands: Vec<CustomCommand>,
     skills: Vec<RemoteSkill>,
-    workflows: Vec<RemoteWorkflow>,
     permissions: Option<RemotePermissionAsset>,
     skipped: Vec<WorkspacePath>,
     unreadable: Vec<WorkspacePath>,
@@ -212,10 +201,6 @@ impl RemoteProjectContext {
 
     pub fn skills(&self) -> &[RemoteSkill] {
         &self.skills
-    }
-
-    pub fn workflows(&self) -> &[RemoteWorkflow] {
-        &self.workflows
     }
 
     pub fn permissions(&self) -> Option<&RemotePermissionAsset> {
@@ -299,7 +284,6 @@ struct ContextKey {
     project: ProjectIdentity,
     cwd: caudra_workspace::CwdHandle,
     revision: CollectionRevision,
-    workflows: bool,
 }
 
 #[derive(Default)]
@@ -313,14 +297,10 @@ impl RemoteProjectContextLoader {
         Self::default()
     }
 
-    /// Workflow assets are neither read nor parsed while that experiment is
-    /// off, so a broken one cannot fail the session.
     pub async fn load(
         &self,
         session: &WorkspaceSession,
-        features: FeatureFlags,
     ) -> Result<Arc<RemoteProjectContext>, RemoteProjectContextError> {
-        let workflows = features.enabled(Feature::Workflows);
         let _guard = self.gate.lock().await;
         let service = session
             .workspace()
@@ -339,7 +319,6 @@ impl RemoteProjectContextLoader {
             project: session.binding().project().clone(),
             cwd: session.cursor().cwd_handle().clone(),
             revision: manifest.revision.clone(),
-            workflows,
         };
         if let Some(cached) = self
             .cache
@@ -355,9 +334,6 @@ impl RemoteProjectContextLoader {
         let mut declared_bytes = 0u64;
         let mut admitted = Vec::new();
         for asset in manifest.assets {
-            if asset.kind == ProjectAssetKind::Workflow && !workflows {
-                continue;
-            }
             // Skipping an asset costs context; loading one whose declaration
             // Caudra cannot account for costs more. A permission policy is the
             // exception, because a session that quietly runs without the
@@ -379,7 +355,7 @@ impl RemoteProjectContextLoader {
 
         let mut total_bytes = 0u64;
         for asset in admitted {
-            let max_bytes = asset_limit(&asset)?;
+            let max_bytes = asset_limit(&asset);
             let content = service
                 .read(session.binding(), session.cursor(), &asset, max_bytes)
                 .await
@@ -425,9 +401,8 @@ impl RemoteProjectContextLoader {
 
 pub async fn load_remote_project_context(
     session: &WorkspaceSession,
-    features: FeatureFlags,
 ) -> Result<Arc<RemoteProjectContext>, RemoteProjectContextError> {
-    REMOTE_CONTEXT_LOADER.load(session, features).await
+    REMOTE_CONTEXT_LOADER.load(session).await
 }
 
 struct ContextBuilder {
@@ -437,7 +412,6 @@ struct ContextBuilder {
     command_tier: Option<&'static str>,
     skills: BTreeMap<String, RemoteSkill>,
     skill_tier: Option<&'static str>,
-    workflows: Vec<RemoteWorkflow>,
     permissions: Option<RemotePermissionAsset>,
     skipped: Vec<WorkspacePath>,
     unreadable: Vec<WorkspacePath>,
@@ -452,7 +426,6 @@ impl ContextBuilder {
             command_tier: None,
             skills: BTreeMap::new(),
             skill_tier: None,
-            workflows: Vec::new(),
             permissions: None,
             skipped: Vec::new(),
             unreadable,
@@ -529,27 +502,6 @@ impl ContextBuilder {
                     );
                 }
             }
-            ProjectAssetKind::Workflow => {
-                let meta = parse_meta(&content).map_err(|_| {
-                    RemoteProjectContextError::InvalidContent(identity.path.to_string())
-                })?;
-                if !caudra_workflow::is_script_file_of(&meta.name, identity.path.file_name()) {
-                    return Err(RemoteProjectContextError::InvalidContent(
-                        identity.path.to_string(),
-                    ));
-                }
-                let digest = caudra_storage::workflow_trust::workflow_source_digest(
-                    content.as_bytes(),
-                    WORKFLOW_LANGUAGE_VERSION,
-                    WORKFLOW_ABI_VERSION,
-                );
-                self.workflows.push(RemoteWorkflow {
-                    source: identity,
-                    meta,
-                    content,
-                    digest,
-                });
-            }
             ProjectAssetKind::Permissions => {
                 if self.permissions.is_some() {
                     return Err(RemoteProjectContextError::InvalidManifest);
@@ -568,15 +520,12 @@ impl ContextBuilder {
     fn finish(mut self) -> RemoteProjectContext {
         self.instructions
             .sort_by(|left, right| left.source.path.cmp(&right.source.path));
-        self.workflows
-            .sort_by(|left, right| left.source.path.cmp(&right.source.path));
         self.skipped.sort();
         RemoteProjectContext {
             manifest_revision: self.revision,
             instructions: self.instructions,
             commands: self.commands.into_values().collect(),
             skills: self.skills.into_values().collect(),
-            workflows: self.workflows,
             permissions: self.permissions,
             skipped: self.skipped,
             unreadable: self.unreadable,
@@ -625,29 +574,23 @@ fn validate_asset(asset: &ProjectAsset) -> Result<(), RemoteProjectContextError>
         }
         ProjectAssetKind::Skill if is_skill_path(path) => ProjectAssetTrust::Declarative,
         ProjectAssetKind::Command if is_command_path(path) => ProjectAssetTrust::Declarative,
-        ProjectAssetKind::Workflow if is_workflow_path(path) => {
-            ProjectAssetTrust::ClientApprovalRequired
-        }
         ProjectAssetKind::Permissions if path == PERMISSIONS_ASSET => {
             ProjectAssetTrust::MixedReviewRequired
         }
         _ => return Err(RemoteProjectContextError::InvalidAsset(path.to_owned())),
     };
-    if asset.trust != expected_trust || asset.size_bytes > u64::from(asset_limit(asset)?) {
+    if asset.trust != expected_trust || asset.size_bytes > u64::from(asset_limit(asset)) {
         return Err(RemoteProjectContextError::InvalidAsset(path.to_owned()));
     }
     Ok(())
 }
 
-fn asset_limit(asset: &ProjectAsset) -> Result<u32, RemoteProjectContextError> {
+fn asset_limit(asset: &ProjectAsset) -> u32 {
     match asset.kind {
-        ProjectAssetKind::Instructions => Ok(MAX_INSTRUCTION_BYTES),
-        ProjectAssetKind::Command => Ok(MAX_COMMAND_BYTES),
-        ProjectAssetKind::Skill => Ok(MAX_SKILL_BYTES),
-        ProjectAssetKind::Workflow => {
-            u32::try_from(MAX_SOURCE_BYTES).map_err(|_| RemoteProjectContextError::InvalidManifest)
-        }
-        ProjectAssetKind::Permissions => Ok(MAX_PERMISSION_BYTES),
+        ProjectAssetKind::Instructions => MAX_INSTRUCTION_BYTES,
+        ProjectAssetKind::Command => MAX_COMMAND_BYTES,
+        ProjectAssetKind::Skill => MAX_SKILL_BYTES,
+        ProjectAssetKind::Permissions => MAX_PERMISSION_BYTES,
     }
 }
 
@@ -695,16 +638,6 @@ fn is_command_path(path: &str) -> bool {
         && parts[2]
             .strip_suffix(".md")
             .is_some_and(|name| !name.is_empty())
-}
-
-fn is_workflow_path(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    parts.len() == 3
-        && parts[..2] == [".caudra", "workflows"]
-        && !parts[2].starts_with('.')
-        && parts[2]
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| caudra_workflow::SCRIPT_EXTENSIONS.contains(&extension))
 }
 
 fn first_component(path: &str) -> &'static str {
@@ -1002,10 +935,10 @@ pub(crate) mod tests {
                     )
                 })
                 .collect();
-            smol::block_on(RemoteProjectContextLoader::new().load(
-                &session(Self::new(assets), "instruction-fixture"),
-                FeatureFlags::all(),
-            ))
+            smol::block_on(
+                RemoteProjectContextLoader::new()
+                    .load(&session(Self::new(assets), "instruction-fixture")),
+            )
             .unwrap()
         }
 
@@ -1186,8 +1119,7 @@ pub(crate) mod tests {
                 "x",
             )]);
             let context = smol::block_on(
-                RemoteProjectContextLoader::new()
-                    .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+                RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
             )
             .unwrap();
             assert_eq!(context.skipped(), [WorkspacePath::new(path).unwrap()]);
@@ -1223,8 +1155,7 @@ pub(crate) mod tests {
             ),
         ]);
         let context = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap();
 
@@ -1263,8 +1194,7 @@ pub(crate) mod tests {
         service.state.lock().unwrap().manifest.unreadable = unreadable.clone();
 
         let context = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap();
 
@@ -1297,8 +1227,7 @@ pub(crate) mod tests {
         )]);
 
         let error = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap_err();
 
@@ -1319,8 +1248,8 @@ pub(crate) mod tests {
         let session = session(Arc::clone(&service), "alice");
         let loader = RemoteProjectContextLoader::new();
 
-        let initial = smol::block_on(loader.load(&session, FeatureFlags::all())).unwrap();
-        let cached = smol::block_on(loader.load(&session, FeatureFlags::all())).unwrap();
+        let initial = smol::block_on(loader.load(&session)).unwrap();
+        let cached = smol::block_on(loader.load(&session)).unwrap();
         assert!(Arc::ptr_eq(&initial, &cached));
         assert_eq!(service.reads.load(Ordering::Relaxed), 1);
 
@@ -1332,7 +1261,7 @@ pub(crate) mod tests {
             NESTED_RULE.len() as u64,
         );
         service.replace(second, NESTED_RULE, "manifest-2");
-        let refreshed = smol::block_on(loader.load(&session, FeatureFlags::all())).unwrap();
+        let refreshed = smol::block_on(loader.load(&session)).unwrap();
         assert_eq!(refreshed.instructions()[0].content, NESTED_RULE);
         assert_eq!(service.reads.load(Ordering::Relaxed), 2);
     }
@@ -1349,10 +1278,8 @@ pub(crate) mod tests {
         let service = AssetService::new(vec![(instruction, ROOT_RULE)]);
         let loader = RemoteProjectContextLoader::new();
 
-        smol::block_on(loader.load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()))
-            .unwrap();
-        smol::block_on(loader.load(&session(Arc::clone(&service), "bob"), FeatureFlags::all()))
-            .unwrap();
+        smol::block_on(loader.load(&session(Arc::clone(&service), "alice"))).unwrap();
+        smol::block_on(loader.load(&session(Arc::clone(&service), "bob"))).unwrap();
 
         assert_eq!(service.reads.load(Ordering::Relaxed), 2);
     }
@@ -1370,8 +1297,7 @@ pub(crate) mod tests {
             ROOT_RULE,
         )]);
         let context = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap();
         assert!(context.instructions().is_empty());
@@ -1409,8 +1335,7 @@ pub(crate) mod tests {
         }
 
         let error = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap_err();
 
@@ -1437,8 +1362,7 @@ pub(crate) mod tests {
         ));
 
         let error = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
+            RemoteProjectContextLoader::new().load(&session(Arc::clone(&service), "alice")),
         )
         .unwrap_err();
 
@@ -1455,10 +1379,10 @@ pub(crate) mod tests {
             ProjectAssetTrust::Declarative,
             ROOT_RULE.len() as u64,
         );
-        let context = smol::block_on(RemoteProjectContextLoader::new().load(
-            &session(AssetService::new(vec![(instruction, ROOT_RULE)]), "alice"),
-            FeatureFlags::all(),
-        ))
+        let context = smol::block_on(RemoteProjectContextLoader::new().load(&session(
+            AssetService::new(vec![(instruction, ROOT_RULE)]),
+            "alice",
+        )))
         .unwrap();
         let label = context.instructions()[0].source.source_label();
 
@@ -1504,10 +1428,9 @@ pub(crate) mod tests {
                 SHADOWED_RULE,
             ),
         ]);
-        let context = smol::block_on(
-            RemoteProjectContextLoader::new().load(&session(service, "alice"), FeatureFlags::all()),
-        )
-        .unwrap();
+        let context =
+            smol::block_on(RemoteProjectContextLoader::new().load(&session(service, "alice")))
+                .unwrap();
 
         let root = context.applicable_instructions(&WorkspacePath::new("README.md").unwrap());
         let nested = context.applicable_instructions(&WorkspacePath::new("src/lib.rs").unwrap());
@@ -1538,10 +1461,9 @@ pub(crate) mod tests {
             instruction("AGENTS.local.md", "overlay", PERSONAL_RULE),
             instruction("src/AGENTS.local.md", "nested-overlay", NESTED_RULE),
         ]);
-        let context = smol::block_on(
-            RemoteProjectContextLoader::new().load(&session(service, "alice"), FeatureFlags::all()),
-        )
-        .unwrap();
+        let context =
+            smol::block_on(RemoteProjectContextLoader::new().load(&session(service, "alice")))
+                .unwrap();
 
         let root = context.applicable_instructions(&WorkspacePath::new("README.md").unwrap());
         assert_eq!(
@@ -1591,11 +1513,9 @@ pub(crate) mod tests {
                     ROOT_RULE,
                 ),
             ]);
-            let context = smol::block_on(
-                RemoteProjectContextLoader::new()
-                    .load(&session(service, "alice"), FeatureFlags::all()),
-            )
-            .unwrap();
+            let context =
+                smol::block_on(RemoteProjectContextLoader::new().load(&session(service, "alice")))
+                    .unwrap();
 
             let applicable = context.applicable_instructions(&WorkspacePath::root());
             assert_eq!(applicable.len(), 1, "{better} beside {worse}");
@@ -1673,10 +1593,9 @@ pub(crate) mod tests {
                 "---\nname: review\n---\nnew skill",
             ),
         ]);
-        let context = smol::block_on(
-            RemoteProjectContextLoader::new().load(&session(service, "alice"), FeatureFlags::all()),
-        )
-        .unwrap();
+        let context =
+            smol::block_on(RemoteProjectContextLoader::new().load(&session(service, "alice")))
+                .unwrap();
         assert_eq!(context.commands().len(), 1);
         assert_eq!(context.commands()[0].content, "new command");
         assert_eq!(context.skills().len(), 1);
@@ -1790,13 +1709,10 @@ pub(crate) mod tests {
             source.len() as u64,
         );
 
-        let error = smol::block_on(RemoteProjectContextLoader::new().load(
-            &session(
-                AssetService::new(vec![(permission_asset, source.as_str())]),
-                "alice",
-            ),
-            FeatureFlags::all(),
-        ))
+        let error = smol::block_on(RemoteProjectContextLoader::new().load(&session(
+            AssetService::new(vec![(permission_asset, source.as_str())]),
+            "alice",
+        )))
         .unwrap_err();
 
         assert_eq!(
@@ -1821,10 +1737,10 @@ pub(crate) mod tests {
             ProjectAssetTrust::MixedReviewRequired,
             source.len() as u64,
         );
-        let context = smol::block_on(RemoteProjectContextLoader::new().load(
-            &session(AssetService::new(vec![(permission_asset, source)]), "alice"),
-            FeatureFlags::all(),
-        ))
+        let context = smol::block_on(RemoteProjectContextLoader::new().load(&session(
+            AssetService::new(vec![(permission_asset, source)]),
+            "alice",
+        )))
         .unwrap();
         let temp = tempfile::tempdir().unwrap();
         let state = caudra_storage::StateDir::from_path(temp.path().join("state"));
@@ -1853,81 +1769,6 @@ pub(crate) mod tests {
         manager.trust_project_permission_config().unwrap();
         assert!(effects().contains(&Effect::Allow));
         assert!(manager.project_permission_config_trusted());
-    }
-
-    #[test]
-    fn workflow_assets_are_not_read_while_workflows_are_off() {
-        let broken = "not a workflow";
-        let workflow_asset = asset(
-            ".caudra/workflows/review.ts",
-            "workflow-1",
-            ProjectAssetKind::Workflow,
-            ProjectAssetTrust::ClientApprovalRequired,
-            broken.len() as u64,
-        );
-        let service = AssetService::new(vec![(workflow_asset, broken)]);
-        let loader = RemoteProjectContextLoader::new();
-        let off = FeatureFlags::all().without(Feature::Workflows);
-        let context =
-            smol::block_on(loader.load(&session(Arc::clone(&service), "alice"), off)).unwrap();
-        assert!(context.workflows().is_empty());
-        assert!(context.skipped().is_empty());
-        assert_eq!(service.reads.load(Ordering::Relaxed), 0);
-        assert!(
-            smol::block_on(loader.load(&session(service, "alice"), FeatureFlags::all())).is_err()
-        );
-    }
-
-    #[test]
-    fn workflow_trust_isolated_by_digest_revision_and_principal() {
-        let source = "export const meta = { name: \"review\", description: \"review\" };";
-        let workflow_asset = asset(
-            ".caudra/workflows/review.ts",
-            "workflow-1",
-            ProjectAssetKind::Workflow,
-            ProjectAssetTrust::ClientApprovalRequired,
-            source.len() as u64,
-        );
-        let service = AssetService::new(vec![(workflow_asset, source)]);
-        let alice = smol::block_on(
-            RemoteProjectContextLoader::new()
-                .load(&session(Arc::clone(&service), "alice"), FeatureFlags::all()),
-        )
-        .unwrap();
-        let bob = smol::block_on(
-            RemoteProjectContextLoader::new().load(&session(service, "bob"), FeatureFlags::all()),
-        )
-        .unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let state = caudra_storage::StateDir::from_path(state.path().to_path_buf());
-        let workflow = &alice.workflows()[0];
-        let alice_key = workflow.source.trust_key().unwrap();
-        caudra_storage::workflow_trust::trust_remote_workflow(&state, &alice_key, &workflow.digest)
-            .unwrap();
-        assert!(
-            caudra_storage::workflow_trust::is_remote_workflow_trusted(
-                &state,
-                &alice_key,
-                &workflow.digest,
-            )
-            .unwrap()
-        );
-        assert!(
-            !caudra_storage::workflow_trust::is_remote_workflow_trusted(
-                &state,
-                &bob.workflows()[0].source.trust_key().unwrap(),
-                &workflow.digest,
-            )
-            .unwrap()
-        );
-        let (head, last) = workflow.digest.split_at(workflow.digest.len() - 1);
-        let tampered = format!("{head}{}", if last == "0" { '1' } else { '0' });
-        assert!(
-            !caudra_storage::workflow_trust::is_remote_workflow_trusted(
-                &state, &alice_key, &tampered,
-            )
-            .unwrap()
-        );
     }
 
     #[test]

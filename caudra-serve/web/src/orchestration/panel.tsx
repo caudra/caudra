@@ -6,16 +6,12 @@ import {
   BotIcon,
   ChevronRightIcon,
   ChevronsDownIcon,
-  CircleCheckIcon,
-  CircleDotIcon,
-  CircleIcon,
   CopyIcon,
   ListFilterIcon,
   ListTodoIcon,
   MessagesSquareIcon,
   RefreshCwIcon,
   SquareTerminalIcon,
-  WorkflowIcon,
   type LucideIcon
 } from "lucide-react"
 
@@ -56,21 +52,17 @@ import {
   TASKS_LABEL,
   TRANSCRIPT_FEATURE,
   TRANSCRIPT_TAIL_FEATURE,
-  agentBudget,
   branchRuns,
   elapsed,
   flattened,
   isTerminal,
   lineage,
   selectedTask,
-  selectsWorkflow,
   stateText,
   taskState,
   taskAgent,
-  workflowSelection,
   type Task,
   type TaskNode,
-  type Workflow
 } from "@/orchestration/model"
 import { useTaskList } from "@/orchestration/use-task-list"
 import { ModeMark } from "./mode-mark"
@@ -88,7 +80,6 @@ const CARD_STYLE =
 /** The title's button covers its card, so the whole card opens the row. */
 const OPENER_STYLE =
   "min-w-0 text-left after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-ring"
-const GROUP_TITLE = "text-xs font-medium tracking-wide text-muted-foreground uppercase"
 const ROW = "data-task-row"
 const BACK = "data-back-to-tasks"
 export const OPEN_SESSION = "Open a session to inspect its tasks."
@@ -100,24 +91,13 @@ export const TASK_MISSING = "This task is not in the session's task list. The se
 const RUNNING_ONLY_TIP = "Show only what still runs"
 const NOTHING_RUNNING = "Nothing is running."
 const TASK_ID = "Task ID"
-const WORKFLOWS = "Workflows"
 const DETAILS = "Details"
 const PARENT_NOT_LISTED = "parent not listed"
-const PHASE_HISTORY = "Phase history"
-export const WORKFLOW_USAGE = "Usage"
-export const WORKFLOW_AGENTS = "Agents"
-export const WORKFLOW_LOGS = "Logs"
-const SETTLED_RUNS: ReadonlySet<string> = new Set(["completed", "cancelled", "failed"])
 const SHELL_TASK = "shell"
 const KINDS: Record<string, { icon: LucideIcon; label: string }> = {
   agent: { icon: BotIcon, label: "Subagent" },
   shell: { icon: SquareTerminalIcon, label: "Command" }
 }
-const PHASES = {
-  visited: { icon: CircleCheckIcon, label: "visited" },
-  current: { icon: CircleDotIcon, label: "current" },
-  pending: { icon: CircleIcon, label: "pending" }
-} as const
 const NO_SUBAGENTS: readonly Subagent[] = []
 /** The task addresses whose conversation opened since the page loaded, each
  * `session:selection`: an address opens once, so a refresh, a remount or a
@@ -181,7 +161,7 @@ function TaskScroll({ scroller, children }: { scroller?: RefObject<HTMLDivElemen
   )
 }
 
-/** The sticky head of a task's or workflow's details: the way back to the
+/** The sticky head of a task's details: the way back to the
  * list, then its name, state and menu. */
 function DetailHeader({ back, icon: Icon, title, pill, menu }: { back: () => void; icon?: LucideIcon; title?: string; pill?: ReactNode; menu?: ReactNode }) {
   return (
@@ -205,123 +185,6 @@ function DetailHeader({ back, icon: Icon, title, pill, menu }: { back: () => voi
       {pill}
       {menu}
     </header>
-  )
-}
-
-export function WorkflowDetails({
-  workflow,
-  select
-}: {
-  workflow: Workflow
-  select: (task: string) => void
-}) {
-  const budget = agentBudget(workflow)
-  const [logs, setLogs] = useState(PAGE_ENTRIES)
-  return (
-    <section className="flex min-w-0 flex-col gap-3" aria-label="Workflow details">
-      <p className="text-xs text-muted-foreground">
-        {facts(workflow.workflow_name, `${budget.used}/${budget.limit} agents`)}
-      </p>
-      {workflow.pause_message && <Notice tone="warning">{workflow.pause_message}</Notice>}
-      {workflow.error && <Notice tone="danger">{workflow.error}</Notice>}
-      <ol className="flex flex-col gap-1.5 text-sm" aria-label="Workflow phases">
-        {workflow.phases.map((phase, index) => {
-          const step = phase === workflow.phase ? "current" : workflow.phase_history.some((entry) => entry.title === phase) ? "visited" : "pending"
-          const { icon: Icon, label } = PHASES[step]
-          return (
-            <li
-              key={`${phase}:${index}`}
-              aria-current={step === "current" ? "step" : undefined}
-              className={cn("flex items-center gap-2", step === "current" ? "font-medium" : "text-muted-foreground")}
-            >
-              <Icon aria-hidden className={cn("size-4 shrink-0", step === "current" && "text-primary")} />
-              <span className="min-w-0 break-words">{phase}</span>
-              <span className="sr-only"> ({label})</span>
-            </li>
-          )
-        })}
-      </ol>
-      {workflow.phase_history.length > 0 && (
-        <Fold title={PHASE_HISTORY}>
-          <ol className="flex flex-col gap-2 border-l pl-3 text-xs" aria-label={PHASE_HISTORY}>
-            {workflow.phase_history.slice(-PAGE_ENTRIES).map((phase, index) => (
-              <li key={`${phase.started_at}:${index}`}>
-                {phase.title} ·{" "}
-                <time dateTime={new Date(phase.started_at * 1000).toISOString()}>
-                  {new Date(phase.started_at * 1000).toLocaleTimeString()}
-                </time>
-              </li>
-            ))}
-          </ol>
-        </Fold>
-      )}
-      <Fold title={WORKFLOW_USAGE}>
-        <div className="flex flex-col gap-1">
-          <label htmlFor={`budget-${workflow.run_id}`} className="text-xs">
-            {budget.used} / {budget.limit} agents · {budget.remaining} remaining
-          </label>
-          <progress
-            id={`budget-${workflow.run_id}`}
-            className="h-2 w-full accent-primary"
-            max={100}
-            value={budget.percent}
-          />
-          <p className="text-xs text-muted-foreground">
-            {workflow.usage.tokens_used.toLocaleString()} tokens used
-          </p>
-        </div>
-      </Fold>
-      {workflow.roster.length > 0 && (
-        <Fold title={`${WORKFLOW_AGENTS} (${workflow.roster.length})`}>
-          <ul aria-label="Workflow agents" className="flex flex-col gap-1">
-            {workflow.roster.slice(0, PAGE_ENTRIES).map((entry, index) => {
-              const row = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}
-              const id = typeof row.task_id === "string" ? row.task_id : null
-              const label =
-                typeof row.label === "string"
-                  ? row.label
-                  : typeof row.name === "string"
-                    ? row.name
-                    : (id ?? `Agent ${index + 1}`)
-              return (
-                <li key={index} className="flex min-w-0 items-center gap-2 text-xs">
-                  {id ? (
-                    <Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start pointer-coarse:min-h-11" onClick={() => select(id)}>
-                      <BotIcon />
-                      <span className="truncate">{label}</span>
-                    </Button>
-                  ) : (
-                    <span className="flex min-h-8 min-w-0 flex-1 items-center gap-2 px-3">
-                      <BotIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{label}</span>
-                    </span>
-                  )}
-                  {typeof row.state === "string" && <StatePill state={row.state} />}
-                </li>
-              )
-            })}
-          </ul>
-          {workflow.roster.length > PAGE_ENTRIES && (
-            <p className="text-xs text-muted-foreground">More agents appear in the task list.</p>
-          )}
-        </Fold>
-      )}
-      {workflow.logs.length > 0 && (
-        <Fold title={`${WORKFLOW_LOGS} (${workflow.logs.length})`}>
-          <section className="flex flex-col gap-2 text-xs" aria-label="Workflow logs">
-            {workflow.logs.slice(0, logs).map((log, index) => (
-              <p key={index} className="break-words">
-                {log.message}
-              </p>
-            ))}
-            {workflow.logs.length > logs && <ShowMore label="Show more logs" onClick={() => setLogs(logs + PAGE_ENTRIES)} />}
-          </section>
-        </Fold>
-      )}
-      {workflow.result_preview && (
-        <BoundedText className={TEXT_STYLE} text={workflow.result_preview} />
-      )}
-    </section>
   )
 }
 
@@ -374,26 +237,6 @@ function TaskRow({ task, agent, depth, missingParent, current, onOpen }: { task:
         }
       />
     </li>
-  )
-}
-
-function WorkflowRow({ workflow, onOpen }: { workflow: Workflow; onOpen: () => void }) {
-  return (
-    <ListCard
-      icon={WorkflowIcon}
-      className={CARD_STYLE}
-      title={
-        <button type="button" className={OPENER_STYLE} onClick={onOpen} {...{ [ROW]: workflowSelection(workflow) }}>
-          {workflow.display_name}
-        </button>
-      }
-      pills={<StatePill state={workflow.status} />}
-      meta={
-        <span className="w-full truncate">
-          {facts(workflow.phase ?? "Not started", `${workflow.usage.agents_admitted}/${workflow.agent_budget} agents`)}
-        </span>
-      }
-    />
   )
 }
 
@@ -506,7 +349,6 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const roots = useMemo(() => lineage(tasks), [tasks])
   const selection = search.task
   const selected = selection === undefined ? undefined : selectedTask(tasks, selection)
-  const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
   const openRun = useApp((state) => {
     const key = openChildOf(state, sessionId)
     const shell = openShellOf(state, sessionId)
@@ -518,19 +360,11 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const link = useRouterState({ select: (state) => (state.location.state.openTask === true ? state.location.state.__TSR_key : undefined) })
   const open = useOpenTask(sessionId, tasks)
   const select = (task?: string) => setPanel(TASKS_PANEL, { task })
-  const openRow = (task: Task, row: string) => {
+  const choose = (task: Task) => {
+    const row = task.invocation_id
+    spot.current = { top: scroller.current?.scrollTop ?? 0, row }
     openedAddresses.add(`${sessionId}:${row}`)
     open(task, row)
-  }
-  const choose = (row: string, task?: Task) => {
-    spot.current = { top: scroller.current?.scrollTop ?? 0, row }
-    if (task) openRow(task, row)
-    else select(row)
-  }
-  const pick = (id: string) => {
-    const task = selectedTask(tasks, id)
-    if (task) openRow(task, task.invocation_id)
-    else select(id)
   }
   const services = useMemo<ChatServices>(() => ({ stopChild: (id, kind) => stopChild(sessionId, id, kind) }), [sessionId, stopChild])
   useEffect(() => {
@@ -583,7 +417,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
       depth={depth}
       missingParent={node.missingParent}
       current={node.task.invocation_id === openRun}
-      onOpen={() => choose(node.task.invocation_id, node.task)}
+      onOpen={() => choose(node.task)}
     />
   )
   let view: ReactNode
@@ -604,10 +438,10 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
       </ServicesContext>
     ) : (
       <>
-        <DetailHeader back={back} icon={workflow && WorkflowIcon} title={workflow?.display_name} pill={workflow && <StatePill state={workflow.status} />} />
+        <DetailHeader back={back} />
         <TaskScroll>
           {notices}
-          {workflow ? <WorkflowDetails key={workflow.run_id} workflow={workflow} select={pick} /> : data && <p className="text-sm text-muted-foreground">{TASK_MISSING}</p>}
+          {data && <p className="text-sm text-muted-foreground">{TASK_MISSING}</p>}
         </TaskScroll>
       </>
     )
@@ -616,7 +450,6 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
     const settled = runningOnly ? [] : roots.filter((node) => !branchRuns(node)).sort((a, b) => b.task.updated_at - a.task.updated_at)
     const settledRows = flattened(settled)
     const folds = settled.length > RECENT_SHOWN
-    const workflows = data?.workflows.filter((run) => !runningOnly || !SETTLED_RUNS.has(run.status)) ?? []
     const more = settledRows.length > shown && <ShowMore label={`Show more tasks · ${settledRows.length - shown} remaining`} onClick={() => setShown(shown + PAGE_ENTRIES)} />
     view = (
       <>
@@ -648,17 +481,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
         </div>
         <TaskScroll scroller={scroller}>
           {notices}
-          {workflows.length > 0 && (
-            <section className="flex min-w-0 flex-col gap-2" aria-label={WORKFLOWS}>
-              <h3 className={GROUP_TITLE}>{WORKFLOWS}</h3>
-              <ul className="flex min-w-0 flex-col gap-2">
-                {workflows.map((run) => (
-                  <WorkflowRow key={run.run_id} workflow={run} onOpen={() => choose(workflowSelection(run))} />
-                ))}
-              </ul>
-            </section>
-          )}
-          {data && workflows.length === 0 && running.length === 0 && settled.length === 0 && (
+          {data && running.length === 0 && settled.length === 0 && (
             <EmptyState compact>{runningOnly ? NOTHING_RUNNING : NO_TASKS}</EmptyState>
           )}
           <ol className="flex min-w-0 flex-col gap-2 empty:hidden" aria-label="Task lineage">

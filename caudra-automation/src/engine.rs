@@ -32,7 +32,7 @@ use crate::host::{
     ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, DeliveryMode, Failure,
     FailureKind, GitCompare, GoalRequest, HostError, HttpMethod, HttpPayload, HttpRequest,
     HttpTarget, Interruption, MAX_EXPIRES, MAX_HTTP_TIMEOUT, MessageRequest, PublishReceipt,
-    SendReceipt, SendRequest, WorkflowRequest,
+    SendReceipt, SendRequest,
 };
 use crate::limits::LimitRefusal;
 use crate::matcher::{publish_allowed, send_allowed};
@@ -77,14 +77,13 @@ const FN_REPLY: &str = "reply";
 const FN_SEND: &str = "send";
 const FN_PUBLISH: &str = "publish";
 const FN_BROADCAST: &str = "broadcast";
-const FN_START_WORKFLOW: &str = "start_workflow";
 const FN_PAUSE: &str = "pause_automations";
 const FN_DONE: &str = "done";
 const FN_NOW: &str = "now";
 const FN_GIT_COMPARE: &str = "git_compare";
 const FN_LOG: &str = "log";
 /// Every host function a script can call.
-pub const HOST_FUNCTIONS: [&str; 16] = [
+pub const HOST_FUNCTIONS: [&str; 15] = [
     FN_MESSAGE,
     FN_SET_GOAL,
     FN_SKIP,
@@ -95,7 +94,6 @@ pub const HOST_FUNCTIONS: [&str; 16] = [
     FN_SEND,
     FN_PUBLISH,
     FN_BROADCAST,
-    FN_START_WORKFLOW,
     FN_PAUSE,
     FN_DONE,
     FN_NOW,
@@ -118,7 +116,6 @@ const OPT_EXPIRES: &str = "expires";
 const OPT_CONTINUATION_LIMIT: &str = "continuation_limit";
 const OPT_REPLACE: &str = "replace";
 const OPT_REPLY_TO: &str = "reply_to";
-const OPT_AGENT_BUDGET: &str = "agent_budget";
 const OPT_METHOD: &str = "method";
 const OPT_URL: &str = "url";
 const OPT_URL_ENV: &str = "url_env";
@@ -132,7 +129,6 @@ const OPT_TIMEOUT: &str = "timeout";
 const MESSAGE_OPTIONS: [&str; 3] = [OPT_ATTACH, OPT_DELIVERY, OPT_EXPIRES];
 const GOAL_OPTIONS: [&str; 3] = [OPT_CONTINUATION_LIMIT, OPT_REPLACE, OPT_EXPIRES];
 const SEND_OPTIONS: [&str; 1] = [OPT_REPLY_TO];
-const WORKFLOW_OPTIONS: [&str; 1] = [OPT_AGENT_BUDGET];
 const HTTP_OPTIONS: [&str; 10] = [
     OPT_METHOD,
     OPT_URL,
@@ -260,7 +256,7 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopKind {
-    /// An origin, secret, target, topic or workflow the header does not declare.
+    /// An origin, secret, target or topic the header does not declare.
     Capability,
     /// Untrusted text given to `message()` or `set_goal()`.
     Untrusted,
@@ -652,7 +648,6 @@ const fn event_type(kind: TriggerKind) -> &'static str {
         TriggerKind::GoalFinished => "GoalFinishedEvent",
         TriggerKind::MessageReceived => "MessageReceivedEvent",
         TriggerKind::WorkFinished => "WorkFinishedEvent",
-        TriggerKind::WorkflowFinished => "WorkflowFinishedEvent",
         TriggerKind::CommissionFinished => "CommissionFinishedEvent",
         TriggerKind::Schedule => "ScheduleEvent",
     }
@@ -1035,9 +1030,6 @@ fn reply_json(kind: ActionKind, reply: ActionReply) -> Result<Value, FiringEnd> 
         (ActionKind::Publish | ActionKind::Broadcast, ActionReply::Published(receipt)) => {
             published_reply(receipt)
         }
-        (ActionKind::StartWorkflow, ActionReply::WorkflowStarted(started)) => {
-            json!({ "run_id": started.run_id, "name": started.name })
-        }
         _ => return Err(unexpected()),
     })
 }
@@ -1302,17 +1294,6 @@ impl Shared {
             FN_BROADCAST => ActionRequest::Broadcast {
                 text: self.text(first, FN_BROADCAST)?.text,
             },
-            FN_START_WORKFLOW => {
-                let mut options = Options::read(FN_START_WORKFLOW, third, &WORKFLOW_OPTIONS)?;
-                ActionRequest::StartWorkflow(WorkflowRequest {
-                    name: self.text(first, FN_START_WORKFLOW)?.text,
-                    args: self.plain_json(second)?,
-                    agent_budget: options
-                        .take(OPT_AGENT_BUDGET)
-                        .map(|value| positive(&value, OPT_AGENT_BUDGET))
-                        .transpose()?,
-                })
-            }
             FN_PAUSE => ActionRequest::Pause {
                 reason: self.text(first, FN_PAUSE)?.text,
             },
@@ -1567,14 +1548,6 @@ impl Shared {
                 .then(|| format!("{FN_PUBLISH}() may use only messaging.publish, not {topic}")),
             ActionRequest::Broadcast { .. } => (!publish_allowed(messaging, None))
                 .then(|| format!("{FN_BROADCAST}() needs \"broadcast\" in messaging.publish")),
-            ActionRequest::StartWorkflow(run) => {
-                (!self.meta.workflows.contains(&run.name)).then(|| {
-                    format!(
-                        "{FN_START_WORKFLOW}() may start only meta.workflows, not {}",
-                        run.name
-                    )
-                })
-            }
             ActionRequest::Message(_)
             | ActionRequest::SetGoal(_)
             | ActionRequest::Notify { .. }

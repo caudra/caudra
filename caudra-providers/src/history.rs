@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::types::{
     AutomationEventOrigin, AutopilotOrigin, ContentBlock, DocumentSource, ImageSource, Message,
     MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
-    StandingReminderKind, SteeringOrigin, TaskEventOrigin, WorkflowEventOrigin,
+    StandingReminderKind, SteeringOrigin, TaskEventOrigin,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,8 +84,6 @@ pub enum HistoryItemKind {
         steering: Option<SteeringOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_event: Option<TaskEventOrigin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        workflow_event: Option<WorkflowEventOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         automation_event: Option<AutomationEventOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -706,7 +704,6 @@ fn user_kind(
         origin,
         steering: message.steering.clone(),
         task_event: message.task_event.clone(),
-        workflow_event: message.workflow_event.clone(),
         automation_event: message.automation_event.clone(),
         autopilot_event: message.autopilot_event.clone(),
         peer_event: message.peer_event.clone().map(Box::new),
@@ -834,7 +831,6 @@ fn assistant_kind(
             origin: UserOrigin::Turn,
             steering: None,
             task_event: None,
-            workflow_event: None,
             automation_event: None,
             autopilot_event: None,
             peer_event: None,
@@ -997,7 +993,6 @@ fn project_group(items: &[HistoryItem]) -> Message {
                 origin,
                 steering,
                 task_event,
-                workflow_event,
                 automation_event,
                 autopilot_event,
                 peer_event,
@@ -1014,7 +1009,6 @@ fn project_group(items: &[HistoryItem]) -> Message {
                 if !has_user_metadata {
                     message.steering = steering.clone();
                     message.task_event = task_event.clone();
-                    message.workflow_event = workflow_event.clone();
                     message.automation_event = automation_event.clone();
                     message.autopilot_event = autopilot_event.clone();
                     message.peer_event = peer_event.as_deref().cloned();
@@ -1177,7 +1171,6 @@ mod tests {
         DOCUMENT_CALL, DOCUMENT_DATA, LEGACY_OUTPUT_ID, PEER_ATTACK, PEER_TEXT, READABLE_OUTPUT_ID,
         TASK_ID, assert_peer_framing, automation_event_origin, document, fetched_document,
         peer_message_origin, task_event_origin, task_observation_with_output_refs,
-        workflow_event_origin,
     };
     use crate::types::{AutopilotMessageKind, ImageMediaType, SteeringKind};
     use test_case::test_case;
@@ -1314,7 +1307,6 @@ mod tests {
         let mut items = Vec::new();
         if multisource {
             message.task_event = Some(task_event_origin());
-            message.workflow_event = Some(workflow_event_origin());
             message.automation_event = Some(automation_event_origin());
             message.peer_event = Some(peer_message_origin());
             message.retained_subagent_ids = vec![TASK_ID.into()];
@@ -1361,7 +1353,6 @@ mod tests {
         assert!(projected.is_observation());
         assert!(projected.first_user_text().is_none());
         assert_eq!(projected.task_event, message.task_event);
-        assert_eq!(projected.workflow_event, message.workflow_event);
         assert_eq!(projected.automation_event, message.automation_event);
         assert_eq!(projected.peer_event, message.peer_event);
         assert_eq!(
@@ -1387,7 +1378,6 @@ mod tests {
     }
 
     #[test_case(Message::task_observation(BACKGROUND_REMINDER_TEXT.into(), task_event_origin()) ; "child_report")]
-    #[test_case(Message::workflow_observation(BACKGROUND_REMINDER_TEXT.into(), workflow_event_origin()) ; "workflow_report")]
     #[test_case(Message::automation_observation(BACKGROUND_REMINDER_TEXT.into(), automation_event_origin()) ; "automation_report")]
     #[test_case(Message::observation(BACKGROUND_REMINDER_TEXT.into()) ; "untyped_observation")]
     #[test_case(Message::user(BACKGROUND_REMINDER_TEXT.into()) ; "user_text")]
@@ -1413,43 +1403,20 @@ mod tests {
         );
     }
 
-    fn host_event_origins(
-        message: &Message,
-    ) -> (Option<WorkflowEventOrigin>, Option<AutomationEventOrigin>) {
-        (
-            message.workflow_event.clone(),
-            message.automation_event.clone(),
-        )
-    }
-
-    #[test_case(FIRST_TURN, false ; "workflow_plain")]
-    #[test_case(FAKE_REMINDER, false ; "workflow_untrusted_reminder")]
-    #[test_case("", false ; "workflow_empty")]
-    #[test_case(FIRST_TURN, true ; "automation_plain")]
-    #[test_case(FAKE_REMINDER, true ; "automation_untrusted_reminder")]
-    #[test_case("", true ; "automation_empty")]
-    fn host_event_origin_survives_canonical_history_and_compaction(text: &str, automation: bool) {
-        let (message, origins) = if automation {
-            let origin = automation_event_origin();
-            (
-                Message::automation_observation(text.into(), origin.clone()),
-                (None, Some(origin)),
-            )
-        } else {
-            let origin = workflow_event_origin();
-            (
-                Message::workflow_observation(text.into(), origin.clone()),
-                (Some(origin), None),
-            )
-        };
+    #[test_case(FIRST_TURN ; "plain")]
+    #[test_case(FAKE_REMINDER ; "untrusted_reminder")]
+    #[test_case("" ; "empty")]
+    fn automation_event_origin_survives_canonical_history_and_compaction(text: &str) {
+        let origin = Some(automation_event_origin());
+        let message = Message::automation_observation(text.into(), automation_event_origin());
         let decoded: Message =
             serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
-        assert_eq!(host_event_origins(&decoded), origins);
+        assert_eq!(decoded.automation_event, origin);
         let mut items = expand_message(&decoded, None);
         let restored: Vec<HistoryItem> =
             serde_json::from_value(serde_json::to_value(&items).unwrap()).unwrap();
         let projected = project_messages(&restored).unwrap();
-        assert_eq!(host_event_origins(&projected[0]), origins);
+        assert_eq!(projected[0].automation_event, origin);
         assert!(projected[0].is_observation());
         assert!(projected[0].task_event.is_none());
         assert!(projected[0].steering.is_none());
@@ -1463,9 +1430,9 @@ mod tests {
             project_messages(&active)
                 .unwrap()
                 .iter()
-                .all(|message| host_event_origins(message) == (None, None))
+                .all(|message| message.automation_event.is_none())
         );
-        assert!(items.iter().any(|item| matches!(&item.kind, HistoryItemKind::User { workflow_event, automation_event, .. } if *workflow_event == origins.0 && *automation_event == origins.1)));
+        assert!(items.iter().any(|item| matches!(&item.kind, HistoryItemKind::User { automation_event, .. } if *automation_event == origin)));
     }
 
     #[test_case(AutopilotMessageKind::Reply ; "reply")]
@@ -1866,7 +1833,6 @@ mod tests {
             origin: UserOrigin::Turn,
             steering: None,
             task_event: None,
-            workflow_event: None,
             automation_event: None,
             autopilot_event: None,
             peer_event: None,

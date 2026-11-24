@@ -1,9 +1,9 @@
 //! `task`: run an autonomous subagent and hand its result back to the caller.
 //!
 //! The run itself, the `output_schema` contract, and the process-wide cap on
-//! concurrent subagents live in [`crate::agent::task_runner`], shared with
-//! the workflow engine. This tool owns the model-facing contract: the input
-//! schema and how an outcome reads back as a tool result.
+//! concurrent subagents live in [`crate::agent::task_runner`]. This tool owns
+//! the model-facing contract: the input schema and how an outcome reads back
+//! as a tool result.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -40,7 +40,7 @@ Available system prompt profiles:
 {task_system_prompt_profiles}
 
 Notes:
-1. Use direct tools for small lookups; delegate meaningful bounded work. Use workflows for staged repeatable orchestration.
+1. Use direct tools for small lookups; delegate meaningful bounded work.
 2. The agent's result is not visible to the user. Summarize it in your response.
 3. A fresh call gives the subagent no context beyond your prompt. Include the objective, relevant context, allowed scope/files, constraints, verification expectations, and what to report back. It does not automatically receive later user instructions; send changes to a running task with task_control guide. Write self-contained prose: compress by omitting, never by running words together.
 4. Every admitted task has a task_id. Pass it back after settlement to continue that subagent with its previous messages and tool outputs, sending only the new work. Omit mode, profile, model, and thinking when continuing; they stay locked to the original run. Omit prompt too to resume an interrupted subagent that needs no new instruction.
@@ -306,7 +306,6 @@ impl ToolInvocation for TaskCall {
                     .tool_use_id
                     .clone()
                     .unwrap_or_else(subagent::generated_session_id),
-                provenance: None,
             };
             if let Some(tasks) = &ctx.background {
                 match tasks.execute(ctx, request, background).await {
@@ -761,7 +760,6 @@ mod tests {
             "description": TaskTool.description(&DescriptionContext {
                 filter: &crate::tools::ToolFilter::All,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             }),
             "input_schema": TaskTool.schema(),

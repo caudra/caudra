@@ -4280,7 +4280,6 @@ fn project_asset_kind(kind: contract::ProjectAssetKind) -> ProjectAssetKind {
         contract::ProjectAssetKind::Instructions => ProjectAssetKind::Instructions,
         contract::ProjectAssetKind::Skill => ProjectAssetKind::Skill,
         contract::ProjectAssetKind::Command => ProjectAssetKind::Command,
-        contract::ProjectAssetKind::Workflow => ProjectAssetKind::Workflow,
         contract::ProjectAssetKind::Permissions => ProjectAssetKind::Permissions,
     }
 }
@@ -4288,9 +4287,6 @@ fn project_asset_kind(kind: contract::ProjectAssetKind) -> ProjectAssetKind {
 fn project_asset_trust(trust: contract::ProjectAssetTrust) -> ProjectAssetTrust {
     match trust {
         contract::ProjectAssetTrust::Declarative => ProjectAssetTrust::Declarative,
-        contract::ProjectAssetTrust::ClientApprovalRequired => {
-            ProjectAssetTrust::ClientApprovalRequired
-        }
         contract::ProjectAssetTrust::MixedReviewRequired => ProjectAssetTrust::MixedReviewRequired,
     }
 }
@@ -6964,7 +6960,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
             permissions: None,
         };
         for spec in crate::canonical_remote_specs() {
@@ -7315,7 +7310,7 @@ mod tests {
                     "subscriptionTtlMs":1},"recursive":true,"exactRenamePairing":false
             },
             "projectAssets":{
-                "version":"v1","manifestVersion":"project-assets.v1",
+                "version":"v1","manifestVersion":"project-assets.v2",
                 "methods":{"discover":true,"read":true},
                 "limits":{"maxAssets":1,"maxReadBytes":1,"maxPathBytes":1,
                     "maxDiscoveryEntries":1,"maxDiscoveryRetainedBytes":1,"maxDiscoveryHashBytes":1}
@@ -7912,7 +7907,6 @@ mod tests {
     #[test_case(contract::ProjectAssetKind::Instructions, ProjectAssetKind::Instructions ; "instructions")]
     #[test_case(contract::ProjectAssetKind::Skill, ProjectAssetKind::Skill ; "skill")]
     #[test_case(contract::ProjectAssetKind::Command, ProjectAssetKind::Command ; "command")]
-    #[test_case(contract::ProjectAssetKind::Workflow, ProjectAssetKind::Workflow ; "workflow")]
     #[test_case(contract::ProjectAssetKind::Permissions, ProjectAssetKind::Permissions ; "permissions")]
     fn project_asset_kinds_are_mapped(
         contract_kind: contract::ProjectAssetKind,
@@ -7922,7 +7916,6 @@ mod tests {
     }
 
     #[test_case(contract::ProjectAssetTrust::Declarative, ProjectAssetTrust::Declarative ; "declarative")]
-    #[test_case(contract::ProjectAssetTrust::ClientApprovalRequired, ProjectAssetTrust::ClientApprovalRequired ; "approval")]
     #[test_case(contract::ProjectAssetTrust::MixedReviewRequired, ProjectAssetTrust::MixedReviewRequired ; "mixed_review")]
     fn project_asset_trust_is_mapped(
         contract_trust: contract::ProjectAssetTrust,

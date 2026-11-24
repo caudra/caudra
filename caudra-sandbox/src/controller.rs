@@ -12,7 +12,6 @@ use caudra_storage::{
     remote_operation_journal::RemoteOperationJournal,
     sandbox_auth::load_sandbox_api_key,
     sessions::{SessionDatabase, SessionLease, session_holder},
-    workflow::WorkflowRunStatus,
     workspace_binding::StoredWorkspaceBinding,
 };
 use caudra_workspace::WorkspacePath;
@@ -131,7 +130,7 @@ impl Controller {
 
     /// Session leases the caller keeps through every control, so a session never
     /// becomes free mid-control. Quiescence verifies each is still held by this
-    /// process instead of acquiring it; workflow runs are checked as for any session.
+    /// process instead of acquiring it.
     pub fn holding(mut self, leases: Vec<Arc<SessionLease>>) -> Self {
         self.held = leases;
         self
@@ -959,23 +958,12 @@ impl Controller {
             .list_for_workspace_identity(binding)
             .map_err(|_| Error::Store)?
         {
-            let _writer = match self.held.iter().find(|lease| lease.id() == session.id) {
-                Some(lease) => {
-                    self.require_held(lease)?;
-                    None
-                }
-                None => Some(
+            match self.held.iter().find(|lease| lease.id() == session.id) {
+                Some(lease) => self.require_held(lease)?,
+                None => {
                     SessionLease::acquire(self.store.state(), session.id)
-                        .map_err(|_| Error::Busy)?,
-                ),
-            };
-            if database
-                .load_workflow_runs(session.id)
-                .map_err(|_| Error::Store)?
-                .iter()
-                .any(|run| run.status == WorkflowRunStatus::Active || run.outbox_pending)
-            {
-                return Err(Error::Busy);
+                        .map_err(|_| Error::Busy)?;
+                }
             }
         }
         Ok(())

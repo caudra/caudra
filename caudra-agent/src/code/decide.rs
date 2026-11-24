@@ -1,14 +1,8 @@
-//! The `decisions` module: `decisions.decide()` and `decisions.rerank()` in a snippet, the
-//! decision dialect workflows use, sent through the session's decision engine under the `code`
-//! feature, so a snippet can judge and sort what it gathered before any of it reaches the context.
+//! The `decisions` module: `decisions.decide()` and `decisions.rerank()` in a snippet, sent
+//! through the session's decision engine under the `code` feature, so a snippet can judge and
+//! sort what it gathered before any of it reaches the context.
 
 use caudra_decision::DecisionError;
-use caudra_workflow::DecisionRequest;
-use caudra_workflow::decision::{
-    MAX_RERANK_BATCH, PROBABILITY, RERANK_CANDIDATES_TYPE, RERANK_QUERY_TYPE,
-    RERANK_THRESHOLD_RANGE, RERANK_TOP_K_TYPE, RerankRequest, ScriptQuestions, decide_label,
-    ranked, rerank_batches, rerank_label, rerank_scores,
-};
 use serde_json::{Map, Value, json};
 
 use super::args::bind;
@@ -21,9 +15,12 @@ use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation};
 use super::types::{Fallback, Param, Type};
 use crate::CancelToken;
-use crate::decisions::{
-    DecisionContext, DecisionFeature, Decisions, join_answered, rerank_budget_units,
+use crate::decisions::dialect::{
+    MAX_RERANK_BATCH, PROBABILITY, RERANK_CANDIDATES_TYPE, RERANK_QUERY_TYPE,
+    RERANK_THRESHOLD_RANGE, RERANK_TOP_K_TYPE, RerankRequest, ScriptQuestions, ScriptedRequest,
+    decide_label, ranked, rerank_batches, rerank_label, rerank_scores,
 };
+use crate::decisions::{DecisionContext, Decisions, join_answered, rerank_budget_units};
 use crate::mcp::output::{DecisionHelper, McpBlock, McpHelper, McpOutput};
 use crate::tools::{ToolContext, ToolFailure};
 
@@ -155,7 +152,7 @@ const CANCELLED: &str = "the run was cancelled";
 /// A `decide()` call: the questions to read the answers back by, and the internal request.
 pub struct Decide {
     pub questions: ScriptQuestions,
-    pub request: DecisionRequest,
+    pub request: ScriptedRequest,
 }
 
 /// Reads `decisions.decide(input, questions, { model, timeout_ms })`.
@@ -172,7 +169,7 @@ pub fn decide_request(arguments: &Map<String, Value>) -> Result<Decide, ScriptEr
         .map_err(|message| ScriptError::new(ScriptErrorKind::Value, message))?;
     Ok(Decide {
         questions,
-        request: DecisionRequest {
+        request: ScriptedRequest {
             state: input.clone(),
             questions: internal,
             model: model(arguments)?,
@@ -371,11 +368,11 @@ impl Pending {
 pub async fn ask(
     decisions: &Decisions,
     context: &DecisionContext,
-    request: &DecisionRequest,
+    request: &ScriptedRequest,
     cancel: &CancelToken,
 ) -> Result<Value, ScriptError> {
     let outcome = cancel
-        .race(decisions.scripted(DecisionFeature::Code, request, context))
+        .race(decisions.scripted(request, context))
         .await
         .map_err(|_| runtime_error(CANCELLED))?;
     let response = outcome.result.map_err(failure)?;
@@ -497,7 +494,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             decide.request,
-            DecisionRequest {
+            ScriptedRequest {
                 state: json!({"title": "Crash on save"}),
                 questions: json!({"bug": {"type": "noul", "instructions": "A bug?"}}),
                 model: None,

@@ -10,9 +10,7 @@ use crate::components::keybindings;
 use crate::components::keybindings::KeybindContext;
 use crate::components::queue_panel;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
-use crate::components::status_bar::{
-    self, DecisionsChip, StatusBarContext, UsageStats, workflow_chip,
-};
+use crate::components::status_bar::{self, DecisionsChip, StatusBarContext, UsageStats};
 use crate::components::tools_modal::ToolsModalContext;
 use crate::components::usage_modal::UsageModalContext;
 use crate::components::{Overlay, Status, hover_style};
@@ -676,13 +674,8 @@ impl App {
         render_if_open!(self.memory_inspector);
         render_if_open!(self.task_picker);
         render_if_open!(self.shell_modal);
-        render_if_open!(self.workflow_inspector);
-        render_if_open!(self.workflow_catalog_picker);
         if self.automation_inspector.is_open() {
-            overlay_rect = pointer::overlay(|| {
-                self.automation_inspector
-                    .view(frame, full, self.workflow.runs())
-            });
+            overlay_rect = pointer::overlay(|| self.automation_inspector.view(frame, full));
             topic = self.automation_inspector.docs_topic();
         }
         render_if_open!(self.session_picker);
@@ -978,7 +971,6 @@ impl App {
             } else {
                 chat.fast
             },
-            workflows: workflow_chip(self.workflow.runs()),
             permission_mode: self.permissions.mode(),
             decisions: decisions.as_ref().and_then(|decisions| {
                 decisions.endpoint().map(|endpoint| DecisionsChip {

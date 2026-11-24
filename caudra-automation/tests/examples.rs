@@ -15,16 +15,15 @@ use caudra_automation::engine::{
 };
 use caudra_automation::event::{
     Admission, ArmedReason, Audience, AutopilotView, CommissionFinishedDetail, CommissionOutcome,
-    Delivery, ErrorKind as ProviderError, Event,
-    EventDetail, GoalFinishedDetail, GoalVerdict, GoalView, HeldWork, IdleDetail, InputKind,
-    MessageDetail, PauseReason, SenderKind, SessionStatus, SessionView, StartedBy, TurnOutcome,
-    WorkFinishedDetail, WorkOutcome, WorkReport, WorkState, WorkView, WorkflowFinishedDetail,
-    WorkflowStatus,
+    Delivery, ErrorKind as ProviderError, Event, EventDetail, GoalFinishedDetail, GoalVerdict,
+    GoalView, HeldWork, IdleDetail, InputKind, MessageDetail, PauseReason, SenderKind,
+    SessionStatus, SessionView, StartedBy, TurnOutcome, WorkFinishedDetail, WorkOutcome,
+    WorkReport, WorkState, WorkView,
 };
 use caudra_automation::host::{
     ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, FailureKind,
     GitCompare, GitOperation, GoalSet, HostError, HostResult, HttpResponse, Interruption,
-    PublishReceipt, SendReceipt, SendStatus, WorkflowStarted,
+    PublishReceipt, SendReceipt, SendStatus,
 };
 use caudra_automation::limits::{LimitReason, LimitRefusal};
 use caudra_automation::matcher::{TopicMatcher, first_match};
@@ -53,9 +52,7 @@ const GOAL_CHAIN: &str = "goal-chain";
 const GOAL_WEBHOOK: &str = "goal-webhook";
 const JOIN_SWARM: &str = "join-swarm";
 const KEEP_GOING: &str = "keep-going";
-const NIGHTLY_REVIEW: &str = "nightly-review";
 const PAGE_ME: &str = "page-me";
-const RESEARCH_DESK: &str = "research-desk";
 const RETRY_OVERLOAD: &str = "retry-overload";
 const SPEND_GUARD: &str = "spend-guard";
 const STANDUP: &str = "standup";
@@ -64,7 +61,7 @@ const STATUS_DESK: &str = "status-desk";
 const TASK_TRACKER: &str = "task-tracker";
 const TIMEBOX: &str = "timebox";
 const WORK_NUDGE: &str = "work-nudge";
-const EXAMPLES: [&str; 19] = [
+const EXAMPLES: [&str; 17] = [
     CI_TRIAGE,
     CI_WATCH,
     COMMISSION_WATCH,
@@ -73,9 +70,7 @@ const EXAMPLES: [&str; 19] = [
     GOAL_WEBHOOK,
     JOIN_SWARM,
     KEEP_GOING,
-    NIGHTLY_REVIEW,
     PAGE_ME,
-    RESEARCH_DESK,
     RETRY_OVERLOAD,
     SPEND_GUARD,
     STANDUP,
@@ -117,9 +112,6 @@ const BAD_GATEWAY_STATUS: u16 = 502;
 const HTTP_TIMEOUT: &str = "30s";
 const MESSAGE_ID: &str = "message-1";
 const RECEIPT_ID: &str = "message-9";
-const RUN_ID: &str = "run-1";
-const SECOND_RUN_ID: &str = "run-2";
-const OTHER_RUN_ID: &str = "run-3";
 
 const GOAL_A: &str = "The login tests pass";
 const GOAL_B: &str = "The signup tests pass";
@@ -168,12 +160,6 @@ const IDLE_ANNOUNCEMENT: &str = "@builder is idle";
 const HOLDING: &str = "working on swarm-tasks/fix-login";
 const HOLDING_ANNOUNCEMENT: &str = "@builder is working on swarm-tasks/fix-login";
 
-const REVIEW_CHANGES: &str = "review-changes";
-const REVIEW_SCOPE: &str = "commits from the last 24 hours on main";
-const REVIEW_REPORT: &str = "No regressions in the last 24 hours";
-const REVIEW_URL_ENV: &str = "SLACK_REVIEW_URL";
-const NIGHTLY_POST: &str = "Nightly review completed\n\nNo regressions in the last 24 hours";
-
 const SHELL_TOOL: &str = "shell";
 const APPROVE_SHELL: &str = "approve shell";
 const REVIEW_PLAN: &str = "review a plan";
@@ -182,22 +168,10 @@ const ANSWER_QUESTION: &str = "answer a question";
 const TAKE_OVER: &str = "take over from autopilot";
 const WAITING_S: u64 = 600;
 
-const DEEP_RESEARCH: &str = "deep-research";
 const LEAD: &str = "@lead";
 const PEER_TITLE: &str = "Plan the release";
-const RESEARCH_REQUEST: &str = "research: why do the login tests flake?";
-const RESEARCH_QUERY: &str = " why do the login tests flake?";
 const GREETING: &str = "Good morning";
-const NOT_RESEARCH: &str = "not a research request";
-const ACKNOWLEDGED: &str = "Started deep-research. The report follows when it finishes.";
 const SENDER_LEFT: &str = "@lead closed its session";
-const ACK_FAILED: &str = "Could not acknowledge the request: @lead closed its session";
-const RESEARCH_REPORT: &str = "The tests share one temp directory.";
-const REPORT_SENT: &str =
-    "Report from deep-research (completed)\n\nThe tests share one temp directory.";
-const AGENTS: u32 = 4;
-const TOKENS: u64 = 120_000;
-
 const RESUME_PROMPT: &str =
     "The previous turn stopped on a provider error. Continue where you left off.";
 
@@ -245,11 +219,10 @@ const PAUSED_AGAIN: &str = "Work item fix-login in swarm-tasks paused again and 
 const STILL_WORKING: &str = "Still working after 65 minutes";
 const WRAP_UP_PROMPT: &str = "You have worked on this for an hour. Finish the current step, then summarize progress and what remains.";
 
-const ROOT_CAUSE: &str = "root-cause";
+const TRIAGE_PROMPT: &str = "Investigate the attached CI failure and report its cause.";
 const CI_WATCHER: &str = "@ci-watcher";
 const NIGHTLY_CI: &str = "nightly-ci";
 const STRANGER: &str = "@intern";
-const AGENT_BUDGET: u32 = 24;
 
 const SYNC_MAIN: &str = "sync-main";
 const PSTACK_SYNC: &str = "pstack-sync";
@@ -592,10 +565,6 @@ fn success(request: &ActionRequest) -> ActionReply {
                 queued: Vec::new(),
             })
         }
-        ActionRequest::StartWorkflow(run) => ActionReply::WorkflowStarted(WorkflowStarted {
-            run_id: RUN_ID.to_owned(),
-            name: run.name.clone(),
-        }),
         ActionRequest::Message(_)
         | ActionRequest::Notify { .. }
         | ActionRequest::Pause { .. }
@@ -609,13 +578,6 @@ fn responded(status: u16, json: Value) -> HostResult<ActionReply> {
         status,
         body: json.to_string(),
         json: Some(json),
-    }))
-}
-
-fn run_started(run_id: &str, name: &str) -> HostResult<ActionReply> {
-    Ok(ActionReply::WorkflowStarted(WorkflowStarted {
-        run_id: run_id.to_owned(),
-        name: name.to_owned(),
     }))
 }
 
@@ -802,21 +764,6 @@ fn reported(work: &str, outcome: WorkOutcome, pause_reason: Option<PauseReason>)
     }
 }
 
-fn workflow_finished(run_id: &str, workflow: &str, report: &str) -> Event {
-    event(EventDetail::WorkflowFinished(WorkflowFinishedDetail {
-        run_id: run_id.to_owned(),
-        name: workflow.to_owned(),
-        workflow: workflow.to_owned(),
-        status: WorkflowStatus::Completed,
-        report: Some(Untrusted::text(report)),
-        result: None,
-        error: None,
-        scratch_dir: None,
-        agents: AGENTS,
-        tokens: TOKENS,
-    }))
-}
-
 fn run(id: i64, conclusion: &str) -> Value {
     json!({
         "id": id,
@@ -882,10 +829,6 @@ fn published(topic: &str, text: &str) -> Value {
 
 fn replied(text: &str) -> Value {
     json!({ "kind": "reply", "text": text })
-}
-
-fn started(name: &str, args: Value) -> Value {
-    json!({ "kind": "start_workflow", "name": name, "args": args })
 }
 
 fn runs_request() -> Value {
@@ -1342,41 +1285,6 @@ fn join_swarm_announces_launches_and_resumes(reason: ArmedReason) -> Fired {
     fired
 }
 
-#[test]
-fn nightly_review_posts_the_report_of_the_run_it_started() {
-    let mut review = Automation::load(NIGHTLY_REVIEW);
-    let starting = ScriptedHost::default().answering(
-        ActionKind::StartWorkflow,
-        run_started(SECOND_RUN_ID, REVIEW_CHANGES),
-    );
-    assert_eq!(
-        review.fire(&scheduled(), &starting),
-        (
-            FiringEnd::Completed,
-            vec![started(REVIEW_CHANGES, json!({ "scope": REVIEW_SCOPE }))]
-        )
-    );
-    assert_eq!(review.state, json!({ "run": SECOND_RUN_ID }));
-    assert_eq!(
-        review.fire(
-            &workflow_finished(RUN_ID, REVIEW_CHANGES, REVIEW_REPORT),
-            &ScriptedHost::default()
-        ),
-        (FiringEnd::Completed, Vec::new())
-    );
-    assert_eq!(
-        review.fire(
-            &workflow_finished(SECOND_RUN_ID, REVIEW_CHANGES, REVIEW_REPORT),
-            &ScriptedHost::default()
-        ),
-        (
-            FiringEnd::Completed,
-            vec![posted(REVIEW_URL_ENV, NIGHTLY_POST)]
-        )
-    );
-    assert_eq!(review.state, json!({ "run": SECOND_RUN_ID }));
-}
-
 #[test_case(InputKind::Permission, Some(SHELL_TOOL) => paged(APPROVE_SHELL); "permission")]
 #[test_case(InputKind::Plan, None => paged(REVIEW_PLAN); "plan")]
 #[test_case(InputKind::Auth, None => paged(SIGN_IN); "auth")]
@@ -1387,81 +1295,6 @@ fn page_me_names_what_the_session_waits_for(input: InputKind, tool: Option<&str>
     let fired = page_me.fire(&needs_input(input, tool), &ScriptedHost::default());
     assert_eq!(page_me.state, json!({}));
     fired
-}
-
-#[test]
-fn research_desk_answers_research_requests_with_reports() {
-    let mut desk = Automation::load(RESEARCH_DESK);
-    let request = received(peer_message(Audience::Direct, None, LEAD, RESEARCH_REQUEST));
-    let research = started(DEEP_RESEARCH, json!({ "query": RESEARCH_QUERY }));
-    let pending = json!({ "to": LEAD, "message": MESSAGE_ID });
-    assert_eq!(
-        desk.fire(&request, &ScriptedHost::default()),
-        (
-            FiringEnd::Completed,
-            vec![research.clone(), replied(ACKNOWLEDGED)]
-        )
-    );
-    assert_eq!(desk.state, json!({ "requests": { RUN_ID: pending } }));
-    let scripted = from_script(
-        peer_message(Audience::Direct, None, LEAD, RESEARCH_REQUEST),
-        NIGHTLY_CI,
-    );
-    assert_eq!(
-        desk.fire(&received(scripted), &ScriptedHost::default()),
-        (released(NOT_RESEARCH), Vec::new())
-    );
-    assert_eq!(
-        desk.fire(
-            &received(peer_message(Audience::Direct, None, LEAD, GREETING)),
-            &ScriptedHost::default()
-        ),
-        (released(NOT_RESEARCH), Vec::new())
-    );
-    let unacknowledged = ScriptedHost::default()
-        .answering(
-            ActionKind::StartWorkflow,
-            run_started(SECOND_RUN_ID, DEEP_RESEARCH),
-        )
-        .failing(ActionKind::Reply, FailureKind::Unavailable, SENDER_LEFT);
-    assert_eq!(
-        desk.fire(&request, &unacknowledged),
-        (
-            FiringEnd::Completed,
-            vec![research, replied(ACKNOWLEDGED), logged(ACK_FAILED)]
-        )
-    );
-    assert_eq!(
-        desk.state,
-        json!({ "requests": { RUN_ID: pending, SECOND_RUN_ID: pending } })
-    );
-    assert_eq!(
-        desk.fire(
-            &workflow_finished(RUN_ID, DEEP_RESEARCH, RESEARCH_REPORT),
-            &ScriptedHost::default()
-        ),
-        (
-            FiringEnd::Completed,
-            vec![
-                json!({ "kind": "send", "to": LEAD, "text": REPORT_SENT, "reply_to": MESSAGE_ID })
-            ]
-        )
-    );
-    assert_eq!(
-        desk.state,
-        json!({ "requests": { SECOND_RUN_ID: pending } })
-    );
-    assert_eq!(
-        desk.fire(
-            &workflow_finished(OTHER_RUN_ID, DEEP_RESEARCH, RESEARCH_REPORT),
-            &ScriptedHost::default()
-        ),
-        (FiringEnd::Completed, Vec::new())
-    );
-    assert_eq!(
-        desk.state,
-        json!({ "requests": { SECOND_RUN_ID: pending } })
-    );
 }
 
 #[test_case(TurnOutcome::Error, Some(ProviderError::RateLimit) => vec![messaged(RESUME_PROMPT)]; "rate_limit")]
@@ -1787,29 +1620,26 @@ fn work_nudge_asks_once_per_paused_item_then_notifies() {
 }
 
 #[test]
-fn ci_triage_starts_a_root_cause_run_for_each_failure() {
+fn ci_triage_attaches_failures_from_its_sources() {
     let mut triage = Automation::load(CI_TRIAGE);
     let failure = ci_failure(FIRST_RUN);
     let from_watcher = peer_message(Audience::Topic, Some(CI_FAILURES), CI_WATCHER, &failure);
-    let root_cause = (
+    let prompt = (
         FiringEnd::Completed,
         vec![json!({
-            "kind": "start_workflow",
-            "name": ROOT_CAUSE,
-            "args": { "failure": failure },
-            "agent_budget": AGENT_BUDGET,
+            "kind": "message", "text": TRIAGE_PROMPT, "attach": failure, "delivery": "next",
         })],
     );
     assert_eq!(
         triage.fire(&received(from_watcher.clone()), &ScriptedHost::default()),
-        root_cause
+        prompt
     );
     assert_eq!(
         triage.fire(
             &received(from_script(from_watcher.clone(), NIGHTLY_CI)),
             &ScriptedHost::default()
         ),
-        root_cause
+        prompt
     );
     assert!(!triage.routes(&received(MessageDetail {
         sender: Some(STRANGER.to_owned()),
@@ -1981,7 +1811,7 @@ fn sync_main_messages_with_the_full_policy(status: SessionStatus, delivery: &str
     let text = requests[0]["text"].as_str().unwrap();
     assert_eq!(text.lines().next(), Some(lead));
     for policy in [
-        "No background job, subagent, or workflow",
+        "Work only at a safe point.",
         "git log --reverse --format=fuller HEAD..main",
         "git diff HEAD...main -- release-notes/",
         "one read-only subagent",

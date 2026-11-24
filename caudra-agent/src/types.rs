@@ -30,9 +30,6 @@ use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_terminal_host::todos::{TodoState, TodoSummary};
-use caudra_workflow::{
-    AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
-};
 use caudra_workspace::LocalDocumentRef;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -64,10 +61,6 @@ pub const NO_FILES_FOUND: &str = "No files found";
 pub const IMAGE_NOT_VISIBLE_NOTE: &str =
     "image pixels are not visible from here; call the view_image tool directly";
 pub const INDEX_TRUNCATED: &str = "[truncated]";
-/// The `run_id` every [`AgentEvent::Workflow`] envelope carries. Workflow runs
-/// outlive agent turns, so they never belong to one. One below the UI's
-/// restore sentinel, which already claims `u64::MAX`.
-pub const WORKFLOW_EVENT_RUN_ID: u64 = u64::MAX - 1;
 pub const BACKGROUND_EVENT_RUN_ID: u64 = u64::MAX - 2;
 /// The `run_id` the memory summarizer's events carry. It works between turns,
 /// so they belong to none.
@@ -79,8 +72,6 @@ pub const HOST_EVENT_RUN_ID: u64 = u64::MAX - 4;
 /// The `run_id` continual learning's events carry. It runs between turns, so
 /// they belong to none.
 pub const LEARNING_EVENT_RUN_ID: u64 = u64::MAX - 5;
-/// How much of a run's report or result a transcript card quotes.
-pub const MAX_CARD_PREVIEW_BYTES: usize = 2048;
 /// What a front end sends down the answer channel for a form the user closed
 /// without answering. The `question` tool reads it as a dismissal, an MCP
 /// server is told `cancel`.
@@ -94,11 +85,6 @@ pub const QUESTION_ACCEPTED_REPLY: &str = "accepted";
 /// receipt and carries on, and the form joins the deferred questions.
 pub const QUESTION_DEFERRED_REPLY: &str = "deferred";
 const ANSWERS_NOTE_PREFIX: &str = "\nNote: ";
-/// Log lines a card keeps under its roster while the run works.
-pub const CARD_LOG_LINES: usize = 3;
-const CARD_REPORT_FIELD: &str = "report";
-const CARD_PREVIEW_MARKER: &str = "…";
-const CARD_PHASE_SEPARATOR: &str = " › ";
 pub(crate) const CARD_ANNOTATION_SEPARATOR: &str = " · ";
 
 /// Labels for the two command rows an environment result ends with. The card
@@ -2158,178 +2144,6 @@ impl From<&str> for TextOutput {
     }
 }
 
-/// A workflow run as its transcript card shows it: the parts of a snapshot
-/// a reader follows, with the report cut to what a card can hold. Stored
-/// with the tool result so a restored session draws the card in Rust.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowRunCard {
-    pub run_id: String,
-    pub display_name: String,
-    pub workflow_name: String,
-    pub status: RunStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(default)]
-    pub phases: Vec<String>,
-    #[serde(default)]
-    pub phase_history: Vec<PhaseRecord>,
-    pub agent_budget: u32,
-    #[serde(default)]
-    pub usage: RunUsage,
-    #[serde(default)]
-    pub roster: Vec<AgentRosterEntry>,
-    #[serde(default)]
-    pub logs: Vec<LogLine>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_preview: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratch_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pause_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-
-impl From<&RunSnapshot> for WorkflowRunCard {
-    fn from(run: &RunSnapshot) -> Self {
-        let result_preview = run.result.as_ref().map(|result| {
-            let text = result
-                .get(CARD_REPORT_FIELD)
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| result.to_string(), str::to_owned);
-            if text.len() <= MAX_CARD_PREVIEW_BYTES {
-                text
-            } else {
-                let end = text.floor_char_boundary(MAX_CARD_PREVIEW_BYTES);
-                format!("{}{CARD_PREVIEW_MARKER}", &text[..end])
-            }
-        });
-        let logs = run
-            .logs
-            .iter()
-            .rev()
-            .take(CARD_LOG_LINES)
-            .rev()
-            .cloned()
-            .collect();
-        Self {
-            run_id: run.run_id.clone(),
-            display_name: run.display_name.clone(),
-            workflow_name: run.workflow_name.clone(),
-            status: run.status,
-            phase: run.phase.clone(),
-            phases: run.phases.clone(),
-            phase_history: run.phase_history.clone(),
-            agent_budget: run.agent_budget,
-            usage: run.usage.clone(),
-            roster: run.roster.clone(),
-            logs,
-            result_preview,
-            scratch_path: run.scratch_path().map(str::to_owned),
-            pause_message: run.pause_message.clone(),
-            error: run.error.clone(),
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-        }
-    }
-}
-
-impl WorkflowRunCard {
-    /// `status`, then the phase when the run is in one.
-    pub fn headline(&self) -> String {
-        match &self.phase {
-            Some(phase) => format!("{}{CARD_ANNOTATION_SEPARATOR}{phase}", self.status),
-            None => self.status.to_string(),
-        }
-    }
-
-    /// The declared phases in order with the current one marked, or the
-    /// phases seen so far when the script declared none.
-    pub fn phase_strip(&self) -> Vec<(String, PhaseMark)> {
-        let titles: Vec<&str> = if self.phases.is_empty() {
-            self.phase_history
-                .iter()
-                .map(|record| record.title.as_str())
-                .collect()
-        } else {
-            self.phases.iter().map(String::as_str).collect()
-        };
-        let current = self
-            .phase
-            .as_deref()
-            .and_then(|phase| titles.iter().rposition(|title| *title == phase));
-        let settled = self.status.is_terminal();
-        titles
-            .iter()
-            .enumerate()
-            .map(|(index, title)| {
-                let mark = match current {
-                    Some(at) if index < at => PhaseMark::Done,
-                    Some(at) if index == at && settled => PhaseMark::Done,
-                    Some(at) if index == at => PhaseMark::Current,
-                    _ => PhaseMark::Pending,
-                };
-                ((*title).to_owned(), mark)
-            })
-            .collect()
-    }
-
-    pub fn running_agents(&self) -> impl Iterator<Item = &AgentRosterEntry> {
-        self.roster
-            .iter()
-            .filter(|agent| agent.state == RosterState::Running)
-    }
-
-    fn display_text(&self) -> String {
-        let mut out = format!(
-            "{} ({}) {}",
-            self.display_name,
-            self.workflow_name,
-            self.headline()
-        );
-        let strip: Vec<String> = self
-            .phase_strip()
-            .into_iter()
-            .map(|(title, mark)| format!("{title} {}", mark.glyph()))
-            .collect();
-        if !strip.is_empty() {
-            out.push('\n');
-            out.push_str(&strip.join(CARD_PHASE_SEPARATOR));
-        }
-        for agent in &self.roster {
-            let _ = write!(out, "\n  {} [{}]", agent.label, agent.state);
-        }
-        if let Some(preview) = &self.result_preview {
-            out.push('\n');
-            out.push_str(preview);
-        }
-        if let Some(error) = &self.error {
-            let _ = write!(out, "\nerror: {error}");
-        }
-        out
-    }
-}
-
-/// Where a phase stands in a card's strip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhaseMark {
-    Done,
-    Current,
-    Pending,
-}
-
-impl PhaseMark {
-    pub const fn glyph(self) -> &'static str {
-        match self {
-            Self::Done => "✓",
-            Self::Current => "●",
-            Self::Pending => "○",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskCard {
     #[serde(default)]
@@ -2571,8 +2385,6 @@ pub enum ToolOutput {
         title: Option<String>,
         bytes: u64,
     },
-    /// A workflow run the transcript follows live and restores settled.
-    WorkflowRun(Box<WorkflowRunCard>),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2804,7 +2616,6 @@ impl ToolOutput {
                     .to_string()
                     .into(),
             ),
-            Self::WorkflowRun(card) => Some(card.headline().into()),
             Self::Tasks(cards) => {
                 let label = match cards.as_slice() {
                     [card] => card.state.clone(),
@@ -2927,7 +2738,6 @@ impl ToolOutput {
             | Self::TodoList(_)
             | Self::Answers(_)
             | Self::Environment { .. }
-            | Self::WorkflowRun(_)
             | Self::Mcp(_)
             | Self::Code(_)
             | Self::Tasks(_) => Some(self.display_text(root)),
@@ -3132,7 +2942,6 @@ impl ToolOutput {
                 }
                 text
             }
-            Self::WorkflowRun(card) => card.display_text(),
             Self::Tasks(cards) => cards
                 .iter()
                 .map(TaskCard::display_text)
@@ -4079,9 +3888,6 @@ pub enum AgentEvent {
         total: u32,
         cache: u32,
     },
-    /// A workflow run moved. Always sent under [`WORKFLOW_EVENT_RUN_ID`] with
-    /// the run's provenance on the envelope.
-    Workflow(Box<caudra_workflow::WorkflowEvent>),
     /// The session started or stopped working on a commission: every event
     /// published from an opening marker to the one that ends it is that
     /// commission's. For display alone, never the model.
@@ -4871,25 +4677,10 @@ pub struct SubagentInfo {
     pub control: Option<crate::ConversationControl>,
 }
 
-/// Which workflow run an event belongs to, so a consumer can attribute an
-/// agent the workflow engine launched to the run and call that launched it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowProvenance {
-    #[serde(rename = "workflow_run_id")]
-    pub run_id: String,
-    #[serde(rename = "workflow_epoch")]
-    pub epoch: u64,
-    #[serde(rename = "workflow_call_key")]
-    pub call_key: u64,
-    #[serde(rename = "workflow_phase", skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct EventSender {
     tx: EnvelopeSender,
     run_id: u64,
-    workflow: Option<WorkflowProvenance>,
     task: Option<Arc<TaskProvenance>>,
 }
 
@@ -4905,7 +4696,6 @@ impl EventSender {
         Self {
             tx: tx.into(),
             run_id,
-            workflow: None,
             task: None,
         }
     }
@@ -4920,18 +4710,11 @@ impl EventSender {
         self.task.as_deref()
     }
 
-    /// Every envelope sent from here on carries `workflow`.
-    pub fn with_workflow(mut self, workflow: WorkflowProvenance) -> Self {
-        self.workflow = Some(workflow);
-        self
-    }
-
     /// The same run and provenance on another channel.
     pub fn rebind(&self, tx: impl Into<EnvelopeSender>) -> Self {
         Self {
             tx: tx.into(),
             run_id: self.run_id,
-            workflow: self.workflow.clone(),
             task: self.task.clone(),
         }
     }
@@ -4942,12 +4725,9 @@ impl EventSender {
             .map_err(|_| AgentError::Channel)
     }
 
-    /// An envelope that already names its workflow keeps it: a relayed child
-    /// event may come from a run other than this sender's.
+    /// An envelope that already names its task keeps it: a relayed child
+    /// event may come from a task other than this sender's.
     pub fn send_envelope(&self, mut envelope: Envelope) -> Result<(), AgentError> {
-        if envelope.workflow.is_none() {
-            envelope.workflow = self.workflow.clone();
-        }
         if envelope.task.is_none() && self.task.is_some() {
             envelope.task = self.task.clone();
             envelope.run_id = self.run_id;
@@ -4963,10 +4743,6 @@ impl EventSender {
         self.run_id
     }
 
-    pub fn workflow(&self) -> Option<&WorkflowProvenance> {
-        self.workflow.as_ref()
-    }
-
     pub fn raw_tx(&self) -> &EnvelopeSender {
         &self.tx
     }
@@ -4976,7 +4752,6 @@ impl EventSender {
             event,
             subagent: None,
             run_id: self.run_id,
-            workflow: self.workflow.clone(),
             task: self.task.clone(),
         }
     }
@@ -4986,7 +4761,6 @@ impl EventSender {
         WeakEventSender {
             tx: self.tx.downgrade(),
             run_id: self.run_id,
-            workflow: self.workflow.clone(),
             task: self.task.clone(),
         }
     }
@@ -4997,7 +4771,6 @@ impl EventSender {
 pub struct WeakEventSender {
     tx: WeakEnvelopeSender,
     run_id: u64,
-    workflow: Option<WorkflowProvenance>,
     task: Option<Arc<TaskProvenance>>,
 }
 
@@ -5007,7 +4780,6 @@ impl WeakEventSender {
         Some(EventSender {
             tx: self.tx.upgrade()?,
             run_id: self.run_id,
-            workflow: self.workflow,
             task: self.task,
         })
     }
@@ -5020,8 +4792,6 @@ pub struct Envelope {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentInfo>,
     pub run_id: u64,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<WorkflowProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Arc<TaskProvenance>>,
 }
@@ -7779,139 +7549,6 @@ mod tests {
         }
     }
 
-    const WORKFLOW_RUN_ID: &str = "wf-run-1";
-    const WORKFLOW_EPOCH: u64 = 3;
-    const WORKFLOW_CALL_KEY: u64 = 42;
-    const WORKFLOW_PHASE: &str = "review";
-    const OTHER_WORKFLOW_RUN_ID: &str = "wf-run-2";
-
-    fn provenance() -> WorkflowProvenance {
-        WorkflowProvenance {
-            run_id: WORKFLOW_RUN_ID.into(),
-            epoch: WORKFLOW_EPOCH,
-            call_key: WORKFLOW_CALL_KEY,
-            phase: Some(WORKFLOW_PHASE.into()),
-        }
-    }
-
-    fn workflow_sender() -> (EventSender, flume::Receiver<Envelope>) {
-        let (tx, rx) = flume::unbounded();
-        (EventSender::new(tx, 1).with_workflow(provenance()), rx)
-    }
-
-    #[test]
-    fn a_workflow_sender_stamps_every_event_it_sends() {
-        let (sender, rx) = workflow_sender();
-
-        sender
-            .send(AgentEvent::AuthRequired {
-                request_id: String::new(),
-            })
-            .unwrap();
-        sender.try_send(AgentEvent::AuthRequired {
-            request_id: String::new(),
-        });
-
-        let stamped: Vec<Envelope> = rx.drain().collect();
-        assert_eq!(stamped.len(), 2);
-        assert!(
-            stamped
-                .iter()
-                .all(|envelope| envelope.workflow.as_ref() == Some(&provenance()))
-        );
-    }
-
-    #[test]
-    fn a_workflow_sender_fills_in_an_unstamped_envelope_but_keeps_a_stamped_one() {
-        let (sender, rx) = workflow_sender();
-        let foreign = WorkflowProvenance {
-            run_id: OTHER_WORKFLOW_RUN_ID.into(),
-            ..provenance()
-        };
-
-        sender
-            .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired {
-                    request_id: String::new(),
-                },
-                subagent: None,
-                run_id: 1,
-                workflow: None,
-                task: None,
-            })
-            .unwrap();
-        sender
-            .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired {
-                    request_id: String::new(),
-                },
-                subagent: None,
-                run_id: 1,
-                workflow: Some(foreign.clone()),
-                task: None,
-            })
-            .unwrap();
-
-        let stamped: Vec<Option<WorkflowProvenance>> =
-            rx.drain().map(|envelope| envelope.workflow).collect();
-        assert_eq!(stamped, [Some(provenance()), Some(foreign)]);
-    }
-
-    #[test]
-    fn a_rebound_sender_keeps_its_run_and_provenance() {
-        let (sender, _rx) = workflow_sender();
-        let (tx, rx) = flume::unbounded();
-
-        sender
-            .rebind(tx)
-            .send(AgentEvent::AuthRequired {
-                request_id: String::new(),
-            })
-            .unwrap();
-
-        let envelope = rx.try_recv().unwrap();
-        assert_eq!(envelope.run_id, sender.run_id());
-        assert_eq!(envelope.workflow.as_ref(), Some(&provenance()));
-    }
-
-    #[test]
-    fn provenance_serializes_flattened_under_workflow_keys() {
-        let (sender, rx) = workflow_sender();
-        sender
-            .send(AgentEvent::AuthRequired {
-                request_id: String::new(),
-            })
-            .unwrap();
-
-        let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-
-        assert_eq!(json["workflow_run_id"], WORKFLOW_RUN_ID);
-        assert_eq!(json["workflow_epoch"], WORKFLOW_EPOCH);
-        assert_eq!(json["workflow_call_key"], WORKFLOW_CALL_KEY);
-        assert_eq!(json["workflow_phase"], WORKFLOW_PHASE);
-        assert_eq!(json["run_id"], 1);
-    }
-
-    #[test]
-    fn an_envelope_without_provenance_serializes_without_workflow_keys() {
-        let (tx, rx) = flume::unbounded();
-        EventSender::new(tx, 1)
-            .send(AgentEvent::AuthRequired {
-                request_id: String::new(),
-            })
-            .unwrap();
-
-        let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-
-        let keys: Vec<&String> = json
-            .as_object()
-            .unwrap()
-            .keys()
-            .filter(|key| key.starts_with("workflow_"))
-            .collect();
-        assert!(keys.is_empty(), "unexpected keys: {keys:?}");
-    }
-
     #[test]
     fn task_identity_survives_rebinding_relay_and_serialization() {
         let (tx, _) = flume::unbounded();
@@ -7940,7 +7577,6 @@ mod tests {
                 },
                 subagent: None,
                 run_id: 1,
-                workflow: None,
                 task: None,
             })
             .unwrap();
@@ -7958,7 +7594,6 @@ mod tests {
                 },
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,
-                workflow: None,
                 task: Some(Arc::new(foreign.clone())),
             })
             .unwrap();

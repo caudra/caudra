@@ -2170,7 +2170,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
             permissions: None,
         };
         assert_eq!(tool.description(&ctx), "test");

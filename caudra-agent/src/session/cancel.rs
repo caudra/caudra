@@ -15,7 +15,7 @@ pub struct RunCancels {
     runs: CancelMap<u64>,
     state: Mutex<RunState>,
     /// Advances on every stop, so work admitted before it (a goal check-in,
-    /// a workflow start) can tell it was called off.
+    /// say) can tell it was called off.
     epoch: AtomicU64,
     /// Advances on every run start, boundary and stop, so a task request asked before one of
     /// them can tell the session moved on since.

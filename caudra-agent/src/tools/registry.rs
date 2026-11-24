@@ -1516,7 +1516,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
             permissions: None,
         };
         let vars = Vars::new();
@@ -1687,7 +1686,6 @@ mod tests {
             let ctx = DescriptionContext {
                 filter: &filter,
                 audience,
-                workflows_available: false,
                 permissions: None,
             };
             reg.definitions(&vars, &ctx, false)
@@ -1783,7 +1781,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
             permissions: None,
         };
         let names: Vec<_> = reg
@@ -1827,7 +1824,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &crate::tools::ToolFilter::All,
             audience: ToolAudience::RESEARCH_SUB,
-            workflows_available: false,
             permissions: None,
         };
 
@@ -1854,7 +1850,6 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
-            workflows_available: false,
             permissions: None,
         };
 

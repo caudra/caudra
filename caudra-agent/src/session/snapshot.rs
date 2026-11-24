@@ -11,10 +11,7 @@ use crate::agent::aside::{AsideChange, AsideEvent};
 use crate::session::control::{Controller, QueueListing};
 use crate::session::scheduler::WakeSuppression;
 use crate::tools::native::plan::PlanWriteResult;
-use crate::types::{
-    AgentEvent, AutopilotEvent, Envelope, SharedBuf, SubagentInfo, TaskProvenance,
-    WorkflowProvenance,
-};
+use crate::types::{AgentEvent, AutopilotEvent, Envelope, SharedBuf, SubagentInfo, TaskProvenance};
 use crate::{AgentMode, GoalSnapshot};
 
 /// State at a subscription's publication boundary. The first stream item follows `sequence`.
@@ -207,7 +204,6 @@ pub struct RunningBuffer {
     pub buffer: HeldBuffer,
     pub subagent: Option<SubagentInfo>,
     pub run_id: u64,
-    pub workflow: Option<WorkflowProvenance>,
     pub task: Option<Arc<TaskProvenance>>,
 }
 
@@ -249,7 +245,6 @@ impl RunningBuffer {
             buffer: hold(body),
             subagent: envelope.subagent.clone(),
             run_id: envelope.run_id,
-            workflow: envelope.workflow.clone(),
             task: envelope.task.clone(),
         })
     }
@@ -263,7 +258,6 @@ impl RunningBuffer {
             },
             subagent: self.subagent.clone(),
             run_id: self.run_id,
-            workflow: self.workflow.clone(),
             task: self.task.clone(),
         })
     }
@@ -427,7 +421,6 @@ mod tests {
             event,
             subagent: None,
             run_id: HOST_EVENT_RUN_ID,
-            workflow: None,
             task: None,
         })
     }

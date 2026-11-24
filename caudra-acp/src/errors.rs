@@ -275,7 +275,6 @@ pub(crate) fn control_error(error: ControlError) -> AcpError {
         | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
         ControlError::OutcomeUnknown { .. }
         | ControlError::Failed(_)
-        | ControlError::Workflow(_)
         | ControlError::Automation(_) => internal(&error),
     }
 }

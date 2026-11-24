@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::mpsc::{Receiver, channel};
 #[cfg(unix)]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 #[cfg(unix)]
 use std::thread::JoinHandle;
@@ -41,6 +41,8 @@ use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
+#[cfg(unix)]
+use caudra_terminal_holder::session::{SystemTable, signal_session};
 use caudra_terminal_host::host_pane_variables;
 use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -70,6 +72,8 @@ use crate::roots::Roots;
 
 mod acks;
 mod boundary;
+#[cfg(unix)]
+mod held;
 mod open;
 mod screen;
 
@@ -77,6 +81,10 @@ use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
+#[cfg(unix)]
+pub use held::TerminalHolders;
+#[cfg(unix)]
+use held::{Held, HeldError, Holding};
 use open::{Opens, QUEUED_ASKS, Scanner};
 pub(crate) use open::{TERMINALS_OFF, open_clicked};
 use screen::{Pixels, Poll, Screen, Syncing};
@@ -145,6 +153,20 @@ const COLORTERM_VALUE: &str = "truecolor";
 /// Tells Caudra's TUI it runs in a page, which draws iTerm2 inline images.
 const WEB_TERMINAL_VARIABLE: &str = "CAUDRA_WEB_TERMINAL";
 const WEB_TERMINAL_ON: &str = "1";
+/// What systemd tells the processes of the service the server runs in,
+/// which a terminal's programs are not.
+const SERVICE_VARIABLES: [&str; 10] = [
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
 #[cfg(unix)]
 const SHELL_VARIABLE: &str = "SHELL";
 #[cfg(unix)]
@@ -166,6 +188,8 @@ const NO_EXECUTABLE: &str =
 /// gone.
 const DELETED_SUFFIX: &str = " (deleted)";
 const OUTPUT_THREAD: &str = "caudra-terminal-output";
+/// Lets go of terminals another server took, whose threads it joins.
+const REPLACED_THREAD: &str = "caudra-terminal-replaced";
 const INPUT_THREAD: &str = "caudra-terminal-input";
 #[cfg(unix)]
 const REAPER_THREAD: &str = "caudra-terminal-reaper";
@@ -174,14 +198,6 @@ const NO_MASTER_FD: &str = "the pseudo terminal has no file descriptor";
 /// Names the user event on a worker's kqueue that says the terminal closed.
 #[cfg(target_os = "macos")]
 const CANCEL_IDENT: libc::uintptr_t = 0;
-#[cfg(target_os = "linux")]
-const PROC: &str = "/proc";
-#[cfg(target_os = "linux")]
-const STAT: &str = "stat";
-#[cfg(target_os = "linux")]
-const TASKS: &str = "task";
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
-const PS: &str = "ps";
 #[cfg(windows)]
 const WAIT_THREAD: &str = "caudra-terminal-wait";
 /// The first byte of each binary frame to a page says what the rest is.
@@ -335,6 +351,13 @@ impl RingBuffer {
         self.end_offset
     }
 
+    /// Empties the ring, whose output goes on from `offset`.
+    #[cfg(unix)]
+    fn restart_at(&mut self, offset: u64) {
+        self.bytes.clear();
+        self.end_offset = offset;
+    }
+
     /// Appends `len` bytes from `cursor` to `into`. The caller keeps them
     /// within the ring.
     fn copy(&self, cursor: u64, len: usize, into: &mut Vec<u8>) {
@@ -424,8 +447,8 @@ struct Shared {
     changes: watch::Sender<()>,
     /// Sync sockets: the screen changed, and whether the terminal exited.
     screen_changes: watch::Sender<bool>,
-    /// The pseudo terminal a redraw resizes, while the terminal holds it.
-    master: Weak<Master>,
+    /// What a redraw resizes, while the terminal holds it.
+    backend: OnceLock<Weak<Backend>>,
     redrawn: Mutex<Option<Instant>>,
     /// Told as the terminal exits.
     node: NodeChanges,
@@ -450,7 +473,7 @@ impl Shared {
             }),
             changes: watch::Sender::new(()),
             screen_changes: watch::Sender::new(false),
-            master: Weak::new(),
+            backend: OnceLock::new(),
             redrawn: Mutex::new(None),
             node: NodeChanges::default(),
         }
@@ -458,6 +481,12 @@ impl Shared {
 
     fn output(&self) -> MutexGuard<'_, Output> {
         lock(&self.output)
+    }
+
+    fn attach(&self, backend: &Arc<Backend>) {
+        if self.backend.set(Arc::downgrade(backend)).is_err() {
+            tracing::debug!("a terminal's output was attached to a backend twice");
+        }
     }
 
     fn screen(&self) -> MutexGuard<'_, Drawing> {
@@ -614,20 +643,59 @@ impl Shared {
     }
 
     /// Resizes the pseudo terminal to `size` of the screen's, under the
-    /// master's lock as [`Terminal::resize`] does, so a page's resize
+    /// backend's lock as [`Terminal::resize`] does, so a page's resize
     /// meanwhile is never undone.
     fn resize_master(&self, size: impl FnOnce(PtySize) -> PtySize) -> bool {
-        let Some(master) = self.master.upgrade() else {
+        let Some(backend) = self.backend.get().and_then(Weak::upgrade) else {
             return false;
         };
-        let master = lock(&master);
-        let Some(master) = master.as_ref() else {
+        let mut resizing = backend.resizing();
+        if !resizing.attached() {
             return false;
-        };
-        master
+        }
+        resizing
             .resize(size(self.screen().size))
             .inspect_err(|error| tracing::debug!(%error, "a terminal could not redraw"))
             .is_ok()
+    }
+
+    /// Adds output that starts at `offset` of all the terminal wrote,
+    /// leaving out what the ring has, and keeping it from `offset` on when
+    /// output before it is missing.
+    #[cfg(unix)]
+    fn push_at(&self, offset: u64, output: &[u8]) {
+        let end = self.end_offset();
+        if offset > end {
+            self.restart_at(offset, &[]);
+        }
+        let had = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
+        if had < output.len() {
+            self.push(&output[had..]);
+        }
+    }
+
+    /// Forgets the output and the screen, keeping output from `offset` on,
+    /// which starts in the modes and the sequence `restore` gives a reset
+    /// xterm.
+    #[cfg(unix)]
+    fn restart_at(&self, offset: u64, restore: &[u8]) {
+        {
+            let mut output = self.output();
+            output.ring.restart_at(offset);
+            output.boundaries = Boundaries::starting_at(offset, restore);
+        }
+        let mut drawing = self.screen();
+        let Drawing {
+            drawn,
+            size,
+            pixels,
+            ..
+        } = &mut *drawing;
+        if let Some(drawn) = drawn {
+            let mut screen = Screen::new(size.rows, size.cols, pixels.clone());
+            screen.feed(restore);
+            *drawn = Drawn { screen, at: offset };
+        }
     }
 
     fn read(&self, cursor: u64, limit: u64) -> Reading {
@@ -714,26 +782,80 @@ pub(crate) struct Terminal {
     cwd: PathBuf,
     command: Option<String>,
     shared: Arc<Shared>,
-    /// Taken on Windows once the shell exited, which closes the pseudo
-    /// console so the reader gets what is left.
-    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    backend: Arc<Backend>,
     /// Taken as the terminal closes, so the thread that writes its input
     /// hears of no more.
     input: Mutex<Option<mpsc::Sender<Input>>>,
     /// The pages that typed into it.
-    sources: InputSources,
+    sources: Arc<InputSources>,
     /// Which of its pages open the files its programs ask for.
     opens: Arc<Opens>,
     /// The requests to open a file read from its output, taken by the task
     /// that resolves them.
     asks: Mutex<Option<mpsc::Receiver<OpenFile>>>,
+    closed: AtomicBool,
+}
+
+/// Where a terminal's pseudo terminal lives.
+enum Backend {
+    /// In this server, which started the shell.
+    Pty(Pty),
+    /// In a holder process, which outlives this server.
+    #[cfg(unix)]
+    Held(Held),
+}
+
+/// A pseudo terminal this server opened, and what runs on it.
+struct Pty {
+    /// Taken on Windows once the shell exited, which closes the pseudo
+    /// console so the reader gets what is left.
+    master: Master,
     process: Process,
     /// Taken as the terminal closes, which ends the threads that read its
     /// output and write its input: a process that left the terminal's
     /// session may hold it open, and never read.
     #[cfg(unix)]
     workers: Mutex<Option<Workers>>,
-    closed: AtomicBool,
+}
+
+/// A terminal's backend locked while its size changes, so a page's resize
+/// and a redraw never undo each other.
+enum Resizing<'a> {
+    Pty(MutexGuard<'a, Option<Box<dyn MasterPty + Send>>>),
+    #[cfg(unix)]
+    Held(MutexGuard<'a, held::Sending>),
+}
+
+impl Backend {
+    fn resizing(&self) -> Resizing<'_> {
+        match self {
+            Self::Pty(pty) => Resizing::Pty(lock(&pty.master)),
+            #[cfg(unix)]
+            Self::Held(held) => Resizing::Held(held.sending()),
+        }
+    }
+}
+
+impl Resizing<'_> {
+    /// Whether the terminal still has a size to set.
+    fn attached(&self) -> bool {
+        match self {
+            Self::Pty(master) => master.is_some(),
+            #[cfg(unix)]
+            Self::Held(sending) => sending.attached(),
+        }
+    }
+
+    fn resize(&mut self, size: PtySize) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Pty(master) => match master.as_ref() {
+                Some(master) => Ok(master.resize(size)?),
+                None => Ok(()),
+            },
+            #[cfg(unix)]
+            Self::Held(sending) => Ok(sending.resize(held::holder_size(size))?),
+        }
+    }
 }
 
 impl Terminal {
@@ -762,17 +884,14 @@ impl Terminal {
             pair.master.take_writer().map_err(TerminalRefusal::start)?,
         );
         program.cwd(&cwd);
-        let token = random_token().map_err(TerminalRefusal::start)?;
-        for_a_page(&mut program, &token)?;
+        let token = for_a_page(&mut program)?;
         let shell = pair
             .slave
             .spawn_command(program)
             .map_err(TerminalRefusal::start)?;
         drop(pair.slave);
-        let master = Arc::new(Mutex::new(Some(pair.master)));
         let (asks, asked) = mpsc::channel(QUEUED_ASKS);
         let mut shared = Shared {
-            master: Arc::downgrade(&master),
             node,
             ..Shared::new()
         };
@@ -787,19 +906,23 @@ impl Terminal {
         let process = Process::of(shell.as_ref(), &shared);
         #[cfg(unix)]
         let process = Process::of(shell, reaper);
+        let backend = Arc::new(Backend::Pty(Pty {
+            master: Mutex::new(Some(pair.master)),
+            process,
+            #[cfg(unix)]
+            workers: Mutex::default(),
+        }));
+        shared.attach(&backend);
         let terminal = Self {
             id,
             cwd,
             command,
-            process,
             shared: Arc::clone(&shared),
-            master,
+            backend: Arc::clone(&backend),
             input: Mutex::new(Some(input)),
-            sources: InputSources::default(),
+            sources: Arc::default(),
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
-            #[cfg(unix)]
-            workers: Mutex::default(),
             closed: AtomicBool::new(false),
         };
         #[cfg(unix)]
@@ -810,10 +933,12 @@ impl Terminal {
             let input = spawn(INPUT_THREAD, left_running, move || {
                 write_input(&writer.master, || writer.ready(), inputs);
             })?;
-            *lock(&terminal.workers) = Some(Workers {
-                cancel,
-                threads: [output, input],
-            });
+            if let Some(pty) = terminal.pty() {
+                *lock(&pty.workers) = Some(Workers {
+                    cancel,
+                    threads: [output, input],
+                });
+            }
         }
         #[cfg(windows)]
         {
@@ -824,8 +949,10 @@ impl Terminal {
                 write_input(writer, || Ok(true), inputs)
             })?;
             let mut shell = shell;
-            let console = Arc::clone(&terminal.master);
-            spawn(WAIT_THREAD, move || close_console(shell.wait(), &console))?;
+            spawn(WAIT_THREAD, move || {
+                let Backend::Pty(pty) = &*backend;
+                close_console(shell.wait(), &pty.master);
+            })?;
         }
         tracing::info!(
             terminal = id.0,
@@ -854,10 +981,10 @@ impl Terminal {
         if !(valid.contains(&size.cols) && valid.contains(&size.rows) && size.pixels.valid()) {
             return Err(TerminalRefusal::BadSize);
         }
-        let master = lock(&self.master);
-        let Some(master) = master.as_ref() else {
+        let mut resizing = self.backend.resizing();
+        if !resizing.attached() {
             return Ok(());
-        };
+        }
         let pty_size = PtySize {
             rows: size.rows,
             cols: size.cols,
@@ -865,20 +992,42 @@ impl Terminal {
             pixel_height: size.pixels.pixel_height.round() as u16,
         };
         let (previous, previous_pixels) = self.shared.resize(pty_size, size.pixels.clone());
-        master.resize(pty_size).map_err(|error| {
+        resizing.resize(pty_size).map_err(|error| {
             self.shared.resize(previous, previous_pixels);
-            TerminalRefusal::Resize(error.into())
+            TerminalRefusal::Resize(error)
         })
+    }
+
+    fn pty(&self) -> Option<&Pty> {
+        match &*self.backend {
+            Backend::Pty(pty) => Some(pty),
+            #[cfg(unix)]
+            Backend::Held(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn held(&self) -> Option<&Held> {
+        match &*self.backend {
+            Backend::Held(held) => Some(held),
+            Backend::Pty(_) => None,
+        }
     }
 }
 
 impl Drop for Terminal {
     /// Kills what the terminal still runs when it goes without a close, as
-    /// when the server unwinds from a panic.
+    /// when the server unwinds from a panic. A holder's terminal runs on.
     fn drop(&mut self) {
-        if !*self.closed.get_mut() {
-            close_all(&[&*self]);
+        if *self.closed.get_mut() {
+            return;
         }
+        #[cfg(unix)]
+        if self.held().is_some() {
+            held::detach_all(&[&*self]);
+            return;
+        }
+        close_all(&[&*self]);
     }
 }
 
@@ -991,6 +1140,13 @@ impl Drop for Running {
 
 #[cfg(unix)]
 impl Worker {
+    /// Waits until the thread ended or `deadline` passed.
+    fn wait_by(&self, deadline: Instant) {
+        let _ = self
+            .ended
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+
     /// Joins the thread once it ends, or leaves it running once `deadline`
     /// passed and says so. Says whether it ended.
     fn join_by(self, deadline: Instant) -> bool {
@@ -1064,12 +1220,13 @@ fn caudra_resuming(caudra: &FsPath, session: SessionId) -> CommandBuilder {
     program
 }
 
-/// Sets the terminal type a page draws, the `token` its programs ask the
-/// page to open files with, and the namespace the server resolved, so a
-/// Caudra started there uses the server's directories, and drops what tells
-/// a program it runs in the terminal the server was started from, which a
-/// page is not.
-fn for_a_page(program: &mut CommandBuilder, token: &str) -> Result<(), TerminalRefusal> {
+/// Sets the terminal type a page draws, a fresh token its programs ask the
+/// page to open files with, which it answers, and the namespace the server
+/// resolved, so a Caudra started there uses the server's directories, and
+/// drops what tells a program it runs in the terminal the server was started
+/// from, or in the server's systemd service, which a page is not.
+fn for_a_page(program: &mut CommandBuilder) -> Result<String, TerminalRefusal> {
+    let token = random_token().map_err(TerminalRefusal::start)?;
     let environment: Vec<(OsString, OsString)> = env::vars_os()
         .map(|(name, _)| name)
         .chain(program.iter_full_env_as_str().map(|(name, _)| name.into()))
@@ -1081,15 +1238,18 @@ fn for_a_page(program: &mut CommandBuilder, token: &str) -> Result<(), TerminalR
     for variable in host_pane_variables(&environment) {
         program.env_remove(variable);
     }
+    for variable in SERVICE_VARIABLES {
+        program.env_remove(variable);
+    }
     program.env(TERM_VARIABLE, TERM_VALUE);
     program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
     program.env(WEB_TERMINAL_VARIABLE, WEB_TERMINAL_ON);
-    program.env(TOKEN_VARIABLE, token);
+    program.env(TOKEN_VARIABLE, &token);
     program.env(
         NAMESPACE_ENV,
         active_app_dir_name().map_err(TerminalRefusal::start)?,
     );
-    Ok(())
+    Ok(token)
 }
 
 /// Copies the terminal's output into its ring until every process that
@@ -1458,6 +1618,16 @@ enum Signal {
     Kill,
 }
 
+#[cfg(unix)]
+impl Signal {
+    fn raw(self) -> libc::c_int {
+        match self {
+            Self::Hangup => libc::SIGHUP,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// What closing a terminal needs of the processes it started, so a test can
 /// stand in for them.
 trait Processes {
@@ -1535,7 +1705,14 @@ impl Process {
 #[cfg(unix)]
 impl Processes for Process {
     fn signal(&self, signal: Option<Signal>) -> usize {
-        signal_session(&SystemTable, self.session, signal)
+        static UNLISTED: Once = Once::new();
+        let signalled = signal_session(&SystemTable, self.session, signal.map(Signal::raw));
+        if let Some(error) = signalled.unlisted {
+            UNLISTED.call_once(|| {
+                tracing::warn!(%error, "could not list processes; closing a terminal signals only its shell");
+            });
+        }
+        signalled.found
     }
 
     /// Reaps a shell that exited at once, and hands one that did not, or
@@ -1657,247 +1834,6 @@ fn unreaped(waited: io::Result<Option<ExitStatus>>) -> bool {
     }
 }
 
-/// The processes on this machine as closing a terminal sees them, so a test
-/// can stand in a table of its own.
-#[cfg(unix)]
-trait ProcessTable {
-    /// The processes in `session` that have not exited, or why they could
-    /// not be listed.
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>>;
-    /// The session `pid` is in now, or `None` once it is gone.
-    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t>;
-    fn send(&self, pid: libc::pid_t, signal: Signal);
-}
-
-/// Sends `signal` to every member of `session`, each only once it is still
-/// in the session, as one that exited since the table was read may have left
-/// its process id to another process. Says how many members it found. A
-/// table that could not be listed counts as one process still running, as
-/// nothing says the session is empty, and only the shell, which names the
-/// session, gets the signal.
-#[cfg(unix)]
-fn signal_session(
-    table: &impl ProcessTable,
-    session: libc::pid_t,
-    signal: Option<Signal>,
-) -> usize {
-    static UNLISTED: Once = Once::new();
-    if session <= 0 {
-        return 0;
-    }
-    let signal_each = |members: Vec<libc::pid_t>| {
-        members
-            .into_iter()
-            .filter(|pid| table.session_of(*pid) == Some(session))
-            .inspect(|pid| {
-                if let Some(signal) = signal {
-                    table.send(*pid, signal);
-                }
-            })
-            .count()
-    };
-    match table.members(session) {
-        Ok(members) => signal_each(members),
-        Err(error) => {
-            UNLISTED.call_once(|| {
-                tracing::warn!(%error, "could not list processes; closing a terminal signals only its shell");
-            });
-            signal_each(vec![session]).max(1)
-        }
-    }
-}
-
-#[cfg(unix)]
-struct SystemTable;
-
-#[cfg(unix)]
-impl ProcessTable for SystemTable {
-    /// Every process whose `/proc` stat names `session` and that still runs
-    /// a thread, and every process whose stat could not be read but whose
-    /// session is `session`, so none goes unsignalled.
-    #[cfg(target_os = "linux")]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        Ok(std::fs::read_dir(PROC)?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let pid = entry.file_name().to_str()?.parse::<libc::pid_t>().ok()?;
-                let stat = std::fs::read(entry.path().join(STAT)).ok();
-                let stat = stat.as_deref().and_then(parse_stat);
-                in_session(
-                    stat,
-                    session,
-                    || self.session_of(pid),
-                    || threads_run(&entry.path()),
-                )
-                .then_some(pid)
-            })
-            .collect())
-    }
-
-    /// Every process libproc lists whose session is `session` and that is no
-    /// zombie.
-    #[cfg(target_os = "macos")]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        /// Room for processes that start between counting and listing.
-        const MORE_PROCESSES: usize = 64;
-        // SAFETY: a null buffer asks only for the number of processes.
-        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
-        let mut pids: Vec<libc::pid_t> = vec![0; count + MORE_PROCESSES];
-        let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>())
-            .unwrap_or(libc::c_int::MAX);
-        // SAFETY: the buffer holds `bytes` bytes of process ids.
-        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        pids.truncate(usize::try_from(listed).map_err(|_| io::Error::last_os_error())?);
-        pids.retain(|pid| self.session_of(*pid) == Some(session) && !zombie(*pid));
-        Ok(pids)
-    }
-
-    /// Every process `ps` lists whose session is `session` and that is no
-    /// zombie: other Unix systems share no call that lists processes.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-        const PS_ARGS: [&str; 7] = ["-A", "-o", "pid=", "-o", "sid=", "-o", "stat="];
-        ps_members(
-            &std::process::Command::new(PS).args(PS_ARGS).output()?,
-            session,
-        )
-    }
-
-    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
-        // SAFETY: getsid only reads a process's session id.
-        let session = unsafe { libc::getsid(pid) };
-        (session >= 0).then_some(session)
-    }
-
-    fn send(&self, pid: libc::pid_t, signal: Signal) {
-        let raw = match signal {
-            Signal::Hangup => libc::SIGHUP,
-            Signal::Kill => libc::SIGKILL,
-        };
-        // SAFETY: kill only sends a signal; a process that already exited
-        // makes it fail with ESRCH.
-        unsafe { libc::kill(pid, raw) };
-    }
-}
-
-/// What closing a terminal reads of a `/proc/<pid>/stat`.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-#[derive(Debug, PartialEq)]
-struct Stat {
-    session: libc::pid_t,
-    zombie: bool,
-    /// `None` where the stat ends before it.
-    threads: Option<u32>,
-}
-
-/// The fields after the command name, which is in parentheses and may hold
-/// any bytes, `)` and newlines among them, so they start after the last `)`.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn parse_stat(stat: &[u8]) -> Option<Stat> {
-    const ZOMBIE: &str = "Z";
-    /// Between the state and the session: the parent and the process group.
-    const FIELDS_BEFORE_SESSION: usize = 2;
-    /// Between the session and the thread count: the terminal and its
-    /// group, the flags, four fault counts, four times, the priority and
-    /// the nice value.
-    const FIELDS_BEFORE_THREADS: usize = 13;
-    let name_end = stat.iter().rposition(|byte| *byte == b')')?;
-    let mut fields = std::str::from_utf8(&stat[name_end + 1..])
-        .ok()?
-        .split_ascii_whitespace();
-    let state = fields.next()?;
-    let session = fields.nth(FIELDS_BEFORE_SESSION)?.parse().ok()?;
-    Some(Stat {
-        session,
-        zombie: state == ZOMBIE,
-        threads: fields
-            .nth(FIELDS_BEFORE_THREADS)
-            .and_then(|threads| threads.parse().ok()),
-    })
-}
-
-/// Whether a process whose stat reads `stat` runs in `session`. One whose
-/// stat could not be read or parsed counts by `session_of`, so no process
-/// goes unsignalled for a stat that is not as expected. A zombie counts while
-/// its stat counts more threads than one, or names none, or `threads_run`, as
-/// a first thread that exited leaves its process a zombie whose other threads
-/// still run.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn in_session(
-    stat: Option<Stat>,
-    session: libc::pid_t,
-    session_of: impl FnOnce() -> Option<libc::pid_t>,
-    threads_run: impl FnOnce() -> bool,
-) -> bool {
-    match stat {
-        Some(stat) => {
-            stat.session == session
-                && (!stat.zombie || stat.threads.is_none_or(|threads| threads > 1) || threads_run())
-        }
-        None => session_of() == Some(session),
-    }
-}
-
-/// Whether a thread of the process at `/proc/<pid>` is no zombie. A thread
-/// list or a thread's stat that cannot be read, or a stat not as expected,
-/// counts as running: Linux may hide the list once the first thread ended.
-#[cfg(target_os = "linux")]
-fn threads_run(process: &std::path::Path) -> bool {
-    let Ok(threads) = std::fs::read_dir(process.join(TASKS)) else {
-        return true;
-    };
-    threads.into_iter().any(|thread| {
-        thread
-            .and_then(|thread| std::fs::read(thread.path().join(STAT)))
-            .map_or(true, |stat| {
-                parse_stat(&stat).is_none_or(|stat| !stat.zombie)
-            })
-    })
-}
-
-/// The members of `session` in what `ps` listed, or why it failed: a `ps`
-/// that exited with an error may have listed only some processes.
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
-fn ps_members(listed: &std::process::Output, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-    const ZOMBIE: char = 'Z';
-    if !listed.status.success() {
-        return Err(io::Error::other(format!(
-            "{PS} exited with {}: {}",
-            listed.status,
-            String::from_utf8_lossy(&listed.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse::<libc::pid_t>().ok()?;
-            let in_session = fields.next()?.parse::<libc::pid_t>().ok()? == session;
-            let zombie = fields.next()?.starts_with(ZOMBIE);
-            (in_session && !zombie).then_some(pid)
-        })
-        .collect())
-}
-
-#[cfg(target_os = "macos")]
-fn zombie(pid: libc::pid_t) -> bool {
-    // SAFETY: proc_bsdshortinfo is plain integers, for which zero is valid.
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-    let size = libc::c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).unwrap_or_default();
-    // SAFETY: the buffer is one proc_bsdshortinfo of `size` bytes.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            std::ptr::from_mut(&mut info).cast(),
-            size,
-        )
-    };
-    read != size || info.pbsi_status == libc::SZOMB
-}
-
 /// On Windows the shell is killed, and closing its pseudo console ends the
 /// console programs attached to it. A program that detached runs on.
 #[cfg(windows)]
@@ -1938,9 +1874,14 @@ impl Processes for Process {
 /// how many it left running.
 fn close_all(terminals: &[&Terminal]) -> usize {
     let started = Instant::now();
+    #[cfg(unix)]
+    let (held, holders_told) = held::close_held(terminals);
+    #[cfg(windows)]
+    let held = 0;
     let processes: Vec<&dyn Processes> = terminals
         .iter()
-        .map(|terminal| &terminal.process as &dyn Processes)
+        .filter_map(|terminal| terminal.pty())
+        .map(|pty| &pty.process as &dyn Processes)
         .collect();
     let Stopped { killed, survived } = stop(&processes);
     #[cfg(unix)]
@@ -1951,7 +1892,11 @@ fn close_all(terminals: &[&Terminal]) -> usize {
             terminal.closed.store(true, Ordering::Relaxed);
             drop(lock(&terminal.input).take());
             #[cfg(unix)]
-            if let Some(workers) = lock(&terminal.workers).take() {
+            if let Some(held) = terminal.held() {
+                return held.end(Some(holders_told));
+            }
+            #[cfg(unix)]
+            if let Some(workers) = terminal.pty().and_then(|pty| lock(&pty.workers).take()) {
                 return workers.end(deadline);
             }
             0
@@ -1962,6 +1907,7 @@ fn close_all(terminals: &[&Terminal]) -> usize {
     }
     tracing::info!(
         terminals = terminals.len(),
+        held,
         killed,
         survived,
         left_running,
@@ -1991,6 +1937,10 @@ pub(crate) struct Terminals {
     reaper: Reaper,
     #[cfg(unix)]
     left_running: &'static AtomicUsize,
+    /// The holder processes terminals start in, when the server keeps its
+    /// terminals across its restarts.
+    #[cfg(unix)]
+    holding: Option<Holding>,
     /// Runs once a start took what it needs, before it holds a place.
     #[cfg(test)]
     reserving: Option<Box<dyn Fn() + Send + Sync>>,
@@ -2012,6 +1962,8 @@ impl Default for Terminals {
             reaper: Reaper::default(),
             #[cfg(unix)]
             left_running: &LEFT_RUNNING,
+            #[cfg(unix)]
+            holding: None,
             #[cfg(test)]
             reserving: None,
             #[cfg(test)]
@@ -2087,8 +2039,104 @@ impl Terminals {
         }
     }
 
+    /// Starts terminals in holder processes in `holders`, which outlive the
+    /// server, once [`Self::adopt`] took those a server before left there.
+    #[cfg(unix)]
+    pub(crate) fn holding(self, holders: TerminalHolders) -> Self {
+        Self {
+            holding: Holding::new(holders),
+            ..self
+        }
+    }
+
+    /// Attaches to every holder a server before left running, each terminal
+    /// under the id it had, and starts the ids of new ones past every id
+    /// used before.
+    #[cfg(unix)]
+    pub(crate) fn adopt(&self) {
+        let Some(holding) = &self.holding else {
+            return;
+        };
+        let started = Instant::now();
+        let adoption = holding.adopt(self.changes.clone(), self.left_running);
+        self.last_id.fetch_max(adoption.last_id, Ordering::Relaxed);
+        let adopted = adoption.terminals.len();
+        {
+            let mut open = self.open();
+            for terminal in adoption.terminals {
+                open.places.insert(
+                    terminal.id,
+                    Place {
+                        working: Working::new(&terminal.cwd),
+                        terminal: Some(Arc::new(terminal)),
+                    },
+                );
+            }
+        }
+        if adopted > 0 {
+            self.changes.terminals();
+        }
+        tracing::info!(
+            dir = %holding.dir().display(),
+            found = adoption.found,
+            adopted,
+            removed = adoption.removed,
+            refused = adoption.refused,
+            stale_logs = adoption.stale_logs,
+            last_id = adoption.last_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            "adopted held terminals"
+        );
+    }
+
     fn open(&self) -> MutexGuard<'_, Open> {
         lock(&self.open)
+    }
+
+    /// Tells of terminals another server took, taken out under the lock,
+    /// and lets go of them on a thread of their own, as that joins their
+    /// threads, which may wait.
+    fn drop_replaced(&self, replaced: Vec<Arc<Terminal>>) {
+        if replaced.is_empty() {
+            return;
+        }
+        self.changes.terminals();
+        let count = replaced.len();
+        if let Err(error) = thread::Builder::new()
+            .name(REPLACED_THREAD.to_owned())
+            .spawn(move || drop(replaced))
+        {
+            tracing::warn!(%error, count, "no thread let go of terminals another server took");
+        }
+    }
+
+    /// Takes out the terminals whose holder another server attached to,
+    /// for [`Self::drop_replaced`] once the caller let go of the lock.
+    fn take_replaced(open: &mut Open) -> Vec<Arc<Terminal>> {
+        #[cfg(unix)]
+        {
+            let replaced: Vec<TerminalId> = open
+                .places
+                .iter()
+                .filter(|(_, place)| {
+                    place
+                        .terminal
+                        .as_ref()
+                        .and_then(|terminal| terminal.held())
+                        .is_some_and(Held::replaced)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            replaced
+                .iter()
+                .filter_map(|id| open.places.remove(id)?.terminal)
+                .collect()
+        }
+        #[cfg(windows)]
+        {
+            let _ = open;
+            Vec::new()
+        }
     }
 
     /// Has no terminal start inside the worktree at `root` until the claim
@@ -2164,6 +2212,28 @@ impl Terminals {
         if !cwd.is_dir() {
             return reservation.settle(Err(TerminalRefusal::NoDirectory(cwd)));
         }
+        #[cfg(unix)]
+        if let Some(holding) = &self.holding {
+            match holding.start(
+                self.caudra.as_deref(),
+                reservation.id,
+                &cwd,
+                command.clone(),
+                program.clone(),
+                self.changes.clone(),
+                self.left_running,
+            ) {
+                Ok(terminal) => return reservation.settle(Ok(terminal)),
+                Err(error @ HeldError::Unattached(_)) => {
+                    return reservation.settle(Err(TerminalRefusal::Start(Box::new(error))));
+                }
+                Err(error) => tracing::warn!(
+                    terminal = reservation.id.0,
+                    %error,
+                    "no holder started the terminal, so it runs in the server and ends with it"
+                ),
+            }
+        }
         let started = Terminal::start(
             reservation.id,
             cwd,
@@ -2226,11 +2296,18 @@ impl Terminals {
         if let Some(claimed) = open.claims.iter().find(|claimed| claimed.holds(&working)) {
             return Err(TerminalRefusal::BeingRemoved(claimed.roots[0].clone()));
         }
+        let replaced = Self::take_replaced(&mut open);
         if open.places.len() >= MAX_TERMINALS {
+            drop(open);
+            self.drop_replaced(replaced);
             tracing::warn!(max = MAX_TERMINALS, "refused a terminal beyond the limit");
             return Err(TerminalRefusal::TooMany);
         }
         let id = TerminalId(self.last_id.fetch_add(1, Ordering::Relaxed) + 1);
+        #[cfg(unix)]
+        if let Some(holding) = &self.holding {
+            holding.remember(id);
+        }
         open.places.insert(
             id,
             Place {
@@ -2238,6 +2315,8 @@ impl Terminals {
                 terminal: None,
             },
         );
+        drop(open);
+        self.drop_replaced(replaced);
         Ok(Reservation {
             terminals: self,
             id,
@@ -2245,12 +2324,17 @@ impl Terminals {
     }
 
     fn get(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRefusal> {
-        let terminal = self
-            .open()
-            .places
-            .get(&id)
-            .and_then(|place| place.terminal.clone())
-            .ok_or(TerminalRefusal::Unknown(id))?;
+        let (terminal, replaced) = {
+            let mut open = self.open();
+            let replaced = Self::take_replaced(&mut open);
+            let terminal = open
+                .places
+                .get(&id)
+                .and_then(|place| place.terminal.clone());
+            (terminal, replaced)
+        };
+        self.drop_replaced(replaced);
+        let terminal = terminal.ok_or(TerminalRefusal::Unknown(id))?;
         if self
             .roots
             .as_ref()
@@ -2262,17 +2346,22 @@ impl Terminals {
     }
 
     pub(crate) fn list(&self) -> Vec<TerminalInfo> {
-        let mut listed: Vec<TerminalInfo> = self
-            .open()
-            .places
-            .values()
-            .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
-            .filter(|info| {
-                self.roots
-                    .as_ref()
-                    .is_none_or(|roots| roots.holds(&info.cwd))
-            })
-            .collect();
+        let (mut listed, replaced): (Vec<TerminalInfo>, _) = {
+            let mut open = self.open();
+            let replaced = Self::take_replaced(&mut open);
+            let listed = open
+                .places
+                .values()
+                .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
+                .filter(|info| {
+                    self.roots
+                        .as_ref()
+                        .is_none_or(|roots| roots.holds(&info.cwd))
+                })
+                .collect();
+            (listed, replaced)
+        };
+        self.drop_replaced(replaced);
         listed.sort_by_key(|info| info.id.0);
         listed
     }
@@ -2333,7 +2422,8 @@ impl Terminals {
 
     /// Closes every terminal, as the server stops, and starts none from
     /// then on, then ends the reaper once it reaped what it holds. One still
-    /// starting is closed as its start ends.
+    /// starting is closed as its start ends. Terminals in holders run on for
+    /// the next server to adopt.
     pub(crate) fn close_every(&self) {
         let closing: Vec<Arc<Terminal>> = {
             let mut open = self.open();
@@ -2342,6 +2432,11 @@ impl Terminals {
                 .drain()
                 .filter_map(|(_, place)| place.terminal)
                 .collect()
+        };
+        #[cfg(unix)]
+        let closing = match &self.holding {
+            Some(holding) => holding.leave_running(closing),
+            None => closing,
         };
         if !closing.is_empty() {
             self.changes.terminals();
@@ -2408,13 +2503,23 @@ pub(crate) async fn open(
 ) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
     let info = spawn_blocking(move || terminals.start(request)).await??;
-    if let Ok(terminal) = state.terminals.get(info.id)
-        && let Some(asks) = lock(&terminal.asks).take()
-    {
-        let terminal = Arc::downgrade(&terminal);
-        task::spawn(open::serve(Arc::clone(&state), terminal, asks));
+    if let Ok(terminal) = state.terminals.get(info.id) {
+        serve_asks(&state, &terminal);
     }
     Ok((StatusCode::CREATED, Json(info)))
+}
+
+/// Resolves the requests to open a file that `terminal`'s programs print,
+/// from when it started, or for one a server before started, from its
+/// first socket on.
+fn serve_asks(state: &Arc<NodeState>, terminal: &Arc<Terminal>) {
+    if let Some(asks) = lock(&terminal.asks).take() {
+        task::spawn(open::serve(
+            Arc::clone(state),
+            Arc::downgrade(terminal),
+            asks,
+        ));
+    }
 }
 
 pub(crate) async fn list(State(state): State<Arc<NodeState>>) -> Json<Vec<TerminalInfo>> {
@@ -2426,7 +2531,8 @@ pub(crate) async fn resize(
     Path(id): Path<TerminalId>,
     Json(size): Json<TerminalSize>,
 ) -> Result<StatusCode, TerminalRefusal> {
-    state.terminals.get(id)?.resize(&size)?;
+    let terminal = state.terminals.get(id)?;
+    task::spawn_blocking(move || terminal.resize(&size)).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2470,6 +2576,7 @@ pub(crate) async fn connect(
     let Some(slot) = state.sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
+    serve_asks(&state, &terminal);
     let limits = state.sockets.limits();
     let policy = if let Some(policy) = &state.policy {
         let Some(admitted) = request.extensions().get::<PolicyAdmission>().cloned() else {
@@ -3314,7 +3421,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::os::fd::RawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::sync::LazyLock;
 
@@ -3333,6 +3439,7 @@ mod tests {
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use caudra_terminal_holder::session::{self, ProcessTable};
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
@@ -3358,14 +3465,6 @@ mod tests {
     /// Long enough for anything a terminal test waits for, so a terminal
     /// that never answers fails the test instead of hanging it.
     const WAIT: Duration = Duration::from_secs(30);
-    #[cfg(target_os = "linux")]
-    const THREAD: &str = "1";
-    #[cfg(target_os = "linux")]
-    const OTHER_THREAD: &str = "2";
-    #[cfg(target_os = "linux")]
-    const ZOMBIE_STAT: &str = "1 (sh) Z 1 1 1";
-    #[cfg(target_os = "linux")]
-    const RUNNING_STAT: &str = "2 (sh) S 1 1 1";
     const PIDS_MARKER: &str = "pids ";
     /// A shell and a child of it in its process group, which print their
     /// process ids and wait.
@@ -3520,16 +3619,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     const ESCAPES_HOLDING_THE_TERMINAL: &str =
         r#"exec /bin/sh -c 'setsid /bin/sh -c "echo \"pids \$\$\"; exec sleep 1000" & wait'"#;
-    const UNLISTED: &str = "the process table could not be listed";
     const LOGIN_SHELL: &str = "/bin/sh";
     const HOME_VARIABLE: &str = "HOME";
     const ASKS_ITS_NAME: &[u8] = b"echo \"argv0 $0\"\n";
     const LOGIN_SHELL_NAME: &str = "argv0 -sh";
-    const SESSION: libc::pid_t = 100;
-    const OTHER_SESSION: libc::pid_t = 999;
-    const SHELL_PID: libc::pid_t = 100;
-    const BACKGROUND_PID: libc::pid_t = 205;
-    const REUSED_PID: libc::pid_t = 300;
     /// Kills a fake process takes before it dies.
     const KILLS_TO_DIE: usize = 3;
     const PRINTS_ITS_SIZE: &str = "exec /bin/sh -c 'read x; stty size'";
@@ -3570,11 +3663,7 @@ mod tests {
     const REPLAY_CHUNKS: usize = 4;
     const LIVE_OUTPUT: &[u8] = b"live";
     const PASTE_ON: &[u8] = b"\x1b[?2004h";
-    #[cfg(target_os = "linux")]
-    const EXITS_AT_ONCE: &str = "/bin/true";
     const TOUCHES: &str = "touch";
-    /// Where a wait status holds the exit code.
-    const WAIT_STATUS_SHIFT: i32 = 8;
     const START_FAILED: &str = "no pseudo terminal";
     /// Leaves the terminal's session holding the terminal in raw mode, so it
     /// keeps all input for the process, which never reads it. A background
@@ -4029,18 +4118,9 @@ mod tests {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn alive(pid: libc::pid_t) -> bool {
-        fs::read(format!("/proc/{pid}/stat"))
-            .ok()
-            .as_deref()
-            .and_then(parse_stat)
-            .is_some_and(|stat| !stat.zombie)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn alive(pid: libc::pid_t) -> bool {
-        !zombie(pid)
+        session::runs(pid)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -4785,10 +4865,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_hides_the_terminal_the_server_runs_in() {
+    fn terminal_hides_the_terminal_and_the_service_the_server_runs_in() {
         let dir = TempDir::new().unwrap();
         let mut program = program(Some(PRINTS_ITS_ENVIRONMENT));
-        for variable in PANE_ENVIRONMENT.iter().chain(HOST_SET_VARIABLES) {
+        for variable in PANE_ENVIRONMENT
+            .iter()
+            .chain(HOST_SET_VARIABLES)
+            .chain(&SERVICE_VARIABLES)
+        {
             program.env(variable, HOST_VALUE);
         }
         let terminal = start_in(dir.path(), program);
@@ -4816,163 +4900,6 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output)
         );
-    }
-
-    /// A process table of fixed members, whose sessions may have changed
-    /// since it was read.
-    struct FakeTable {
-        /// `None` for a table that could not be listed.
-        members: Option<Vec<libc::pid_t>>,
-        sessions: HashMap<libc::pid_t, libc::pid_t>,
-        sent: Mutex<Vec<(libc::pid_t, Signal)>>,
-    }
-
-    impl ProcessTable for FakeTable {
-        fn members(&self, _session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-            self.members
-                .clone()
-                .ok_or_else(|| io::Error::other(UNLISTED))
-        }
-
-        fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
-            self.sessions.get(&pid).copied()
-        }
-
-        fn send(&self, pid: libc::pid_t, signal: Signal) {
-            lock(&self.sent).push((pid, signal));
-        }
-    }
-
-    #[test_case(Some(Signal::Hangup) ; "hangup")]
-    #[test_case(Some(Signal::Kill) ; "kill")]
-    #[test_case(None ; "count")]
-    fn session_signal_reaches_every_group_and_skips_a_reused_pid(signal: Option<Signal>) {
-        let table = FakeTable {
-            members: Some(vec![SHELL_PID, BACKGROUND_PID, REUSED_PID]),
-            sessions: HashMap::from([
-                (SHELL_PID, SESSION),
-                (BACKGROUND_PID, SESSION),
-                (REUSED_PID, OTHER_SESSION),
-            ]),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, SESSION, signal);
-
-        let expected: Vec<(libc::pid_t, Signal)> = signal
-            .map(|signal| vec![(SHELL_PID, signal), (BACKGROUND_PID, signal)])
-            .unwrap_or_default();
-        assert_eq!(found, 2);
-        assert_eq!(*lock(&table.sent), expected);
-    }
-
-    #[test]
-    fn no_session_signals_nothing() {
-        let table = FakeTable {
-            members: Some(vec![SHELL_PID]),
-            sessions: HashMap::from([(SHELL_PID, 0)]),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, 0, Some(Signal::Kill));
-
-        assert_eq!(found, 0);
-        assert!(lock(&table.sent).is_empty());
-    }
-
-    #[test_case(true ; "shell_runs")]
-    #[test_case(false ; "shell_gone")]
-    fn table_that_could_not_be_listed_signals_the_shell_and_counts_one_running(shell_runs: bool) {
-        let table = FakeTable {
-            members: None,
-            sessions: HashMap::from_iter(shell_runs.then_some((SHELL_PID, SESSION))),
-            sent: Mutex::default(),
-        };
-
-        let found = signal_session(&table, SESSION, Some(Signal::Kill));
-
-        let expected: Vec<(libc::pid_t, Signal)> = shell_runs
-            .then_some((SHELL_PID, Signal::Kill))
-            .into_iter()
-            .collect();
-        assert_eq!(found, 1);
-        assert_eq!(*lock(&table.sent), expected);
-    }
-
-    #[test_case(b"42 (\xff\xfe) S 1 42 42 0 -1", Some(Stat { session: 42, zombie: false, threads: None }) ; "name_not_utf8")]
-    #[test_case(b"42 (a) b (c) Z 1 42 77 0", Some(Stat { session: 77, zombie: true, threads: None }) ; "name_with_parentheses")]
-    #[test_case(b"42 (two\nlines and spaces) S 1 2 3 4", Some(Stat { session: 3, zombie: false, threads: None }) ; "name_with_a_newline_and_spaces")]
-    #[test_case(b"42 (sh) Z 1 42 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 3 0 100", Some(Stat { session: 77, zombie: true, threads: Some(3) }) ; "zombie_counting_its_threads")]
-    #[test_case(b"42 (cut short) S 1", None ; "too_few_fields")]
-    #[test_case(b"42 no name S 1 2 3", None ; "no_name")]
-    fn stat_fields_follow_the_last_parenthesis(stat: &[u8], expected: Option<Stat>) {
-        assert_eq!(parse_stat(stat), expected);
-    }
-
-    #[test_case(Some(Stat { session: SESSION, zombie: false, threads: Some(1) }), None, false, true ; "member")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, false, false ; "zombie")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, true, true ; "zombie_whose_other_thread_runs")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(2) }), None, false, true ; "zombie_counting_another_thread")]
-    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: None }), None, false, true ; "zombie_counting_no_threads")]
-    #[test_case(Some(Stat { session: OTHER_SESSION, zombie: true, threads: Some(2) }), None, true, false ; "other_session")]
-    #[test_case(None, Some(SESSION), false, true ; "unparsed_but_in_the_session")]
-    #[test_case(None, None, true, false ; "unparsed_and_gone")]
-    fn process_counts_by_its_stat_or_else_by_its_session(
-        stat: Option<Stat>,
-        session_of: Option<libc::pid_t>,
-        threads_run: bool,
-        member: bool,
-    ) {
-        assert_eq!(
-            in_session(stat, SESSION, || session_of, || threads_run),
-            member
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn process_runs_while_a_thread_of_it_is_no_zombie() {
-        let mut exits = Command::new(EXITS_AT_ONCE).spawn().unwrap();
-        let exited = PathBuf::from(format!("/proc/{}", exits.id()));
-        let deadline = Instant::now() + WAIT;
-        while !fs::read(exited.join(STAT))
-            .ok()
-            .as_deref()
-            .and_then(parse_stat)
-            .is_some_and(|stat| stat.zombie)
-        {
-            assert!(Instant::now() < deadline, "the child did not exit in time");
-            thread::sleep(EXIT_POLL);
-        }
-
-        let zombie_runs = threads_run(&exited);
-        let this_runs = threads_run(&PathBuf::from(format!("/proc/{}", std::process::id())));
-        exits.wait().unwrap();
-
-        assert!(!zombie_runs);
-        assert!(this_runs);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test_case(None, true ; "no_thread_list")]
-    #[test_case(Some(&[(THREAD, None)]), true ; "unreadable_thread_stat")]
-    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT))]), false ; "zombie_thread")]
-    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT)), (OTHER_THREAD, Some(RUNNING_STAT))]), true ; "running_thread")]
-    fn process_runs_unless_every_thread_reads_as_a_zombie(
-        threads: Option<&[(&str, Option<&str>)]>,
-        runs: bool,
-    ) {
-        let process = TempDir::new().unwrap();
-        for (thread, stat) in threads.into_iter().flatten() {
-            let thread = process.path().join(TASKS).join(thread);
-            fs::create_dir_all(&thread).unwrap();
-            match stat {
-                Some(stat) => fs::write(thread.join(STAT), stat).unwrap(),
-                None => fs::create_dir(thread.join(STAT)).unwrap(),
-            }
-        }
-
-        assert_eq!(threads_run(process.path()), runs);
     }
 
     #[test]
@@ -5149,22 +5076,6 @@ mod tests {
         };
 
         assert!(matches!(reaper.adopter(), Err(TerminalRefusal::NoReaper)));
-    }
-
-    #[test_case(0, Ok(vec![SHELL_PID]) ; "listed")]
-    #[test_case(1, Err(()) ; "ps_failed")]
-    fn ps_counts_only_once_it_listed_every_process(
-        code: i32,
-        members: Result<Vec<libc::pid_t>, ()>,
-    ) {
-        let listed = std::process::Output {
-            status: std::process::ExitStatus::from_raw(code << WAIT_STATUS_SHIFT),
-            stdout: format!("{SHELL_PID} {SESSION} S\n{REUSED_PID} {OTHER_SESSION} S\n{BACKGROUND_PID} {SESSION} Z\n")
-                .into_bytes(),
-            stderr: Vec::new(),
-        };
-
-        assert_eq!(ps_members(&listed, SESSION).map_err(|_| ()), members);
     }
 
     /// Holds a place for a terminal starting where no worktree is removed.
@@ -5381,7 +5292,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let terminal = start_in(dir.path(), program(Some(WAITS_FOR_INPUT)));
         drop(lock(&terminal.input).take());
-        lock(&terminal.workers)
+        lock(&terminal.pty().unwrap().workers)
             .take()
             .unwrap()
             .end(Instant::now() + JOIN_GRACE);
@@ -5396,7 +5307,7 @@ mod tests {
         };
         let pair = native_pty_system().openpty(START_SIZE).unwrap();
         let (cancel, _reader, _writer) = watched(&*pair.master).unwrap();
-        *lock(&terminal.workers) = Some(Workers {
+        *lock(&terminal.pty().unwrap().workers) = Some(Workers {
             cancel,
             threads: [blocked(), blocked()],
         });

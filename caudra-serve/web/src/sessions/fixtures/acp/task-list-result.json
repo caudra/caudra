@@ -23,42 +23,5 @@
       ],
       "reports_truncated": false
     }
-  ],
-  "workflows": [
-    {
-      "run_id": "run-1",
-      "display_name": "Review the release",
-      "workflow_name": "release-review",
-      "status": "active",
-      "phase": "Review",
-      "phases": [
-        "Plan",
-        "Review"
-      ],
-      "phase_history": [
-        {
-          "title": "Plan",
-          "started_at": 1700000000
-        },
-        {
-          "title": "Review",
-          "started_at": 1700000030
-        }
-      ],
-      "agent_budget": 8,
-      "usage": {
-        "agents_admitted": 3,
-        "tokens_used": 120000
-      },
-      "roster": [],
-      "logs": [
-        {
-          "at": 1700000031,
-          "message": "Reviewing 3 changes"
-        }
-      ],
-      "created_at": 1700000000,
-      "updated_at": 1700000031
-    }
   ]
 }

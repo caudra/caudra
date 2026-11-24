@@ -1,6 +1,6 @@
 /**
- * A value from outside the script: peer text, model output, goal reasons, workflow reports, HTTP
- * bodies, session titles. Its string form is an opaque token, so `+`, template literals, `join`
+ * A value from outside the script: peer text, model output, goal reasons, HTTP bodies,
+ * or session titles. Its string form is an opaque token, so `+`, template literals, `join`
  * and `String()` keep it untrusted, and `message()` and `set_goal()` refuse text built from it.
  * Test it with its methods, never with `===`: compare with `equals()`.
  */
@@ -57,7 +57,6 @@ type TriggerKind =
   | "goal_finished"
   | "message_received"
   | "work_finished"
-  | "workflow_finished"
   | "commission_finished"
   | "schedule";
 type SessionStatus = "working" | "needs_input" | "idle";
@@ -79,7 +78,6 @@ type PauseReason =
   | "turn_failed"
   | "session_closed"
   | "manual";
-type WorkflowStatus = "completed" | "failed" | "cancelled" | "interrupted";
 
 interface SessionView {
   readonly id: string;
@@ -108,7 +106,7 @@ interface EventBase {
 }
 
 type StartedBy =
-  | { readonly kind: "user" | "background" | "workflow" | "goal" | "mailbox" | "autopilot" | "resume" }
+  | { readonly kind: "user" | "background" | "goal" | "mailbox" | "autopilot" | "resume" }
   | { readonly kind: "automation"; readonly automation: string; readonly fire_id: string }
   | {
       readonly kind: "peer";
@@ -204,20 +202,6 @@ interface WorkFinishedEvent extends EventBase {
   readonly detail: Untrusted | null;
 }
 
-interface WorkflowFinishedEvent extends EventBase {
-  readonly trigger: "workflow_finished";
-  readonly run_id: string;
-  readonly name: string;
-  readonly workflow: string;
-  readonly status: WorkflowStatus;
-  readonly report: Untrusted | null;
-  readonly result: Untrusted | null;
-  readonly error: Untrusted | null;
-  readonly scratch_dir: string | null;
-  readonly agents: number;
-  readonly tokens: number;
-}
-
 /** A commission this session's agent requested finished, as the hub attests it. */
 interface CommissionFinishedEvent extends EventBase {
   readonly trigger: "commission_finished";
@@ -245,7 +229,6 @@ type AutomationEvent =
   | GoalFinishedEvent
   | MessageReceivedEvent
   | WorkFinishedEvent
-  | WorkflowFinishedEvent
   | CommissionFinishedEvent
   | ScheduleEvent;
 
@@ -365,13 +348,6 @@ declare function publish(topic: string, text: Text): Promise<PublishReceipt>;
 
 /** Publishes to every session; needs `"broadcast"` in `messaging.publish`. */
 declare function broadcast(text: Text): Promise<PublishReceipt>;
-
-/** Starts a workflow listed in `meta.workflows`. Its args are plain JSON. */
-declare function start_workflow(
-  name: string,
-  args: unknown,
-  options?: { agent_budget?: number },
-): Promise<{ run_id: string; name: string }>;
 
 /** Pauses this session's automations. This firing runs on to its end. */
 declare function pause_automations(reason: Text): Promise<void>;

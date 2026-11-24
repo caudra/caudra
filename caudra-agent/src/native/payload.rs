@@ -134,7 +134,6 @@ wire_unit_enum!(WireEpisodeOutcome from EpisodeOutcome {
 });
 
 wire_unit_enum!(WireDecisionFeature from DecisionFeature {
-    Workflow,
     Code,
     PermissionAdvice,
     AutoScreening,

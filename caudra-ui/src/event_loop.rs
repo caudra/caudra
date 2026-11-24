@@ -125,8 +125,8 @@ use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, FeatureMode, ModelPolicy,
-    PermissionsConfig, SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, PermissionsConfig,
+    SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -152,7 +152,6 @@ use caudra_storage::sessions::{
     SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::state::WorkspaceTabs;
-use caudra_storage::workflow::WorkflowRunStatus;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
 use caudra_workbench::WorkbenchAction;
@@ -259,7 +258,6 @@ const RELOCATION_WORKBENCH_ERR: &str =
     "Save workbench buffers and wait for workbench operations before moving sessions";
 const SOURCE_REVERT_ERR: &str = "has reverted files in this directory, so no session can move out of it yet. Open that session, then unrevert or send a prompt there";
 const RELOCATION_CHANGED_ERR: &str = "Session selection changed; reopen the relocation picker";
-const RELOCATION_WORKFLOW_ERR: &str = "Stop active or paused workflows before moving sessions";
 const RELOCATION_SHUTDOWN_ERR: &str = "Session relocation aborted before changing directories";
 const RELOCATION_ADMISSION_ERR: &str =
     "Session relocation is in progress; retry after the workspace restarts";
@@ -834,7 +832,6 @@ impl SessionRuntime {
         if envelope.run_id >= self.app.agent_first_run_id
             && envelope.subagent.is_none()
             && envelope.task.is_none()
-            && envelope.workflow.is_none()
         {
             self.app.produced_in(&envelope.event);
         }
@@ -901,8 +898,8 @@ impl SessionRuntime {
 
     /// Puts another session in this tab, in the order a session retires:
     /// `prepare` does everything that could refuse the next one, so a
-    /// refusal leaves this session running, then its automations and
-    /// workflows stop, then `commit` saves it through the shared writer and
+    /// refusal leaves this session running, then its automations
+    /// stop, then `commit` saves it through the shared writer and
     /// installs the next, whose own runtime the result opens. A session that
     /// stays after all starts them again at a boundary of its own.
     fn replace_session<Prepared, T>(
@@ -1287,25 +1284,6 @@ fn reconcile_relocation_live_version(
         return Err(RELOCATION_CHANGED_ERR.into());
     }
     expected.write_version = committed;
-    Ok(())
-}
-
-fn refuse_resumable_workflows(database: &SessionDatabase, id: SessionId) -> Result<(), String> {
-    let resumable = database
-        .load_workflow_runs(id)
-        .map_err(|error| error.to_string())?
-        .iter()
-        .any(|run| {
-            matches!(
-                run.status,
-                WorkflowRunStatus::Active
-                    | WorkflowRunStatus::Paused
-                    | WorkflowRunStatus::BudgetLimited
-            )
-        });
-    if resumable {
-        return Err(format!("{RELOCATION_WORKFLOW_ERR}: {id}"));
-    }
     Ok(())
 }
 
@@ -1966,11 +1944,8 @@ impl SpawnCtx {
         let mut admitted = self.admit_tab(tab)?;
         let remote = match &self.workspace_session {
             Some(workspace) => {
-                let (session, remote) = smol::block_on(resume_remote(
-                    admitted.session,
-                    workspace.clone(),
-                    self.config.features,
-                ))?;
+                let (session, remote) =
+                    smol::block_on(resume_remote(admitted.session, workspace.clone()))?;
                 admitted.session = session;
                 Some(remote)
             }
@@ -2182,9 +2157,6 @@ impl SpawnCtx {
         if restore_session {
             app.restore_resumed_session();
         }
-        // After the transcript exists: a card can only be brought up to date
-        // once the restore that draws it has run.
-        app.refresh_workflow_cards();
         app.set_pattern_suggestion_loader(self.pattern_suggestion_loader.clone());
         info!(
             session_id = %session_id,
@@ -2252,13 +2224,9 @@ type Resumed = Result<(AppSession, RemoteOpening), String>;
 
 /// The network round trips of opening a remote session: resuming it in `workspace` and loading
 /// the project context there.
-async fn resume_remote(
-    mut session: AppSession,
-    workspace: WorkspaceSession,
-    features: FeatureFlags,
-) -> Resumed {
+async fn resume_remote(mut session: AppSession, workspace: WorkspaceSession) -> Resumed {
     let workspace = caudra_agent::resume_workspace_session(&mut session, &workspace).await?;
-    let context = load_remote_project_context(&workspace, features)
+    let context = load_remote_project_context(&workspace)
         .await
         .map_err(|error| error.to_string())?;
     Ok((session, RemoteOpening { workspace, context }))
@@ -2483,7 +2451,7 @@ pub(crate) struct EventLoop<'t> {
     cd_saves: Option<CdSaves>,
     sandbox: Option<SandboxAttachment>,
     sandbox_control: Option<SandboxControl>,
-    sandbox_workflows: Vec<SessionTransition>,
+    sandbox_holds: Vec<SessionTransition>,
     /// The transitions a sandbox action waits on, holding input and peer runs meanwhile.
     sandbox_reserving: Option<Reservation>,
     config_reload: ConfigReload,
@@ -2511,8 +2479,6 @@ impl SessionTransition {
         true
     }
 
-    /// Holds what `source` names of a session still: its background tasks, then its workflow
-    /// runtime, which answers once the request it runs is done.
     async fn reserve_held(source: TransitionSource) -> Result<Self, String> {
         source.hold().await
     }
@@ -2523,7 +2489,7 @@ impl SessionTransition {
     ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
         let held: Vec<_> = sessions
             .into_iter()
-            .map(|runtime| runtime.handles.transition_source(true))
+            .map(|runtime| runtime.handles.transition_source())
             .collect();
         async move {
             let mut reserved = Vec::with_capacity(held.len());
@@ -2546,7 +2512,7 @@ impl SessionTransition {
     fn reserve_background_off_loop(
         handles: &AgentHandles,
     ) -> flume::Receiver<Result<Self, String>> {
-        answer_off_loop(Self::reserve_held(handles.transition_source(false)))
+        answer_off_loop(Self::reserve_held(handles.transition_source()))
     }
 }
 
@@ -2562,8 +2528,6 @@ fn answer_off_loop<T: Send + 'static>(
     answered
 }
 
-/// Every tab's transitions, reserved off the loop: a session's workflow runtime takes the
-/// suspension only once the request it runs is done. Dropped once nobody asks after it.
 struct Reservation {
     reserved: smol::Task<Result<Vec<SessionTransition>, String>>,
     asked: bool,
@@ -2601,7 +2565,7 @@ struct AskedRelocation {
 
 struct PendingRelocation {
     handoff: Handoff,
-    _workflows: Vec<SessionTransition>,
+    _holds: Vec<SessionTransition>,
 }
 
 /// A relocation or worktree change whose tabs are held still off the loop. It goes ahead once
@@ -3151,7 +3115,7 @@ impl<'t> EventLoop<'t> {
             cd_saves: None,
             sandbox: None,
             sandbox_control: None,
-            sandbox_workflows: Vec::new(),
+            sandbox_holds: Vec::new(),
             sandbox_reserving: None,
             config_reload: ConfigReload::new(settings_reloader, &cwd),
             release_rx,
@@ -3860,27 +3824,7 @@ impl<'t> EventLoop<'t> {
             return Ok(None);
         };
         self.sandbox_reserving = None;
-        let workflows = reserved?;
-        let database =
-            SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
-        for runtime in &self.sessions {
-            if database
-                .load_workflow_runs(runtime.id())
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|run| {
-                    matches!(
-                        run.status,
-                        WorkflowRunStatus::Active
-                            | WorkflowRunStatus::Paused
-                            | WorkflowRunStatus::BudgetLimited
-                    ) || run.outbox_pending
-                })
-            {
-                return Err("Finish or explicitly cancel active/pending workflows before changing sandbox authority".into());
-            }
-        }
-        Ok(Some(workflows))
+        reserved.map(Some)
     }
 
     /// Refuses a sandbox action while a tab works, blocks it, or holds unreconciled mutations.
@@ -4021,7 +3965,7 @@ impl<'t> EventLoop<'t> {
                     Ok(reservations) => {
                         self.sessions[index].app.start_transfer(command);
                         if opening && self.sessions[index].app.sandbox_live.transfer.is_some() {
-                            self.sandbox_workflows = reservations;
+                            self.sandbox_holds = reservations;
                         }
                     }
                     Err(error) => self.sessions[index].app.transfer_failed(error),
@@ -4062,8 +4006,8 @@ impl<'t> EventLoop<'t> {
                                 Ok(None) => {
                                     self.sessions[index].app.sandbox_live.queued = Some(request);
                                 }
-                                Ok(Some(workflows)) => {
-                                    self.sandbox_workflows = workflows;
+                                Ok(Some(holds)) => {
+                                    self.sandbox_holds = holds;
                                     self.sandbox_control = Some(control);
                                     return Dirty::YES;
                                 }
@@ -4117,9 +4061,9 @@ impl<'t> EventLoop<'t> {
                 };
                 match admitted {
                     Ok(None) => self.sessions[index].app.sandbox_live.queued = Some(request),
-                    Ok(Some(workflows)) => {
+                    Ok(Some(holds)) => {
                         if transition {
-                            self.sandbox_workflows = workflows;
+                            self.sandbox_holds = holds;
                         }
                         self.sessions[index].app.start_sandbox_live(*request);
                     }
@@ -4128,18 +4072,18 @@ impl<'t> EventLoop<'t> {
                 dirty = Dirty::YES;
             }
             if let Some(attachment) = self.sessions[index].app.sandbox_live.attachment.take() {
-                let reserved = if self.sandbox_workflows.is_empty() {
+                let reserved = if self.sandbox_holds.is_empty() {
                     self.sandbox_gate(true)
                 } else if self.sessions.iter().all(SessionRuntime::quiescent) {
-                    Ok(Some(std::mem::take(&mut self.sandbox_workflows)))
+                    Ok(Some(std::mem::take(&mut self.sandbox_holds)))
                 } else {
-                    self.sandbox_workflows.clear();
+                    self.sandbox_holds.clear();
                     Err(CWD_BUSY_ERR.into())
                 };
                 match reserved {
                     Ok(None) => self.sessions[index].app.sandbox_live.attachment = Some(attachment),
-                    Ok(Some(workflows)) => {
-                        self.sandbox_workflows = workflows;
+                    Ok(Some(holds)) => {
+                        self.sandbox_holds = holds;
                         self.sandbox = Some(attachment);
                     }
                     Err(error) => self.sessions[index].app.sandbox_failed(error),
@@ -4155,7 +4099,7 @@ impl<'t> EventLoop<'t> {
         if self.sandbox.is_none()
             && self.sandbox_control.is_none()
             && SessionTransition::release_settled(
-                &mut self.sandbox_workflows,
+                &mut self.sandbox_holds,
                 self.sessions.iter().map(|runtime| &*runtime.app),
             )
         {
@@ -4779,7 +4723,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Clears the way for deleting the focused session: a fresh session takes
-    /// its place first, so the retiring one's automations and workflows stop
+    /// its place first, so the retiring one's automations stop
     /// before its rows go. The returned lease keeps it claimed meanwhile.
     fn replace_focused_for_delete(&mut self) -> Result<Arc<SessionLease>, String> {
         let focused = &self.sessions[self.focused];
@@ -5307,11 +5251,7 @@ impl<'t> EventLoop<'t> {
             then,
             joined,
             loading,
-            resume: Some(Box::pin(resume_remote(
-                session,
-                workspace,
-                self.ctx.config.features,
-            ))),
+            resume: Some(Box::pin(resume_remote(session, workspace))),
         });
         self.resume_next();
     }
@@ -5933,15 +5873,15 @@ impl<'t> EventLoop<'t> {
             return;
         };
         let idx = self.position(asker).unwrap_or(self.focused);
-        match reserved.and_then(|workflows| {
+        match reserved.and_then(|holds| {
             self.confirm_handoff(&mut handoff)?;
-            Ok(workflows)
+            Ok(holds)
         }) {
-            Ok(workflows) => {
+            Ok(holds) => {
                 self.focused = idx;
                 self.relocation = Some(PendingRelocation {
                     handoff,
-                    _workflows: workflows,
+                    _holds: holds,
                 });
             }
             Err(error) => self.sessions[idx].app.flash(error),
@@ -5957,9 +5897,6 @@ impl<'t> EventLoop<'t> {
         self.workspace_change_free()?;
         let database =
             SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
-        for expected in &request.sessions {
-            refuse_resumable_workflows(&database, expected.id)?;
-        }
         let current = database
             .local_session_locations()
             .map_err(|error| error.to_string())?;
@@ -6372,7 +6309,6 @@ impl<'t> EventLoop<'t> {
                 .map_err(|error| error.to_string())?;
             let ids: Vec<_> = moving.iter().map(|runtime| runtime.id()).collect();
             for runtime in &moving {
-                refuse_resumable_workflows(&database, runtime.id())?;
                 refuse_pending_source_revert(&database, &runtime.app.state.session.cwd, &ids)?;
             }
         }
@@ -6543,13 +6479,7 @@ impl<'t> EventLoop<'t> {
                         .flash("cd: session workspace binding is unavailable".into());
                     return;
                 };
-                spawn_remote_cd(
-                    workspace,
-                    binding,
-                    path,
-                    self.ctx.config.features,
-                    runtime.shell_tx.clone(),
-                );
+                spawn_remote_cd(workspace, binding, path, runtime.shell_tx.clone());
             }
             Action::ChangeModel(spec) => {
                 match self.apply_own(idx, |reply| ControlRequest::SetModel { spec, reply }) {
@@ -7110,11 +7040,6 @@ impl<'t> EventLoop<'t> {
         for root in &root_mcps {
             root.kill_process_groups();
         }
-        // The order headless closes a session in, ending in one final save:
-        // automations; runs, subagents, background tasks and workflows, whose
-        // runs are journaled while the store is still open; the loops, whose
-        // assemblers and sidecars report last; their events; the permissions
-        // and the rest of the record; the barrier.
         for rt in &mut self.sessions {
             rt.close_peer();
             rt.app.prepare_shutdown();
@@ -7381,7 +7306,6 @@ mod tests {
     use crate::app::queue::REMOTE_PROMPT;
     use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
-    use crate::app::workflow::tests::run as workflow_run;
     use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
@@ -7392,8 +7316,7 @@ mod tests {
     use caudra_agent::McpConfigErrors;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
-    use caudra_agent::session::control::{CancelTarget, ControlReply, Leave, SessionCommand};
-    use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
+    use caudra_agent::session::control::{ControlReply, Leave, SessionCommand};
     use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
@@ -7412,7 +7335,6 @@ mod tests {
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::{ControllerId, ItemId, MessageId};
     use caudra_storage::sessions::{PendingConversationRevert, PermissionMode, hold_lease_catalog};
-    use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
@@ -7821,7 +7743,6 @@ mod tests {
         let mut reservations = vec![
             smol::block_on(SessionTransition::reserve_held(TransitionSource::Local {
                 background: Some(tasks.clone()),
-                workflow: None,
             }))
             .unwrap(),
         ];
@@ -7910,72 +7831,6 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    /// A stop the session's runtime fails reaches its tab, which flashes why, holds its wakes
-    /// as a failed stop, and reads the runtime's refusal.
-    #[test]
-    fn a_failed_runtime_stop_reaches_the_tab() {
-        const STOP_FAILURE_UNSHOWN: &str = "the tab never heard that its runtime's stop failed";
-        const QUEUE_DISPATCHED_PAST_FAILED_STOP: &str =
-            "queued work would dispatch while the runtime's last stop failed";
-        const STOP_DEADLINE: Duration = Duration::from_secs(5);
-        let (runtime, ctx) = idle_runtime_configured(|ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        assert!(
-            runtime.handles.workflow_handle().is_some(),
-            "{STOP_FAILURE_UNSHOWN}"
-        );
-        runtime.handles.abandon_workflow();
-        let control = runtime
-            .app
-            .session_runtime
-            .clone()
-            .expect(STOP_FAILURE_UNSHOWN);
-        let (reply, _answer) = ControlReply::channel();
-        control
-            .request(
-                SessionCommand::CancelRun {
-                    target: CancelTarget::Current,
-                    reply,
-                }
-                .into(),
-            )
-            .unwrap();
-        let reload =
-            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-
-        let deadline = Instant::now() + STOP_DEADLINE;
-        while event_loop.sessions[0]
-            .app
-            .wakes_suppressed_reason
-            .as_deref()
-            != Some(WAKES_SUPPRESSED_STOP_FAILED)
-        {
-            let wake = event_loop
-                .next_wake(deadline.saturating_duration_since(Instant::now()))
-                .expect(STOP_FAILURE_UNSHOWN);
-            event_loop.handle_wake(wake).unwrap();
-        }
-
-        let app = &event_loop.sessions[0].app;
-        let error = WorkflowError::Unavailable.to_string();
-        assert_eq!(app.status_bar.flash_text(), Some(error.as_str()));
-        assert_eq!(
-            app.background_delivery.stop_latch.refusal(),
-            Some(STOP_FAILED_REFUSAL)
-        );
-        assert!(
-            !app.queue
-                .sender()
-                .expect(STOP_FAILURE_UNSHOWN)
-                .dispatch_guard_allows(),
-            "{QUEUE_DISPATCHED_PAST_FAILED_STOP}"
-        );
-        event_loop.sessions.remove(0).handles.cancel();
-    }
-
     /// A local `/cd` refuses while another workspace transition holds the tab's background
     /// tasks, and leaves the process and the tab where they were.
     #[test]
@@ -8004,8 +7859,7 @@ mod tests {
     }
 
     const TRANSITION_KEPT: &str = "a tab's transition must let its session's tasks go once dropped";
-    const RESERVATION_LANDED_EARLY: &str =
-        "a transition must wait out its session's busy workflow runtime";
+    const RESERVATION_LANDED_EARLY: &str = "a transition must wait out its session's busy tasks";
 
     /// Whether `background` can be held again before the deadline.
     fn let_go_by_deadline(background: &BackgroundTasks) -> bool {
@@ -8027,7 +7881,7 @@ mod tests {
         let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
         let reserve = || {
             smol::block_on(SessionTransition::reserve_held(
-                runtime.handles.transition_source(true),
+                runtime.handles.transition_source(),
             ))
         };
 
@@ -8043,37 +7897,25 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    /// A transition the tab gives up while its session's busy workflow runtime keeps it waiting
-    /// holds nothing once the runtime is done, wherever the session runs.
     #[test]
     fn a_transition_given_up_before_it_held_leaves_the_session_free() {
-        let (runtime, _ctx) = idle_runtime_configured(|ctx| {
-            ctx.background_enabled = true;
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
+        let (runtime, _ctx) = idle_runtime_with_background();
         let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
-        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
-        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let gate = smol::block_on(background.admission()).unwrap();
         let mut reserving = Box::pin(SessionTransition::reserve_held(
-            runtime.handles.transition_source(true),
+            runtime.handles.transition_source(),
         ));
         let waiting = future::block_on(future::poll_once(&mut reserving)).is_none();
 
         drop(reserving);
         let (reply, answer) = ControlReply::channel();
-        runtime.handles.forward(SessionCommand::HoldTransition {
-            hold: false,
-            workflow: false,
-            reply,
-        });
+        runtime
+            .handles
+            .forward(SessionCommand::HoldTransition { hold: false, reply });
         let _ = answer.recv_timeout(OPEN_DEADLINE);
-        let _ = lift.send(());
+        drop(gate);
         let let_go = let_go_by_deadline(&background);
 
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
         assert!(waiting, "{RESERVATION_LANDED_EARLY}");
         assert!(let_go, "{TRANSITION_KEPT}");
         runtime.handles.cancel();
@@ -8705,7 +8547,6 @@ mod tests {
                 control: None,
             }),
             task: None,
-            workflow: None,
         };
         assert_eq!(is_current_top_level(STATUS_RUN_ID, &envelope), expected);
     }
@@ -9269,7 +9110,7 @@ mod tests {
             cd_saves: None,
             sandbox: None,
             sandbox_control: None,
-            sandbox_workflows: Vec::new(),
+            sandbox_holds: Vec::new(),
             sandbox_reserving: None,
             config_reload,
             release_rx: None,
@@ -9426,7 +9267,6 @@ mod tests {
                 },
                 subagent: None,
                 run_id: runtime.app.run_id,
-                workflow: None,
             })
             .unwrap();
     }
@@ -9549,7 +9389,6 @@ mod tests {
                 event,
                 subagent: None,
                 run_id: runtime.app.run_id,
-                workflow: None,
             })
             .unwrap();
     }
@@ -9722,7 +9561,7 @@ mod tests {
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.input_box.set_input(RESTORED_DRAFT.into());
         let reserved = smol::block_on(SessionTransition::reserve_held(
-            runtime.handles.transition_source(true),
+            runtime.handles.transition_source(),
         ))
         .unwrap();
         runtime.restore_transitions.push(reserved);
@@ -10326,16 +10165,20 @@ mod tests {
         })
     }
 
-    /// Binds tab 0's session to the remote workspace, working in `REMOTE_CWD`,
-    /// and leaves a workflow run active there, so a new session opens in a
-    /// tab of its own.
+    /// A remote session with an unfinished child task opens new sessions in a separate tab.
     fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
         let tab = &mut event_loop.sessions[0];
         let mut session =
             AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
         session.id = tab.app.state.session.id;
         tab.app.state.session = Arc::new(session);
-        tab.app.workflow.apply(workflow_run(RunStatus::Active));
+        tab.app.chats.push(crate::chat::Chat::subagent(
+            REMOTE_CWD,
+            REMOTE_CWD.to_owned(),
+            Path::new(REMOTE_CWD),
+            UiConfig::default(),
+            EventHandle::inert(),
+        ));
     }
 
     /// `/new` in a busy tab, then a focus on a session nobody stored, which
@@ -10654,7 +10497,7 @@ mod tests {
                 main_root: cwd,
                 branch: None,
             })),
-            _workflows: Vec::new(),
+            _holds: Vec::new(),
         });
 
         let handed = event_loop
@@ -10700,7 +10543,7 @@ mod tests {
 
     /// Lifts `barrier` once the returned sender is heard from or the deadline passes. The
     /// thread returns whether the deadline passed first.
-    fn lift_when_told(barrier: flume::Sender<()>) -> (flume::Sender<()>, JoinHandle<bool>) {
+    fn lift_when_told(barrier: impl Send + 'static) -> (flume::Sender<()>, JoinHandle<bool>) {
         let (told, heard) = flume::bounded(1);
         let watchdog = thread::spawn(move || {
             let stalled = heard.recv_timeout(OPEN_DEADLINE).is_err();
@@ -10762,28 +10605,19 @@ mod tests {
     }
 
     const RESERVE_STALLED: &str = "a sandbox action must not wait on the loop for its reservation";
-    const PARK_NEVER_ENTERED: &str = "the workflow runtime never took the parking request";
     const RESERVATION_UNLANDED: &str = "the sandbox action never got the tab's reservation";
     const KEY_TAKEN_WHILE_RESERVING: &str = "a key pressed while a sandbox action reserves waits";
     const KEY_UNTAKEN_ONCE_RESERVED: &str = "a key held while a sandbox action reserved is taken";
 
-    /// A sandbox action reserves the tabs' workflows off the loop: while the workflow runtime
-    /// is busy, the tab paints and holds the keys pressed, then the action goes ahead and the
-    /// tab takes them.
     #[test]
-    fn a_sandbox_action_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
-        let (runtime, ctx) = idle_runtime_configured(|ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+    fn a_sandbox_action_never_waits_on_the_loop_for_task_admission() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let lift = smol::block_on(background.admission()).unwrap();
         let cwd = PathBuf::from(&runtime.app.state.session.cwd);
         let reload = config_reload::tests::tab_roots_only(&cwd);
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
         let (reserving, watchdog) = lift_when_told(lift);
 
         let first = event_loop.sandbox_gate(false);
@@ -10796,7 +10630,6 @@ mod tests {
         let _ = reserving.send(());
 
         assert!(!watchdog.join().unwrap(), "{RESERVE_STALLED}");
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
         assert!(matches!(first, Ok(None)), "{RESERVE_STALLED}");
         assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
         let deadline = Instant::now() + OPEN_DEADLINE;
@@ -10809,7 +10642,7 @@ mod tests {
             }
         };
         assert_eq!(
-            admitted.map(|reserved| reserved.map(|workflows| workflows.len())),
+            admitted.map(|reserved| reserved.map(|holds| holds.len())),
             Ok(Some(1)),
             "{RESERVATION_UNLANDED}"
         );
@@ -10826,24 +10659,17 @@ mod tests {
     const CD_STALLED: &str = "a local cd must not wait on the loop for the tabs it moves";
     const CD_UNLANDED: &str = "the tab never moved once the tabs it moves were held";
 
-    /// A local `/cd` holds the tabs it moves still off the loop: while the workflow runtime is
-    /// busy, the tab paints and holds the keys pressed, then it moves and takes them.
     #[test]
-    fn a_local_cd_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
-        let (runtime, ctx) = idle_runtime_configured(|ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+    fn a_local_cd_never_waits_on_the_loop_for_task_admission() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let lift = smol::block_on(background.admission()).unwrap();
         let destination = tempfile::tempdir().unwrap();
         let cwd = canonical_cwd(destination.path()).unwrap();
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
         let (reserving, watchdog) = lift_when_told(lift);
 
         event_loop.change_working_directory(0, cwd.clone());
@@ -10856,7 +10682,6 @@ mod tests {
         let _ = reserving.send(());
 
         assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
         assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
         drive_while(&mut event_loop, |event_loop| {
             event_loop.sessions[0].stepping() || !event_loop.input.receiver().is_empty()
@@ -10918,27 +10743,19 @@ mod tests {
         });
     }
 
-    /// A relocation or worktree change holds every tab still off the loop: while the workflow
-    /// runtime is busy, the tab paints and holds the keys pressed, and the change goes ahead
-    /// once the tabs are held.
     #[test_case(ask_relocation; "relocation")]
     #[test_case(ask_worktree_close; "worktree")]
-    fn a_workspace_change_never_waits_on_the_loop_for_a_busy_workflow_runtime(
+    fn a_workspace_change_never_waits_on_the_loop_for_task_admission(
         ask: fn(&mut EventLoop<'_>, &Path),
     ) {
-        let (runtime, ctx) = idle_runtime_configured(|ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let lift = smol::block_on(background.admission()).unwrap();
         let destination = tempfile::tempdir().unwrap();
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
         let (reserving, watchdog) = lift_when_told(lift);
 
         ask(&mut event_loop, destination.path());
@@ -10961,7 +10778,6 @@ mod tests {
         let _ = reserving.send(());
 
         assert!(!watchdog.join().unwrap(), "{RELOCATION_STALLED}");
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
         assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
         drive_while(&mut event_loop, |event_loop| {
             event_loop.relocation_reserving.is_some()
@@ -10982,23 +10798,15 @@ mod tests {
     const KEY_UNTAKEN_WHILE_HOLDING: &str =
         "a key pressed while a runtime's restore holds the tabs is taken";
 
-    /// A restore the tab's runtime runs has the loop hold its workspace's tabs off the loop:
-    /// while the workflow runtime is busy, the tab paints and takes keys, and the runtime hears
-    /// its hold once the tabs are held.
     #[test]
-    fn a_runtime_restore_hold_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
-        let (runtime, ctx) = idle_runtime_configured(|ctx| {
-            ctx.config.features = ctx.config.features.with(Feature::Workflows);
-        });
-        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
-        let (entered, parked) = flume::bounded(1);
-        let (lift, release) = flume::bounded(1);
-        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+    fn a_runtime_restore_hold_never_waits_on_the_loop_for_task_admission() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let lift = smol::block_on(background.admission()).unwrap();
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
         let (reserving, watchdog) = lift_when_told(lift);
         let (reply, answer) = flume::bounded(1);
         let session = event_loop.sessions[0].id();
@@ -11021,7 +10829,6 @@ mod tests {
         let _ = reserving.send(());
 
         assert!(!watchdog.join().unwrap(), "{RESTORE_HOLD_STALLED}");
-        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
         assert!(taken, "{KEY_UNTAKEN_WHILE_HOLDING}");
         let hold = answer.recv_timeout(OPEN_DEADLINE);
         assert!(matches!(hold, Ok(Some(_))), "{RESTORE_HOLD_UNANSWERED}");
@@ -11050,7 +10857,6 @@ mod tests {
             },
             subagent: None,
             run_id: event_loop.sessions[0].app.run_id,
-            workflow: None,
         })
         .unwrap();
         hub.close();

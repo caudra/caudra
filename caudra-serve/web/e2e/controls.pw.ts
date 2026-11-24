@@ -43,17 +43,12 @@ import {
   SESSION_CANCEL,
   SESSION_REVERT,
   UNREVERT_FEATURE,
-  WORKFLOW_FEATURE,
 } from "../client/src/acp/controls"
 import { MENU_LABELS, NEXT_LABEL } from "../client/src/composer/send-keys"
 import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
 import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../client/src/controls/model"
 import { CLEAR_GOAL_TITLE, GOAL_ACTIONS } from "../src/controls/model"
 
-const NOT_OFFERED = [
-  WORKFLOW_FEATURE,
-  AUTOMATION_FEATURE,
-]
 const COMPACTED = "Context compacted"
 const STOPPED = "Stopped."
 const BEHIND_COMPACT = "Wait behind the compact."
@@ -151,7 +146,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
     expect(features).toEqual(
       expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, GOAL_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE]),
     )
-    expect(features.filter((feature) => NOT_OFFERED.includes(feature))).toEqual([])
+    expect(features).not.toContain(AUTOMATION_FEATURE)
     await chatAction(page, "open-controls", phone)
     await expect(page.getByRole("button", { name: AUTOPILOT_LABEL, exact: true })).toHaveAttribute("aria-pressed", "false")
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()

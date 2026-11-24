@@ -1522,7 +1522,6 @@ fn builtin_rows(
     let ctx = DescriptionContext {
         filter,
         audience: ToolAudience::MAIN,
-        workflows_available: false,
         permissions: None,
     };
     let mut rows: Vec<ToolRow> = registry
@@ -1762,7 +1761,6 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
     let ctx = DescriptionContext {
         filter: &filter,
         audience: ToolAudience::MAIN,
-        workflows_available: false,
         permissions: None,
     };
     let vars = if runtime.is_remote() {
@@ -2027,7 +2025,6 @@ pub fn prompt(
     let ctx = DescriptionContext {
         filter: &filter,
         audience,
-        workflows_available: false,
         permissions: None,
     };
     let definitions = inspection_definitions(
@@ -2551,7 +2548,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             },
             &config.agent,
@@ -2610,7 +2606,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             },
             &config.agent,
@@ -2654,7 +2649,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience,
-                workflows_available: false,
                 permissions: None,
             },
             &AgentConfig::default(),
@@ -2707,7 +2701,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             },
             &config,
@@ -2741,7 +2734,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             },
             &AgentConfig::default(),
@@ -2775,7 +2767,6 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
                 permissions: None,
             },
             &config.agent,

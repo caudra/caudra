@@ -89,7 +89,6 @@ pub enum ActionKind {
     Send,
     Publish,
     Broadcast,
-    StartWorkflow,
     Pause,
     Done,
     Log,
@@ -118,7 +117,6 @@ pub enum ActionRequest {
     Broadcast {
         text: String,
     },
-    StartWorkflow(WorkflowRequest),
     /// Sets the session's pause latch. Other firings stop, but the calling firing runs on to its
     /// end, so it can still notify about the pause.
     Pause {
@@ -235,16 +233,6 @@ pub struct SendRequest {
     pub reply_to: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WorkflowRequest {
-    /// A name the engine found in `meta.workflows`.
-    pub name: String,
-    /// Plain JSON: untrusted values lose their mark, as workflow args are data.
-    pub args: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_budget: Option<u32>,
-}
-
 /// What the host answers. Serialized, it is the journal's result body.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -254,7 +242,6 @@ pub enum ActionReply {
     Http(HttpResponse),
     Sent(SendReceipt),
     Published(PublishReceipt),
-    WorkflowStarted(WorkflowStarted),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,12 +313,6 @@ pub enum RecipientStatus {
 pub struct QueuedWork {
     pub group: String,
     pub work: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowStarted {
-    pub run_id: String,
-    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -420,7 +401,6 @@ impl ActionKind {
             Self::Send => "send",
             Self::Publish => "publish",
             Self::Broadcast => "broadcast",
-            Self::StartWorkflow => "start_workflow",
             Self::Pause => "pause",
             Self::Done => "done",
             Self::Log => "log",
@@ -456,7 +436,6 @@ impl ActionRequest {
             Self::Send(_) => ActionKind::Send,
             Self::Publish { .. } => ActionKind::Publish,
             Self::Broadcast { .. } => ActionKind::Broadcast,
-            Self::StartWorkflow(_) => ActionKind::StartWorkflow,
             Self::Pause { .. } => ActionKind::Pause,
             Self::Done { .. } => ActionKind::Done,
             Self::Log { .. } => ActionKind::Log,

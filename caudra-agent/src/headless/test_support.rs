@@ -38,7 +38,6 @@ use caudra_storage::sessions::{
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workflow::{RunSnapshot, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::WorkspaceSession;
 use flume::Receiver;
 use futures_lite::future;
@@ -91,7 +90,6 @@ use crate::tools::{LocalTools, PermissionScopes, ToolRegistry};
 use crate::types::SubagentInfo;
 #[cfg(unix)]
 use crate::types::ToolDoneEvent;
-use crate::workflow::WorkflowHandle;
 use crate::worktree::CLOSING_WITHIN;
 use crate::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, AnswerBroker, DoneReason, Envelope,
@@ -360,39 +358,23 @@ pub(super) fn stored(tmp: &TempDir) -> bool {
     StoredSession::load(session_id(), &StateDir::from_path(tmp.path().to_path_buf())).is_ok()
 }
 
-pub(super) const WORKFLOW_NAME: &str = "echo";
-
-pub(super) const WORKFLOW_SOURCE: &str = r#"
-export const meta = { name: "echo", description: "A test workflow" };
-const first = await agent("hello", { label: "worker" });
-return { report: first.output };
-"#;
-
-const PROJECT_WORKFLOWS: &str = ".caudra/workflows";
-
-const WORKFLOW_EXTENSION: &str = "ts";
-
 const AUTOMATION_EXTENSION: &str = "ts";
 
 pub(super) const ANSWER: &str = "the worker's findings";
 
-pub(super) const PROMPT: &str = "what did the workflow find?";
+pub(super) const PROMPT: &str = "what did the worker find?";
 
 pub(super) const SECOND_PROMPT: &str = "and now?";
 
 pub(super) const RETRIED_PROMPT: &str = "and instead?";
 
-pub(super) const COMPLETION_HEADING: &str = "Workflow echo (echo) finished with status completed.";
-
 pub(super) const EVENTS_CLOSED: &str = "the session dropped its event channel";
-
-pub(super) const NO_RUNTIME: &str = "the session must attach a workflow runtime";
-
-pub(super) const REPORTED_ONCE: &str = "a completion is reported in one prompt only";
 
 const TITLE_TEST_DEADLINE: Duration = Duration::from_secs(30);
 
 pub(super) const TURN_NEVER_ENDED: &str = "the turn never ended";
+
+pub(super) const NO_RUNTIME: &str = "the session must attach a background runtime";
 
 pub(super) const TITLE_NEVER_ARRIVED: &str = "the title never arrived";
 
@@ -506,9 +488,8 @@ impl Provider for ScriptedProvider {
 
 pub(super) const REMOTE_PLATFORM: &str = "sandbox-os";
 
-/// An interactive session over a scripted provider, with one project
-/// workflow on disk and a runtime attached.
-pub(super) struct WorkflowSession {
+/// An interactive session over a scripted provider.
+pub(super) struct TestSession {
     pub(super) _temp: TempDir,
     pub(super) state_dir: StateDir,
     pub(super) project: PathBuf,
@@ -545,17 +526,11 @@ pub(super) struct WorkflowSession {
     pub(super) handed: bool,
 }
 
-impl WorkflowSession {
+impl TestSession {
     pub(super) fn new(hang: bool) -> Self {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
-        let workflows = project.join(PROJECT_WORKFLOWS);
-        std::fs::create_dir_all(&workflows).unwrap();
-        std::fs::write(
-            workflows.join(format!("{WORKFLOW_NAME}.{WORKFLOW_EXTENSION}")),
-            WORKFLOW_SOURCE,
-        )
-        .unwrap();
+        std::fs::create_dir_all(&project).unwrap();
         let (started_tx, started) = flume::unbounded();
         Self {
             state_dir: StateDir::from_path(temp.path().to_path_buf()),
@@ -610,44 +585,36 @@ impl WorkflowSession {
         }
     }
 
-    pub(super) async fn spawn(&self, workflows: bool) -> InteractiveHandle {
-        self.spawn_in(workflows, None).await
+    pub(super) async fn spawn(&self) -> InteractiveHandle {
+        self.spawn_in(None).await
     }
 
-    pub(super) async fn spawn_in(
-        &self,
-        workflows: bool,
-        workspace: Option<WorkspaceSession>,
-    ) -> InteractiveHandle {
-        self.spawn_session(workflows, workspace, false).await
+    pub(super) async fn spawn_in(&self, workspace: Option<WorkspaceSession>) -> InteractiveHandle {
+        self.spawn_session(workspace, false).await
     }
 
     pub(super) async fn spawn_session(
         &self,
-        workflows: bool,
         workspace: Option<WorkspaceSession>,
         background: bool,
     ) -> InteractiveHandle {
-        self.spawn_with(workflows, workspace, background, None, None)
-            .await
+        self.spawn_with(workspace, background, None, None).await
     }
 
     pub(super) async fn spawn_with(
         &self,
-        workflows: bool,
         workspace: Option<WorkspaceSession>,
         background: bool,
         automations: Option<AutomationParams>,
         autopilot: Option<AutopilotParams>,
     ) -> InteractiveHandle {
-        self.try_spawn_with(workflows, workspace, background, automations, autopilot)
+        self.try_spawn_with(workspace, background, automations, autopilot)
             .await
             .unwrap()
     }
 
     pub(super) async fn try_spawn_with(
         &self,
-        workflows: bool,
         workspace: Option<WorkspaceSession>,
         background: bool,
         automations: Option<AutomationParams>,
@@ -668,12 +635,9 @@ impl WorkflowSession {
         };
         let context = match &workspace {
             Some(workspace) => Some(
-                crate::remote_project_context::load_remote_project_context(
-                    workspace,
-                    FeatureFlags::all(),
-                )
-                .await
-                .unwrap(),
+                crate::remote_project_context::load_remote_project_context(workspace)
+                    .await
+                    .unwrap(),
             ),
             None => None,
         };
@@ -740,7 +704,6 @@ impl WorkflowSession {
             plugin_rules: Arc::default(),
             local_tools: LocalTools::default(),
             mcp_elicitors: None,
-            workflow_mode: workflows.then(|| Arc::new(|| AgentMode::Build) as ModeResolver),
             workspace_binding: binding,
             remote_environment: workspace.as_ref().map(|_| RemoteEnvironment {
                 cwd: cwd.to_string_lossy().into_owned(),
@@ -888,7 +851,6 @@ pub(super) async fn admit_background_child(
                 model: Default::default(),
                 output_schema: None,
                 call_id: id.into(),
-                provenance: None,
             },
             true,
         )
@@ -1109,7 +1071,7 @@ pub(super) fn submit_plan_choice(
 pub(super) const ASIDE_QUESTION: &str = "which file holds the parser?";
 
 /// Holds every request the provider receives from now on, unanswered.
-pub(super) fn hold_requests(session: &WorkflowSession) -> flume::Sender<StreamResponse> {
+pub(super) fn hold_requests(session: &TestSession) -> flume::Sender<StreamResponse> {
     let (unanswered, held) = flume::unbounded();
     *session.provider.responses.lock().unwrap() = Some(held);
     session.started.drain();
@@ -1174,7 +1136,7 @@ pub(super) const MODE_MODEL_NOT_TAKEN: &str =
 
 /// Lets the session create its plan, which a state dir others can read refuses.
 #[cfg(unix)]
-pub(super) fn plan_ready(session: &WorkflowSession) {
+pub(super) fn plan_ready(session: &TestSession) {
     std::fs::set_permissions(
         session.state_dir.persistent_path(),
         Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
@@ -1221,58 +1183,6 @@ pub(super) async fn state_changes(
             if done {
                 return changes;
             }
-        }
-    }
-}
-
-/// Trusts the project script by the digest the catalog reports, as an SDK
-/// client would, and starts it.
-pub(super) async fn trust_and_start(workflow: &WorkflowHandle) -> RunSnapshot {
-    let Ok(WorkflowResponse::Catalog(catalog)) = workflow.request(WorkflowRequest::List).await
-    else {
-        panic!("expected the catalog");
-    };
-    let digest = catalog
-        .entries
-        .iter()
-        .find(|entry| entry.name == WORKFLOW_NAME)
-        .expect("the project workflow is listed")
-        .digest
-        .clone();
-    workflow
-        .request(WorkflowRequest::Trust {
-            name: WORKFLOW_NAME.into(),
-            digest,
-        })
-        .await
-        .unwrap();
-    match workflow
-        .request(WorkflowRequest::Start(caudra_workflow::LaunchRequest {
-            name: WORKFLOW_NAME.into(),
-            args: serde_json::json!({}),
-            agent_budget: None,
-        }))
-        .await
-    {
-        Ok(WorkflowResponse::Started(run)) => *run,
-        other => panic!("expected a started run, got {other:?}"),
-    }
-}
-
-pub(super) async fn wait_for_run(events: &NativeSubscription, run_id: &str, status: RunStatus) {
-    loop {
-        let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
-        if let AgentEvent::Workflow(event) = &envelope.event
-            && let WorkflowEvent::Snapshot(snapshot) = event.as_ref()
-            && snapshot.run_id == run_id
-        {
-            if snapshot.status == status {
-                return;
-            }
-            assert!(
-                !snapshot.status.is_terminal(),
-                "unexpected workflow outcome: {snapshot:?}"
-            );
         }
     }
 }
@@ -1351,7 +1261,7 @@ pub(super) async fn turn_run_id(events: &NativeSubscription) -> u64 {
     }
 }
 
-pub(super) fn last_request_texts(session: &WorkflowSession) -> Vec<String> {
+pub(super) fn last_request_texts(session: &TestSession) -> Vec<String> {
     let requests = session.provider.requests.lock().unwrap();
     requests
         .last()
@@ -1413,11 +1323,11 @@ pub(super) const IDLE_CARRIES_RUN: &str = "idle must carry who started the perio
 
 pub(super) const REFUSAL_NOTICED: &str = "a refused claimed goal must reach the host as a notice";
 
-/// A [`WorkflowSession`] with its workflow runtime, as an SDK session has one, that serves
+/// A [`TestSession`] with background tasks, as an SDK session has them, that serves
 /// automations from its own user scripts on a fake clock, and falls back to plan mode for a
 /// run no prompt came before.
 pub(super) struct AutomatedSession {
-    pub(super) session: WorkflowSession,
+    pub(super) session: TestSession,
     pub(super) config_dir: TempDir,
     pub(super) clock: Arc<FakeClock>,
 }
@@ -1425,7 +1335,7 @@ pub(super) struct AutomatedSession {
 impl AutomatedSession {
     pub(super) fn new() -> Self {
         Self {
-            session: WorkflowSession::new(false),
+            session: TestSession::new(false),
             config_dir: TempDir::new().unwrap(),
             clock: FakeClock::new(AUTOMATION_START_MS),
         }
@@ -1477,7 +1387,7 @@ impl AutomatedSession {
             armings,
         };
         self.session
-            .spawn_with(true, None, true, Some(automations), None)
+            .spawn_with(None, true, Some(automations), None)
             .await
     }
 }
@@ -1775,10 +1685,10 @@ pub(super) fn child() -> SubagentInfo {
     }
 }
 
-pub(super) fn tab_session(tab: TabRuntime) -> WorkflowSession {
-    WorkflowSession {
+pub(super) fn tab_session(tab: TabRuntime) -> TestSession {
+    TestSession {
         tab,
-        ..WorkflowSession::new(false)
+        ..TestSession::new(false)
     }
 }
 
@@ -1830,7 +1740,7 @@ pub(super) async fn commit_pick(handle: &InteractiveHandle) -> Result<(), Contro
 pub(super) type StoredPick = (String, Option<StoredThinking>, bool);
 
 /// The model, thinking and speed a session reopens on, as stored.
-pub(super) fn stored_selection(session: &WorkflowSession) -> Option<StoredPick> {
+pub(super) fn stored_selection(session: &TestSession) -> Option<StoredPick> {
     StoredSession::load(session_id(), &session.state_dir)
         .ok()
         .map(|stored| (stored.model, stored.meta.thinking, stored.meta.fast))
@@ -1846,9 +1756,7 @@ pub(super) fn stored_as(selection: SessionModel) -> Option<StoredPick> {
 }
 
 /// The model, thinking, speed and mode a session reopens on, as stored.
-pub(super) fn stored_reopening(
-    session: &WorkflowSession,
-) -> (Option<StoredPick>, Option<StoredMode>) {
+pub(super) fn stored_reopening(session: &TestSession) -> (Option<StoredPick>, Option<StoredMode>) {
     StoredSession::load(session_id(), &session.state_dir)
         .ok()
         .map_or((None, None), |stored| {
@@ -1971,31 +1879,6 @@ pub(super) async fn hand_over(handle: &InteractiveHandle, swap: Swap) {
     .await;
 }
 
-pub(super) const PROFILE_TAKEN: &str =
-    "a profile switch answers once its boundary is open, and the loop takes it up next";
-
-/// Switches the session's profile as a client asks it, and waits for the loop to take up the
-/// boundary the switch opened.
-pub(super) async fn profile_taken_up(handle: &InteractiveHandle, name: &str) {
-    let watcher = handle.events.subscribe();
-    transition(
-        handle,
-        Transition::Profile {
-            name: name.into(),
-            profile: None,
-        },
-    )
-    .await
-    .unwrap();
-    within(PROFILE_TAKEN, async {
-        while !matches!(
-            watcher.recv_event_async().await.unwrap(),
-            SessionEvent::Boundary(_)
-        ) {}
-    })
-    .await;
-}
-
 pub(super) const GROUP_WORK_TAKEN: &str = "a session in a consumer group must take its work";
 
 pub(super) const CANCEL_PAUSES: &str =
@@ -2005,8 +1888,8 @@ pub(super) const PAUSING: &str = "pausing";
 
 /// A session that registers its own peer with `source`'s host and joins its group.
 #[cfg(unix)]
-pub(super) fn group_member(source: &crate::peers::WorkSource, hang: bool) -> WorkflowSession {
-    WorkflowSession {
+pub(super) fn group_member(source: &crate::peers::WorkSource, hang: bool) -> TestSession {
+    TestSession {
         peer_host: Some(Arc::clone(&source.host)),
         messaging: MessagingConfig {
             inbound: caudra_config::InboundPolicy::Accept,
@@ -2018,7 +1901,7 @@ pub(super) fn group_member(source: &crate::peers::WorkSource, hang: bool) -> Wor
                 ..StoredPeerControls::default()
             });
         }),
-        ..WorkflowSession::new(hang)
+        ..TestSession::new(hang)
     }
 }
 

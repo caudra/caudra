@@ -101,9 +101,6 @@ pub(crate) mod update_prompt;
 pub(crate) mod usage_modal;
 pub(crate) mod which_key;
 pub(crate) mod workbench;
-pub(crate) mod workflow_card;
-pub(crate) mod workflow_catalog_picker;
-pub(crate) mod workflow_inspector;
 pub(crate) mod worktree_picker;
 
 use std::iter;

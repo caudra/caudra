@@ -7,12 +7,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use caudra_config::ProfileToolPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, Message, RequestOptions};
 use caudra_storage::id::SessionId;
-use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -48,7 +47,7 @@ use crate::session::{
 use crate::task_guidance::TaskGuidanceListing;
 use crate::tools::PathLocks;
 use crate::types::Envelope;
-use crate::{AgentConfig, AgentEvent, AgentMode, GoalHandle, HistorySnapshot};
+use crate::{AgentConfig, AgentMode, GoalHandle, HistorySnapshot};
 
 /// Reads what the host holds for the link a copy is kept over, a chunk at a time: `None` once
 /// the host released the value, or rewrote the transcript since the reference was taken.
@@ -78,8 +77,6 @@ pub struct StandIns {
 /// it has not got.
 #[derive(Clone, Default)]
 pub struct CopiedReads {
-    /// The runs the host's workflow runtime published, `None` while the host runs none.
-    pub workflows: Arc<ArcSwapOption<WorkflowState>>,
     /// The host's goal, which the tab shows and never evaluates.
     pub goal: GoalHandle,
     /// The host's autopilot, which the tab shows and never engages, restores or runs.
@@ -195,7 +192,6 @@ impl SessionCopy {
                 history: Arc::clone(&self.shares.history),
                 answers: Arc::default(),
                 background: None,
-                workflow: None,
             }),
             copied: self.copied.clone(),
         }
@@ -228,7 +224,6 @@ impl SessionCopy {
                 if let Some(mut envelope) = event.envelope {
                     read_values(&mut envelope.event, reader).await?;
                     let envelope = Envelope::from_wire(envelope)?;
-                    self.follow_runtimes(&envelope.event);
                     self.buffers.follow(&envelope.event);
                     let _ = self.events.publish(envelope);
                 }
@@ -469,9 +464,6 @@ impl SessionCopy {
         self.shares.execution_mode.store(Arc::new(execution_mode));
         self.events.install(session, self.held);
         self.held = sequence;
-        self.copied
-            .workflows
-            .store(host.workflows.clone().map(Arc::new));
         self.copied.automations.mirror(host.automations.clone());
         self.mirror_goals(WireGoalSections {
             goal: host.goal.clone(),
@@ -484,19 +476,6 @@ impl SessionCopy {
             self.tab = tab;
         }
         Ok(())
-    }
-
-    /// Keeps the host's runtimes as the copy reads them current with `event`.
-    fn follow_runtimes(&self, event: &AgentEvent) {
-        if let AgentEvent::Workflow(event) = event {
-            self.copied.workflows.rcu(|state| {
-                state.as_deref().map(|state| {
-                    let mut state = state.clone();
-                    state.apply(event);
-                    Arc::new(state)
-                })
-            });
-        }
     }
 
     /// Takes `mode` as the one the host's session executes in.
@@ -694,7 +673,6 @@ mod tests {
             started_by: Some(StartedBy::User),
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            workflow_events: Vec::new(),
             automation_events: Vec::new(),
             mode: Some(AgentMode::Build.project()),
         };
@@ -877,7 +855,6 @@ mod tests {
             event,
             subagent: None,
             run_id: RUN,
-            workflow: None,
             task: None,
         }
     }
@@ -964,7 +941,6 @@ mod tests {
                 started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
-                workflow_events: Vec::new(),
                 automation_events: Vec::new(),
                 mode: Some(WireSelectedMode::Build),
             }),

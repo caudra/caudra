@@ -829,7 +829,7 @@ async fn authenticated_http_discovers_one_opt_in_remote_environment() {
     );
     assert_eq!(
         descriptor["capabilities"]["projectAssets"]["manifestVersion"],
-        "project-assets.v1"
+        "project-assets.v2"
     );
     assert_eq!(
         descriptor["capabilities"]["projectAssets"]["limits"],
@@ -2057,9 +2057,6 @@ async fn authenticated_workspace_operations_bind_cursors_mutations_and_direct_ex
 #[tokio::test]
 async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes() {
     let root = tempfile::tempdir().expect("temporary root");
-    tokio::fs::create_dir_all(root.path().join(".caudra/workflows"))
-        .await
-        .unwrap();
     for directory in [
         ".caudra/commands/nested",
         ".claude/commands",
@@ -2074,12 +2071,6 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
     tokio::fs::write(root.path().join("AGENTS.md"), "project instructions")
         .await
         .unwrap();
-    tokio::fs::write(
-        root.path().join(".caudra/workflows/review.ts"),
-        "untrusted workflow",
-    )
-    .await
-    .unwrap();
     for (path, content) in [
         (".caudra/commands/review.md", "project command"),
         (".claude/commands/compat.md", "claude command"),
@@ -2100,7 +2091,6 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
         ".caudra/config.toml",
         ".caudra/commands/run.sh",
         ".caudra/commands/nested/deep.md",
-        ".caudra/workflows/unsafe.sh",
         ".agents/commands/not-project-compatible.md",
         ".config/opencode/commands/global-only.md",
         ".env",
@@ -2217,7 +2207,7 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
     )
     .await;
     let asset_entries = assets["result"]["manifest"]["assets"].as_array().unwrap();
-    assert_eq!(asset_entries.len(), 6);
+    assert_eq!(asset_entries.len(), 5);
     assert!(asset_entries.iter().all(|asset| {
         !matches!(
             asset["path"].as_str(),
@@ -2229,7 +2219,6 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
                     | ".caudra/config.toml"
                     | ".caudra/commands/run.sh"
                     | ".caudra/commands/nested/deep.md"
-                    | ".caudra/workflows/unsafe.sh"
                     | ".agents/commands/not-project-compatible.md"
                     | ".config/opencode/commands/global-only.md"
             )
@@ -2242,11 +2231,6 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
             .count(),
         3
     );
-    let workflow = asset_entries
-        .iter()
-        .find(|asset| asset["kind"] == "workflow")
-        .unwrap();
-    assert_eq!(workflow["trust"], "clientApprovalRequired");
     let permissions = asset_entries
         .iter()
         .find(|asset| asset["kind"] == "permissions")

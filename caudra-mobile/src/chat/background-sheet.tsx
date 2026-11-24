@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
-import { Pressable, Text, TextInput, View, type ViewInstance } from "react-native"
+import { Pressable, Text, View, type ViewInstance } from "react-native"
 
-import { AUTOMATION_FEATURE, automationList, unseenFailures, WORKFLOW_FEATURE, workflowCatalog, workflowRuns, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
+import { AUTOMATION_FEATURE, automationList, unseenFailures, type AutomationEntry } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { Subagent } from "@/chat/types"
@@ -11,14 +11,8 @@ import {
   AUTOMATIONS_PAUSED_TEXT,
   AUTOMATIONS_RESUMED_TEXT,
   DISARM_LABEL,
-  mergedRuns,
   PAUSE_ALL_LABEL,
   RESUME_ALL_LABEL,
-  RUN_ACTION_LABELS,
-  runActions,
-  WORKFLOW_STARTED_TEXT,
-  WORKFLOWS_LABEL,
-  workflowEntryLabel,
 } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { errorMessage } from "@/lib/error-message"
@@ -41,12 +35,11 @@ import {
 import { conversationOf, shellOfTask } from "@/orchestration/target"
 import { useTaskList } from "@/orchestration/use-task-list"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
-import { Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle, type SheetScroll } from "~/asks/controls"
+import { Buttons, ErrorText, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle, type SheetScroll } from "~/asks/controls"
 import type { BackgroundAt, ChatSheet } from "~/chat/sheets"
 import { TaskState } from "~/chat/task-state"
-import { workflowArgs } from "~/chat/workflow-args"
 import { RemoteCommissions } from "~/inbox/remote-commissions"
-import { Icon } from "~/ui/icon"
+import { Icon, type IconProps } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
@@ -56,10 +49,6 @@ const MAX_DEPTH = 3
 const FOLDED_LINES = 3
 const NO_SUBAGENTS: readonly Subagent[] = []
 const NO_TASK_ROWS: readonly Task[] = []
-export const START_WORKFLOW = "Start a workflow"
-export const START = "Start"
-export const WORKFLOW_INPUT = "Input"
-const WORKFLOW_INPUT_HINT = "Optional. Text, or a JSON object of arguments."
 
 type Scroll = RefObject<SheetScroll | null>
 type Reveal = { ref: RefObject<ViewInstance | null>; onLayout: () => void }
@@ -77,7 +66,7 @@ function useReveal(scroll: Scroll, wanted: boolean): Reveal {
   return { ref, onLayout }
 }
 
-export function Section({ title, icon, reveal, children }: { title: string; icon: typeof icons.workflow; reveal?: Reveal; children: ReactNode }) {
+export function Section({ title, icon, reveal, children }: { title: string; icon: IconProps["icon"]; reveal?: Reveal; children: ReactNode }) {
   return (
     <View ref={reveal?.ref} onLayout={reveal?.onLayout} className="gap-2 border-t border-border pt-3" accessibilityLabel={title}>
       <View className="flex-row items-center gap-2">
@@ -172,110 +161,6 @@ function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; r
   )
 }
 
-function StartWorkflow({ catalog, disabled, start }: { catalog: WorkflowEntry[]; disabled: boolean; start: (name: string, text: string) => Promise<boolean> }) {
-  const [picking, setPicking] = useState(false)
-  const [chosen, setChosen] = useState("")
-  const [text, setText] = useState("")
-  const name = chosen || catalog[0]?.name || ""
-  async function submit() {
-    if (!(await start(name, text))) return
-    setPicking(false)
-    setText("")
-  }
-  return (
-    <View className="gap-2">
-      <View className="flex-row">
-        <SheetButton testID="workflow-start-open" icon={icons.workflow} label={START_WORKFLOW} disabled={catalog.length === 0} onPress={() => setPicking(!picking)} />
-      </View>
-      {picking && (
-        <View testID="workflow-start" className="gap-2">
-          {catalog.map((entry) => (
-            <OptionRow key={entry.name} label={workflowEntryLabel(entry)} description={entry.description} picked={entry.name === name} many={false} onPress={() => setChosen(entry.name)} />
-          ))}
-          <TextInput
-            testID="workflow-input"
-            placeholderTextColorClassName="accent-muted-foreground"
-            accessibilityLabel={WORKFLOW_INPUT}
-            placeholder={WORKFLOW_INPUT_HINT}
-            multiline
-            value={text}
-            onChangeText={setText}
-            className="min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
-          />
-          <Buttons>
-            <SheetButton testID="workflow-start-submit" tone="primary" label={START} disabled={disabled || !name} onPress={() => void submit()} />
-          </Buttons>
-        </View>
-      )}
-    </View>
-  )
-}
-
-function Workflows({ sessionId, ready }: { sessionId: string; ready: boolean }) {
-  const workflowControl = useApp((state) => state.workflowControl)
-  const live = useApp((state) => controlsOf(state, sessionId).runtime.workflows)
-  const [catalog, setCatalog] = useState<WorkflowEntry[]>([])
-  const [listed, setListed] = useState<WorkflowRun[]>([])
-  const { said, pending, run } = useControl()
-  useEffect(() => {
-    if (!ready) return
-    void run(async () => {
-      const [entries, runs] = await Promise.all([
-        workflowControl(sessionId, { action: "list" }),
-        workflowControl(sessionId, { action: "status" }),
-      ])
-      setCatalog(workflowCatalog(entries))
-      setListed(workflowRuns(runs))
-      return null
-    })
-  }, [ready, run, sessionId, workflowControl])
-  const merge = (answer: ControlResult) => {
-    const answered = workflowRuns(answer)
-    setListed((runs) => mergedRuns(runs, Object.fromEntries(answered.map((entry) => [entry.run_id, entry]))))
-  }
-  const act = (request: () => Promise<ControlResult>) =>
-    void run(async () => {
-      merge(await request())
-      return null
-    })
-  const start = async (name: string, text: string) => {
-    const args = workflowArgs(text)
-    let started = false
-    await run(async () => {
-      merge(await workflowControl(sessionId, { action: "start", name, ...(args === undefined ? {} : { args }) }))
-      started = true
-      return WORKFLOW_STARTED_TEXT
-    })
-    return started
-  }
-  const runs = mergedRuns(listed, live)
-  const disabled = !ready || pending
-  return (
-    <Section title={WORKFLOWS_LABEL} icon={icons.workflow}>
-      {runs.map((workflow) => {
-        const actions = runActions(workflow)
-        return (
-          <View key={workflow.run_id} testID="workflow-run" className="gap-1 rounded-md border border-border p-3">
-            <View className="flex-row items-start gap-2">
-              <Text className="min-w-0 flex-1 text-sm text-foreground">{workflow.display_name}</Text>
-              <TaskState state={workflow.status} />
-            </View>
-            {workflow.pause_message && <Text className="text-xs text-foreground">{workflow.pause_message}</Text>}
-            <ErrorText text={workflow.error} />
-            <Buttons>
-              {actions.cancel && <SheetButton testID="workflow-cancel" icon={icons.stop} label={RUN_ACTION_LABELS.cancel} disabled={disabled} onPress={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))} />}
-              {actions.resume && <SheetButton testID="workflow-resume" label={RUN_ACTION_LABELS.resume} disabled={disabled} onPress={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))} />}
-              {actions.ack && <SheetButton testID="workflow-ack" icon={icons.approve} label={RUN_ACTION_LABELS.ack} disabled={disabled} onPress={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))} />}
-            </Buttons>
-          </View>
-        )
-      })}
-      <StartWorkflow catalog={catalog} disabled={disabled} start={start} />
-      <SaidLine said={said} />
-    </Section>
-  )
-}
-
 /** The session's automations to arm or disarm. Showing them counts the failed firings heard so far as seen. */
 function Automations({ sessionId, ready, reveal }: { sessionId: string; ready: boolean; reveal: Reveal }) {
   const automationControl = useApp((state) => state.automationControl)
@@ -324,10 +209,7 @@ function Automations({ sessionId, ready, reveal }: { sessionId: string; ready: b
   )
 }
 
-/** The session's work that runs beside the conversation: its tasks, each
- * with Stop and a way into a child's conversation, its workflow runs with
- * Cancel, Resume and Acknowledge and a way to start one, and its automations
- * to arm or disarm. It opens scrolled to the task or the automations `at` names.
+/** The session's work that runs beside the conversation: its tasks and automations.
  * Each part shows only where the session lists its feature. */
 export function BackgroundSheet({ sessionId, at, open, onClose }: { sessionId: string; at?: BackgroundAt; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
@@ -339,7 +221,6 @@ export function BackgroundSheet({ sessionId, at, open, onClose }: { sessionId: s
       <SheetContent scrollRef={scroll}>
         {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} focus={at?.kind === "task" ? at.taskId : null} scroll={scroll} />}
         <RemoteCommissions sessionId={sessionId} onClose={onClose} />
-        {features.includes(WORKFLOW_FEATURE) && <Workflows sessionId={sessionId} ready={ready} />}
         {features.includes(AUTOMATION_FEATURE) && <Automations sessionId={sessionId} ready={ready} reveal={automations} />}
       </SheetContent>
     </SheetFrame>

@@ -159,7 +159,7 @@ pub struct TabRuntime {
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
-    /// Whether a move into plan mode stops the session's background tasks and workflow runs.
+    /// Whether a move into plan mode stops the session's background tasks.
     pub plan_entry: PlanEntry,
     /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
     /// force and calls off none of them.

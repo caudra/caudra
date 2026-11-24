@@ -5,8 +5,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 9] = [
-    "workflows",
+const FEATURE_KEYS: [&str; 8] = [
     "sandboxes",
     "remote_workcell",
     "lua_plugins",
@@ -21,7 +20,6 @@ const FEATURE_KEYS: [&str; 9] = [
 /// `[experimental]` table of the global `caudra.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    Workflows,
     Sandboxes,
     RemoteWorkcell,
     LuaPlugins,
@@ -33,8 +31,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 9] = [
-        Self::Workflows,
+    pub const ALL: [Self; 8] = [
         Self::Sandboxes,
         Self::RemoteWorkcell,
         Self::LuaPlugins,
@@ -56,7 +53,6 @@ impl Feature {
     /// What the switch covers, phrased to read before "are experimental".
     pub fn subject(self) -> &'static str {
         match self {
-            Self::Workflows => "workflows",
             Self::Sandboxes => "managed sandboxes",
             Self::RemoteWorkcell => "direct remote Workcell connections",
             Self::LuaPlugins => "Lua plugins and init.lua",
@@ -200,7 +196,7 @@ mod tests {
         }
     }
 
-    #[test_case(Feature::Workflows, "experimental.workflows"; "workflows")]
+    #[test_case(Feature::Sandboxes, "experimental.sandboxes"; "sandboxes")]
     #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
     #[test_case(Feature::Automations, "experimental.automations"; "automations")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]

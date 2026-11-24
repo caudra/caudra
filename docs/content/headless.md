@@ -121,7 +121,7 @@ Persistent stream-JSON sessions support [background tasks and shell jobs](/docs/
 
 One-shot `--print`, including `--output-format stream-json` without stream input, always waits: tasks have no `background` argument, and every shell command waits for termination. See [execution policies](/docs/sessions/#execution-policies) for the foreground limit.
 
-Task controls use the same `control_request` envelope as workflow controls:
+Task controls use a `control_request` envelope:
 
 ```json
 {"type":"control_request","request_id":"t1","request":{"subtype":"task_status","task_id":"tsk_implement-active-footer-chips"}}
@@ -146,15 +146,15 @@ If an outcome exceeds the status limit, `result` is omitted, `result_truncated` 
 
 `reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to limit their size. Request `task_status` for details and the retained output reference.
 
-A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, `workflow_events`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
+A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
 
 A `user` message that is waiting always starts before an automatic run. Caudra starts an automatic run only while no prompt waits, so a report or message that arrives together with a prompt joins the prompt's run.
 
-The `interrupt` control stops the parent and all session tasks, shell jobs, workflows, and restarted `code` runs, and it suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
+The `interrupt` control stops the parent and all session tasks, shell jobs, and restarted `code` runs, and it suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
 
 A session reopened with `--resume <ID>` on a turn that a Caudra stop cut off follows `[agent] resume_interrupted`, as the TUI does. Under `auto`, Caudra starts one automatic run that resumes the turn as soon as the session is idle. A prompt that is already waiting runs first and resumes the turn in its own run. A headless session has no one to ask, so `ask` works like `off`, and the next prompt starts a run that is told what was cut off. See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
 
-A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session with no tasks or workflows running, the switch happens before the response. A switch into plan mode stops nothing at once. Until the session's tasks, shell jobs, workflows, and their reports finish, automatic runs stay in the earlier mode. The response can come before the new permission mode applies. A plan-mode prompt waits for that work. The `interrupt` control stops the work, and the waiting prompt then runs. If the work does not stop, each prompt that would have started ends with its own error `result`, even when several would have run as one turn. The switch keeps waiting. Send a prompt again or send an `interrupt` to retry the stop. A session left in plan mode resumes in it with `--resume <ID>`, unless you pass `--yolo` or a `--permission-mode` other than `auto`. The runs that no prompt starts then run in plan mode too: automatic runs, the resumed cut-off turn, goal check-ins, and the runs that deliver task reports. Under `resume_interrupted = "auto"`, the tasks and `code` runs that a Caudra stop cut off restart in the mode in force. Until a switch takes effect, that is the mode the session ran in when it closed. A session that closed before its switch into plan mode took effect keeps the switch pending. Its restarted work runs in build mode, and the switch takes effect once that work finishes and its reports are delivered. A switch out of plan mode leaves work running.
+A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session with no background work running, the switch happens before the response. A switch into plan mode stops nothing at once. Until the session's tasks, shell jobs, and their reports finish, automatic runs stay in the earlier mode. The response can come before the new permission mode applies. A plan-mode prompt waits for that work. The `interrupt` control stops the work, and the waiting prompt then runs. If the work does not stop, each prompt that would have started ends with its own error `result`, even when several would have run as one turn. The switch keeps waiting. Send a prompt again or send an `interrupt` to retry the stop. A session left in plan mode resumes in it with `--resume <ID>`, unless you pass `--yolo` or a `--permission-mode` other than `auto`. The runs that no prompt starts then run in plan mode too: automatic runs, the resumed cut-off turn, goal check-ins, and the runs that deliver task reports. Under `resume_interrupted = "auto"`, the tasks and `code` runs that a Caudra stop cut off restart in the mode in force. Until a switch takes effect, that is the mode the session ran in when it closed. A session that closed before its switch into plan mode took effect keeps the switch pending. Its restarted work runs in build mode, and the switch takes effect once that work finishes and its reports are delivered. A switch out of plan mode leaves work running.
 
 ### Goals
 
@@ -166,7 +166,7 @@ A stream-json session can pursue a [completion goal](/docs/commands/#completion-
 
 #### Goal controls
 
-Goal controls use the same `control_request` envelope as task and workflow controls, with arguments beside `subtype`:
+Goal controls use the same `control_request` envelope as task controls, with arguments beside `subtype`:
 
 ```json
 {"type":"control_request","request_id":"g1",
@@ -232,7 +232,7 @@ Evaluator spend also counts in the run's `result`. Unlike one-shot `--print`, an
 
 #### Check-ins and resume
 
-A `deferred` goal waits for session tasks, shell jobs, and workflows to settle, so keep stdin open. Results that arrive start an automatic run through the usual [continuation lifecycle](#background-tasks), and the goal is evaluated when that run ends. If the work settles with nothing to deliver, Caudra starts an automatic check-in run instead. Its hidden prompt asks the model to review the work and continue, and the goal is evaluated when it ends.
+A `deferred` goal waits for session tasks and shell jobs to settle, so keep stdin open. Results that arrive start an automatic run through the usual [continuation lifecycle](#background-tasks), and the goal is evaluated when that run ends. If the work settles with nothing to deliver, Caudra starts an automatic check-in run instead. Its hidden prompt asks the model to review the work and continue, and the goal is evaluated when it ends.
 
 A prompt that arrives first takes the check-in's place. An `interrupt`, a `set_permission_mode` request, or a run that stops before a normal end of turn cancels the check-in. That covers an error, a cancellation, and the turn or output-token limit. In each case the goal stays active and is evaluated when the next run ends.
 
@@ -299,7 +299,7 @@ An SDK session reports only the `working` and `idle` statuses, so a `needs_input
 
 #### Automation controls
 
-Automation controls use the same `control_request` envelope as task, goal, and workflow controls, with arguments beside `subtype`:
+Automation controls use the same `control_request` envelope as task and goal controls, with arguments beside `subtype`:
 
 ```json
 {"type":"control_request","request_id":"a1",
@@ -321,7 +321,7 @@ Automation controls use the same `control_request` envelope as task, goal, and w
 | `automation_set_state` | `name`, `state` (object), `expected_revision` | Replace the state | `state`: the new `revision` |
 | `automation_clear_state` | `name`, `expected_revision` | Empty the state | `state` |
 | `automation_drop` | `fire_id`, `seq` (optional) | Drop a queued or deferred firing. With `seq`, drop only that message of the firing while it waits for delivery | `ack` |
-| `automation_pause` | None | [Pause](#pause-and-resume) every automation of the session. The run, tasks, and workflows go on | `controls`: the pause and the limit counters |
+| `automation_pause` | None | [Pause](#pause-and-resume) every automation of the session. The run and its tasks continue | `controls`: the pause and the limit counters |
 | `automation_resume` | None | Lift the pause without a prompt | `controls` |
 
 An entry carries the script's `availability`, whose `kind` is `armed`, `available`, `needs_trust`, or `invalid` with a `reason`. Its `armed` field holds the origin of the arming, such as `sdk` or `profile`, and is `null` while the automation is not armed. State writes apply only at the revision you read: take `expected_revision` from the `state.revision` that `automation_inspect` returns. A `null` optional argument counts as absent.
@@ -380,7 +380,7 @@ Firings and notices share the ordered stdout stream with agent messages, and tho
 |-------|---------|
 | `fire_id`, `automation`, `digest` | The firing, its automation, and the digest of the script version that ran |
 | `trigger`, `trigger_index` | The trigger kind and its position in the script's `meta.triggers` |
-| `event_key` | The key of a keyed event, such as a finished workflow run, or `null` |
+| `event_key` | The event key, or `null` for an event without a key |
 | `consumed` | Whether the firing took a peer message for itself. Always `false` here |
 | `status` | `completed`, `skipped`, `released`, `failed`, `rate_limited`, `cancelled`, `paused`, `dropped`, or `interrupted` |
 | `reason` | The reason for an outcome such as a skip or a pause, or `null` |
@@ -406,14 +406,14 @@ Caudra keeps up to 1,024 automation updates waiting for stdout and drops the old
 
 #### Automation runs
 
-Messages that automations queue start automatic runs, each with its own `turn_start` and `result`. Such a run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them. Task and workflow results that are still waiting join that run.
+Messages that automations queue start automatic runs, each with its own `turn_start` and `result`. Such a run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them. Pending task results join that run.
 
 A queued `user` message runs before any automation message. A message a script sends with `delivery: "guide"` joins a run already going, but while a prompt is queued it waits and then joins that prompt's run.
 
-`turn_start`, and `run` in the `result`, list the automation messages a run took as `automation_events`, beside `task_event_ids` and `workflow_events`:
+`turn_start`, and `run` in the `result`, list the automation messages a run took as `automation_events`, beside `task_event_ids`:
 
 ```json
-{"type":"system","subtype":"turn_start","run_id":3,"automatic":true,"task_event_ids":[],"workflow_events":[],
+{"type":"system","subtype":"turn_start","run_id":3,"automatic":true,"task_event_ids":[],
  "automation_events":[{"automation":"deploy-watch","fire_id":"3vQBu5nX2kYmR8tL7eHcWd","seq":0}],...}
 ```
 
@@ -423,7 +423,7 @@ Automation runs are billed like any other run. The [`[automations]`](/docs/confi
 
 #### Pause and resume
 
-The `interrupt` control pauses every automation of the session, even when the session is idle. `automation_pause` sets the same pause and leaves the run, tasks, and workflows going. Running firings end as `cancelled`. Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`. Messages already queued wait for delivery. A script can set the same pause with `pause_automations()`. If the automations are paused already, the pause keeps its first reason and source.
+The `interrupt` control pauses every automation of the session, even when the session is idle. `automation_pause` sets the same pause and lets the run and its tasks continue. Running firings end as `cancelled`. Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`. Messages already queued wait for delivery. A script can set the same pause with `pause_automations()`. If the automations are paused already, the pause keeps its first reason and source.
 
 The next `user` message lifts the pause, and so does a `goal_set` kickoff, since both are human input. Human input also resets the turn count that `max_unattended_turns` caps and ends the delivery backoff that follows a failed automation run. `automation_resume` lifts the pause without a prompt and leaves that turn count and the delivery backoff as they are. Once the pause lifts, armed automations with an `armed` trigger fire it with reason `unpaused`. Without a pause, `automation_resume` changes nothing.
 
@@ -586,100 +586,6 @@ When a [decision feature](/docs/permissions/#decision-rows-in-the-transcript) ch
 ```
 
 `feature` is the name the decision log uses, and `outcome` is `acted`, `shadow`, or `fell_back`. `anchor` is `{"tool": ID}` for a row about a tool call, or `{"history": N}` for a row about a turn, placed before the session's Nth transcript item. `parent_tool_use_id` names the task call of the subagent the row came from, and is absent for the main agent. The model never sees these rows, and the session saves them with the rest of its state.
-
-### Workflows
-
-Workflows are [experimental](/docs/configuration/#experimental-features) and need `experimental.workflows`. With it on, a stream-json session runs a workflow runtime beside the agent. Scripts under `.caudra/workflows/<name>.ts` or `<name>.js` in the project can be started, watched, paused, and resumed from the wire, and the model can reach the same runtime through the [`workflow` module](/docs/code/#tools-reached-from-code) of `code`. Runs outlive individual turns and keep a journal. Pause a run before closing the session if you intend to resume it later.
-
-The `init` message says whether the runtime is attached and which controls it answers:
-
-```json
-{"type":"system","subtype":"init","workflows":true,
- "workflow_controls":["workflow_list","workflow_validate","workflow_start","workflow_status",
-                      "workflow_pause","workflow_resume","workflow_stop","workflow_trust","workflow_ack"],...}
-```
-
-When `experimental.workflows` is off or the runtime failed to start, `workflows` is `false`, `workflow_controls` is empty, and every workflow control answers with the `unavailable` error. One-shot `--print` and the [ACP server](/docs/acp/) attach no runtime.
-
-#### Controls
-
-A workflow control is a `control_request` whose `subtype` is one of the advertised names. Its arguments sit beside `subtype`:
-
-```json
-{"type":"control_request","request_id":"r1",
- "request":{"subtype":"workflow_start","name":"review","args":{"branch":"main"},"agent_budget":8}}
-```
-
-| Subtype | Arguments | Answer `kind` |
-|---------|-----------|---------------|
-| `workflow_list` | | `catalog`: `entries` (with `name`, `digest`, `trusted`, `source_kind`, `phases`), `invalid`, and the `project_dir` and `user_dir` a new script would go in |
-| `workflow_validate` | `name` | `validation`: `ok` and a `report` |
-| `workflow_start` | `name`, `args` (object, default `{}`), `agent_budget` | `started`: the new run |
-| `workflow_status` | `run_id` (optional) | `runs` for every run, `run` for one |
-| `workflow_inspect` | `run_id` | `detail`: the `run`, its journal as `calls`, its timeline as `events`, and `journal_trimmed` |
-| `workflow_history` | `limit` (optional, default 20) | `history`: runs of other sessions, newest first, each with `session_id` and `session_title` |
-| `workflow_pause` | `run_id` | `run`, once its agents have stopped |
-| `workflow_resume` | `run_id`, `agent_budget` (optional) | `run` |
-| `workflow_stop` | `run_id` | `run`, once its agents have stopped |
-| `workflow_trust` | `name`, `digest` | `trusted` |
-| `workflow_ack` | `run_id`, `revision` | `acked`: `true` when the notice was still pending |
-
-The answer appears in a `control_response` under `response.response.workflow`, as a `kind` / `detail` pair:
-
-```json
-{"type":"control_response","response":{"subtype":"success","request_id":"r1",
- "response":{"workflow":{"kind":"started","detail":{"run_id":"run-1","status":"active",...}}}}}
-```
-
-A refused request is an `error` response. `error` carries the message and `response.workflow_error` the structured cause:
-
-```json
-{"type":"control_response","response":{"subtype":"error","request_id":"r2",
- "error":"unknown workflow run \"run-9\"",
- "response":{"workflow_error":{"kind":"unknown_run","detail":{"run_id":"run-9"}}}}}
-```
-
-A control that lacks a required argument, such as `workflow_stop` without `run_id`, is refused the same way before it reaches the runtime.
-
-Pause and stop wait for the run's agents to finish stopping, and permission requests keep flowing in the meantime. Answer them as usual.
-
-#### Trust
-
-A project workflow runs only after its content digest has been trusted. Take the digest from `workflow_list` and pass it to `workflow_trust`. Starting an untrusted script answers with `trust_required`, whose `detail` carries the `name`, `digest`, and `path` to trust. A script that changes on disk gets a new digest and must be trusted again.
-
-#### Run events
-
-Every change to a run arrives as a `system` message with subtype `workflow`. `event.kind` is `snapshot` for a new run state and `log` for a line of run output. The `workflow_*` keys identify the run, its execution epoch, and the phase that produced the event:
-
-```json
-{"type":"system","subtype":"workflow",
- "event":{"kind":"snapshot","run_id":"run-1","status":"active","phase":"gather","revision":3,
-          "phase_history":[{"title":"gather","started_at":1730000000}],
-          "logs":[{"at":1730000012,"message":"3 sources found"}],...},
- "workflow_run_id":"run-1","workflow_epoch":1,"workflow_call_key":0,"workflow_phase":"gather"}
-```
-
-A snapshot carries `phase_history`, every phase the run entered with its start time in seconds since the epoch, and `logs`, the last 200 lines with the same stamp. A `log` event carries one line with `at`, `message`, and the `revision` it belongs to. `workflow_inspect` returns the stored timeline in full as `events`, each with a `seq`, `at`, `kind` of `phase` or `log`, and `text`.
-
-Agents a workflow launches stream as subagents. Their `assistant` and `user` messages carry the same `workflow_*` keys beside `parent_tool_use_id`, so a client can group them by run.
-
-#### Completion context
-
-A finished, failed, or paused run leaves a completion notice. Caudra delivers pending notices as context at the next safe parent-run boundary and acknowledges delivery per `(run_id, revision)`. If the parent has already answered, the SDK starts an automatic run without another user prompt, using the same [continuation lifecycle](#background-tasks) as background tasks.
-
-```
-Workflow review (review) finished with status completed.
-Report: Two findings, both in src/auth.rs ...
-Scratch file: /tmp/caudra/review/run-1.md
-```
-
-`Report:` is the `report` string of the run's result. Without one, the whole result is inlined as `Result:`. Either is cut at 8 KiB. A paused run adds `Paused:` with its message and a failed run adds `Error:`.
-
-Send `workflow_ack` yourself only when you handle a pending notice from a `snapshot` event directly and do not want the model to consume it. Delivery can already have started by the time your acknowledgement arrives.
-
-#### Restart and resume
-
-Closing stdin stops and drains session-owned work before saving. Workflow runs left active at shutdown become `interrupted` and cannot resume. Pause a run first, then reopen the session with `--resume <ID>` and use `workflow_resume`. See [How resume works](/docs/workflows/#how-resume-works) for journal replay and its at-least-once effects.
 
 ## Examples
 

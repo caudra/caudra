@@ -728,12 +728,6 @@ pub struct TaskEventOrigin {
     pub event_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WorkflowEventOrigin {
-    pub run_id: String,
-    pub revision: u64,
-}
-
 /// The automation firing that queued a message, and the message's place
 /// among those the firing queued.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -987,8 +981,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_event: Option<TaskEventOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_event: Option<WorkflowEventOrigin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_event: Option<AutomationEventOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_event: Option<AutopilotOrigin>,
@@ -1078,13 +1070,6 @@ impl Message {
         Self {
             retained_subagent_ids: vec![origin.task_id.clone()],
             task_event: Some(origin),
-            ..Self::observation(text)
-        }
-    }
-
-    pub fn workflow_observation(text: String, origin: WorkflowEventOrigin) -> Self {
-        Self {
-            workflow_event: Some(origin),
             ..Self::observation(text)
         }
     }

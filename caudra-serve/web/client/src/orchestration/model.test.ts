@@ -9,7 +9,6 @@ import {
   taskTranscriptResultSchema
 } from "@/sessions/meta"
 import {
-  agentBudget,
   elapsed,
   guidanceError,
   guideTransition,
@@ -21,7 +20,6 @@ import {
   branchRuns,
   selectedTask,
   selectsTask,
-  selectsWorkflow,
   stateText,
   taskAgent,
   taskState
@@ -75,19 +73,6 @@ describe("orchestration projection of R9 fixtures", () => {
     const child = { ...task, state: "completed", owner: { kind: "child", invocation_id: parent.invocation_id } }
     const grandchild = { ...task, task_id: "grandchild", invocation_id: "last", owner: { kind: "child", invocation_id: task.invocation_id }, state }
     expect(branchRuns(lineage([parent, child, grandchild])[0])).toBe(runs)
-  })
-  test.each([
-    [8, 3, 37.5, 5],
-    [0, 0, 0, 0],
-    [2, 3, 100, 0]
-  ])("budget %i with %i admitted stays bounded", (limit, used, percent, remaining) => {
-    expect(
-      agentBudget({
-        ...list.workflows[0],
-        agent_budget: limit,
-        usage: { agents_admitted: used, tokens_used: 0 }
-      })
-    ).toEqual({ limit, used, percent, remaining })
   })
   test("transcript refresh replaces generated IDs, not message text", () => {
     const first = pageTranscript(page, 0)
@@ -177,7 +162,6 @@ describe("guide and replace", () => {
 
 describe("a Tasks panel link", () => {
   const listed = { task_id: "tsk_review", invocation_id: "inv_0vkjvr2phecyyz4a0pmkzqbyq8" }
-  const run = { run_id: "run_release" }
 
   test.each(["tsk_review", "review", "inv_0vkjvr2phecyyz4a0pmkzqbyq8", "4Qm8Mfo2VLLqDxkCzGtGv3"])("selects the task from %s", (selection) => {
     expect(selectsTask(listed, selection)).toBe(true)
@@ -194,15 +178,6 @@ describe("a Tasks panel link", () => {
 
   test.each(["tsk_other", "other", "1111111111111111"])("leaves the task for %s", (selection) => {
     expect(selectsTask(listed, selection)).toBe(false)
-  })
-
-  test.each([
-    ["workflow:run_release", true],
-    ["workflow:release", true],
-    ["workflow:other", false],
-    ["run_release", false],
-  ] as const)("selects the workflow from %s: %p", (selection, selects) => {
-    expect(selectsWorkflow(run, selection)).toBe(selects)
   })
 })
 

@@ -1,7 +1,5 @@
 import {
-  BanIcon,
   BotIcon,
-  CheckCheckIcon,
   CheckIcon,
   CircleXIcon,
   CpuIcon,
@@ -12,13 +10,11 @@ import {
   PlusIcon,
   PowerIcon,
   PowerOffIcon,
-  RefreshCwIcon,
   Rows3Icon,
   SlidersHorizontalIcon,
   SquareIcon,
   TargetIcon,
   Undo2Icon,
-  WorkflowIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react"
@@ -34,24 +30,17 @@ import {
   RETRY_NOW_FEATURE,
   UNREVERT_FEATURE,
   REVERT_AT_FEATURE,
-  WORKFLOW_FEATURE,
   automationList,
   unseenFailures,
-  workflowCatalog,
-  workflowRuns,
   type ActiveGoal,
   type AutomationEntry,
-  type ControlResult,
   type GoalState,
-  type WorkflowEntry,
-  type WorkflowRun,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
-import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import {
   ARM_LABEL,
@@ -77,33 +66,25 @@ import {
   REPLACE_GOAL_LABEL,
   REPLACE_GOAL_SUBMIT,
   RESUME_ALL_LABEL,
-  RUN_ACTION_LABELS,
   SET_BY_AUTOPILOT,
   SET_GOAL_LABEL,
   STOP_AUTOPILOT,
   checksText,
   goalStatus,
   lastCheckText,
-  mergedRuns,
-  runActions,
   UNDO_REVERT_LABEL,
-  WORKFLOW_STARTED_TEXT,
-  WORKFLOWS_LABEL,
-  workflowEntryLabel,
 } from "@/controls/model"
 import {
   AUTOMATION_STATES,
-  CANCEL_RUN,
   CLEAR_GOAL_DETAIL,
   CLEAR_GOAL_TITLE,
   CONTROLS_DETAIL,
   GOAL_ACTIONS,
   NO_AUTOMATIONS,
-  NO_WORKFLOWS,
   setAtText,
 } from "#web/controls/model"
 import type { ControlsSection } from "#web/controls/button"
-import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
+import { ControlSection, LiveSwitch, RetryNow, SaidLine } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -405,133 +386,6 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
   )
 }
 
-function WorkflowRow({
-  sessionId,
-  workflow,
-  act,
-  disabled,
-}: {
-  sessionId: string
-  workflow: WorkflowRun
-  act: (request: () => Promise<ControlResult>) => void
-  disabled: boolean
-}) {
-  const workflowControl = useApp((state) => state.workflowControl)
-  const actions = runActions(workflow)
-  return (
-    <ListCard
-      icon={WorkflowIcon}
-      title={workflow.display_name}
-      data-testid="workflow-run"
-      pills={<StatusPill size="sm" tone={stateTone(workflow.status)} label={workflow.status} />}
-      menu={
-        actions.cancel && (
-          <ConfirmingMenu
-            label={`Actions for ${workflow.display_name}`}
-            actions={(ask) => [{ label: RUN_ACTION_LABELS.cancel, icon: BanIcon, destructive: true, movesFocus: true, disabled, onSelect: ask }]}
-            title={`Cancel ${workflow.display_name}?`}
-            detail="This stops the current run."
-            confirm={CANCEL_RUN}
-            disabled={disabled}
-            onConfirm={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))}
-          />
-        )
-      }
-    >
-      {workflow.pause_message && <Notice tone="warning">{workflow.pause_message}</Notice>}
-      {workflow.error && <Notice tone="danger">{workflow.error}</Notice>}
-      {(actions.resume || actions.ack) && (
-        <div className="flex flex-wrap gap-1.5 pt-1">
-          {actions.resume && (
-            <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
-              <PlayIcon aria-hidden />
-              {RUN_ACTION_LABELS.resume}
-            </Button>
-          )}
-          {actions.ack && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={disabled}
-              onClick={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))}
-            >
-              <CheckCheckIcon aria-hidden />
-              {RUN_ACTION_LABELS.ack}
-            </Button>
-          )}
-        </div>
-      )}
-    </ListCard>
-  )
-}
-
-function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
-  const workflowControl = useApp((state) => state.workflowControl)
-  const live = useApp((state) => controlsOf(state, sessionId).runtime.workflows)
-  const [catalog, setCatalog] = useState<WorkflowEntry[] | null>(null)
-  const [listed, setListed] = useState<WorkflowRun[]>([])
-  const [chosen, setChosen] = useState("")
-  const { said, pending, run } = useControl()
-  const refresh = useCallback(
-    () =>
-      run(async () => {
-        const [entries, runs] = await Promise.all([
-          workflowControl(sessionId, { action: "list" }),
-          workflowControl(sessionId, { action: "status" }),
-        ])
-        setCatalog(workflowCatalog(entries))
-        setListed(workflowRuns(runs))
-        return null
-      }),
-    [run, sessionId, workflowControl]
-  )
-  useEffect(() => {
-    if (ready) void refresh()
-  }, [ready, refresh])
-  function act(request: () => Promise<ControlResult>, done: string | null = null) {
-    void run(async () => {
-      const answered = workflowRuns(await request())
-      setListed((runs) => mergedRuns(runs, Object.fromEntries(answered.map((entry) => [entry.run_id, entry]))))
-      return done
-    })
-  }
-  const runs = mergedRuns(listed, live)
-  const name = chosen || catalog?.[0]?.name || ""
-  return (
-    <ControlSection icon={WorkflowIcon} title={WORKFLOWS_LABEL} action={
-      <Button type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label="Refresh" disabled={!ready || pending} onClick={() => void refresh()}>
-        <RefreshCwIcon aria-hidden />
-      </Button>
-    }>
-      {catalog !== null && catalog.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          <select className={`${SELECT_STYLE} basis-48`} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
-            {catalog.map((entry) => (
-              <option key={entry.name} value={entry.name} title={entry.description}>
-                {workflowEntryLabel(entry)}
-              </option>
-            ))}
-          </select>
-          <Button type="button" size="lg" disabled={!ready || pending || !name} onClick={() => act(() => workflowControl(sessionId, { action: "start", name }), WORKFLOW_STARTED_TEXT)}>
-            <PlayIcon aria-hidden />
-            Start
-          </Button>
-        </div>
-      )}
-      {catalog?.length === 0 && runs.length === 0 && <EmptyState compact>{NO_WORKFLOWS}</EmptyState>}
-      <SaidLine said={said} />
-      {runs.length > 0 && (
-        <ul className="flex flex-col gap-1.5">
-          {runs.map((entry) => (
-            <WorkflowRow key={entry.run_id} sessionId={sessionId} workflow={entry} act={act} disabled={!ready || pending} />
-          ))}
-        </ul>
-      )}
-    </ControlSection>
-  )
-}
-
 function AutomationControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const automationControl = useApp((state) => state.automationControl)
   const sawFailures = useApp((state) => state.sawAutomationFailures)
@@ -665,7 +519,6 @@ export default function ControlsPanel({ sessionId, section, close }: { sessionId
             <LiveSwitch sessionId={sessionId} ready={ready} />
           </ControlSection>
         )}
-        {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
         {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
         {has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert) && <Unrevert sessionId={sessionId} ready={ready} />}
         <DensityControl sessionId={sessionId} />

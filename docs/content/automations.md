@@ -3,9 +3,9 @@ title: "Automations"
 description: "TypeScript scripts that react to session events and schedules (experimental)."
 ---
 
-An automation is a short TypeScript script that reacts to events in one session. Its header names the triggers it waits for, such as the session going idle, a goal finishing, or a schedule coming due. When one fires, the body runs once with the event in scope, and that run is a firing. The body decides with plain `if` statements whether to act. It acts through a few host functions: it can queue a message for the model, set a goal, notify you, call an HTTP endpoint, message other sessions, or start a workflow.
+An automation is a short TypeScript script that reacts to events in one session. Its header names the triggers it waits for, such as the session going idle, a goal finishing, or a schedule coming due. When one fires, the body runs once with the event in scope, and that run is a firing. The body decides with plain `if` statements whether to act. It acts through a few host functions: it can queue a message for the model, set a goal, notify you, call an HTTP endpoint, or message other sessions.
 
-Use one when a session should keep working while nobody types, act on a schedule, guard its own spending, or answer other sessions. For a single objective, a [completion goal](/docs/commands/#completion-goals) is enough. For one multi-agent plan that runs to a result, write a [workflow](/docs/workflows/). An automation can also start a workflow and act on its result.
+Use one when a session should keep working while nobody types, act on a schedule, guard its own spending, or answer other sessions. For a single objective, a [completion goal](/docs/commands/#completion-goals) is enough. To split an assignment among [subagents](/docs/sessions/#background-tasks), ask the agent to use the `task` tool.
 
 Automations are experimental and off by default.
 
@@ -18,7 +18,7 @@ Set `automations = true` under `[experimental]` in the global `caudra.toml`, the
 automations = true
 ```
 
-Triggers and actions that reach other sessions also need `agent_messaging = true`, and those that start or watch workflows need `workflows = true`. Each switch is independent. A script that uses a feature that is off stays in the catalog as invalid, with a reason such as `needs experimental.workflows`. See [Experimental features](/docs/configuration/#experimental-features).
+Triggers and actions that reach other sessions also need `agent_messaging = true`. With messaging off, the catalog lists scripts that use it as invalid. See [Experimental features](/docs/configuration/#experimental-features).
 
 While the switch is off, Caudra offers no `/automations` command, `--automation` flag, or status chip. The `code` tool's `automation` module is unavailable, and Caudra arms nothing. Turning the switch off keeps the automations, args, and state that sessions saved.
 
@@ -91,7 +91,7 @@ state.asked = asked + 1;
 await message(`Run ${args.command} and fix any failures before you finish.`);
 ```
 
-The header is the first statement, `export const meta = { … };`. Caudra reads it without running the script, so it holds only literals. It names and describes the script, lists one to eight triggers, and declares the limits, the args, and what the body may reach: `network` origins and `secrets` for `http()`, `messaging` targets, and `workflows`. A call outside those declarations stops the firing.
+The header is the first statement, `export const meta = { … };`. Caudra reads it without running the script, so it holds only literals. It names and describes the script, lists one to eight triggers, and declares the limits, the args, and what the body may reach: `network` origins and `secrets` for `http()`, and `messaging` targets. A call outside those declarations stops the firing.
 
 The body runs top to bottom once per firing as the body of an async function, with `event`, `state`, `args`, and `meta` in scope. Conditions are plain `if` statements. `skip(reason)` ends a firing without acting and records why, and `return` ends it early. Actions are calls to host functions, and each returns a promise to `await`.
 
@@ -101,7 +101,7 @@ The agent can write one for you. The builtin `caudra-automation-dev` [skill](/do
 
 For an ad-hoc reminder, a follow-up after a goal, or a check while waiting, the agent uses session scope. A todo fits work in the current turn, and a goal fits one objective to pursue until it is met. The agent checks the catalog for a free name, writes into `session_dir`, validates, then asks to arm. If you deny arming, it reports that the script remains disarmed without retrying or writing elsewhere. A one-shot script calls `done(reason)` last, after acting, as the [follow-up pattern](#follow-up) shows.
 
-Arming through the agent asks for permission unless a rule, YOLO, or autopilot approves. Disarming and deleting ask too, except for session scripts, which need no prompt by default. Your deny or ask rules still take precedence. The prompt shows the action, name, scope, path, digest, triggers, args, and network, secrets, messaging and workflow capabilities. An untrusted project script also shows `trusts digest`, so approval grants trust to those exact bytes. A script changed during approval is refused. Plan mode refuses these changes. `automation.list`, `.validate` and `.history` never prompt.
+Arming through the agent asks for permission unless a rule, YOLO, or autopilot approves. Disarming and deleting ask too, except for session scripts, which need no prompt by default. Your deny or ask rules still take precedence. The prompt shows the action, name, scope, path, digest, triggers, args, and the network, secrets, and messaging capabilities the script requests. An untrusted project script also shows `trusts digest`, so approval grants trust to those exact bytes. A script changed during approval is refused. Plan mode refuses these changes. `automation.list`, `.validate` and `.history` never prompt.
 
 `automation.disarm(name)` stops the automation in this session and drops its queued firings and deliveries. `automation.delete(name)` disarms it here, removes its regular session, project, or user file, and rescans the catalog. Bundled scripts and symlinks cannot be deleted. Other open sessions keep their armed source until disarmed or restarted, even if a catalog rescan no longer finds its file. Permission scopes are `read`, `arm:<name>`, `disarm:<name>` and `delete:<name>`. Session disarm and delete use `disarm-session:<name>` and `delete-session:<name>`. An allow rule for `automation` with scope `arm:*` covers arming only.
 
@@ -116,7 +116,6 @@ Arming through the agent asks for permission unless a rule, YOLO, or autopilot a
 | `schedule` | an occurrence comes due, `every` a period or `at` a time of day | `every` or `at`, `weekdays`, `catch_up` |
 | `message_received` | a message from another session or a script reaches this session | filters and `consume`, under [Messaging](#messaging) |
 | `work_finished` | consumer-group work this session published reaches an outcome | `groups`, `states` |
-| `workflow_finished` | a workflow run in this session finishes | `workflows`, `statuses` |
 
 `idle` and `needs_input` fire once per transition, and the opposite edge cancels a pending `after`, so `after: "2m"` waits for two quiet minutes. `every` is at least one minute, counted from arming. `at` takes `"HH:MM"` in the script's `timezone`, and `weekdays` limits it to the days you list. Missed occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it.
 
@@ -130,7 +129,6 @@ Arming through the agent asks for permission unless a rule, YOLO, or autopilot a
 | `http(request)` | Sends one request to an origin in `meta.network`, with credentials from the variables in `meta.secrets` |
 | `send`, `reply`, `publish`, `broadcast` | Message other sessions, as [Messaging](#messaging) describes |
 | `release(reason)` | Ends the firing and hands a consumed message back to the model |
-| `start_workflow(name, args)` | Starts a workflow run, as [Workflows](#workflows) describes |
 | `pause_automations(reason)` | Sets the session's pause latch, as Esc Esc does |
 | `done(reason)` | Ends the firing and disarms only the calling automation once the firing commits, without dropping its queued messages |
 | `skip(reason)` | Ends the firing without acting and records why |
@@ -162,7 +160,7 @@ Caudra's contributor checkout includes `.caudra/automations/sync-main.ts`, which
 
 ### Untrusted text
 
-Text from outside the script arrives as an `Untrusted` value: the session title, the model's last response, error messages, goal reasons, messages from other sessions, workflow reports and results, and HTTP responses. As a string, it is an opaque token, so joining it to other text with `+`, a template literal, `join()`, or `JSON.stringify` keeps the mark.
+Text from outside the script arrives as an `Untrusted` value: the session title, the model's last response, error messages, goal reasons, messages from other sessions, and HTTP responses. As a string, it is an opaque token, so joining it to other text with `+`, a template literal, `join()`, or `JSON.stringify` keeps the mark.
 
 `message()` and `set_goal()` refuse untrusted text, because their text becomes this session's instructions. Without the mark, another session's message or a web page could steer your model through the script. Every other host function accepts untrusted text.
 
@@ -173,7 +171,7 @@ A script can still act on what the text says:
 - `parseInt`, `parseFloat`, `number`, and `bool` return plain numbers and booleans. `parseJson` returns an untrusted structure, and its fields stay untrusted until one of those methods reads them.
 - The `attach` option of `message()` shows an untrusted value to the model as a framed JSON block after the trusted text. It is the only way to show such text to the model.
 
-Cutting text joined from an untrusted value with `slice()` or `substring()` breaks its token, and a host function stops the firing when it receives the broken text. The value's own `slice()` keeps the mark. The args you give when arming are trusted. Args passed to `start_workflow()` lose the mark, because workflow args are data, so pass outside text only to a workflow that treats its args as material for its agents.
+Cutting text joined from an untrusted value with `slice()` or `substring()` breaks its token, and a host function stops the firing when it receives the broken text. The value's own `slice()` keeps the mark. The args you give when arming are trusted.
 
 ### State and args
 
@@ -193,7 +191,7 @@ Automations start turns while nobody watches, so limits apply to each firing, ea
 
 **Each automation** takes `max_per_hour` and `cooldown` from the `limits` in its header. `max_per_hour` counts the firings that act per rolling hour, 12 by default and 600 at most. `cooldown` is the shortest gap between two of them, none by default and 24 hours at most. A firing counts against these rate limits when it calls a host function other than `now`, `git_compare`, `log`, `skip`, `release`, `done`, `pause_automations`, and the methods of untrusted values. Its first rate-limited action checks the limits, so a firing that only reads, logs, or skips costs nothing. When a limit refuses, the firing stops before acting and keeps no state. What happens to its event depends on the trigger:
 
-- `armed`, `goal_finished`, `message_received`, `work_finished`, and `workflow_finished` happen once. Their event is deferred and retried once the limit allows, and later events wait behind it.
+- `armed`, `goal_finished`, `message_received`, and `work_finished` happen once. Their event is deferred and retried once the limit allows, and later events wait behind it.
 - `idle`, `needs_input`, and `schedule` recur. Their event is recorded as `rate_limited` and not retried.
 
 After a failed firing, the automation's next acting firing waits 1 minute, doubling up to 30 minutes. A firing that acts and completes resets this backoff, and so does arming again.
@@ -239,7 +237,7 @@ The status bar shows `[auto · N]` while N automations are armed. A failed firin
 
 `r` on a finished firing of this session runs its event again against the script file as it is on disk now, so you can try an edit before you arm it again. The run uses the session's current args, or else the stored or default ones, and a copy of the current state. `now()` returns the time of the original firing.
 
-Deliveries, messages, releases, notifications, and pauses are recorded instead of performed. `start_workflow()` returns a placeholder run id. `http()` answers from the original firing's journal when the request matches, and otherwise gets the stub `{ status: 0, body: "", json: null }`. Each action in the result is badged `recorded`, `journal`, or `stubbed` by how it was answered. `Math.random()` and `Date` give the values the original firing saw.
+Deliveries, messages, releases, notifications, and pauses are recorded instead of performed. `http()` answers from the original firing's journal when the request matches, and otherwise gets the stub `{ status: 0, body: "", json: null }`. Each action in the result is badged `recorded`, `journal`, or `stubbed` by how it was answered. `Math.random()` and `Date` give the values the original firing saw.
 
 Capability checks and per-firing limits apply. A dry run reports what the automation limits would have done, but runs anyway and spends none of their allowance. It needs no trust, because it performs nothing.
 
@@ -275,12 +273,6 @@ Sending needs the `messaging` capabilities in the header:
 A message goes out as the session, marked as the automation's. Recipients see `sender_kind: "automation"` and the automation's name, and their inbound policy judges it as it judges the session's own messages. An automation can send while the session waits on you, or after a failed run stopped its automatic wakes. The rate limits and group limits apply, a ReadOnly session cannot send, and the message history records every message.
 
 `work_finished` follows the consumer-group work that this session published, from its model and its automations alike. It fires when an item completes, fails, or is cancelled, and when it pauses if `states` includes `"paused"`. `event.session.work` shows the item the session holds and the items it paused that still wait for an outcome.
-
-## Workflows
-
-With workflows on, an automation can start runs and act on their results. `meta.workflows` lists the workflows that `start_workflow(name, args)` may start. The run belongs to the session and goes on in the background, and the call returns its `run_id` and display name. A session holds at most 4 active runs, shared with the model's `workflow` module. A project workflow still needs its own approval in `/workflows`. Esc Esc closes background admission until your next prompt, and a start fails until then.
-
-`workflow_finished` fires when a run in this session reaches a final status, whoever started it, and carries its report and result as untrusted values. A run that finishes while the session is closed does not fire. Every completion also starts a model turn, as it does without automations. See [Workflows](/docs/workflows/).
 
 ## Storage
 
@@ -519,31 +511,6 @@ if (event.verdict === "impossible" && response.status === 200) {
 }
 ```
 
-### nightly-review
-
-Review the day's commits at 02:00 and post the report to Slack.
-
-Needs `experimental.workflows`.
-
-```ts
-export const meta = {
-    name: "nightly-review",
-    description: "Review the day's commits at 02:00 and post the report to Slack",
-    triggers: [
-        { kind: "schedule", at: "02:00", catch_up: "skip" },
-        { kind: "workflow_finished", workflows: ["review-changes"] },
-    ],
-    workflows: ["review-changes"],
-    network: ["https://hooks.slack.com"],
-    secrets: ["SLACK_REVIEW_URL"],
-};
-if (event.trigger === "schedule") {
-    state.run = (await start_workflow("review-changes", { scope: "commits from the last 24 hours on main" })).run_id;
-} else if (event.run_id === state.run) {
-    await http({ method: "POST", url_env: "SLACK_REVIEW_URL", json: { text: `Nightly review ${event.status}\n\n${event.report}` } });
-}
-```
-
 ### ci-watch
 
 Poll GitHub Actions on main and publish new failures to ci.failures.
@@ -701,54 +668,18 @@ if (event.state === "completed") {
 
 ### ci-triage
 
-Start a root-cause run for each CI failure, instead of waking the model.
+Ask the model to investigate each CI failure.
 
-Needs `experimental.agent_messaging` and `experimental.workflows`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
     name: "ci-triage",
-    description: "Start a root-cause run for each CI failure, instead of waking the model",
+    description: "Ask the model to investigate each CI failure",
     triggers: [{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
-    workflows: ["root-cause"],
     limits: { max_per_hour: 2 },
 };
-await start_workflow("root-cause", { failure: event.text }, { agent_budget: 24 });
-```
-
-### research-desk
-
-Answer research requests from other sessions with deep-research.
-
-Needs `experimental.agent_messaging` and `experimental.workflows`.
-
-```ts
-export const meta = {
-    name: "research-desk",
-    description: "Answer research requests from other sessions with deep-research",
-    triggers: [
-        { kind: "message_received", audiences: ["direct"], consume: true },
-        { kind: "workflow_finished", workflows: ["deep-research"] },
-    ],
-    workflows: ["deep-research"],
-    messaging: { reply: true, send: ["*"] },
-};
-const requests: Record<string, { to: string; message: string }> = state.requests ?? {};
-if (event.trigger === "message_received") {
-    if (event.sender === null || !event.text.startsWith("research:")) release("not a research request");
-    const run = await start_workflow("deep-research", { query: event.text.slice(9) });
-    requests[run.run_id] = { to: event.sender, message: event.message_id };
-    try {
-        await reply(`Started ${run.name}. The report follows when it finishes.`);
-    } catch (error) {
-        await log(`Could not acknowledge the request: ${(error as AutomationError).message}`);
-    }
-} else if (event.run_id in requests) {
-    const request = requests[event.run_id];
-    delete requests[event.run_id];
-    await send(request.to, `Report from ${event.name} (${event.status})\n\n${event.report}`, { reply_to: request.message });
-}
-state.requests = requests;
+await message("Investigate the attached CI failure and report its cause.", { attach: event.text });
 ```
 
 <!-- /caudra-docgen:automation-patterns -->

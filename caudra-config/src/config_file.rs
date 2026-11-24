@@ -15,7 +15,7 @@ use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadErro
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 7;
+pub const CONFIG_VERSION: u32 = 8;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -50,6 +50,11 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(AGENT_MESSAGING_WHY),
             apply: upgrade_from_6,
         },
+        Step {
+            from: 7,
+            why: Some(WORKFLOWS_WHY),
+            apply: upgrade_from_7,
+        },
     ],
     requires_version: false,
 };
@@ -59,7 +64,7 @@ const CODE_LINES_WHY: &str = "the `code` tool now runs plain computation";
 pub(crate) const SOURCE_CODE_WHY: &str =
     "the code-graph tools are now `source_code_context` and `source_code_refs`";
 const DEFER_BUILTIN_TOOLS_WHY: &str =
-    "the tools it deferred are now `code` modules (`image`, `host`, `workflow`, `automation`)";
+    "the tools it deferred are now `code` modules (`image`, `host`, `automation`)";
 const TOOL_SEARCH_WHY: &str = "no tool is loaded on demand any more";
 const ALLOW_REMOTE_WHY: &str =
     "configuring a decision endpoint is now the consent to send decision context to it";
@@ -74,6 +79,9 @@ const SHELL_ETA_WHY: &str = "shell ETAs come from a local model now, switched by
 const IMAGE_MODEL_WHY: &str = "the image model is now `images.model`, as `<backend>/<model>`";
 const AGENT_MESSAGING_WHY: &str =
     "messaging now also reaches persistent agents, other machines, and webhooks";
+const WORKFLOWS_WHY: &str = "workflows are no longer part of Caudra";
+/// The tools and read entries that went with them.
+const WORKFLOW_TOOL_ENTRIES: [&str; 2] = ["workflow", "workflow_read"];
 const CODE_REQUIRED_WHY: &str = "`code`, which replaced `python_execution` and `mcp`, cannot be disabled; turn off a module's tool group instead";
 /// `code` and the tools it replaced, which could be disabled while they were
 /// tools of their own.
@@ -303,6 +311,15 @@ fn upgrade_from_6(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     )
 }
 
+fn upgrade_from_7(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.retire_key(&[EXPERIMENTAL_KEY], "workflows");
+    upgrade.retire_key(&["plugins", "skill"], "workflow_dev");
+    let retired = WORKFLOW_TOOL_ENTRIES.map(|entry| (entry, ArrayRename::Retire));
+    upgrade.rename_in_array(&["ui"], "always_collapsed", &retired);
+    upgrade.rename_in_array(&["agent"], "disabled_tools", &retired);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -349,13 +366,13 @@ tool_search = \"off\"
 
 [experimental]
 decision_engine = true
-workflows = true
+sandboxes = true
 ";
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 7.
-version = 7
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 8.
+version = 8
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -366,7 +383,7 @@ bash = 30
 
 [agent]
 todo_reminder = false
-# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.defer_builtin_tools`, because the tools it deferred are now `code` modules (`image`, `host`, `workflow`, `automation`).
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.defer_builtin_tools`, because the tools it deferred are now `code` modules (`image`, `host`, `automation`).
 # defer_builtin_tools = true
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.max_continuation_turns`, because truncation is now a steering rule, limited by `agent.steering.rules.truncation.max_attempts`.
 #
@@ -389,7 +406,7 @@ source_code_context = \"shadow\" # try it first
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.decision_engine`, because the decision engine is no longer experimental.
 # decision_engine = true
-workflows = true
+sandboxes = true
 ";
     const LEGACY_PROJECT: &str = "\
 [agent]
@@ -397,7 +414,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 7
+version = 8
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -406,20 +423,20 @@ disabled_tools = [\"source_code_refs\"]
 ";
     const SHELL_DURATION_V2: &str = "version = 2\n\n[decisions.features]\nshell_duration = \"enforce\"\n\n[decisions.thresholds]\nshell_duration = 0.8\nshell_endless = 0.9\n";
     const AUTOPILOT_V3: &str =
-        "version = 3\n\n[experimental]\nautopilot = true\nworkflows = true\n";
+        "version = 3\n\n[experimental]\nautopilot = true\nsandboxes = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 7.
-version = 7
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 8.
+version = 8
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
 # autopilot = true
-workflows = true
+sandboxes = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 7.
-version = 7
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 8.
+version = 8
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -433,15 +450,38 @@ todo_reminder = false
     const MESSAGING_V6: &str =
         "version = 6\n\n[experimental]\ncross_session_messaging = true\nserve = true\n";
     const MESSAGING_V6_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 7.
-version = 7
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 8.
+version = 8
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `experimental.cross_session_messaging` to `agent_messaging`, because messaging now also reaches persistent agents, other machines, and webhooks.
 agent_messaging = true
 serve = true
 ";
-    const EVERY_FLAG: &str = "[experimental]\nworkflows = true\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\n";
+    const WORKFLOWS_V7: &str = "version = 7\n\n[ui]\nalways_collapsed = [\"file_read\", \"workflow_read\", \"workflow\"]\n\n[agent]\ndisabled_tools = [\"workflow\", \"webfetch\"]\n\n[plugins.skill]\nworkflow_dev = false\ndocs = false\n\n[experimental]\nworkflows = true\nserve = true\n";
+    const WORKFLOWS_V7_UPGRADED: &str = "\
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 8.
+version = 8
+
+[ui]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: removed `workflow` and removed `workflow_read` in `ui.always_collapsed`, because workflows are no longer part of Caudra.
+always_collapsed = [\"file_read\"]
+
+[agent]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: removed `workflow` in `agent.disabled_tools`, because workflows are no longer part of Caudra.
+disabled_tools = [\"webfetch\"]
+
+[plugins.skill]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `plugins.skill.workflow_dev`, because workflows are no longer part of Caudra.
+# workflow_dev = false
+docs = false
+
+[experimental]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.workflows`, because workflows are no longer part of Caudra.
+# workflows = true
+serve = true
+";
+    const EVERY_FLAG: &str = "[experimental]\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -466,14 +506,14 @@ serve = true
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 7\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
-    #[test_case("[experimental]\nworkflows = false\n", FeatureFlags::NONE; "explicit_false")]
+    #[test_case("version = 8\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("[experimental]\nsandboxes = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
     #[test_case("[experimental]\nagent_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
     #[test_case("[experimental]\nagent_messaging = true\n", FeatureFlags::NONE.with(Feature::AgentMessaging); "messaging_only")]
-    #[test_case("[experimental]\nworkflows = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Workflows); "messaging_independent_of_workflows")]
+    #[test_case("[experimental]\nsandboxes = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Sandboxes); "messaging_independent_of_sandboxes")]
     #[test_case("[experimental]\nautomations = false\n", FeatureFlags::NONE; "automations_false")]
-    #[test_case("[experimental]\nautomations = true\n", FeatureFlags::NONE.with(Feature::Automations); "automations_alone_enables_no_messaging_or_workflows")]
+    #[test_case("[experimental]\nautomations = true\n", FeatureFlags::NONE.with(Feature::Automations); "automations_alone_enables_no_messaging")]
     fn global_flags_resolve(contents: &str, expected: FeatureFlags) {
         let (_dir, path) = write(contents);
         assert_eq!(load_global_config(&path).unwrap().features, expected);
@@ -491,10 +531,10 @@ serve = true
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 7\nalways_fast = true\n[experimental]\nworkflows = true\n[ui]\nscrollbar = false\n",
+            "version = 8\nalways_fast = true\n[experimental]\nsandboxes = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
-        assert!(loaded.features.enabled(Feature::Workflows));
+        assert!(loaded.features.enabled(Feature::Sandboxes));
         assert_eq!(loaded.settings.always_fast, Some(true));
         assert_eq!(loaded.settings.ui.scrollbar, Some(false));
     }
@@ -517,10 +557,10 @@ serve = true
         );
     }
 
-    #[test_case("[experimental]\nworkflow = true\n", "unknown field `workflow`"; "unknown_flag")]
-    #[test_case("version = 7\n[experimental]\nworkflows = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 7\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 7\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("[experimental]\nsandbox = true\n", "unknown field `sandbox`"; "unknown_flag")]
+    #[test_case("version = 8\n[experimental]\nsandboxes = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 8\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 8\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -528,7 +568,7 @@ serve = true
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 8\n", "newer"; "newer_version")]
+    #[test_case("version = 9\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -564,7 +604,7 @@ serve = true
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 7\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 8\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -598,7 +638,7 @@ serve = true
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 7\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 8\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -669,7 +709,7 @@ serve = true
             config.decisions.features.source_code_context,
             FeatureMode::Shadow
         );
-        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Workflows));
+        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Sandboxes));
     }
 
     #[test]
@@ -717,7 +757,7 @@ serve = true
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE.with(Feature::Workflows)
+            FeatureFlags::NONE.with(Feature::Sandboxes)
         );
     }
 
@@ -755,6 +795,23 @@ serve = true
                 .with(Feature::AgentMessaging)
                 .with(Feature::Serve)
         );
+    }
+
+    #[test]
+    fn workflow_keys_and_entries_retire_into_text_that_loads() {
+        let (_dir, path) = write(WORKFLOWS_V7);
+
+        let migrated = migrate(WORKFLOWS_V7, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let text = migrated.text.unwrap();
+        let loaded = load_global_config(&path).unwrap();
+        let config = loaded.settings.into_config(false).unwrap();
+
+        assert_eq!(text, WORKFLOWS_V7_UPGRADED);
+        assert_eq!(validate_global(&path, &text), Ok(()));
+        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Serve));
+        assert_eq!(config.ui.always_collapsed, ["file_read"]);
+        assert_eq!(config.agent.disabled_tools, ["webfetch"]);
+        assert!(!config.agent.builtin_skills.docs);
     }
 
     #[test]

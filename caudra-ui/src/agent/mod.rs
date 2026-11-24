@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
-use caudra_agent::agent::task_runner::WorkflowHostContext;
+use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextKey, ContextStore};
@@ -28,7 +28,7 @@ use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
     HoldChange, HostForking, HostImplementing, PlanImplementation, QueueControl, QueueRequest,
     RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -41,7 +41,6 @@ use caudra_agent::session::{
     SessionSnapshot, TAB_BACKLOG,
 };
 use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange};
-use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentMode, AnswerBroker, CancelMap, Envelope, EventSender, History, McpConfigErrors, McpHandle,
     McpSnapshotReader, SessionMailbox, SharedHistory,
@@ -54,7 +53,6 @@ use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::thinking::StoredThinking;
-use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
 use tracing::{info, warn};
 
@@ -123,45 +121,27 @@ fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
 ) -> Result<TransitionHold, String> {
-    smol::block_on(TransitionHold::hold(Some(tasks), None))
+    smol::block_on(TransitionHold::hold(Some(tasks)))
 }
 
 /// What a workspace transition holds still of a tab's session: its runtimes in process, or the
 /// session on the host that runs it.
 pub(crate) enum TransitionSource {
-    Local {
-        background: Option<BackgroundTasks>,
-        workflow: Option<WorkflowHandle>,
-    },
-    Hosted {
-        control: Arc<dyn SessionControl>,
-        workflow: bool,
-    },
+    Local { background: Option<BackgroundTasks> },
+    Hosted { control: Arc<dyn SessionControl> },
 }
 
 impl TransitionSource {
-    /// Holds the session's background tasks still, and with `workflow` its workflow runtime,
-    /// answered once they are.
     pub(crate) async fn hold(self) -> Result<SessionTransition, String> {
         match self {
-            Self::Local {
-                background,
-                workflow,
-            } => Ok(SessionTransition {
-                _local: Some(TransitionHold::hold(background.as_ref(), workflow.as_ref()).await?),
+            Self::Local { background } => Ok(SessionTransition {
+                _local: Some(TransitionHold::hold(background.as_ref()).await?),
                 _hosted: None,
             }),
-            Self::Hosted { control, workflow } => {
+            Self::Hosted { control } => {
                 let (reply, answer) = ControlReply::channel();
                 control
-                    .request(
-                        SessionCommand::HoldTransition {
-                            hold: true,
-                            workflow,
-                            reply,
-                        }
-                        .into(),
-                    )
+                    .request(SessionCommand::HoldTransition { hold: true, reply }.into())
                     .map_err(|error| error.to_string())?;
                 let mut hosted = HostedTransition(Some(control));
                 match answer
@@ -201,7 +181,6 @@ impl Drop for HostedTransition {
         };
         let release = SessionCommand::HoldTransition {
             hold: false,
-            workflow: false,
             reply: ControlReply::ignored(),
         };
         if let Err(error) = control.request(release.into()) {
@@ -259,7 +238,7 @@ pub(crate) struct AgentHandles {
     /// What the previous process left cut off, for the app to take once it has drawn the
     /// transcript.
     pub(crate) restored: RestoredInterruption,
-    pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
+    pub(crate) task_host: Option<Arc<TaskHostContext>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
     session_id: SessionId,
@@ -328,15 +307,6 @@ impl AgentHandles {
 
     pub(crate) fn implement_on_host(&self, plan: PlanImplementation) -> Option<HostImplementing> {
         self.control.implement_on_host(plan)
-    }
-}
-
-impl WorkflowControl for AgentHandles {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let Some(workflow) = self.workflow_handle() else {
-            return Box::pin(async { Err(WorkflowError::Unavailable) });
-        };
-        workflow.workflow_control(request)
     }
 }
 
@@ -568,10 +538,6 @@ impl AgentHandles {
         self.agent_rx.bound(limits);
     }
 
-    pub(crate) fn workflow_handle(&self) -> Option<WorkflowHandle> {
-        self.runtimes.workflow()
-    }
-
     pub(crate) fn automations(&self) -> Option<Arc<SessionAutomations>> {
         self.runtimes.automations()
     }
@@ -581,17 +547,13 @@ impl AgentHandles {
         self.read_resources.load().background.clone()
     }
 
-    /// What a workspace transition holds still of the session, its workflow runtime only with
-    /// `workflow`: a joined tab's host holds it for the tab.
-    pub(crate) fn transition_source(&self, workflow: bool) -> TransitionSource {
+    pub(crate) fn transition_source(&self) -> TransitionSource {
         match self.copied {
             Some(_) => TransitionSource::Hosted {
                 control: Arc::clone(&self.control),
-                workflow,
             },
             None => TransitionSource::Local {
                 background: self.background(),
-                workflow: workflow.then(|| self.workflow_handle()).flatten(),
             },
         }
     }
@@ -894,19 +856,10 @@ impl AgentHandles {
         Some(picked)
     }
 
-    /// Stops the session's automations and workflow runtime ahead of the save that retires it,
+    /// Stops the session's automations ahead of the save that retires it,
     /// keeping the session attached: a boundary starts them again should it stay.
     pub(crate) fn quiesce(&self) {
-        smol::block_on(async {
-            self.runtimes.retire_workflow().await;
-            self.runtimes.stop_automations().await;
-        });
-    }
-
-    /// Drops the session's workflow runtime unclosed, as a shutdown that timed out does.
-    #[cfg(test)]
-    pub(crate) fn abandon_workflow(&self) {
-        self.runtimes.abandon_workflow();
+        smol::block_on(self.runtimes.stop_automations());
     }
 
     /// Stops the session, in the order headless closes one, and waits until it has.
@@ -1058,13 +1011,6 @@ impl AgentHandles {
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }
-        match &self.copied {
-            Some(copied) => app.workflow.set_remote(
-                copied.workflows.load_full(),
-                Arc::clone(&self.control) as Arc<dyn WorkflowControl>,
-            ),
-            None => app.workflow.set_handle(self.workflow_handle()),
-        }
         app.background = self.background();
         app.remote_tasks = self.copied.as_ref().and_then(|copied| copied.tasks.clone());
         app.task_host = self.task_host.clone();
@@ -1135,12 +1081,8 @@ impl AgentHandles {
         }
     }
 
-    /// Background subagents plus the workflow runs in progress: both keep
-    /// working after the turn that started them, and both must be over before
-    /// the session counts as quiescent.
     pub(crate) fn active_background_tasks(&self) -> usize {
         self.subagent_cancels.active_count()
-            + self.active_workflow_runs()
             + self
                 .task_runtime()
                 .map_or(0, |tasks| tasks.view().active_count())
@@ -1152,20 +1094,6 @@ impl AgentHandles {
         match self.copied {
             Some(_) => 0,
             None => self.active_background_tasks(),
-        }
-    }
-
-    /// Runs whose script is executing right now, which no agent turn owns.
-    pub(crate) fn active_workflow_runs(&self) -> usize {
-        match &self.copied {
-            Some(copied) => copied
-                .workflows
-                .load()
-                .as_deref()
-                .map_or(0, WorkflowState::active_count),
-            None => self
-                .workflow_handle()
-                .map_or(0, |workflow| workflow.active_count()),
         }
     }
 
@@ -1316,7 +1244,6 @@ impl AgentHandles {
         self.queue.move_past_running();
         app.execution_mode = Some(Arc::clone(&self.execution_mode));
         self.apply_to_app(app);
-        app.refresh_workflow_cards();
         app.mirror_boundary(receipt);
     }
 
@@ -1401,7 +1328,6 @@ impl AgentHandles {
         );
         self.attach_app(app);
         app.mirror_boundary(&receipt);
-        app.refresh_workflow_cards();
         app.flush_restored_queue();
         Ok(receipt)
     }
@@ -1497,10 +1423,8 @@ mod tests {
 
     use caudra_acp::still_stopping_notice;
     use caudra_agent::automation::manager::GOAL_ACTIVE;
-    use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::{AutomationFixture, BootHold};
-    use caudra_agent::automation::workflows::NO_WORKFLOWS;
-    use caudra_agent::headless::{Refusable, Refuse};
+    use caudra_agent::headless::Refuse;
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::prompt::{
         CONFIGURATION_CHANGED_MARKER, CONFIGURATION_RESTORED_PROMPT, ENVIRONMENT_MARKER,
@@ -1520,7 +1444,6 @@ mod tests {
         QueueDelivery, QueueItemId,
     };
     use caudra_automation::event::StartedBy;
-    use caudra_automation::host::{Failure, FailureKind};
     use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
     use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationEvent, AutomationState};
     use caudra_config::{Feature, FeatureFlags};
@@ -1534,7 +1457,6 @@ mod tests {
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, SessionMeta, StoredQueuedPrompt, hold_lease_catalog,
     };
-    use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
     use futures_lite::future;
     use serde_json::Value;
@@ -1546,8 +1468,8 @@ mod tests {
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{
-        Tab, app_session, attaching, lease, runtime_automations, runtime_context,
-        runtime_model_route, runtime_queue, runtime_session_goal, runtime_workflow, stop_barrier,
+        Tab, app_session, attaching, lease, runtime_automations, runtime_context, runtime_queue,
+        runtime_session_goal, stop_barrier,
     };
     #[cfg(unix)]
     use crate::test_host::{host_tab_on, remote_opener, serving_host};
@@ -1578,27 +1500,16 @@ mod tests {
     const SELECTED_MODEL: &str = "pending-model";
     const ROUTE_REQUEST_MISSING: &str = "runtime did not request the expected model route";
     const CONTINUE_STARTED_NO_RUN: &str = "/continue started no run";
-    const REVIEW_WORKFLOW: &str = "review-changes";
-    const WORKFLOW_BUDGET: u32 = 1;
     const STARTER: &str = "starter";
     const ATTACH_WAITED_ON_BOOT: &str = "the tab must attach while its automations still boot";
     const ATTACH_WAITED_ON_CONTEXT: &str = "the tab must attach while its context is still counted";
     const CONTEXT_NEVER_LANDED: &str = "the counted context must land once the count goes on";
-    const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#;
-    const START_BODY: &str =
-        r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 1 });"#;
-    const WATCHER: &str = "watcher";
-    const WATCHER_FIELDS: &str = r#"triggers: [{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["interrupted"] }]"#;
-    const WATCHER_BODY: &str = r#"await notify("interrupted");"#;
-    const FIRING_LIMIT: usize = 16;
+    const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
+    const START_BODY: &str = r#"await notify("armed");"#;
     const AUTOMATIONS_STARTED: &str = "the automation runtime started";
     const AUTOMATION_EVENTS_STOPPED: &str = "the automation runtime stopped publishing";
     const ONE_ACTION: &str = "the firing made one call";
-    const RUN_REACHED: &str = "the start reached the session's workflow runtime";
     const EMPTY_TAB_STORED: &str = "an arming must store the empty session it binds to";
-    const NO_FIRING_FOR_TEARDOWN: &str =
-        "a run interrupted by the shutdown must not reach automations that are going away";
-    const PLAN_KEEPS_WORK: &str = "a TUI session entering plan must keep its workflow runs going";
     const ANSWER_TEXT: &str = "answered";
     const NO_REQUEST: &str = "the turn never reached the provider";
     const PLAN_UNNAMED: &str = "a run in a plan must be offered the plan tool";
@@ -2826,13 +2737,12 @@ mod tests {
     #[test_case(AgentMode::Build; "build")]
     #[test_case(AgentMode::ReadOnly; "read_only")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()); "plan")]
-    fn task_host_without_workflows_tracks_live_session_and_respawn(mode: AgentMode) {
+    fn task_host_tracks_live_session_and_respawn(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
         let mut handles = open_elsewhere(&tab, &app, &[]);
         let model_slot = &tab.model_slot;
         handles.apply_to_app(&mut app);
         let host = Arc::clone(handles.task_host.as_ref().unwrap());
-        assert!(handles.workflow_handle().is_none());
         assert!(Arc::ptr_eq(app.task_host.as_ref().unwrap(), &host));
         assert!(Arc::ptr_eq(&host.permissions, &tab.permissions));
         assert!(Arc::ptr_eq(&host.path_locks, handles.path_locks()));
@@ -2908,7 +2818,7 @@ mod tests {
     #[test_case(AgentMode::ReadOnly; "read_only")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()); "local_plan")]
     #[test_case(AgentMode::RemotePlan(PlanRef::new(PLAN_REF).unwrap()); "remote_plan")]
-    fn respawn_without_workflows_keeps_execution_mode_and_route(mode: AgentMode) {
+    fn respawn_keeps_execution_mode_and_route(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
         let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));
         let model_slot = &tab.model_slot;
@@ -2935,7 +2845,6 @@ mod tests {
 
         respawn(&mut handles, &tab, &mut app);
 
-        assert!(handles.workflow_handle().is_none());
         assert!(Arc::ptr_eq(&handles.execution_mode, &execution_mode));
         assert!(Arc::ptr_eq(&handles.effective_model_slot, &route));
         assert!(Arc::ptr_eq(
@@ -2962,34 +2871,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&handles.execution_mode, &old_mode));
         assert!(!Arc::ptr_eq(&handles.effective_model_slot, &old_route));
         assert_eq!(app.execution_agent_mode(), expected);
-    }
-
-    #[test]
-    fn a_workflow_question_stays_answerable_after_the_main_loop_respawns() {
-        let (mut app, tab) = stub_tab();
-        Arc::make_mut(&mut app.state.session)
-            .save(&app.storage)
-            .unwrap();
-        let mut handles = tab.open_app(
-            &app,
-            opening_config(FeatureFlags::NONE.with(Feature::Workflows)),
-        );
-        let broker = Arc::clone(&handles.answers);
-        let question = smol::block_on(broker.ask(
-            &caudra_agent::EventSender::new(flume::unbounded().0, 0),
-            caudra_agent::types::QuestionEvent::default(),
-        ));
-
-        respawn(&mut handles, &tab, &mut app);
-
-        assert!(
-            app.answers
-                .as_ref()
-                .unwrap()
-                .answer(question.request_id(), PROBE_TEXT.into())
-        );
-        assert_eq!(question.try_recv().unwrap(), PROBE_TEXT);
-        handles.close();
     }
 
     /// Opens `tab` in `mode` on a committed model with another one selected but not yet in
@@ -3056,70 +2937,42 @@ mod tests {
         handles.close();
     }
 
-    #[test_case(AgentMode::Build, false; "explicit_input_uses_selected_route")]
-    #[test_case(AgentMode::Build, true; "workflow_keeps_committed_route")]
-    #[test_case(AgentMode::Plan(PLAN_PATH.into()), true; "plan_workflow_keeps_committed_route")]
-    fn respawned_runtime_selects_route_at_admission(mode: AgentMode, workflow: bool) {
+    #[test_case(AgentMode::Build; "explicit_input_uses_selected_route")]
+    fn respawned_runtime_selects_route_at_admission(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
-        if workflow {
-            Arc::make_mut(&mut app.state.session)
-                .save(&app.storage)
-                .unwrap();
-        }
-        let features = if workflow {
-            FeatureFlags::NONE.with(Feature::Workflows)
-        } else {
-            FeatureFlags::NONE
-        };
-        let (mut handles, received) = open_with_pending_model(&mut app, &tab, features, &mode);
-        if workflow {
-            tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
-            let response = smol::block_on(handles.workflow_handle().unwrap().request(
-                WorkflowRequest::Start(LaunchRequest {
-                    name: REVIEW_WORKFLOW.into(),
-                    args: serde_json::json!({"scope": PROBE_TEXT}),
-                    agent_budget: Some(WORKFLOW_BUDGET),
-                }),
-            ))
-            .unwrap();
-            assert!(matches!(response, WorkflowResponse::Started(_)));
-        } else {
-            handles.queue.sender().push(QueueItem::Message {
-                text: PROBE_TEXT.into(),
-                prepared: false,
-                image_count: 0,
-                input: Box::new(AgentInput {
-                    paste_ranges: Vec::new(),
-                    message: PROBE_TEXT.into(),
-                    mode: app.execution_agent_mode(),
-                    plan: None,
-                    images: Vec::new(),
-                    documents: Vec::new(),
-                    mentions: Vec::new(),
-                    commits: Vec::new(),
-                    preamble: vec![Message::observation(PROBE_TEXT.into())],
-                    thinking: Default::default(),
-                    fast: false,
-                    prompt: None,
-                    resume: false,
-                    message_id: None,
-                }),
-                run_id: app.run_id,
-                admission: PromptAdmission::Queue,
-                displayed: true,
-                controller: None,
-            });
-        }
+        let (mut handles, received) =
+            open_with_pending_model(&mut app, &tab, FeatureFlags::NONE, &mode);
+        handles.queue.sender().push(QueueItem::Message {
+            text: PROBE_TEXT.into(),
+            prepared: false,
+            image_count: 0,
+            input: Box::new(AgentInput {
+                paste_ranges: Vec::new(),
+                message: PROBE_TEXT.into(),
+                mode: app.execution_agent_mode(),
+                plan: None,
+                images: Vec::new(),
+                documents: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                preamble: vec![Message::observation(PROBE_TEXT.into())],
+                thinking: Default::default(),
+                fast: false,
+                prompt: None,
+                resume: false,
+                message_id: None,
+            }),
+            run_id: app.run_id,
+            admission: PromptAdmission::Queue,
+            displayed: true,
+            controller: None,
+        });
 
         assert_eq!(
             received
                 .recv_timeout(LONG_TIMEOUT)
                 .expect(ROUTE_REQUEST_MISSING),
-            if workflow {
-                COMMITTED_MODEL
-            } else {
-                SELECTED_MODEL
-            }
+            SELECTED_MODEL
         );
         assert_eq!(app.execution_agent_mode(), mode);
         handles.close();
@@ -3181,7 +3034,7 @@ mod tests {
             .save(&app.storage)
             .unwrap();
         tab.without_background = false;
-        let refused = Refuse::next(Refusable::Background);
+        let refused = Refuse::next();
         let mut handles = Box::new(tab.open_app(&app, opening_config(FeatureFlags::NONE)));
         drop(refused);
         let reader = handles.read_resources.clone();
@@ -3200,8 +3053,6 @@ mod tests {
         handles.cancel();
     }
 
-    /// An app with automations and workflows on, whose session has its record,
-    /// and its tab.
     fn automated_session() -> (App, Tab, AutomationFixture) {
         let (mut app, tab) = stub_tab();
         app.features = FeatureFlags::all();
@@ -3212,27 +3063,19 @@ mod tests {
         (app, tab, AutomationFixture::default())
     }
 
-    /// Opens the app's session with the automations its tab starts, arming `script` from
-    /// the command line, with the fixture's user scripts in place of the user's, and a
-    /// workflow runtime unless `workflows` is false.
     fn start_automations_with(
         app: &mut App,
         tab: &mut Tab,
         fixture: &AutomationFixture,
         script: &str,
-        workflows: bool,
     ) -> AgentHandles {
         tab.automations.armings = vec![ProfileArming {
             name: script.to_owned(),
             args: None,
         }];
-        tab.automations.user_config_dir = fixture.deps(app.state.session.id, &[]).user_config_dir;
-        let refused = (!workflows).then(|| Refuse::next(Refusable::Workflows));
-        let features = FeatureFlags::NONE
-            .with(Feature::Automations)
-            .with(Feature::Workflows);
+        tab.automations.user_config_dir = Some(fixture.config_dir());
+        let features = FeatureFlags::NONE.with(Feature::Automations);
         let handles = tab.open_app(app, opening_config(features));
-        drop(refused);
         assert!(
             runtime_automations(&handles).is_some(),
             "{AUTOMATIONS_STARTED}"
@@ -3277,28 +3120,6 @@ mod tests {
         detail.actions.into_iter().next().expect(ONE_ACTION)
     }
 
-    #[test]
-    fn started_automations_start_runs_on_the_sessions_workflow_runtime() {
-        let (mut app, mut tab, fixture) = automated_session();
-        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
-
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
-        let action = only_action(&handles, STARTER);
-
-        assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
-        let run_id = action.target.expect(RUN_REACHED);
-        assert!(
-            runtime_workflow(&handles)
-                .expect(RUN_REACHED)
-                .state()
-                .runs
-                .iter()
-                .any(|run| run.run_id == run_id),
-            "{RUN_REACHED}"
-        );
-        handles.close();
-    }
-
     /// A tab writes nothing for a session with nothing in it, so the arming it opens with asks
     /// for the row, and the session's runtime stores it before the arming fires.
     #[test]
@@ -3309,7 +3130,7 @@ mod tests {
         let fixture = AutomationFixture::default();
         fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
 
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
+        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER);
         only_action(&handles, STARTER);
 
         assert!(
@@ -3332,7 +3153,7 @@ mod tests {
             entered && attached_while_held
         });
 
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
+        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER);
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_BOOT}");
@@ -3374,102 +3195,6 @@ mod tests {
         handles.close();
     }
 
-    #[test]
-    fn without_a_workflow_runtime_a_start_is_unavailable() {
-        let (mut app, mut tab, fixture) = automated_session();
-        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
-
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, false);
-        let action = only_action(&handles, STARTER);
-
-        assert_eq!(
-            (action.status, action.error),
-            (
-                ActionStatus::Failed,
-                Some(Failure::new(FailureKind::Unavailable, NO_WORKFLOWS).to_string())
-            )
-        );
-        handles.close();
-    }
-
-    /// The runs a shutdown interrupts settle as it closes the workflow
-    /// runtime, so a watcher that still ran would record a firing for each.
-    #[test]
-    fn automations_stop_before_the_shutdown_interrupts_their_runs() {
-        let (mut app, mut tab, fixture) = automated_session();
-        fixture.script(
-            &fixture.user_scripts(),
-            WATCHER,
-            WATCHER_FIELDS,
-            WATCHER_BODY,
-        );
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, WATCHER, true);
-        let (requests, received) = flume::unbounded();
-        runtime_model_route(&handles).store(Arc::new(ModelSlot {
-            model: crate::components::test_model(),
-            provider: Arc::new(StubProvider(Some(requests))),
-            home: None,
-        }));
-        automations_until(&handles, |state| {
-            state
-                .find(WATCHER)
-                .is_some_and(|watcher| watcher.armed.is_some())
-        });
-        let response = smol::block_on(runtime_workflow(&handles).unwrap().request(
-            WorkflowRequest::Start(LaunchRequest {
-                name: REVIEW_WORKFLOW.into(),
-                args: serde_json::json!({"scope": PROBE_TEXT}),
-                agent_budget: Some(WORKFLOW_BUDGET),
-            }),
-        ))
-        .unwrap();
-        assert!(matches!(response, WorkflowResponse::Started(_)));
-        received
-            .recv_timeout(LONG_TIMEOUT)
-            .expect(ROUTE_REQUEST_MISSING);
-
-        handles.close();
-
-        let store = AutomationStore::spawn(app.storage.clone(), app.state.session.id).unwrap();
-        let firings = smol::block_on(store.load_firings(Some(WATCHER.into()), FIRING_LIMIT));
-        smol::block_on(store.shutdown());
-        assert_eq!(firings.unwrap(), [], "{NO_FIRING_FOR_TEARDOWN}");
-    }
-
-    /// The TUI's session work enters plan as `PlanEntry::Keep` says, where headless drains it.
-    #[test]
-    fn entering_plan_keeps_the_sessions_running_workflow() {
-        let (mut app, tab, _fixture) = automated_session();
-        let mut handles = tab.open_app(
-            &app,
-            opening_config(FeatureFlags::NONE.with(Feature::Workflows)),
-        );
-        let (requests, received) = flume::unbounded();
-        runtime_model_route(&handles).store(Arc::new(ModelSlot {
-            model: crate::components::test_model(),
-            provider: Arc::new(StubProvider(Some(requests))),
-            home: None,
-        }));
-        let workflow = tab.runtime_workflow(&handles).unwrap();
-        let response = smol::block_on(workflow.request(WorkflowRequest::Start(LaunchRequest {
-            name: REVIEW_WORKFLOW.into(),
-            args: serde_json::json!({"scope": PROBE_TEXT}),
-            agent_budget: Some(WORKFLOW_BUDGET),
-        })))
-        .unwrap();
-        assert!(matches!(response, WorkflowResponse::Started(_)));
-        received
-            .recv_timeout(LONG_TIMEOUT)
-            .expect(ROUTE_REQUEST_MISSING);
-
-        app.enter_plan();
-        let entered = smol::block_on(tab.session_runtimes(&handles).enter_plan());
-
-        assert_eq!((entered, app.state.mode), (Ok(()), Mode::Plan));
-        assert_eq!(workflow.active_count(), 1, "{PLAN_KEEPS_WORK}");
-        handles.close();
-    }
-
     /// Opens the app's session with `script` armed from the command line, its `body` run as it
     /// is armed, on `provider`, linked to the app as a tab links it, once the app saw it settle
     /// with the script's item waiting. The fixture holds the script, and the tab the host the
@@ -3488,7 +3213,7 @@ mod tests {
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
         let fixture = AutomationFixture::default();
         fixture.script(&fixture.user_scripts(), script, ARMED_FIELDS, body);
-        let handles = start_automations_with(&mut app, &mut tab, &fixture, script, false);
+        let handles = start_automations_with(&mut app, &mut tab, &fixture, script);
         handles.attach_app(&mut app);
         automations_until(&handles, |state| !state.outbox.is_empty());
         app.observe_automations(false, None, Vec::new());

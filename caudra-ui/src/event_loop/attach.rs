@@ -1993,7 +1993,6 @@ mod tests {
                 control: None,
             }),
             run_id: 1,
-            workflow: None,
         });
         let input = hosted.app.build_agent_input(&QueuedMessage {
             text: GUIDANCE.into(),

@@ -217,7 +217,6 @@ mod tests {
                 &DescriptionContext {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
-                    workflows_available: false,
                     permissions: None,
                 },
                 false,
@@ -272,7 +271,6 @@ mod tests {
             &DescriptionContext {
                 filter: &filter,
                 audience,
-                workflows_available: false,
                 permissions: None,
             },
             mode.is_planning() || bound,

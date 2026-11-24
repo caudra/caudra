@@ -89,7 +89,7 @@ pub const MAX_WATCH_WAIT_MS: u64 = 1_000;
 pub const WATCH_SUBSCRIPTION_TTL_MS: u64 = 120_000;
 pub const MAX_PROJECT_ASSETS: usize = 256;
 pub const MAX_PROJECT_ASSET_READ_BYTES: u32 = 64 * 1_024;
-pub const PROJECT_ASSET_MANIFEST_VERSION: &str = "project-assets.v1";
+pub const PROJECT_ASSET_MANIFEST_VERSION: &str = "project-assets.v2";
 pub const MAX_SCM_PATHS: usize = MAX_RESOURCE_INTENTS - 1;
 pub const MAX_SCM_STATUS_ENTRIES: u32 = 500;
 pub const MAX_SCM_STATUS_PATHS: u32 = 10_000;
@@ -1938,7 +1938,6 @@ pub enum ProjectAssetKind {
     Instructions,
     Skill,
     Command,
-    Workflow,
     Permissions,
 }
 
@@ -1946,7 +1945,6 @@ pub enum ProjectAssetKind {
 #[serde(rename_all = "camelCase")]
 pub enum ProjectAssetTrust {
     Declarative,
-    ClientApprovalRequired,
     MixedReviewRequired,
 }
 

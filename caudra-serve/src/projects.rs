@@ -65,6 +65,8 @@ use crate::removals::{
 };
 use crate::roots::Roots;
 use crate::sessions::{HostSessions, SessionVisibility};
+#[cfg(unix)]
+use crate::terminal::TerminalHolders;
 use crate::terminal::{TerminalId, Terminals, Unclaimed};
 use crate::workbench::intel::Intel;
 use crate::workbench::{CaudraDirs, RemoteRef};
@@ -1083,6 +1085,9 @@ pub struct Projects {
     databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
+    /// Where terminals run so they outlive the server, when they do.
+    #[cfg(unix)]
+    terminal_holders: Option<TerminalHolders>,
     caudra_dirs: CaudraDirs,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
@@ -1245,6 +1250,8 @@ impl Projects {
             code_hosts: Mutex::default(),
             databases: Mutex::default(),
             roots: None,
+            #[cfg(unix)]
+            terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
             pause: None,
@@ -1262,6 +1269,35 @@ impl Projects {
 
     pub(crate) fn terminals(&self) -> Arc<Terminals> {
         Arc::clone(&self.terminals)
+    }
+
+    /// Starts terminals in holder processes in `holders`, which outlive the
+    /// server, and has the server adopt those a server before left there.
+    #[cfg(unix)]
+    pub fn holding_terminals(mut self, holders: Option<TerminalHolders>) -> Self {
+        self.terminal_holders = holders;
+        self.renew_terminals();
+        self
+    }
+
+    /// Lets go of the terminals before it makes new ones, so their holders'
+    /// directory is free for the new ones to lock.
+    fn renew_terminals(&mut self) {
+        self.terminals = Arc::default();
+        self.terminals = Arc::new(self.new_terminals());
+    }
+
+    fn new_terminals(&self) -> Terminals {
+        let terminals = match &self.roots {
+            Some(roots) => Terminals::within(Arc::clone(roots), self.changes.clone()),
+            None => Terminals::new(self.changes.clone()),
+        };
+        #[cfg(unix)]
+        let terminals = match &self.terminal_holders {
+            Some(holders) => terminals.holding(holders.clone()),
+            None => terminals,
+        };
+        terminals
     }
 
     pub fn with_code_intel(mut self, config: CodeIntelConfig) -> Self {
@@ -1314,8 +1350,8 @@ impl Projects {
     /// Lists, adds and opens terminals in only what lies under `roots`, as
     /// a node that serves its hubs does.
     pub(crate) fn within(mut self, roots: Arc<Roots>) -> Self {
-        self.terminals = Arc::new(Terminals::within(Arc::clone(&roots), self.changes.clone()));
         self.roots = Some(roots);
+        self.renew_terminals();
         self
     }
 
@@ -2956,6 +2992,8 @@ mod tests {
     };
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
+    #[cfg(unix)]
+    use caudra_terminal_holder::lock_dir;
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError, ProcessGroups};
     use http::header::CONTENT_TYPE;
     use http::{Method, StatusCode};
@@ -2984,7 +3022,9 @@ mod tests {
     use crate::roots::Roots;
     use crate::sessions::{ARCHIVED_FIELD, HostSessions};
     #[cfg(unix)]
-    use crate::terminal::{OpenRequest, TERMINALS_PATH, TerminalId, TerminalRefusal, Terminals};
+    use crate::terminal::{
+        OpenRequest, TERMINALS_PATH, TerminalHolders, TerminalId, TerminalRefusal, Terminals,
+    };
     use crate::test_server::{
         Echo, FakeHost, Hosted, Reply, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by,
         projects_of, self_path,
@@ -5533,6 +5573,23 @@ mod tests {
     fn within(fixture: &Fixture, roots: &[&str]) -> Projects {
         let roots: Vec<PathBuf> = roots.iter().map(|root| fixture.path(root)).collect();
         projects_of(&fixture.state_dir).within(Arc::new(Roots::new(&roots).unwrap()))
+    }
+
+    /// A node makes its terminals twice, holding and then within its roots,
+    /// and the second keeps the holders' directory the first let go of.
+    #[cfg(unix)]
+    #[test]
+    fn a_nodes_terminals_keep_their_holders_directory() {
+        let fixture = Fixture::new();
+        let holders = TerminalHolders::of_node(&fixture.state_dir).unwrap();
+        let roots = Roots::new(&[fixture.path("")]).unwrap();
+
+        let projects = projects_of(&fixture.state_dir)
+            .holding_terminals(Some(holders.clone()))
+            .within(Arc::new(roots));
+
+        assert!(lock_dir(holders.dir()).unwrap().is_none());
+        drop(projects);
     }
 
     fn listed(folders: &Folders) -> Vec<(&str, bool)> {

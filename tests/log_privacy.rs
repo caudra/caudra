@@ -327,7 +327,6 @@ fn agent_params(
         tool_ceiling: ToolFilter::All,
         profile_tool_policy: Arc::default(),
         model_policy: Arc::new(ModelPolicy::default()),
-        workflow: None,
         background: None,
         jobs: None,
         task_id: None,

@@ -108,7 +108,6 @@ import TrashIcon from "lucide-react-native/icons/trash"
 import Undo2Icon from "lucide-react-native/icons/undo-2"
 import UsersIcon from "lucide-react-native/icons/users"
 import WaypointsIcon from "lucide-react-native/icons/waypoints"
-import WorkflowIcon from "lucide-react-native/icons/workflow"
 import WrenchIcon from "lucide-react-native/icons/wrench"
 import XIcon from "lucide-react-native/icons/x"
 import { Platform } from "react-native"
@@ -161,7 +160,6 @@ export const icons = {
   retry: RotateCcwIcon,
   fork: GitForkIcon,
   revert: Undo2Icon,
-  workflow: WorkflowIcon,
   automation: RepeatIcon,
   add: PlusIcon,
   refresh: RefreshCwIcon,
@@ -265,6 +263,5 @@ export const toolIcons = {
   TextSearchIcon,
   UsersIcon,
   WaypointsIcon,
-  WorkflowIcon,
   WrenchIcon,
 } satisfies Record<ToolEntry["icon"], LucideIcon>

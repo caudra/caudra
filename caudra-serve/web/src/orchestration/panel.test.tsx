@@ -12,9 +12,9 @@ import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT } from "@/controls/model"
 import { SidebarProvider } from "#web/components/ui/sidebar"
-import OrchestrationPanel, { COPY_TASK_ID, RECENT, REFRESH, RUNNING_ONLY, TASK_MISSING, WORKFLOW_AGENTS } from "#web/orchestration/panel"
+import OrchestrationPanel, { COPY_TASK_ID, RECENT, REFRESH, RUNNING_ONLY, TASK_MISSING } from "#web/orchestration/panel"
 import { SWITCH_MODEL, TASK_MENU } from "#web/orchestration/task-actions"
-import { BACK_TO_TASKS, BACKGROUND, LIST_FEATURE, runKey, TRANSCRIPT_FEATURE, workflowSelection, type Task, type TaskList } from "@/orchestration/model"
+import { BACK_TO_TASKS, BACKGROUND, LIST_FEATURE, runKey, TRANSCRIPT_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { appRouter } from "#web/router"
 import { taskListResultSchema } from "@/sessions/meta"
 import { createAppStore, openChildOf, StoreContext, type AppState } from "@/store"
@@ -202,19 +202,6 @@ test("a settled subagent the page never saw opens its own run from the list", as
 
   expect(openChildOf(store.getState(), SESSION)).toBe(key)
   expect(store.getState().sessions[SESSION].childConversations[key]?.run).toEqual({ taskId: settled.task_id, invocationId: settled.invocation_id })
-})
-
-test("a workflow's agent opens its conversation, and the workflow keeps its details", async () => {
-  const [workflow] = list.workflows
-  const rostered = { ...list, workflows: [{ ...workflow, roster: [{ task_id: task.task_id, label: task.label }] }] }
-  const agent: Subagent = { id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }
-  const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${workflowSelection(workflow)}`, { subagents: [agent] }, rostered)
-
-  expect(openChildOf(store.getState(), SESSION)).toBeNull()
-  await press([...container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent?.startsWith(WORKFLOW_AGENTS))!)
-  await press(named(container.querySelector<HTMLElement>('[aria-label="Workflow agents"]')!, "button", task.label)!)
-
-  expect(openChildOf(store.getState(), SESSION)).toBe(agent.id)
 })
 
 test("a shell task a link selects keeps its details in the panel, and opens its output on asking, by its call in the conversation of the child that ran it", async () => {

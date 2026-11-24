@@ -62,8 +62,6 @@ jobs:
               - "workcell/**"
               - "caudra-automation/skill/**"
               - "caudra-automation/tests/examples/**"
-              - "caudra-workflow/builtins/**"
-              - "caudra-workflow/skill/**"
               - "decisions/questions/**"
               - "caudra-serve/web/**"
               - "caudra-serve/src/placeholder/**"

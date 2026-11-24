@@ -35,7 +35,6 @@ impl AsideEvent {
             event: AgentEvent::Aside(Box::new(self)),
             subagent: None,
             run_id: HOST_EVENT_RUN_ID,
-            workflow: None,
             task: None,
         }
     }

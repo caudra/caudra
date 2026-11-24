@@ -11,7 +11,6 @@ use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 use crate::args::{ArgDecl, parse_decls};
 use crate::event::{
     Admission, Audience, CommissionOutcome, EventDetail, GoalVerdict, InputKind, WorkState,
-    WorkflowStatus,
 };
 
 pub const META_VARIABLE: &str = "meta";
@@ -72,12 +71,6 @@ const DEFAULT_STATES: [WorkState; 3] = [
     WorkState::Failed,
     WorkState::Cancelled,
 ];
-const DEFAULT_STATUSES: [WorkflowStatus; 4] = [
-    WorkflowStatus::Completed,
-    WorkflowStatus::Failed,
-    WorkflowStatus::Cancelled,
-    WorkflowStatus::Interrupted,
-];
 const DEFAULT_OUTCOMES: [CommissionOutcome; 5] = [
     CommissionOutcome::Completed,
     CommissionOutcome::Failed,
@@ -98,7 +91,6 @@ const FIELD_SECRETS: &str = "secrets";
 const FIELD_MESSAGING: &str = "messaging";
 const FIELD_SEND: &str = "send";
 const FIELD_PUBLISH: &str = "publish";
-const FIELD_WORKFLOWS: &str = "workflows";
 const FIELD_TIMEZONE: &str = "timezone";
 const FIELD_AFTER: &str = "after";
 const FIELD_INPUTS: &str = "inputs";
@@ -111,7 +103,6 @@ const FIELD_ADMISSIONS: &str = "admissions";
 const FIELD_CONSUME: &str = "consume";
 const FIELD_GROUPS: &str = "groups";
 const FIELD_STATES: &str = "states";
-const FIELD_STATUSES: &str = "statuses";
 const FIELD_ASSIGNEES: &str = "assignees";
 const FIELD_EVERY: &str = "every";
 const FIELD_AT: &str = "at";
@@ -134,7 +125,6 @@ pub const INVALID_SENDER: &str = "expected \"@name\", \"@prefix-*\" or \"*\"";
 pub const INVALID_LABEL: &str =
     "expected a script label of 1 to 256 bytes without control or invisible characters";
 pub const INVALID_GROUP: &str = "expected a consumer group name: 1 to 32 lowercase letters, digits and hyphens, starting with a letter or digit";
-pub const INVALID_WORKFLOW: &str = "expected a kebab-case workflow name of at most 64 bytes";
 pub const PER_HOUR_RANGE: &str = "must be from 1 to 600";
 pub const INVALID_ORIGIN: &str =
     "expected an origin such as \"https://api.example.com\", without a path, query or credentials";
@@ -157,8 +147,6 @@ pub struct AutomationMeta {
     /// Environment variables `http()` may read as credentials or secret URLs.
     pub secrets: Vec<String>,
     pub messaging: MessagingCaps,
-    /// Workflows `start_workflow` may launch.
-    pub workflows: Vec<String>,
     /// IANA zone for `now()` and schedules; the system zone when unset.
     pub timezone: Option<String>,
     pub arm: ArmMode,
@@ -183,11 +171,6 @@ pub enum Trigger {
         /// Every group the session published to when empty.
         groups: Vec<String>,
         states: Vec<WorkState>,
-    },
-    WorkflowFinished {
-        /// Every workflow when empty.
-        workflows: Vec<String>,
-        statuses: Vec<WorkflowStatus>,
     },
     CommissionFinished {
         /// `@name`, `@prefix-*` or `*`; every assignee when empty.
@@ -282,7 +265,6 @@ pub enum TriggerKind {
     GoalFinished,
     MessageReceived,
     WorkFinished,
-    WorkflowFinished,
     CommissionFinished,
     Schedule,
 }
@@ -313,7 +295,6 @@ impl Trigger {
             Self::GoalFinished { .. } => TriggerKind::GoalFinished,
             Self::MessageReceived(_) => TriggerKind::MessageReceived,
             Self::WorkFinished { .. } => TriggerKind::WorkFinished,
-            Self::WorkflowFinished { .. } => TriggerKind::WorkflowFinished,
             Self::CommissionFinished { .. } => TriggerKind::CommissionFinished,
             Self::Schedule(_) => TriggerKind::Schedule,
         }
@@ -329,7 +310,6 @@ impl EventDetail {
             Self::GoalFinished(_) => TriggerKind::GoalFinished,
             Self::MessageReceived(_) => TriggerKind::MessageReceived,
             Self::WorkFinished(_) => TriggerKind::WorkFinished,
-            Self::WorkflowFinished(_) => TriggerKind::WorkflowFinished,
             Self::CommissionFinished(_) => TriggerKind::CommissionFinished,
             Self::Schedule { .. } => TriggerKind::Schedule,
         }
@@ -382,8 +362,6 @@ struct RawMeta {
     #[serde(default)]
     secrets: Vec<String>,
     messaging: Option<Value>,
-    #[serde(default)]
-    workflows: Vec<String>,
     timezone: Option<String>,
     #[serde(default)]
     arm: ArmMode,
@@ -408,11 +386,6 @@ enum RawTrigger {
         #[serde(default)]
         groups: Vec<String>,
         states: Option<Vec<WorkState>>,
-    },
-    WorkflowFinished {
-        #[serde(default)]
-        workflows: Vec<String>,
-        statuses: Option<Vec<WorkflowStatus>>,
     },
     CommissionFinished {
         #[serde(default)]
@@ -542,11 +515,6 @@ fn meta_from(header: Value) -> Result<AutomationMeta, MetaError> {
             checked(is_secret_name, INVALID_SECRET),
         )?,
         messaging,
-        workflows: entries(
-            &path(FIELD_WORKFLOWS),
-            raw.workflows,
-            checked(is_valid_name, INVALID_WORKFLOW),
-        )?,
         timezone: raw.timezone,
         arm: raw.arm,
     })
@@ -576,17 +544,6 @@ fn parse_trigger(path: &str, value: Value) -> Result<Trigger, MetaError> {
                 checked(is_handle, INVALID_GROUP),
             )?,
             states: options(&option(FIELD_STATES), states, &DEFAULT_STATES)?,
-        },
-        RawTrigger::WorkflowFinished {
-            workflows,
-            statuses,
-        } => Trigger::WorkflowFinished {
-            workflows: entries(
-                &option(FIELD_WORKFLOWS),
-                workflows,
-                checked(is_valid_name, INVALID_WORKFLOW),
-            )?,
-            statuses: options(&option(FIELD_STATUSES), statuses, &DEFAULT_STATUSES)?,
         },
         RawTrigger::CommissionFinished { assignees, states } => Trigger::CommissionFinished {
             assignees: entries(
@@ -805,7 +762,7 @@ fn two_digits(part: &str) -> Option<u8> {
 }
 
 /// Whether `name` can name an automation: kebab-case (`^[a-z0-9]+(-[a-z0-9]+)*$`) within
-/// [`MAX_NAME_BYTES`], as workflow names are.
+/// [`MAX_NAME_BYTES`].
 pub fn is_valid_name(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES
         && name.split('-').all(|segment| {
@@ -1039,41 +996,7 @@ if event.state == "completed" {
     notify("Swarm task " + event.work + " is " + event.state + " after " + event.attempts + " attempts");
 }
 "##;
-    const CI_TRIAGE: &str = r##"export const meta = {
-    name: "ci-triage",
-    description: "Start a root-cause run for each CI failure, instead of waking the model",
-    triggers: [{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
-    workflows: ["root-cause"],
-    limits: { max_per_hour: 2 },
-};
-start_workflow("root-cause", { failure: event.text }, { agent_budget: 24 });
-"##;
-    const RESEARCH_DESK: &str = r##"export const meta = {
-    name: "research-desk",
-    description: "Answer research requests from other sessions with deep-research",
-    triggers: [
-        { kind: "message_received", audiences: ["direct"], consume: true },
-        { kind: "workflow_finished", workflows: ["deep-research"] },
-    ],
-    workflows: ["deep-research"],
-    messaging: { reply: true, send: ["*"] },
-};
-let requests = state.requests ?? {};
-if event.trigger == "message_received" {
-    if event.sender == () || !event.text.starts_with("research:") { release("not a research request"); }
-    let run = start_workflow("deep-research", { query: event.text.sub_string(9) });
-    requests[run.run_id] = { to: event.sender, message: event.message_id };
-    try {
-        reply("Started " + run.name + ". The report follows when it finishes.");
-    } catch (err) {
-        log("Could not acknowledge the request: " + err.message);
-    }
-} else if requests.contains(event.run_id) {
-    let request = requests.remove(event.run_id);
-    send(request.to, "Report from " + event.name + " (" + event.status + ")\n\n" + event.report, { reply_to: request.message });
-}
-state.requests = requests;
-"##;
+    const CI_TRIAGE: &str = include_str!("../tests/examples/ci-triage.ts");
     const BARE_TRIGGERS: &str = r##"export const meta = {
     name: "probe",
     description: "Probe the header",
@@ -1084,7 +1007,6 @@ state.requests = requests;
         { kind: "goal_finished" },
         { kind: "message_received" },
         { kind: "work_finished" },
-        { kind: "workflow_finished" },
         { kind: "schedule", at: "02:30" },
     ],
 };"##;
@@ -1097,7 +1019,6 @@ state.requests = requests;
         { kind: "goal_finished", verdicts: ["impossible"] },
         { kind: "message_received", audiences: ["topic"], topics: ["swarm.*"], senders: ["@worker-*", "*"], admissions: ["held"], from_automations: true },
         { kind: "work_finished", states: ["paused"] },
-        { kind: "workflow_finished", statuses: ["failed", "interrupted"] },
         { kind: "schedule", every: "1h", catch_up: "skip" },
     ],
     limits: { cooldown: "30m", max_per_hour: 600 },
@@ -1161,7 +1082,6 @@ state.requests = requests;
             network: Vec::new(),
             secrets: Vec::new(),
             messaging: MessagingCaps::default(),
-            workflows: Vec::new(),
             timezone: None,
             arm: ArmMode::Manual,
         }
@@ -1224,15 +1144,6 @@ state.requests = requests;
             from_automations: false,
             consume: false,
         }
-    }
-
-    fn default_statuses() -> Vec<WorkflowStatus> {
-        vec![
-            WorkflowStatus::Completed,
-            WorkflowStatus::Failed,
-            WorkflowStatus::Cancelled,
-            WorkflowStatus::Interrupted,
-        ]
     }
 
     fn keep_going() -> AutomationMeta {
@@ -1375,38 +1286,8 @@ state.requests = requests;
                 consume: true,
                 ..default_filter()
             })],
-            workflows: strings(&["root-cause"]),
             limits: rate(2),
-            ..header(
-                "ci-triage",
-                "Start a root-cause run for each CI failure, instead of waking the model",
-            )
-        }
-    }
-
-    fn research_desk() -> AutomationMeta {
-        AutomationMeta {
-            triggers: vec![
-                Trigger::MessageReceived(MessageFilter {
-                    audiences: vec![Audience::Direct],
-                    consume: true,
-                    ..default_filter()
-                }),
-                Trigger::WorkflowFinished {
-                    workflows: strings(&["deep-research"]),
-                    statuses: default_statuses(),
-                },
-            ],
-            workflows: strings(&["deep-research"]),
-            messaging: MessagingCaps {
-                reply: true,
-                send: strings(&["*"]),
-                publish: Vec::new(),
-            },
-            ..header(
-                "research-desk",
-                "Answer research requests from other sessions with deep-research",
-            )
+            ..header("ci-triage", "Ask the model to investigate each CI failure")
         }
     }
 
@@ -1417,7 +1298,6 @@ state.requests = requests;
     #[test_case(CI_WATCH, ci_watch(); "ci_watch_example")]
     #[test_case(TASK_TRACKER, task_tracker(); "task_tracker_example")]
     #[test_case(CI_TRIAGE, ci_triage(); "ci_triage_example")]
-    #[test_case(RESEARCH_DESK, research_desk(); "research_desk_example")]
     fn the_plan_examples_parse(source: &str, expected: AutomationMeta) {
         assert_eq!(parse_meta(source), Ok(expected));
     }
@@ -1447,10 +1327,6 @@ state.requests = requests;
                             WorkState::Failed,
                             WorkState::Cancelled,
                         ],
-                    },
-                    Trigger::WorkflowFinished {
-                        workflows: Vec::new(),
-                        statuses: default_statuses(),
                     },
                     Trigger::Schedule(Schedule {
                         cadence: Cadence::At {
@@ -1494,10 +1370,6 @@ state.requests = requests;
                     Trigger::WorkFinished {
                         groups: Vec::new(),
                         states: vec![WorkState::Paused],
-                    },
-                    Trigger::WorkflowFinished {
-                        workflows: Vec::new(),
-                        statuses: vec![WorkflowStatus::Failed, WorkflowStatus::Interrupted],
                     },
                     Trigger::Schedule(Schedule {
                         cadence: Cadence::Every(Duration::from_hours(1)),
@@ -1558,8 +1430,6 @@ state.requests = requests;
     #[test_case(r#"{ kind: "message_received", topics: ["ci.failures", "ci.failures"] }"#, "meta.triggers[1].topics[1]", DUPLICATE_ENTRY; "a_repeated_topic")]
     #[test_case(r#"{ kind: "work_finished", groups: ["Swarm"] }"#, "meta.triggers[1].groups[0]", INVALID_GROUP; "an_invalid_group")]
     #[test_case(r#"{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]
-    #[test_case(r#"{ kind: "workflow_finished", workflows: ["deep_research"] }"#, "meta.triggers[1].workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
-    #[test_case(r#"{ kind: "workflow_finished", statuses: [] }"#, "meta.triggers[1].statuses", EMPTY_LIST; "no_statuses")]
     #[test_case(r#"{ kind: "commission_finished", assignees: ["builder"] }"#, "meta.triggers[1].assignees[0]", INVALID_SENDER; "an_assignee_without_at")]
     #[test_case(r#"{ kind: "commission_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_commission_states")]
     #[test_case(r#"{ kind: "schedule" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "no_cadence")]
@@ -1607,8 +1477,6 @@ state.requests = requests;
     #[test_case(&with(&format!("secrets: [{}]", repeated(r#""TOKEN""#, MAX_ENTRIES + 1))), "meta.secrets", TOO_MANY_ENTRIES; "a_secret_past_the_count")]
     #[test_case(&with(r#"messaging: { send: ["worker-1"] }"#), "meta.messaging.send[0]", INVALID_SENDER; "a_target_without_at")]
     #[test_case(&with(r#"messaging: { publish: ["ci.failures", "ci.failures"] }"#), "meta.messaging.publish[1]", DUPLICATE_ENTRY; "a_repeated_publication_topic")]
-    #[test_case(&with(r#"workflows: ["review_changes"]"#), "meta.workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
-    #[test_case(&with(r#"workflows: ["review", "review"]"#), "meta.workflows[1]", DUPLICATE_ENTRY; "a_repeated_workflow")]
     #[test_case(&with(r#"timezone: "Mars/Olympus_Mons""#), "meta.timezone", UNKNOWN_TIMEZONE; "an_unknown_zone")]
     #[test_case(&with(r#"arm: "always", args: { goals: { type: "list" } }"#), "meta.args.goals", ALWAYS_NEEDS_DEFAULT; "always_with_a_required_arg")]
     fn header_fields_are_validated(source: &str, path: &str, reason: &str) {

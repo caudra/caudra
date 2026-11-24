@@ -46,11 +46,11 @@ caudra-providers = { workspace = true }
 caudra-serve = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
+caudra-terminal-holder = { workspace = true }
 caudra-lua = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-workcell = { workspace = true }
 caudra-workspace = { workspace = true }
-caudra-workflow = { workspace = true }
 caudra-docs = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
@@ -69,6 +69,7 @@ isahc = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 uuid = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
 flume = { workspace = true }
 open = { workspace = true }
@@ -82,7 +83,6 @@ portable-pty = { workspace = true }
 async-lock = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
-tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 wait-timeout = { workspace = true }
 
@@ -130,11 +130,11 @@ members = [
   "caudra-config-macro",
   "caudra-lua-macro",
   "caudra-terminal-host",
+  "caudra-terminal-holder",
   "caudra-ui",
   "caudra-workbench",
   "caudra-workcell",
   "caudra-workspace",
-  "caudra-workflow",
   "workcell",
   "workcell/crates/source-code-graph",
   "workcell/crates/code-intel",
@@ -197,6 +197,7 @@ caudra-skillpack = { path = "caudra-skillpack" }
 caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
 caudra-terminal-host = { path = "caudra-terminal-host" }
+caudra-terminal-holder = { path = "caudra-terminal-holder" }
 caudra-ui = { path = "caudra-ui" }
 caudra-lua = { path = "caudra-lua" }
 caudra-config-macro = { path = "caudra-config-macro" }
@@ -217,7 +218,6 @@ caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
 caudra-workspace = { path = "caudra-workspace" }
-caudra-workflow = { path = "caudra-workflow" }
 workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
 workcell-code-intel = { path = "workcell/crates/code-intel" }

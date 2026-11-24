@@ -12,7 +12,7 @@ const LINE_BREAK: char = '\n';
 /// How [`crate::Image::check_syntax`] compiles a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
-    /// An ES module, such as a workflow or automation file that exports its `meta`.
+    /// An ES module, such as an automation file that exports its `meta`.
     Module,
     /// The body of an async function, as [`crate::Run::start`] runs it.
     Body,

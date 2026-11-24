@@ -80,7 +80,7 @@ pub(super) const NO_SESSION_DECISIONS: &str = "No decisions in this session yet"
 pub(super) const NO_PROJECT_DECISIONS: &str = "No decisions in this project yet";
 pub(super) const SHADOW_UNLOGGED: &str =
     "Shadow mode only records answers, so with logging off it shows nothing";
-pub(super) const WORKFLOW_DETAIL: &str = "Always on with an active endpoint; used by decide()";
+pub(super) const CODE_DETAIL: &str = "Always on with an active endpoint; used by decide()";
 /// Short lines, because the table body never wraps and a cut sentence would
 /// hide its end behind the pan bar.
 pub(super) const ACTIVITY_FOOTNOTE: [&str; 2] = [
@@ -283,7 +283,7 @@ pub(super) fn feature_mode<'a>(
     config: &'a DecisionsConfig,
 ) -> &'a FeatureMode {
     match (feature, &config.endpoint) {
-        (DecisionFeature::Workflow | DecisionFeature::Code, None) => &FeatureMode::Off,
+        (DecisionFeature::Code, None) => &FeatureMode::Off,
         _ => feature.mode(&config.features),
     }
 }
@@ -340,7 +340,7 @@ pub(super) fn feature_detail(
     let mut lines = vec![
         Line::styled(feature.label(), theme.bold),
         Line::styled(
-            setting.map_or(WORKFLOW_DETAIL, |setting| setting.description),
+            setting.map_or(CODE_DETAIL, |setting| setting.description),
             theme.item_desc,
         ),
         Line::default(),

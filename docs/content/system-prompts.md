@@ -120,7 +120,7 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `files` | `file_read`, `file_write`, `file_edit`, `file_apply_patch`, `file_glob`, `file_grep`, `file_index` |
 | `source_code` | `source_code_context`, `source_code_refs` |
 | `execution` | `shell`, `execution_environment` (`host` in `code`) |
-| `delegation` | `task`, `task_control`, `workflow` (`workflow` and `automation` in `code`) |
+| `delegation` | `task`, `task_control`, `automation` (`automation` in `code`) |
 | `support` | `batch`, `question`, `todo_write`, `plan` |
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
 | `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, `commission` (`messaging` in `code`) |
@@ -133,7 +133,7 @@ Groups are authoring shortcuts. They do not guarantee that every member exists i
 
 A profile cannot restore tools removed by global or CLI restrictions, disabled experimental features, model compatibility, audience, or mode. A task in plan mode stays read-only. Permissions still authorize each call, and explicit denies remain effective.
 
-The trusted `tool_output` pager stays available for truncated results, and `code` stays available to run module calls. Task-report and structured-output tools also remain available where the host protocol requires them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, `task`, and `workflow` require normal opt-in under `default: disabled`.
+The trusted `tool_output` pager stays available for truncated results, and `code` stays available to run module calls. Task-report and structured-output tools also remain available where the host protocol requires them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, and `task` require normal opt-in under `default: disabled`.
 
 Tool availability is not a sandbox. Permitted shell commands, trusted plugins, and delegated tasks can perform broader work. Profiles do not isolate prompt history or sandbox plugin code.
 
@@ -176,7 +176,7 @@ Coordinate results, maintain the todo list, and keep the session plan current.
 
 The scheduler cannot call file, web, or shell tools directly. It can delegate to a task using `profile: researcher`, another coding profile, or `profile: builtin`. Each task resolves its selected profile against the inherited CLI, config, mode, and security restrictions. The parent's profile-specific tool restrictions do not become global restrictions for the task. Caudra recalculates tool compatibility for the worker's model. Omitting `profile` selects the parent's profile and keeps the scheduler's tool choices.
 
-This independence applies to Caudra's audited task delegation path, including workflow-created tasks and nested `task` calls. Ordinary Lua tool calls retain the current actor's policy. Generic/custom subagent APIs can only narrow their caller's effective access.
+This independence applies to Caudra's audited task delegation path, including nested `task` calls. Ordinary Lua tool calls retain the current actor's policy. Generic/custom subagent APIs can only narrow their caller's effective access.
 
 The single [`plan` tool](/docs/tools/#plan) reads or replaces this session's plan through the same interface for local and remote workspaces. It has no model-supplied path, reference, or session selector. It is available once the session has a plan, which it gets the first time it enters Plan. The main agent can then read and replace the plan in Plan and Build. Saving cannot approve a plan or switch modes. Secure plan storage currently requires a Unix client, including for remote workspaces.
 

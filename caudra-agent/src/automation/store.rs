@@ -1,7 +1,7 @@
 //! One session's automation persistence, behind a dedicated thread. The thread owns its own
-//! `SessionDatabase` connection to `caudra.db`, as the workflow store does, and drains jobs in
-//! order, so every awaiting caller sees writes land in the sequence they were issued and the
-//! async executor never blocks on SQLite. Reads come back as the `caudra_automation` read model.
+//! `SessionDatabase` connection to `caudra.db` and drains jobs in order, so every awaiting caller
+//! sees writes land in the sequence they were issued and the async executor never blocks on
+//! SQLite. Reads come back as the `caudra_automation` read model.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -161,8 +161,8 @@ mirrored! {
     Scope = AutomationScope { Session, User, Project, Bundled }
     ArmOrigin = AutomationOrigin { Cli, Profile, Manual, Always, Sdk }
     TriggerKind = AutomationTrigger {
-        Armed, Idle, NeedsInput, GoalFinished, MessageReceived, WorkFinished, WorkflowFinished,
-        Schedule, CommissionFinished,
+        Armed, Idle, NeedsInput, GoalFinished, MessageReceived, WorkFinished, Schedule,
+        CommissionFinished,
     }
     FiringStatus = AutomationFiringStatus {
         Queued, Deferred, Running, Completed, Skipped, Released, Failed, RateLimited, Cancelled,
@@ -170,7 +170,7 @@ mirrored! {
     }
     StateOutcome = AutomationStateOutcome { Committed, Conflict }
     ActionKind = AutomationActionKind {
-        Message, SetGoal, Notify, Http, Reply, Send, Publish, Broadcast, StartWorkflow, Pause, Done, Log,
+        Message, SetGoal, Notify, Http, Reply, Send, Publish, Broadcast, Pause, Done, Log,
     }
     ActionStatus = AutomationActionStatus {
         Running, Done, Failed, Refused, Queued, Delivered, Deduplicated, Dropped, Expired,

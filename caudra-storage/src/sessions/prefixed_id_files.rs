@@ -400,7 +400,7 @@ mod tests {
 
     use crate::StateDir;
     use crate::id::{self, IdKind, SessionId, canonical};
-    use crate::sessions::SessionDatabase;
+    use crate::sessions::{SessionDatabase, WORKFLOWS_DOWNGRADE};
 
     use super::super::{pending, rewrite_stored};
     use super::{COLLISION, PENDING_KEY, digest, finish, rename};
@@ -434,6 +434,7 @@ mod tests {
         fs::create_dir_all(&viewed).unwrap();
         fs::write(viewed.join(format!("{old}.json")), CONTENT).unwrap();
         let connection = database.connection_mut();
+        connection.execute_batch(WORKFLOWS_DOWNGRADE).unwrap();
         let transaction = connection.transaction().unwrap();
         rewrite_stored(&transaction).unwrap();
         transaction.commit().unwrap();
@@ -487,6 +488,7 @@ mod tests {
         let id = SessionId::generate();
         let old = id.legacy_base58();
         let connection = database.connection_mut();
+        connection.execute_batch(WORKFLOWS_DOWNGRADE).unwrap();
         connection
             .execute(
                 "INSERT INTO session_tombstones VALUES (?1, 1)",

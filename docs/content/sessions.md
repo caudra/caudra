@@ -57,7 +57,7 @@ A shell command waits for up to 10 minutes. A command still running then moves t
 shell_foreground_limit_secs = 600
 ```
 
-One Caudra process runs at most 32 foreground shell commands at once, across every session, subagent, and workflow. A command past the limit waits, and its card reads `waiting for a shell slot (N running)` until a slot frees. Its `timeoutSec` deadline counts from when it starts, not from when it queued. Background commands do not count, and a foreground command stops counting once it moves to the background. Change the limit with `agent.shell_max_concurrent`.
+One Caudra process runs at most 32 foreground shell commands at once, across all sessions and their subagents. A command past the limit waits, and its card reads `waiting for a shell slot (N running)` until a slot frees. Its `timeoutSec` deadline counts from when it starts, not from when it queued. Background commands do not count, and a foreground command stops counting once it moves to the background. Change the limit with `agent.shell_max_concurrent`.
 
 A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
 
@@ -85,9 +85,9 @@ Open `/tasks` or press `Ctrl+X a` to inspect transcripts and steer running child
 | `/tasks cancel <id>` | Cancel that invocation, showing cancelling until it settles |
 | `/shells` | Open the shell modal to inspect or stop shell commands |
 
-The task picker lists subagents and workflow agents. Press Enter or click an agent task to open its chat. A workflow agent without a transcript opens its run in the workflow inspector. The picker shows `bg` at the right of background rows, including finished tasks. Task results and reports render as Markdown and structured values as JSON. See [task navigation](/docs/commands/#tasks) for filtering and keyboard controls.
+The task picker lists subagents. Press Enter or click an agent task to open its chat. The picker shows `bg` at the right of background rows, including finished tasks. Task results and reports render as Markdown and structured values as JSON. See [task navigation](/docs/commands/#tasks) for filtering and keyboard controls.
 
-The shell modal lists `shell` calls from the main agent, subagents, and workflow agents, in the foreground or the background. Output appears as literal text. `Ctrl+K` stops only the selected command, and its owner continues with a cancelled result that ends with the output so far, filtered like a final result. `/tasks status <id>` with a shell ID opens this modal. The footer shows `[tasks · N]` for running agents and `[shell · N]` for running commands, and each chip disappears at zero. See [shell commands](/docs/commands/#shell-commands) for navigation and controls.
+The shell modal lists `shell` calls from the main agent and its subagents, in the foreground or the background. Output appears as literal text. `Ctrl+K` stops only the selected command, and its owner continues with a cancelled result that ends with the output so far, filtered like a final result. `/tasks status <id>` with a shell ID opens this modal. The footer shows `[tasks · N]` for running agents and `[shell · N]` for running commands, and each chip disappears at zero. See [shell commands](/docs/commands/#shell-commands) for navigation and controls.
 
 The model can inspect and cancel jobs through [`task_control`](/docs/tools/#task_control). Task `auto` also permits promotion of agent tasks. All actions except `list` require `task_id`. A later `task` call can continue a settled agent task from its saved history, but cannot resume an active or cancelling invocation. Shell jobs cannot be resumed or promoted. Run a new shell call when another command is needed.
 
@@ -109,13 +109,13 @@ At most 3 deferred questions can be open at a time. `/tasks` lists open question
 
 ### Shell history
 
-Foreground `shell` calls are saved with the session, including calls from subagents and workflow agents. Caudra records each command before it starts and again when it settles. If that first record cannot be written, the call fails without running the command. Each session keeps its 200 most recent finished commands, with up to 64 KiB of output each. Longer output keeps the end of each stream. Background shell jobs keep their records with the session's background tasks.
+Foreground `shell` calls are saved with the session, including calls from subagents. Caudra records each command before it starts and again when it settles. If that first record cannot be written, the call fails without running the command. Each session keeps its 200 most recent finished commands, with up to 64 KiB of output each. Longer output keeps the end of each stream. Background shell jobs keep their records with the session's background tasks.
 
 Closing a session cancels its running commands and waits for them to settle. After a crash, a command that was still running shows as `interrupted` on reload, because its outcome is unknown. Restoring history never runs a command again or reconnects to one. Forking a session does not copy its shell history, and deleting a session deletes it.
 
 ### Task and output IDs
 
-New task IDs start with `tsk_`, followed by a name from the description or workflow label. `Implement active footer chips` becomes `tsk_implement-active-footer-chips`. Display descriptions stay unchanged. Names use lowercase ASCII letters, digits, and hyphens. Labels with no usable characters fall back to `task`.
+New task IDs start with `tsk_`, followed by a name from the description. `Implement active footer chips` becomes `tsk_implement-active-footer-chips`. Display descriptions stay unchanged. Names use lowercase ASCII letters, digits, and hyphens. Labels with no usable characters fall back to `task`.
 
 Shell jobs use a safe command label such as `tsk_shell-cargo-test`. Only recognized executable names and fixed subcommands contribute to the label. Arguments, paths, and command output do not. Unknown or complex commands fall back to `shell`.
 
@@ -123,9 +123,7 @@ Stored output handles start with `out_` and identify the producer, such as `out_
 
 Collisions add `-2`, `-3`, and later numeric suffixes. The name after the `tsk_` or `out_` prefix is at most 64 characters, suffixes included. Shell jobs and their outputs allocate suffixes independently. Always use the returned `task_id` or output reference unchanged rather than reconstructing it from a label.
 
-Existing IDs and output handles remain valid, and so does an ID given without its prefix. Continuations and workflow replay keep the original task ID even when its description changes. Reloading or copying a session preserves its saved output references.
-
-Workflow run IDs use random word-list names like plan files, after a `run_` prefix, such as `run_neat-wanted-cowbird`. Collisions add numeric suffixes within the same 64-character limit. Existing workflow IDs remain valid, and pause, resume, and history keep the original ID.
+Existing IDs and output handles remain valid, and so does an ID given without its prefix. Continuations keep the original task ID even when its description changes. Reloading or copying a session preserves its saved output references.
 
 ### Child reports
 
@@ -133,11 +131,11 @@ A managed child has `report_to_parent` for an important finding, correction, or 
 
 When the child cannot proceed without information or authority, `blocked: true` ends that invocation with a non-success outcome. The message should say exactly what is missing. A report does not replace a successful final result or its `output_schema`. Child reports are data, not new authority. Guidance from the parent begins with a fixed marker and wins over the original prompt where the two conflict. It grants no authority beyond the child's mode and permissions.
 
-Subagents and workflow agents can own asynchronous shell jobs, even when their parent task waits synchronously. Results return only to that child invocation. The child waits without polling when its commands are the only remaining work, processes their results, and then finishes. A blocked report, cancellation, or hard limit cancels and drains its commands before the child settles. Workflow scripts still receive one final agent result.
+Subagents can own asynchronous shell jobs, even when their parent task waits synchronously. Results return only to that child invocation. The child waits without polling when its commands are the only remaining work, processes their results, and then finishes. A blocked report, cancellation, or hard limit cancels and drains its commands before the child settles.
 
 ### Stop and close
 
-Stopping all session tasks and workflows cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
+Stopping all session tasks cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
 
 When a stop cancels agent tasks the main chat started, the main agent's next turn starts with a "Stopped tasks" reminder that lists them by task ID. Caudra does not restart them. The agent continues one with `task` only if it still needs the result, and you can continue one from its [task chat](/docs/commands/#tasks). The agent reads the list once. Closing the session before the next turn drops it.
 
@@ -154,7 +152,7 @@ What resumes:
 
 A task that had finished, but whose result was lost to a busy database before this release, is delivered once from its saved transcript. Automatic wakes stopped by that failure are turned back on. Wakes you stopped yourself stay stopped.
 
-Shell commands, questions, and workflow runs are not run again. A command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes it detached may still be running.
+Caudra does not rerun shell commands or repeat questions. A command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes it detached may still be running.
 
 Each resumed agent first reads a reminder titled "Resumed after interruption". It lists what was cut off and asks the agent to check what the interrupted work changed, such as files, git status, and detached processes, before it carries on. A task's reminder lists its own interrupted jobs, which the task continues itself. When the main chat had already ended its turn and was waiting on tasks, it reads the reminder with the first report a resumed task sends.
 
@@ -372,7 +370,7 @@ The change record section lists the stores largest first, one per workspace dire
 
 Measuring walks the stores on disk, so the modal opens immediately and fills in when the walk finishes. The same figures are available without the TUI from `caudra storage stats` and `caudra storage snapshots`.
 
-Recording keeps each store near its [size budget](#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, the journals and timelines of its workflow runs, and the firings, actions, and script versions of its [automations](/docs/automations/#storage). The conversation stays and can still be resumed. The automations keep their bindings and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
+Recording keeps each store near its [size budget](#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, and the firings, actions, and script versions of its [automations](/docs/automations/#storage). The conversation stays and can still be resumed. The automations keep their bindings and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
 
 ## Conversation revert
 
@@ -380,7 +378,7 @@ A conversation revert changes the active head rather than deleting items. Select
 
 Sending a prompt after revert creates a new branch from that point. The abandoned branch remains stored. Unrevert is available until new work commits the new branch.
 
-`Esc Esc` with no session work left uses the same conversation-only mechanism through the rewind picker. If tasks or workflows are still active, it stops that work instead.
+`Esc Esc` with no session work left uses the same conversation-only mechanism through the rewind picker. If tasks are still active, it stops that work instead.
 
 ## File revert
 

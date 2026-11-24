@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { ADMISSIONS, DELIVERIES, QUEUE_LANES, QUEUE_REFUSALS, QUEUED_MODES, revertAnchorSchema } from "../acp/controls"
-import { taskCardSchema, workflowRunSchema } from "../acp/structured"
+import { taskCardSchema } from "../acp/structured"
 import { documentSchema } from "../media/schema"
 
 /** `_meta.caudra.delivery` of a prompt sent while a turn runs: a steer joins
@@ -236,10 +236,10 @@ export const taskBackgroundResultSchema = z.discriminatedUnion("outcome", [
   z.strictObject({ outcome: z.literal("not_running"), status: z.string() }),
 ])
 export const taskListSchema = z.strictObject({ sessionId: z.string() })
-/** A session's tasks, running and recently settled, and its workflow runs.
+/** A session's tasks, running and recently settled.
  * A task a subagent started names that subagent's invocation in `owner`. */
 export const taskListResultSchema = z.strictObject({
-  tasks: z.array(taskCardSchema), workflows: z.array(workflowRunSchema),
+  tasks: z.array(taskCardSchema),
 })
 /** `cursor` is the first message the page shows; the start when both it
  * and `from` are absent. `from: "end"` reads the page holding the newest

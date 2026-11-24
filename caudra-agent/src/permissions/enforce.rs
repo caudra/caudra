@@ -69,9 +69,6 @@ const ITEM_TRUNCATED: &str = " [truncated]";
 const ITEM_SEPARATOR: &str = ", ";
 const HUMAN_GUIDANCE_SEPARATOR: &str = ": ";
 const MAIN_AGENT: &str = "the main agent or one of its subagents";
-const WORKFLOW_AGENT: &str = "workflow run";
-const WORKFLOW_CALL: &str = "agent call";
-const WORKFLOW_PHASE: &str = "phase";
 const BACKGROUND_TASK_AGENT: &str = "background task";
 
 pub(super) fn active_plan_access(
@@ -135,8 +132,8 @@ pub(super) fn exact_local_plan_write(
 ///
 /// The tools in [`TRUSTED_UNSCOPED_TOOLS`] are the exception, because for them
 /// the empty list is the true answer rather than a missing one: a `code` snippet
-/// has no filesystem, network or subprocess of its own, and it, `batch`, `task`
-/// and `workflow` reach the manager again for every inner call. Denying those
+/// has no filesystem, network or subprocess of its own, and it, `batch` and
+/// `task` reach the manager again for every inner call. Denying those
 /// leaves the tool unusable and teaches the model nothing, so the request goes
 /// on to be evaluated as the unscoped call it is. Evaluation still runs, so a
 /// deny rule aimed at one of these tools keeps blocking it.
@@ -698,7 +695,6 @@ impl PermissionManager {
             manager_id = self.id,
             run_id = event_tx.run_id(),
             request_id,
-            workflow_call_key = event_tx.workflow().map(|provenance| provenance.call_key),
             policy_revision = self.broker.revision.load(Ordering::Acquire),
             "permission invocation evaluated"
         );
@@ -1515,18 +1511,8 @@ fn delegated_answer(outcome: &DelegateOutcome) -> Result<PermissionAnswer, Strin
 }
 
 /// Who asked, as far as the sender says. The session's own agents share its
-/// stream, so they are `None`; workflow agents and background tasks are named.
+/// stream, so they are `None`; background tasks are named.
 fn requesting_agent(event_tx: &EventSender) -> Option<String> {
-    if let Some(workflow) = event_tx.workflow() {
-        let mut agent = format!(
-            "{WORKFLOW_AGENT} {}{ITEM_SEPARATOR}{WORKFLOW_CALL} {}",
-            workflow.run_id, workflow.call_key
-        );
-        if let Some(phase) = &workflow.phase {
-            let _ = write!(agent, "{ITEM_SEPARATOR}{WORKFLOW_PHASE} {phase}");
-        }
-        return Some(agent);
-    }
     event_tx
         .task()
         .map(|task| format!("{BACKGROUND_TASK_AGENT} {}", task.task_id))
@@ -1626,11 +1612,10 @@ pub(super) mod tests {
         BACKGROUND_TASK_AGENT, CURRENT_DEFAULT_DENIES_REQUEST, CURRENT_POLICY_DENIES_REQUEST,
         EvaluationContext, ITEM_ADVISORIES_LABEL, ITEM_AGENT_LABEL, ITEM_AUTO_LABEL, ITEM_BULLET,
         ITEM_INPUT_LABEL, ITEM_MODE_LABEL, ITEM_MORE, ITEM_NOT_RESERVED, ITEM_PROTECTED,
-        ITEM_REASON_LABEL, ITEM_RESERVED_LABEL, ITEM_RESOURCES_LABEL, ITEM_SEPARATOR,
-        ITEM_TOOL_LABEL, ITEM_TRUNCATED, MAIN_AGENT, MAX_ITEM_INPUT_BYTES,
-        PROMPT_LOG_MAX_RESOURCES, PendingDecision, PendingPermission, PendingRegistration,
-        TAINTED_RESERVATION, UNATTENDED_ESCALATION, USER_GUIDANCE_LABEL, WORKFLOW_AGENT,
-        WORKFLOW_CALL, WORKFLOW_PHASE, contain_authority_to_the_plan, decision_item,
+        ITEM_REASON_LABEL, ITEM_RESERVED_LABEL, ITEM_RESOURCES_LABEL, ITEM_TOOL_LABEL,
+        ITEM_TRUNCATED, MAIN_AGENT, MAX_ITEM_INPUT_BYTES, PROMPT_LOG_MAX_RESOURCES,
+        PendingDecision, PendingPermission, PendingRegistration, TAINTED_RESERVATION,
+        UNATTENDED_ESCALATION, USER_GUIDANCE_LABEL, contain_authority_to_the_plan, decision_item,
         decision_subject, mode_label, prompt_reason_message, remove_pending, reserved_note,
         screened,
     };
@@ -1653,7 +1638,7 @@ pub(super) mod tests {
         PermissionError, READ_ONLY_MCP_TOOL_OPTION, mcp_permission_intent,
     };
     use crate::types::Answerer;
-    use crate::types::{AutopilotEvent, TaskProvenance, WorkflowProvenance};
+    use crate::types::{AutopilotEvent, TaskProvenance};
     use crate::{CancelToken, EventSender};
     use caudra_config::decisions::DecisionsConfig;
     use caudra_otel::logs::EVENT_TOOL_DECISION;
@@ -1754,10 +1739,6 @@ pub(super) mod tests {
     const HUMAN_DENIAL: &str = "deny_guidance: run the narrower test instead";
     const TASK_ID: &str = "task-7";
     const INVOCATION_ID: &str = "invocation-7";
-    const WORKFLOW_RUN_ID: &str = "run-3";
-    const WORKFLOW_EPOCH: u64 = 1;
-    const WORKFLOW_CALL_KEY: u64 = 4;
-    const WORKFLOW_PHASE_NAME: &str = "review";
     const HIDDEN_RESOURCES: usize = 2;
     const ADVISORY_PROBABILITY: f64 = 0.75;
     const SOURCE_FIELD: &str = "source";
@@ -3209,7 +3190,7 @@ pub(super) mod tests {
     #[test_case("write", "/tmp/file.txt" => true ; "write_in_cwd")]
     #[test_case("write", "/etc/passwd" => false ; "write_outside_cwd")]
     #[test_case("task", "task:research" => true ; "task_allowed")]
-    #[test_case("skill", r#"{"name":"caudra-workflow-dev"}"# => true ; "skill_allowed")]
+    #[test_case("skill", r#"{"name":"caudra-automation-dev"}"# => true ; "skill_allowed")]
     #[test_case("bash", "cargo test" => false ; "bash_prompts")]
     #[test_case("bash", "echo hi" => true ; "literal_echo_allowed")]
     #[test_case("shell", "echo hi" => true ; "literal_echo_allowed_for_shell")]
@@ -4466,7 +4447,7 @@ pub(super) mod tests {
         smol::block_on(manager.enforce_with_identity(
             &ToolKey::native("automation"),
             &PermissionScopes::single(scope.to_owned()),
-            &json!({"args": {"text": "x".repeat(MAX_ITEM_INPUT_BYTES)}, "trust": AUTOMATION_TRUST, "capabilities": {"network": [], "secrets": [], "messaging": {}, "workflows": []}}),
+            &json!({"args": {"text": "x".repeat(MAX_ITEM_INPUT_BYTES)}, "trust": AUTOMATION_TRUST, "capabilities": {"network": [], "secrets": [], "messaging": {}}}),
             &event_tx,
             Some(&answers),
             CONTROLLED_REQUEST,
@@ -4485,7 +4466,7 @@ pub(super) mod tests {
         .unwrap();
         let [prompt] = provider.prompts().try_into().unwrap();
         assert!(prompt.contains(AUTOMATION_TRUST), "{prompt}");
-        for capability in ["network", "secrets", "messaging", "workflows"] {
+        for capability in ["network", "secrets", "messaging"] {
             assert!(prompt.contains(&format!("{capability}:")), "{prompt}");
         }
         assert!(
@@ -5008,7 +4989,6 @@ pub(super) mod tests {
     enum Requester {
         Session,
         Task,
-        Workflow,
     }
 
     impl Requester {
@@ -5021,12 +5001,6 @@ pub(super) mod tests {
                     task_id: TASK_ID.into(),
                     invocation_id: INVOCATION_ID.into(),
                 }),
-                Self::Workflow => sender.with_workflow(WorkflowProvenance {
-                    run_id: WORKFLOW_RUN_ID.into(),
-                    epoch: WORKFLOW_EPOCH,
-                    call_key: WORKFLOW_CALL_KEY,
-                    phase: Some(WORKFLOW_PHASE_NAME.into()),
-                }),
             }
         }
 
@@ -5034,10 +5008,6 @@ pub(super) mod tests {
             match self {
                 Self::Session => None,
                 Self::Task => Some(format!("{BACKGROUND_TASK_AGENT} {TASK_ID}")),
-                Self::Workflow => Some(format!(
-                    "{WORKFLOW_AGENT} {WORKFLOW_RUN_ID}{ITEM_SEPARATOR}{WORKFLOW_CALL} \
-                     {WORKFLOW_CALL_KEY}{ITEM_SEPARATOR}{WORKFLOW_PHASE} {WORKFLOW_PHASE_NAME}"
-                )),
             }
         }
     }
@@ -5046,7 +5016,6 @@ pub(super) mod tests {
     /// the item and the row name who asked.
     #[test_case(Requester::Session; "the_session")]
     #[test_case(Requester::Task; "a_background_task")]
-    #[test_case(Requester::Workflow; "a_workflow_agent")]
     fn every_agent_sharing_the_manager_reaches_autopilot(requester: Requester) {
         let provider = ScriptedProvider::new(vec![Step::Answer(DELEGATE_ALLOW)]);
         let manager = autopilot_manager(provider.clone());

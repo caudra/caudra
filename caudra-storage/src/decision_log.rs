@@ -1261,7 +1261,7 @@ mod tests {
             log.attach_label(id, &label(json!({"user_approves": true})))
                 .unwrap();
         }
-        record.feature = "workflow".into();
+        record.feature = "steering".into();
         record.error = Some(ENGINE_ERROR.into());
         record.answers = None;
         log.insert(&record).unwrap();

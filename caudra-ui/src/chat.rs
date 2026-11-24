@@ -18,9 +18,8 @@ use crate::components::producer::Producer;
 use crate::components::prompt_progress::PromptProgress;
 use crate::components::tool_display::append_annotation;
 use crate::components::tooltip::Tip;
-use crate::components::workflow_card::CardHit;
 use crate::components::{
-    DisplayMessage, DisplayRole, DisplaySource, RetryInfo, ToolRole, ToolStatus, workflow_card,
+    DisplayMessage, DisplayRole, DisplaySource, RetryInfo, ToolRole, ToolStatus,
 };
 use crate::inline_image::ImageRef;
 use crate::markdown::truncate_output;
@@ -34,9 +33,8 @@ use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::question::asked_questions;
 use caudra_agent::tools::{
     BATCH_TOOL_NAME, FILE_WRITE_TOOL_NAME, ToolEffect, ToolInvocation, ToolRegistry,
-    WORKFLOW_TOOL_NAME,
 };
-use caudra_agent::types::{Answer, AnswerSheet, QuestionEvent, TodoItem, WorkflowRunCard};
+use caudra_agent::types::{Answer, AnswerSheet, QuestionEvent, TodoItem};
 use caudra_agent::{
     AgentEvent, BatchToolEntry, BufferSnapshot, CallStage, CommitRef, ImageSource, Mention,
     QueueConsumedItem, SubagentProgress, TaskCard, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -51,7 +49,6 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::view::ViewMode;
-use caudra_workflow::RunSnapshot;
 use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -507,7 +504,6 @@ impl Chat {
                 self.injected_event(&event);
             }
             AgentEvent::SubagentHistory { .. }
-            | AgentEvent::Workflow(_)
             | AgentEvent::Aside(_)
             | AgentEvent::AsideStep(_)
             | AgentEvent::CommissionSpan(_) => {}
@@ -1218,34 +1214,6 @@ impl Chat {
 
     pub fn shell_tool_done(&mut self, event: ToolDoneEvent) {
         self.messages_panel.tool_done(event);
-    }
-
-    /// Draws the card of a run a slash command launched. Transient like a
-    /// `!` shell block: the runtime keeps the run, the transcript keeps the
-    /// conversation.
-    pub fn workflow_card_start(&mut self, run: &RunSnapshot) {
-        let card = WorkflowRunCard::from(run);
-        self.messages_panel.tool_start(ToolStartEvent {
-            id: workflow_card::card_id(&run.run_id),
-            tool: WORKFLOW_TOOL_NAME.into(),
-            effect: ToolEffect::Orchestrator,
-            summary: workflow_card::summary(&card),
-            render_header: None,
-            annotation: Some(workflow_card::annotation(&card)),
-            input: None,
-            raw_input: None,
-            output: Some(ToolOutput::WorkflowRun(Box::new(card))),
-            early: false,
-        });
-    }
-
-    pub fn workflow_card_update(&mut self, run: &RunSnapshot) -> bool {
-        self.messages_panel.workflow_card_update(run)
-    }
-
-    /// The run, or the scratch file, whose card a click at `row` landed on.
-    pub(crate) fn workflow_hit_at(&self, row: u16, area: Rect) -> Option<CardHit> {
-        self.messages_panel.workflow_hit_at(row, area)
     }
 
     /// The memory note whose card row a click at `row` landed on.

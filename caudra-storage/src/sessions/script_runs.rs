@@ -19,9 +19,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Finished runs each owner keeps per session and surface. Running ones stay.
 pub const MAX_FINISHED_SCRIPT_RUNS: usize = 100;
@@ -37,12 +37,26 @@ const RUN_COLUMNS: &str = "run_id, session_id, surface, owner, start, status, de
 const RUN_COLUMN_COUNT: usize = 10;
 const CALL_COLUMNS: &str = "call_id, name, request, replay_safe, seq, ok, result, at_us";
 
-/// Idempotent, because tests that replay older migrations keep the tables.
-pub(crate) const TABLES: &str = r#"
+macro_rules! surfaces {
+    (v59) => {
+        "'code', 'workflow', 'automation'"
+    };
+    (current) => {
+        "'code', 'automation'"
+    };
+}
+pub(crate) use surfaces;
+
+macro_rules! tables {
+    ($surfaces:ident) => {
+        concat!(
+            r#"
 CREATE TABLE IF NOT EXISTS script_runs (
     run_id     TEXT PRIMARY KEY,
     session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    surface    TEXT NOT NULL CHECK(surface IN ('code', 'workflow', 'automation')),
+    surface    TEXT NOT NULL CHECK(surface IN ("#,
+            $crate::script_runs::surfaces!($surfaces),
+            r#")),
     owner      TEXT,
     start      TEXT NOT NULL CHECK(json_valid(start)),
     status     TEXT NOT NULL CHECK(status IN ('running', 'fulfilled', 'rejected', 'terminated', 'failed')),
@@ -74,24 +88,97 @@ CREATE TABLE IF NOT EXISTS script_calls (
         AND (seq IS NULL) = (at_us IS NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS script_calls_by_seq ON script_calls(run_id, seq) WHERE seq IS NOT NULL;
-"#;
+"#
+        )
+    };
+}
+pub(crate) use tables;
+
+/// Idempotent, because tests that replay older migrations keep the tables.
+pub(crate) const TABLES: &str = tables!(current);
+/// The surfaces schema 47 allowed, which schema 60 narrows.
+pub(crate) const TABLES_V47: &str = tables!(v59);
+
+macro_rules! store_columns {
+    () => {
+        "
+ALTER TABLE script_runs ADD COLUMN tool_use_id TEXT;
+ALTER TABLE script_runs ADD COLUMN end_store TEXT CHECK(end_store IS NULL OR json_valid(end_store));
+"
+    };
+}
+pub(crate) use store_columns;
 
 /// Schema 48: the tool call a run serves and the store it ended on. Never
 /// idempotent, so tests that seed an older schema strip it.
-pub(crate) const STORE_COLUMNS: &str = "
-ALTER TABLE script_runs ADD COLUMN tool_use_id TEXT;
-ALTER TABLE script_runs ADD COLUMN end_store TEXT CHECK(end_store IS NULL OR json_valid(end_store));
-";
+pub(crate) const STORE_COLUMNS: &str = store_columns!();
 
-/// Schema 51: the report a resumed run owes its session, from before the
-/// resume starts until the session has it. `report` is `NULL` until the run's
-/// report is written. Idempotent, as [`TABLES`] is.
-pub(crate) const REPORTS_TABLE: &str = r#"
+macro_rules! reports_table {
+    () => {
+        r#"
 CREATE TABLE IF NOT EXISTS script_reports (
     run_id TEXT PRIMARY KEY REFERENCES script_runs(run_id) ON DELETE CASCADE,
     report TEXT
 ) STRICT, WITHOUT ROWID;
-"#;
+"#
+    };
+}
+pub(crate) use reports_table;
+
+/// Schema 51: the report a resumed run owes its session, from before the
+/// resume starts until the session has it. `report` is `NULL` until the run's
+/// report is written. Idempotent, as [`TABLES`] is.
+pub(crate) const REPORTS_TABLE: &str = reports_table!();
+
+/// Moves every run, call and report into fresh tables whose CHECK allows
+/// `$surfaces`. The children are renamed first, so renaming `script_runs`
+/// repoints their foreign keys at the old table rather than leaving them
+/// without a parent.
+macro_rules! rebuild_runs {
+    ($surfaces:ident, $suffix:literal) => {
+        concat!(
+            "DROP INDEX script_calls_by_seq;\nDROP INDEX script_runs_by_owner;\n",
+            "ALTER TABLE script_reports RENAME TO script_reports_",
+            $suffix,
+            ";\n",
+            "ALTER TABLE script_calls RENAME TO script_calls_",
+            $suffix,
+            ";\n",
+            "ALTER TABLE script_runs RENAME TO script_runs_",
+            $suffix,
+            ";\n",
+            $crate::script_runs::tables!($surfaces),
+            $crate::script_runs::store_columns!(),
+            $crate::script_runs::reports_table!(),
+            "
+INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, detail, created_at,
+    updated_at, tool_use_id, end_store)
+SELECT run_id, session_id, surface, owner, start, status, detail, created_at, updated_at,
+    tool_use_id, end_store
+FROM script_runs_",
+            $suffix,
+            ";
+INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, result, at_us)
+SELECT run_id, call_id, name, request, replay_safe, seq, ok, result, at_us FROM script_calls_",
+            $suffix,
+            ";
+INSERT INTO script_reports (run_id, report) SELECT run_id, report FROM script_reports_",
+            $suffix,
+            ";
+DROP TABLE script_reports_",
+            $suffix,
+            ";
+DROP TABLE script_calls_",
+            $suffix,
+            ";
+DROP TABLE script_runs_",
+            $suffix,
+            ";
+"
+        )
+    };
+}
+pub(crate) use rebuild_runs;
 
 /// Undoes [`STORE_COLUMNS`] for tests that seed a schema before 48.
 #[cfg(test)]
@@ -112,7 +199,6 @@ pub(crate) const SESSION_SCRIPT_BYTES: &str = "coalesce((SELECT sum(bytes \
 text_enum! {
     ScriptSurface as "script surface" {
         Code = "code",
-        Workflow = "workflow",
         Automation = "automation",
     }
 }
@@ -132,7 +218,7 @@ pub struct ScriptRunStart {
     pub run_id: String,
     pub session_id: SessionId,
     pub surface: ScriptSurface,
-    /// The workflow run or automation the script runs for, if any.
+    /// The automation the script runs for, if any.
     pub owner: Option<String>,
     /// The runtime's start record as JSON.
     pub start: String,
@@ -855,7 +941,7 @@ mod tests {
         );
         assert_eq!(
             database
-                .newest_script_store(session_id, ScriptSurface::Workflow, &live)
+                .newest_script_store(session_id, ScriptSurface::Automation, &live)
                 .unwrap(),
             None
         );

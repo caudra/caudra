@@ -72,7 +72,6 @@ impl HookRelay {
     fn ends_run(&self, envelope: &Envelope) -> bool {
         let main_run = envelope.subagent.is_none()
             && envelope.task.is_none()
-            && envelope.workflow.is_none()
             && envelope.run_id < LEARNING_EVENT_RUN_ID;
         main_run && self.ended.fetch_max(envelope.run_id + 1, Ordering::Relaxed) <= envelope.run_id
     }
@@ -125,7 +124,6 @@ mod tests {
             subagent: None,
             run_id,
             task: None,
-            workflow: None,
         }
     }
 

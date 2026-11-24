@@ -30,7 +30,7 @@ use super::tool_display::{
 };
 use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
-    memory_card, peer_card, task_card, workflow_card,
+    memory_card, peer_card, task_card,
 };
 use caudra_agent::code::output::CodeOutput;
 use caudra_agent::tools::native::html_render;
@@ -3954,7 +3954,7 @@ pub type BatchStartedMap = HashMap<String, ChildStarted>;
 
 /// What a body line belongs to, so a click can name a row after the async
 /// highlight has replaced the spans under it: a batch child by its roster
-/// index, or the scratch file line of a workflow card. A child is folded or
+/// index. A child is folded or
 /// whole, so its summary row and its body are one control.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowTarget {
@@ -4419,11 +4419,6 @@ pub fn render_tool_content(
             (lines, false)
         }
         Some(ToolOutput::Answers(sheet)) => render_answers(sheet, limits.bounded_budget()),
-        Some(ToolOutput::WorkflowRun(card)) => {
-            let (card_lines, rows) = workflow_card::render(card, limits.width);
-            output_rows = rows;
-            (card_lines, false)
-        }
         Some(ToolOutput::Tasks(tasks)) => {
             let (lines, rows, truncated, links) = task_card::render(
                 tasks,
@@ -4799,7 +4794,6 @@ mod tests {
         AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, CODE_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
         FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME,
         TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
-        WORKFLOW_TOOL_NAME,
     };
     use caudra_agent::types::{Answer, Answerer, QuestionOption};
     use caudra_agent::{
@@ -9624,13 +9618,10 @@ mod tests {
     #[test_case(MEMORY_TOOL_NAME, ToolEffect::Mutating => false; "memory_write")]
     #[test_case(PLAN_TOOL_NAME, ToolEffect::ReadOnly => true; "plan_read")]
     #[test_case(PLAN_TOOL_NAME, ToolEffect::Mutating => false; "plan_write")]
-    #[test_case(WORKFLOW_TOOL_NAME, ToolEffect::ReadOnly => true; "workflow_read")]
-    #[test_case(WORKFLOW_TOOL_NAME, ToolEffect::Orchestrator => false; "workflow_control")]
     #[test_case(TASK_CONTROL_TOOL, ToolEffect::ReadOnly => true; "task_control_read")]
     #[test_case(TASK_CONTROL_TOOL, ToolEffect::Orchestrator => false; "task_control_action")]
     #[test_case("history.read", ToolEffect::Mutating => true; "history_read_by_name")]
     #[test_case("websearch", ToolEffect::ReadOnly => false; "unlisted_read")]
-    #[test_case("workflow_read", ToolEffect::ReadOnly => false; "read_entry_names_no_tool")]
     fn the_default_list_folds_lookups(tool: &str, effect: ToolEffect) -> bool {
         let policy = CardPolicy {
             always_collapsed: UiConfig::default().always_collapsed.into(),

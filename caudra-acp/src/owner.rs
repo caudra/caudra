@@ -16,8 +16,7 @@ use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
     ControlReply, QueuedMessage, RunControl, SessionCommand, SessionControl, SessionRequest,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, WorkflowControl,
-    WorkflowFuture,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
@@ -27,14 +26,12 @@ use caudra_agent::session::{
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::tools::ToolRegistry;
-use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentConfig, AnswerBroker, CancelMap, GoalHandle};
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
-use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
 use smol::{Task, Timer, future};
@@ -238,8 +235,7 @@ pub struct NativeReads {
     pub btw_prompt: SharedBtwPrompt,
     pub tools_preview: Arc<ToolsPreviewSource>,
     pub background: Option<BackgroundTasks>,
-    pub workflow: Option<WorkflowHandle>,
-    /// The session's workflow and automation runtimes, which the session alone starts.
+    /// The session's automation runtime, which the session alone starts.
     pub runtimes: SessionRuntimes,
     /// Every automation event since the runtimes started, which a tab that schedules the
     /// session's runs takes once.
@@ -283,7 +279,6 @@ impl NativeReads {
             btw_prompt: handle.btw_prompt(),
             tools_preview: Arc::clone(handle.tools_preview()),
             background: handle.background.clone(),
-            workflow: handle.workflow(),
             runtimes: handle.runtimes(),
             automation_events: handle.automation_feed.clone(),
             mcp: handle.mcp.clone(),
@@ -319,15 +314,6 @@ impl TaskControl for NativeControl {
         match self.session() {
             Ok(session) => session.task_control(target, operation),
             Err(error) => Box::pin(async { Err(error) }),
-        }
-    }
-}
-
-impl WorkflowControl for NativeControl {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        match self.session() {
-            Ok(session) => session.workflow_control(request),
-            Err(_) => Box::pin(async { Err(WorkflowError::Unavailable) }),
         }
     }
 }
@@ -578,10 +564,6 @@ impl Owner {
     /// The session's background tasks, which a boundary may have replaced.
     pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         self.handle.resources.load().background.clone()
-    }
-
-    pub(crate) fn workflow(&self) -> Option<WorkflowHandle> {
-        self.handle.workflow()
     }
 }
 

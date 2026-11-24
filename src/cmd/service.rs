@@ -10,6 +10,9 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt, bail, ensure};
 use tempfile::NamedTempFile;
 
+#[cfg(unix)]
+use super::held_terminals;
+
 const SYSTEMCTL: &str = "systemctl";
 pub(super) const NO_STARTUP_LINK: &str = "--no-startup-link";
 const LAUNCHCTL: &str = "launchctl";
@@ -293,6 +296,8 @@ pub(super) fn uninstall() -> Result<()> {
     if matches!(service.manager, Manager::Systemd) {
         run(SYSTEMCTL, &[USER, RELOAD])?;
     }
+    #[cfg(unix)]
+    held_terminals::settle_uninstalled()?;
     Ok(())
 }
 

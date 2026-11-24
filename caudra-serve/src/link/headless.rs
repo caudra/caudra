@@ -47,8 +47,9 @@ use crate::roots::Roots;
 use crate::take_over::TakeOvers;
 use crate::terminal::Terminals;
 use crate::{
-    AcpConnector, Projects, ServeError, StatusFeed, StopSignals, finish_worktree_changes,
-    hear_stop_requests, print_line, sessions_stopped, stop_runtime, stop_sessions,
+    AcpConnector, Projects, ServeError, StatusFeed, StopCause, StopSignals,
+    finish_worktree_changes, hear_stop_requests, print_line, sessions_stopped, stop_runtime,
+    stop_sessions,
 };
 
 /// The line a started node prints before the hubs it links to. Scripts
@@ -250,6 +251,8 @@ pub struct NodeParts {
 pub struct LinkedProcess {
     runtime: Runtime,
     stop: CancellationToken,
+    /// Empty but for a headless node, which alone hears signals.
+    cause: StopCause,
     control: LinkedControl,
     roots: Arc<Roots>,
     acp: Arc<dyn AcpConnector>,
@@ -297,6 +300,9 @@ impl LinkedProcess {
             projects.changing(),
             projects.browsers(),
         );
+        #[cfg(unix)]
+        terminals.adopt();
+        let cause = StopCause::default();
         if kind == ProcessKind::Headless {
             let _context = runtime.enter();
             let signals = StopSignals::register()?;
@@ -304,6 +310,7 @@ impl LinkedProcess {
                 signals,
                 stop.clone(),
                 Arc::clone(&changing),
+                cause.clone(),
             ));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
@@ -379,6 +386,7 @@ impl LinkedProcess {
         Ok(Self {
             runtime,
             stop,
+            cause,
             control,
             roots,
             acp,
@@ -496,6 +504,12 @@ impl HeadlessNode {
     /// Requests the stop [`Self::wait`] waits for.
     pub fn stopper(&self) -> CancellationToken {
         self.0.stop.clone()
+    }
+
+    /// What tells, once [`Self::wait`] returned, the signal that stopped
+    /// the node.
+    pub fn stop_cause(&self) -> StopCause {
+        self.0.cause.clone()
     }
 }
 

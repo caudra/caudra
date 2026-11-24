@@ -19,8 +19,7 @@ export const shellStopResultSchema = z.strictObject({})
 /** The background task the command runs on once moved. */
 export const shellBackgroundResultSchema = z.strictObject({ taskId: z.string() })
 
-/** Why a stop or a move changed nothing: the command already ended, already runs in the background, can never move
- * (a workflow's), or stayed in the foreground because the session took no new background task. */
+/** Why a stop or a move changed nothing: the command already ended, already runs in the background, cannot move, or stayed in the foreground because the session took no new background task. */
 export const SHELL_CONFLICTS = ["settled", "inBackground", "unmovable", "stayed"] as const
 export type ShellConflict = (typeof SHELL_CONFLICTS)[number]
 export const shellConflictSchema = z.strictObject({

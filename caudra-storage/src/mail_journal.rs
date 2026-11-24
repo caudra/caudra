@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::StateDir;
 use crate::agents::{ConversationBinding, conversation_row};
 use crate::chains::REPORT_RETENTION_MS;
+use crate::columns::{UnknownVariant, text_enum};
 use crate::id::{AgentId, IdParseError, SessionId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
-use crate::workflow::{UnknownVariant, text_enum};
 
 /// Schema 58.
 pub(crate) const TABLE: &str = r#"

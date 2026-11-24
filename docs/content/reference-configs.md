@@ -34,7 +34,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 7
+version = 8
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -61,10 +61,6 @@ version = 7
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on workflows.
-# Type: bool.
-# workflows = false
 
 # Turn on managed sandboxes.
 # Type: bool.
@@ -188,12 +184,12 @@ version = 7
 # `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are
 # named `history.search`, `history.read`, and `history.sessions`, and its
 # `host.environment` call is `execution_environment`. `memory_read`,
-# `plan_read`, `workflow_read`, and `task_control_read` cover only the calls of
-# `memory`, `plan`, `workflow`, and `task_control` that read, and leave the
-# calls that change something open. The bare tool name covers all of its calls.
-# Set to `[]` to opt out.
+# `plan_read`, and `task_control_read` cover only the calls of `memory`,
+# `plan`, and `task_control` that read, and leave the calls that change
+# something open. The bare tool name covers all of its calls. Set to `[]` to
+# opt out.
 # Type: string[].
-# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "workflow_read", "task_control_read"]
+# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "task_control_read"]
 
 # Maximum visible input lines.
 # Type: u32, at least 1.
@@ -313,7 +309,7 @@ version = 7
 # Rows for `automation`, `batch`, `browser`, `commission`,
 # `execution_environment`, `html_render`, `list_sessions`, `publish_message`,
 # `question`, `read_topic`, `request_secret`, `send_message`, `skill`,
-# `todo_write`, `tool_output`, `view_image`, `work_assignment`, `workflow`.
+# `todo_write`, `tool_output`, `view_image`, `work_assignment`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -401,9 +397,8 @@ version = 7
 # shell_foreground_limit_secs = 600
 
 # Most foreground shell commands this Caudra process runs at once, across every
-# session, subagent, and workflow. Another call waits, and its card says so,
-# until one finishes or moves to the background. Background commands do not
-# count.
+# session and subagent. Another call waits, and its card says so, until one
+# finishes or moves to the background. Background commands do not count.
 # Type: usize, at least 1.
 # shell_max_concurrent = 32
 
@@ -1102,8 +1097,8 @@ version = 7
 # Positive deadline in milliseconds for tool search and the reranking features,
 # per 16 candidates a request judges. A request holds up to 64, so a full one
 # waits up to four budgets. Memory recall keeps `timeout_ms` because it delays
-# the start of a turn. A `decide()` or `rerank()` call from a workflow or a
-# `code` snippet may ask for up to the larger of the two.
+# the start of a turn. A `decide()` or `rerank()` call from a `code` snippet
+# may ask for up to the larger of the two.
 # Type: integer.
 # rerank_timeout_ms = 10000
 
@@ -1589,11 +1584,6 @@ version = 7
 # `experimental.lua_plugins`.
 # Type: boolean.
 # plugin_dev = false
-
-# Offer the builtin caudra-workflow-dev skill for writing and running
-# workflows. Needs `experimental.workflows`.
-# Type: boolean.
-# workflow_dev = true
 
 # Offer the builtin caudra-automation-dev skill for writing automations. Needs
 # `experimental.automations`.

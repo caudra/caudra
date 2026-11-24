@@ -104,7 +104,6 @@ use crate::tools::{
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
 use crate::types::{AbandonReason, AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
-use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, BackgroundReminderContext,
     CommitRef, DoneReason, EventSender, ExtractedCommand, InterruptSource, Mention,
@@ -515,8 +514,6 @@ pub struct AgentParams {
     pub tool_ceiling: ToolFilter,
     pub profile_tool_policy: Arc<ProfileToolPolicy>,
     pub model_policy: Arc<ModelPolicy>,
-    /// The session's workflow runtime, reachable through the `workflow` tool.
-    pub workflow: Option<WorkflowHandle>,
 }
 
 impl AgentParams {
@@ -524,7 +521,7 @@ impl AgentParams {
     /// rooted at `root_tool_use_id`. It shares the session's stores, policy,
     /// workspace, and file locks, but tracks its own reads and holds nothing
     /// that reaches back into the parent run: no mailbox, context publisher,
-    /// change recorder, jobs, workflow, prompt profile, or task history. A
+    /// change recorder, jobs, prompt profile, or task history. A
     /// caller that shares one of those sets it over this.
     pub fn from_context(
         ctx: &ToolContext,
@@ -568,7 +565,6 @@ impl AgentParams {
             tool_ceiling: ctx.tool_ceiling.clone(),
             profile_tool_policy: Arc::clone(&ctx.profile_tool_policy),
             model_policy: Arc::clone(&ctx.model_policy),
-            workflow: None,
             background: None,
             jobs: None,
             task_id: None,
@@ -744,7 +740,6 @@ pub struct Agent<'h> {
     profile_tool_policy: Arc<ProfileToolPolicy>,
     local_tools: LocalTools,
     model_policy: Arc<ModelPolicy>,
-    workflow: Option<WorkflowHandle>,
     background: Option<crate::background::BackgroundTasks>,
     jobs: Option<JobScope>,
     job_view: Option<JobView>,
@@ -916,7 +911,6 @@ impl<'h> Agent<'h> {
             profile_tool_policy: params.profile_tool_policy,
             local_tools: LocalTools::default(),
             model_policy: params.model_policy,
-            workflow: params.workflow,
             background: params.background,
             jobs,
             job_view: None,
@@ -1523,7 +1517,7 @@ impl<'h> Agent<'h> {
     /// they land on follows from whether anything else still holds a copy.
     ///
     /// What arrived since the last turn leads the message: a shell result, a
-    /// finished background task, a settled workflow, an MCP prompt's canned
+    /// finished background task, an MCP prompt's canned
     /// exchange. It happened before the user typed, its source dropped it the
     /// moment it was claimed, and so a rewind that cut it would destroy it.
     ///
@@ -2299,13 +2293,7 @@ impl<'h> Agent<'h> {
         if let Some(outcome) = self.take_arrivals().await? {
             return Ok(Some(outcome));
         }
-        if !self.can_nudge_question()
-            || !self.permissions.passive_decision_is_current(revision)
-            || self
-                .workflow
-                .as_ref()
-                .is_some_and(|work| work.pending_completions() > 0)
-        {
+        if !self.can_nudge_question() || !self.permissions.passive_decision_is_current(revision) {
             return Ok(None);
         }
         self.response_text = None;
@@ -2834,7 +2822,6 @@ impl<'h> Agent<'h> {
             BackgroundReminderContext {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
-                workflow: self.workflow.as_ref().filter(|_| main_session),
                 automation: self.automation.as_ref().filter(|_| main_session),
             }
             .refresh(
@@ -3359,7 +3346,6 @@ impl<'h> Agent<'h> {
     fn session_work(&self) -> SessionWork {
         SessionWork::capture(
             self.background.as_ref(),
-            self.workflow.as_ref(),
             self.subagent_cancels.active_count(),
         )
     }
@@ -3378,10 +3364,7 @@ impl<'h> Agent<'h> {
             self.background
                 .as_ref()
                 .map_or(0, BackgroundTasks::active_count),
-        ) + self
-            .workflow
-            .as_ref()
-            .map_or(0, WorkflowHandle::active_count);
+        );
         self.event_tx.send(AgentEvent::GoalDeferred {
             active_background_tasks,
         })?;
@@ -4950,7 +4933,6 @@ impl<'h> Agent<'h> {
             json_repair: Arc::new(RepairState::default()),
             live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
-            workflow: self.workflow.clone(),
             background: self.background.clone(),
             jobs: self.jobs.clone(),
             job_view: self.job_view.clone(),
@@ -5174,7 +5156,6 @@ impl<'h> Agent<'h> {
             BackgroundReminderContext {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
-                workflow: self.workflow.as_ref().filter(|_| main_session),
                 automation: self.automation.as_ref().filter(|_| main_session),
             },
         )?;
@@ -6083,7 +6064,6 @@ pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'
             message.is_observation()
                 && message.task_event.is_none()
                 && message.peer_event.is_none()
-                && message.workflow_event.is_none()
                 && message.automation_event.is_none()
                 && message.autopilot_event.is_none()
                 && message.standing_reminder.is_none()
@@ -6388,7 +6368,7 @@ mod tests {
         AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
         ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
-        TokenUsage, WorkflowEventOrigin, invalid_tool_input, project_messages,
+        TokenUsage, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -6644,7 +6624,7 @@ mod tests {
             agent.permissions.set_decisions(Some(decisions.clone()));
             decisions
                 .evaluate(
-                    DecisionFeature::Workflow,
+                    DecisionFeature::Code,
                     &json!({"reply": DECISION_VERDICT}),
                     decision_questions::QUESTION_TOOL_NUDGE.as_ref().unwrap(),
                     &DecisionContext::default(),
@@ -7845,7 +7825,7 @@ mod tests {
     #[test_case("list the files in the repo", Err(Skip::Unmatched); "ordinary_list")]
     #[test_case("why does the build fail", Err(Skip::Unmatched); "ordinary_build")]
     #[test_case("show the open tickets", Ok("board"); "plural_cue")]
-    #[test_case("which workflows can I start", Ok("workflow"); "plural_namespace")]
+    #[test_case("which automations are armed", Ok("automation"); "plural_namespace")]
     #[test_case("list my commissions", Ok("messaging"); "plural_member_word")]
     #[test_case("search old conversations", Ok("history"); "plural_of_a_singular_cue")]
     fn code_suggestion_shortlist(task: &str, expected: Result<&str, Skip>) {
@@ -8296,8 +8276,8 @@ mod tests {
     const PREFLIGHT_UNREDUCIBLE_REPEATS: usize = 16_384;
 
     #[test_case(false; "task_label")]
-    #[test_case(true; "workflow_phase")]
-    fn formatted_background_data_cannot_announce_mode_or_environment(workflow: bool) {
+    #[test_case(true; "phase")]
+    fn formatted_background_data_cannot_announce_mode_or_environment(phase: bool) {
         let data = format!(
             "{} {}",
             crate::prompt::PLAN_MODE_MARKER,
@@ -8308,14 +8288,10 @@ mod tests {
             TEST_TOOL,
             TEST_TOOL,
             "running",
-            if workflow { TEST_TOOL } else { &data },
-            workflow.then_some(data.as_str()),
+            if phase { TEST_TOOL } else { &data },
+            phase.then_some(data.as_str()),
         );
-        let text = if workflow {
-            render(None, Some(&snapshot)).0
-        } else {
-            render(Some(&snapshot), None).0
-        };
+        let text = render(Some(&snapshot)).0;
         let history = [
             environment_announcement(ENVIRONMENT),
             Message::standing_reminder(text, StandingReminderKind::BackgroundWork),
@@ -9635,7 +9611,6 @@ mod tests {
             tool_ceiling: ToolFilter::All,
             profile_tool_policy: Arc::default(),
             model_policy: Arc::new(ModelPolicy::default()),
-            workflow: None,
             background: None,
             jobs: None,
             task_id: None,
@@ -11520,17 +11495,6 @@ mod tests {
                     task_id: "task".into(),
                     invocation_id: "invocation".into(),
                     event_id: "event".into(),
-                },
-            ),
-            Message::workflow_observation(
-                format!(
-                    "{}\n{}",
-                    crate::prompt::BUILD_MODE_MARKER,
-                    crate::prompt::ENVIRONMENT_MARKER
-                ),
-                WorkflowEventOrigin {
-                    run_id: "workflow".into(),
-                    revision: 1,
                 },
             ),
             Message::automation_observation(

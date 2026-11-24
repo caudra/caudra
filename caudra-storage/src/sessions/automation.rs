@@ -20,10 +20,10 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::SessionId;
 use crate::script_runs::{ScriptRunStatus, ScriptSurface};
 use crate::sessions::{SESSIONS_DIR, SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 use crate::{StateDir, StorageError};
 
 /// What one firing stores in full across its event, action bodies and state
@@ -159,8 +159,11 @@ macro_rules! trigger_kinds {
     (v57) => {
         "'armed', 'idle', 'needs_input', 'goal_finished', 'message_received', 'work_finished', 'workflow_finished', 'schedule'"
     };
-    (current) => {
+    (v59) => {
         concat!($crate::automation::trigger_kinds!(v57), ", 'commission_finished'")
+    };
+    (current) => {
+        "'armed', 'idle', 'needs_input', 'goal_finished', 'message_received', 'work_finished', 'schedule', 'commission_finished'"
     };
 }
 pub(crate) use trigger_kinds;
@@ -241,8 +244,11 @@ macro_rules! action_kinds {
     (v44) => {
         "'message', 'set_goal', 'notify', 'http', 'reply', 'send', 'publish', 'broadcast', 'start_workflow', 'pause', 'log'"
     };
-    (current) => {
+    (v59) => {
         concat!($crate::automation::action_kinds!(v44), ", 'done'")
+    };
+    (current) => {
+        "'message', 'set_goal', 'notify', 'http', 'reply', 'send', 'publish', 'broadcast', 'pause', 'log', 'done'"
     };
 }
 pub(crate) use action_kinds;
@@ -327,9 +333,10 @@ macro_rules! firing_delivery_column {
 pub(crate) use firing_delivery_column;
 
 /// Moves every firing into a fresh `automation_firings` whose CHECK allows `$triggers`, and its
-/// actions with it, since renaming the parent repoints the actions' foreign key at the old table.
+/// actions into a fresh `automation_actions` whose CHECK allows `$kinds`, since renaming the parent
+/// repoints the actions' foreign key at the old table.
 macro_rules! rebuild_firings {
-    ($triggers:ident, $firings:literal, $actions:literal) => {
+    ($triggers:ident, $kinds:ident, $firings:literal, $actions:literal) => {
         concat!(
             "DROP INDEX automation_actions_queued;\nALTER TABLE automation_actions RENAME TO ",
             $actions,
@@ -353,7 +360,7 @@ SELECT fire_id, session_id, automation, digest, trigger_kind, trigger_index, eve
 FROM "#,
             $firings,
             ";\n",
-            $crate::automation::actions_table!(current),
+            $crate::automation::actions_table!($kinds),
             r#"
 INSERT INTO automation_actions (
     fire_id, seq, kind, source_line, source_column, request_hash, request_cut, status, result_cut,
@@ -373,7 +380,6 @@ FROM "#,
         )
     };
 }
-#[cfg(test)]
 pub(crate) use rebuild_firings;
 
 /// The bindings of every automation a session armed, the script versions its
@@ -382,15 +388,16 @@ pub(crate) use rebuild_firings;
 /// overflow pages. Byte bounds live in this module rather than in CHECKs, so
 /// raising one needs no table rebuild.
 pub(crate) const TABLES: &str = tables!(current, current, current);
-/// The original CHECKs, widened by the schema 37, 45 and 58 rebuilds.
+/// The original CHECKs, widened by the schema 37, 45 and 58 rebuilds and
+/// narrowed by the schema 60 one.
 pub(crate) const TABLES_V21: &str = tables!(v36, v57, v44);
 /// Schema 58: firings take the `commission_finished` trigger.
 pub(crate) const COMMISSION_TRIGGER_MIGRATION: &str =
-    rebuild_firings!(current, "automation_firings_v57", "automation_actions_v57");
+    rebuild_firings!(v59, v59, "automation_firings_v57", "automation_actions_v57");
 pub(crate) const BUNDLED_SCOPE_MIGRATION: &str = rebuild_bindings!(v44, "automation_bindings_v36");
 pub(crate) const SESSION_SCOPE_MIGRATION: &str = concat!(
     rebuild_bindings!(current, "automation_bindings_v44"),
-    rebuild_actions!(current, "automation_actions_v44")
+    rebuild_actions!(v59, "automation_actions_v44")
 );
 /// Schema 50: automations run as TypeScript, so every Rhai-era row goes: the
 /// bindings that armed Rhai scripts with their Rhai-encoded state, the stored
@@ -453,7 +460,6 @@ text_enum! {
         GoalFinished = "goal_finished",
         MessageReceived = "message_received",
         WorkFinished = "work_finished",
-        WorkflowFinished = "workflow_finished",
         Schedule = "schedule",
         CommissionFinished = "commission_finished",
     }
@@ -493,7 +499,6 @@ text_enum! {
         Send = "send",
         Publish = "publish",
         Broadcast = "broadcast",
-        StartWorkflow = "start_workflow",
         Pause = "pause",
         Done = "done",
         Log = "log",
@@ -3299,7 +3304,7 @@ mod tests {
 
     #[test]
     fn startup_interrupts_running_firings_and_keeps_restorable_events() {
-        const WAITING: [AutomationTrigger; 8] = [
+        const WAITING: [AutomationTrigger; 7] = [
             AutomationTrigger::Armed,
             AutomationTrigger::MessageReceived,
             AutomationTrigger::Idle,
@@ -3307,7 +3312,6 @@ mod tests {
             AutomationTrigger::NeedsInput,
             AutomationTrigger::WorkFinished,
             AutomationTrigger::Schedule,
-            AutomationTrigger::WorkflowFinished,
         ];
         let (_temp, _state_dir, database, session_id) = open();
         running(
@@ -3358,8 +3362,7 @@ mod tests {
             [
                 AutomationTrigger::MessageReceived,
                 AutomationTrigger::GoalFinished,
-                AutomationTrigger::WorkFinished,
-                AutomationTrigger::WorkflowFinished
+                AutomationTrigger::WorkFinished
             ],
             "{RESUME_RESTORES}"
         );
