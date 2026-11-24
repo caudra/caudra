@@ -20,10 +20,10 @@ use caudra_automation::meta::{
 use caudra_automation::request::AutomationError;
 use caudra_automation::snapshot::AutomationSnapshot;
 use caudra_config::{Feature, FeatureFlags};
-use caudra_storage::digest_trust::TrustDomain;
+use caudra_storage::digest_trust;
 use caudra_storage::paths::{config_dir, user_config_dir};
+use caudra_storage::script_source::{SourceReadError, read_bounded_regular_file};
 use caudra_storage::topics::{parse_pattern, parse_topic};
-use caudra_storage::workflow_source::{SourceReadError, read_bounded_regular_file};
 use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -34,7 +34,6 @@ const PROJECT_DIR: &str = ".caudra";
 pub(crate) const AUTOMATIONS_SUBDIR: &str = "automations";
 /// The extension bundled scripts are listed under, and a new script is written with.
 pub(crate) const SCRIPT_EXTENSION: &str = "ts";
-const TRUST_DOMAIN: TrustDomain = TrustDomain::Automation;
 const NOT_UTF8: &str = "source is not valid UTF-8";
 const NOT_A_DIRECTORY: &str = "is not a real directory";
 pub(super) const BUNDLED_DELETE: &str = "bundled scripts cannot be deleted";
@@ -145,7 +144,7 @@ impl Catalog {
 
     /// `user_config` is the user's config directory; production passes [`config_dir`], tests
     /// pass a tempdir. `bundled` is what production has installed, and what a test lists.
-    /// `features` gates the scripts that use messaging or workflows, and `frontend` the ones
+    /// `features` gates the scripts that use messaging, and `frontend` the ones
     /// that need what only the TUI serves.
     pub fn scan_with(
         state_dir: &StateDir,
@@ -338,12 +337,12 @@ impl Catalog {
         };
         let root = self.project_root.as_deref().ok_or_else(outside)?;
         let relative = project_relative(root, &entry.path).ok_or_else(outside)?;
-        TRUST_DOMAIN
-            .trust(state_dir, root, relative, &actual)
-            .map_err(|error| CatalogError::Storage {
+        digest_trust::trust(state_dir, root, relative, &actual).map_err(|error| {
+            CatalogError::Storage {
                 name: name.to_owned(),
                 error,
-            })
+            }
+        })
     }
 
     fn lookup(&self, name: &str) -> Result<&ResolvedAutomation, CatalogError> {
@@ -575,8 +574,7 @@ fn check_topics(meta: &AutomationMeta) -> Result<(), String> {
 }
 
 /// The switches besides `automations` that a script needs: agent messaging for its
-/// messaging triggers and capabilities, and workflows for `workflow_finished` and the workflows
-/// it starts.
+/// messaging triggers and capabilities.
 pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
     let messaging = meta.messaging != MessagingCaps::default()
         || meta.triggers.iter().any(|trigger| {
@@ -587,21 +585,13 @@ pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
                     | Trigger::CommissionFinished { .. }
             )
         });
-    let workflows = !meta.workflows.is_empty()
-        || meta
-            .triggers
-            .iter()
-            .any(|trigger| matches!(trigger, Trigger::WorkflowFinished { .. }));
-    [
-        (Feature::AgentMessaging, messaging),
-        (Feature::Workflows, workflows),
-    ]
-    .into_iter()
-    .filter_map(|(feature, used)| used.then_some(feature))
-    .collect()
+    messaging
+        .then_some(Feature::AgentMessaging)
+        .into_iter()
+        .collect()
 }
 
-/// Refuses a script that uses messaging or workflows while that feature is turned off.
+/// Refuses a script that uses messaging while that feature is turned off.
 fn check_features(meta: &AutomationMeta, features: FeatureFlags) -> Result<(), String> {
     needed_features(meta)
         .into_iter()
@@ -648,7 +638,7 @@ fn stem(path: &Path) -> String {
 }
 
 fn digest_of(bytes: &[u8]) -> String {
-    TRUST_DOMAIN.source_digest(bytes, AUTOMATION_LANGUAGE_VERSION, AUTOMATION_ABI_VERSION)
+    digest_trust::source_digest(bytes, AUTOMATION_LANGUAGE_VERSION, AUTOMATION_ABI_VERSION)
 }
 
 fn project_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
@@ -659,12 +649,10 @@ fn project_trust(state_dir: &StateDir, root: &Path, path: &Path, digest: &str) -
     let Some(relative) = project_relative(root, path) else {
         return false;
     };
-    TRUST_DOMAIN
-        .is_trusted(state_dir, root, relative, digest)
-        .unwrap_or_else(|error| {
-            warn!(path = %path.display(), %error, "automation trust lookup failed");
-            false
-        })
+    digest_trust::is_trusted(state_dir, root, relative, digest).unwrap_or_else(|error| {
+        warn!(path = %path.display(), %error, "automation trust lookup failed");
+        false
+    })
 }
 
 #[cfg(test)]
@@ -1098,8 +1086,6 @@ mod tests {
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, Feature::AgentMessaging; "reply")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { send: ["*"] }"#, Feature::AgentMessaging; "send")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast"] }"#, Feature::AgentMessaging; "publish")]
-    #[test_case(r#"triggers: [{ kind: "workflow_finished" }]"#, Feature::Workflows; "workflow_finished")]
-    #[test_case(r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#, Feature::Workflows; "start_workflow")]
     fn a_script_needs_each_feature_it_uses(fields: &str, feature: Feature) {
         let fixture = Fixture::new();
         let path = fixture.write(
@@ -1128,7 +1114,7 @@ mod tests {
     }
 
     #[test_case(r#"triggers: [{ kind: "idle" }, { kind: "schedule", every: "5m" }]"#, &[]; "session_triggers")]
-    #[test_case(r#"triggers: [{ kind: "message_received" }, { kind: "workflow_finished" }]"#, &[Feature::AgentMessaging, Feature::Workflows]; "both")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }]"#, &[Feature::AgentMessaging]; "messaging")]
     fn a_header_needs_only_the_switches_it_uses(fields: &str, expected: &[Feature]) {
         let meta = parse_meta(&script(NAME, fields)).unwrap();
 

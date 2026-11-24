@@ -185,7 +185,7 @@ From the list or detail action context:
 
 VM Running and Workcell Ready are separate states. Ready requires this runtime's authenticated Workcell connection. Instance details also show lease and disk-retention deadlines, ownership, blockers and last-known versus live state.
 
-Live reviews bind to the displayed identity and revision. Enter alone does not accept their default Keep choice. Changing sandbox authority waits for agents, Workbench operations, workflows and permission requests to settle, and refuses unsaved editor or composer drafts. Attach saves and closes the old runtime before opening a fresh session on the verified target. It does not carry old history or grants across authority boundaries.
+Live reviews bind to the displayed identity and revision. Enter alone does not accept their default Keep choice. Changing sandbox authority waits for agents, Workbench operations, and permission requests to settle, and refuses unsaved editor or composer drafts. Attach saves and closes the old runtime before opening a fresh session on the verified target. It does not carry old history or grants across authority boundaries.
 
 A control action on the current sandbox first saves, quiesces and detaches that runtime. Pause, Delete, Detach and failure acknowledgement leave it detached. A failed control also leaves it detached and recoverable, without switching tools to the host. Other runtime holders can still block the action.
 
@@ -270,7 +270,7 @@ Transfers handle regular binary and text files with content and executable-bit m
 
 Copying empty directories requires negotiated directory-publication support on both ends. Caudra reports unsupported directory effects rather than replacing them with shell commands or placeholder files. New directories use safe publisher defaults and do not copy source ownership or extended attributes.
 
-Selecting a remote workspace does not authorize arbitrary host writes. Compare and preview can ask for native read permissions. Execute consents to the displayed plan, then checks native permissions on both ends, including actual destination and new-parent effects. Normal deny rules still apply. Approving a transfer does not give pulled files configuration or workflow trust.
+Selecting a remote workspace does not authorize arbitrary host writes. Compare and preview can ask for native read permissions. Execute consents to the displayed plan, then checks native permissions on both ends, including actual destination and new-parent effects. Normal deny rules still apply. Approving a transfer does not give pulled files configuration trust.
 
 ### TUI transfer review
 

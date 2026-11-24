@@ -1,6 +1,6 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type RuntimeState, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
+import type { ActiveGoal, GoalState, GoalVerdict, RuntimeState } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { RestoreMode } from "@/store/controls"
@@ -18,8 +18,6 @@ export const CHOOSE_MODEL = "Choose a model"
 export const SEARCH_MODELS = "Search models"
 export const NO_MATCHING_MODELS = "No matching models."
 const PICKER_ORDER = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
-const ENDED = new Set(["interrupted", "completed", "cancelled", "failed"])
-const RESUMABLE = new Set(["paused", "failed", "cancelled"])
 
 export const RESTORE_MODES: Record<RestoreMode, string> = {
   conversation: "Conversation only",
@@ -29,25 +27,16 @@ export const RESTORE_MODES: Record<RestoreMode, string> = {
 
 export const UNDO_REVERT_LABEL = "Undo the last revert"
 export const SESSION_CONTROLS = "Controls"
-export const WORKFLOWS_LABEL = "Workflows"
 export const AUTOMATIONS_LABEL = "Automations"
-export const RUN_ACTION_LABELS = { cancel: "Cancel", resume: "Resume", ack: "Acknowledge" } as const
 export const ARM_LABEL = "Arm"
 export const DISARM_LABEL = "Disarm"
 export const PAUSE_ALL_LABEL = "Pause all"
 export const RESUME_ALL_LABEL = "Resume all"
 export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
 export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
-export const WORKFLOW_STARTED_TEXT = "Workflow started."
-const NOT_TRUSTED = " (not trusted)"
 
 export function retryWaitText(retry: NonNullable<RuntimeState["retry"]>): string {
   return `Attempt ${retry.attempt} failed: ${retry.message}. Trying again in ${Math.ceil(retry.delayMs / MS_PER_SECOND)}s.`
-}
-
-/** A workflow in the catalog, marked where its project has not trusted it. */
-export function workflowEntryLabel(entry: WorkflowEntry): string {
-  return entry.trusted ? entry.name : `${entry.name}${NOT_TRUSTED}`
 }
 
 /** The session's select options a person picks from, in the pickers' order. */
@@ -168,21 +157,4 @@ export function goalSummary(state: GoalState): string | null {
 
 export function failure(error: unknown): string {
   return error instanceof Error && error.message ? error.message : CONTROL_FAILED
-}
-
-/** What a workflow run takes: a cancel while it has not ended, a resume
- * where its journal can replay, and an ack once it settled unannounced. */
-export function runActions(run: WorkflowRun): { cancel: boolean; resume: boolean; ack: boolean } {
-  return { cancel: !ENDED.has(run.status), resume: RESUMABLE.has(run.status), ack: awaitsAck(run) }
-}
-
-/** The runs a listing named, each replaced by a later snapshot the runtime
- * sent, plus the runs only the runtime has named. */
-export function mergedRuns(listed: WorkflowRun[], live: Record<string, WorkflowRun>): WorkflowRun[] {
-  const runs = new Map(listed.map((run) => [run.run_id, run]))
-  for (const run of Object.values(live)) {
-    const earlier = runs.get(run.run_id)
-    if (earlier === undefined || earlier.revision <= run.revision) runs.set(run.run_id, run)
-  }
-  return [...runs.values()]
 }

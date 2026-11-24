@@ -2333,7 +2333,7 @@ impl ToolInvocation for RemoteWorkcellInvocation {
     }
 
     /// Resolved against the session's cursor, never `{cwd}`: that names another
-    /// directory for the main agent, a workflow agent and a headless run, and
+    /// directory for the main agent, a task agent and a headless run, and
     /// one file has to take one key in all of them. A stale cursor takes none,
     /// as its preparation is refused anyway.
     fn preflight_write_keys(&self, ctx: &ToolContext) -> Vec<LockKey> {
@@ -5540,7 +5540,6 @@ mod tests {
                 &DescriptionContext {
                     filter: &ToolFilter::Only(vec![SHELL_TOOL_NAME.into()]),
                     audience: ToolAudience::MAIN,
-                    workflows_available: false,
                 },
                 false,
             );
@@ -9141,7 +9140,6 @@ mod tests {
                 &DescriptionContext {
                     filter: &caudra_agent::tools::ToolFilter::All,
                     audience,
-                    workflows_available: false,
                 },
                 false,
             );

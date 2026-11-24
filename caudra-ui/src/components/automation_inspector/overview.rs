@@ -72,7 +72,6 @@ const SECRETS_LABEL: &str = "Secrets: ";
 const REPLY_LABEL: &str = "Reply: ";
 const SEND_LABEL: &str = "Send: ";
 const PUBLISH_LABEL: &str = "Publish: ";
-const WORKFLOWS_LABEL: &str = "Workflows: ";
 const HOST_FUNCTIONS_LABEL: &str = "Host functions: ";
 const YES: &str = "yes";
 const NO: &str = "no";
@@ -393,7 +392,6 @@ fn reach(body: &mut Body, automation: &AutomationSnapshot) {
     );
     body.field(SEND_LABEL, listed(&caps.messaging.send), t.tool);
     body.field(PUBLISH_LABEL, listed(&caps.messaging.publish), t.tool);
-    body.field(WORKFLOWS_LABEL, listed(&caps.workflows), t.tool);
     body.field(
         HOST_FUNCTIONS_LABEL,
         listed(&automation.host_functions),

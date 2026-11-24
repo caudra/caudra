@@ -90,7 +90,6 @@ pub(super) fn trigger_text(kind: TriggerKind) -> &'static str {
         TriggerKind::GoalFinished => "goal_finished",
         TriggerKind::MessageReceived => "message_received",
         TriggerKind::WorkFinished => "work_finished",
-        TriggerKind::WorkflowFinished => "workflow_finished",
         TriggerKind::CommissionFinished => "commission_finished",
         TriggerKind::Schedule => "schedule",
     }
@@ -107,7 +106,6 @@ pub(super) fn action_text(kind: ActionKind) -> &'static str {
         ActionKind::Send => "send",
         ActionKind::Publish => "publish",
         ActionKind::Broadcast => "broadcast",
-        ActionKind::StartWorkflow => "start_workflow",
         ActionKind::Pause => "pause_automations",
         ActionKind::Done => "done",
         ActionKind::Log => "log",

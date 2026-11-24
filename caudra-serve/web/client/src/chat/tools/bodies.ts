@@ -5,18 +5,14 @@ export const NOT_PICKED = "Not picked"
 export const AUTOPILOT = "Autopilot"
 export const NOTE = "Note"
 export const ARGUMENTS = "Arguments"
-export const AGENTS = "Agents"
 export const NO_TASKS = "No tasks."
 export const NO_COMMISSIONS = "No commissions."
 export const PARSE_ERROR = "Some syntax could not be parsed."
 export const INDEX_TRUNCATED = "Index truncated."
 const AVAILABLE_MARK = "✓"
 const MISSING_MARK = "×"
-const PASSED_PHASE = "✓ "
-const PENDING_PHASE = "○ "
 
 type McpMedia = Extract<OutputOf<"Mcp">["blocks"][number], { kind: "image" | "audio" }>
-type Workflow = OutputOf<"WorkflowRun">
 type Task = OutputOf<"Tasks">[number]
 
 /** The language a file's name says it is written in, by its extension. */
@@ -42,16 +38,6 @@ export function memorySearch(query: string): string {
 /** A command the environment looked for: whether it is there, and its version. */
 export function commandLine(command: OutputOf<"Environment">["commands"][number]): string {
   return `${command.available ? AVAILABLE_MARK : MISSING_MARK} ${command.id} ${command.version ?? ""}`
-}
-
-/** What a workflow run spent of its agents and tokens. */
-export function workflowUsage(value: Workflow): string {
-  return `${value.usage.agents_admitted} / ${value.agent_budget} agents · ${value.usage.tokens_used.toLocaleString()} tokens`
-}
-
-/** A phase of a workflow run, marked once the run reached it. */
-export function phaseLine(value: Workflow, phase: string): string {
-  return `${value.phase_history.some((entry) => entry.title === phase) ? PASSED_PHASE : PENDING_PHASE}${phase}`
 }
 
 export function taskIds(task: Task): string {

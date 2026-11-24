@@ -9,7 +9,6 @@ use caudra_automation::snapshot::{ArmOrigin, PauseSource};
 use caudra_config::ModelPolicy;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::ItemId;
-use caudra_workflow::{LaunchRequest, WorkflowRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -20,7 +19,6 @@ use crate::outbound::Caller;
 use crate::owner::{OwnerFuture, ask, tell};
 use crate::server::Server;
 
-pub(crate) const WORKFLOW_CONTROL: &str = "_caudra/workflow/control";
 pub(crate) const AUTOMATION_CONTROL: &str = "_caudra/automation/control";
 pub(crate) const GOAL_CONTROL: &str = "_caudra/goal/control";
 pub(crate) const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
@@ -39,64 +37,6 @@ struct Target {
 #[derive(Deserialize)]
 struct Request<T> {
     request: T,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum WorkflowAction {
-    List,
-    Start {
-        name: String,
-        #[serde(default)]
-        args: Value,
-        agent_budget: Option<u32>,
-    },
-    Status {
-        run_id: Option<String>,
-    },
-    Cancel {
-        run_id: String,
-    },
-    Resume {
-        run_id: String,
-        agent_budget: Option<u32>,
-    },
-    Ack {
-        run_id: String,
-        revision: u64,
-    },
-}
-
-impl From<WorkflowAction> for WorkflowRequest {
-    fn from(action: WorkflowAction) -> Self {
-        match action {
-            WorkflowAction::List => Self::List,
-            WorkflowAction::Start {
-                name,
-                args,
-                agent_budget,
-            } => Self::Start(LaunchRequest {
-                name,
-                args,
-                agent_budget,
-            }),
-            WorkflowAction::Status { run_id } => Self::Status { run_id },
-            WorkflowAction::Cancel { run_id } => Self::Stop { run_id },
-            WorkflowAction::Resume {
-                run_id,
-                agent_budget,
-            } => Self::Resume {
-                run_id,
-                agent_budget,
-            },
-            WorkflowAction::Ack { run_id, revision } => Self::AckCompletion { run_id, revision },
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -268,13 +208,6 @@ fn operation(
     policy: &ModelPolicy,
 ) -> Result<OwnerFuture<Value>, AcpError> {
     Ok(match method {
-        WORKFLOW_CONTROL => {
-            let request = parse_params::<Request<WorkflowAction>>(raw)?.request.into();
-            project(
-                ask(control, |reply| SessionRequest::Workflow { request, reply }),
-                |response| json!(response),
-            )
-        }
         AUTOMATION_CONTROL => {
             let request = parse_params::<Request<AutomationAction>>(raw)?
                 .request
@@ -386,7 +319,6 @@ fn project<T: Send + 'static>(
 ) -> OwnerFuture<Value> {
     Box::pin(async move {
         operation.await.map(value).map_err(|error| match error {
-            ControlError::Workflow(error) => internal(&error).data(json!({"error": error})),
             ControlError::Automation(error) => internal(&error).data(json!({"error": error})),
             error => control_error(error),
         })
@@ -439,21 +371,20 @@ mod tests {
     use caudra_agent::session::control::{
         AutopilotReceipt, ControlCapabilities, SessionController,
     };
-    use caudra_automation::request::AutomationResponse;
+    use caudra_automation::request::{AutomationError, AutomationResponse};
     use caudra_config::ModelPolicy;
     use caudra_storage::id::ItemId;
-    use caudra_workflow::{WorkflowError, WorkflowResponse};
     use flume::Receiver;
     use test_case::test_case;
 
     use super::{
         AUTOMATION_CONTROL, AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, LIVE_SWITCH, RETRY_NOW,
-        SESSION_REVERT, SESSION_UNREVERT, WORKFLOW_CONTROL, operation,
+        SESSION_REVERT, SESSION_UNREVERT, operation,
     };
     use super::{
         ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
-        LaunchRequest, LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal,
-        Restored, SessionCommand, SessionRequest, Value, WorkflowRequest, json,
+        LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
+        SessionCommand, SessionRequest, Value, json,
     };
     use crate::dispatch::MODEL_NOT_ALLOWED;
     use crate::errors::INITIALIZE_FIRST;
@@ -462,12 +393,11 @@ mod tests {
     use crate::test_support::{PROMPT_ID, SELECTED_SPEC, TestServer, control_request};
 
     const NAME: &str = "review";
-    const RUN: &str = "workflow-run";
+    const SESSION: &str = "other-session";
     const TASK: &str = "selected-task";
     const CONDITION: &str = "the checks pass";
     const BLOCKED: &str = "finish choosing a plan first";
     const EDITED: &str = "a reverted file changed since";
-    const BUDGET: u32 = 4;
     const REVISION: u64 = 7;
     const ITEM_ID: &str = "itm_01k8zpx2scfn79y451pb1x9sfp";
     const MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
@@ -513,22 +443,6 @@ mod tests {
         json!(error)["data"].clone()
     }
 
-    #[test_case(json!({"action": "list"}), WorkflowRequest::List; "list")]
-    #[test_case(json!({"action": "start", "name": NAME, "args": {"target": TASK}, "agentBudget": BUDGET}), WorkflowRequest::Start(LaunchRequest {name: NAME.into(), args: json!({"target": TASK}), agent_budget: Some(BUDGET)}); "start")]
-    #[test_case(json!({"action": "status", "runId": RUN}), WorkflowRequest::Status {run_id: Some(RUN.into())}; "status")]
-    #[test_case(json!({"action": "cancel", "runId": RUN}), WorkflowRequest::Stop {run_id: RUN.into()}; "cancel")]
-    #[test_case(json!({"action": "resume", "runId": RUN, "agentBudget": BUDGET}), WorkflowRequest::Resume {run_id: RUN.into(), agent_budget: Some(BUDGET)}; "resume")]
-    #[test_case(json!({"action": "ack", "runId": RUN, "revision": REVISION}), WorkflowRequest::AckCompletion {run_id: RUN.into(), revision: REVISION}; "ack")]
-    fn workflow_requests_reach_the_owner(action: Value, expected: WorkflowRequest) {
-        let (operation, requests) = operate(WORKFLOW_CONTROL, json!({"request": action}));
-        let SessionRequest::Workflow { request, reply } = control_request(&requests) else {
-            panic!("expected workflow request")
-        };
-        assert_eq!(request, expected);
-        reply.send(Ok(WorkflowResponse::Ack));
-        assert_eq!(answered(operation).unwrap(), json!({"kind": "ack"}));
-    }
-
     #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), AutomationRequest::Arm {name: NAME.into(), args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
     #[test_case(json!({"action": "setState", "name": NAME, "state": {}, "expectedRevision": REVISION}), AutomationRequest::SetState {name: NAME.into(), state: json!({}), expected_revision: REVISION}; "revision_fenced_state")]
     #[test_case(json!({"action": "inspect", "name": NAME}), AutomationRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
@@ -542,11 +456,9 @@ mod tests {
         assert_eq!(answered(operation).unwrap(), json!({"kind": "ack"}));
     }
 
-    #[test_case(WORKFLOW_CONTROL, json!({"action": "shutdown"}); "no_workflow_shutdown")]
-    #[test_case(WORKFLOW_CONTROL, json!({"action": "trust", "name": NAME, "digest": RUN}); "no_workflow_trust")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "trust", "name": NAME, "digest": RUN}); "no_automation_trust")]
+    #[test_case(AUTOMATION_CONTROL, json!({"action": "trust", "name": NAME, "digest": SESSION}); "no_automation_trust")]
     #[test_case(AUTOMATION_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "inspect", "name": NAME, "sessionId": RUN}); "no_cross_session_inspection")]
+    #[test_case(AUTOMATION_CONTROL, json!({"action": "inspect", "name": NAME, "sessionId": SESSION}); "no_cross_session_inspection")]
     fn internal_controls_are_not_wire_requests(method: &str, action: Value) {
         let (operation, requests) = operate(method, json!({"request": action}));
         assert!(operation.is_err());
@@ -663,17 +575,17 @@ mod tests {
     }
 
     #[test]
-    fn workflow_errors_keep_their_typed_detail() {
+    fn automation_errors_keep_their_typed_detail() {
         let (operation, requests) = operate(
-            WORKFLOW_CONTROL,
-            json!({"request": {"action": "cancel", "runId": RUN}}),
+            AUTOMATION_CONTROL,
+            json!({"request": {"action": "disarm", "name": NAME}}),
         );
-        let SessionRequest::Workflow { reply, .. } = control_request(&requests) else {
-            panic!("expected workflow request")
+        let SessionRequest::Automation { reply, .. } = control_request(&requests) else {
+            panic!("expected automation request")
         };
-        let error = WorkflowError::UnknownRun { run_id: RUN.into() };
+        let error = AutomationError::Unavailable;
         let expected = json!(error);
-        reply.send(Err(ControlError::Workflow(error)));
+        reply.send(Err(ControlError::Automation(error)));
         assert_eq!(refusal(answered(operation).unwrap_err())["error"], expected);
     }
 
@@ -750,7 +662,6 @@ mod tests {
             .unwrap()
             .client = None;
         for method in [
-            WORKFLOW_CONTROL,
             AUTOMATION_CONTROL,
             GOAL_CONTROL,
             AUTOPILOT_CONTROL,

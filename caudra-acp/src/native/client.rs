@@ -315,7 +315,6 @@ pub async fn attach(
         btw_prompt,
         tools_preview,
         background: None,
-        workflow: None,
         runtimes,
         automation_events: Default::default(),
         mcp: Default::default(),

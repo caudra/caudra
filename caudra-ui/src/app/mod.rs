@@ -57,7 +57,6 @@ mod tooltip;
 mod transfer;
 pub(crate) mod view;
 mod workbench;
-pub(crate) mod workflow;
 
 use caudra_agent::AnswerBroker;
 use caudra_agent::agent::change_recording::RecorderSlot;
@@ -186,8 +185,6 @@ use crate::components::update_prompt::{UpdateChoice, UpdatePrompt, UpdatePromptA
 use crate::components::usage_modal::{UsageFetchState, UsageModal, UsageScope};
 use crate::components::which_key::WhichKey;
 use crate::components::workbench::{paint_image, paint_markdown, styles as workbench_styles};
-use crate::components::workflow_catalog_picker::WorkflowCatalogPicker;
-use crate::components::workflow_inspector::WorkflowInspector;
 use crate::components::worktree_picker::{WorktreePicker, WorktreeView};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, DisplaySource, ExitRequest, Overlay, PlanHandoff,
@@ -206,7 +203,7 @@ use crate::{
     PatternSuggestionLoader,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::agent::task_runner::WorkflowHostContext;
+use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::commits::repo;
@@ -228,7 +225,7 @@ use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
     Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY,
-    QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
+    QUESTION_DECLINED_REPLY, QuestionDelivery,
 };
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalStatus, GoalVerdict,
@@ -321,9 +318,6 @@ const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
 const MOVE_TO_SERVER_USAGE: &str = "Usage: /move-to-server [now]";
 const AUTH_EXPIRED_MSG: &str = "Authentication failed. Run `caudra auth login` in another terminal; Caudra will resume automatically, or press Enter to retry now.";
-const WORKFLOW_AUTH_REQUIRED: &str =
-    "A workflow agent needs authentication. Run `caudra auth login` in another terminal.";
-const WORKFLOW_REQUESTER_PREFIX: &str = "workflow";
 const COPY_FAILED: &str = "Copy failed: ";
 const HISTORY_UNREADABLE: &str = "Failed to read session history: ";
 const UNRECORDED_MSG: &str = "A call ran without file revert";
@@ -674,12 +668,6 @@ pub struct App {
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
-    pub(super) workflow_inspector: WorkflowInspector,
-    /// The run a transcript was opened from, so reopening the inspector
-    /// returns to it rather than to whichever run is newest.
-    pub(super) workflow_return: Option<String>,
-    pub(super) workflow_catalog_picker: WorkflowCatalogPicker,
-    pub(crate) workflow: workflow::WorkflowUi,
     pub(crate) automation: automation::AutomationLink,
     pub(super) automation_inspector: AutomationInspector,
     /// The docked question form, whichever kind of ask it is.
@@ -754,7 +742,7 @@ pub struct App {
     pub(crate) background: Option<BackgroundTasks>,
     /// A remote tab's copy of its host's tasks, read in place of a runtime of its own.
     pub(crate) remote_tasks: Option<RemoteTasks>,
-    pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
+    pub(crate) task_host: Option<Arc<TaskHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
     /// Whether that runtime runs in the tab's process, reading the tab's own permissions. One
@@ -1155,10 +1143,6 @@ impl App {
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
-            workflow_inspector: WorkflowInspector::new(),
-            workflow_return: None,
-            workflow_catalog_picker: WorkflowCatalogPicker::new(),
-            workflow: workflow::WorkflowUi::new(),
             automation: automation::AutomationLink::default(),
             automation_inspector: AutomationInspector::new(),
             question_form: QuestionForm::new(),
@@ -2632,13 +2616,8 @@ impl App {
             self.memory_inspector.scroll_at(pos, delta);
             return None;
         }
-        // Not `try_picker!`: the wheel scrolls the run list or the section,
+        // Not `try_picker!`: the wheel scrolls the list or the section,
         // whichever pane it is over.
-        if self.workflow_inspector.is_open() {
-            self.workflow_inspector.scroll_at(pos, delta);
-            return None;
-        }
-        try_picker!(self.workflow_catalog_picker);
         if self.automation_inspector.is_open() {
             self.automation_inspector.scroll_at(pos, delta);
             return None;
@@ -3386,30 +3365,6 @@ impl App {
             let action = self.memory_inspector.handle_key(key);
             return Some(self.handle_memory_action(action));
         }
-        if self.workflow_inspector.is_open() {
-            if self.workflow_inspector.text_input_active()
-                && let Some(text) = generated
-            {
-                if !text.is_empty()
-                    && let Some(action) = self.workflow_inspector.handle_text(text, false)
-                {
-                    return Some(self.handle_workflow_inspector_action(action));
-                }
-                return Some(vec![]);
-            }
-            guard_repeat!(self.workflow_inspector.text_input_active());
-            let action = self.workflow_inspector.handle_key(key);
-            return Some(self.handle_workflow_inspector_action(action));
-        }
-        if self.workflow_catalog_picker.is_open() {
-            keyboard_text!(
-                workflow_catalog_picker,
-                self.workflow_catalog_picker.text_input_active()
-            );
-            guard_repeat!(false);
-            let action = self.workflow_catalog_picker.handle_key(key);
-            return Some(self.handle_workflow_catalog_action(action));
-        }
         if self.automation_inspector.is_open() {
             if self.automation_inspector.text_input_active()
                 && let Some(text) = generated
@@ -3424,10 +3379,7 @@ impl App {
             guard_repeat!(self.automation_inspector.text_input_active());
             // The editor hands back only the chord it must not swallow, so
             // `Ctrl+C` with nothing selected still reaches the app.
-            match self
-                .automation_inspector
-                .handle_key(key, self.workflow.runs())
-            {
+            match self.automation_inspector.handle_key(key) {
                 AutomationAction::Passthrough => return None,
                 action => self.handle_automation_action(action),
             }
@@ -4187,8 +4139,6 @@ impl App {
         }
     }
 
-    /// A file Caudra named itself, such as a workflow's scratch file, opened
-    /// the way a mention is.
     pub(crate) fn open_workbench_file(
         &mut self,
         path: &Path,
@@ -4500,9 +4450,6 @@ impl App {
         if leader::ACCOUNTS.matches(key) {
             self.open_accounts();
             return vec![];
-        }
-        if leader::WORKFLOWS.matches(key) {
-            return self.execute_workflow("");
         }
         if leader::SESSION_PICKER.matches(key) {
             return self.sessions_browse();
@@ -5563,13 +5510,6 @@ impl App {
         } else if matches!(envelope.event, AgentEvent::Question(_)) {
             self.task_interactions.question = None;
         }
-        // Sent under their own run id, ahead of the stale-run filter: a run
-        // outlives the turn that launched it and reports through every one
-        // after it.
-        if let AgentEvent::Workflow(event) = envelope.event {
-            self.on_workflow_event(*event);
-            return vec![];
-        }
         if let AgentEvent::Aside(event) = envelope.event {
             self.on_aside_event(*event);
             return vec![];
@@ -5578,51 +5518,6 @@ impl App {
             self.on_aside_step(step);
             return vec![];
         }
-        // A workflow agent reports under the workflow's run id like the run
-        // itself, so its digest is read here rather than behind the
-        // stale-run filter. It has no task header to land on either: the
-        // inspector's roster row is where a reader looks for it.
-        if let AgentEvent::SubagentProgress { progress } = &envelope.event
-            && let Some(workflow) = &envelope.workflow
-        {
-            self.workflow_inspector.set_progress(
-                &workflow.run_id,
-                workflow.call_key,
-                progress.clone(),
-            );
-            return vec![];
-        }
-        // A workflow run outlives the turn that launched it, so its agents
-        // report under the run's own id and the stale-run filter below would
-        // drop them. An interaction nobody can answer is a run that hangs
-        // forever, so these are hoisted like the workflow events above. They
-        // deliberately do not resolve a chat: a workflow agent has no task
-        // card, and the inspector's roster row is where it is read.
-        if let Some(workflow) = envelope.workflow.clone() {
-            match envelope.event {
-                AgentEvent::PermissionRequest(request) => {
-                    let requester = workflow_requester(&workflow, envelope.subagent.as_ref());
-                    self.permission_prompt.enqueue(request, Some(requester));
-                    return vec![];
-                }
-                AgentEvent::PermissionRequestUpdated(request) => {
-                    self.permission_prompt.update(request);
-                    return vec![];
-                }
-                AgentEvent::PermissionRequestResolved { request_id, .. } => {
-                    self.permission_prompt.resolve_pending(&request_id);
-                    return vec![];
-                }
-                AgentEvent::AuthRequired { .. } => {
-                    self.flash(WORKFLOW_AUTH_REQUIRED.into());
-                    return vec![];
-                }
-                other => envelope.event = other,
-            }
-        }
-        // Hoisted like the workflow events above: a workflow agent's prompt is
-        // decided under the workflow's run id, and what the session's runtime
-        // does to autopilot outside any run is announced under the host's.
         if let AgentEvent::Autopilot(event) = envelope.event {
             if let AutopilotEvent::Deciding {
                 seq,
@@ -5634,7 +5529,6 @@ impl App {
                 self.note_question_decision(*seq, &origin.task_id);
             }
             if session_owned
-                || envelope.workflow.is_some()
                 || envelope.run_id == self.run_id
                 || envelope.run_id == HOST_EVENT_RUN_ID
             {
@@ -5868,7 +5762,6 @@ impl App {
             )
         {
             if envelope.task.is_none()
-                && envelope.workflow.is_none()
                 && self.cancelling_run == Some(envelope.run_id)
                 && match &envelope.event {
                     AgentEvent::UserExchangeAdmitted { .. } => envelope.subagent.is_none(),
@@ -5928,8 +5821,7 @@ impl App {
         }
 
         if let AgentEvent::UserExchangeAdmitted { group_id } = envelope.event {
-            if envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
-            {
+            if envelope.subagent.is_none() && envelope.task.is_none() {
                 self.state
                     .session_mut()
                     .meta
@@ -5948,7 +5840,6 @@ impl App {
         let run_id = envelope.run_id;
         if run_ended
             && envelope.task.is_none()
-            && envelope.workflow.is_none()
             && matches!(
                 envelope.event,
                 AgentEvent::Done {
@@ -6860,17 +6751,6 @@ impl App {
             "/messages" => vec![Action::PeerMessages(cmd.args)],
             "/topics" => vec![Action::PeerTopics(cmd.args)],
             "/groups" => vec![Action::PeerGroups(cmd.args)],
-            "/workflows" => self.workflows_browse(),
-            "/workflow" => self.execute_workflow(&cmd.args),
-            "/deep-research" => {
-                self.execute_builtin_workflow(workflow::DEEP_RESEARCH_WORKFLOW, &cmd.args)
-            }
-            "/review-changes" => {
-                self.execute_builtin_workflow(workflow::REVIEW_CHANGES_WORKFLOW, &cmd.args)
-            }
-            "/root-cause" => {
-                self.execute_builtin_workflow(workflow::ROOT_CAUSE_WORKFLOW, &cmd.args)
-            }
             "/automations" => self.execute_automations(&cmd.args),
             "/sessions" => match subcommand(&cmd.args) {
                 (word, _) if word.is_empty() => self.sessions_browse(),
@@ -7464,7 +7344,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 57] {
+    fn overlays(&self) -> [&dyn Overlay; 55] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7514,8 +7394,6 @@ impl App {
             &self.task_picker,
             &self.shell_modal,
             &self.peer_manager,
-            &self.workflow_inspector,
-            &self.workflow_catalog_picker,
             &self.automation_inspector,
             &self.question_form,
             &self.session_picker,
@@ -7526,7 +7404,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 57] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7576,8 +7454,6 @@ impl App {
             &mut self.task_picker,
             &mut self.shell_modal,
             &mut self.peer_manager,
-            &mut self.workflow_inspector,
-            &mut self.workflow_catalog_picker,
             &mut self.automation_inspector,
             &mut self.question_form,
             &mut self.session_picker,
@@ -7938,7 +7814,6 @@ impl App {
             | self.command_palette.poll_completion()
             | self.commit_popup.tick()
             | self.refresh_session_picker()
-            | self.poll_workflow_replies()
             | self.poll_automations()
             | self.poll_memory()
             | self.poll_learning()
@@ -8489,11 +8364,6 @@ impl App {
         }
         try_picker!(self.task_picker);
         try_picker!(self.shell_modal);
-        if let Some(action) = self.workflow_inspector.handle_paste(text) {
-            self.handle_workflow_inspector_action(action);
-            return;
-        }
-        try_picker!(self.workflow_catalog_picker);
         if let Some(action) = self.automation_inspector.handle_paste(text) {
             self.handle_automation_action(action);
             return;
@@ -8744,21 +8614,6 @@ fn subcommand(args: &str) -> (String, &str) {
     let args = args.trim();
     let (word, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     (word.to_ascii_lowercase(), rest.trim())
-}
-
-/// Names a workflow agent the way the inspector does, by phase and label,
-/// rather than by the opaque `<run>:<key>` task id a subtask prompt carries.
-fn workflow_requester(workflow: &WorkflowProvenance, subagent: Option<&SubagentInfo>) -> String {
-    let mut requester = String::from(WORKFLOW_REQUESTER_PREFIX);
-    if let Some(phase) = &workflow.phase {
-        requester.push_str(" · ");
-        requester.push_str(phase);
-    }
-    if let Some(label) = subagent.map(|subagent| subagent.name.as_str()) {
-        requester.push_str(" · ");
-        requester.push_str(label);
-    }
-    requester
 }
 
 /// A chat's running spend, filed under whoever pays for it. Free of `&self` so

@@ -17,12 +17,12 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::commit_origins::CommitOrigin;
 use crate::id::{Card, CardId, Id, IdKind, Lane, LaneId, SessionId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, id_from_row, to_i64,
 };
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 const DEFAULT_LANES: [(&str, bool); 5] = [
     ("Backlog", false),

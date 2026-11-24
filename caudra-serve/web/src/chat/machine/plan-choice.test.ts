@@ -32,7 +32,7 @@ const BAD_VALUE: Failure = { message: "_meta.caudra.planChoice takes \"queue\" o
 const LINKED_REFUSAL: Failure = { message: "This session runtime cannot hold a prompt for the client's Plan choice", code: PLAN_CHOICE_CODE }
 const KIND_UNDER_OTHER_CODE: Failure = { ...NEEDS_CHOICE, code: INVALID_PARAMS }
 const TURN_FAILED: Failure = { message: "The model provider refused the request.", code: INTERNAL_ERROR }
-const STOP_REASON = "the workflow runtime refused the stop"
+const STOP_REASON = "the task runtime refused the stop"
 const STOP_FAILED: Failure = {
   message: `the work running outside Plan did not stop: ${STOP_REASON}; send the prompt again to retry`,
   code: INTERNAL_ERROR,

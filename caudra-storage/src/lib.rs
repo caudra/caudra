@@ -19,6 +19,7 @@ pub mod cache_warming;
 pub mod chains;
 pub mod changelog;
 pub mod checkout;
+pub mod columns;
 #[path = "sessions/commission_spans.rs"]
 pub mod commission_spans;
 pub mod commit_origins;
@@ -64,6 +65,7 @@ pub mod retention;
 pub mod sandbox_auth;
 #[path = "sessions/script_runs.rs"]
 pub mod script_runs;
+pub mod script_source;
 #[path = "sessions/secrets.rs"]
 pub mod secrets;
 pub mod serve_record;
@@ -87,11 +89,6 @@ pub mod version;
 pub mod view;
 pub(crate) mod words;
 pub mod workbench;
-#[path = "sessions/workflow.rs"]
-pub mod workflow;
-pub mod workflow_scratch;
-pub mod workflow_source;
-pub mod workflow_trust;
 pub mod workspace_binding;
 pub mod worktree_origins;
 pub mod worktrees;

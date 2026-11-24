@@ -21,10 +21,10 @@ use super::{
 };
 use crate::agents::agent_id;
 use crate::chains::{ChainStamp, chain_stamp};
+use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{AgentId, CommissionId};
 use crate::mail_events::{self, EventKind, NewMailEvent};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize};
-use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Schema 58.
 pub(crate) const TABLE: &str = r#"

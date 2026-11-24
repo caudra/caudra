@@ -22,7 +22,6 @@ const NAME_SEPARATOR: &[u8] = b"\n";
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
     Code,
-    Workflow,
     Automation,
 }
 
@@ -30,7 +29,6 @@ impl Surface {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Code => "code",
-            Self::Workflow => "workflow",
             Self::Automation => "automation",
         }
     }
@@ -379,7 +377,7 @@ mod tests {
         let mut store = base.clone();
         store.store = Some("{}".to_owned());
         let mut surface = base.clone();
-        surface.surface = Surface::Workflow;
+        surface.surface = Surface::Automation;
         assert_ne!(base.digest(), store.digest());
         assert_ne!(base.digest(), surface.digest());
         assert_eq!(base.digest(), start().digest());

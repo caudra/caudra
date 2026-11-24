@@ -993,7 +993,6 @@ mod tests {
                 event,
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,
-                workflow: None,
                 task: Some(Arc::new(TaskProvenance {
                     session_id: match foreign {
                         true => SessionId::generate(),

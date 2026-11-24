@@ -1,7 +1,7 @@
 //! Decision answers drawn the way the ninfer playground draws them: each question under its name
 //! and type with the winning option and its probability, then a bar per option, the winner bright
 //! and the rest dim, and a warning when the winner falls short of sure. Reads both the answer a
-//! snippet or workflow receives and the internal answer the decision log keeps.
+//! snippet receives and the internal answer the decision log keeps.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -254,7 +254,7 @@ fn padded(label: &str, cols: usize) -> String {
     format!("{cut}{}", SPACE.repeat(pad))
 }
 
-/// The verdicts of a snippet's or workflow's `decide()` answer, the question each came from found
+/// The verdicts of a snippet's `decide()` answer, the question each came from found
 /// by name in `arguments`, or `None` for any shape it does not know.
 pub(crate) fn from_script(arguments: Option<&Value>, answer: &Value) -> Option<Vec<Verdict>> {
     let questions = arguments

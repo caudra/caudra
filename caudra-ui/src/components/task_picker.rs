@@ -71,12 +71,6 @@ pub enum TaskPickerAction {
     Preview(String),
     /// Committed: keep the previewed task and close.
     Opened(String),
-    /// Committed to a workflow agent with no chat here. The app puts the
-    /// origin back and opens the run in the workflow inspector.
-    Inspect {
-        run_id: String,
-        origin: Option<String>,
-    },
     /// Committed to a commission the main chat's agent requested. The app puts the origin back
     /// and opens the commission's live view.
     Watch {
@@ -104,8 +98,6 @@ pub struct TaskItem {
     running: bool,
     search: String,
     runtime: Option<TaskCard>,
-    /// The run of a workflow agent listed without a chat.
-    workflow: Option<String>,
     /// A commission the main chat's agent requested, which opens its live view.
     commission: Option<Box<WatchRequest>>,
 }
@@ -113,7 +105,7 @@ pub struct TaskItem {
 impl TaskItem {
     /// Whether the row stands for a chat here, which previews and switches models.
     fn opens_a_chat(&self) -> bool {
-        self.workflow.is_none() && self.commission.is_none()
+        self.commission.is_none()
     }
 }
 
@@ -390,8 +382,7 @@ impl TaskPicker {
     }
 
     /// Emitted whenever the cursor lands somewhere new, which is what makes
-    /// arrowing through the list preview each transcript. A workflow row has
-    /// no transcript here, so the one behind it stays.
+    /// arrowing through the list preview each transcript.
     fn preview(&mut self) -> TaskPickerAction {
         match self.picker.selected_item() {
             Some(item)
@@ -411,10 +402,9 @@ impl TaskPicker {
             PickerAction::Select(item) => {
                 let origin = self.origin.take();
                 self.close();
-                match (item.workflow, item.commission) {
-                    (Some(run_id), _) => TaskPickerAction::Inspect { run_id, origin },
-                    (None, Some(request)) => TaskPickerAction::Watch { request, origin },
-                    (None, None) => TaskPickerAction::Opened(item.id),
+                match item.commission {
+                    Some(request) => TaskPickerAction::Watch { request, origin },
+                    None => TaskPickerAction::Opened(item.id),
                 }
             }
             PickerAction::Close => {
@@ -477,7 +467,7 @@ fn footer_with(controls: &[Hint]) -> Vec<Hint> {
 
 /// The main chat comes first and has no status. The subagents follow, running
 /// ones above finished ones so a long job never gets buried under the ones
-/// that already returned. A workflow agent without a chat shows its roster state.
+/// that already returned.
 fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
     let (mut main, mut running, mut finished) = (Vec::new(), Vec::new(), Vec::new());
     for mut task in tasks {
@@ -504,13 +494,12 @@ fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
             search: format!("{} {}", task.name, task.id),
             id,
             name: task.name,
-            suffix: match (&task.workflow, &task.commission) {
-                (Some(workflow), _) => Some(workflow.state),
-                (None, Some(request)) => request
+            suffix: match &task.commission {
+                Some(request) => request
                     .seen
                     .as_deref()
                     .map(|commission| commission_state(commission).0),
-                (None, None) => suffix,
+                None => suffix,
             },
             section: None,
             running: status == Some(TaskStatus::Working)
@@ -519,7 +508,6 @@ fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
                     .as_ref()
                     .is_none_or(|runtime| runtime.kind != JobKind::Question),
             runtime: task.runtime,
-            workflow: task.workflow.map(|workflow| workflow.run_id),
             commission: task.commission,
         });
     }
@@ -539,7 +527,6 @@ fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
 mod tests {
     use super::*;
     use crate::animation::test_clock::FrozenSpinner;
-    use crate::app::tasks::WorkflowTask;
     use crate::components::key as key_event;
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::messages::{Approval, Commission, CommissionState};
@@ -561,7 +548,6 @@ mod tests {
     const CLICK_ROW_MISSING: &str = "the completed task has a visible list row";
     const OUTPUT_ID: &str = "calm-blue-wren";
     const OUTPUT_REF: &str = "out_calm-blue-wren";
-    const RUN_ID: &str = "run-build";
 
     fn click_tasks(hydrated: bool, background: bool, state: &str) -> Vec<TaskInfo> {
         let mut target = runtime_task(state, background);
@@ -998,34 +984,6 @@ mod tests {
         ));
     }
 
-    #[test_case(TaskStatus::Working, "running"; "running_agent")]
-    #[test_case(TaskStatus::Error, "failed"; "failed_agent")]
-    fn workflow_rows_inspect_their_run_without_previewing(status: TaskStatus, state: &'static str) {
-        let mut agent = task(RUNNING_ID, LABEL, Some(status), false);
-        agent.workflow = Some(WorkflowTask {
-            run_id: RUN_ID.into(),
-            state,
-        });
-        let mut picker = TaskPicker::new();
-        picker.open(vec![task(MAIN_ID, "Main", None, true), agent]);
-        assert!(matches!(
-            picker.handle_key(key_event(KeyCode::Down)),
-            TaskPickerAction::Consumed
-        ));
-        let row = picker.picker.selected_item().unwrap();
-        assert_eq!(row.detail(), Some(state));
-        assert_eq!(row.is_spinning(), status == TaskStatus::Working);
-        assert!(matches!(
-            picker.handle_key(CANCEL.to_key_event()),
-            TaskPickerAction::Consumed
-        ));
-        assert!(matches!(
-            picker.handle_key(key_event(KeyCode::Enter)),
-            TaskPickerAction::Inspect { run_id, origin: Some(origin) } if run_id == RUN_ID && origin == MAIN_ID
-        ));
-        assert!(!picker.is_open());
-    }
-
     #[test_case(CommissionState::InProgress, TaskStatus::Working, "In progress"; "working")]
     #[test_case(CommissionState::Completed, TaskStatus::Done, "Completed"; "completed")]
     fn commission_rows_open_the_live_view_without_previewing(
@@ -1122,7 +1080,6 @@ mod tests {
             status,
             focused,
             runtime: None,
-            workflow: None,
             commission: None,
         }
     }

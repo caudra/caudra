@@ -107,10 +107,6 @@ const verdict = await decisions.decide({ body: "b" }, [{ type: "predicate", name
 const ranked = await decisions.rerank("crash at startup", ["a", { title: "b" }], { top_k: 1, threshold: 0.5 });
 const saved = await image.generate("a fox", "fox.png", { quality: "high", images: ["ref.png"] });
 const env = await host.environment();
-const flows = await workflow.list();
-const run = await workflow.start("review", { args: { objective: "review" }, agent_budget: 2 });
-const status = await workflow.status({ run_id: run.run_id });
-await Promise.all([workflow.resume(run.run_id, { agent_budget: 3 }), workflow.history()]);
 const firings = await automation.history({ name: "nightly", limit: 5 });
 await automation.arm("nightly", { args: { hour: 3 } });
 await automation.delete("nightly");
@@ -128,7 +124,7 @@ const page2 = await help("history.search");
 store("titles", titles);
 const kept = load<string[]>("titles");
 console.log(index, page2, kept?.length, item, sessions.length, found[0].name, servers, resources, resource);
-console.warn(verdict.by_name, ranked, saved.path, env, flows, status, firings, checked.code);
+console.warn(verdict.by_name, ranked, saved.path, env, firings, checked.code);
 return issues.total_count;
 "#;
 
@@ -231,7 +227,6 @@ return issues.total_count;
             Arc::new(DecisionsModule::new(None)),
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
-            Arc::new(ToolModule::workflow(&ctx)),
             Arc::new(ToolModule::automation(&ctx)),
             Arc::new(PstackModule::for_session(&ctx)),
         ]
@@ -250,7 +245,7 @@ return issues.total_count;
 
     #[test_case("await history.search(42);", ARGUMENT ; "positional_argument_of_the_wrong_type")]
     #[test_case("await history.search(\"q\", { limit: \"5\" });", ASSIGNABILITY ; "option_of_the_wrong_type")]
-    #[test_case("await workflow.list(1);", ARGUMENT_COUNT ; "too_many_arguments")]
+    #[test_case("await host.environment(1);", ARGUMENT_COUNT ; "too_many_arguments")]
     #[test_case("await github.list_issues({ owner: 1 });", ASSIGNABILITY ; "tool_argument_of_the_wrong_type")]
     #[test_case("await github.list_issues({ owner: \"o\", nope: 1 });", EXCESS_PROPERTY ; "tool_argument_the_schema_lacks")]
     #[test_case("await github.list_issues({ owner: \"o\", state: \"merged\" });", ASSIGNABILITY ; "tool_argument_outside_its_enum")]

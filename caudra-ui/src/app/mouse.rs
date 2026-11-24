@@ -11,7 +11,6 @@ use crate::components::scrollbar;
 use crate::components::settings_modal::SettingsAction;
 use crate::components::status_bar::{StatusBarHit, StatusBarHitTarget};
 use crate::components::usage_modal::UsageMouse;
-use crate::components::workflow_card::CardHit;
 use crate::components::{Action, Overlay};
 use crate::inline_image::ImageRef;
 use crate::selection::{
@@ -432,29 +431,10 @@ impl App {
             ) {
                 return actions;
             }
-        } else if self.workflow_inspector.is_open() {
-            if let Some(actions) = self.route_overlay_mouse(
-                event,
-                |app, event| app.workflow_inspector.handle_mouse(event),
-                |app, action| app.handle_workflow_inspector_action(action),
-            ) {
-                return actions;
-            }
-        } else if self.workflow_catalog_picker.is_open() {
-            if let Some(actions) = self.route_overlay_mouse(
-                event,
-                |app, event| app.workflow_catalog_picker.handle_mouse(event),
-                |app, action| app.handle_workflow_catalog_action(action),
-            ) {
-                return actions;
-            }
         } else if self.automation_inspector.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
-                |app, event| {
-                    app.automation_inspector
-                        .handle_mouse(event, app.workflow.runs())
-                },
+                |app, event| app.automation_inspector.handle_mouse(event),
                 |app, action| {
                     app.handle_automation_action(action);
                     Vec::new()
@@ -951,26 +931,13 @@ impl App {
                         if zone == SelectionZone::Messages {
                             let area = self.msg_area();
                             // Chips answer before the card they ride on, so a
-                            // click on a task or workflow card's chips opens
+                            // click on a task card's chips opens
                             // its decisions rather than the task.
                             if self.chats[self.active_chat].toggle_decisions_at(
                                 event.column,
                                 event.row,
                                 area,
                             ) {
-                                return Vec::new();
-                            }
-                            if self.active_chat == 0
-                                && let Some(hit) = self.chats[0].workflow_hit_at(event.row, area)
-                            {
-                                match hit {
-                                    CardHit::Run(run_id) => {
-                                        self.open_workflow_inspector(Some(&run_id));
-                                    }
-                                    CardHit::ScratchFile(path) => {
-                                        self.open_workbench_file(&path, None);
-                                    }
-                                }
                                 return Vec::new();
                             }
                             if self.active_chat == 0
@@ -1452,10 +1419,6 @@ impl App {
                 self.clear_control_hovers();
                 self.toggle_usage_modal()
             }
-            StatusBarHitTarget::Workflows => {
-                self.clear_control_hovers();
-                self.execute_workflow("")
-            }
             StatusBarHitTarget::Automations => {
                 self.clear_control_hovers();
                 self.open_automation_inspector(None);
@@ -1683,8 +1646,6 @@ impl App {
         dismiss!(self.permissions_picker);
         dismiss!(self.stash_picker);
         dismiss!(self.memory_inspector);
-        dismiss!(self.workflow_inspector);
-        dismiss!(self.workflow_catalog_picker);
         dismiss!(self.automation_inspector);
         dismiss!(self.task_picker, {
             let action = self.task_picker.cancel();

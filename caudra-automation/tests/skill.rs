@@ -20,7 +20,7 @@ const HEADING: &str = "# Writing Caudra automations";
 const EXAMPLES_DIR: &str = "tests/examples";
 const EXAMPLE_EXTENSION: &str = "ts";
 /// The tested examples the guide embeds, in the order it shows them.
-const EMBEDDED_EXAMPLES: [&str; 14] = [
+const EMBEDDED_EXAMPLES: [&str; 12] = [
     "follow-up",
     "keep-going",
     "goal-chain",
@@ -28,13 +28,11 @@ const EMBEDDED_EXAMPLES: [&str; 14] = [
     "spend-guard",
     "retry-overload",
     "goal-webhook",
-    "nightly-review",
     "ci-watch",
     "status-desk",
     "status-beacon",
     "task-tracker",
     "work-nudge",
-    "research-desk",
 ];
 /// 2026-10-05 08:30 UTC, a Monday.
 const NOW_MS: i64 = 1_791_189_000_000;

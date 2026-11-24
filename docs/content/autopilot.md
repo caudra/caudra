@@ -77,7 +77,7 @@ The delegate decides a permission prompt without tool results. It sees your word
 
 Content screening tightens the session when it flags a result, or when enforced screening withholds a result it could not screen in full. See [content screening](/docs/permissions/#decision-engine-advice), which needs the decision engine. Without the decision engine, nothing tightens the session this way.
 
-Prompts from subagents, workflow agents, and background tasks reach the delegate too, because they share the session's permissions. A permissions reload while the delegate decides cancels the decision, and the prompt is asked again under the new rules.
+Prompts from subagents and background tasks reach the delegate too, because they share the session's permissions. A permissions reload while the delegate decides cancels the decision, and the prompt is asked again under the new rules.
 
 With no one to answer, as in `-p`, the delegate still decides, and a prompt it leaves to you is denied with "Autopilot left this for a human, and none is present."
 

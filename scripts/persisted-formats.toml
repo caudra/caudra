@@ -280,18 +280,6 @@ const = "AUTOMATION_ABI_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "workflow-language"
-path = "caudra-workflow/src/snapshot.rs"
-const = "WORKFLOW_LANGUAGE_VERSION"
-kind = "record"
-
-[[tracked]]
-name = "workflow-abi"
-path = "caudra-workflow/src/snapshot.rs"
-const = "WORKFLOW_ABI_VERSION"
-kind = "record"
-
-[[tracked]]
 name = "session-lease-owner"
 path = "caudra-storage/src/sessions/lease.rs"
 const = "LEASE_OWNER_VERSION"

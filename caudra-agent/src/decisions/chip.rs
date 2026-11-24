@@ -153,7 +153,7 @@ impl DecisionFeature {
             Self::QuestionToolNudge => deciding("checking question", "no nudge"),
             Self::MemoryNudge => deciding("checking for a correction", "no correction"),
             Self::CompactionRetention => deciding("picking results to keep", "kept as is"),
-            Self::Workflow | Self::Code | Self::PermissionAdvice => DECIDING,
+            Self::Code | Self::PermissionAdvice => DECIDING,
         }
     }
 

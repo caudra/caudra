@@ -20,7 +20,7 @@ Output exactly the Markdown structure inside <template>, with the section order 
 - [work in progress, partial edits, current investigation, or "(none)"]
 
 ### Delegated work
-- [task ID or resumable workflow ID, assigned objective and scope/constraints, expected result or dependency, parent's next step after delivery, and last observed status; or "(none)"]
+- [task ID, assigned objective and scope/constraints, expected result or dependency, parent's next step after delivery, and last observed status; or "(none)"]
 
 ### Blocked
 - [blockers, failing commands with their exact error, unresolved questions, or "(none)"]

@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
 import { itemsOf } from "@/chat/reducer"
-import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
+import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT } from "@/acp/controls"
 import { DENSITY_GROUP } from "#web/chat/density"
 import { fromText, PromptAttribution } from "#web/composer/prompt-actions"
 import { ENGAGE_AUTOPILOT, GOAL_CONDITION_LABEL } from "@/controls/model"
@@ -21,7 +21,6 @@ import {
   until,
 } from "#web/test/owner-agent"
 
-const WORKFLOW_RUN = "run-1"
 const TASK_ID = "native-task"
 const RUN_ID = 17
 const MODEL = "anthropic/claude-sonnet"
@@ -29,13 +28,6 @@ const QUESTION = "what does the retry loop back off to?"
 const ANSWER = "Thirty seconds, doubling from one."
 const PROMPT_ID = "m4"
 const FORM = "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us"
-const INTERNAL_ERROR = -32603
-const UNKNOWN_RUN = `unknown workflow run "${WORKFLOW_RUN}"`
-const WORKFLOW_ERRORS_KEEP_THEIR_TYPED_DETAIL = {
-  code: INTERNAL_ERROR,
-  message: UNKNOWN_RUN,
-  data: { error: { kind: "unknown_run", detail: { run_id: WORKFLOW_RUN } } },
-}
 const REFUSED_GOALS_KEEP_THE_OWNERS_REASON = { status: "refused", reason: "held", detail: null }
 const AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER = {
   asked: { asideId: String(RUN_ID), runId: RUN_ID },
@@ -48,7 +40,7 @@ const FORK_DRAFT = "try the release again"
 const FORK_WARNING = "The child shares the working tree with its parent."
 const FORK_ADOPTED_OFFER = { draft: [{ type: "text", text: FORK_DRAFT }], warning: FORK_WARNING, loadRequired: true }
 const TUI_ONLY_SECTIONS = ["Goal", "Model and effort", "Undo the last revert"]
-const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, GOAL_CONDITION_LABEL, ENGAGE_AUTOPILOT, "Workflows", "Automations"]
+const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, GOAL_CONDITION_LABEL, ENGAGE_AUTOPILOT, "Automations"]
 
 function adopted() {
   return opened(listing(ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF))
@@ -77,16 +69,6 @@ test("an adopted session offers each control it lists, and retry only while a re
   await until(() => store.getState().sessionControls[SESSION]?.runtime.retry !== null)
 
   expect(panel()).toContain("Attempt 2 failed: overloaded. Trying again in 4s.")
-})
-
-test("a workflow control the owner refuses fails with the owner's words", async () => {
-  const [store, agent] = await adopted()
-  agent.refusals[WORKFLOW_CONTROL] = WORKFLOW_ERRORS_KEEP_THEIR_TYPED_DETAIL
-
-  const cancelled = store.getState().workflowControl(SESSION, { action: "cancel", runId: WORKFLOW_RUN })
-
-  await expect(cancelled).rejects.toThrow(UNKNOWN_RUN)
-  expect(agent.requests(WORKFLOW_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "cancel", runId: WORKFLOW_RUN } }])
 })
 
 test("a goal the owner refuses says why", async () => {

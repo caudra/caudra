@@ -2,14 +2,13 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use crate::{AnswerBroker, SharedHistory, background::BackgroundTasks, workflow::WorkflowHandle};
+use crate::{AnswerBroker, SharedHistory, background::BackgroundTasks};
 
 #[derive(Clone)]
 pub struct SessionReadResources {
     pub history: SharedHistory,
     pub answers: Arc<AnswerBroker>,
     pub background: Option<BackgroundTasks>,
-    pub workflow: Option<WorkflowHandle>,
 }
 
 /// Readers follow the current incarnation without sharing its mirror with a

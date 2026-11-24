@@ -28,8 +28,7 @@ use super::{
         CardPolicy, Disclosure, InnerTarget, RenderLimits, RowTarget, ScrollSpan, ScrollWindow,
         SubagentModel, SubagentModels,
     },
-    command_text, memory_card, peer_card, review, task_card, workflow_card,
-    workflow_card::CardHit,
+    command_text, memory_card, peer_card, review, task_card,
 };
 use crate::animation::{live_elapsed, spinner_str};
 use crate::chat::batch_child_id;
@@ -54,13 +53,12 @@ use crate::selection::Selection;
 use crate::splash::{ColorTransition, Splash};
 use crate::theme;
 use caudra_agent::PeerOutput;
-use caudra_agent::types::{PatchedFile, TodoItem, WorkflowRunCard};
+use caudra_agent::types::{PatchedFile, TodoItem};
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_grab::grab_leaf;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::{AutomationEventOrigin, TokenScale};
 use caudra_storage::id::ItemId;
-use caudra_workflow::RunSnapshot;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2759,60 +2757,6 @@ impl MessagesPanel {
         input.get("prompt")?.as_str().map(str::to_owned)
     }
 
-    pub fn workflow_card_update(&mut self, run: &RunSnapshot) -> bool {
-        let card = WorkflowRunCard::from(run);
-        let slash_id = workflow_card::card_id(&run.run_id);
-        let Some(msg) = self.messages.iter_mut().rfind(|msg| match &msg.role {
-            DisplayRole::Tool(tool) => {
-                tool.id == slash_id
-                    || matches!(
-                        msg.tool_output.as_deref(),
-                        Some(ToolOutput::WorkflowRun(existing)) if existing.run_id == run.run_id
-                    )
-            }
-            _ => false,
-        }) else {
-            return false;
-        };
-        let DisplayRole::Tool(tool) = &mut msg.role else {
-            return false;
-        };
-        tool.status = workflow_card::status(run.status);
-        let tool_id = tool.id.clone();
-        msg.annotation = Some(workflow_card::annotation(&card));
-        msg.tool_output = Some(Arc::new(ToolOutput::WorkflowRun(Box::new(card))));
-        self.rebuild_tool_segment(&tool_id);
-        true
-    }
-
-    /// What a click at `row` on a workflow card names: its scratch file when
-    /// the row is the line that lists one, else the run itself.
-    pub(crate) fn workflow_hit_at(&self, row: u16, area: Rect) -> Option<CardHit> {
-        if area.height == 0 {
-            return None;
-        }
-        let width = self.viewport_width;
-        let doc_row = self.doc_row(row, area);
-        let (_, segment, start) = self.cache.segment_at_row(doc_row, width)?;
-        let rel = u16::try_from(doc_row - start).ok()?;
-        if rel < segment.chrome(width).margin_top {
-            return None;
-        }
-        let tool_id = segment.tool_id.as_deref()?;
-        let card = self
-            .messages
-            .iter()
-            .rfind(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == tool_id))
-            .and_then(|msg| match msg.tool_output.as_deref() {
-                Some(ToolOutput::WorkflowRun(card)) => Some(card),
-                _ => None,
-            })?;
-        match (&card.scratch_path, segment.row_target_at(rel, width)) {
-            (Some(path), Some(_)) => Some(CardHit::ScratchFile(PathBuf::from(path))),
-            _ => Some(CardHit::Run(card.run_id.clone())),
-        }
-    }
-
     /// The note a click at `row` on a memory card names, when the row is one of
     /// a note held on this host. A row answering for nothing leaves the click
     /// to the card's own control.
@@ -3376,7 +3320,6 @@ impl MessagesPanel {
                 if let DisplayRole::Tool(t) = &m.role
                     && t.status == ToolStatus::InProgress
                     && !excluded.contains(&t.id)
-                    && !Self::is_live_workflow(m)
                 {
                     Some((t.id.clone(), Arc::clone(&t.name)))
                 } else {
@@ -3410,9 +3353,6 @@ impl MessagesPanel {
             .messages
             .iter_mut()
             .filter_map(|msg| {
-                if Self::is_live_workflow(msg) {
-                    return None;
-                }
                 if let DisplayRole::Tool(t) = &mut msg.role
                     && t.status == ToolStatus::InProgress
                 {
@@ -3483,7 +3423,6 @@ impl MessagesPanel {
             .messages
             .iter_mut()
             .enumerate()
-            .filter(|(_, msg)| !Self::is_live_workflow(msg))
             .filter_map(|(index, msg)| {
                 card_decisions::settle_all(&mut msg.decisions).then_some(index)
             })
@@ -3510,13 +3449,6 @@ impl MessagesPanel {
 
     fn is_running(msg: &DisplayMessage) -> bool {
         matches!(&msg.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress)
-    }
-
-    /// A workflow card is a live view of a run that outlives the turn that
-    /// started it, not a call waiting to report. The sweeps that end a turn
-    /// leave it to the runtime, which keeps repainting it from snapshots.
-    fn is_live_workflow(msg: &DisplayMessage) -> bool {
-        matches!(msg.tool_output.as_deref(), Some(ToolOutput::WorkflowRun(_)))
     }
 
     #[cfg(test)]
@@ -4200,22 +4132,6 @@ impl MessagesPanel {
                 .is_some_and(|message| Self::has_foldable_body(message) && !self.body_open(message))
                 .then_some(HoverTarget::CachedThinking(msg_index));
         };
-
-        // A workflow card answers to the click's own function rather than to
-        // the expand and collapse rules below, which it does not obey: a press
-        // anywhere on it opens the inspector.
-        if let Some(hit) = self.workflow_hit_at(row, area) {
-            let feedback = match hit {
-                CardHit::ScratchFile(_) => segment
-                    .source_line_at(rel, width)
-                    .map_or(HoverFeedback::Chrome, HoverFeedback::Row),
-                CardHit::Run(_) => HoverFeedback::Chrome,
-            };
-            return Some(HoverTarget::Tool {
-                id: tool_id.to_owned(),
-                feedback,
-            });
-        }
 
         // A compact snapshot tool has not reached Lua yet, so the first click
         // is served locally and the row has to advertise itself.

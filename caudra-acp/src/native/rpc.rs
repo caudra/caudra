@@ -43,7 +43,6 @@ use caudra_storage::id::{ItemId, MessageId, SessionId};
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
-use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use strum::VariantNames;
@@ -563,10 +562,6 @@ pub enum WireOperation {
     /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
     /// under the gate a task's kill takes.
     ResumeInterrupted,
-    /// What the workflow runtime's public request carries, as an SDK sends it.
-    Workflow {
-        request: WorkflowRequest,
-    },
     /// What the automation runtime's public request carries, as an SDK sends it.
     Automation {
         request: AutomationRequest,
@@ -582,12 +577,11 @@ pub enum WireOperation {
     Vacate {
         worktree: Option<PathBuf>,
     },
-    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
-    /// for a workspace transition the tab runs, answered once they are. Without `hold` it lets
-    /// them go, as the link ending does and as a move the link asks of the session does.
+    /// Holds the session's background tasks still for a workspace transition the tab runs,
+    /// answered once they are. Without `hold` it lets them go, as the link ending does and as a
+    /// move the link asks of the session does.
     HoldTransition {
         hold: bool,
-        workflow: bool,
     },
 }
 
@@ -849,10 +843,6 @@ pub enum WireOutcome {
     },
     Task {
         card: Box<TaskCard>,
-    },
-    /// The workflow runtime's answer, its refusal included, as its public contract says.
-    Workflow {
-        result: Result<WorkflowResponse, WorkflowError>,
     },
     /// The automation runtime's answer, its refusal included, as its public contract says.
     Automation {
@@ -1498,7 +1488,6 @@ impl From<ControlError> for WireControlError {
             | ControlError::Guide(_)
             | ControlError::Rewind(_)
             | ControlError::QueueRefused(_)
-            | ControlError::Workflow(_)
             | ControlError::Automation(_)) => Self::Failed {
                 message: error.to_string(),
             },

@@ -1,7 +1,7 @@
 //! Subagent sessions: a child agent with its own history, tools, and cancel
 //! scope, whose events are relayed to the parent stamped with its identity.
 //!
-//! The native `task` tool and the workflow engine (both through
+//! The native `task` tool and the learner (both through
 //! [`crate::agent::task_runner`]) and `caudra.agent.session` open sessions
 //! through here. The task path resolves its prompt and tools from a profile;
 //! both paths use the Subagent model purpose unless explicitly overridden.
@@ -513,7 +513,6 @@ impl ProgressRelay {
             event: AgentEvent::SubagentProgress { progress },
             subagent: stamp.current(),
             run_id: parent_tx.run_id(),
-            workflow: envelope.workflow.clone(),
             task: envelope.task.clone(),
         });
     }
@@ -1089,9 +1088,6 @@ struct Resolved {
 #[derive(Debug)]
 pub enum TaskIdentity {
     Derive,
-    /// A new task under an id the caller chose, such as a workflow engine
-    /// that must find the same task again after a restart.
-    Fresh(String),
     Exact(String),
     Reserved(SubagentHistoryLease),
     /// Continues an earlier task's history.
@@ -1112,7 +1108,7 @@ impl TaskIdentity {
     pub(crate) fn requested(&self) -> Option<&str> {
         match self {
             Self::Derive => None,
-            Self::Fresh(id) | Self::Exact(id) | Self::Continue(id) => Some(id),
+            Self::Exact(id) | Self::Continue(id) => Some(id),
             Self::Reserved(lease) => Some(lease.task_id()),
         }
     }
@@ -1123,7 +1119,7 @@ impl TaskIdentity {
 #[derive(Debug, Clone, Default)]
 pub struct TaskModel {
     /// Which model job runs this one task, when the caller knows what kind of
-    /// work it is, as a workflow script does. A profile that pins
+    /// work it is, as the learner does. A profile that pins
     /// `subagent_model` still wins, because the user configured that and the
     /// caller only asked for a job. Not persisted with the task, so a
     /// continuation resolves the model the ordinary way.
@@ -1192,7 +1188,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
                 .continue_task_with_defaults(&ids.task_id, candidate, default_spec)
                 .map_err(|error| error.to_string())?,
         ),
-        TaskIdentity::Exact(_) | TaskIdentity::Fresh(_) => {
+        TaskIdentity::Exact(_) => {
             let lease = ctx
                 .subagent_history
                 .reserve_with_spec(ids.task_id.clone(), candidate.or_defaults(default_spec))
@@ -1358,7 +1354,6 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         &DescriptionContext {
             filter: &base_filter,
             audience,
-            workflows_available: false,
         },
         &profile_tool_policy,
         ctx.has_session_plan(),
@@ -1391,7 +1386,6 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         &DescriptionContext {
             filter: &base_filter,
             audience,
-            workflows_available: false,
         },
         model.supports_tool_examples(),
         &profile_tool_policy,
@@ -1570,6 +1564,7 @@ pub fn generated_session_id() -> String {
     format!("session-{}", SessionId::generate())
 }
 
+#[cfg(test)]
 pub(crate) fn reserve_task_identity(
     history: &SubagentHistoryStore,
     label: &str,
@@ -2192,7 +2187,7 @@ mod tests {
     use crate::agent::LoadedInstructions;
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::{FakeChanges, holder};
-    use crate::agent::task_runner::{HostExtras, ModelResolver, WorkflowHostContext};
+    use crate::agent::task_runner::{HostExtras, ModelResolver, TaskHostContext};
     use crate::code::output::{CodeCall, CodeCallStatus, CodeProgressEvent};
     use crate::context::{
         ContextInventory, ContextKey, ContextReadiness, ContextSnapshot, ContextStore,
@@ -2725,8 +2720,6 @@ mod tests {
         });
     }
 
-    const CHILD_WORKFLOW_RUN: &str = "wf-child";
-    const PARENT_WORKFLOW_RUN: &str = "wf-parent";
     const PARENT_ID: &str = "task-1";
     const TOOL_ID: &str = "toolu_01";
     const NEXT_TOOL_ID: &str = "toolu_02";
@@ -3267,10 +3260,10 @@ mod tests {
         });
     }
 
-    /// A workflow host is built from session parameters, which carry no plan,
-    /// so what it launches inherits none even when its parent has one.
+    /// A task host built from session parameters, which carry no plan,
+    /// launches agents that inherit none even when its parent has one.
     #[test]
-    fn a_workflow_agent_inherits_no_session_plan() {
+    fn a_session_params_host_launches_agents_without_a_session_plan() {
         smol::block_on(async {
             let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             ctx.plan = Some(PlanTarget::Local(BOUND_PLAN.into()));
@@ -3280,7 +3273,7 @@ mod tests {
                 let model = Arc::clone(&ctx.model);
                 move || (Arc::clone(&provider), Arc::clone(&model))
             });
-            let host = WorkflowHostContext::from_agent_params(
+            let host = TaskHostContext::from_agent_params(
                 &session.params,
                 HostExtras {
                     mcp: None,
@@ -3433,7 +3426,6 @@ mod tests {
             event,
             subagent: None,
             run_id: RUN_ID,
-            workflow: None,
             task: None,
         }
     }
@@ -3692,49 +3684,6 @@ mod tests {
             (Some(model), Some(level)),
             "{STALE_STAMP}"
         );
-    }
-
-    fn provenance(run_id: &str) -> crate::types::WorkflowProvenance {
-        crate::types::WorkflowProvenance {
-            run_id: run_id.into(),
-            epoch: 1,
-            call_key: 1,
-            phase: None,
-        }
-    }
-
-    /// A workflow agent's events must reach the parent attributed to the
-    /// workflow run: a child envelope that names one keeps it, and one that
-    /// does not takes the parent sender's, on relayed and synthesized
-    /// progress envelopes alike.
-    #[test_case(Some(CHILD_WORKFLOW_RUN), CHILD_WORKFLOW_RUN; "the_childs_own_run_wins")]
-    #[test_case(None, PARENT_WORKFLOW_RUN; "the_parent_sender_fills_the_gap")]
-    fn relay_keeps_workflow_provenance(child: Option<&str>, expected: &str) {
-        let (sub_tx, sub_rx) = flume::unbounded();
-        let (parent_raw_tx, parent_rx) = flume::unbounded();
-        let (usage_tx, _usage_rx) = flume::unbounded();
-
-        let mut child_envelope = envelope(text_delta());
-        child_envelope.workflow = child.map(provenance);
-        sub_tx.send(child_envelope).unwrap();
-        drop(sub_tx);
-
-        smol::block_on(relay_session_events(
-            sub_rx,
-            EventSender::new(parent_raw_tx, RUN_ID).with_workflow(provenance(PARENT_WORKFLOW_RUN)),
-            parent_info(),
-            usage_tx,
-            None,
-        ));
-
-        let forwarded: Vec<Envelope> = parent_rx.drain().collect();
-        assert_eq!(forwarded.len(), 2, "one relayed delta and its progress");
-        assert!(forwarded.iter().all(|envelope| {
-            envelope
-                .workflow
-                .as_ref()
-                .is_some_and(|workflow| workflow.run_id == expected)
-        }));
     }
 
     fn relayed_progress(rx: &flume::Receiver<Envelope>) -> Vec<(String, u32, Option<String>)> {

@@ -166,7 +166,6 @@ pub fn configure_definitions(definitions: &mut ToolDefinitions, ctx: &ToolContex
                 &DescriptionContext {
                     filter: &filter,
                     audience: ctx.audience,
-                    workflows_available: ctx.workflow.is_some(),
                 },
                 &ctx.profile_tool_policy,
                 session_plan,
@@ -212,7 +211,6 @@ pub fn tool_available(registry: &ToolRegistry, ctx: &ToolContext, name: &str) ->
             &DescriptionContext {
                 filter: &filter,
                 audience: ctx.audience,
-                workflows_available: ctx.workflow.is_some(),
             },
             &ctx.profile_tool_policy,
             ctx.has_session_plan(),
@@ -309,7 +307,6 @@ mod tests {
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: false,
             },
             false,
             &profile(policy),
@@ -368,7 +365,6 @@ mod tests {
         );
     }
 
-    #[test_case("workflow", false; "feature_off")]
     #[test_case("automation", false; "automations_off")]
     #[test_case("shell", true; "shell_without_scope")]
     fn profile_cannot_enable_absent_runtime(name: &'static str, available: bool) {
@@ -519,7 +515,6 @@ mod tests {
                 &DescriptionContext {
                     filter: &ctx.tool_filter,
                     audience: ToolAudience::RESEARCH_SUB,
-                    workflows_available: false,
                 },
                 false,
                 &ctx.profile_tool_policy,

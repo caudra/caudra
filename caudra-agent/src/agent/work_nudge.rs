@@ -21,13 +21,12 @@ use crate::tools::native::batch;
 use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
     BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME,
-    QUESTION_TOOL_NAME, TASK_TOOL_NAME, WORKFLOW_TOOL_NAME,
+    QUESTION_TOOL_NAME, TASK_TOOL_NAME,
 };
 
 const ACTION_FIELD: &str = "action";
 const MODE_FIELD: &str = "mode";
 const PLAN_WRITE_ACTION: &str = "write";
-const WORKFLOW_START_ACTION: &str = "start";
 const PLAN_TASK_MODE: &str = "plan";
 
 /// The reminder to follow a compaction with, once `threshold` of them have
@@ -103,9 +102,6 @@ fn starts_work(
             *mode == AgentMode::Build
         }
         TASK_TOOL_NAME => *mode == AgentMode::Build && field(MODE_FIELD) != Some(PLAN_TASK_MODE),
-        WORKFLOW_TOOL_NAME => {
-            *mode == AgentMode::Build && field(ACTION_FIELD) == Some(WORKFLOW_START_ACTION)
-        }
         PLAN_TOOL_NAME => mode.is_planning() && field(ACTION_FIELD) == Some(PLAN_WRITE_ACTION),
         QUESTION_TOOL_NAME => mode.is_planning(),
         _ => false,
@@ -226,8 +222,6 @@ mod tests {
     #[test_case(vec![Request, Call(BATCH_TOOL_NAME, batch_of(&[FILE_READ_TOOL_NAME])), Compacted, Compacted], AgentMode::Build => 2 ; "a_batch_of_reads_is_not_work")]
     #[test_case(vec![Request, Call(TASK_TOOL_NAME, json!({ "prompt": REQUEST })), Compacted, Compacted], AgentMode::Build => 0 ; "a_task_that_inherits_build_is_work")]
     #[test_case(vec![Request, Call(TASK_TOOL_NAME, json!({ "prompt": REQUEST, "mode": "plan" })), Compacted, Compacted], AgentMode::Build => 2 ; "a_planning_task_is_not_work")]
-    #[test_case(vec![Request, Call(WORKFLOW_TOOL_NAME, json!({ "action": "start", "name": REQUEST })), Compacted, Compacted], AgentMode::Build => 0 ; "starting_a_workflow_is_work")]
-    #[test_case(vec![Request, Call(WORKFLOW_TOOL_NAME, json!({ "action": "status" })), Compacted, Compacted], AgentMode::Build => 2 ; "checking_a_workflow_is_not_work")]
     #[test_case(vec![Request, Call(PLAN_TOOL_NAME, json!({ "action": "write", "content": REQUEST })), Compacted, Compacted], plan() => 0 ; "writing_the_plan_is_work")]
     #[test_case(vec![Request, Call(PLAN_TOOL_NAME, json!({ "action": "read" })), Compacted, Compacted], plan() => 2 ; "reading_the_plan_is_not_work")]
     #[test_case(vec![Request, Call(QUESTION_TOOL_NAME, json!({})), Compacted, Compacted], plan() => 0 ; "asking_while_planning_is_work")]

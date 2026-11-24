@@ -1,11 +1,11 @@
 import { ACTIVE_TASKS } from "@/acp/tasks"
 import { formatElapsed } from "@/chat/clock"
-import { AGENTS, NO_COMMISSIONS, NO_TASKS, phaseLine, taskIds, taskOutput, workflowUsage } from "@/chat/tools/bodies"
+import { NO_COMMISSIONS, NO_TASKS, taskIds, taskOutput } from "@/chat/tools/bodies"
 import { Markdown } from "#web/chat/markdown"
 import { ChildControls } from "#web/chat/subagent-card"
 import { TodoRow } from "#web/chat/todos/row"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { Details, Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { TaskLink } from "#web/orchestration/task-link"
 import { CommissionCard } from "#web/watch/commission-card"
 
@@ -43,35 +43,6 @@ export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
         </section>
       )}
     </Entries>
-  )
-}
-
-export function WorkflowBody({ value }: BodyProps<OutputOf<"WorkflowRun">>) {
-  return (
-    <>
-      <TaskLink taskId={`workflow:${value.run_id}`} />
-      <div className="flex justify-between gap-2">
-        <h4 className="font-medium">{value.display_name}</h4>
-        <span className={value.status === "failed" ? "text-destructive" : "text-muted-foreground"}>{value.status}</span>
-      </div>
-      <p>{workflowUsage(value)}</p>
-      <ol className="flex flex-wrap gap-2">
-        {value.phases.map((phase) => (
-          <li key={phase} className={phase === value.phase ? "font-medium" : "text-muted-foreground"}>
-            {phaseLine(value, phase)}
-          </li>
-        ))}
-      </ol>
-      {value.pause_message && <p>{value.pause_message}</p>}
-      {value.error && <p className="text-destructive">{value.error}</p>}
-      <Entries entries={value.logs}>{(log, index) => <p key={index}>{log.message}</p>}</Entries>
-      {value.result_preview && <Markdown text={value.result_preview} />}
-      {value.roster.length > 0 && (
-        <Details title={AGENTS}>
-          <JsonTree value={value.roster} />
-        </Details>
-      )}
-    </>
   )
 }
 

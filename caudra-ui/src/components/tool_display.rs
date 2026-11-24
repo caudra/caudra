@@ -63,7 +63,7 @@ use caudra_agent::{
     tools::{
         AUTOMATION_TOOL_NAME, CODE_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
         IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME,
-        TOOL_OUTPUT_TOOL_NAME, WORKFLOW_TOOL_NAME, humanize_duration, timeout_annotation,
+        TOOL_OUTPUT_TOOL_NAME, humanize_duration, timeout_annotation,
     },
 };
 use caudra_workcell::{CURRENT_WORKDIR, effective_timeout, requested_workdir};
@@ -333,8 +333,8 @@ const ANNOTATION_CLOSE: &str = ")";
 /// Ends a workdir the header names, so the name reads as a directory.
 const DIRECTORY_SUFFIX: char = '/';
 /// One tree level, all four columns wide so a connector and the gap below it
-/// occupy the same span. Shared with `code_view` and the workflow inspector,
-/// which draw the same tree: a second copy is how two surfaces drift apart.
+/// occupy the same span. Shared with `code_view`,
+/// which draws the same tree: a second copy is how two surfaces drift apart.
 pub(super) const TREE_BRANCH: &str = "├── ";
 pub(super) const TREE_LAST: &str = "└── ";
 pub(super) const TREE_TRUNK: &str = "│   ";
@@ -380,7 +380,6 @@ const LITERAL_KEYS: &[(&str, &[&str])] = &[
     (MEMORY_TOOL_NAME, &["query", "path"]),
     ("view_image", &["path"]),
     (IMAGE_GENERATE_TOOL_NAME, &["out"]),
-    (WORKFLOW_TOOL_NAME, &["name", "run_id"]),
     (AUTOMATION_TOOL_NAME, &["name", "fire_id"]),
     (TASK_CONTROL_TOOL_NAME, &["task_id"]),
 ];
@@ -4541,7 +4540,7 @@ mod tests {
 
     const JOB_ID: &str = "shell-66";
 
-    /// A job, workflow, or automation call is reached by its `action` the way
+    /// A job or automation call is reached by its `action` the way
     /// a note is by its command, so its header conjugates that verb.
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Present, "checking shell-66" ; "a_job_being_checked")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Past, "checked shell-66" ; "a_checked_job")]
@@ -4550,9 +4549,6 @@ mod tests {
     #[test_case(TASK_CONTROL_TOOL_NAME, "cancel t-1", Tense::Past, "cancelled t-1" ; "a_cancelled_job")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "background t-1", Tense::Present, "backgrounding t-1" ; "a_job_being_promoted")]
     #[test_case("mcp_Task_control", "status shell-66", Tense::Past, "checked shell-66" ; "a_qualified_job_check")]
-    #[test_case(WORKFLOW_TOOL_NAME, "start review", Tense::Past, "started review" ; "a_started_workflow")]
-    #[test_case(WORKFLOW_TOOL_NAME, "history", Tense::Present, "reading history" ; "a_workflow_history")]
-    #[test_case(WORKFLOW_TOOL_NAME, "stop run-1", Tense::Past, "stopped run-1" ; "a_stopped_run")]
     #[test_case(AUTOMATION_TOOL_NAME, "history greeter", Tense::Past, "read history greeter" ; "an_automation_history")]
     #[test_case(AUTOMATION_TOOL_NAME, "validate greeter", Tense::Present, "validating greeter" ; "an_automation_being_validated")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "rewind t-1", Tense::Past, "rewind t-1" ; "an_unknown_action_stays_verbatim")]
@@ -4566,7 +4562,6 @@ mod tests {
     }
 
     #[test_case(TASK_CONTROL_TOOL_NAME, '◷', "Jobs" ; "jobs")]
-    #[test_case(WORKFLOW_TOOL_NAME, '⑂', "Workflow" ; "workflow")]
     #[test_case(AUTOMATION_TOOL_NAME, '↻', "Automation" ; "automation")]
     fn a_subcommand_tool_has_its_own_title(tool: &str, sigil: char, label: &str) {
         assert_eq!(compact_sigil_label(tool, Tense::Past), (sigil, label));
@@ -8705,7 +8700,6 @@ mod tests {
     #[test_case("skill", SKILL_NAME, serde_json::json!({ "name": SKILL_NAME }), &[(true, SKILL_NAME)] ; "a_skill_marks_its_name")]
     #[test_case(MEMORY_TOOL_NAME, "wrote notes/arch.md", serde_json::json!({ "command": "write", "path": "notes/arch.md" }), &[(false, "wrote "), (true, "notes/arch.md")] ; "a_memory_write_marks_its_note")]
     #[test_case(MEMORY_TOOL_NAME, "searched cache bump", serde_json::json!({ "command": "search", "query": "cache bump" }), &[(false, "searched "), (true, "cache bump")] ; "a_memory_search_marks_its_query")]
-    #[test_case(WORKFLOW_TOOL_NAME, "checked run-1", serde_json::json!({ "action": "status", "run_id": "run-1" }), &[(false, "checked "), (true, "run-1")] ; "a_workflow_marks_its_run")]
     #[test_case(AUTOMATION_TOOL_NAME, "read history greeter", serde_json::json!({ "action": "history", "name": "greeter" }), &[(false, "read history "), (true, "greeter")] ; "an_automation_marks_its_name")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "checked t-1", serde_json::json!({ "action": "status", "task_id": "t-1" }), &[(false, "checked "), (true, "t-1")] ; "a_task_control_marks_its_task")]
     fn a_header_marks_what_the_call_names(

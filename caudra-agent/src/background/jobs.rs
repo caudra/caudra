@@ -1195,7 +1195,7 @@ mod tests {
                 RESERVATION_SESSION_MISMATCH, TaskIdentity, TaskOptions, open_task,
                 reserve_task_identity,
             },
-            task_runner::{ModelResolver, SubagentTaskRunner, TaskRunner, WorkflowHostContext},
+            task_runner::{ModelResolver, TaskHostContext},
         },
         background::{
             ADMISSION_CANCELLED, DELIVERY_CUE, MAX_BATCH_BYTES, MAX_HISTORY_PAGE, MAX_INVOCATIONS,
@@ -1866,7 +1866,7 @@ mod tests {
     }
 
     #[test_case(false; "main")]
-    #[test_case(true; "workflow_child")]
+    #[test_case(true; "child")]
     fn shell_and_task_share_active_and_durable_identity_namespace(child: bool) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
@@ -1985,8 +1985,8 @@ mod tests {
     }
 
     #[test_case(false; "foreground")]
-    #[test_case(true; "workflow")]
-    fn task_without_output_store_skips_durable_shell_identity(workflow: bool) {
+    #[test_case(true; "task_runner")]
+    fn task_without_output_store_skips_durable_shell_identity(runner: bool) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             let scope = fixture.tasks.main_scope();
@@ -2010,41 +2010,41 @@ mod tests {
             ctx.jobs = Some(scope);
             ctx.session_id = Some(fixture.session.id.into());
             ctx.tool_output_store = None;
-            if workflow {
+            if runner {
                 let model: ModelResolver = Arc::new({
                     let provider = Arc::clone(&ctx.provider);
                     let model = Arc::clone(&ctx.model);
                     move || (Arc::clone(&provider), Arc::clone(&model))
                 });
-                let host = WorkflowHostContext::from_tool_context(
+                let host = TaskHostContext::from_tool_context(
                     &ctx,
                     model,
                     Arc::new(|| AgentMode::Build),
                     Arc::new(CancelMap::new()),
                 );
                 assert!(host.tool_output_store.is_none());
-                let runner = SubagentTaskRunner::new(Arc::new(host));
-                let lease = runner.reserve_task(None, CARGO_LABEL).unwrap();
-                assert_eq!(lease.task_id(), CARGO_SECOND_ID);
-            } else {
-                let mut task = open_task(
-                    &ctx,
-                    TaskOptions {
-                        name: CARGO_LABEL.into(),
-                        task_id: TaskIdentity::Derive,
-                        profile: None,
-                        mode: None,
-                        model: Default::default(),
-                        routing_prompt: None,
-                        local_definitions: Vec::new(),
-                        local_tools: LocalTools::default(),
-                    },
-                )
-                .await
-                .unwrap();
-                assert_eq!(task.id(), CARGO_SECOND_ID);
-                task.close();
+                ctx = host
+                    .tool_context(CancelToken::none(), ctx.event_tx.clone(), CARGO_LABEL)
+                    .await
+                    .unwrap();
             }
+            let mut task = open_task(
+                &ctx,
+                TaskOptions {
+                    name: CARGO_LABEL.into(),
+                    task_id: TaskIdentity::Derive,
+                    profile: None,
+                    mode: None,
+                    model: Default::default(),
+                    routing_prompt: None,
+                    local_definitions: Vec::new(),
+                    local_tools: LocalTools::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(task.id(), CARGO_SECOND_ID);
+            task.close();
             assert!(ctx.tool_output_store.is_none());
             fixture.tasks.shutdown().await.unwrap();
         });
@@ -2219,8 +2219,8 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (main_text, _, _) = render(Some(&main.reminder_snapshot()), None);
-            let (child_text, _, _) = render(Some(&child.reminder_snapshot()), None);
+            let (main_text, _, _) = render(Some(&main.reminder_snapshot()));
+            let (child_text, _, _) = render(Some(&child.reminder_snapshot()));
             let main_id = format!("\"{}\"", main_card.task_id);
             let child_id = format!("\"{}\"", child_card.task_id);
             assert!(main_text.contains(&main_id));
@@ -2501,7 +2501,6 @@ mod tests {
                 event: AgentEvent::TaskAdmitted(card.clone()),
                 subagent: child.then_some(child_info.clone()),
                 run_id: BACKGROUND_EVENT_RUN_ID,
-                workflow: None,
                 task: Some(Arc::new(TaskProvenance {
                     session_id: fixture.session.id,
                     task_id: card.task_id.clone(),
@@ -2994,8 +2993,7 @@ mod tests {
             ask(&fixture, CALL, opened).await.unwrap();
             open.recv_async().await.unwrap();
 
-            let (reminder, ..) =
-                render(Some(&fixture.tasks.main_scope().reminder_snapshot()), None);
+            let (reminder, ..) = render(Some(&fixture.tasks.main_scope().reminder_snapshot()));
 
             assert!(reminder.contains(QUESTION_KIND), "{reminder}");
             assert!(reminder.contains(AWAITING_ANSWER), "{reminder}");

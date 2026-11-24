@@ -15,7 +15,6 @@ import { activityOf, type ActivityState } from "./activity"
 import type { Task, TaskList } from "./model"
 
 const SESSION = "parent"
-const ROSTER_LABEL = "Review the change"
 const CHAT_LABEL = "Fixing the test"
 const STATUS_NAME = "fixer"
 const ASKER = "child-asking"
@@ -30,8 +29,8 @@ const list = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../.
 const agentTask = list.tasks[0]
 const TASK = agentTask.task_id
 
-function listing(tasks: Task[], roster: TaskList["workflows"][number]["roster"] = []): TaskList {
-  return { tasks, workflows: list.workflows.map((run) => ({ ...run, roster })) }
+function listing(tasks: Task[]): TaskList {
+  return { tasks }
 }
 
 function row(id: string, label: string, more: Partial<Subagent> = {}): Subagent {
@@ -59,8 +58,7 @@ function question(requestId: number, subagentId: string | null): Ask {
   return { kind: "question", requestId, nativeId: `question-${requestId}`, message: "Which test?", questions: [], source: null, subagentId }
 }
 
-const runtime = listing([agentTask], [{ task_id: TASK, label: ROSTER_LABEL, state: "running" }])
-const roster = listing([], [{ task_id: TASK, label: ROSTER_LABEL, state: "running" }])
+const runtime = listing([agentTask])
 const chat = [row(TASK, CHAT_LABEL)]
 const none: Subagent[] = []
 const told = status({ subagents: [{ id: TASK, name: STATUS_NAME, started_at_ms: 0 }] })
@@ -68,7 +66,6 @@ const told = status({ subagents: [{ id: TASK, name: STATUS_NAME, started_at_ms: 
 describe("the subagents a session runs", () => {
   test.each([
     { name: "the task runtime names it first", listed: runtime, subagents: chat, label: agentTask.label },
-    { name: "a workflow roster names it before the chat", listed: roster, subagents: chat, label: ROSTER_LABEL },
     { name: "the chat names it before the event stream", listed: null, subagents: chat, label: CHAT_LABEL },
     { name: "the event stream names one nothing else holds", listed: null, subagents: none, label: STATUS_NAME },
   ])("$name", ({ listed, subagents, label }) => {

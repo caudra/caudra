@@ -17,8 +17,7 @@ use crate::untrusted::Untrusted;
 const HEADER: &str = concat!(
     r#"export const meta = { name: "replayed", description: "Runs a journaled firing again", "#,
     r#"triggers: [{ kind: "schedule", every: "10m" }], network: ["https://api.example.com"], "#,
-    r#"messaging: { send: ["@peer-*"], publish: ["swarm.status", "broadcast"] }, "#,
-    r#"workflows: ["review-changes"] };"#,
+    r#"messaging: { send: ["@peer-*"], publish: ["swarm.status", "broadcast"] } };"#,
     "\n",
 );
 const SEED: u64 = 11;
@@ -346,11 +345,10 @@ fn effects_are_recorded_with_placeholder_replies() {
         const sent = await send("@peer-1", "hi");
         const published = await publish("swarm.status", "online");
         const broadcasted = await broadcast("online");
-        const run = await start_workflow("review-changes", {});
         await notify("replayed");
         await pause_automations("enough");
         await log("done");
-        state.ids = [goal.condition, sent.message_id, published.message_id, broadcasted.audience, run.run_id];
+        state.ids = [goal.condition, sent.message_id, published.message_id, broadcasted.audience];
         done("enough");"#,
         &[],
     );
@@ -366,7 +364,6 @@ fn effects_are_recorded_with_placeholder_replies() {
             ActionKind::Send,
             ActionKind::Publish,
             ActionKind::Broadcast,
-            ActionKind::StartWorkflow,
             ActionKind::Notify,
             ActionKind::Pause,
             ActionKind::Log,
@@ -376,7 +373,7 @@ fn effects_are_recorded_with_placeholder_replies() {
     );
     assert_eq!(
         committed(report),
-        json!({ "ids": [GOAL, DRY_MESSAGE_ID, DRY_MESSAGE_ID, Audience::Broadcast, DRY_RUN_ID] })
+        json!({ "ids": [GOAL, DRY_MESSAGE_ID, DRY_MESSAGE_ID, Audience::Broadcast] })
     );
 }
 

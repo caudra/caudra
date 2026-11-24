@@ -31,7 +31,6 @@ strum = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
-caudra-workflow = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
 grep-regex = { workspace = true }

@@ -31,7 +31,6 @@ import {
   TextSearchIcon,
   UsersIcon,
   WaypointsIcon,
-  WorkflowIcon,
   WrenchIcon,
 } from "lucide-react"
 
@@ -68,6 +67,5 @@ export const toolIcons = {
   TextSearchIcon,
   UsersIcon,
   WaypointsIcon,
-  WorkflowIcon,
   WrenchIcon,
 }

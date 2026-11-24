@@ -12,11 +12,10 @@ use super::tasks::parse_task_command;
 use super::{is_goal_clear, search_tab};
 use crate::components::command::grammar::{ArgKind, Subcommand};
 use crate::components::command::words::{
-    ADAPTIVE_ARG, CLEAR_ARG, LOG_ARG, MODEL_ARG, OFF_ARG, PROJECT_ARG, RUNS_ARG,
+    ADAPTIVE_ARG, CLEAR_ARG, LOG_ARG, MODEL_ARG, OFF_ARG, PROJECT_ARG,
 };
 use crate::components::command::{BUILTIN_COMMANDS, SEARCH_COMMAND};
 use crate::components::search_modal::SearchTab;
-use crate::components::workflow_inspector::RunControl;
 use crate::components::worktree_picker::WorktreeView;
 
 const AN_ID: &str = "x1";
@@ -114,17 +113,6 @@ fn every_tasks_subcommand_parses() {
 fn every_sandbox_subcommand_parses() {
     for (_, line) in lines("/sandbox") {
         assert!(parse_sandbox_command(&line).is_some(), "{line}");
-    }
-}
-
-#[test]
-fn every_workflow_control_parses() {
-    for (_, line) in lines("/workflow") {
-        let verb = line.split_whitespace().next().unwrap_or_default();
-        assert!(
-            RunControl::parse(verb).is_some() || line == RUNS_ARG,
-            "{line}"
-        );
     }
 }
 

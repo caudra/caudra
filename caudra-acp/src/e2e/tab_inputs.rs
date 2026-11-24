@@ -51,7 +51,7 @@ use crate::test_support::{SELECTED_SPEC, TestAccounts};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
-const MANIFEST_VERSION: &str = "project-assets.v1";
+const MANIFEST_VERSION: &str = "project-assets.v2";
 const MANIFEST_REVISION: &str = "manifest-1";
 const ASSET_REVISION: &str = "revision-1";
 pub(super) const SANDBOX_CWD: &str = ".";
@@ -138,8 +138,7 @@ impl Sandbox {
         )
         .unwrap();
         let session = WorkspaceSession::new(handle, binding, cursor).unwrap();
-        let project_context =
-            smol::block_on(load_remote_project_context(&session, FeatureFlags::all())).unwrap();
+        let project_context = smol::block_on(load_remote_project_context(&session)).unwrap();
         TabWorkspace {
             binding: StoredWorkspaceBinding::new_with_cursor(
                 session.binding().clone(),

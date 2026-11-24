@@ -19,6 +19,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use super::settings::LiveSettings;
+use super::transition::check_workspace_transition;
 use crate::agent::cache_warming::CacheWarmer;
 use crate::agent::{
     self, ActiveContext, ContextRefresh, InstructionBaseline, Instructions, LiveSwitch, PrefixKey,
@@ -50,7 +51,6 @@ use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
     ToolRegistry,
 };
-use crate::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
 use crate::{
     Agent, AgentInput, AgentMode, AgentParams, AgentRunParams, AnswerBroker, DoneReason,
     EventSender, GoalHandle, History, InterruptSource, McpCommand, McpHandle, McpSession,
@@ -204,7 +204,6 @@ pub struct TurnSession {
     pub append_system: Option<String>,
     pub local_tools: LocalTools,
     pub main_prefix: Option<MainPrefix>,
-    pub workflows_available: bool,
     pub prefix_hook: Option<PrefixHook>,
 }
 
@@ -254,7 +253,6 @@ pub struct ToolSurface<'a> {
     pub config: &'a AgentConfig,
     pub excluded: &'a [&'static str],
     pub profile: &'a ProfileToolPolicy,
-    pub workflows_available: bool,
     pub background_available: bool,
 }
 
@@ -277,7 +275,6 @@ impl ToolSurface<'_> {
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
-                workflows_available: self.workflows_available,
             },
             model.supports_tool_examples(),
             self.profile,
@@ -303,7 +300,6 @@ pub struct RemoteRefresh<'a> {
     pub cwd: Option<&'a str>,
     pub permissions: &'a PermissionManager,
     pub background: Option<&'a BackgroundTasks>,
-    pub workflow: Option<&'a WorkflowHandle>,
     pub subagents: &'a CancelMap<String>,
     pub features: FeatureFlags,
 }
@@ -317,7 +313,7 @@ impl RemoteRefresh<'_> {
     }
 
     async fn reload(self) -> Result<(Arc<RemoteProjectContext>, String), AgentError> {
-        let context = load_remote_project_context(self.workspace, self.features)
+        let context = load_remote_project_context(self.workspace)
             .await
             .map_err(|error| config_error(format!("{REMOTE_CONTEXT_UNAVAILABLE}: {error}")))?;
         let cwd = match self.cwd {
@@ -336,25 +332,8 @@ impl RemoteRefresh<'_> {
         let _background = prepare_background_transition(self.background, None)
             .await
             .map_err(config_error)?;
-        let transition = prepare_workspace_transition(
-            self.workflow,
-            self.subagents.active_count(),
-            WorkspaceRebind {
-                workspace: self.workspace.clone(),
-                context: Arc::clone(&context),
-                cwd: cwd.clone(),
-            },
-            None,
-        )
-        .await
-        .map_err(config_error)?;
+        check_workspace_transition(self.subagents.active_count(), &cwd).map_err(config_error)?;
         self.replace_permissions(&context)?;
-        if let Some(transition) = transition {
-            transition
-                .commit()
-                .await
-                .map_err(|error| config_error(error.to_string()))?;
-        }
         Ok((context, cwd))
     }
 
@@ -399,7 +378,6 @@ pub struct TurnAssembler {
     append_system: Option<String>,
     local_tools: LocalTools,
     main_prefix: Option<MainPrefix>,
-    workflows_available: bool,
     prefix_hook: Option<PrefixHook>,
     /// The chat model of the run in flight, which a refresh binds tasks to.
     chat_model: Model,
@@ -434,7 +412,6 @@ impl TurnAssembler {
             append_system: session.append_system,
             local_tools: session.local_tools,
             main_prefix: session.main_prefix,
-            workflows_available: session.workflows_available,
             prefix_hook: session.prefix_hook,
             chat_model,
         }
@@ -534,16 +511,6 @@ impl TurnAssembler {
         &self.effective_model_slot
     }
 
-    pub fn workflows_available(&self) -> bool {
-        self.workflows_available
-    }
-
-    /// The workflow runtime the session's turns reach from now on.
-    pub fn set_workflow(&mut self, workflow: Option<WorkflowHandle>) {
-        self.workflows_available = workflow.is_some();
-        self.base.workflow = workflow;
-    }
-
     pub fn excluded_tools(&self) -> &[&'static str] {
         &self.excluded_tools
     }
@@ -554,7 +521,6 @@ impl TurnAssembler {
             config: &self.base.config,
             excluded: &self.excluded_tools,
             profile,
-            workflows_available: self.workflows_available,
             background_available: self.base.background.is_some(),
         }
     }
@@ -1174,15 +1140,13 @@ impl TurnAssembler {
             cwd: (self.cwd == SessionCwd::Pinned).then_some(cwd.as_str()),
             permissions: &self.base.permissions,
             background: self.base.background.as_ref(),
-            workflow: self.base.workflow.as_ref(),
             subagents: &self.base.subagent_cancels,
             features: self.base.config.features,
         }
         .load()
         .await;
         if loaded.is_err() {
-            let _ =
-                stop_session_work(self.base.background.as_ref(), self.base.workflow.as_ref()).await;
+            let _ = stop_session_work(self.base.background.as_ref()).await;
         }
         loaded
     }

@@ -3777,7 +3777,6 @@ mod tests {
                 task: None,
                 subagent: None,
                 run_id: 0,
-                workflow: None,
             })
             .unwrap();
 
@@ -3814,7 +3813,6 @@ mod tests {
                 task: None,
                 subagent: None,
                 run_id: 0,
-                workflow: None,
             })
             .unwrap();
         test.server.settle_start(StartOutcome {
@@ -4035,7 +4033,6 @@ mod tests {
             task: None,
             subagent: None,
             run_id: 0,
-            workflow: None,
         }
     }
 

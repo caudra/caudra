@@ -1,4 +1,4 @@
-//! Reads a workflow source file once, safely: the path is opened without
+//! Reads a script source file once, safely: the path is opened without
 //! following a final symlink, the opened descriptor must be a regular file,
 //! and the content must fit the caller's bound. Everything downstream (the
 //! digest, the compile, the run) works from the returned buffer, so what was
@@ -107,7 +107,7 @@ mod tests {
         "the bytes must come from the descriptor that was opened, not from the path";
 
     fn source_file(temp: &TempDir) -> PathBuf {
-        let path = temp.path().join("workflow.ts");
+        let path = temp.path().join("automation.ts");
         fs::write(&path, SOURCE).unwrap();
         path
     }

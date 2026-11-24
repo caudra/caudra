@@ -2,6 +2,7 @@ mod active;
 mod admission;
 mod chip;
 mod content;
+pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
 pub(crate) mod memory_nudge;
@@ -11,11 +12,11 @@ mod permission;
 pub(crate) mod question_tool_nudge;
 pub(crate) mod questions;
 mod rerank;
+mod scripted;
 mod shell_effect;
 mod source_code_context;
 mod spend;
 mod state;
-mod workflow;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,7 +96,6 @@ pub const RERANK_BUDGET_CANDIDATES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DecisionFeature {
-    Workflow,
     Code,
     PermissionAdvice,
     AutoScreening,
@@ -117,8 +117,8 @@ pub enum DecisionFeature {
 }
 
 impl DecisionFeature {
-    /// Configured features in `[decisions.features]` order, then the script callers.
-    pub const ALL: [Self; 19] = [
+    /// Configured features in `[decisions.features]` order, then the `code` tool.
+    pub const ALL: [Self; 18] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -136,7 +136,6 @@ impl DecisionFeature {
         Self::CompactionRetention,
         Self::OutputPointers,
         Self::SourceCodeContext,
-        Self::Workflow,
         Self::Code,
     ];
 
@@ -144,7 +143,6 @@ impl DecisionFeature {
     /// for some features.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Workflow => "workflow",
             Self::Code => "code",
             Self::PermissionAdvice => "permission",
             Self::AutoScreening => "auto",
@@ -166,12 +164,12 @@ impl DecisionFeature {
         }
     }
 
-    /// The `[decisions.features]` key. Workflow and the `code` tool have none:
+    /// The `[decisions.features]` key. The `code` tool has none:
     /// a script's `decide()` call is the request, so it runs whenever an
     /// engine is set.
     pub fn config_key(&self) -> Option<&'static str> {
         match self {
-            Self::Workflow | Self::Code => None,
+            Self::Code => None,
             Self::PermissionAdvice => Some("permission_advice"),
             Self::AutoScreening => Some("auto_screening"),
             Self::ShellEffect => Some("shell_effect"),
@@ -192,8 +190,8 @@ impl DecisionFeature {
         }
     }
 
-    /// The name a reader configures the feature by. The script callers have
-    /// no key, so they go by the name they are logged under.
+    /// The name a reader configures the feature by. The `code` tool has no
+    /// key, so it goes by the name it is logged under.
     pub fn label(&self) -> &'static str {
         self.config_key().unwrap_or(self.name())
     }
@@ -213,7 +211,7 @@ impl DecisionFeature {
 
     pub fn mode<'a>(&self, features: &'a DecisionFeatures) -> &'a FeatureMode {
         match self {
-            Self::Workflow | Self::Code => &FeatureMode::Enforce,
+            Self::Code => &FeatureMode::Enforce,
             Self::PermissionAdvice => &features.permission_advice,
             Self::AutoScreening => &features.auto_screening,
             Self::ShellEffect => &features.shell_effect,
@@ -235,11 +233,11 @@ impl DecisionFeature {
     }
 
     /// The deadline ceiling for one request. Memory recall keeps the general
-    /// deadline because it delays the start of a turn; a workflow may ask for
-    /// either budget.
+    /// deadline because it delays the start of a turn; a `code` snippet may ask
+    /// for either budget.
     pub fn timeout_ms(&self, config: &DecisionsConfig) -> u64 {
         match self {
-            Self::Workflow | Self::Code => config.timeout_ms.max(config.rerank_timeout_ms),
+            Self::Code => config.timeout_ms.max(config.rerank_timeout_ms),
             Self::MemorySearch
             | Self::HistorySearch
             | Self::MemoryDuplicates
@@ -279,8 +277,7 @@ impl DecisionFeature {
             | Self::SourceCodeContext => Some(thresholds.relevance_floor),
             Self::MemoryRecall => Some(thresholds.recall_confidence),
             Self::MemoryDuplicates | Self::OutputPointers => Some(thresholds.routing_confidence),
-            Self::Workflow
-            | Self::Code
+            Self::Code
             | Self::PermissionAdvice
             | Self::AutoScreening
             | Self::ShellEffect
@@ -1574,7 +1571,7 @@ mod tests {
                 let set = set.as_ref().unwrap();
                 let (_, outcome) = future::zip(
                     serve_openai(listener),
-                    service.evaluate(DecisionFeature::Workflow, &state, set, &context),
+                    service.evaluate(DecisionFeature::Code, &state, set, &context),
                 )
                 .await;
                 let outcome = outcome.unwrap();
@@ -1619,7 +1616,7 @@ mod tests {
                     .await
                     .unwrap();
                 let cached = service
-                    .evaluate(DecisionFeature::Workflow, &state, set, &context)
+                    .evaluate(DecisionFeature::Code, &state, set, &context)
                     .await
                     .unwrap()
                     .result
@@ -2085,7 +2082,7 @@ mod tests {
             };
             assert_eq!(feature.timeout_ms(&config), TEST_TIMEOUT_MS);
             assert_eq!(
-                DecisionFeature::Workflow.timeout_ms(&config),
+                DecisionFeature::Code.timeout_ms(&config),
                 TEST_NORMAL_TIMEOUT_MS
             );
             let service = Decisions::with_engine(

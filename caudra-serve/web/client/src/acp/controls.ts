@@ -8,7 +8,6 @@ import { z } from "zod"
 
 import { promptSchema } from "@/acp/composer"
 
-export const WORKFLOW_FEATURE = "workflow"
 export const AUTOMATION_FEATURE = "automation"
 export const GOAL_FEATURE = "goal"
 export const AUTOPILOT_FEATURE = "autopilot"
@@ -32,7 +31,6 @@ export const BTW_CLARIFY_FEATURE = "btw/clarify"
 /** Listed only to a client that announced `caudra/taskQueue`, so never an initialize feature. */
 export const TASK_QUEUE_FEATURE = "task/queue"
 
-export const WORKFLOW_CONTROL = "_caudra/workflow/control"
 export const AUTOMATION_CONTROL = "_caudra/automation/control"
 export const GOAL_CONTROL = "_caudra/goal/control"
 export const AUTOPILOT_CONTROL = "_caudra/autopilot/control"
@@ -171,7 +169,7 @@ export const PLAN_CHOICE_TEXTS = {
   body: [
     "Current Build work continues until you choose.",
     "Queue waits for work and result processing.",
-    "Stop cancels session tasks, shells, and workflows and suppresses late automatic results. It does not undo edits.",
+    "Stop cancels session tasks and shells and suppresses late automatic results. It does not undo edits.",
   ],
   keepEditing: "Keep editing",
   queue: "Queue in Plan",
@@ -566,35 +564,6 @@ export function restoreText(status: RestoreStatus): string {
   return RESTORE_TEXT[status]
 }
 
-const workflowRunSchema = z.looseObject({
-  run_id: z.string(),
-  display_name: z.string(),
-  status: z.string(),
-  revision: count,
-  outbox_pending: z.boolean().default(false),
-  pause_message: z.string().optional(),
-  error: z.string().optional(),
-})
-const workflowEntrySchema = z.looseObject({ name: z.string(), description: z.string(), trusted: z.boolean() })
-export type WorkflowRun = z.infer<typeof workflowRunSchema>
-export type WorkflowEntry = z.infer<typeof workflowEntrySchema>
-
-/** The runs a workflow answer lists or names: `runs`, `run`, or `started`. */
-export function workflowRuns(result: ControlResult): WorkflowRun[] {
-  if (result.kind === "runs") return z.array(workflowRunSchema).catch([]).parse(result.detail)
-  if (result.kind === "run" || result.kind === "started") {
-    const parsed = workflowRunSchema.safeParse(result.detail)
-    return parsed.success ? [parsed.data] : []
-  }
-  return []
-}
-
-export function workflowCatalog(result: ControlResult): WorkflowEntry[] {
-  if (result.kind !== "catalog") return []
-  const parsed = z.looseObject({ entries: z.array(workflowEntrySchema) }).safeParse(result.detail)
-  return parsed.success ? parsed.data.entries : []
-}
-
 const automationSchema = z.looseObject({
   name: z.string(),
   description: z.string(),
@@ -648,25 +617,17 @@ export function unseenFailures(watch: AutomationWatch): number {
   return watch.failed.length - watch.seen
 }
 
-/** A workflow run's state that needs acknowledging: it settled and its
- * launcher has not been told. */
-export function awaitsAck(run: WorkflowRun): boolean {
-  return run.outbox_pending && ["completed", "cancelled", "failed"].includes(run.status)
-}
-
 /** What the session's runtime reported last, from `_caudra/event`. */
 export interface RuntimeState {
-  workflows: Record<string, WorkflowRun>
   goal: string | null
   autopilot: boolean | null
   retry: { attempt: number; delayMs: number; message: string } | null
   settings: { model: string; thinking: string | null } | null
 }
 
-export const NO_RUNTIME: RuntimeState = { workflows: {}, goal: null, autopilot: null, retry: null, settings: null }
+export const NO_RUNTIME: RuntimeState = { goal: null, autopilot: null, retry: null, settings: null }
 
 const runtimeEventSchema = z.discriminatedUnion("type", [
-  workflowRunSchema.extend({ type: z.literal("workflow"), kind: z.literal("snapshot") }),
   z.looseObject({ type: z.literal("autopilot"), event: z.string() }),
   z.looseObject({ type: z.literal("retry"), attempt: count, message: z.string(), delay_ms: count }),
   z.looseObject({ type: z.literal("settings_changed"), model: z.string(), thinking: z.string().optional() }),
@@ -693,8 +654,6 @@ export function applyRuntimeEvent(state: RuntimeState, event: unknown): RuntimeS
   if (!parsed.success) return state
   const value = parsed.data
   switch (value.type) {
-    case "workflow":
-      return { ...state, workflows: { ...state.workflows, [value.run_id]: value } }
     case "autopilot":
       return { ...state, autopilot: !AUTOPILOT_OFF.has(value.event) }
     case "retry":

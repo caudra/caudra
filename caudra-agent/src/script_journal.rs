@@ -35,9 +35,8 @@ pub struct StoredJournal {
 }
 
 impl StoredJournal {
-    /// Records a new run of `session_id`, for `owner` (a workflow run or an
-    /// automation) and the tool call `tool_use_id` when there are, and returns
-    /// its empty journal.
+    /// Records a new run of `session_id`, for `owner` (an automation) and the
+    /// tool call `tool_use_id` when there are, and returns its empty journal.
     pub fn begin(
         database: SessionDatabase,
         run_id: String,
@@ -154,7 +153,6 @@ pub fn start_record(row: &ScriptRunRow) -> Result<StartRecord, ScriptJournalErro
 fn stored_surface(surface: Surface) -> ScriptSurface {
     match surface {
         Surface::Code => ScriptSurface::Code,
-        Surface::Workflow => ScriptSurface::Workflow,
         Surface::Automation => ScriptSurface::Automation,
     }
 }

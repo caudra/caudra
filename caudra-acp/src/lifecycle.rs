@@ -1781,10 +1781,9 @@ fn interactive_params(
             limits: tab
                 .and_then(|tab| tab.autopilot.clone())
                 .unwrap_or_else(|| runtime.autopilot.clone()),
-            mode: Arc::clone(&mode),
+            mode,
             fast,
         }),
-        workflow_mode: Some(mode),
         peer_host: tab
             .and_then(|tab| tab.peer_host.clone())
             .or_else(|| runtime.peer_host.clone()),

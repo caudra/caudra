@@ -1,12 +1,11 @@
 //! The native channel's frames and control RPC as native v1 records them: `wire-v1.json` holds
 //! one sample of every variant of every type the channel carries beside the session's frames,
-//! the workflow and automation contracts it carries unchanged among them, and each must read
+//! the automation contracts it carries unchanged among them, and each must read
 //! back as it is written. Until a release ships the native channel, a change updates them in
 //! place. From then on it moves `NATIVE_PROTOCOL_VERSION`.
 
 use caudra_agent::native::frozen::{assert_every_variant, assert_frozen_version, read_back};
 use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
-use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -112,9 +111,6 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(every_variant::<WireTaskOperation>, "WireTaskOperation" ; "wire_task_operation")]
 #[test_case(every_variant::<WirePermissionAnswer>, "WirePermissionAnswer" ; "wire_permission_answer")]
 #[test_case(every_variant::<WireRowGrant>, "WireRowGrant" ; "wire_row_grant")]
-#[test_case(every_contract_variant::<WorkflowRequest>, "WorkflowRequest" ; "workflow_request")]
-#[test_case(every_contract_variant::<WorkflowResponse>, "WorkflowResponse" ; "workflow_response")]
-#[test_case(every_contract_variant::<WorkflowError>, "WorkflowError" ; "workflow_error")]
 #[test_case(every_contract_variant::<AutomationRequest>, "AutomationRequest" ; "automation_request")]
 #[test_case(every_contract_variant::<AutomationResponse>, "AutomationResponse" ; "automation_response")]
 #[test_case(every_contract_variant::<AutomationError>, "AutomationError" ; "automation_error")]

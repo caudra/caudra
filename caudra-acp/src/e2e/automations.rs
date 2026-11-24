@@ -1,4 +1,4 @@
-//! Workflows, automations and autopilot in sessions the server spawned itself.
+//! Automations and autopilot in sessions the server spawned itself.
 
 use std::fs;
 use std::sync::Arc;
@@ -8,12 +8,10 @@ use caudra_config::{Feature, FeatureFlags};
 use caudra_storage::paths::config_dir;
 use serde_json::{Value, json};
 
-use super::{
-    Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params, update_kind, updates,
-};
+use super::{Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params};
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
-use crate::controls::{AUTOMATION_CONTROL, AUTOPILOT_CONTROL, WORKFLOW_CONTROL};
+use crate::controls::{AUTOMATION_CONTROL, AUTOPILOT_CONTROL};
 use crate::methods::META_FEATURES;
 use crate::outbound::CANCEL_REQUEST_METHOD;
 use crate::server::CONNECTION_BUDGET_BYTES;
@@ -23,12 +21,9 @@ use crate::test_support::{CANCELLED, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
 
 const PROJECT: &str = "project";
-const WORKFLOWS_SUBDIR: &str = "workflows";
 const AUTOMATIONS_SUBDIR: &str = "automations";
 const SCRIPT_EXTENSION: &str = "ts";
 const DESCRIPTION: &str = "A test script";
-const WORKFLOW: &str = "echo";
-const REPORT: &str = "nothing to rename";
 const NOTIFIER: &str = "notifier";
 const NOTICE: &str = "Deploy finished";
 const PROMPT: &str = "rename foo to bar";
@@ -39,34 +34,27 @@ const AUTOPILOT_ALLOW: &str = r#"{"action":"allow","reason":"the user asked for 
 const ALLOW_ONCE: &str = "allow_once";
 const END_TURN: &str = "end_turn";
 const COMPLETED: &str = "completed";
-const WORKFLOW_FEATURE: &str = "workflow";
 const AUTOMATION_FEATURE: &str = "automation";
 const AUTOPILOT_FEATURE: &str = "autopilot";
-const WORKFLOW_EVENT: &str = "workflow";
-const SNAPSHOT: &str = "snapshot";
-const STARTED: &str = "started";
 const AUTOPILOT_EVENT: &str = "autopilot";
 const ENDED: &str = "ended";
 const STOPPED_BY_INTERRUPT: &str = "interrupt";
 const PAUSED_BY_USER: &str = "user";
-const UNREPORTED: &str = "a finished run's report must wake the idle session and reach the model";
 const NO_NOTICE: &str = "the automation's notice must reach the client";
 const STILL_ASKED: &str = "the client must still be asked while autopilot decides";
 
-/// `params` whose sessions have workflows and automations switched on.
+/// `params` whose sessions have automations switched on.
 fn automating(mut params: AcpParams) -> AcpParams {
     automate(&mut params);
     params
 }
 
-/// Switches workflows and automations on for the sessions `params` open.
+/// Switches automations on for the sessions `params` open.
 pub(super) fn automate(params: &mut AcpParams) {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let mut runtime = resolve(cwd, stored)?;
-        runtime.config.features = FeatureFlags::NONE
-            .with(Feature::Workflows)
-            .with(Feature::Automations);
+        runtime.config.features = FeatureFlags::NONE.with(Feature::Automations);
         Ok(runtime)
     });
 }
@@ -123,72 +111,8 @@ fn response(frames: &[Value], id: i64) -> &Value {
         .unwrap_or_else(|| panic!("no response to {id} in {frames:#?}"))
 }
 
-fn workflow_completed(frame: &Value) -> bool {
-    event(frame, WORKFLOW_EVENT).is_some_and(|event| {
-        event["kind"] == SNAPSHOT
-            && event["workflow_name"] == WORKFLOW
-            && event["status"] == COMPLETED
-    })
-}
-
-/// What the model answered streaming back, which only a turn sends.
-fn replied(frame: &Value) -> bool {
-    update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK)
-}
-
 fn autopilot_ended(frame: &Value) -> Option<&Value> {
     event(frame, AUTOPILOT_EVENT).filter(|event| event["event"] == ENDED)
-}
-
-/// A finished run's report wakes the idle session, which hands it to the
-/// model without waiting for a prompt.
-#[test]
-fn a_spawned_session_runs_a_workflow_and_its_report_wakes_the_idle_session() {
-    isolated(|| {
-        user_script(
-            WORKFLOWS_SUBDIR,
-            WORKFLOW,
-            &format!(
-                "export const meta = {{ name: \"{WORKFLOW}\", description: \"{DESCRIPTION}\" }};\nreturn {{ report: \"{REPORT}\" }};\n"
-            ),
-        );
-        let host = automating_host();
-        let mut client = structured(&host);
-        let (cwd, script) = client.project(PROJECT);
-        let (sid, opened) = client.open(&cwd);
-        for feature in [WORKFLOW_FEATURE, AUTOMATION_FEATURE, AUTOPILOT_FEATURE] {
-            assert!(advertises(&opened, feature), "{feature}: {opened:#}");
-        }
-
-        script.reply(Reply::Text(REPLY));
-        let start = control(
-            &mut client,
-            WORKFLOW_CONTROL,
-            &sid,
-            json!({"action": "start", "name": WORKFLOW}),
-        );
-        let frames = until_answered_and(&client, start, workflow_completed);
-        let started = &response(&frames, start)["result"];
-        let done = frames
-            .iter()
-            .find(|frame| workflow_completed(frame))
-            .map(|frame| &frame["params"]["event"])
-            .unwrap();
-        client.until(replied);
-        let reported = script.last_sent();
-        host.shutdown();
-
-        assert_eq!(started["kind"], STARTED, "{started:#}");
-        assert_eq!(done["run_id"], started["detail"]["run_id"]);
-        assert_eq!(done["result"]["report"], REPORT);
-        assert_eq!(done["outbox_pending"], true, "{done:#}");
-        assert!(
-            reported.iter().any(|message| message
-                .first_text_content()
-                .is_some_and(|text| text.contains(REPORT))),
-            "{UNREPORTED}"
-        );
-    });
 }
 
 #[test]
@@ -204,7 +128,10 @@ fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
         let host = automating_host();
         let mut client = structured(&host);
         let (cwd, script) = client.project(PROJECT);
-        let (sid, _) = client.open(&cwd);
+        let (sid, opened) = client.open(&cwd);
+        for feature in [AUTOMATION_FEATURE, AUTOPILOT_FEATURE] {
+            assert!(advertises(&opened, feature), "{feature}: {opened:#}");
+        }
         script.reply(Reply::Text(REPLY));
         let id = client.prompt(&sid, PROMPT);
         client.until_response(id);
@@ -252,9 +179,7 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
         let (cwd, script) = client.project(PROJECT);
         let (sid, opened) = client.open(&cwd);
         assert!(advertises(&opened, AUTOPILOT_FEATURE), "{opened:#}");
-        for feature in [WORKFLOW_FEATURE, AUTOMATION_FEATURE] {
-            assert!(!advertises(&opened, feature), "{feature}: {opened:#}");
-        }
+        assert!(!advertises(&opened, AUTOMATION_FEATURE), "{opened:#}");
         script.reply(Reply::Tool { id: TOOL_ID });
         script.reply(Reply::Text(REPLY));
         let id = client.prompt(&sid, PROMPT);

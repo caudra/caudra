@@ -10,10 +10,10 @@ use serde_json::{Map, Value};
 use crate::args::{ArgsError, SMOKE_STRING, resolve, smoke_args};
 use crate::engine::{EngineError, FiringEnd, FiringError, Program, called_host_functions};
 use crate::event::{
-    Admission, ArmedReason, Audience, CommissionFinishedDetail, CommissionOutcome, Delivery,
-    Event, EventDetail, GoalFinishedDetail, GoalVerdict, IdleDetail, InputKind, MessageDetail, PauseReason, SenderKind, SessionStatus,
-    SessionView, StartedBy, TurnOutcome, WorkFinishedDetail, WorkState, WorkView,
-    WorkflowFinishedDetail, WorkflowStatus,
+    Admission, ArmedReason, Audience, CommissionFinishedDetail, CommissionOutcome, Delivery, Event,
+    EventDetail, GoalFinishedDetail, GoalVerdict, IdleDetail, InputKind, MessageDetail,
+    PauseReason, SenderKind, SessionStatus, SessionView, StartedBy, TurnOutcome,
+    WorkFinishedDetail, WorkState, WorkView,
 };
 use crate::host::GitCompare;
 use crate::meta::{AutomationMeta, MessageFilter, NAME_WILDCARD, Trigger, TriggerKind};
@@ -32,7 +32,6 @@ const SMOKE_TOOL: &str = "shell";
 const SMOKE_GROUP: &str = "smoke-group";
 const SMOKE_WORK: &str = "smoke-work";
 const SMOKE_TOPIC: &str = "smoke.topic";
-const SMOKE_WORKFLOW: &str = "smoke-workflow";
 const SMOKE_COUNT: u32 = 1;
 const SMOKE_HEAD: &str = "1111111111111111111111111111111111111111";
 const SMOKE_BASE_HEAD: &str = "2222222222222222222222222222222222222222";
@@ -183,27 +182,6 @@ fn canned_event(meta: &AutomationMeta, trigger: &Trigger, now_ms: i64) -> Event 
                 pause_reason: (state == WorkState::Paused)
                     .then_some(PauseReason::CompletionRequired),
                 detail: Some(text()),
-            })
-        }
-        Trigger::WorkflowFinished {
-            workflows,
-            statuses,
-        } => {
-            let workflow = workflows
-                .first()
-                .or(meta.workflows.first())
-                .map_or(SMOKE_WORKFLOW, String::as_str);
-            EventDetail::WorkflowFinished(WorkflowFinishedDetail {
-                run_id: SMOKE_ID.to_owned(),
-                name: workflow.to_owned(),
-                workflow: workflow.to_owned(),
-                status: first(statuses, WorkflowStatus::Completed),
-                report: Some(text()),
-                result: None,
-                error: None,
-                scratch_dir: None,
-                agents: SMOKE_COUNT,
-                tokens: 0,
             })
         }
         Trigger::CommissionFinished { assignees, states } => {

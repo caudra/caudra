@@ -135,14 +135,6 @@ const peers = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("commission"), commission: peerCommissionSchema, receipt: json.nullable(), notes: z.array(peerNoteSchema).optional(), alias: z.string().optional() }),
   z.strictObject({ kind: z.literal("commissions"), commissions: z.array(peerCommissionSchema) }),
 ])
-export const workflowRunSchema = z.strictObject({
-  run_id: z.string(), display_name: z.string(), workflow_name: z.string(),
-  status: z.enum(["active", "paused", "budget_limited", "interrupted", "completed", "cancelled", "failed"]),
-  phase: z.string().optional(), phases: strings, phase_history: z.array(z.strictObject({ title: z.string(), started_at: count })),
-  agent_budget: count, usage: z.strictObject({ agents_admitted: count, tokens_used: count }), roster: z.array(json),
-  logs: z.array(z.strictObject({ at: count, message: z.string() })), result_preview: z.string().optional(), scratch_path: z.string().optional(),
-  pause_message: z.string().optional(), error: z.string().optional(), created_at: count, updated_at: count,
-})
 const imageSource = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("base64"), media_type: z.string(), data: z.string() }),
   z.strictObject({ type: z.literal("media"), media_type: z.string(), sha256: z.string(), bytes: count, width: count.optional(), height: count.optional() }),
@@ -170,7 +162,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),
   z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), media: storedMediaSchema.optional(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
   z.strictObject({ HtmlRender: htmlRenderSchema }),
-  z.strictObject({ WorkflowRun: workflowRunSchema }), z.strictObject({ Tasks: z.array(taskCardSchema) }),
+  z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])
 

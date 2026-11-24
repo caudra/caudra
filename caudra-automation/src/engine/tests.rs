@@ -10,7 +10,7 @@ use crate::event::{
     Admission, ArmedReason, Audience, Delivery, MessageDetail, SenderKind, SessionStatus,
     SessionView, WorkView,
 };
-use crate::host::{GoalSet, HostResult, HttpResponse, SendStatus, WorkflowStarted};
+use crate::host::{GoalSet, HostResult, HttpResponse, SendStatus};
 use crate::limits::LimitReason;
 use crate::state::MAX_STATE_BYTES;
 use crate::untrusted::{DELIMITER_REPLACEMENT, TEXT_TAG, TOKEN_CLOSE, TOKEN_OPEN};
@@ -21,7 +21,7 @@ const HEADER: &str = concat!(
     r#"args: { goal: { type: "string", default_value: "Ship the release" } }, "#,
     r#"network: ["https://api.example.com"], secrets: ["API_TOKEN", "HOOK_URL"], "#,
     r#"messaging: { reply: true, send: ["@peer-*"], publish: ["swarm.status"] }, "#,
-    r#"workflows: ["review-changes"], timezone: "Europe/Berlin" };"#,
+    r#"timezone: "Europe/Berlin" };"#,
     "\n",
 );
 const BARE_HEADER: &str = concat!(
@@ -48,7 +48,6 @@ const PEER: &str = "@peer-1";
 const LABEL: &str = "nightly-ci";
 const MESSAGE_ID: &str = "message-1";
 const TEXT: &str = "research: flaky tests";
-const RUN_ID: &str = "run-1";
 const API_URL: &str = "https://api.example.com/v1/runs";
 const TOKEN_ENV: &str = "API_TOKEN";
 const URL_ENV: &str = "HOOK_URL";
@@ -213,10 +212,6 @@ fn answer(request: &ActionRequest) -> ActionReply {
                 queued: Vec::new(),
             })
         }
-        ActionRequest::StartWorkflow(run) => ActionReply::WorkflowStarted(WorkflowStarted {
-            run_id: RUN_ID.to_owned(),
-            name: run.name.clone(),
-        }),
         ActionRequest::Message(_)
         | ActionRequest::Notify { .. }
         | ActionRequest::Pause { .. }
@@ -703,7 +698,6 @@ fn a_caught_stop_still_ends_the_firing(attempt: &str) {
 #[test_case(FailureKind::UnknownRecipient, r#"send("@peer-9", "hi")"#; "unknown_recipient")]
 #[test_case(FailureKind::Timeout, r#"http({ method: "GET", url: "https://api.example.com/v1" })"#; "timeout")]
 #[test_case(FailureKind::GoalActive, r#"set_goal("Ship it")"#; "goal_active")]
-#[test_case(FailureKind::Refused, r#"start_workflow("review-changes", {})"#; "workflow_refused")]
 fn failures_carry_their_kind_and_an_untrusted_message(kind: FailureKind, call: &str) {
     let body = format!(
         "try {{ await {call}; }} catch (error) {{ const failure = error as AutomationError; state.name = failure.name; state.kind = failure.kind; state.message = failure.message; }}"
@@ -830,7 +824,6 @@ fn a_promise_nothing_settles_fails_the_firing() {
 #[test_case(r#"http({ method: "POST", url: "https://api.example.com/v1", json: {}, body: "x" })"#; "two_payloads")]
 #[test_case(r#"http({ method: "GET", url: "https://api.example.com/v1", headers: { Title: "a\nb" } })"#; "a_header_with_a_line_break")]
 #[test_case(r#"http({ method: "GET", url: "https://api.example.com/v1", timeout: "31s" })"#; "a_timeout_past_the_limit")]
-#[test_case(r#"start_workflow("review-changes", {}, { agent_budget: -1 })"#; "a_negative_budget")]
 fn invalid_arguments_are_catchable_failures(call: &str) {
     let probe = probe();
     let body = format!(
@@ -922,7 +915,6 @@ fn other_sinks_accept_untrusted_text() {
 #[test_case(r#"send("@stranger", "hi")"#; "an_undeclared_recipient")]
 #[test_case(r#"publish("ci.failures", "hi")"#; "an_undeclared_topic")]
 #[test_case(r#"broadcast("hi")"#; "an_undeclared_broadcast")]
-#[test_case(r#"start_workflow("deep-research", {})"#; "an_undeclared_workflow")]
 fn undeclared_capabilities_stop_before_the_host_is_asked(call: &str) {
     let probe = probe();
     let body = format!("try {{ await {call}; }} catch {{ state.caught = true; }}");

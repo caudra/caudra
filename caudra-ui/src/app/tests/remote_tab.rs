@@ -11,10 +11,9 @@ use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::control::{AutopilotRequest, GoalAdmission, QueueOutcome, QueueRefusal};
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
-use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
+use caudra_config::AutopilotConfig;
 use caudra_providers::ThinkingConfig;
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::sessions::PermissionMode;
 use smol::{LocalExecutor, Timer, future};
 use test_case::test_case;
 
@@ -36,9 +35,6 @@ const EDIT_GUESSED: &str =
     "a remote tab must weigh its host's prompt against its host's profile, never its own";
 const REQUEST_ID: &str = "no-such-request";
 const PROFILE: &str = "review";
-const RUNS_DIVERGED: &str = "a remote tab must show the workflow runs the host's tab shows";
-const NEVER_STARTED: &str = "a remote tab's workflow start never reached the host's runtime";
-const REVIEWED_SCOPE: &str = "main";
 const PICK_DIVERGED: &str =
     "a pick made while the conversation runs must reach the host's run from a remote tab too";
 const PICK_UNSHOWN: &str = "a pick the run has yet to take must show as pending";
@@ -125,7 +121,6 @@ pub(super) fn within(mut reached: impl FnMut() -> bool) -> bool {
 /// with `config` on both ends.
 pub(super) struct Linked {
     host: Arc<caudra_acp::AcpHost>,
-    tab: Tab,
     pub(super) local: AgentHandles,
     pub(super) remote: AgentHandles,
     pub(super) remote_app: App,
@@ -185,7 +180,6 @@ impl Linked {
         remote.attach_app(&mut remote_app);
         Self {
             host,
-            tab,
             local,
             remote,
             remote_app,
@@ -286,65 +280,6 @@ fn a_remote_tab_shows_and_reads_what_the_hosts_tab_does() {
     assert!(!remote_app.system_prompt_modal.edited(), "{EDIT_GUESSED}");
 }
 
-#[test_case(true ; "with_a_workflow_runtime")]
-#[test_case(false ; "without_one")]
-fn a_remote_tab_follows_the_workflow_runs_the_hosts_tab_shows(workflows: bool) {
-    let mut app = test_app();
-    let config = AgentConfig {
-        features: if workflows {
-            FeatureFlags::NONE.with(Feature::Workflows)
-        } else {
-            FeatureFlags::NONE
-        },
-        generate_titles: false,
-        summarize_memory: false,
-        ..AgentConfig::default()
-    };
-    let mut linked = Linked::open(&mut app, &config);
-    linked
-        .tab
-        .permissions
-        .set_session_mode(Some(PermissionMode::Yolo));
-    let available = (
-        linked.remote_app.workflow.available(),
-        app.workflow.available(),
-    );
-    let mut started = !workflows;
-    if workflows {
-        linked.remote_app.execute_builtin_workflow(
-            crate::app::workflow::REVIEW_CHANGES_WORKFLOW,
-            REVIEWED_SCOPE,
-        );
-        started = within(|| {
-            let _ = linked.remote_app.poll_workflow_replies();
-            !linked.remote_app.workflow.runs().is_empty()
-        });
-    }
-    let host_runs = || {
-        linked
-            .local
-            .workflow_handle()
-            .map(|workflow| workflow.state().runs.clone())
-            .unwrap_or_default()
-    };
-    let converged = within(|| {
-        linked.remote.apply_to_app(&mut linked.remote_app);
-        linked.remote_app.workflow.runs() == host_runs()
-    });
-    let shown = (
-        linked.remote_app.workflow.runs().to_vec(),
-        linked.remote.active_workflow_runs(),
-    );
-    let hosts = (host_runs(), linked.local.active_workflow_runs());
-    linked.close();
-
-    assert!(started, "{NEVER_STARTED}");
-    assert_eq!(available, (workflows, workflows), "{RUNS_DIVERGED}");
-    assert!(converged, "{RUNS_DIVERGED}");
-    assert_eq!(shown, hosts, "{RUNS_DIVERGED}");
-    assert_eq!(hosts.1, usize::from(workflows), "{NEVER_STARTED}");
-}
-
 /// What the host's running conversation took of a pick the tab made while it ran, and whether
 /// the tab shows the pick as pending.
 fn pick_while_running(app: &mut App, host: &AgentHandles) -> (Option<ThinkingConfig>, bool) {
@@ -378,7 +313,6 @@ fn pick_across_runs(app: &mut App, host: &AgentHandles) -> (bool, bool) {
         },
         subagent: None,
         run_id: app.run_id + 1,
-        workflow: None,
         task: None,
     });
     let shown = app

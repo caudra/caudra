@@ -97,7 +97,7 @@
     { "type": "queue_withdraw" },
     {
       "type": "queue_submit",
-      "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [], "preamble": [{ "role": "user", "content": [{ "Text": { "text": "$ git status\nclean" } }], "display_text": null, "kind": "turn", "steering": null, "task_event": null, "workflow_event": null, "automation_event": null, "autopilot_event": null, "peer_event": null, "standing_reminder": null, "reasoning_source": null, "tool_result_image_owners": [], "refused_tool_calls": {}, "tool_result_documents": {}, "documents": [], "retained_output_refs": [], "retained_subagent_ids": [], "is_compaction_summary": false, "padding": false }], "prompt": { "qualified_name": "github:review", "arguments": { "focus": "next" } } },
+      "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [], "preamble": [{ "role": "user", "content": [{ "Text": { "text": "$ git status\nclean" } }], "display_text": null, "kind": "turn", "steering": null, "task_event": null, "automation_event": null, "autopilot_event": null, "peer_event": null, "standing_reminder": null, "reasoning_source": null, "tool_result_image_owners": [], "refused_tool_calls": {}, "tool_result_documents": {}, "documents": [], "retained_output_refs": [], "retained_subagent_ids": [], "is_compaction_summary": false, "padding": false }], "prompt": { "qualified_name": "github:review", "arguments": { "focus": "next" } } },
       "admission": "steer"
     },
     {
@@ -136,11 +136,10 @@
     { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
-    { "type": "workflow", "request": { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } } },
     { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
     { "type": "set_private", "private": true },
     { "type": "vacate", "worktree": "/projects/feature" },
-    { "type": "hold_transition", "hold": true, "workflow": true }
+    { "type": "hold_transition", "hold": true }
   ],
   "WireRead": [
     { "type": "transcript", "reference": { "epoch": 1, "rewrite_generation": 0, "length": 2 }, "start": 0 },
@@ -218,7 +217,6 @@
     { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
     { "type": "chunk", "chunk": null },
     { "type": "task", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "task-1", "invocation_id": "i", "call_id": "c", "root_call_id": "c", "label": "build", "state": "running", "background": true, "mode": "build", "generation": 2, "created_at": 0, "updated_at": 0, "result_truncated": false, "reports_truncated": false } },
-    { "type": "workflow", "result": { "Ok": { "kind": "trusted", "detail": { "name": "review" } } } },
     { "type": "automation", "result": { "Err": { "kind": "unknown_automation", "detail": { "name": "watch" } } } },
     { "type": "peer", "result": { "Ok": {"type": "history_version", "version": 12} } },
     { "type": "peer", "result": { "Ok": {"type": "decided", "result": "queued"} } },
@@ -409,48 +407,6 @@
     { "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" },
     { "url": "media://notes.pdf", "filename": null, "page_count": 1, "data": null }
   ],
-  "WorkflowRequest": [
-    { "kind": "list" },
-    { "kind": "validate", "detail": { "name": "review" } },
-    { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } },
-    { "kind": "status", "detail": {} },
-    { "kind": "inspect", "detail": { "run_id": "run-1" } },
-    { "kind": "call_bodies", "detail": { "run_id": "run-1", "call_key": 3 } },
-    { "kind": "history", "detail": { "limit": 5 } },
-    { "kind": "pause", "detail": { "run_id": "run-1" } },
-    { "kind": "resume", "detail": { "run_id": "run-1", "agent_budget": 4 } },
-    { "kind": "stop", "detail": { "run_id": "run-1" } },
-    { "kind": "trust", "detail": { "name": "review", "digest": "sha256:ab" } },
-    { "kind": "ack_completion", "detail": { "run_id": "run-1", "revision": 2 } },
-    { "kind": "shutdown" }
-  ],
-  "WorkflowResponse": [
-    { "kind": "catalog", "detail": { "entries": [], "invalid": [] } },
-    { "kind": "validation", "detail": { "name": "review", "ok": true, "report": "ok" } },
-    { "kind": "started", "detail": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 } },
-    { "kind": "runs", "detail": [] },
-    { "kind": "run", "detail": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 } },
-    { "kind": "detail", "detail": { "run": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 }, "calls": [], "events": [], "journal_trimmed": false } },
-    { "kind": "call_bodies", "detail": [] },
-    { "kind": "history", "detail": [] },
-    { "kind": "trusted", "detail": { "name": "review" } },
-    { "kind": "acked", "detail": true },
-    { "kind": "ack" }
-  ],
-  "WorkflowError": [
-    { "kind": "unavailable" },
-    { "kind": "unknown_workflow", "detail": { "name": "review" } },
-    { "kind": "ambiguous", "detail": { "name": "review", "scopes": ["project", "user"] } },
-    { "kind": "trust_required", "detail": { "name": "review", "digest": "sha256:ab", "path": "workflows/review.ts" } },
-    { "kind": "invalid", "detail": { "name": "review", "error": "no meta" } },
-    { "kind": "budget", "detail": { "requested": 9, "max": 4 } },
-    { "kind": "too_many_runs", "detail": { "max": 4 } },
-    { "kind": "unknown_run", "detail": { "run_id": "run-1" } },
-    { "kind": "invalid_transition", "detail": { "run_id": "run-1", "status": "completed" } },
-    { "kind": "not_admitted", "detail": "workspace transition in progress" },
-    { "kind": "storage", "detail": "locked" },
-    { "kind": "internal", "detail": "gone" }
-  ],
   "AutomationRequest": [
     { "kind": "list" },
     { "kind": "validate", "detail": { "name": "watch" } },
@@ -474,7 +430,7 @@
   "AutomationResponse": [
     { "kind": "automations", "detail": [] },
     { "kind": "validation", "detail": { "name": "watch", "ok": true, "report": "ok" } },
-    { "kind": "automation", "detail": { "name": "watch", "description": "Watches the build.", "scope": "project", "path": "automations/watch.ts", "digest": "sha256:ab", "trust": "approved", "availability": { "kind": "available" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "capabilities": { "network": [], "secrets": [], "messaging": { "reply": false, "send": [], "publish": [] }, "workflows": [] }, "host_functions": [], "warnings": [], "shadowed": [] } },
+    { "kind": "automation", "detail": { "name": "watch", "description": "Watches the build.", "scope": "project", "path": "automations/watch.ts", "digest": "sha256:ab", "trust": "approved", "availability": { "kind": "available" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "capabilities": { "network": [], "secrets": [], "messaging": { "reply": false, "send": [], "publish": [] } }, "host_functions": [], "warnings": [], "shadowed": [] } },
     { "kind": "detail", "detail": { "session_id": "s-1", "name": "watch", "binding": null, "state": null, "firings": [] } },
     { "kind": "firing", "detail": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null } },
     { "kind": "dry_run", "detail": { "fire_id": "fire-1", "trace": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null }, "answers": [], "limited": null, "state_revision": 0 } },

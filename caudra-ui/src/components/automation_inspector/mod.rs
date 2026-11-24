@@ -1,5 +1,5 @@
 //! `/automations`: the session's automations as the runtime mirrors them, in
-//! one modal built like the workflow inspector. The list on the left holds the
+//! one modal. The list on the left holds the
 //! session, its catalog and other sessions' automations, the right shows the
 //! selection's sections, and the footer names the keys that act on it.
 //!
@@ -41,7 +41,6 @@ use caudra_automation::untrusted::UNTRUSTED_TAG;
 use caudra_grab::grab_scope;
 use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
-use caudra_workflow::RunSnapshot;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use dry_run::DryRun;
 use editor::Editor;
@@ -203,8 +202,6 @@ pub enum AutomationAction {
     Flash(String),
     /// The editor left the key to the app: `Ctrl+C` with nothing selected.
     Passthrough,
-    /// A run a `start_workflow` started, to open in the workflow inspector.
-    OpenWorkflowRun(String),
 }
 
 /// What a session's selection shows.
@@ -955,8 +952,7 @@ impl AutomationInspector {
         }
     }
 
-    /// `runs` is the session's workflow mirror, which Enter opens a started run from.
-    pub fn handle_key(&mut self, key: KeyEvent, runs: &[RunSnapshot]) -> AutomationAction {
+    pub fn handle_key(&mut self, key: KeyEvent) -> AutomationAction {
         if !self.open {
             return AutomationAction::None;
         }
@@ -982,7 +978,7 @@ impl AutomationInspector {
             (KeyCode::Right, _) => self.pane = Pane::Detail,
             (KeyCode::Up, _) => return self.step(-1),
             (KeyCode::Down, _) => return self.step(1),
-            (KeyCode::Enter, _) => return self.activate(runs),
+            (KeyCode::Enter, _) => return self.activate(),
             (_, Some(digit)) if digit.is_ascii_digit() => {
                 if let Some(index) = digit
                     .to_digit(10)
@@ -991,16 +987,16 @@ impl AutomationInspector {
                     self.set_tab(index);
                 }
             }
-            (_, Some(ARM_KEY)) => return self.command(FooterCommand::Arm, runs),
-            (_, Some(EDIT_KEY)) => return self.command(FooterCommand::Edit, runs),
-            (_, Some(TRUST_KEY)) => return self.command(FooterCommand::Trust, runs),
-            (_, Some(PAUSE_KEY)) => return self.command(FooterCommand::Pause, runs),
-            (_, Some(CLEAR_KEY)) => return self.command(FooterCommand::Clear, runs),
-            (_, Some(DROP_KEY)) => return self.command(FooterCommand::Drop, runs),
-            (_, Some(DRY_RUN_KEY)) => return self.command(FooterCommand::DryRun, runs),
-            (_, Some(SCRIPT_KEY)) => return self.command(FooterCommand::Script, runs),
-            (_, Some(COPY_KEY)) => return self.command(FooterCommand::Copy, runs),
-            (_, Some(FILTER_KEY)) => return self.command(FooterCommand::Filter, runs),
+            (_, Some(ARM_KEY)) => return self.command(FooterCommand::Arm),
+            (_, Some(EDIT_KEY)) => return self.command(FooterCommand::Edit),
+            (_, Some(TRUST_KEY)) => return self.command(FooterCommand::Trust),
+            (_, Some(PAUSE_KEY)) => return self.command(FooterCommand::Pause),
+            (_, Some(CLEAR_KEY)) => return self.command(FooterCommand::Clear),
+            (_, Some(DROP_KEY)) => return self.command(FooterCommand::Drop),
+            (_, Some(DRY_RUN_KEY)) => return self.command(FooterCommand::DryRun),
+            (_, Some(SCRIPT_KEY)) => return self.command(FooterCommand::Script),
+            (_, Some(COPY_KEY)) => return self.command(FooterCommand::Copy),
+            (_, Some(FILTER_KEY)) => return self.command(FooterCommand::Filter),
             _ => {
                 if self.scroll.handle_key(key) {
                     self.reveal_cursor = false;
@@ -1064,12 +1060,12 @@ impl AutomationInspector {
         }
     }
 
-    pub fn handle_mouse(&mut self, event: MouseEvent, runs: &[RunSnapshot]) -> AutomationAction {
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> AutomationAction {
         if !self.open {
             return AutomationAction::None;
         }
         if let Some(index) = self.footer_hits.handle_mouse(event) {
-            return self.footer_command(index, runs);
+            return self.footer_command(index);
         }
         if let Some(editor) = &mut self.editor {
             return match editor.handle_mouse(&event) {
@@ -1128,16 +1124,16 @@ impl AutomationInspector {
             };
             self.pane = Pane::Detail;
             if !hovering && index == self.cursor {
-                return self.activate(runs);
+                return self.activate();
             }
             self.cursor = index;
         }
         AutomationAction::None
     }
 
-    fn footer_command(&mut self, index: usize, runs: &[RunSnapshot]) -> AutomationAction {
+    fn footer_command(&mut self, index: usize) -> AutomationAction {
         match self.footer_entries().get(index) {
-            Some(&(_, _, command)) => self.command(command, runs),
+            Some(&(_, _, command)) => self.command(command),
             None => AutomationAction::None,
         }
     }
@@ -1145,12 +1141,12 @@ impl AutomationInspector {
     /// Runs `command` from its key or its footer entry. A control refuses
     /// while another session's automation is selected, since it would act on
     /// this session's.
-    fn command(&mut self, command: FooterCommand, runs: &[RunSnapshot]) -> AutomationAction {
+    fn command(&mut self, command: FooterCommand) -> AutomationAction {
         if command.controls() && self.read_only() {
             return AutomationAction::Flash(READ_ONLY.to_owned());
         }
         match command {
-            FooterCommand::Open => self.activate(runs),
+            FooterCommand::Open => self.activate(),
             FooterCommand::Arm => self.arm(),
             FooterCommand::Edit => self.edit(),
             FooterCommand::Trust => self.ask_trust(),
@@ -1159,7 +1155,7 @@ impl AutomationInspector {
             FooterCommand::Drop => self.drop_item(),
             FooterCommand::DryRun => self.dry_run(),
             FooterCommand::Script => self.open_script(),
-            FooterCommand::Copy => self.copy(runs),
+            FooterCommand::Copy => self.copy(),
             FooterCommand::Filter => {
                 self.filter_focused = true;
                 AutomationAction::None
@@ -1349,10 +1345,7 @@ impl AutomationInspector {
         self.select(next)
     }
 
-    /// A started run that `runs` holds opens in the workflow inspector; any
-    /// other action of a firing opens its request and result. A dry run's
-    /// actions open nothing, since nothing stored what they asked or got.
-    fn activate(&mut self, runs: &[RunSnapshot]) -> AutomationAction {
+    fn activate(&mut self) -> AutomationAction {
         if self.pane == Pane::List {
             self.pane = Pane::Detail;
             return AutomationAction::None;
@@ -1375,19 +1368,7 @@ impl AutomationInspector {
                 self.restart_view();
                 AutomationAction::None
             }
-            Some(Item::Action(seq)) => {
-                let opened = self
-                    .trace
-                    .as_ref()
-                    .and_then(|trace| trace.action(seq))
-                    .and_then(trace::started_run)
-                    .filter(|run_id| trace::mirrored(runs, run_id).is_some())
-                    .map(str::to_owned);
-                match opened {
-                    Some(run_id) => AutomationAction::OpenWorkflowRun(run_id),
-                    None => self.toggle_action(seq),
-                }
-            }
+            Some(Item::Action(seq)) => self.toggle_action(seq),
             None => AutomationAction::None,
         }
     }
@@ -1560,14 +1541,14 @@ impl AutomationInspector {
         }
     }
 
-    fn copy(&self, runs: &[RunSnapshot]) -> AutomationAction {
+    fn copy(&self) -> AutomationAction {
         let now = self.now_ms();
         match self.copy_source(self.cursor_item().as_ref()) {
             Some(Copied::Firing(firing, detail)) => {
-                AutomationAction::Copy(trace::markdown(firing, detail, now, runs))
+                AutomationAction::Copy(trace::markdown(firing, detail, now))
             }
             Some(Copied::DryRun(dry_run, replay)) => {
-                AutomationAction::Copy(trace::dry_run_markdown(dry_run, replay, now, runs))
+                AutomationAction::Copy(trace::dry_run_markdown(dry_run, replay, now))
             }
             None => AutomationAction::Flash(NOTHING_TO_COPY.to_owned()),
         }
@@ -1809,14 +1790,12 @@ impl AutomationInspector {
         }
     }
 
-    /// The section as lines, with the cursor mark on item `cursor`. `runs`
-    /// changes the words of a started run's row, never which items there are.
-    fn body(&self, now: i64, cursor: Option<usize>, runs: &[RunSnapshot]) -> Body {
+    fn body(&self, now: i64, cursor: Option<usize>) -> Body {
         let mut body = Body::new(cursor);
         match &self.selection {
             Selection::Session => match self.session_section {
                 SessionSection::Overview => overview::session(&mut body, &self.state.session, now),
-                SessionSection::Firings => self.firings_body(&mut body, true, now, runs),
+                SessionSection::Firings => self.firings_body(&mut body, true, now),
                 SessionSection::Outbox => firings::outbox(
                     &mut body,
                     &self.state.outbox,
@@ -1830,7 +1809,7 @@ impl AutomationInspector {
                     overview::automation(&mut body, automation, now);
                 }
                 (Some(_), AutomationSection::Firings) => {
-                    self.firings_body(&mut body, false, now, runs);
+                    self.firings_body(&mut body, false, now);
                 }
                 (Some(_), AutomationSection::State) => {
                     editor::state_section(&mut body, self.detail.as_ref(), &self.folded, now, true);
@@ -1840,7 +1819,7 @@ impl AutomationInspector {
                 }
             },
             Selection::Other { session_id, .. } => {
-                self.other_body(&mut body, session_id, now, runs);
+                self.other_body(&mut body, session_id, now);
             }
         }
         body
@@ -1848,7 +1827,7 @@ impl AutomationInspector {
 
     /// Another session's automation. Each section reads its detail, so each
     /// waits for it, but for a trace opened from Firings.
-    fn other_body(&self, body: &mut Body, session_id: &str, now: i64, runs: &[RunSnapshot]) {
+    fn other_body(&self, body: &mut Body, session_id: &str, now: i64) {
         let Some(session) = self
             .sessions
             .iter()
@@ -1866,7 +1845,7 @@ impl AutomationInspector {
             }
             OtherSection::Firings => {
                 if self.trace.is_some() || body.landed(self.detail.as_ref()).is_some() {
-                    self.firings_body(body, false, now, runs);
+                    self.firings_body(body, false, now);
                 }
             }
             OtherSection::State => {
@@ -1876,9 +1855,9 @@ impl AutomationInspector {
     }
 
     /// The open trace, else the Firings list under the dry run's row.
-    fn firings_body(&self, body: &mut Body, merged: bool, now: i64, runs: &[RunSnapshot]) {
+    fn firings_body(&self, body: &mut Body, merged: bool, now: i64) {
         if let Some(shown) = self.shown() {
-            trace::lines(body, shown, &self.folded, now, runs);
+            trace::lines(body, shown, &self.folded, now);
             return;
         }
         if let Some(dry_run) = &self.dry_run {
@@ -1888,7 +1867,7 @@ impl AutomationInspector {
     }
 
     fn items(&self) -> Vec<Item> {
-        self.body(self.now_ms(), None, &[])
+        self.body(self.now_ms(), None)
             .items
             .into_iter()
             .map(|(item, _)| item)
@@ -1907,9 +1886,7 @@ impl AutomationInspector {
         self.cursor = self.cursor.min(self.items().len().saturating_sub(1));
     }
 
-    /// `runs` is the session's workflow mirror, which a trace's started runs
-    /// are drawn from.
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, runs: &[RunSnapshot]) -> Rect {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         if !self.open {
             return Rect::default();
         }
@@ -1951,7 +1928,7 @@ impl AutomationInspector {
                 self.body_area = body;
                 if body.width > 0 {
                     self.render_tabs(frame, tabs);
-                    self.render_body(frame, body, runs);
+                    self.render_body(frame, body);
                 }
             }
         }
@@ -2088,10 +2065,10 @@ impl AutomationInspector {
         frame.render_widget(Paragraph::new(line), area);
     }
 
-    fn render_body(&mut self, frame: &mut Frame, area: Rect, runs: &[RunSnapshot]) {
+    fn render_body(&mut self, frame: &mut Frame, area: Rect) {
         grab_scope!("automation_inspector_body", area);
         let cursor = (self.pane == Pane::Detail).then_some(self.cursor);
-        let body = self.body(self.now_ms(), cursor, runs);
+        let body = self.body(self.now_ms(), cursor);
         let rows = visual_rows(&body.lines, area.width);
         self.scroll.update_dimensions(rows.total, area.height);
         self.item_rows = body
@@ -2331,21 +2308,19 @@ fn waits_for_delivery(trace: &Trace) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::automation::testing::settled_run;
     use caudra_agent::peers::handle_address;
     use caudra_automation::args::{ArgDecl, ArgSpec, ArgType, ArgsError, ValueError};
     use caudra_automation::event::TurnOutcome;
     use caudra_automation::host::{ActionKind, DeliveryMode};
     use caudra_automation::limits::{ActingMarks, LimitReason, LimitRefusal};
     use caudra_automation::meta::TriggerKind;
-    use caudra_automation::replay::{Answer, DRY_RUN_ID};
+    use caudra_automation::replay::Answer;
     use caudra_automation::request::REPLAY_EVENT_CUT;
     use caudra_automation::snapshot::{
         ActionBody, ActionRow, AutomationStatus, Availability, BindingView, Capabilities,
         ErrorView, FiringStatus, OutboxItem, PauseLatch, StateView, WaitReason,
     };
     use caudra_automation::state::StateError;
-    use caudra_workflow::RunStatus;
     use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2372,7 +2347,7 @@ mod tests {
     use super::trace::{
         AT_LINE, COLUMN_SEPARATOR, DEDUPLICATED, DELIVERED, DONE, DROPPED, DRY_RUN_TITLE, EXPIRED,
         FAILED, INTERRUPTED, MARKDOWN_DRY_RUN_TITLE, MARKDOWN_TITLE, QUEUED, REFUSED, RUNNING,
-        SEPARATOR, SOURCE_RULE, STARTED, UNTRUSTED_LEGEND,
+        SEPARATOR, SOURCE_RULE, UNTRUSTED_LEGEND,
     };
     use super::*;
     use crate::components::key as key_event;
@@ -2472,11 +2447,6 @@ mod tests {
     const PRESS_OUTSIDE_IS_THE_APPS: &str =
         "a press outside the modal is the app's to dismiss with";
     const EDIT_KEEPS_PRESSES: &str = "a stray press cannot throw an open edit away";
-    const STARTED_RUN: &str = "run-7";
-    const OTHER_RUN: &str = "run-8";
-    const STARTED_WORKFLOW: &str = "review-changes";
-    const RUN_NAME: &str = "review-changes-3";
-    const FOLLOWS_THE_MIRROR: &str = "the started run reads as the mirror holds it now";
     const PEER_SESSION: &str = "session-2";
     const PEER_TITLE: &str = "Release";
     const PEER_HANDLE: &str = "otter";
@@ -2852,7 +2822,7 @@ mod tests {
     }
 
     fn press(inspector: &mut AutomationInspector, code: KeyCode) -> AutomationAction {
-        inspector.handle_key(key_event(code), &[])
+        inspector.handle_key(key_event(code))
     }
 
     fn press_char(inspector: &mut AutomationInspector, character: char) -> AutomationAction {
@@ -3028,38 +2998,6 @@ mod tests {
         inspector
     }
 
-    fn start_action(run_id: &str) -> ActionRow {
-        ActionRow {
-            kind: ActionKind::StartWorkflow,
-            target: Some(run_id.to_owned()),
-            ..action(ActionStatus::Done)
-        }
-    }
-
-    /// A trace whose action started `run_id`, the cursor on that action.
-    fn on_start_of(run_id: &str) -> AutomationInspector {
-        let mut inspector = traced(trace_of(finished_firing(), vec![start_action(run_id)]));
-        step_to(&mut inspector, &Item::Action(SEQ));
-        inspector
-    }
-
-    /// A trace whose action started [`STARTED_RUN`], the cursor on its first row.
-    fn on_started_run() -> AutomationInspector {
-        traced(trace_of(finished_firing(), vec![start_action(STARTED_RUN)]))
-    }
-
-    /// The session's workflow mirror, holding the started run in `status`.
-    fn mirror(status: RunStatus) -> Vec<RunSnapshot> {
-        vec![RunSnapshot {
-            display_name: RUN_NAME.to_owned(),
-            ..settled_run(STARTED_RUN, STARTED_WORKFLOW, status, 0)
-        }]
-    }
-
-    fn mirrored_text(status: RunStatus) -> String {
-        format!("{RUN_NAME}{SEPARATOR}{status}")
-    }
-
     fn terminal() -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(FRAME_WIDTH, FRAME_HEIGHT)).unwrap()
     }
@@ -3068,18 +3006,9 @@ mod tests {
         inspector: &mut AutomationInspector,
         terminal: &mut Terminal<TestBackend>,
     ) -> Vec<String> {
-        draw_with(inspector, terminal, &[])
-    }
-
-    /// A frame drawn against `runs` as the session's workflow mirror.
-    fn draw_with(
-        inspector: &mut AutomationInspector,
-        terminal: &mut Terminal<TestBackend>,
-        runs: &[RunSnapshot],
-    ) -> Vec<String> {
         terminal
             .draw(|frame| {
-                inspector.view(frame, frame.area(), runs);
+                inspector.view(frame, frame.area());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -3102,7 +3031,7 @@ mod tests {
     }
 
     fn click(inspector: &mut AutomationInspector, at: Position) -> AutomationAction {
-        inspector.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), at), &[])
+        inspector.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), at))
     }
 
     /// Where the last frame drew the list row of `selection`.
@@ -3140,7 +3069,7 @@ mod tests {
     }
 
     fn body_shows(inspector: &AutomationInspector, text: &str) -> bool {
-        lines_of(&inspector.body(NOW, None, &[]))
+        lines_of(&inspector.body(NOW, None))
             .iter()
             .any(|line| line.contains(text))
     }
@@ -3176,7 +3105,7 @@ mod tests {
             .as_mut()
             .expect(EDITOR_OPENS)
             .set_text(text);
-        inspector.handle_key(key::SAVE.to_key_event(), &[])
+        inspector.handle_key(key::SAVE.to_key_event())
     }
 
     fn editor_error(inspector: &AutomationInspector) -> Option<&str> {
@@ -3449,7 +3378,7 @@ mod tests {
     #[test_case(ActionStatus::Expired, EXPIRED; "expired")]
     #[test_case(ActionStatus::Interrupted, INTERRUPTED; "interrupted")]
     fn every_action_status_reads_as_its_word(status: ActionStatus, word: &str) {
-        let (text, _) = trace::action_state(&action(status), NOW, &[]);
+        let (text, _) = trace::action_state(&action(status), NOW);
 
         assert!(text.starts_with(word), "{text}");
     }
@@ -3480,7 +3409,7 @@ mod tests {
         "a_failure_says_why"
     )]
     fn an_action_state_carries_its_details(row: ActionRow, details: Vec<String>) {
-        let (text, _) = trace::action_state(&row, NOW, &[]);
+        let (text, _) = trace::action_state(&row, NOW);
 
         for detail in details {
             assert!(text.contains(&detail), "{detail:?} in {text:?}");
@@ -3494,7 +3423,7 @@ mod tests {
             ..trace_of(failed_firing(), Vec::new())
         });
 
-        let text = lines_of(&inspector.body(NOW, None, &[]));
+        let text = lines_of(&inspector.body(NOW, None));
 
         let at = format!("{AT_LINE}{ERROR_LINE}{COLUMN_SEPARATOR}{ERROR_COLUMN}");
         assert!(
@@ -3513,7 +3442,7 @@ mod tests {
     fn untrusted_event_text_is_marked_and_reaches_the_lines_escaped() {
         let inspector = traced(trace_of(finished_firing(), Vec::new()));
 
-        let body = inspector.body(NOW, None, &[]);
+        let body = inspector.body(NOW, None);
 
         let text = lines_of(&body);
         assert!(
@@ -3542,7 +3471,6 @@ mod tests {
     #[test_case(on_script_firings; "script_firings")]
     #[test_case(on_script_state; "script_state")]
     #[test_case(on_opened_action; "trace_with_an_open_action")]
-    #[test_case(on_started_run; "trace_with_a_mirrored_run")]
     #[test_case(on_peer_firings; "another_sessions_firings")]
     #[test_case(on_peer_state; "another_sessions_state")]
     #[test_case(on_dry_run_row; "firings_under_a_dry_run")]
@@ -3550,12 +3478,11 @@ mod tests {
     fn every_marked_row_is_a_row_the_cursor_can_reach(setup: fn() -> AutomationInspector) {
         let mut inspector = setup();
         let mut terminal = terminal();
-        let runs = mirror(RunStatus::Active);
         let count = inspector.items().len();
         assert!(count > 1, "{SEVERAL_ITEMS}");
 
         for index in 0..count {
-            draw_with(&mut inspector, &mut terminal, &runs);
+            draw(&mut inspector, &mut terminal);
             assert_eq!(inspector.cursor, index);
             assert_eq!(inspector.item_rows.len(), count, "{TARGETS_MATCH_ITEMS}");
             assert_eq!(
@@ -3567,49 +3494,6 @@ mod tests {
         }
 
         assert_eq!(inspector.cursor, count - 1, "{CURSOR_CLAMPS}");
-    }
-
-    #[test_case(RunStatus::Active, STARTED_RUN => mirrored_text(RunStatus::Active); "an_active_run")]
-    #[test_case(RunStatus::Completed, STARTED_RUN => mirrored_text(RunStatus::Completed); "a_completed_run")]
-    #[test_case(RunStatus::Active, OTHER_RUN => format!("{STARTED}{SEPARATOR}{OTHER_RUN}"); "a_run_the_mirror_lacks")]
-    #[test_case(RunStatus::Active, DRY_RUN_ID => format!("{STARTED}{SEPARATOR}{DRY_RUN_ID}"); "a_dry_run")]
-    fn a_started_run_reads_from_the_mirror(status: RunStatus, run_id: &str) -> String {
-        trace::action_state(&start_action(run_id), NOW, &mirror(status)).0
-    }
-
-    #[test]
-    fn the_trace_follows_the_mirror_as_the_run_moves() {
-        let mut inspector = on_started_run();
-        let mut terminal = terminal();
-        let shows =
-            |frame: &[String], status| frame.iter().any(|row| row.contains(&mirrored_text(status)));
-
-        let active = draw_with(&mut inspector, &mut terminal, &mirror(RunStatus::Active));
-        let completed = draw_with(&mut inspector, &mut terminal, &mirror(RunStatus::Completed));
-
-        assert!(shows(&active, RunStatus::Active), "{FOLLOWS_THE_MIRROR}");
-        assert!(
-            shows(&completed, RunStatus::Completed) && !shows(&completed, RunStatus::Active),
-            "{FOLLOWS_THE_MIRROR}"
-        );
-    }
-
-    #[test_case(STARTED_RUN, true; "a_mirrored_run_opens")]
-    #[test_case(OTHER_RUN, false; "a_run_the_mirror_lacks_toggles_its_body")]
-    #[test_case(DRY_RUN_ID, false; "a_dry_run_toggles_its_body")]
-    fn enter_on_a_started_run_opens_it_only_from_the_mirror(run_id: &str, opens: bool) {
-        let mut inspector = on_start_of(run_id);
-
-        let action = inspector.handle_key(key_event(KeyCode::Enter), &mirror(RunStatus::Active));
-
-        let expected = match opens {
-            true => AutomationAction::OpenWorkflowRun(run_id.to_owned()),
-            false => AutomationAction::Request(AutomationRequest::ActionBody {
-                fire_id: FIRE_ID.to_owned(),
-                seq: SEQ,
-            }),
-        };
-        assert_eq!(action, expected);
     }
 
     #[test]
@@ -3659,7 +3543,7 @@ mod tests {
         draw(&mut inspector, &mut terminal());
         let deferred = item_row(&inspector, 1);
 
-        let hovered = inspector.handle_mouse(mouse(MouseEventKind::Moved, deferred), &[]);
+        let hovered = inspector.handle_mouse(mouse(MouseEventKind::Moved, deferred));
 
         assert_eq!(hovered, AutomationAction::None);
         assert_eq!(
@@ -3687,7 +3571,7 @@ mod tests {
 
         assert_eq!(click(&mut inspector, at), AutomationAction::None);
         assert_eq!(
-            inspector.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), at), &[]),
+            inspector.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), at)),
             AutomationAction::Request(AutomationRequest::Pause {
                 by: PauseSource::Inspector,
             })
@@ -4489,7 +4373,7 @@ mod tests {
 
             assert_eq!(click(&mut inspector, at), AutomationAction::None);
             assert_eq!(
-                inspector.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), at), &[]),
+                inspector.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), at)),
                 AutomationAction::Flash(READ_ONLY.to_owned()),
                 "{command:?}"
             );
@@ -4540,7 +4424,7 @@ mod tests {
         let mut inspector = peer_section(OVERVIEW_TAB_KEY);
         inspector.set_online(HashSet::from([PEER_SESSION.to_owned()]));
 
-        let text = lines_of(&inspector.body(NOW, None, &[]));
+        let text = lines_of(&inspector.body(NOW, None));
 
         let owner = text
             .iter()
@@ -4575,7 +4459,7 @@ mod tests {
     /// met.
     fn replay(digest: &str, answer: Answer, limited: Option<LimitRefusal>) -> DryRunDetail {
         let ran = FiringSummary {
-            fire_id: DRY_RUN_ID.to_owned(),
+            fire_id: FIRE_ID.to_owned(),
             digest: digest.to_owned(),
             ..finished_firing()
         };
@@ -4756,7 +4640,7 @@ mod tests {
             let _ = inspector.apply_response(&dry_run_request(FIRE_ID), answer);
         }
 
-        let row = lines_of(&inspector.body(NOW, None, &[])).remove(0);
+        let row = lines_of(&inspector.body(NOW, None)).remove(0);
 
         assert_eq!(inspector.cursor_item(), Some(Item::DryRun), "{ROW_ON_TOP}");
         assert!(row.contains(BADGE) && row.ends_with(&tail), "{row}");
@@ -4771,7 +4655,7 @@ mod tests {
         );
 
         assert_eq!(
-            lines_of(&inspector.body(NOW, None, &[])),
+            lines_of(&inspector.body(NOW, None)),
             [
                 format!("{DRY_RUN_TITLE}{FIRE_ID}"),
                 format!("{CANNOT_REPLAY}{REPLAY_EVENT_CUT}")
@@ -4786,7 +4670,7 @@ mod tests {
         let mut inspector = dry_run_answered(replayed(replay(DIGEST, answer, None)));
         let _ = press(&mut inspector, KeyCode::Enter);
 
-        let text = lines_of(&inspector.body(NOW, None, &[]));
+        let text = lines_of(&inspector.body(NOW, None));
 
         let row = text
             .iter()
@@ -4815,7 +4699,7 @@ mod tests {
         let mut inspector = dry_run_answered(replayed(replay(digest, Answer::Recorded, limited)));
         let _ = press(&mut inspector, KeyCode::Enter);
 
-        let text = lines_of(&inspector.body(NOW, None, &[]));
+        let text = lines_of(&inspector.body(NOW, None));
 
         let shows = |note: &str| text.iter().any(|line| line == note);
         assert_eq!(shows(SCRIPT_CHANGED), digest != DIGEST, "{text:#?}");

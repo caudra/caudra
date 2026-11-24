@@ -706,7 +706,6 @@ pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
         started_by: Some(StartedBy::User),
         closes_interruption: false,
         task_event_ids: Vec::new(),
-        workflow_events: Vec::new(),
         automation_events: Vec::new(),
         mode: AgentMode::Build,
     }
@@ -718,7 +717,6 @@ fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
         event,
         subagent: None,
         run_id,
-        workflow: None,
     }))
 }
 
@@ -778,7 +776,6 @@ fn subagent_msg_with_run_id(
         event,
         subagent: Some(subagent_info(parent_id, name.unwrap_or("Agent"))),
         run_id,
-        workflow: None,
     }))
 }
 
@@ -790,7 +787,6 @@ fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model
         event,
         subagent: Some(info),
         run_id: 1,
-        workflow: None,
     }))
 }
 
@@ -800,7 +796,6 @@ fn subagent_msg_with_info(event: AgentEvent, subagent: SubagentInfo) -> Msg {
         event,
         subagent: Some(subagent),
         run_id: 1,
-        workflow: None,
     }))
 }
 
@@ -990,7 +985,7 @@ fn ctrl(code: KeyCode) -> KeyEvent {
 
 const DELEGATE_ID: &str = "toolu_delegate";
 
-const DELEGATE_NAME: &str = "Rename the workflow";
+const DELEGATE_NAME: &str = "Rename the task";
 
 const DELEGATE_PROMPT: &str = "Rename it everywhere.";
 
@@ -1268,7 +1263,6 @@ pub(crate) fn subagent_closed(id: &str) -> Envelope {
         },
         subagent: None,
         run_id: 1,
-        workflow: None,
     }
 }
 
@@ -2195,7 +2189,7 @@ impl WorkspaceAssetService for EmptyRemoteAssets {
         _: &WorkspaceCursor,
     ) -> Result<ProjectAssetManifest, WorkspaceError> {
         Ok(ProjectAssetManifest {
-            version: OperationId::new("project-assets.v1").unwrap(),
+            version: OperationId::new("project-assets.v2").unwrap(),
             revision: CollectionRevision::new("empty").unwrap(),
             assets: Vec::new(),
             unreadable: Vec::new(),
@@ -2671,19 +2665,19 @@ impl ToolInvocation for BtwRead {
 
 /// A session's tool context for side questions, whose `file_read` answers
 /// [`MOCK_TOOL_OUTPUT`].
-pub(crate) fn btw_host() -> Arc<WorkflowHostContext> {
+pub(crate) fn btw_host() -> Arc<TaskHostContext> {
     btw_host_over(stub_ctx(&AgentMode::Build), BTW_READ_SCOPE)
 }
 
 /// A session's tool context whose `file_read` of `scope` asks `permissions`
 /// first, as a read outside the project does.
-fn btw_asking_host(permissions: Arc<PermissionManager>) -> Arc<WorkflowHostContext> {
+fn btw_asking_host(permissions: Arc<PermissionManager>) -> Arc<TaskHostContext> {
     let (events, _) = flume::unbounded();
     let ctx = stub_ctx_asking(&AgentMode::Build, permissions, &EventSender::new(events, 0));
     btw_host_over(ctx, BTW_OUTSIDE_SCOPE)
 }
 
-fn btw_host_over(ctx: ToolContext, scope: &'static str) -> Arc<WorkflowHostContext> {
+fn btw_host_over(ctx: ToolContext, scope: &'static str) -> Arc<TaskHostContext> {
     ctx.registry
         .register_audited(
             Arc::new(BtwRead(scope)),
@@ -2693,7 +2687,7 @@ fn btw_host_over(ctx: ToolContext, scope: &'static str) -> Arc<WorkflowHostConte
         .unwrap();
     let provider = Arc::clone(&ctx.provider);
     let model = Arc::clone(&ctx.model);
-    Arc::new(WorkflowHostContext::from_tool_context(
+    Arc::new(TaskHostContext::from_tool_context(
         &ctx,
         Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
         Arc::new(|| AgentMode::Build),

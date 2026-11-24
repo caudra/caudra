@@ -51,7 +51,7 @@ pub struct CatalogEntry {
     pub scope: Scope,
     pub path: PathBuf,
     /// The trust digest of the file: its exact bytes framed with the automation domain and the
-    /// language and ABI versions, as caudra-storage's `TrustDomain::Automation` computes it.
+    /// language and ABI versions, as caudra-storage's `digest_trust::source_digest` computes it.
     pub digest: String,
     pub trust: Trust,
     pub warnings: Vec<String>,
@@ -145,7 +145,6 @@ mod tests {
             network: Vec::new(),
             secrets: Vec::new(),
             messaging: MessagingCaps::default(),
-            workflows: Vec::new(),
             timezone: None,
             arm,
         }

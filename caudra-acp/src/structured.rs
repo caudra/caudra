@@ -667,7 +667,6 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::TaskGuidanceQueued { .. }
         | AgentEvent::BatchProgress(_)
         | AgentEvent::CodeProgress(_)
-        | AgentEvent::Workflow(_)
         | AgentEvent::Autopilot(_)
         | AgentEvent::GoalEvaluating { .. }
         | AgentEvent::GoalEvaluation { .. }

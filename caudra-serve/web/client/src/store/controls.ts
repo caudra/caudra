@@ -18,7 +18,6 @@ import {
   TASK_QUEUE_FEATURE,
   TASK_QUEUE_REFUSAL_TEXTS,
   TASK_QUEUE_STALE_TEXT,
-  WORKFLOW_CONTROL,
   applyRuntimeEvent,
   automationList,
   heardFiring,
@@ -154,14 +153,6 @@ export const NO_CONTROLS: SessionControls = {
 
 export type ControlsChange = Partial<SessionControls> | ((controls: SessionControls) => Partial<SessionControls>)
 
-export type WorkflowRequest =
-  | { action: "list" }
-  | { action: "start"; name: string; args?: unknown; agentBudget?: number }
-  | { action: "status"; runId?: string }
-  | { action: "cancel"; runId: string }
-  | { action: "resume"; runId: string; agentBudget?: number }
-  | { action: "ack"; runId: string; revision: number }
-
 export type AutomationRequest =
   | { action: "list" | "pause" | "resume" }
   | { action: "validate" | "disarm" | "inspect"; name: string }
@@ -220,7 +211,6 @@ export interface ControlsState {
    * closes and changed text goes back to the person. */
   saveTaskEdit: (sessionId: string) => Promise<boolean>
   cancelTaskEdit: (sessionId: string) => void
-  workflowControl: (sessionId: string, request: WorkflowRequest) => Promise<ControlResult>
   /** Sends `request`; a listing it answers with also counts the armed automations. */
   automationControl: (sessionId: string, request: AutomationRequest) => Promise<ControlResult>
   /** The automations controls showed the failed firings heard so far. */
@@ -641,8 +631,6 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         return applied
       },
       cancelTaskEdit: (sessionId) => patch(sessionId, { taskEdit: null }),
-      workflowControl: async (sessionId, request) =>
-        controlResultSchema.parse(await control(sessionId, WORKFLOW_CONTROL, { request })),
       automationControl: async (sessionId, request) => {
         const result = controlResultSchema.parse(await control(sessionId, AUTOMATION_CONTROL, { request }))
         if (result.kind === AUTOMATIONS_LISTED) patch(sessionId, (controls) => ({ automations: listedAutomations(controls.automations, automationList(result)) }))

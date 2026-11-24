@@ -1,4 +1,4 @@
-//! The process-wide bound on foreground shell commands. Every session, subagent, and workflow in
+//! The process-wide bound on foreground shell commands. Every session and subagent in
 //! this process shares it, and a command gives its slot back when it finishes or moves to the
 //! background.
 

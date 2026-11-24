@@ -1241,15 +1241,7 @@ async fn run_inner(
                 .and_then(Value::as_str)
                 .map(crate::tool_output::shell_output_label)
         });
-        // A workflow journals its own steps, so its shells always stay in the foreground.
-        let owned_shell = match (invocation.shell_timeout(), ctx.job_scope()) {
-            (Some(timeout), Some(scope))
-                if shell_background || ctx.event_tx.workflow().is_none() =>
-            {
-                Some((timeout, scope))
-            }
-            _ => None,
-        };
+        let owned_shell = invocation.shell_timeout().zip(ctx.job_scope());
         if let Some((timeout, scope)) = owned_shell {
             let permission_input = invocation.permission_input().unwrap_or(input);
             let Some(command) = permission_input

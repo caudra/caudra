@@ -26,7 +26,7 @@ use super::digest::{self, Digest};
 use super::runner::{self, Shown, Spend};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
-use crate::agent::task_runner::WorkflowHostContext;
+use crate::agent::task_runner::TaskHostContext;
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::session::control::LearnerControl;
@@ -112,7 +112,7 @@ pub struct LearnerDeps {
     /// Where the user's own `AGENTS.md` lives.
     pub config_dir: Option<PathBuf>,
     /// The session's task host, which [`runner::learner_host`] narrows.
-    pub host: WorkflowHostContext,
+    pub host: TaskHostContext,
     pub memory: Option<Arc<MemoryStore>>,
     pub targets: Vec<LearningTarget>,
     pub spend: Spend,
@@ -218,7 +218,7 @@ enum LearnError {
 
 struct Shared {
     deps: LearnerDeps,
-    host: Arc<WorkflowHostContext>,
+    host: Arc<TaskHostContext>,
     project: HistoryProject,
     root: PathBuf,
     owner: String,

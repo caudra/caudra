@@ -6,7 +6,6 @@ import { View } from "react-native"
 
 import type { ChangeView } from "@/acp/changes"
 import type { ToolOutput } from "@/acp/structured"
-import { WORKFLOW_FEATURE } from "@/acp/controls"
 import { EMPTY_THREAD } from "@/btw/reducer"
 import { SUMMARY_CHARS } from "@/chat/budget"
 import { LOAD_FULL } from "@/chat/deferred-output"
@@ -16,7 +15,7 @@ import { CHILD_DETAILS, conversationLabel, OPEN_CONVERSATION } from "@/chat/chil
 import { FORMAT_FAILED, MORE_ROWS, ROW_BUDGET, showWhole } from "@/chat/json-tree-rows"
 import { emptySession, reduce } from "@/chat/reducer"
 import { TODO_STATUS_LABELS, TODO_TOOL } from "@/chat/todos/model"
-import { AGENTS, ARGUMENTS, commandLine, INDEX_TRUNCATED, memorySearch, NOT_PICKED, noteTitle, PARSE_ERROR, phaseLine, PICKED, rangeLine, taskIds, workflowUsage } from "@/chat/tools/bodies"
+import { ARGUMENTS, commandLine, INDEX_TRUNCATED, memorySearch, NOT_PICKED, noteTitle, PARSE_ERROR, PICKED, rangeLine, taskIds } from "@/chat/tools/bodies"
 import { MAX_DIFF_CHARS, NOT_APPLIED, PROPOSED } from "@/chat/tools/edit"
 import { moreEntries, PAGE_ENTRIES } from "@/chat/tools/output"
 import { graphRowDetail, GREP_LINES } from "@/chat/tools/search"
@@ -612,26 +611,6 @@ test("a shell task opens in Tasks at that task, and a failed task shows how it f
   expect(card.getByText(failed.result_preview)).toBeOnTheScreen()
   await fireEvent.press(card.getByRole("button", { name: OPEN_IN_TASKS }))
   expect(open).toHaveBeenCalledWith({ kind: "background", at: { kind: "task", taskId: failed.task_id } })
-})
-
-const WORKFLOW = {
-  run_id: "run-1", display_name: "Release", workflow_name: "release", status: "active", phase: "Build", phases: ["Plan", "Build"], phase_history: [{ title: "Plan", started_at: 1 }],
-  agent_budget: 4, usage: { agents_admitted: 1, tokens_used: 1200 }, roster: [{ agent: "builder" }], logs: [{ at: 1, message: "Started the build" }], created_at: 1, updated_at: 2,
-}
-
-test("a workflow run shows what it spent, its phases, its log, its agents a tap away, and opens in Tasks", async () => {
-  const store = storeWith(reduce(sessionWith(), [started("workflow", CARD), ended({ WorkflowRun: WORKFLOW })]), [WORKFLOW_FEATURE])
-  const open = jest.fn()
-  await renderMain(store, open)
-  await openRow()
-  expect(screen.getByText(workflowUsage(WORKFLOW as never))).toBeOnTheScreen()
-  for (const phase of WORKFLOW.phases) expect(screen.getByText(phaseLine(WORKFLOW as never, phase))).toBeOnTheScreen()
-  expect(screen.getByText("Started the build")).toBeOnTheScreen()
-  expect(screen.queryByTestId("json-block")).toBeNull()
-  await fireEvent.press(foldTitled(AGENTS))
-  expect(within(screen.getByTestId("json-block")).getByText(/"agent": "builder"/)).toBeOnTheScreen()
-  await fireEvent.press(screen.getByRole("button", { name: OPEN_IN_TASKS }))
-  expect(open).toHaveBeenCalledWith({ kind: "background" })
 })
 
 const SAW = { id: RUNNING.id, assignee: "@builder", state: "in_progress", approval: "none", result: null, reason: null, progress: "Running tests", revision: 3, live: { session: WORKER, node: "hub", attempt: 1 } }

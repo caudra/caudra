@@ -26,7 +26,7 @@ use super::turn::{
 };
 use crate::agent;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
-use crate::agent::task_runner::{HostExtras, ModelResolver, WorkflowHostContext};
+use crate::agent::task_runner::{HostExtras, ModelResolver, TaskHostContext};
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMcpInventory, ContextReadiness,
     ContextSnapshot, ContextStore, MainPrefix, RequestPrefix,
@@ -43,7 +43,6 @@ use crate::test_gate::{Gates, Held};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
 use crate::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID};
-use crate::workflow::WorkflowHandle;
 use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
 
 const CWD_VAR: &str = "{cwd}";
@@ -504,7 +503,7 @@ pub async fn task_host(
     assembler: &TurnAssembler,
     answers: Option<Arc<AnswerBroker>>,
     model: ModelResolver,
-) -> Result<WorkflowHostContext, String> {
+) -> Result<TaskHostContext, String> {
     let base = assembler.base();
     let mut params = assembler.agent_params(
         &assembler.effective_model_slot().load(),
@@ -523,7 +522,7 @@ pub async fn task_host(
         }
         None => agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded,
     };
-    Ok(WorkflowHostContext::from_agent_params(
+    Ok(TaskHostContext::from_agent_params(
         &params,
         HostExtras {
             mcp: assembler.mcp().cloned(),
@@ -542,8 +541,7 @@ pub async fn task_host(
 /// The context a task `host` starts outside a turn runs in, with a remote
 /// workspace's project context read afresh.
 pub async fn task_context(
-    host: &WorkflowHostContext,
-    workflow: Option<&WorkflowHandle>,
+    host: &TaskHostContext,
     cancel: CancelToken,
     events: EventSender,
     call_id: &str,
@@ -556,7 +554,6 @@ pub async fn task_context(
             cwd: None,
             permissions: &host.permissions,
             background: None,
-            workflow,
             subagents: &host.subagent_cancels,
             features: host.config.features,
         }
@@ -581,7 +578,6 @@ pub struct ToolsPreviewSource {
     profile: Arc<ProfileToolPolicy>,
     profiles: Arc<PromptProfileCatalog>,
     model_policy: Arc<ModelPolicy>,
-    workflows_available: bool,
     background_available: bool,
     pub mcp: Option<McpSession>,
     /// The preview it answered last, which it answers again until what it read moves.
@@ -634,7 +630,6 @@ impl ToolsPreviewSource {
             profile: Arc::new(assembler.profile_tool_policy()),
             profiles: Arc::clone(&base.prompt_profiles),
             model_policy: Arc::clone(&base.model_policy),
-            workflows_available: assembler.workflows_available(),
             background_available: base.background.is_some(),
             mcp: assembler.mcp().cloned(),
             previewed: Mutex::default(),
@@ -654,7 +649,6 @@ impl ToolsPreviewSource {
             profile: Arc::new(profile),
             profiles: Arc::default(),
             model_policy: Arc::default(),
-            workflows_available: false,
             background_available: false,
             mcp: None,
             previewed: Mutex::default(),
@@ -726,7 +720,6 @@ impl ToolsPreviewSource {
             config: &self.config,
             excluded: &[],
             profile: &self.profile,
-            workflows_available: self.workflows_available,
             background_available: self.background_available,
         }
         .definitions(model, vars, mode, session_plan, bindings)

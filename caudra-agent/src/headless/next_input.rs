@@ -27,7 +27,6 @@ pub(super) enum NextInput {
     /// A save that failed after a delivery is due another try.
     RetrySave,
     Background,
-    Workflow,
     /// A notification asked the session to wake.
     Mailbox,
     /// A peer message or consumer-group work waits for a turn.
@@ -52,7 +51,6 @@ impl NextInput {
         matches!(
             self,
             Self::Background
-                | Self::Workflow
                 | Self::Mailbox
                 | Self::Peer
                 | Self::Resume
@@ -347,7 +345,6 @@ mod tests {
     }
 
     #[test_case(NextInput::Background, true, true ; "background_work_keeps_the_route")]
-    #[test_case(NextInput::Workflow, true, true ; "a_workflow_keeps_the_route")]
     #[test_case(NextInput::Mailbox, true, true ; "a_mailbox_wake_keeps_the_route")]
     #[test_case(NextInput::Peer, true, true ; "a_peer_wake_keeps_the_route")]
     #[test_case(NextInput::Resume, true, true ; "a_resume_keeps_the_route")]

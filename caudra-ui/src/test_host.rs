@@ -25,7 +25,7 @@ use caudra_acp::{
 use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
 use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
-use caudra_agent::agent::task_runner::WorkflowHostContext;
+use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::automation::catalog::Frontend;
 #[cfg(unix)]
 use caudra_agent::autopilot::AutopilotHandle;
@@ -40,8 +40,7 @@ use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
     ControlReply, RunControl, SessionCommand, SessionControl, SessionController, SessionRequest,
-    TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
-    WorkflowFuture,
+    TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::turn::ModelSlot;
@@ -50,7 +49,6 @@ use caudra_agent::session::{
 };
 use caudra_agent::task_guidance::GuidanceEnd;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
-use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AnswerBroker, CancelMap, Envelope, GoalHandle, McpConfigErrors,
     McpHandle, SharedHistory, SubagentHistoryStore,
@@ -65,7 +63,6 @@ use caudra_storage::sessions::PermissionMode;
 use caudra_storage::sessions::SessionLease;
 #[cfg(unix)]
 use caudra_storage::sessions::StoredMode;
-use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, RecvTimeoutError, Sender};
 #[cfg(unix)]
 use smol::net::unix::UnixStream;
@@ -147,16 +144,15 @@ const RESTORED: &[&str] = &[
     "agent::tests::a_live_respawn_keeps_each_held_prompt_once_under_its_id",
     "agent::tests::a_plan_the_tab_handed_off_stays_out_of_its_next_run",
     "agent::tests::a_respawned_loop_declares_the_tools_of_the_injected_registry",
-    "agent::tests::a_workflow_question_stays_answerable_after_the_main_loop_respawns",
     "agent::tests::native_subscriber_survives_respawn_with_the_same_run_fence",
     "agent::tests::respawn_readers_follow_a_recovered_background_runtime_and_keep_it_afterward",
     "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_1_unsaved_compaction",
     "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_2_storage_ahead",
     "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_4_reloaded_without_mirror",
     "agent::tests::respawn_twice_keeps_channel_and_delivers_restored_queue",
-    "agent::tests::respawn_without_workflows_keeps_execution_mode_and_route",
+    "agent::tests::respawn_keeps_execution_mode_and_route",
     "agent::tests::respawned_runtime_selects_route_at_admission",
-    "agent::tests::task_host_without_workflows_tracks_live_session_and_respawn",
+    "agent::tests::task_host_tracks_live_session_and_respawn",
     "event_loop::control::reverts::a_queued_run_the_agent_starts_on_its_own_refuses_the_revert_previewed_before_it",
     "event_loop::control::reverts::a_restore_releases_the_file_revert_previewed_before_it",
     "event_loop::control::tests::a_cancel_naming_a_run_before_the_boundary_is_stale::test_case_1_same_session",
@@ -168,17 +164,14 @@ const RESTORED: &[&str] = &[
     "event_loop::control::tests::history_control_restores_and_unreverts_through_existing_respawn",
     "event_loop::control::tests::published_tab::a_hub_aside_uses_the_replacement_apps_context",
     "event_loop::control::tests::published_tab::a_hub_prompt_waiting_through_a_transition_runs_once_with_its_extras",
-    "event_loop::control::tests::published_tab::a_local_cd_restarts_workflows_where_the_session_now_is",
     "event_loop::control::tests::published_tab::a_native_history_boundary_stops_live_delivery_until_load_resynchronizes",
     "event_loop::control::tests::published_tab::a_publication_keeps_sending_across_a_transition::test_case_1_restore",
-    "event_loop::control::tests::published_tab::a_published_tab_lists_workflows_started_by_a_replacement_runtime",
     "event_loop::control::tests::published_tab::a_side_question_spends_only_on_the_session_it_was_asked_in",
     "event_loop::control::tests::published_tab::native_and_remote_prompts_run_once_in_owner_order_through_a_scripted_provider::test_case_2_replacement_incarnation",
     "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_3_remote_wins_after_respawn",
     "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_4_native_wins_after_respawn",
     "event_loop::linked::tests::a_private_tab_stays_private_through_respawn_then_can_be_shared_again",
     "event_loop::linked::tests::a_transition_retains_the_publication",
-    "event_loop::tests::a_failed_runtime_stop_reaches_the_tab",
     "event_loop::tests::a_restore_lets_go_of_its_transitions_once_stored",
     "event_loop::tests::a_rewind_another_controller_made_reloads_the_tab",
     "event_loop::tests::a_test_tabs_runtime_asks_its_loop_as_a_running_tabs_does",
@@ -738,7 +731,6 @@ struct HostedReads {
     goal: GoalHandle,
     autopilot: Option<AutopilotHandle>,
     runtimes: SessionRuntimes,
-    model_route: Arc<ArcSwap<ModelSlot>>,
     queue: SessionQueue,
     context: ContextStore,
     btw_prompt: SharedBtwPrompt,
@@ -762,7 +754,6 @@ impl HostedReads {
                 goal: reads.goal.clone(),
                 autopilot: reads.autopilot.clone(),
                 runtimes: reads.runtimes.clone(),
-                model_route: Arc::clone(&reads.shares.effective_model_slot),
                 queue: reads.queue.clone(),
                 context: reads.context.clone(),
                 btw_prompt: Arc::clone(&reads.btw_prompt),
@@ -792,13 +783,6 @@ pub(crate) fn runtime_tasks(handles: &AgentHandles) -> Option<BackgroundTasks> {
             .background
             .clone()
     })
-}
-
-/// The workflows whoever runs the session `handles` reads runs.
-pub(crate) fn runtime_workflow(handles: &AgentHandles) -> Option<WorkflowHandle> {
-    handles
-        .workflow_handle()
-        .or_else(|| HostedReads::of(handles.session_id())?.runtimes.workflow())
 }
 
 /// The automations whoever runs the session `handles` reads runs.
@@ -851,14 +835,6 @@ pub(crate) fn runtime_btw_prompt(handles: &AgentHandles) -> SharedBtwPrompt {
     HostedReads::of(handles.session_id()).map_or_else(
         || Arc::clone(&handles.btw_prompt),
         |hosted| hosted.btw_prompt,
-    )
-}
-
-/// The model route the turns of whoever runs the session `handles` reads take.
-pub(crate) fn runtime_model_route(handles: &AgentHandles) -> Arc<ArcSwap<ModelSlot>> {
-    HostedReads::of(handles.session_id()).map_or_else(
-        || Arc::clone(&handles.effective_model_slot),
-        |hosted| hosted.model_route,
     )
 }
 
@@ -946,17 +922,6 @@ impl Tab {
     /// See [`runtime_events`].
     pub(crate) fn runtime_events(&self, handles: &AgentHandles) -> SessionEvents {
         runtime_events(handles)
-    }
-
-    /// The session work of whoever runs the session `handles` reaches.
-    pub(crate) fn session_runtimes(&self, handles: &AgentHandles) -> SessionRuntimes {
-        HostedReads::of(handles.session_id())
-            .map_or_else(|| handles.runtimes.clone(), |hosted| hosted.runtimes)
-    }
-
-    /// See [`runtime_workflow`].
-    pub(crate) fn runtime_workflow(&self, handles: &AgentHandles) -> Option<WorkflowHandle> {
-        runtime_workflow(handles)
     }
 
     /// See [`runtime_history`].
@@ -1067,7 +1032,7 @@ impl Tab {
 /// loop delivers it between two frames, and every client attached hears it as it is published.
 pub(crate) struct AsideHarness {
     asides: SessionAsides,
-    host: Arc<WorkflowHostContext>,
+    host: Arc<TaskHostContext>,
     /// Kept so the runtime's weak sender stays open, as a running session keeps its stream.
     _session: Sender<Envelope>,
     published: Receiver<Envelope>,
@@ -1169,12 +1134,6 @@ impl TaskControl for AsideControl {
     }
 }
 
-impl WorkflowControl for AsideControl {
-    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        self.rest.workflow_control(request)
-    }
-}
-
 impl AutomationControl for AsideControl {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
         self.rest.automation_control(request)
@@ -1207,7 +1166,7 @@ fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Gives `app` a session runtime that answers side questions over the conversation, tasks and
 /// prompt `app` holds, calling `host`'s tools, as the tab's own runtime answers them. It keeps
 /// no thread yet.
-pub(crate) fn install_asides(app: &mut App, host: Arc<WorkflowHostContext>) -> Arc<AsideHarness> {
+pub(crate) fn install_asides(app: &mut App, host: Arc<TaskHostContext>) -> Arc<AsideHarness> {
     let (session, published) = flume::unbounded();
     let asides = SessionAsides::for_tests(
         Arc::clone(&host),

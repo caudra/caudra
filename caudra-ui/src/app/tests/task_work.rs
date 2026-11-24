@@ -43,7 +43,6 @@ fn subagent_msg_with_prompt(
         event,
         subagent: Some(info),
         run_id: 1,
-        workflow: None,
     }))
 }
 
@@ -1630,7 +1629,6 @@ fn a_running_task_composer_gives_its_todo_hint_slot_to_guide_and_replace() {
         subagent: Some(info),
         run_id: app.run_id,
         task: None,
-        workflow: None,
     });
     app.focus_task(TODO_FIRST_ID).unwrap();
     let _ = rendered(&mut app);
@@ -2057,7 +2055,6 @@ fn toggling_task_delivery_reaches_the_registry() {
             subagent: Some(other),
             run_id: app.run_id,
             task: None,
-            workflow: None,
         });
     app.subagent_input_box.set_input("first".into());
     app.update(Msg::Key(key(KeyCode::Enter)));
