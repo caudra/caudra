@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod annotations;
 mod automation_http;
 mod changes;
 mod code_intel_tool;
@@ -4092,10 +4093,21 @@ fn text_result(
 /// into a JSON string, and dropped the line numbers on the way.
 fn file_read_result(output: FileReadOutput) -> ToolExecResult {
     let state = serde_json::to_value(&output).expect("file read output serializes");
-    let clamp_notice = match &output {
+    let model_suffix = match &output {
         FileReadOutput::File {
-            limit_clamped_to, ..
-        } => limit_clamped_to.map(limit_clamped_notice),
+            path,
+            text,
+            limit_clamped_to,
+            ..
+        } => [
+            limit_clamped_to.map(limit_clamped_notice),
+            annotations::is_sidecar(path)
+                .then(|| annotations::describe_sidecar(text))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(|notice, notes| format!("{notice}\n\n{notes}")),
         FileReadOutput::Directory { .. } => None,
     };
     let tool_output = match output {
@@ -4125,7 +4137,7 @@ fn file_read_result(output: FileReadOutput) -> ToolExecResult {
             instructions: None,
         },
     };
-    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(clamp_notice)
+    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(model_suffix)
 }
 
 /// A search reports its own truncation notice, so the rendering Workcell writes
@@ -11821,6 +11833,38 @@ mod tests {
             EDITED_CONTENT
         );
         assert!(!launch.path().join(SESSION_FILE).exists());
+    }
+
+    const SIDECAR_FILE: &str = "photo.png.caudra.json";
+    const SIDECAR_NOTE: &str = "- Note 1 on 300×80 at (10, 20): \"button misaligned\"";
+
+    #[test]
+    fn reading_a_sidecar_tells_the_model_its_notes_in_words() {
+        let root = TempDir::new().expect("tempdir");
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let sidecar = json!({
+            "format": "caudra-annotations", "version": 1,
+            "source": { "name": "photo.png", "sha256": "0".repeat(64), "media": "image", "width": 1920, "height": 1080 },
+            "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
+                "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
+                "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
+        });
+        fs::write(root.path().join(SIDECAR_FILE), sidecar.to_string()).unwrap();
+
+        let done = smol::block_on(tool_dispatch::run(
+            &registry,
+            None,
+            "read-sidecar".into(),
+            "file_read",
+            &json!({"filePath": SIDECAR_FILE}),
+            &ctx,
+            Emit::Silent,
+        ));
+
+        assert!(!done.is_error);
+        let notes = done.model_suffix.unwrap_or_default();
+        assert!(notes.contains(SIDECAR_NOTE), "{notes}");
     }
 
     #[test]
