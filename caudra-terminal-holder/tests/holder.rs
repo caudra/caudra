@@ -1,0 +1,404 @@
+#![cfg(unix)]
+
+use std::env;
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use caudra_terminal_holder::protocol::{Frame, read_frame};
+use caudra_terminal_holder::{
+    Error, Event, HOLD_COMMAND, Info, Size, Spec, VERSION, Writer, ZYGOTE_COMMAND, Zygote,
+    close_all, connect, log_path, running, socket_path, sockets, spawn,
+};
+use tempfile::TempDir;
+use test_case::test_case;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_caudra-terminal-holder-test");
+const DEADLINE: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+const SHELL: &str = "/bin/sh";
+const PROMPT: &str = "holder-test$ ";
+const PATH_VARIABLE: &str = "PATH";
+const PROMPT_VARIABLE: &str = "PS1";
+const HOME_VARIABLE: &str = "HOME";
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+const FIRST: &str = "first";
+const SECOND: &str = "second";
+const SIGHUP_EXIT: i32 = 128 + libc::SIGHUP;
+const SIGKILL_EXIT: i32 = 128 + libc::SIGKILL;
+
+/// A fresh directory of holder sockets, and the environment shells get.
+struct Terminals {
+    temp: TempDir,
+    dir: PathBuf,
+}
+
+impl Terminals {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("terminals");
+        Self { temp, dir }
+    }
+
+    fn spec(&self, id: u64, argv: &[&str]) -> Spec {
+        Spec {
+            id,
+            socket: socket_path(&self.dir, id),
+            cwd: self.temp.path().to_owned(),
+            command: None,
+            token: format!("token-{id}"),
+            cols: COLS,
+            rows: ROWS,
+            argv: argv.iter().map(OsString::from).collect(),
+        }
+    }
+
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        vec![
+            (
+                PATH_VARIABLE.into(),
+                env::var_os(PATH_VARIABLE).unwrap_or_default(),
+            ),
+            (PROMPT_VARIABLE.into(), PROMPT.into()),
+            (HOME_VARIABLE.into(), self.temp.path().into()),
+        ]
+    }
+
+    fn launcher(&self, command: &str) -> Command {
+        let mut launcher = Command::new(BINARY);
+        launcher.arg(command).env_clear().envs(self.environment());
+        launcher
+    }
+
+    fn spawn(&self, id: u64, argv: &[&str]) -> (Spec, u32) {
+        let spec = self.spec(id, argv);
+        let pid = spawn(self.launcher(HOLD_COMMAND), &spec).unwrap();
+        (spec, pid)
+    }
+}
+
+impl Drop for Terminals {
+    fn drop(&mut self) {
+        close_all(&self.dir);
+    }
+}
+
+/// What the reader thread saw: an event, the end (`Ok(None)`), or an error.
+type Received = Result<Option<Event>, Error>;
+
+/// A client whose events a thread reads, checking that output is contiguous.
+struct Attached {
+    info: Info,
+    writer: Writer,
+    events: Receiver<Received>,
+    output: Vec<u8>,
+    first_offset: Option<u64>,
+    next_offset: Option<u64>,
+}
+
+impl Attached {
+    fn new(socket: &Path, instance: &str, cursor: u64) -> Self {
+        let (mut reader, writer, info) = connect(socket, instance, cursor).unwrap();
+        let (sender, events) = channel();
+        thread::spawn(move || {
+            loop {
+                let received = reader.next_event();
+                let last = !matches!(received, Ok(Some(_)));
+                if sender.send(received).is_err() || last {
+                    break;
+                }
+            }
+        });
+        Self {
+            info,
+            writer,
+            events,
+            output: Vec::new(),
+            first_offset: None,
+            next_offset: None,
+        }
+    }
+
+    fn receive(&mut self, deadline: Instant) -> Received {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.events.recv_timeout(left).unwrap_or_else(|error| {
+            panic!(
+                "no event in time ({error}); output so far: {:?}",
+                self.text()
+            )
+        })
+    }
+
+    fn record(&mut self, offset: u64, bytes: &[u8]) {
+        if let Some(next) = self.next_offset {
+            assert_eq!(offset, next, "output is not contiguous");
+        }
+        self.first_offset.get_or_insert(offset);
+        self.next_offset = Some(offset + bytes.len() as u64);
+        self.output.extend_from_slice(bytes);
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn wait_output(&mut self, needle: &str) {
+        let deadline = Instant::now() + DEADLINE;
+        while !self.text().contains(needle) {
+            match self.receive(deadline) {
+                Ok(Some(Event::Output { offset, bytes })) => self.record(offset, &bytes),
+                other => panic!("expected {needle:?}, got {other:?} after {:?}", self.text()),
+            }
+        }
+    }
+
+    /// Reads up to the next event that is no output.
+    fn wait_other(&mut self) -> Received {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            match self.receive(deadline) {
+                Ok(Some(Event::Output { offset, bytes })) => self.record(offset, &bytes),
+                other => return other,
+            }
+        }
+    }
+
+    fn wait_exit(&mut self) -> i32 {
+        match self.wait_other() {
+            Ok(Some(Event::Exited(code))) => code,
+            other => panic!("expected the exit, got {other:?}"),
+        }
+    }
+
+    fn send(&mut self, input: &str) {
+        self.writer.input(input.as_bytes()).unwrap();
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.writer.detach();
+    }
+}
+
+fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        thread::sleep(POLL);
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn session_of(pid: u32) -> libc::pid_t {
+    // SAFETY: getsid only reads a process's session id.
+    unsafe { libc::getsid(pid as libc::pid_t) }
+}
+
+fn interactive(terminals: &Terminals, id: u64) -> (Spec, u32, Attached) {
+    let (spec, pid) = terminals.spawn(id, &[SHELL]);
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    attached.wait_output(PROMPT);
+    (spec, pid, attached)
+}
+
+#[test]
+fn holder_outlives_its_launcher_and_its_client() {
+    let terminals = Terminals::new();
+    let (spec, pid, first) = interactive(&terminals, 1);
+    assert_eq!(first.info.pid, pid);
+    assert_eq!(first.info.token, spec.token);
+    assert_eq!(session_of(pid), pid as libc::pid_t);
+    assert_ne!(session_of(pid), session_of(std::process::id()));
+    drop(first);
+
+    let mut second = Attached::new(&spec.socket, SECOND, 0);
+    second.send("echo answer-$((6*7))\n");
+    second.wait_output("answer-42");
+    assert!(alive(pid));
+}
+
+#[test]
+fn replay_from_a_cursor_is_contiguous() {
+    let terminals = Terminals::new();
+    let (spec, _) = terminals.spawn(
+        1,
+        &[
+            SHELL,
+            "-c",
+            "echo first; read line; echo second-$line; read wait",
+        ],
+    );
+    let mut first = Attached::new(&spec.socket, FIRST, 0);
+    first.wait_output("first\r\n");
+    let cursor = first.next_offset.unwrap();
+    first.send("detached\n");
+    drop(first);
+
+    let mut second = Attached::new(&spec.socket, SECOND, cursor);
+    second.wait_output("second-detached");
+    assert_eq!(second.first_offset, Some(cursor));
+    drop(second);
+
+    let mut whole = Attached::new(&spec.socket, FIRST, 0);
+    assert_eq!(whole.info.start, 0);
+    whole.wait_output("second-detached");
+    assert_eq!(whole.first_offset, Some(0));
+    assert!(whole.text().starts_with("first"));
+}
+
+#[test]
+fn resize_reaches_the_terminal() {
+    let terminals = Terminals::new();
+    let (spec, _) = terminals.spawn(1, &[SHELL, "-c", "read go; stty size; read wait"]);
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    let size = Size {
+        cols: 100,
+        rows: 40,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    attached.writer.resize(size.clone()).unwrap();
+    attached.send("\n");
+    attached.wait_output(&format!("{} {}", size.rows, size.cols));
+    drop(attached);
+
+    let again = Attached::new(&spec.socket, SECOND, u64::MAX);
+    assert_eq!((again.info.cols, again.info.rows), (size.cols, size.rows));
+}
+
+#[test]
+fn exit_while_detached_reaches_the_next_client() {
+    let terminals = Terminals::new();
+    let (spec, pid) = terminals.spawn(1, &[SHELL, "-c", "echo bye; exit 3"]);
+    poll_until("the holder reaps the shell", || !alive(pid));
+
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    assert_eq!(attached.info.exit, Some(3));
+    assert_eq!(attached.wait_exit(), 3);
+    assert!(attached.text().contains("bye"));
+    drop(attached);
+    poll_until("the holder removes its socket", || !spec.socket.exists());
+}
+
+#[test_case("sleep 1000", SIGHUP_EXIT ; "hangup")]
+#[test_case("trap '' HUP; sleep 1000", SIGKILL_EXIT ; "kill_after_grace")]
+fn close_ends_the_shell_and_the_holder(command: &str, expected: i32) {
+    let terminals = Terminals::new();
+    let (spec, pid) = terminals.spawn(1, &[SHELL, "-c", command]);
+    let mut attached = Attached::new(&spec.socket, FIRST, 0);
+    attached.writer.close().unwrap();
+    assert_eq!(attached.wait_exit(), expected);
+    poll_until("the holder removes its socket", || !spec.socket.exists());
+    poll_until("the shell is gone", || !alive(pid));
+}
+
+#[test]
+fn another_version_is_refused() {
+    let terminals = Terminals::new();
+    let (spec, _) = terminals.spawn(1, &[SHELL]);
+    let other = VERSION + 1;
+    let mut stream = UnixStream::connect(&spec.socket).unwrap();
+    let hello = Frame::Hello {
+        version: other,
+        instance: FIRST.into(),
+        cursor: 0,
+    };
+    stream.write_all(&hello.encode()).unwrap();
+    match read_frame(&mut stream).unwrap() {
+        Some(Frame::Refused { version, reason }) => {
+            assert_eq!(version, VERSION);
+            assert!(reason.contains(&other.to_string()), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let attached = Attached::new(&spec.socket, SECOND, 0);
+    assert_eq!(attached.info.version, VERSION);
+}
+
+#[test]
+fn second_client_takes_over() {
+    let terminals = Terminals::new();
+    let (spec, _, mut first) = interactive(&terminals, 1);
+    let mut second = Attached::new(&spec.socket, SECOND, u64::MAX);
+    match first.wait_other() {
+        Ok(Some(Event::Replaced { instance })) => assert_eq!(instance, SECOND),
+        other => panic!("expected the replacement, got {other:?}"),
+    }
+    assert!(!matches!(first.wait_other(), Ok(Some(_))));
+    second.send("echo taken-$((40+2))\n");
+    second.wait_output("taken-42");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn uncollected_exit_ends_the_holder_after_its_ttl() {
+    let terminals = Terminals::new();
+    let spec = terminals.spec(1, &[SHELL, "-c", "exit 0"]);
+    let mut launcher = terminals.launcher(HOLD_COMMAND);
+    launcher.env(caudra_terminal_holder::EXIT_TTL_ENV, "100");
+    spawn(launcher, &spec).unwrap();
+    poll_until("the holder gives up on its exit", || !spec.socket.exists());
+    assert!(log_path(&terminals.dir, spec.id).exists());
+}
+
+#[test]
+fn zygote_forks_holders_that_outlive_it() {
+    let terminals = Terminals::new();
+    let mut launcher = Command::new(BINARY);
+    launcher.arg(ZYGOTE_COMMAND);
+    let mut zygote = Zygote::start(launcher).unwrap();
+    let specs: Vec<Spec> = (1..=3).map(|id| terminals.spec(id, &[SHELL])).collect();
+    for spec in &specs {
+        zygote.spawn(spec, terminals.environment()).unwrap();
+    }
+    // SAFETY: kills the zygote this test started.
+    unsafe { libc::kill(zygote.pid() as libc::pid_t, libc::SIGKILL) };
+    poll_until("the zygote is gone", || !zygote.alive());
+    let ended = zygote.spawn(&terminals.spec(4, &[SHELL]), terminals.environment());
+    assert!(matches!(ended, Err(Error::ZygoteEnded)), "{ended:?}");
+
+    for spec in &specs {
+        let mut attached = Attached::new(&spec.socket, FIRST, 0);
+        assert_eq!(attached.info.token, spec.token);
+        attached.wait_output(PROMPT);
+        attached.send(&format!("echo terminal-$(({} * 10))\n", spec.id));
+        attached.wait_output(&format!("terminal-{}", spec.id * 10));
+    }
+}
+
+#[test]
+fn second_holder_on_a_live_socket_is_refused() {
+    let terminals = Terminals::new();
+    let (spec, pid) = terminals.spawn(1, &[SHELL]);
+    let refused = spawn(terminals.launcher(HOLD_COMMAND), &spec);
+    assert!(matches!(refused, Err(Error::NotStarted(_))), "{refused:?}");
+    let attached = Attached::new(&spec.socket, FIRST, 0);
+    assert_eq!(attached.info.pid, pid);
+}
+
+#[test]
+fn close_all_ends_every_holder_and_clears_dead_sockets() {
+    let terminals = Terminals::new();
+    let pids: Vec<u32> = (1..=2).map(|id| terminals.spawn(id, &[SHELL]).1).collect();
+    drop(UnixListener::bind(socket_path(&terminals.dir, 9)).unwrap());
+    assert_eq!(running(&terminals.dir), pids.len());
+
+    assert_eq!(close_all(&terminals.dir), pids.len());
+    poll_until("every socket is gone", || {
+        sockets(&terminals.dir).is_empty()
+    });
+    for pid in pids {
+        poll_until("the shell is gone", || !alive(pid));
+    }
+}

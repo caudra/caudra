@@ -1,0 +1,117 @@
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::error::{Error, ProtocolError};
+use crate::protocol::{Frame, Info, Size, VERSION, read_frame};
+
+/// How long a holder may take to answer `Hello`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most input one frame carries.
+const INPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Terminal output starting at `offset`.
+    Output { offset: u64, bytes: Vec<u8> },
+    /// The shell exited with this code and its output ended.
+    Exited(i32),
+    /// The client named `instance` attached in this one's place, which the
+    /// holder then dropped.
+    Replaced { instance: String },
+}
+
+/// Reads a holder's events.
+pub struct Reader(UnixStream);
+
+/// Writes to a holder, and can end the reader.
+pub struct Writer(UnixStream);
+
+/// Attaches to the holder at `socket` as `instance`, replaying its output
+/// from `cursor` (or from the oldest it kept). A client attached before is
+/// told it was replaced and dropped.
+pub fn connect(
+    socket: &Path,
+    instance: &str,
+    cursor: u64,
+) -> Result<(Reader, Writer, Info), Error> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let hello = Frame::Hello {
+        version: VERSION,
+        instance: instance.to_owned(),
+        cursor,
+    };
+    stream.write_all(&hello.encode())?;
+    let info = match read_frame(&mut stream)? {
+        Some(Frame::Info(info)) => info,
+        Some(Frame::Refused { version, .. }) if version != VERSION => {
+            return Err(Error::Version {
+                holder: version,
+                client: VERSION,
+            });
+        }
+        Some(Frame::Refused { reason, .. }) => return Err(Error::Refused(reason)),
+        Some(_) => return Err(Error::NoInfo),
+        None => return Err(Error::HungUp),
+    };
+    if info.version != VERSION {
+        return Err(Error::Version {
+            holder: info.version,
+            client: VERSION,
+        });
+    }
+    stream.set_read_timeout(None)?;
+    Ok((Reader(stream.try_clone()?), Writer(stream), info))
+}
+
+impl Reader {
+    /// The next event. `None` means the holder hung up without an
+    /// [`Event::Exited`]: the connection ended, not the shell, which may
+    /// still run.
+    pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
+        match read_frame(&mut self.0)? {
+            None => Ok(None),
+            Some(Frame::Output { offset, bytes }) => Ok(Some(Event::Output { offset, bytes })),
+            Some(Frame::Exited(code)) => Ok(Some(Event::Exited(code))),
+            Some(Frame::Replaced { instance }) => Ok(Some(Event::Replaced { instance })),
+            Some(_) => Err(ProtocolError::Unexpected.into()),
+        }
+    }
+
+    /// Bounds how long [`Reader::next_event`] waits; `None` waits for ever.
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<(), Error> {
+        Ok(self.0.set_read_timeout(timeout)?)
+    }
+}
+
+impl Writer {
+    pub fn input(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
+            self.0.write_all(&Frame::Input(chunk.to_vec()).encode())?;
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, size: Size) -> Result<(), Error> {
+        Ok(self.0.write_all(&Frame::Resize(size).encode())?)
+    }
+
+    /// Ends the terminal's processes and then the holder, which answers
+    /// with [`Event::Exited`].
+    pub fn close(&mut self) -> Result<(), Error> {
+        Ok(self.0.write_all(&Frame::Close.encode())?)
+    }
+
+    /// Leaves the terminal running; the reader sees the end of the stream.
+    pub fn detach(&self) {
+        self.0.shutdown(Shutdown::Both).ok();
+    }
+
+    pub fn try_clone(&self) -> Result<Self, Error> {
+        Ok(Self(self.0.try_clone()?))
+    }
+}

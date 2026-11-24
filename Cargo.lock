@@ -1005,6 +1005,7 @@ dependencies = [
  "caudra-sandbox",
  "caudra-serve",
  "caudra-storage",
+ "caudra-terminal-holder",
  "caudra-terminal-host",
  "caudra-ui",
  "caudra-workcell",
@@ -1947,6 +1948,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "workspace-hack",
  "zstd",
+]
+
+[[package]]
+name = "caudra-terminal-holder"
+version = "0.2.0-preview.17"
+dependencies = [
+ "jiff",
+ "libc",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "workspace-hack",
 ]
 
 [[package]]
