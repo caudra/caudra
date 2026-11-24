@@ -15,7 +15,8 @@ import { measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
-import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "#web/terminal/touch"
+import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
+import { attachTouch, REDUCED_MOTION, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000
@@ -85,9 +86,14 @@ interface SessionOptions {
   predict?: PredictSetting
   /** Types a keyboard app's keys from their input events instead of xterm's field timer. */
   keyboardAppKeys?: boolean
+  /** A long press selects the word under the finger, and a tap clears the selection. */
+  touchSelects?: boolean
 }
 
 type InputSequence = number | null | void
+
+/** Which end of the selection a handle holds. */
+export type SelectionEnd = "start" | "end"
 
 export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard"> {
   /** The link's sequence for this input, if accepted. A WebView gets it back asynchronously. */
@@ -100,6 +106,8 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   altHeld?: (held: boolean, locked: boolean) => void
   /** Only the app, which holds Fn from its volume up key, says it. */
   fnHeld?: (held: boolean, locked: boolean) => void
+  /** A long press selected a word, where `touchSelects`. */
+  selectionStarted?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -372,6 +380,45 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     element.style.setProperty("--terminal-font-size", `${size}px`)
     refit()
   }
+  const screenGeometry = (): ScreenGeometry | null => {
+    const cell = renderService(xterm).dimensions?.css.cell
+    const screen = xterm.element?.querySelector(SCREEN)
+    if (!cell || !screen || cell.width <= 0 || cell.height <= 0) return null
+    const { left, top } = screen.getBoundingClientRect()
+    return { left, top, cellWidth: cell.width, cellHeight: cell.height, cols: xterm.cols, rows: xterm.rows }
+  }
+  const selectedSpan = (): Span | null => {
+    const range = xterm.getSelectionPosition()
+    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
+  }
+  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
+  // The cells a drag keeps selected wherever the finger goes: the word a long press chose, or the end a handle did not hold.
+  let anchor: Span | null = null
+  const dragSelection = (at: Point) => {
+    const screen = screenGeometry()
+    if (anchor === null || screen === null) return
+    const { col, row } = cellAt(at, screen)
+    selectSpan(spanning(anchor, (xterm.buffer.active.viewportY + row) * screen.cols + col))
+  }
+  const touchSelection: TouchSelection = {
+    start: (at) => {
+      const screen = screenGeometry()
+      if (screen === null) return
+      const cell = cellAt(at, screen)
+      const row = xterm.buffer.active.viewportY + cell.row
+      const line = xterm.buffer.active.getLine(row)
+      if (line === undefined) return
+      const word = wordAt(line, screen.cols, cell.col, xterm.options.wordSeparator ?? "")
+      anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
+      selectSpan(anchor)
+      host.selectionStarted?.()
+    },
+    extend: dragSelection,
+    clear: () => {
+      anchor = null
+      xterm.clearSelection()
+    },
+  }
   const touches = attachTouch(element, {
     cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
     fontSize: () => xterm.options.fontSize ?? options.fontSize,
@@ -381,6 +428,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     },
     resize: setFontSize,
     resized: host.fontSizeSettled,
+    ...(options.touchSelects ? { selection: touchSelection } : {}),
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
@@ -447,6 +495,20 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     lock: (latch: Latch) => setLatch(latch, latches[latch] === LOCKED_LATCH ? OFF_LATCH : LOCKED_LATCH),
     /** Types `text` as the keyboard does, under the latches. */
     type: (text: string) => xterm.input(text, true),
+    /** Holds the selection's `end` for a handle: `dragSelection` then moves it, keeping the cell at the other end. */
+    grabSelection: (end: SelectionEnd) => {
+      const span = selectedSpan()
+      anchor = span && (end === "end" ? { start: span.start, end: span.start + 1 } : { start: span.end - 1, end: span.end })
+    },
+    dragSelection,
+    /** The first and last selected cells on the page, or null with nothing selected. */
+    selectionCells: (): { first: CellBox; last: CellBox } | null => {
+      const span = selectedSpan()
+      const screen = screenGeometry()
+      if (span === null || screen === null || span.end <= span.start) return null
+      const { viewportY } = xterm.buffer.active
+      return { first: cellBox(span.start, viewportY, screen), last: cellBox(span.end - 1, viewportY, screen) }
+    },
     dispose: () => {
       generation++
       touches.dispose()

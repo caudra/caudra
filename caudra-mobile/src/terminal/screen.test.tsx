@@ -22,7 +22,7 @@ import { fileHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 import { CANCEL_LINK, OPEN_LINK, OPEN_LINK_ASK } from "~/terminal/targets"
-import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS, SELECTION_SETTLE_MS } from "~/terminal/use-signals"
+import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS } from "~/terminal/use-signals"
 import { DEFAULT_PREFERENCES, terminalPreferences } from "~/terminal/preferences"
 import { ESCAPE } from "~/terminal/use-terminal-keys"
 import { COPIED } from "~/ui/clipboard"
@@ -258,14 +258,14 @@ test("a program copies only once allowed, and the screen asks only once", async 
   expect(notice.mock.calls).toEqual([[COPIED], [COPIED]])
 })
 
-test("a selection copies once it rests, and says so", async () => {
+test("a selection's Copy copies at once, without asking, and says so", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
   const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
   await open()
-  await dom().onClipboard?.("se", "selection")
-  await dom().onClipboard?.("selected", "selection")
-  await act(async () => jest.advanceTimersByTime(SELECTION_SETTLE_MS))
+  await act(() => dom().onClipboard?.("selected", "selection"))
   expect(jest.mocked(setStringAsync).mock.calls).toEqual([["selected"]])
   expect(notice).toHaveBeenCalledWith(COPIED)
+  expect(ask).not.toHaveBeenCalled()
 })
 
 test("the Paste key hands the app's clipboard to the screen", async () => {
@@ -335,14 +335,12 @@ test("an answer to a program's copy after the screen went away copies nothing, a
   expect(ask).toHaveBeenCalledTimes(1)
 })
 
-test("a hidden screen copies nothing, and a selection that rests after the screen went away stays uncopied", async () => {
+test("a hidden screen copies nothing", async () => {
   const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
   await open()
-  await dom().onClipboard?.("selected", "selection")
   await blur()
   await dom().onClipboard?.("program", "osc")
-  await dom().onClipboard?.("later", "selection")
-  await act(async () => jest.advanceTimersByTime(SELECTION_SETTLE_MS))
+  await dom().onClipboard?.("selected", "selection")
   expect(setStringAsync).not.toHaveBeenCalled()
   expect(ask).not.toHaveBeenCalled()
 })

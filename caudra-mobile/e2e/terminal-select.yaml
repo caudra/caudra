@@ -1,0 +1,24 @@
+appId: ${APP_ID}
+---
+# In the shell terminal-compose.yaml left, prints a word in the middle of a row and long presses it, which selects it
+# and shows the selection's bar. The runner then checks that the long press left the keyboard down.
+- tapOn: "Compose"
+- extendedWaitUntil:
+    visible: "Insert"
+    timeout: 10000
+# awk, since the shell may be fish, which has no arithmetic expansion, and no backslash, which Maestro drops. The
+# digits keep the keyboard app from correcting the word.
+- inputText: "tput cols | awk '{print sprintf(\"%\" int($1/2+3) \"s\", \"word42\")}'"
+- tapOn:
+    text: "Send"
+    above: "Paste"
+- extendedWaitUntil:
+    visible: " +word42"
+    timeout: 30000
+- tapOn: "Compose"
+- assertNotVisible: "Insert"
+# Maestro long presses the middle of the mirrored row, where the word is.
+- longPressOn: " +word42"
+- extendedWaitUntil:
+    visible: "Select all"
+    timeout: 10000

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { Project, Worktree } from "@/projects/api"
 import type { OpenTarget } from "@/terminal/open"
 
-import { isWebLink, targetPlace } from "./targets"
+import { isWebLink, selectedTarget, targetPlace } from "./targets"
 
 const NODE = "n".repeat(43)
 const TARGET: OpenTarget = { worktree: "tree", root: "/repo", branch: "main", loose: false, path: "src/main.rs", line: 4, column: 2 }
@@ -19,6 +19,19 @@ test.each([
   ["https://", false],
 ])("%s is a web link: %p", (url, web) => {
   expect(isWebLink(url)).toBe(web)
+})
+
+test.each([
+  ["a web link", " https://caudra.ai/docs\n", { url: "https://caudra.ai/docs" }],
+  ["a file at a line", "src/main.rs:4:2", { file: { path: "src/main.rs", line: 4, column: 2 } }],
+  ["a file", "notes.md", { file: { path: "notes.md" } }],
+  ["a word", "hello", null],
+  ["two files", "a.rs b.rs", null],
+  ["a file among words", "see a.rs", null],
+  ["a link among words", "see https://caudra.ai", null],
+  ["a script link", "javascript:alert(1)", null],
+])("selected %s opens %j", (_, text, target) => {
+  expect(selectedTarget(text)).toEqual(target)
 })
 
 test("a file opens in the instance that lists its worktree, at its line", () => {
