@@ -16,6 +16,8 @@ use caudra_acp::{
 };
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_config::Feature;
+#[cfg(unix)]
+use caudra_serve::TerminalHolders;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
@@ -462,6 +464,8 @@ pub fn run(
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
+    #[cfg(unix)]
+    let terminal_holders = TerminalHolders::of_server(&storage);
     let projects = Projects::new(
         storage,
         Backend::select(&worktrees, None),
@@ -473,6 +477,8 @@ pub fn run(
         browser.allow_unsandboxed,
     )
     .with_code_intel(code_intel);
+    #[cfg(unix)]
+    let projects = projects.holding_terminals(terminal_holders);
 
     let access = Access {
         allowed_hosts: serve.allowed_hosts,

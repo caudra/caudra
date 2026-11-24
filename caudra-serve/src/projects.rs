@@ -65,6 +65,8 @@ use crate::removals::{
 };
 use crate::roots::Roots;
 use crate::sessions::{HostSessions, SessionVisibility};
+#[cfg(unix)]
+use crate::terminal::TerminalHolders;
 use crate::terminal::{TerminalId, Terminals, Unclaimed};
 use crate::workbench::intel::Intel;
 use crate::workbench::{CaudraDirs, RemoteRef};
@@ -1083,6 +1085,9 @@ pub struct Projects {
     databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
+    /// Where terminals run so they outlive the server, when they do.
+    #[cfg(unix)]
+    terminal_holders: Option<TerminalHolders>,
     caudra_dirs: CaudraDirs,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
@@ -1245,6 +1250,8 @@ impl Projects {
             code_hosts: Mutex::default(),
             databases: Mutex::default(),
             roots: None,
+            #[cfg(unix)]
+            terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
             pause: None,
@@ -1262,6 +1269,28 @@ impl Projects {
 
     pub(crate) fn terminals(&self) -> Arc<Terminals> {
         Arc::clone(&self.terminals)
+    }
+
+    /// Starts terminals in holder processes in `holders`, which outlive the
+    /// server, and has the server adopt those a server before left there.
+    #[cfg(unix)]
+    pub fn holding_terminals(mut self, holders: Option<TerminalHolders>) -> Self {
+        self.terminal_holders = holders;
+        self.terminals = Arc::new(self.new_terminals());
+        self
+    }
+
+    fn new_terminals(&self) -> Terminals {
+        let terminals = match &self.roots {
+            Some(roots) => Terminals::within(Arc::clone(roots), self.changes.clone()),
+            None => Terminals::new(self.changes.clone()),
+        };
+        #[cfg(unix)]
+        let terminals = match &self.terminal_holders {
+            Some(holders) => terminals.holding(holders.clone()),
+            None => terminals,
+        };
+        terminals
     }
 
     pub fn with_code_intel(mut self, config: CodeIntelConfig) -> Self {
@@ -1314,8 +1343,8 @@ impl Projects {
     /// Lists, adds and opens terminals in only what lies under `roots`, as
     /// a node that serves its hubs does.
     pub(crate) fn within(mut self, roots: Arc<Roots>) -> Self {
-        self.terminals = Arc::new(Terminals::within(Arc::clone(&roots), self.changes.clone()));
         self.roots = Some(roots);
+        self.terminals = Arc::new(self.new_terminals());
         self
     }
 

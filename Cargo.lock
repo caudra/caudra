@@ -1847,6 +1847,7 @@ dependencies = [
  "caudra-proxy",
  "caudra-relay",
  "caudra-storage",
+ "caudra-terminal-holder",
  "caudra-terminal-host",
  "crossterm",
  "flate2",

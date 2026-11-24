@@ -297,6 +297,8 @@ impl LinkedProcess {
             projects.changing(),
             projects.browsers(),
         );
+        #[cfg(unix)]
+        terminals.adopt();
         if kind == ProcessKind::Headless {
             let _context = runtime.enter();
             let signals = StopSignals::register()?;

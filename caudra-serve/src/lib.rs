@@ -181,6 +181,8 @@ pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
 pub use take_over::move_to_server;
+#[cfg(unix)]
+pub use terminal::TerminalHolders;
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
@@ -671,6 +673,8 @@ impl Server {
         let stop_deadline = socket_limits.stop_deadline;
         let sockets = Arc::new(Sockets::new(socket_limits));
         let terminals = projects.terminals();
+        #[cfg(unix)]
+        terminals.adopt();
         let projects = Arc::new(projects);
         let info = ServerInfo {
             version: VERSION.to_owned(),

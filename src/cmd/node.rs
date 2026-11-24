@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_agent::worktree::Backend;
+#[cfg(unix)]
+use caudra_serve::TerminalHolders;
 use caudra_serve::{
     HeadlessNode, HostSessions, LinkStore, LiveNodePolicy, NodeLabel, NodeParts, NodePolicy,
     Projects, Roots, StatusFeed, print_line,
@@ -119,6 +121,8 @@ fn node_parts(
         browser.allow_unsandboxed,
     )
     .with_code_intel(code_intel);
+    #[cfg(unix)]
+    let projects = projects.holding_terminals(TerminalHolders::of_node(&storage));
     let parts = NodeParts {
         state_dir: storage,
         acp: host,

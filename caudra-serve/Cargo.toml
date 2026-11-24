@@ -74,6 +74,7 @@ zip = { workspace = true }
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+caudra-terminal-holder = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "net", "std", "system"] }
 
