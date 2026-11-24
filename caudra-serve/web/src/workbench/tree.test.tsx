@@ -11,7 +11,7 @@ import type { HostedWorkbench } from "./editors"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import { Listings } from "./listings"
-import { FileTree } from "./tree"
+import { FileTree, HAS_NOTES, SHOW_NOTES_FILES } from "./tree"
 import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -23,6 +23,9 @@ const LISTINGS: Record<string, Tree> = {
   "src/app": { entries: [entry("src/app/view.ts", "file"), entry(TARGET, "file")], truncated: false },
   "src/lib": { entries: [], truncated: false },
 }
+const IMAGE = "shot.png"
+const IMAGE_NOTES = "shot.png.caudra.json"
+const NOTES_SETTING = "caudra-files-notes"
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
@@ -32,6 +35,7 @@ beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 afterEach(() => {
   jest.useRealTimers()
   unmountAll()
+  localStorage.removeItem(NOTES_SETTING)
 })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
@@ -183,6 +187,18 @@ test("a right click on the tree's empty space opens the tree's own menu", async 
   expect(ROOT_ITEMS.every(label => menuItem(label))).toBe(true)
   expect(document.querySelector('[role="menuitemcheckbox"]')?.textContent).toBe("Show ignored files")
   expect(menuItem("Rename…")).toBeUndefined()
+})
+
+test("a file with notes shows a badge, and its notes file is listed only once the tree's menu shows notes files", async () => {
+  await mountInApp(<Files />)
+  await act(async () => relist("", { entries: [entry(IMAGE, "file"), entry(IMAGE_NOTES, "file")], truncated: false }))
+  expect(item(IMAGE)!.querySelector(`[aria-label="${HAS_NOTES}"]`)).not.toBeNull()
+  expect(item(IMAGE_NOTES)).toBeUndefined()
+
+  await rightClick(document.querySelector('[aria-label="File tree"]')!)
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find(element => element.textContent === SHOW_NOTES_FILES)!.click())
+
+  expect(item(IMAGE_NOTES)).toBeDefined()
 })
 
 test.each<[string, boolean]>([

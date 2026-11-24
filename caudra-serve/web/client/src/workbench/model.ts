@@ -1,3 +1,4 @@
+import { isSidecar, originalPath, sidecarPath } from "@/annotate/sidecar"
 import type { DiffTarget } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
 import { within } from "@/lib/paths"
@@ -37,7 +38,7 @@ export function browsable(project: Project): Worktree[] {
   return project.worktrees ?? [folderOf(project)]
 }
 
-export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean }
+export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean; annotated?: true }
 export type TextSnapshot = { kind: "text"; contents: string; hash: string }
 export type Snapshot = TextSnapshot | { kind: "binary"; bytes: number; contentType: string; hash: string }
 export type Document = {
@@ -100,11 +101,16 @@ function newestFirst(entries: TreeEntry[]): TreeEntry[] {
   return [...folders, ...files]
 }
 
-export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>, order: TreeOrder = "name"): TreeRow[] {
+/** The rows the tree shows. A file with notes beside it is `annotated`, and the notes file is listed
+ * only with `sidecars`, or when the file it annotates is not beside it. */
+export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>, order: TreeOrder = "name", sidecars = true): TreeRow[] {
   const rows: TreeRow[] = []
   function visit(parent: string, depth: number) {
     const entries = children[parent]?.entries ?? []
+    const paths = new Set(entries.map(entry => entry.path))
     for (const entry of order === "newest" ? newestFirst(entries) : entries) {
+      if (!sidecars && isSidecar(entry.path) && paths.has(originalPath(entry.path))) continue
+      const annotated = entry.kind !== "directory" && paths.has(sidecarPath(entry.path))
       let last = entry
       const parents = [entry.path]
       const labels = [entry.path.split("/").at(-1)!]
@@ -116,7 +122,7 @@ export function projectTree(children: Record<string, Tree>, expanded: ReadonlySe
         labels.push(last.path.split("/").at(-1)!)
       }
       const open = parents.some(path => expanded.has(path))
-      rows.push({ ...last, parents, label: labels.join("/"), depth, expanded: open })
+      rows.push({ ...last, parents, label: labels.join("/"), depth, expanded: open, ...(annotated && { annotated: true as const }) })
       if (last.kind === "directory" && open) visit(last.path, depth + 1)
     }
   }

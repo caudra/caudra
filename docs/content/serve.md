@@ -631,6 +631,16 @@ A file under **Merge Changes** opens in the merge editor, and **Open in Merge Ed
 
 A file tab tints each block of conflict markers, `<<<<<<<` to `>>>>>>>` with an optional `|||||||` base, and puts **Accept Current**, **Accept Incoming**, and **Accept Both** above it. This works in any file, and each choice is one undo step. In a file with a merge conflict, **Compare** opens the merge editor at that conflict. A bar below the editor counts the conflicts and has **Previous** and **Next**.
 
+#### Image notes
+
+**Annotate** on an image tab opens the [image editor](#image-editor) over the image. **Save notes** writes your marks to a notes file beside the image, named after it with `.caudra.json` added, such as `shot.png.caudra.json`. The image itself never changes. The tab draws saved marks over the image, and **Annotate** opens them again for editing. When the notes file changed on disk while you edited it, Caudra keeps your marks in the editor and saves nothing. Cancel, then annotate again to see the new notes.
+
+The notes file records the image's hash. When the image changed after the notes were made, the tab says so and still shows the notes, which may no longer line up. Notes written by a newer version of Caudra open read-only, and a notes file Caudra cannot read stays as it is. Caudra keeps fields it does not know when it saves.
+
+In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.
+
+**Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. The copy is left out when it is larger than an attachment can be. When the agent reads a notes file, it gets the notes in words below the file's text.
+
 ### Workbench API (experimental)
 
 Authenticated clients can browse and edit a checkout through `/api/n/self/worktrees/<id>/`. The main checkout uses its listed worktree ID too, and a project outside Git uses its project ID, where the `git/` routes answer `422 Unprocessable Entity`. The browser's Files and Changes panels use these endpoints.

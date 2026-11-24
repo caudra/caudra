@@ -42,6 +42,14 @@ describe("file tree projection", () => {
     expect(projectTree(children, new Set(), "newest").map(row => row.path)).toEqual(["drafts", "archive", "b.md", "c.md", "d.md", "a.md"])
   })
 
+  test.each([
+    [true, [["shot.png", true], ["shot.png.caudra.json", false], ["stray.png.caudra.json", false]]],
+    [false, [["shot.png", true], ["stray.png.caudra.json", false]]],
+  ])("a file with notes beside it is marked, and its notes file is listed only when shown (%s)", (sidecars, rows) => {
+    const children = { "": tree(entry("shot.png", "file"), entry("shot.png.caudra.json", "file"), entry("stray.png.caudra.json", "file")) }
+    expect(projectTree(children, new Set(), "name", sidecars).map(row => [row.path, row.annotated === true])).toEqual(rows)
+  })
+
   test("decorates ancestors and gives the working tree status precedence", () => {
     const status: GitStatus = { ...EMPTY_STATUS, untracked: [{ path: "new.txt", status: "U" }], staged: [{ path: "src/app/main.rs", status: "A" }], unstaged: [{ path: "src/app/main.rs", status: "M" }, { path: "src/old.rs", status: "D" }] }
     expect(Object.fromEntries(statusDecorations(status))).toEqual({ "new.txt": "U", "src/app/main.rs": "M", "src/app": "M", src: "M", "src/old.rs": "D" })
