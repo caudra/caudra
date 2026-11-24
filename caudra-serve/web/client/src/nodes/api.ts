@@ -5,10 +5,11 @@ import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { CONNECT_INTERFACE, pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
 import { routeSchema } from "@/lib/route"
-import type { Fetch, TokenStorage } from "@/store/shell"
+import type { Fetch, ServerInfo, TokenStorage } from "@/store/shell"
 
 export const NODES_PATH = "/api/nodes"
 export const INVITATIONS_PATH = "/api/nodes/invitations"
+export const HUB_PATH = "/api/hub"
 /** What the server answers while it links no process, with why in its body. */
 export const LINKING_UNAVAILABLE = 503
 export const NO_LINKING = "This server links no processes now."
@@ -94,6 +95,8 @@ export interface NodesApi {
   rename: (id: NodeId, label: string) => Promise<LinkedNode>
   grant: (id: NodeId, scopes: string[]) => Promise<LinkedNode>
   revoke: (id: NodeId) => Promise<void>
+  /** Names the hub `label`, or by its host name for null, and answers the server's info. */
+  renameHub: (label: string | null) => Promise<ServerInfo>
 }
 
 export function nodePath(id: NodeId): string {
@@ -133,6 +136,14 @@ export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
     grant: (id, scopes) => change(id, { scopes }),
     revoke: async (id) => {
       await send(nodePath(id), { method: "DELETE" })
+    },
+    renameHub: async (label) => {
+      const renamed = await signed(HUB_PATH, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label }),
+      })
+      return (await renamed.json()) as ServerInfo
     },
   }
 }

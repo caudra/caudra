@@ -63,6 +63,7 @@ const OLD_BUILD = "a".repeat(64)
 const INFO: ServerInfo = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false, web_ui: BUILD }
 const OLD_VERSION = "0.1.9"
 const RESTARTED_AT = "2026-11-09T01:00:00Z"
+const RENAMED_HUB = "Studio"
 const PROJECT: Project = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
 const TERMINAL: TerminalInfo = { id: 1, cwd: "/work/p1", command: null, exited: false }
 const NEWS: BrowserNews = { node: SELF_NODE, project: PROJECT.id, running: true, tabs: [], install: { state: "idle" } }
@@ -298,6 +299,20 @@ test.each<[string, string | null, ServerInfo]>([
 
   expect(store.getState().info).toMatchObject({ pid: info.pid + 1, started_at: RESTARTED_AT })
   expect(announced).toEqual([])
+})
+
+test("info told after the stream opened renames the hub", async () => {
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response])
+  store.getState().followEvents()
+  opened.send(frame(INFO_EVENT, INFO))
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().statusLive)
+
+  opened.send(frame(INFO_EVENT, { ...INFO, name: RENAMED_HUB }))
+  await until(() => store.getState().info?.name === RENAMED_HUB)
+
+  expect(store.getState().info).toEqual({ ...INFO, name: RENAMED_HUB })
 })
 
 test("sessions are listed again only when a node's clock moved, and not for a renewed stream's opening", async () => {

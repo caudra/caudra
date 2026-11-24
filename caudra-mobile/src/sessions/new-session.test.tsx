@@ -44,6 +44,7 @@ const mockLeave = jest.fn()
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
+jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" }))
 
 beforeEach(() => {
   mockLeave.mockReset()

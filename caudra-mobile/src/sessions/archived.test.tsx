@@ -15,6 +15,7 @@ const OLDER: ListedSession = { id: "older", cwd: "/repo", title: "Bump the versi
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
+jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" }))
 afterEach(() => { jest.restoreAllMocks() })
 
 function answerAlert(text: string) {

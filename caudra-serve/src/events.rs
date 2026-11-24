@@ -641,8 +641,9 @@ struct Sources {
     host: Arc<dyn AcpConnector>,
     state_dir: StateDir,
     links: Option<Arc<LinkHub>>,
-    /// The data of every stream's first event.
-    info: String,
+    /// The server's info, every stream's first event and told again as the
+    /// hub is renamed.
+    info: watch::Receiver<ServerInfo>,
     /// The server's own node's projects, and through them its terminals and
     /// browsers.
     projects: Arc<Projects>,
@@ -676,7 +677,7 @@ impl EventHub {
         host: Arc<dyn AcpConnector>,
         state_dir: StateDir,
         links: Option<Arc<LinkHub>>,
-        info: &ServerInfo,
+        info: watch::Receiver<ServerInfo>,
         projects: Arc<Projects>,
         devices: watch::Receiver<u64>,
         stop: CancellationToken,
@@ -687,7 +688,7 @@ impl EventHub {
             host,
             state_dir,
             links,
-            info: json(info),
+            info,
             projects,
             clock: Arc::default(),
             devices,
@@ -717,6 +718,8 @@ impl Sources {
         let mut changes = self.projects.changes().subscribe();
         let mut seen = Seen::default();
         let mut devices = self.devices.clone();
+        let mut server = self.info.clone();
+        let mut info = json(&*server.borrow_and_update());
         let mut sent = Told::default();
         let mut lists = Lists::default();
         let mut listed_for: Option<Versions> = None;
@@ -762,6 +765,10 @@ impl Sources {
                 () = linked_changes(self.links.as_deref()), if open => {}
                 Ok(()) = changes.changed(), if asking => {}
                 Ok(()) = devices.changed(), if open => {}
+                Ok(()) = server.changed(), if open => {
+                    info = json(&*server.borrow_and_update());
+                    streams.retain(|stream| stream.opening.is_some() || stream.send(INFO_EVENT, &info));
+                }
                 Some(asked) = polls.join_next() => {
                     if let Some(asked) = self.settle(asked) {
                         lists.clock = Some(asked.clock);
@@ -836,7 +843,7 @@ impl Sources {
                 waiting = unpolled;
                 streams.extend(polled);
             }
-            tell(&mut streams, &self.info, &sent, &current);
+            tell(&mut streams, &info, &sent, &current);
             sent = current;
         }
     }
@@ -1097,9 +1104,9 @@ impl Seen {
 }
 
 /// The events that tell what changed from `sent` to `current`, a session
-/// that closed and a browser that went included. The server's info never
-/// changes, so it is never among them, and a node no longer linked is told
-/// nothing more.
+/// that closed and a browser that went included. The server's info is told
+/// apart, as the hub is renamed, and a node no longer linked is told nothing
+/// more.
 fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let changed = current
         .sessions
@@ -1339,6 +1346,7 @@ mod tests {
 
     use super::*;
     use crate::devices::DEVICES_PATH;
+    use crate::hub_name::HUB_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
     use crate::test_server::{Echo, Hang, TestServer, no_status, projects_of, self_path};
@@ -1365,6 +1373,9 @@ mod tests {
     /// Far past the age of any stream a test runs.
     const NEVER_AGES: Duration = Duration::from_secs(24 * 60 * 60);
     const CLOSE_CYCLES: usize = 1_000;
+    const HUB_LABEL: &str = "Studio";
+    const HUB_LABEL_FIELD: &str = "label";
+    const HUB_NAME_FIELD: &str = "name";
     /// The server's info, a snapshot of the sessions, one list of the nodes
     /// and the devices clock.
     const OPENING_EVENTS: usize = 4;
@@ -1499,7 +1510,7 @@ mod tests {
             feed: no_status(),
             host,
             links: None,
-            info: SERVER_INFO.to_owned(),
+            info: watch::Sender::new(ServerInfo::default()).subscribe(),
             projects: Arc::new(projects_of(&state_dir)),
             clock: Arc::default(),
             state_dir,
@@ -2542,6 +2553,25 @@ mod tests {
             .as_u64()
             .unwrap();
         assert!(told > opened, "{told} <= {opened}");
+    }
+
+    #[test]
+    fn a_renamed_hub_is_told_to_an_open_stream() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        events.next_named(&server, INFO_EVENT);
+
+        let reply = server.send(Method::PATCH, HUB_PATH, |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({ HUB_LABEL_FIELD: HUB_LABEL }))
+        });
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            events.next_named(&server, INFO_EVENT)[HUB_NAME_FIELD],
+            HUB_LABEL
+        );
     }
 
     #[test]

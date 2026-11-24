@@ -7,6 +7,7 @@ import { nodeOf } from "@/lib/node"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { deleteEffect, deleteTitle } from "@/sessions/delete"
 import { useApp } from "@/store"
+import { useServerName } from "~/servers/use-server-name"
 import { chatHref } from "~/navigation/routes"
 import { placeLine } from "~/sessions/session-row"
 import { ActionMenu } from "~/ui/action-menu"
@@ -33,7 +34,8 @@ function failed(error: unknown) {
 
 function ArchivedRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
-  const place = useApp((state) => placeLine(state, session))
+  const serverName = useServerName()
+  const place = useApp((state) => placeLine(state, session, serverName))
   const busy = useApp((state) => state.sessionActionBusy)
   const changeSession = useApp((state) => state.changeSession)
   const deleteSessions = useApp((state) => state.deleteSessions)

@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { nodeIdSchema } from "@/lib/node"
 import {
+  HUB_PATH,
   INVITATIONS_PATH,
   LINKING_UNAVAILABLE,
   linkCommand,
@@ -14,7 +15,7 @@ import {
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, HUB, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, versionSkew } from "#web/nodes/nodes-panel"
 import type { Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
@@ -32,6 +33,9 @@ const SECOND_MS = 1000
 const NO_CONTENT = 204
 const NOT_FOUND = 404
 const NODE_CARD = '[data-testid="node-card"]'
+const HUB_CARD = '[data-testid="hub-card"]'
+const HUB_HOST = "gpu-01"
+const INFO = { version: HUB_VERSION, pid: 1, started_at: "", ephemeral: false, host: HUB_HOST }
 const RELAY_QUIC: Route = { path: "relay", transport: "quic", protocol: "h3", since: SEEN }
 const LAN_TCP: Route = { path: "lan", transport: "tcp", protocol: "http/1.1", since: SEEN }
 const CLOSED_POLICY: NodePolicy = { revision: 0, paused: true, allow_new_sessions: false, roots: [], services: [], max_permission_mode: "ask" }
@@ -96,6 +100,11 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, connect
   const paired = new Map(nodes.map((node) => [node.id, node]))
   const asked: { method: string; path: string; body?: unknown }[] = []
   const fetch = async (path: string, init?: RequestInit) => {
+    if (path === HUB_PATH) {
+      const body = JSON.parse(String(init!.body)) as { label: string | null }
+      asked.push({ method: init!.method!, path, body })
+      return Response.json({ ...INFO, name: body.label ?? HUB_HOST })
+    }
     if (!path.startsWith(NODES_PATH)) {
       return new Promise<Response>(() => undefined)
     }
@@ -147,7 +156,7 @@ function hubStore(fetch: (path: string, init?: RequestInit) => Promise<Response>
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ connection: "online", info: { version: HUB_VERSION, pid: 1, started_at: "", ephemeral: false } })
+  store.setState({ connection: "online", info: { ...INFO, name: HUB_HOST } })
   return store
 }
 
@@ -239,6 +248,52 @@ test.each([
   await act(() => store.getState().refreshNodes())
 
   expect(await menuOf(cardOf(container, node))).toEqual(actions)
+})
+
+test.each([
+  ["with nodes paired", fakeHub([REMOTE, LOCAL])],
+  ["while it links nothing", fakeHub([REMOTE], REASON)],
+])("the hub's own card comes first, named and marked as the hub, %s", async (_, hub) => {
+  const store = hubStore(hub.fetch)
+  const container = mount(store, <NodeList />)
+
+  await act(() => store.getState().refreshNodes())
+
+  const card = container.querySelector<HTMLElement>(HUB_CARD)!
+  expect(container.querySelector<HTMLElement>("li")).toBe(card)
+  expect(card.querySelector('[data-testid="hub-label"]')?.textContent).toBe(HUB_HOST)
+  expect(card.querySelector('[data-testid="hub-chip"]')?.textContent).toBe(HUB)
+  expect(card.textContent).not.toContain(THIS_MACHINE)
+})
+
+test("renaming the hub saves the trimmed name, and its host name comes back on reset", async () => {
+  const hub = fakeHub([])
+  const store = hubStore(hub.fetch)
+  const container = mount(store, <NodeList />)
+  const card = () => container.querySelector<HTMLElement>(HUB_CARD)!
+  const label = () => card().querySelector('[data-testid="hub-label"]')?.textContent
+
+  expect(await menuOf(card())).toEqual(["rename-hub"])
+  await click(document.querySelector('[data-testid="rename-hub"]'))
+  const input = card().querySelector("input")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, ` ${RENAMED} `)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => card().querySelector<HTMLFormElement>('[data-testid="rename-hub-form"]')!.requestSubmit())
+  await act(async () => undefined)
+
+  expect(hub.asked).toContainEqual({ method: "PATCH", path: HUB_PATH, body: { label: RENAMED } })
+  expect(label()).toBe(RENAMED)
+  expect(card().textContent).toContain(HUB_HOST)
+  expect(card().querySelector("form")).toBeNull()
+
+  expect(await menuOf(card())).toEqual(["rename-hub", "reset-hub-name"])
+  await click(document.querySelector('[data-testid="reset-hub-name"]'))
+  await act(async () => undefined)
+
+  expect(hub.asked).toContainEqual({ method: "PATCH", path: HUB_PATH, body: { label: null } })
+  expect(label()).toBe(HUB_HOST)
 })
 
 test("a hub with no nodes says how to pair one", async () => {

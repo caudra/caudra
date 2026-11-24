@@ -100,7 +100,7 @@ export function Devices() {
   }
 
   return (
-    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-3 p-4" contentContainerStyle={bottomInset} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}>
+    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-3 p-4" contentContainerStyle={bottomInset} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}>
       <Text className="text-sm text-muted-foreground">{DEVICES_DETAIL}</Text>
       {notSaved && <Notice tone="danger" text={UNSAVED_SIGN_OUTS[notSaved]} />}
       {error && <Notice tone="danger" text={error} />}

@@ -1,4 +1,4 @@
-import { MonitorIcon } from "lucide-react"
+import { MonitorIcon, ServerIcon } from "lucide-react"
 import { cn } from "cn"
 import { useState, type ReactNode } from "react"
 
@@ -8,17 +8,17 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { PLACE_SEPARATOR } from "@/projects/api"
-import { nodeLabel, useApp } from "@/store"
+import { machineLabel, useApp } from "@/store"
 
 export const SHOW_ALL = "Show all"
 export const SHOW_FEWER = "Show fewer"
 const LOADING = "Loading…"
 
-/** The machine `node` names, unless it is this server. */
+/** The machine `node` names, as `machineLabel` names it. */
 export function MachineBadge({ node }: { node: NodeId }) {
-  const label = useApp((state) => (node === SELF_NODE ? null : nodeLabel(state, node)))
+  const label = useApp((state) => machineLabel(state, node))
   if (label === null) return null
-  return <StatusPill tone="muted" size="sm" icon={MonitorIcon} label={label} data-testid="machine-badge" />
+  return <StatusPill tone="muted" size="sm" icon={node === SELF_NODE ? ServerIcon : MonitorIcon} label={label} data-testid="machine-badge" />
 }
 
 /** A row that opens what it names, with what it says below its name. While `unavailable`

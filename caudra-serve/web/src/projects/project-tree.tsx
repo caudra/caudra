@@ -43,7 +43,6 @@ import { copy } from "#web/lib/clipboard"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "#web/nodes/machine"
-import { THIS_MACHINE } from "#web/nodes/nodes-panel"
 import { baseName } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "#web/projects/jump"
@@ -61,6 +60,7 @@ import {
   ADDING,
   machineOf,
   machineReachable,
+  hubName,
   nodeLabel,
   projectsOf,
   refusalRow,
@@ -484,7 +484,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
 /** The name the sidebar gives `node`'s projects, with its state while it
  * cannot be reached. */
 function machineHeading(state: AppState, node: NodeId, alone: boolean): string {
-  if (node === SELF_NODE) return alone ? PROJECTS_LABEL : THIS_MACHINE
+  if (node === SELF_NODE) return alone ? PROJECTS_LABEL : hubName(state)
   const reach = machineOf(state, node)?.reach ?? "online"
   const label = nodeLabel(state, node)
   return reach === "online" ? label : `${label} · ${REACH_TEXT[reach]}`

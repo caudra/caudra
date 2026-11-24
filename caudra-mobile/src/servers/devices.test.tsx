@@ -1,15 +1,15 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { Alert, type AlertButton } from "react-native"
-import { fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 
 import type { Device } from "@/devices/api"
 import { NOT_SAVED, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { nodeIdSchema } from "@/lib/node"
 import { lastRouteLabel, ROUTE_PATHS, routeLabel, routesLabel, type Route } from "@/lib/route"
 import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance } from "@/nodes/api"
-import { OFFLINE, ONLINE, StoreContext, type AppState, type AppStore, type NodeListing } from "@/store"
+import { OFFLINE, ONLINE, StoreContext, type AppState, type AppStore, type NodeListing, type ServerInfo } from "@/store"
 import { Devices, NO_DEVICES, SIGN_OUT_DEVICE_DETAIL, signOutTitle, THIS_DEVICE } from "~/servers/devices"
-import { NO_LINKED_MACHINES } from "~/servers/linked-machines"
+import { HUB, NO_LINKED_MACHINES, SHARED_NAME, USE_HOST_NAME } from "~/servers/linked-machines"
 import { SIGN_OUT } from "~/servers/sign-out"
 import { quietStore } from "~/test/quiet-store"
 
@@ -30,6 +30,10 @@ const WORK_LAPTOP: LinkedNode = {
   sessions: { total: 0, offline: 0 }, scopes: [], created_at: 0, last_seen: 0, revoked_at: null,
 }
 const DESKTOP: LinkedNode = { ...WORK_LAPTOP, id: nodeIdSchema.parse("b".repeat(43)), label: "desktop", online: false, instances: [] }
+const HOST = "dev-box"
+const HUB_NAME = "Studio"
+const INFO: ServerInfo = { version: "1", pid: 1, started_at: SEEN, ephemeral: false, host: HOST, name: HOST }
+const REFUSAL = "The name is too long."
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
@@ -43,7 +47,17 @@ async function show(devices: Device[], nodeListing: NodeListing = { kind: "liste
   const store = quietStore()
   const refreshDevices = jest.fn<AppState["refreshDevices"]>(async () => store.setState({ devices }))
   const refreshNodes = jest.fn<AppState["refreshNodes"]>(async () => store.setState({ nodeListing }))
-  store.setState({ refreshDevices, refreshNodes, signOutDevice: jest.fn<AppState["signOutDevice"]>(async () => {}) })
+  store.setState({
+    info: INFO,
+    refreshDevices,
+    refreshNodes,
+    signOutDevice: jest.fn<AppState["signOutDevice"]>(async () => {}),
+    renameHub: jest.fn<AppState["renameHub"]>(async (label) => {
+      store.setState({ info: { ...INFO, name: label ?? HOST } })
+      return true
+    }),
+    renameNode: jest.fn<AppState["renameNode"]>(async () => true),
+  })
   await render(
     <StoreContext value={store}>
       <Devices />
@@ -139,4 +153,59 @@ test.each<[string, NodeListing, string]>([
   await show([PHONE], listing)
   expect(screen.getByText(text)).toBeOnTheScreen()
   expect(screen.queryByTestId("node-instance")).toBeNull()
+})
+
+test("the server comes first as the hub, and Save renames it for every device", async () => {
+  const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP] })
+  const hub = screen.getByTestId("node-hub")
+  expect(hub).toHaveTextContent(`${HOST}${HUB}`)
+  await fireEvent.press(screen.getByLabelText(`Rename ${HOST}`))
+  expect(screen.getByText(SHARED_NAME)).toBeOnTheScreen()
+  expect(screen.queryByTestId("hub-name-reset")).toBeNull()
+
+  await fireEvent.changeText(screen.getByTestId("hub-name-input"), ` ${HUB_NAME} `)
+  await fireEvent.press(screen.getByTestId("hub-name-save"))
+
+  expect(store.getState().renameHub).toHaveBeenCalledWith(HUB_NAME)
+  expect(screen.queryByTestId("rename-hub")).toBeNull()
+  expect(screen.getByTestId("node-hub")).toHaveTextContent(HUB_NAME, { exact: false })
+})
+
+test("a renamed hub offers its host name back", async () => {
+  const store = await show([PHONE])
+  await act(() => store.setState({ info: { ...INFO, name: HUB_NAME } }))
+  await fireEvent.press(screen.getByLabelText(`Rename ${HUB_NAME}`))
+  await fireEvent.press(screen.getByText(USE_HOST_NAME))
+  expect(store.getState().renameHub).toHaveBeenCalledWith(null)
+  expect(screen.getByTestId("node-hub")).toHaveTextContent(HOST, { exact: false })
+})
+
+test("a paired machine can be renamed, and the server's own processes and revoked machines cannot", async () => {
+  const local = { ...DESKTOP, kind: "local" as const }
+  const revoked = { ...WORK_LAPTOP, id: nodeIdSchema.parse("c".repeat(43)), label: "old-laptop", revoked_at: 1 }
+  const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP, local, revoked] })
+  expect(screen.queryByLabelText(`Rename ${local.label}`)).toBeNull()
+  expect(screen.queryByLabelText(`Rename ${revoked.label}`)).toBeNull()
+
+  await fireEvent.press(screen.getByLabelText(`Rename ${WORK_LAPTOP.label}`))
+  await fireEvent.changeText(screen.getByTestId("node-name-input"), "build-box")
+  await fireEvent.press(screen.getByTestId("node-name-save"))
+
+  expect(store.getState().renameNode).toHaveBeenCalledWith(WORK_LAPTOP.id, "build-box")
+  expect(screen.queryByTestId(`rename-node-${WORK_LAPTOP.id}`)).toBeNull()
+})
+
+test("a name the hub refuses keeps the sheet open and says why", async () => {
+  const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP] })
+  const refuse = jest.fn<AppState["renameNode"]>(async () => {
+    store.setState({ nodesError: REFUSAL })
+    return false
+  })
+  await act(() => store.setState({ renameNode: refuse }))
+  await fireEvent.press(screen.getByLabelText(`Rename ${WORK_LAPTOP.label}`))
+  await fireEvent.changeText(screen.getByTestId("node-name-input"), "build-box")
+  await fireEvent.press(screen.getByTestId("node-name-save"))
+
+  expect(screen.getByTestId(`rename-node-${WORK_LAPTOP.id}`)).toBeOnTheScreen()
+  expect(within(screen.getByTestId(`rename-node-${WORK_LAPTOP.id}`)).getByRole("alert")).toHaveTextContent(REFUSAL)
 })

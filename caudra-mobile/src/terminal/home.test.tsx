@@ -12,7 +12,6 @@ import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
 import type { TerminalInfo } from "@/terminal/api"
 import Home from "~/app/index"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
-import { THIS_MACHINE } from "~/sessions/new-session"
 import { SESSIONS } from "~/sessions/session-list"
 import { OFFLINE } from "~/terminal/new-terminal"
 import { RUNNING_TERMINALS } from "~/terminal/running"
@@ -33,7 +32,9 @@ const SESSION: ListedSession = { id: "live", cwd: ROOT, title: "Ship the release
 const OSC_TITLE = "vim notes.md"
 const STARTED = 7
 const REFUSAL = "No such directory"
-const mockRegistry = createStore(() => ({ servers: [] }))
+const SERVER_ID = "srv"
+const HUB = "Studio"
+const mockRegistry = createStore(() => ({ servers: [{ id: SERVER_ID, name: "127.0.0.1", hostName: HUB, addresses: [], lastWorking: null }] }))
 
 jest.mock("expo-router", () => ({
   Stack: { Screen: ({ options }: { options: { headerRight?: (props: { tintColor?: string }) => unknown } }) => options.headerRight?.({}) ?? null },
@@ -42,7 +43,7 @@ jest.mock("expo-router", () => ({
   useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
 }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: {} }) }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID } }) }))
 jest.mock("~/navigation/remember-screen", () => ({ useLastScreen: () => undefined }))
 jest.mock("~/servers/route-label", () => ({ RouteLabel: () => null }))
 jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
@@ -112,7 +113,7 @@ test("home lists every machine's running terminals with their titles, and a tap 
   await setup({ listed: [SESSION], terminals: [OWN, EXITED, REMOTE_SHELL], terminalStatus: { [terminalKey(OWN.id, SELF_NODE)]: { ...NO_STATUS, title: OSC_TITLE } } })
   const section = within(screen.getByTestId("home-terminals"))
   expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual([RUNNING_TERMINALS, SESSIONS])
-  expect(screen.getByTestId(`home-terminal-${terminalKey(OWN.id, SELF_NODE)}`)).toHaveTextContent(`${OSC_TITLE}Running${THIS_MACHINE} · Login shell · ${OWN.cwd}`)
+  expect(screen.getByTestId(`home-terminal-${terminalKey(OWN.id, SELF_NODE)}`)).toHaveTextContent(`${OSC_TITLE}Running${HUB} · Login shell · ${OWN.cwd}`)
   expect(screen.getByTestId(`home-terminal-${terminalKey(REMOTE_SHELL.id, NODE)}`)).toHaveTextContent(`${REMOTE.label} · Login shell · ${REMOTE_SHELL.cwd}`, { exact: false })
   expect(screen.queryByTestId(`home-terminal-${terminalKey(EXITED.id, SELF_NODE)}`)).toBeNull()
 

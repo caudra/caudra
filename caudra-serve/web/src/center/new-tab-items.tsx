@@ -5,13 +5,13 @@ import { useShallow } from "zustand/react/shallow"
 import { sessionBrowserProject, useSessionBrowserProject } from "#web/browser/discovery"
 import { HOME, type GroupId } from "@/center/model"
 import { HOME_LABEL, NEW_CHAT, newChatTab } from "#web/center/tab-menu"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { useKept } from "@/lib/use-kept"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
 import { checkouts } from "@/projects/api"
 import { usePanel } from "#web/router"
-import { everyProject, newTerminalRefusal, nodeLabel, StoreContext, useApp } from "@/store"
+import { everyProject, machineLabel, newTerminalRefusal, StoreContext, useApp } from "@/store"
 
 export const NEW_FILE = "New file"
 export const NEW_TERMINAL = "New terminal"
@@ -44,7 +44,7 @@ export interface NewTabItem {
 
 /** The names of the linked machines among `nodes`, and what refuses a terminal on each. */
 export function useMachineNotes(nodes: NodeId[]) {
-  const names = useApp(useShallow((state) => Object.fromEntries(nodes.map((node) => [node, node === SELF_NODE ? null : nodeLabel(state, node)]))))
+  const names = useApp(useShallow((state) => Object.fromEntries(nodes.map((node) => [node, machineLabel(state, node)]))))
   const refusals = useApp(useShallow((state) => Object.fromEntries(nodes.map((node) => [node, newTerminalRefusal(state, node)]))))
   return { names, refusals }
 }

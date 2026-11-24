@@ -2,7 +2,7 @@ import { beforeEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
 
 import type { ServerRecord } from "~/servers/registry"
-import { RenameServer, SERVER_NAME_LABEL } from "~/servers/rename-server"
+import { ON_THIS_PHONE, RenameServer, SERVER_NAME_LABEL, USE_SERVERS_NAME } from "~/servers/rename-server"
 
 const CONNECT = "https://abc.quiet-otter.eu.d.caudra.net"
 const MACHINE = "workstation"
@@ -22,6 +22,7 @@ async function show(server: ServerRecord) {
 test("Save names the server with the trimmed text and closes the sheet", async () => {
   await show(SERVER)
   expect(screen.getByLabelText(SERVER_NAME_LABEL)).toHaveDisplayValue(MACHINE)
+  expect(screen.getByText(ON_THIS_PHONE)).toBeOnTheScreen()
 
   await fireEvent.changeText(screen.getByTestId("server-name-input"), `  ${CHOSEN} `)
   await fireEvent.press(screen.getByTestId("server-name-save"))
@@ -40,12 +41,12 @@ test.each([
   expect(screen.getByTestId("server-name-save")).toBeDisabled()
 })
 
-test("Use host name drops the chosen name, and shows only once one was chosen", async () => {
+test("Use the server's name drops the name chosen on this phone, and shows only once one was chosen", async () => {
   await show(SERVER)
   expect(screen.queryByTestId("server-name-reset")).toBeNull()
 
   await show({ ...SERVER, label: CHOSEN })
-  await fireEvent.press(screen.getByTestId("server-name-reset"))
+  await fireEvent.press(screen.getByText(USE_SERVERS_NAME))
 
   expect(onRename).toHaveBeenCalledWith(null)
   expect(onClose).toHaveBeenCalled()

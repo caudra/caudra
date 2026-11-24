@@ -9,7 +9,7 @@ import { newTerminalRefusal, projectsOf, remoteMachines, StoreContext, useApp } 
 import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { terminalHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
-import { THIS_MACHINE } from "~/sessions/new-session"
+import { useServerName } from "~/servers/use-server-name"
 import { shellDirectories } from "~/terminal/pick"
 import { NEW_TERMINAL } from "~/terminal/switcher"
 import { ChoiceChips } from "~/ui/choice-chips"
@@ -50,6 +50,7 @@ export function useStartTerminal(node: NodeId, current: () => () => boolean) {
 
 /** The machine chips, shown once the server links other machines. */
 export function MachineChoice({ remotes, chosen, onChoose }: { remotes: LinkedNode[]; chosen: NodeId; onChoose: (node: NodeId) => void }) {
+  const serverName = useServerName()
   if (remotes.length === 0) return null
   return (
     <View className="gap-2">
@@ -58,7 +59,7 @@ export function MachineChoice({ remotes, chosen, onChoose }: { remotes: LinkedNo
       </Text>
       <ChoiceChips
         label={MACHINE}
-        options={[{ value: SELF_NODE, label: THIS_MACHINE }, ...remotes.map((remote) => ({ value: remote.id, label: remote.label }))]}
+        options={[{ value: SELF_NODE, label: serverName }, ...remotes.map((remote) => ({ value: remote.id, label: remote.label }))]}
         chosen={chosen}
         onChoose={onChoose}
       />

@@ -10,6 +10,7 @@ const SESSION = "s1"
 const LABEL = "build box"
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const SHORT_LABEL = "rrrrrrrr…"
+const HUB = "Studio"
 
 const LISTED: LinkedNode = {
   id: NODE,
@@ -73,8 +74,15 @@ function paused(): LinkedNode["instances"] {
   return [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: 0, policy: { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] } }]
 }
 
-test("the server's own node names no machine", () => {
-  expect(machineOf(store().getState(), SELF_NODE, SESSION)).toBeNull()
+test("the server's own node names no machine while no other is paired", () => {
+  expect(machineOf(store({ listed: null }).getState(), SELF_NODE, SESSION)).toBeNull()
+})
+
+test("the server's own node is named by the hub once another machine is paired", () => {
+  const app = store()
+  app.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, host: "gpu-01", name: HUB } })
+
+  expect(machineOf(app.getState(), SELF_NODE, SESSION)).toEqual({ node: SELF_NODE, label: HUB, reach: "online", hub: true })
 })
 
 test.each([
@@ -108,9 +116,24 @@ test("an online machine's chip and a panel name only the machine", () => {
   expect(markup).not.toContain(`· ${REACH_TEXT.online}`)
 })
 
-test("the server's own node shows no chip or panel name", () => {
+test("a hub chat's chip and panel name the hub once another machine is paired", () => {
+  const app = store()
+  app.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, name: HUB } })
   const markup = renderToStaticMarkup(
-    <StoreContext.Provider value={store()}>
+    <StoreContext.Provider value={app}>
+      <MachineChip node={SELF_NODE} sessionId={SESSION} />
+      <MachineName node={SELF_NODE} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toContain(`>${HUB}</span>`)
+  expect(markup).toContain(`On ${HUB}`)
+  expect(markup).toContain("lucide-server")
+})
+
+test("the server's own node shows no chip or panel name while no other is paired", () => {
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={store({ listed: null })}>
       <MachineChip node={SELF_NODE} sessionId={SESSION} />
       <MachineName node={SELF_NODE} />
     </StoreContext.Provider>

@@ -33,6 +33,7 @@ jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push:
 }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
+jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" }))
 afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
 
 async function setup(state: Partial<AppState> = {}) {

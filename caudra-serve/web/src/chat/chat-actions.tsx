@@ -11,7 +11,7 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { SESSION_MENU } from "#web/lib/menu-labels"
 import { RENAME_SESSION } from "@/sessions/rename"
 import type { NodeId } from "@/lib/node"
-import { machineLine, MachineChip, REACH_ICONS } from "#web/nodes/machine"
+import { machineIcon, machineLine, MachineChip } from "#web/nodes/machine"
 import { controlsOf, machineOf, sessionFeatures, terminalRefusal, useApp, type AppState } from "@/store"
 
 export const SIDE_QUESTION = "Side question"
@@ -91,7 +91,7 @@ export function ChatActions({ sessionId, node, cwd, openControls }: { sessionId:
         <DropdownMenuContent align="end" className="max-w-[min(32rem,calc(100vw-2rem))]">
           {machine !== null && (
             <DropdownMenuLabel className="flex items-center gap-1.5 text-xs font-normal [&_svg]:size-3.5" data-testid="node-chip" data-reach={machine.reach}>
-              {REACH_ICONS[machine.reach]}
+              {machineIcon(machine)}
               {machineLine(machine)}
             </DropdownMenuLabel>
           )}

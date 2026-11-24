@@ -6,11 +6,10 @@ import type { ChatPlacement } from "@/center/model"
 import { NEW_SESSION } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
-import { SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, START_FAILED, startSession } from "@/sessions/start"
-import { everyProject, nodeLabel, StoreContext, useApp } from "@/store"
+import { everyProject, machineLabel, StoreContext, useApp } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 
@@ -46,7 +45,8 @@ export default function SessionStarter({
   const label = useApp((state) => {
     if (target === null) return CHOOSE_PLACE
     const where = placeLabel(target.cwd, everyProject(state))
-    return target.node === SELF_NODE ? where : `${where} · ${nodeLabel(state, target.node)}`
+    const machine = machineLabel(state, target.node)
+    return machine === null ? where : `${where} · ${machine}`
   })
   const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target)))
   const [text, setText] = useState(initialText)

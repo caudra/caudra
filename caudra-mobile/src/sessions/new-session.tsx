@@ -30,9 +30,9 @@ import { ChoiceRow } from "~/ui/choice-row"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 import { Notice } from "~/ui/notice"
+import { useServerName } from "~/servers/use-server-name"
 
 export const NEW_SESSION = "New session"
-export const THIS_MACHINE = "This machine"
 export const DEFAULT_MODEL = "Default"
 export const START = "Start session"
 const MACHINE = "Machine"
@@ -205,6 +205,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const refreshProjects = useApp((state) => state.refreshProjects)
   const refreshModels = useApp((state) => state.refreshModels)
   const remotes = useApp(useShallow(remoteMachines))
+  const serverName = useServerName()
   const [source] = useState(opening.handoff)
   const handoff = useHandoff(source)
   const pinned = source?.kind === "card"
@@ -323,8 +324,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
         {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
         <View className="gap-1">
           {remotes.length > 0 && !pinned && (
-            <Pick kind="machine" title={MACHINE} icon={icons.server} value={machine?.label ?? THIS_MACHINE} open={picking === "machine"} onPress={() => toggle("machine")}>
-              <ChoiceRow testID="machine-self" label={THIS_MACHINE} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
+            <Pick kind="machine" title={MACHINE} icon={icons.server} value={machine?.label ?? serverName} open={picking === "machine"} onPress={() => toggle("machine")}>
+              <ChoiceRow testID="machine-self" label={serverName} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
               {remotes.map((remote) => {
                 const why = newSessionRefusal(remote)
                 return <ChoiceRow key={remote.id} testID={`machine-${remote.id}`} label={remote.label} detail={why ?? undefined} selected={node === remote.id}
