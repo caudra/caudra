@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react"
-import { CircleAlertIcon, CloudOffIcon, InfoIcon, MonitorIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, UnlinkIcon } from "lucide-react"
+import { CircleAlertIcon, CloudOffIcon, InfoIcon, MonitorIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, UnlinkIcon } from "lucide-react"
 
 import { ConfirmAction, DangerZone, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
@@ -18,11 +18,14 @@ import { formatTime } from "@/devices/text"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { routeDetail, routeLabel, type Route } from "@/lib/route"
 import { PairDialog } from "#web/nodes/pair-dialog"
-import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
+import { hubName, OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
 
-export const NODES_DETAIL = "Caudra processes linked to this server, whose sessions show here as its own do."
+export const NODES_DETAIL = "This server and the Caudra processes linked to it. Their sessions show here."
 export const NO_NODES = "No node is linked. Pair one to work with its sessions here."
 export const THIS_MACHINE = "This machine"
+export const HUB = "Hub"
+export const HUB_DETAIL = "The server this page talks to"
+export const USE_HOST_NAME = "Use host name"
 export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const REVOKE_DETAIL =
@@ -114,16 +117,23 @@ function Policy({ policy }: { policy: NodePolicy }) {
   )
 }
 
-function Rename({ node, done }: { node: LinkedNode; done: () => void }) {
-  const rename = useApp((state) => state.renameNode)
-  const [label, setLabel] = useState(node.label)
+interface RenameProps {
+  initial: string
+  field: string
+  testId: string
+  save: (label: string) => Promise<boolean>
+  done: () => void
+}
+
+function Rename({ initial, field, testId, save, done }: RenameProps) {
+  const [label, setLabel] = useState(initial)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (await rename(node.id, label)) done()
+    if (await save(label)) done()
   }
   return (
-    <form className="mt-2 flex gap-2" onSubmit={(event) => void submit(event)} data-testid="rename-node-form">
-      <Input value={label} onChange={(event) => setLabel(event.target.value)} aria-label="Node name" autoFocus />
+    <form className="mt-2 flex gap-2" onSubmit={(event) => void submit(event)} data-testid={testId}>
+      <Input value={label} onChange={(event) => setLabel(event.target.value)} aria-label={field} autoFocus />
       <Button size="sm" type="submit" disabled={label.trim() === ""}>
         Save
       </Button>
@@ -175,7 +185,33 @@ function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActio
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
 }
 
+/** The server itself, by the name every device shows for it. */
+function HubCard() {
+  const name = useApp(hubName)
+  const host = useApp((state) => state.info?.host ?? null)
+  const renameHub = useApp((state) => state.renameHub)
+  const [renaming, setRenaming] = useState(false)
+  const chosen = host !== null && host !== name
+  const actions: RowAction[] = [
+    { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-hub" },
+    ...(chosen ? [{ label: USE_HOST_NAME, icon: RotateCcwIcon, onSelect: () => void renameHub(null), testId: "reset-hub-name" }] : []),
+  ]
+  return (
+    <ListCard
+      icon={ServerIcon}
+      title={<span data-testid="hub-label">{name}</span>}
+      data-testid="hub-card"
+      pills={<StatusPill size="sm" label={HUB} data-testid="hub-chip" />}
+      meta={chosen ? `${HUB_DETAIL} · Host ${host}` : HUB_DETAIL}
+      menu={<RowMenu label={nodeActions(name)} actions={actions} />}
+    >
+      {renaming && <Rename initial={name} field="Server name" testId="rename-hub-form" save={renameHub} done={() => setRenaming(false)} />}
+    </ListCard>
+  )
+}
+
 function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void }) {
+  const renameNode = useApp((state) => state.renameNode)
   const skew = useApp((state) => node.instances.map((instance) => versionSkew(instance, state.info?.version ?? null)).find((shown) => shown !== null) ?? null)
   const [renaming, setRenaming] = useState(false)
   const [revoking, setRevoking] = useState(false)
@@ -213,7 +249,7 @@ function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void
       }
       menu={<RowMenu label={nodeActions(node.label)} actions={actions} />}
     >
-      {renaming && <Rename node={node} done={() => setRenaming(false)} />}
+      {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
       <RevokeNode node={node} open={revoking} onOpenChange={setRevoking} />
     </ListCard>
   )
@@ -270,6 +306,12 @@ export function NodeList() {
   const nodes = listing?.kind === "listed" ? listing.nodes : []
   return (
     <SheetBody className="flex flex-col gap-3">
+      <ul className="flex flex-col gap-2">
+        <HubCard />
+        {nodes.map((node) => (
+          <NodeCard key={node.id} node={node} onDetails={() => setShown(node.id)} />
+        ))}
+      </ul>
       {listing?.kind === "unavailable" && (
         <Notice tone="warning" role="alert" data-testid="nodes-unavailable">
           <p className="font-medium">{NO_LINKING}</p>
@@ -278,13 +320,6 @@ export function NodeList() {
       )}
       {error && <Notice tone="danger" role="alert" data-testid="nodes-error">{error}</Notice>}
       {listing?.kind === "listed" && nodes.length === 0 && <EmptyState icon={NetworkIcon}>{NO_NODES}</EmptyState>}
-      {nodes.length > 0 && (
-        <ul className="flex flex-col gap-2">
-          {nodes.map((node) => (
-            <NodeCard key={node.id} node={node} onDetails={() => setShown(node.id)} />
-          ))}
-        </ul>
-      )}
       <NodeDetails node={nodes.find((node) => node.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
     </SheetBody>
   )
