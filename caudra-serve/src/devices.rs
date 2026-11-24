@@ -5,7 +5,7 @@
 //! is kept, never the token.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::fs::{self, OpenOptions};
 use std::future;
@@ -24,6 +24,7 @@ use axum::extract::{Path as RoutePath, State};
 use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_link::Acting;
 use caudra_storage::atomic_write_permissions;
 use http::header::USER_AGENT;
 use http::{HeaderMap, StatusCode};
@@ -36,7 +37,7 @@ use tokio::task::{self, JoinError};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
+use crate::auth::{Fingerprint, HubCaller, Principal, SHA256_BYTES};
 use crate::device_routes::DeviceRoutes;
 use crate::device_sessions::forget_signed_out;
 #[cfg(unix)]
@@ -367,11 +368,21 @@ pub(crate) enum UnsavedSignOut {
     },
 }
 
+/// What a hub across a link told of the devices signed in to it, `None`
+/// until it told, and what ends the sockets each of them opened here.
+#[derive(Default)]
+struct HubDevices {
+    signed_in: Option<HashSet<String>>,
+    closers: HashMap<String, CancellationToken>,
+}
+
 /// Every signed-in device and the file that keeps them across restarts.
 pub(crate) struct Devices {
     path: PathBuf,
     stop: CancellationToken,
     held: Mutex<Held>,
+    /// The devices of each hub this node serves, by the hub's id.
+    hubs: Mutex<HashMap<String, HubDevices>>,
     /// Taken for each write of the file, so writes land in turn and the
     /// devices stay free to read while one syncs.
     saving: Mutex<()>,
@@ -428,6 +439,7 @@ impl Devices {
             path,
             stop,
             held: Mutex::new(held),
+            hubs: Mutex::default(),
             saving: Mutex::new(()),
             signed_in: Notify::new(),
             routes: DeviceRoutes::new(Arc::clone(&clock)),
@@ -583,11 +595,31 @@ impl Devices {
 
     /// What closes the sockets `holder` opens: the server's stop for the
     /// command line and for a link's peer, whose sockets also end with the
-    /// link, and for a device, its sign-out. `None` for a device that was
-    /// signed out or has expired.
+    /// link, and for a device, its sign-out, the hub's device among them.
+    /// `None` for a device that was signed out or has expired.
     pub(crate) fn closer(&self, holder: &Principal, now: Timestamp) -> Option<CancellationToken> {
         match holder {
-            Principal::Cli | Principal::Node(_) => Some(self.stop.clone()),
+            Principal::Hub(HubCaller {
+                hub,
+                on_behalf_of: Some(Acting::Device { id }),
+            }) => {
+                let mut hubs = self.hubs();
+                let told = hubs.entry(hub.clone()).or_default();
+                if told
+                    .signed_in
+                    .as_ref()
+                    .is_some_and(|signed_in| !signed_in.contains(id))
+                {
+                    return None;
+                }
+                Some(
+                    told.closers
+                        .entry(id.clone())
+                        .or_insert_with(|| self.stop.child_token())
+                        .clone(),
+                )
+            }
+            Principal::Cli | Principal::Hub(_) => Some(self.stop.clone()),
             Principal::Device(id) => self
                 .held()
                 .devices
@@ -595,6 +627,32 @@ impl Devices {
                 .find(|device| device.record.id == *id && now < device.record.expires_at)
                 .map(|device| device.signed_out.clone()),
         }
+    }
+
+    /// Notes that `signed_in` are the devices signed in to `hub` now, and
+    /// closes what any other device of the hub opened here.
+    pub(crate) fn hub_signed_in(&self, hub: &str, signed_in: HashSet<String>) {
+        let mut hubs = self.hubs();
+        let told = hubs.entry(hub.to_owned()).or_default();
+        told.closers.retain(|id, closer| {
+            let kept = signed_in.contains(id);
+            if !kept {
+                closer.cancel();
+            }
+            kept
+        });
+        told.signed_in = Some(signed_in);
+    }
+
+    /// The id of every device signed in at `now`, which a hub tells its
+    /// nodes.
+    pub(crate) fn signed_in_ids(&self, now: Timestamp) -> BTreeSet<String> {
+        self.held()
+            .devices
+            .values()
+            .filter(|device| now < device.record.expires_at)
+            .map(|device| device.record.id.to_string())
+            .collect()
     }
 
     /// Runs `work` while device `id` is signed in at `now`, and holds off
@@ -960,6 +1018,10 @@ impl Devices {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn hubs(&self) -> MutexGuard<'_, HashMap<String, HubDevices>> {
+        self.hubs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn saving(&self) -> MutexGuard<'_, ()> {
         self.saving.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1063,7 +1125,7 @@ pub(crate) async fn list(
 ) -> Json<Vec<DeviceView>> {
     let current = match &principal {
         Principal::Device(id) => Some(id),
-        Principal::Cli | Principal::Node(_) => None,
+        Principal::Cli | Principal::Hub(_) => None,
     };
     Json(state.auth.devices().list(current, Timestamp::now()))
 }
@@ -2029,6 +2091,32 @@ mod tests {
             "{SOCKETS_LEFT_OPEN}"
         );
         assert!(devices.closer(&Principal::Cli, now()).is_some());
+    }
+
+    #[test]
+    fn a_hub_device_left_out_of_its_list_closes_and_opens_nothing_more() {
+        const HUB: &str = "hub";
+        const KEPT: &str = "kept";
+        const SIGNED_OUT: &str = "signed-out";
+        let dir = TempDir::new().unwrap();
+        let devices = load(&dir, now());
+        let acting = |id: &str| {
+            Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: Some(Acting::Device { id: id.to_owned() }),
+            })
+        };
+        let closers: Vec<_> = [KEPT, SIGNED_OUT]
+            .iter()
+            .map(|id| devices.closer(&acting(id), now()).unwrap())
+            .collect();
+
+        devices.hub_signed_in(HUB, HashSet::from([KEPT.to_owned()]));
+
+        assert!(!closers[0].is_cancelled());
+        assert!(closers[1].is_cancelled(), "{SOCKETS_LEFT_OPEN}");
+        assert!(devices.closer(&acting(KEPT), now()).is_some());
+        assert!(devices.closer(&acting(SIGNED_OUT), now()).is_none());
     }
 
     #[test]

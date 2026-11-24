@@ -120,7 +120,7 @@ test("opening a file from the tree draws the tree once", async () => {
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)
 const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Download", "Rename…", "Delete…"]
-const DOWNLOAD_URL = "/api/n/self/worktrees/w1/download?path=src&ticket=t"
+const DOWNLOAD_URL = "/f/self/worktrees/w1/download?path=src&ticket=t"
 
 test.each<[string, At[], boolean]>([
   ["a finger resting on a row opens its menu", [AT], true],

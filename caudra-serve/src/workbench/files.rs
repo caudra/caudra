@@ -13,7 +13,7 @@ use http::header::{
     ACCEPT_RANGES, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
     IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
@@ -29,8 +29,8 @@ const STALE: &str = "The file changed since it was read; reload it before saving
 pub(super) const DIRECTORY_CONTENTS: &str = "A folder cannot be created with contents";
 const EMPTY_PATH: &str = "A file path is required";
 const RANGE_ERROR: &str = "Request one satisfiable bytes range";
-const BINARY_HEADER: &str = "x-caudra-binary";
-const HASH_HEADER: &str = "x-caudra-content-hash";
+pub(crate) const BINARY_HEADER: HeaderName = HeaderName::from_static("x-caudra-binary");
+pub(crate) const HASH_HEADER: HeaderName = HeaderName::from_static("x-caudra-content-hash");
 const MAX_QUERY_BYTES: usize = 4096;
 const QUICK_LIMIT: usize = 50;
 const IMAGE_TYPE: &str = "image/";
@@ -295,7 +295,7 @@ pub(super) async fn play_ticket(
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         PLAY_PATH,
         &id,
         &request.path,
@@ -325,7 +325,7 @@ pub(super) async fn play(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         PLAY_PATH,
         &id,
         &query.path,
@@ -365,7 +365,7 @@ pub(super) async fn svg_frame_ticket(
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         SVG_FRAME_PATH,
         &id,
         &request.path,
@@ -390,7 +390,7 @@ pub(super) async fn svg_frame(
     Query(ticket): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         SVG_FRAME_PATH,
         &id,
         &query.path,

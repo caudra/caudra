@@ -448,10 +448,10 @@ mod tests {
     use crate::test_server::private_dir;
 
     const HUB: &str = "hub";
-    const CONNECT: &str = "wss://quiet-otter.eu.d.caudra.net/api/link";
-    const DIRECT: &str = "ws://192.168.1.2:4096/api/link";
-    const OTHER_DIRECT: &str = "ws://192.168.1.3:4096/api/link";
-    const TAILNET: &str = "ws://100.64.0.1:4096/api/link";
+    const CONNECT: &str = "wss://quiet-otter.eu.d.caudra.net/link";
+    const DIRECT: &str = "ws://192.168.1.2:4096/link";
+    const OTHER_DIRECT: &str = "ws://192.168.1.3:4096/link";
+    const TAILNET: &str = "ws://100.64.0.1:4096/link";
     const PROXY: &str = "http://127.0.0.1:3128";
     const HTTPS_PROXY: &str = "HTTPS_PROXY";
     const NO_PROXY: &str = "NO_PROXY";
@@ -462,7 +462,7 @@ mod tests {
     const PROVED: &str = "proved";
     /// The connect host the hub names its direct endpoint by, with its label.
     const SERVER_NAME: &str = "studio.quiet-otter.eu.d.caudra.net";
-    const DIRECT_URL: &str = "wss://studio.quiet-otter.eu.d.caudra.net/api/link";
+    const DIRECT_URL: &str = "wss://studio.quiet-otter.eu.d.caudra.net/link";
     const IPV6_CANDIDATE: &str = "[2001:db8:1::22]:41641";
     const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
     const LATER_CANDIDATE: &str = "198.51.100.4:41641";

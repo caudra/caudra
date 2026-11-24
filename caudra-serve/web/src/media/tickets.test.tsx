@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { signedIn } from "@/lib/api"
-import { nodeIdSchema } from "@/lib/node"
+import { framePath, nodeIdSchema } from "@/lib/node"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { frameTicket, playTicket, svgFrameTicket } from "./client"
 import type { FileMedia, MediaSource } from "@/media/model"
@@ -34,8 +34,8 @@ afterEach(() => {
 test.each(["play", "svg-frame"] as const)("%s tickets bind stored and worktree sources without exposing the token", async (kind) => {
   for (const source of [STORED, FILE]) {
     const path = source === FILE
-      ? `/api/n/self/worktrees/tree/${kind}?path=clip+%231.wav&include_ignored=true&`
-      : `/api/n/self/media/${HASH}/${kind}?`
+      ? `/f/self/worktrees/tree/${kind}?path=clip+%231.wav&include_ignored=true&`
+      : `/f/self/media/${HASH}/${kind}?`
     const url = `${path}ticket=${TICKET}`
     const fetch = mock(async (_input: string | URL | Request, _init?: RequestInit) => Response.json({
       url,
@@ -59,11 +59,11 @@ test.each(["play", "svg-frame"] as const)("%s tickets bind stored and worktree s
 })
 
 test.each([
-  `/api/n/self/media/${"b".repeat(64)}/play?ticket=${TICKET}`,
-  `/api/n/self/media/${HASH}/play?ticket=${TICKET}&token=${TOKEN}`,
-  `https://external.invalid/api/n/self/media/${HASH}/play?ticket=${TICKET}`,
-  `/api/n/self/worktrees/tree/play?path=other.wav&include_ignored=true&ticket=${TICKET}`,
-  `/api/n/self/worktrees/tree/play?path=clip+%231.wav&ticket=${TICKET}`
+  `/f/self/media/${"b".repeat(64)}/play?ticket=${TICKET}`,
+  `/f/self/media/${HASH}/play?ticket=${TICKET}&token=${TOKEN}`,
+  `https://external.invalid/f/self/media/${HASH}/play?ticket=${TICKET}`,
+  `/f/self/worktrees/tree/play?path=other.wav&include_ignored=true&ticket=${TICKET}`,
+  `/f/self/worktrees/tree/play?path=clip+%231.wav&ticket=${TICKET}`
 ])("rejects a ticket for another resource or with credentials: %s", async (url) => {
   const source = url.includes("worktrees") ? FILE : STORED
   await expect(playTicket(source, new AbortController().signal, null,
@@ -75,7 +75,7 @@ test.each(["play", "svg-frame"] as const)("%s ticket requests and returned URLs 
   for (const source of [STORED, FILE]) {
     const base = source.type === "file" ? `/api/n/${NODE}/worktrees/tree` : `/api/n/${NODE}/media/${HASH}`
     const query = source.type === "file" ? "path=clip+%231.wav&include_ignored=true&" : ""
-    const url = `${base}/${kind}?${query}ticket=${TICKET}&instance=${INSTANCE}`
+    const url = `${framePath(base)}/${kind}?${query}ticket=${TICKET}&instance=${INSTANCE}`
     const send = mock(async (_path: string, _init?: RequestInit) => Response.json({ url, ...(kind === "play" && { expiresAt: new Date().toISOString() }) }))
     const result = await (kind === "play" ? playTicket : svgFrameTicket)({ ...source, node: NODE, instance: INSTANCE }, new AbortController().signal, null, send)
     expect(typeof result === "string" ? result : result.url).toBe(url)
@@ -87,14 +87,14 @@ test.each(["play", "svg-frame"] as const)("%s ticket requests and returned URLs 
 
 test("HTML frame tickets retain the selected instance", async () => {
   const base = `/api/n/${NODE}/media/${HASH}`
-  const url = `${base}/frame?ticket=${TICKET}&instance=${INSTANCE}`
+  const url = `${framePath(base)}/frame?ticket=${TICKET}&instance=${INSTANCE}`
   const send = mock(async (_path: string, _init?: RequestInit) => Response.json({ url }))
   expect(await frameTicket(HASH, new AbortController().signal, send, NODE, INSTANCE)).toBe(url)
   expect(send.mock.calls[0][0]).toBe(`${base}/frame-ticket?instance=${INSTANCE}`)
 })
 
 test.each([undefined, "another-instance"])("rejects a ticket returned from instance %s", async (instance) => {
-  const url = `/api/n/${NODE}/media/${HASH}/play?ticket=${TICKET}${instance ? `&instance=${instance}` : ""}`
+  const url = `/f/${NODE}/media/${HASH}/play?ticket=${TICKET}${instance ? `&instance=${instance}` : ""}`
   await expect(playTicket({ ...STORED, node: NODE, instance: INSTANCE }, new AbortController().signal, null,
     async () => Response.json({ url, expiresAt: new Date().toISOString() })
   )).rejects.toThrow()
@@ -112,7 +112,7 @@ async function playback() {
     player.dispatchEvent(new Event("play"))
   })
   const issue = mock(async (_signal: AbortSignal) => ({
-    url: `/api/n/self/media/${HASH}/play?ticket=${String(issue.mock.calls.length).padStart(43, "t")}`,
+    url: `/f/self/media/${HASH}/play?ticket=${String(issue.mock.calls.length).padStart(43, "t")}`,
     expiresAt: new Date(Date.now() + LIFETIME).toISOString()
   }))
   const report = mock((_message: string) => {})
@@ -209,9 +209,9 @@ function mount(item: FileMedia) {
 test("SVG frames have an empty sandbox, no srcdoc or permissions, and a fresh ticket on reload", async () => {
   localStorage.setItem(DEVICE_TOKEN, TOKEN)
   const fetch = spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(Response.json({ url: `/api/n/self/media/${HASH}/svg-frame?ticket=${TICKET}` }))
+    .mockResolvedValueOnce(Response.json({ url: `/f/self/media/${HASH}/svg-frame?ticket=${TICKET}` }))
     .mockResolvedValueOnce(Response.json({
-      url: `/api/n/self/media/${HASH}/svg-frame?ticket=${"u".repeat(43)}`
+      url: `/f/self/media/${HASH}/svg-frame?ticket=${"u".repeat(43)}`
     }))
   const { container } = mount({ kind: "svg", title: "chart.svg", source: STORED })
   await act(async () => {})
@@ -233,13 +233,13 @@ test("SVG frames have an empty sandbox, no srcdoc or permissions, and a fresh ti
 test.each(["audio", "video"] as const)("%s mounts a ticket source with native controls and no preload", async (kind) => {
   localStorage.setItem(DEVICE_TOKEN, TOKEN)
   spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
-    url: `/api/n/self/media/${HASH}/play?ticket=${TICKET}`,
+    url: `/f/self/media/${HASH}/play?ticket=${TICKET}`,
     expiresAt: new Date(Date.now() + LIFETIME).toISOString()
   }))
   const { container } = mount({ kind, title: "clip", source: STORED })
   await act(async () => {})
   const player = container.querySelector(kind)!
-  expect(player.getAttribute("src")).toBe(`/api/n/self/media/${HASH}/play?ticket=${TICKET}`)
+  expect(player.getAttribute("src")).toBe(`/f/self/media/${HASH}/play?ticket=${TICKET}`)
   expect(player.hasAttribute("controls")).toBe(true)
   expect(player.getAttribute("preload")).toBe("none")
   expect(container.innerHTML).not.toContain(TOKEN)

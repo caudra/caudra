@@ -59,7 +59,7 @@ use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
-use crate::node::SELF_PREFIX;
+use crate::node::{SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::PROJECTS_PATH;
 use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
@@ -258,6 +258,10 @@ impl Fixture {
 
     fn url(&self, suffix: &str) -> String {
         format!("{SELF_PREFIX}/worktrees/{}/{suffix}", self.id)
+    }
+
+    fn frame_url(&self, suffix: &str) -> String {
+        format!("{SELF_FRAME_PREFIX}/worktrees/{}/{suffix}", self.id)
     }
 
     fn get(&self, suffix: &str) -> Reply {
@@ -2680,7 +2684,7 @@ fn file_playback_serves_every_seek_until_sign_out(_: ()) {
     fs::write(fixture.root.path().join(CLIP), CLIP_BYTES).unwrap();
     let device = fixture.server.device_id(&fixture.token);
     let url = ticket_url(&fixture, PLAY_TICKET, json!({"path": CLIP}));
-    assert!(url.starts_with(&fixture.url(&format!("play?path={CLIP}&ticket="))));
+    assert!(url.starts_with(&fixture.frame_url(&format!("play?path={CLIP}&ticket="))));
     for (method, range, status, body) in [
         (Method::HEAD, None, StatusCode::OK, &[][..]),
         (
@@ -2759,7 +2763,7 @@ fn a_file_downloads_as_an_attachment_until_sign_out(_: ()) {
     let fixture = Fixture::new();
     let device = fixture.server.device_id(&fixture.token);
     let url = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": FILE}));
-    assert!(url.starts_with(&fixture.url(&format!("download?path={FILE}&ticket="))));
+    assert!(url.starts_with(&fixture.frame_url(&format!("download?path={FILE}&ticket="))));
     let reply = fixture
         .server
         .send_without_origin(Method::GET, &url, |request| request);

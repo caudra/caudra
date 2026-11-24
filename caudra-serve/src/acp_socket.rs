@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_link::Acting;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId};
@@ -31,7 +32,8 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::MobileSession;
-use crate::auth::{Principal, Ticket};
+use crate::access::{Action, Requester, Resource};
+use crate::auth::{self, Auth, Principal, Ticket};
 use crate::devices::DeviceId;
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
@@ -338,9 +340,23 @@ pub(crate) async fn upgrade(
     let Some(node) = &target.node else {
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
-    let holder = offered_ticket(request.headers())
-        .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
-    let node = match reach(&state.nodes, node, &target, holder.as_ref()).await {
+    let Some(holder) = offered_ticket(request.headers())
+        .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()))
+    else {
+        let refused = accept(&mut request, &ACP_HANDSHAKE, |_| None).err();
+        return refused.map_or_else(auth::unauthorized, |refusal| *refusal);
+    };
+    let requester = Some(Requester::of(&holder));
+    let node = match reach(
+        &state.nodes,
+        node,
+        &target,
+        requester,
+        Resource::Acp,
+        Action::Change,
+    )
+    .await
+    {
         Ok(node) => node,
         Err(refusal) => return *refusal,
     };
@@ -354,19 +370,25 @@ pub(crate) async fn upgrade(
     let Some(slot) = sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
-    let device_socket = sockets.held_by(holder.as_ref());
-    let open_route = holder
-        .as_ref()
-        .zip(Route::of(&request))
-        .and_then(|(holder, route)| state.auth.devices().routes().open(holder, route));
-    let controller = holder.map(|holder| state.auth.attribution(&holder));
+    let device_socket = sockets.held_by(Some(&holder));
+    let open_route =
+        Route::of(&request).and_then(|route| state.auth.devices().routes().open(&holder, route));
+    let on_behalf_of = holder.acting();
+    let controller = state.auth.attribution(&holder);
     let limits = sockets.limits();
     let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.opened().await {
             Ok(socket) => {
-                let controller = controller.unwrap_or_default();
-                serve(socket, node.as_ref(), controller, &limits, closed).await;
+                serve(
+                    socket,
+                    node.as_ref(),
+                    controller,
+                    on_behalf_of,
+                    &limits,
+                    closed,
+                )
+                .await;
             }
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
@@ -385,6 +407,27 @@ pub(crate) fn accept(
     handshake: &Handshake,
     redeem: impl FnOnce(&str) -> Option<CancellationToken>,
 ) -> Result<Accepted, Box<Response>> {
+    accept_closing(request, handshake, |headers| {
+        offered_ticket(headers).and_then(redeem)
+    })
+}
+
+/// [`accept`] for a socket the hub opens for `holder`, whose ticket the hub
+/// spent: it ends once `holder` is signed out.
+pub(crate) fn accept_held(
+    request: &mut Request,
+    handshake: &Handshake,
+    auth: &Auth,
+    holder: &Principal,
+) -> Result<Accepted, Box<Response>> {
+    accept_closing(request, handshake, |_| auth.closer(holder))
+}
+
+fn accept_closing(
+    request: &mut Request,
+    handshake: &Handshake,
+    closer: impl FnOnce(&HeaderMap) -> Option<CancellationToken>,
+) -> Result<Accepted, Box<Response>> {
     let opening =
         websocket::opening(request).map_err(|refusal| Box::new(refusal.into_response()))?;
     let headers = request.headers();
@@ -393,7 +436,7 @@ pub(crate) fn accept(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
         ));
     }
-    let Some(closed) = offered_ticket(headers).and_then(redeem) else {
+    let Some(closed) = closer(headers) else {
         tracing::debug!("refused a socket without a fresh ticket");
         return Err(Box::new(
             (
@@ -428,7 +471,7 @@ fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
-fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
     offered_protocols(headers).find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX))
 }
 
@@ -436,11 +479,12 @@ async fn serve(
     socket: Socket,
     node: &dyn Node,
     controller: String,
+    on_behalf_of: Option<Acting>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
     let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config(limits))).await;
-    bridge(socket, node, controller, limits, stop).await;
+    bridge(socket, node, controller, on_behalf_of, limits, stop).await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,
@@ -464,6 +508,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     socket: WebSocketStream<S>,
     node: &dyn Node,
     controller: String,
+    on_behalf_of: Option<Acting>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
@@ -474,6 +519,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
         output: Box::new(output_writer),
         max_line: limits.max_frame_bytes,
         controller,
+        on_behalf_of,
     });
     let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
     let room = Arc::new(Semaphore::new(limits.queued_bytes));
@@ -996,7 +1042,15 @@ mod tests {
                 let socket =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config(&limits)))
                         .await;
-                bridge(socket, &AcpOnly(host), String::new(), &limits, stopped).await;
+                bridge(
+                    socket,
+                    &AcpOnly(host),
+                    String::new(),
+                    None,
+                    &limits,
+                    stopped,
+                )
+                .await;
             });
             (page, served)
         });
@@ -1814,6 +1868,7 @@ mod tests {
                     socket,
                     &LinkEnded(ended),
                     String::new(),
+                    None,
                     &SOCKET_LIMITS,
                     stop,
                 )

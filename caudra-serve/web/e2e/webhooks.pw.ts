@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
-const SEND_PATH = "/api/mail/send"
+const SEND_PATH = "/mail/send"
 const ALIAS = "@e2e-webhook-watcher"
 const OK = 200
 const FORBIDDEN = 403

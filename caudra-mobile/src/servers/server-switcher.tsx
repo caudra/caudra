@@ -5,6 +5,7 @@ import { useStore } from "zustand"
 
 import { PAIR_ROUTE } from "~/navigation/routes"
 import { useServers } from "~/servers/provider"
+import { serverName } from "~/servers/server-name"
 import { ActionMenu } from "~/ui/action-menu"
 import { HeaderTitleButton } from "~/ui/header-title-button"
 import { icons } from "~/ui/icons"
@@ -22,13 +23,13 @@ export function ServerSwitcher({ tint }: { tint: ColorValue | undefined }) {
   const shown = servers.find((server) => server.id === active?.id)
   const [choosing, setChoosing] = useState(false)
   return <>
-    <HeaderTitleButton testID="server-switcher" title={shown?.name} label={SWITCH_SERVER} tint={tint} onPress={() => setChoosing(true)} />
+    <HeaderTitleButton testID="server-switcher" title={shown && serverName(shown)} label={SWITCH_SERVER} tint={tint} onPress={() => setChoosing(true)} />
     {choosing && <ActionMenu title={SWITCH_SERVER} visible testID="server-menu" onClose={() => setChoosing(false)} actions={[
       { testID: "add-server", icon: icons.add, title: ADD_SERVER, onPress: () => router.push(PAIR_ROUTE) },
       ...servers.map((server) => ({
         testID: `server-${server.id}`,
         icon: icons.server,
-        title: server.name,
+        title: serverName(server),
         meta: server.id === active?.id ? SHOWN_SERVER : undefined,
         onPress: () => show(server.id),
       })),

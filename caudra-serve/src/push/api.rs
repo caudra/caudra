@@ -389,7 +389,7 @@ async fn test_push(
 fn device(principal: Principal) -> Result<DeviceId, (StatusCode, &'static str)> {
     match principal {
         Principal::Device(id) => Ok(id),
-        Principal::Cli | Principal::Node(_) => Err((StatusCode::FORBIDDEN, NOT_A_DEVICE)),
+        Principal::Cli | Principal::Hub(_) => Err((StatusCode::FORBIDDEN, NOT_A_DEVICE)),
     }
 }
 

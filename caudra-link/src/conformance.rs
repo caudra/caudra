@@ -56,7 +56,7 @@ const PAYLOAD: &[u8] = b"ordered link payload";
 const CONTROLLER: &str = "browser-device";
 const REQUEST: &str = "request";
 const APP_VERSION: &str = "test";
-const TEST_ADDRESS: &str = "https://localhost/api/link";
+const TEST_ADDRESS: &str = "https://localhost/link";
 const NATIVE_PROTOCOL: u32 = 7;
 const REKEY_TEST_BYTES: u64 = (MAX_PLAINTEXT * 2) as u64;
 const GOOD: u8 = 0;
@@ -195,8 +195,7 @@ impl TransportCase {
             }
             Self::WebSocket => {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
-                let address =
-                    Url::parse(&format!("ws://{}/api/link", listener.local_addr()?)).unwrap();
+                let address = Url::parse(&format!("ws://{}/link", listener.local_addr()?)).unwrap();
                 futures::try_join!(WebSocketTransport.dial(&address), async {
                     let (stream, _) = listener.accept().await?;
                     let socket =
@@ -709,7 +708,7 @@ async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() 
     timeout(DEADLINE, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address =
-            Url::parse(&format!("ws://{}/api/link", listener.local_addr().unwrap())).unwrap();
+            Url::parse(&format!("ws://{}/link", listener.local_addr().unwrap())).unwrap();
         let answering = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();
@@ -1351,7 +1350,7 @@ fn invitation_address_kind_round_trips(via: &str) {
         }
     );
     assert_eq!(parsed.dial_address().scheme(), "wss");
-    assert_eq!(parsed.dial_address().path(), "/api/link");
+    assert_eq!(parsed.dial_address().path(), "/link");
 }
 
 #[test_case("&other=connect"; "unknown_key")]

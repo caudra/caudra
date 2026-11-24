@@ -26,7 +26,7 @@
 //! A round then punches toward `seen` and the addresses the device
 //! gathered within [`GATHERED_FOR`], those of a family the hub has a
 //! public candidate in, which `targets` lists. A linked node, which has no
-//! bearer token, gathers at `POST /api/link/gather` naming in the
+//! bearer token, gathers at `POST /link/gather` naming in the
 //! `caudra-punch-round` field the round it is about to ask for over its
 //! link, whose number only it and the hub know. A device's round request
 //! tells in the `caudra-punch-gather` field how its gather went, which the
@@ -57,7 +57,7 @@ use crate::{ConnectPath, Peer};
 
 pub(crate) const DIRECT_PUNCH_PATH: &str = "/api/direct/punch";
 pub(crate) const DIRECT_GATHER_PATH: &str = "/api/direct/punch/gather";
-pub(crate) const LINK_GATHER_PATH: &str = "/api/link/gather";
+pub(crate) const LINK_GATHER_PATH: &str = "/link/gather";
 /// The field of a linked node's gather request that names its round.
 pub(crate) const PUNCH_ROUND_HEADER: &str = "caudra-punch-round";
 pub(crate) const NO_PUNCH: &str = "Direct connections are off on this server, or this request did not come over HTTP/3 through the relay";
@@ -375,7 +375,7 @@ async fn gather(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `POST /api/link/gather`: keeps where the relay saw the request arrive
+/// `POST /link/gather`: keeps where the relay saw the request arrive
 /// from for the round its [`PUNCH_ROUND_HEADER`] names, which a linked node
 /// asks for over its link next.
 async fn gather_for_round(

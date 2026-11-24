@@ -47,7 +47,7 @@ use crate::routes::{AppState, NO_SNIFF};
 
 pub(crate) const TICKETS_PATH: &str = "/api/remote-media/tickets";
 pub(crate) const MEDIA_PATH: &str = "/remote-media/{ticket}";
-const MEDIA_PREFIX: &str = "/remote-media/";
+pub(crate) const MEDIA_PREFIX: &str = "/remote-media/";
 const SEAL_PURPOSE: &str = "remote-media";
 const SEAL_SEPARATOR: char = '.';
 const TICKET_SECONDS: i64 = 60 * 60;
@@ -203,7 +203,8 @@ pub(crate) fn ticket_routes() -> Router<Arc<AppState>> {
     Router::new().route(TICKETS_PATH, post(tickets))
 }
 
-/// The route a ticket alone opens.
+/// The route a ticket alone opens. The hub sandboxes every reply under
+/// [`MEDIA_PREFIX`] as it does a node's frame content.
 pub(crate) fn media_routes() -> Router<Arc<AppState>> {
     Router::new().route(MEDIA_PATH, get(media))
 }
@@ -221,7 +222,7 @@ async fn tickets(
     let device = match holder {
         Principal::Cli => None,
         Principal::Device(id) => Some(id),
-        Principal::Node(_) => return StatusCode::FORBIDDEN.into_response(),
+        Principal::Hub(_) => return StatusCode::FORBIDDEN.into_response(),
     };
     let Json(request) = match body {
         Ok(body) => body,

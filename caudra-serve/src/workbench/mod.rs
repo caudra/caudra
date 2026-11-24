@@ -42,6 +42,7 @@ use crate::websocket;
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
+pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
@@ -53,6 +54,7 @@ pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
+pub(crate) const STREAM_TICKET_PATH: &str = "/worktrees/{id}/{stream}/ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
@@ -367,26 +369,31 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
         .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))
         .route("/worktrees/{id}/git/stash/drop", post(git::stash_drop))
-        .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
+        .route(STREAM_TICKET_PATH, post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
         .route(DOWNLOAD_TICKET_PATH, post(download::ticket))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
-/// The routes a ticket opens instead of a bearer token.
-pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
+/// The sockets a ticket opens instead of a bearer token.
+pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
+    Router::new().route(
+        "/worktrees/{id}/{stream}/connect",
+        websocket::route(streams::connect),
+    )
+}
+
+/// What a media element, a sandboxed frame or a download link opens with a
+/// ticket.
+pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(
-            "/worktrees/{id}/{stream}/connect",
-            websocket::route(streams::connect),
-        )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
         .route(DOWNLOAD_PATH, get(download::download))
 }
 
-/// Where `route` of the node under `prefix` serves the file at `path`, which
+/// Where `route` of the node whose frames sit under `prefix` serves the file at `path`, which
 /// a ticket for that file is minted for.
 pub(crate) fn file_scope(
     prefix: &str,

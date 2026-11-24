@@ -19,7 +19,7 @@ use caudra_link::control::{
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
-    Channel, ChannelKind, CloseCode, HubAddress, HubPins, Link, LinkError, OpenHeader,
+    Acting, Channel, ChannelKind, CloseCode, HubAddress, HubPins, Link, LinkError, OpenHeader,
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::StateDir;
@@ -39,7 +39,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
-use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
@@ -50,7 +50,7 @@ use super::{
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
-use crate::auth::Principal;
+use crate::auth::{HubCaller, Principal};
 use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionNames, SessionsClock};
@@ -67,6 +67,14 @@ const SESSIONS_READ_EVERY: Duration = Duration::from_secs(1);
 /// Between the node's key and the session's id in a native channel's
 /// session address.
 const NATIVE_ADDRESS_SEPARATOR: char = '/';
+/// What a hub opens toward a node: its lists and interfaces over `http`, a
+/// device's or its own agent host's ACP, and a local process's native client.
+const FROM_HUB: [ChannelKind; 4] = [
+    ChannelKind::Http,
+    ChannelKind::Acp,
+    ChannelKind::Agent,
+    ChannelKind::Native,
+];
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,6 +237,7 @@ pub(crate) async fn serve_link(
                     pins.as_deref().map(LinkStore::direct_offers),
                     &hub,
                     &served.moves,
+                    Some(&*served.node),
                 ),
             ),
         ),
@@ -246,6 +255,29 @@ pub(crate) async fn serve_link(
     code
 }
 
+/// Admits only the kinds of channel a hub opens toward a node, before the
+/// node hears of one.
+pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
+    if FROM_HUB.iter().any(|kind| header.kind == kind.as_str()) && acts_as_it_may(header) {
+        Ok(())
+    } else {
+        Err(LinkError::Closed(CloseCode::PolicyDenied))
+    }
+}
+
+/// Whether the hub may open `header`'s channel for whom it names: a native
+/// one only for a process on its machine, ACP only for someone, and its
+/// own work only its agent host and its HTTP requests, which each route
+/// narrows again.
+fn acts_as_it_may(header: &OpenHeader) -> bool {
+    let kind = header.kind.as_str();
+    if kind == ChannelKind::Native.as_str() {
+        matches!(header.on_behalf_of, Some(Acting::Local { .. }))
+    } else {
+        kind != ChannelKind::Acp.as_str() || header.on_behalf_of.is_some()
+    }
+}
+
 async fn serve_channel(
     header: OpenHeader,
     responder: Responder,
@@ -256,6 +288,16 @@ async fn serve_channel(
     activity: Option<(LinkActivity, Hub)>,
 ) {
     let kind = header.kind.as_str();
+    if kind != ChannelKind::Http.as_str() {
+        tracing::info!(
+            hub = %hub,
+            kind,
+            on_behalf_of = ?header.on_behalf_of,
+            controller = header.controller,
+            session = header.session,
+            "the hub opened a channel"
+        );
+    }
     if kind == ChannelKind::Native.as_str() {
         let host = served.native_host();
         return serve_native(header, responder, host, control, policy, activity).await;
@@ -287,9 +329,13 @@ async fn serve_channel(
         .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
-            serve_acp(channel, served.node.as_ref(), header.controller, agent).await;
+            serve_acp(channel, served.node.as_ref(), header, agent).await;
         } else {
-            serve_http(channel, Arc::clone(&served.node), hub).await;
+            let caller = HubCaller {
+                hub,
+                on_behalf_of: header.on_behalf_of,
+            };
+            serve_http(channel, Arc::clone(&served.node), caller).await;
         }
     };
     let disabled = async {
@@ -312,14 +358,15 @@ async fn serve_channel(
 /// Bridges an ACP channel to the node's host through two pipes, as a
 /// browser socket is, until the host's side ends. An `agent` channel is the
 /// hub's agent host, which a host that opens no agent never serves.
-async fn serve_acp(channel: Channel, node: &dyn Node, controller: String, agent: bool) {
+async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent: bool) {
     let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
     let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
     let client = AcpClient {
         input: Box::new(BufReader::new(input)),
         output: Box::new(output),
         max_line: SOCKET_LIMITS.max_frame_bytes,
-        controller,
+        controller: header.controller,
+        on_behalf_of: header.on_behalf_of,
     };
     if agent {
         if !node.connect_agent(client) {
@@ -523,17 +570,14 @@ async fn still_admitted(
 }
 
 /// Serves an HTTP channel as one connection to the node's services, each
-/// request from the hub, and from a credentialed caller only where the hub
-/// says so.
-async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
+/// request from `caller`, the hub acting for whom its channel named.
+async fn serve_http(channel: Channel, node: Arc<dyn Node>, caller: HubCaller) {
     let lifetime = Lifetime::starting_now(SERVE_LIMITS.lifetime);
     let service = service_fn(move |request: http::Request<Incoming>| {
-        let headers = request.headers();
         let caller = Caller {
-            principal: headers
-                .contains_key(CONTROLLER_HEADER)
-                .then(|| Principal::Node(hub.clone())),
-            same_origin: headers
+            principal: Some(Principal::Hub(caller.clone())),
+            same_origin: request
+                .headers()
                 .get(SAME_ORIGIN_HEADER)
                 .is_some_and(|value| value == SAME_ORIGIN),
         };
@@ -562,7 +606,7 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
 pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
     future::or(
         announce(link, served),
-        hear(link, None, None, "", &served.moves),
+        hear(link, None, None, "", &served.moves, None),
     )
     .await
 }
@@ -761,14 +805,16 @@ fn inventory(
 }
 
 /// Notes each control message the hub sends until the link ends, the
-/// addresses it lists in `pins` and what its direct endpoint offers in
-/// `offers`, and answers each Move it asks with `moves`.
+/// addresses it lists in `pins`, what its direct endpoint offers in
+/// `offers` and the devices signed in to it in `node`, and answers each
+/// Move it asks with `moves`.
 async fn hear(
     link: &Link,
     pins: Option<&dyn HubPins>,
     offers: Option<&DirectOffers>,
     hub: &str,
     moves: &Moves,
+    node: Option<&dyn Node>,
 ) -> LinkError {
     let negotiated = match link.ready().await {
         Ok(negotiated) => negotiated,
@@ -854,6 +900,11 @@ async fn hear(
                     }
                 });
             }
+            Ok(Message::SignedIn { devices }) => {
+                if let Some(node) = node {
+                    node.hub_signed_in(hub, devices);
+                }
+            }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
             Err(error) => return error,
         }
@@ -936,12 +987,12 @@ mod tests {
     use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
     use caudra_agent::peers::{MAX_LABEL_BYTES, MAX_LISTED_SHELLS};
     use caudra_link::control::{Counter, Holder, MAX_CONTROL_MESSAGE, Message, ProcessKind};
-    use caudra_link::identity::random_id;
+    use caudra_link::identity::{Locator, random_id};
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_link::transport::{WebSocketTransport, memory_pair};
     use caudra_link::{
-        AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust, Invitation,
-        Link, LinkError, LinkOptions, NodeIdentity, OpenHeader, Session,
+        Acting, AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust,
+        Invitation, Link, LinkError, LinkOptions, NodeIdentity, OpenHeader, Session,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, SessionName};
@@ -959,7 +1010,7 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_native, hear, inventory, status};
+    use super::{Moves, NodeSession, admit_from_hub, admit_native, hear, inventory, status};
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -973,9 +1024,11 @@ mod tests {
     const OTHER_NODE_KEY: &str = "other-node-key";
     const REQUEST: &str = "request";
     const CONTROLLER: &str = "controller";
+    const DEVICE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    const INSTANCE: &str = "BBBBBBBBBBBBBBBBBBBBBA";
     const NOT_AN_ID: &str = "not-an-id";
-    const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
-    const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
+    const DIRECT_ADDRESS: &str = "ws://192.168.1.2/link";
+    const CONNECT_ADDRESS: &str = "wss://hub.example/link";
     const SAVE_DEADLINE: Duration = Duration::from_secs(10);
     const LOOPBACK: &str = "127.0.0.1:0";
     const CERTIFICATE_NAME: &str = "untrusted.example";
@@ -1094,11 +1147,8 @@ mod tests {
             )
             .unwrap();
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        let address = Url::parse(&format!(
-            "wss://{}/api/link",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address =
+            Url::parse(&format!("wss://{}/link", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let stream = TlsAcceptor::from(Arc::new(config))
@@ -1179,7 +1229,7 @@ mod tests {
                 tenures: Arc::default(),
                 releases: None,
             };
-            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves).await }
+            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves, None).await }
         });
         timeout(SAVE_DEADLINE, changes.changed())
             .await
@@ -1293,6 +1343,39 @@ mod tests {
 
     fn address(node_key: &str, session: impl ToString) -> Option<String> {
         Some(format!("{node_key}/{}", session.to_string()))
+    }
+
+    #[test_case(ChannelKind::Http, Some(device()), true ; "http_for_a_device")]
+    #[test_case(ChannelKind::Http, None, true ; "http_for_no_one")]
+    #[test_case(ChannelKind::Acp, Some(device()), true ; "acp_for_a_device")]
+    #[test_case(ChannelKind::Acp, Some(Acting::Cli), true ; "acp_for_the_command_line")]
+    #[test_case(ChannelKind::Acp, None, false ; "acp_for_no_one")]
+    #[test_case(ChannelKind::Agent, None, true ; "agent_host")]
+    #[test_case(ChannelKind::Native, Some(local()), true ; "native_for_a_local_process")]
+    #[test_case(ChannelKind::Native, Some(device()), false ; "native_for_a_device")]
+    #[test_case(ChannelKind::Native, None, false ; "native_for_no_one")]
+    #[test_case(ChannelKind::Mail, Some(local()), false ; "mail")]
+    #[test_case(ChannelKind::Control, None, false ; "control")]
+    fn a_node_admits_only_the_channels_a_hub_opens_for_whom_it_may(
+        kind: ChannelKind,
+        acting: Option<Acting>,
+        admitted: bool,
+    ) {
+        let header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()).on_behalf_of(acting);
+
+        assert_eq!(admit_from_hub(&header).is_ok(), admitted);
+    }
+
+    fn device() -> Acting {
+        Acting::Device {
+            id: DEVICE.to_owned(),
+        }
+    }
+
+    fn local() -> Acting {
+        Acting::Local {
+            instance: Locator::parse(INSTANCE).unwrap(),
+        }
     }
 
     #[test]

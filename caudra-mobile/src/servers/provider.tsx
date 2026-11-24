@@ -38,6 +38,8 @@ export interface Servers {
   signOut: (id?: string) => Promise<void>
   /** Folds entries `ids`, which reach one hub, into the one that worked last, signing the others' devices out of the hub. */
   merge: (ids: readonly string[]) => Promise<void>
+  /** Names server `id` on this phone, or goes back to its host name with null. */
+  rename: (id: string, label: string | null) => void
 }
 
 const ServersContext = createContext<Servers | null>(null)
@@ -207,6 +209,10 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     nativeNotifier.message(signedOut ? MERGED : `${MERGED} ${NOT_SIGNED_OUT}`)
   }
 
+  function rename(id: string, label: string | null) {
+    registry.update(id, { label: label ?? undefined })
+  }
+
   function release(id: string) {
     notifications.forget(id)
     connections.get(id)?.suspend()
@@ -232,7 +238,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
   }
 
   return (
-    <ServersContext.Provider value={{ registry, active, pairing, connectionFor, show, pair, signOut, merge }}>
+    <ServersContext.Provider value={{ registry, active, pairing, connectionFor, show, pair, signOut, merge, rename }}>
       <PushProvider manager={notifications} registry={registry} show={show} shown={active?.store}>
         <StoreContext.Provider value={active?.store ?? null}>{children}</StoreContext.Provider>
         <LastScreenOpener registry={registry} show={show} opensElsewhere={opensElsewhere} />

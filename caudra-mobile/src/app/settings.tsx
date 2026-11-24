@@ -13,10 +13,13 @@ import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
+import { AddressList } from "~/servers/address-list"
 import { MERGE, SAME_SERVER, sameServerGroups } from "~/servers/merge"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
+import { RENAME_ACTION, RenameServer } from "~/servers/rename-server"
 import { RouteLabel } from "~/servers/route-label"
+import { serverName } from "~/servers/server-name"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { SetupChecklist, useReached } from "~/servers/setup-checklist"
 import { BottomSheet, SheetTitle } from "~/asks/controls"
@@ -125,8 +128,9 @@ const PLACES = [
 ] as const
 
 function ServerSettings({ server }: { server: ServerRecord }) {
-  const { signOut, connectionFor, active } = useServers()
+  const { signOut, connectionFor, active, rename } = useServers()
   const connection = connectionFor(server.id)
+  const name = serverName(server)
   const reached = useReached(connection)
   const manager = usePush()
   const allowed = useStore(manager.device, (device) => device.allowed)
@@ -137,6 +141,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   const [error, setError] = useState<string | null>(null)
   const [menu, setMenu] = useState(false)
   const [policy, setPolicy] = useState(false)
+  const [renaming, setRenaming] = useState(false)
   useFocusEffect(useCallback(() => {
     if (!SUPPORTED || busy || !reached) return
     let current = true
@@ -167,25 +172,27 @@ function ServerSettings({ server }: { server: ServerRecord }) {
 
   const notice = !SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]
   const actions = [
+    { testID: `settings-rename-${server.id}`, icon: icons.rename, title: RENAME_ACTION, onPress: () => setRenaming(true) },
     ...(SUPPORTED && connection ? [{ testID: `settings-policy-${server.id}`, icon: icons.quietHours, title: NOTIFICATION_POLICY, onPress: () => setPolicy(true) }] : []),
-    { testID: `settings-sign-out-${server.id}`, icon: icons.signOut, title: SIGN_OUT, onPress: () => confirmSignOut(server.name, () => signOut(server.id)) },
+    { testID: `settings-sign-out-${server.id}`, icon: icons.signOut, title: SIGN_OUT, onPress: () => confirmSignOut(name, () => signOut(server.id)) },
   ]
   return (
     <View className="gap-3 rounded-lg border border-border py-3 pl-4 pr-1">
       <View className="flex-row items-center gap-2">
         <Icon icon={icons.server} className="text-foreground" />
-        <Text className="min-w-0 flex-1 text-lg font-semibold text-foreground">{server.name}</Text>
+        <Text className="min-w-0 flex-1 text-lg font-semibold text-foreground">{name}</Text>
         {active?.id === server.id && connection && <RouteLabel connection={connection} />}
-        <IconButton testID={`settings-server-more-${server.id}`} icon={icons.more} label={`${MORE_FOR} ${server.name}`} onPress={() => setMenu(true)} />
+        <IconButton testID={`settings-server-more-${server.id}`} icon={icons.more} label={`${MORE_FOR} ${name}`} onPress={() => setMenu(true)} />
       </View>
       <View className="gap-3 pr-3">
         <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
+        <AddressList server={server} reached={reached} />
         <View className="flex-row items-center justify-between gap-4">
           <View className="min-w-0 flex-1">
             <Text className="text-foreground">{NOTIFICATIONS}</Text>
             <Text className="text-sm text-muted-foreground">{notice}</Text>
           </View>
-          <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${server.name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
+          <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
         </View>
         {SUPPORTED && state.enabled && state.status !== "on" && (
           <View className="flex-row"><Button testID={`push-retry-${server.id}`} icon={icons.refresh} label={TRY_AGAIN} disabled={busy} onPress={() => void enable(true)} /></View>
@@ -198,7 +205,8 @@ function ServerSettings({ server }: { server: ServerRecord }) {
         </View>}
         {error && <Notice tone="danger" text={error} />}
       </View>
-      {menu && <ActionMenu title={server.name} visible testID={`settings-server-menu-${server.id}`} actions={actions} onClose={() => setMenu(false)} />}
+      {menu && <ActionMenu title={name} visible testID={`settings-server-menu-${server.id}`} actions={actions} onClose={() => setMenu(false)} />}
+      {renaming && <RenameServer server={server} onRename={(label) => rename(server.id, label)} onClose={() => setRenaming(false)} />}
       {policy && connection && <BottomSheet testID={`settings-policy-sheet-${server.id}`} visible onClose={() => setPolicy(false)} header={<SheetTitle>{NOTIFICATION_POLICY}</SheetTitle>}>
         <NotificationPolicySettings store={connection.store} />
       </BottomSheet>}
@@ -222,7 +230,7 @@ function SameServerNotice({ group }: { group: readonly ServerRecord[] }) {
   }
 
   return (
-    <Notice testID={`same-server-${first}`} text={`${SAME_SERVER}: ${group.map(({ name }) => name).join(", ")}`} action={
+    <Notice testID={`same-server-${first}`} text={`${SAME_SERVER}: ${group.map(serverName).join(", ")}`} action={
       <Button testID={`same-server-merge-${first}`} label={MERGE} busy={busy} onPress={() => void press()} />
     } />
   )

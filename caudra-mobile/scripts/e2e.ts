@@ -34,6 +34,8 @@ const LOGCAT_FILE = "logcat.txt"
 const FIXTURE_HEAD = "c0ffee0000000000000000000000000000000007"
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
+/** The name server-name.yaml gives the paired server on the phone. */
+const SERVER_LABEL = "Test bench"
 /** What queue-edit.yaml queues first. It names no scripted prompt, so only the edit that adds one gets its reply. */
 const QUEUE_DRAFT = "Wait in the queue until the phone edits this."
 /** The worktree image the markdown reply shows, and the picture the runner puts there. */
@@ -615,7 +617,7 @@ try {
     QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_HOLD_DONE, QUEUE_DRAFT, QUEUE_PROMPT, QUEUE_REPLY, DIFF_PROMPT, DIFF_BEFORE, DIFF_AFTER, DIFF_REPLY,
     DECISION_PROMPT, DECISION_REPLY, MARKDOWN_PROMPT: PHONE_MARKDOWN_PROMPT, MARKDOWN_REPLY: W8B_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
-    SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
+    SHARE_TEXT, LINK_PROMPT, SERVER_LABEL, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
   await openApp("/pair")
@@ -671,6 +673,7 @@ try {
     await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
     await maestro("notification-check-shade")
     await openApp("/")
+    await maestro("server-name")
     await maestro("new-session")
     await mkdir(join(PROJECT, dirname(CHART_FILE)))
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))

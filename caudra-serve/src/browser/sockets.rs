@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Extension;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use caudra_browser::viewer::{self, Outgoing};
@@ -22,8 +23,9 @@ use tokio_tungstenite::tungstenite::protocol::{
 };
 
 use super::dom::resources;
-use super::{ApiError, NOT_RUNNING, devtools_scope, viewer_scope};
-use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept, send};
+use super::{ApiError, NOT_RUNNING, devtools_scope};
+use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
+use crate::auth::Principal;
 use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 use crate::node::NodeState;
 use crate::roots::Roots;
@@ -62,13 +64,10 @@ pub(crate) fn relay_config() -> WebSocketConfig {
 pub(super) async fn viewer(
     State(state): State<Arc<NodeState>>,
     Path((project, kind)): Path<(String, ViewerKind)>,
+    Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
-    let accepted = match accept(&mut request, &HANDSHAKE, |ticket| {
-        state
-            .auth
-            .redeem_workbench_ticket(ticket, &viewer_scope(&project, kind), Instant::now())
-    }) {
+    let accepted = match accept_held(&mut request, &HANDSHAKE, &state.auth, &holder) {
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
     };
@@ -108,7 +107,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&state.prefix, &project), state.projects.roots().cloned(), policy) => (),
+                _ = watch(socket, supervisor, kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
             }
         }
         drop(slot);

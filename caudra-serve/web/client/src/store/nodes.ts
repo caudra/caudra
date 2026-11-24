@@ -147,8 +147,9 @@ export interface NodesState {
   hearNodes: (presences: NodePresence[]) => void
   /** False when the hub refused, which `nodesError` then names. */
   renameNode: (id: NodeId, label: string) => Promise<boolean>
-  /** Lets the node's TUI open sessions through this server, or stops it. */
-  grantNodeTui: (id: NodeId, granted: boolean) => Promise<void>
+  /** Grants the node exactly `scopes`; false when the hub refused, which
+   * `nodesError` then names. */
+  grantNode: (id: NodeId, scopes: string[]) => Promise<boolean>
   /** Closes every link and socket of the node; it cannot link again. */
   revokeNode: (id: NodeId) => Promise<void>
   /** Mints an invitation that pairs one node once; throws what the hub said. */
@@ -221,13 +222,15 @@ export function createNodesSlice(
         await refreshNodes()
         return true
       },
-      grantNodeTui: async (id, granted) => {
+      grantNode: async (id, scopes) => {
         try {
-          await api.grantTui(id, granted)
+          await api.grant(id, scopes)
         } catch (error) {
           refused(error)
+          return false
         }
         await refreshNodes()
+        return true
       },
       revokeNode: async (id) => {
         try {

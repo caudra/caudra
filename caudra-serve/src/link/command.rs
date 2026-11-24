@@ -1,12 +1,14 @@
 //! What `caudra serve pair --node` and `caudra serve nodes` ask the running
 //! server, and the lines they print.
 
+use std::collections::BTreeSet;
+
 use http::StatusCode;
 use jiff::Timestamp;
 
-use super::api::{NodeView, SessionCounts};
-use super::registry::TUI_GRANT;
+use super::api::{NodeChange, NodeView, SessionCounts};
 use crate::ServeError;
+use crate::access::Scope;
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
 
@@ -25,10 +27,9 @@ const LINKED: &str = "linked";
 const OFFLINE: &str = "offline";
 const OFFLINE_SINCE: &str = "offline since";
 const REVOKED: &str = "revoked";
-pub(crate) const TUI_ALLOWED: &str = "TUI allowed";
-pub(crate) const TUI_GRANTED: &str = "can now open sessions through this server from its TUI";
-pub(crate) const TUI_UNGRANTED: &str =
-    "can no longer open sessions through this server from its TUI";
+const GRANTS: &str = "grants:";
+const NO_GRANTS: &str = "none";
+const GRANT_SEPARATOR: &str = ", ";
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 
 /// Mints an invitation on the running server and answers what `caudra serve
@@ -48,7 +49,7 @@ pub fn invite_node(running: &Running) -> Result<String, ServeError> {
 }
 
 /// What `caudra serve nodes list` prints: a line for each node the running
-/// server paired or has linked now.
+/// server paired or has linked now, with the scopes it grants each.
 pub fn node_lines(running: &Running) -> Result<String, ServeError> {
     let nodes = Client::new()?
         .nodes(&running.record, REQUEST_TIMEOUT)
@@ -73,12 +74,24 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
     }
 }
 
-/// Lets the processes of node `id` open sessions through the running server, or stops them,
-/// and answers what `caudra serve nodes tui` prints.
-pub fn grant_tui(running: &Running, id: &str, granted: bool) -> Result<String, ServeError> {
-    match Client::new()?.grant_tui(&running.record, id, granted, REQUEST_TIMEOUT) {
-        Ok(()) if granted => Ok(format!("Node {id} {TUI_GRANTED}.")),
-        Ok(()) => Ok(format!("Node {id} {TUI_UNGRANTED}.")),
+/// Grants node `id` exactly `scopes` on the running server, and answers
+/// what `caudra serve nodes grant` prints: the node's line as listed.
+pub fn grant_node(running: &Running, id: &str, scopes: &[String]) -> Result<String, ServeError> {
+    let scopes = scopes
+        .iter()
+        .map(|name| {
+            Scope::named(name).ok_or_else(|| ServeError::UnknownScope {
+                name: name.clone(),
+                known: grants(&Scope::all()),
+            })
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let change = NodeChange {
+        label: None,
+        scopes: Some(scopes),
+    };
+    match Client::new()?.change_node(&running.record, id, &change, REQUEST_TIMEOUT) {
+        Ok(view) => Ok(node_line(&view)),
         Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
             Err(ServeError::NoSuchNode { id: id.to_owned() })
         }
@@ -104,17 +117,24 @@ fn node_line(node: &NodeView) -> String {
         (None, false, Some(seen)) => format!("{OFFLINE_SINCE} {}", timestamp(seen)),
         (None, false, None) => OFFLINE.to_owned(),
     };
-    let tui = if node.scopes.contains(TUI_GRANT) {
-        format!(", {TUI_ALLOWED}")
-    } else {
-        String::new()
-    };
     format!(
-        "{}  {}  {state}, {}{tui}",
+        "{}  {}  {state}, {}; {GRANTS} {}",
         node.id,
         node.label,
-        sessions(&node.sessions)
+        sessions(&node.sessions),
+        grants(&node.scopes)
     )
+}
+
+fn grants(scopes: &BTreeSet<Scope>) -> String {
+    if scopes.is_empty() {
+        return NO_GRANTS.to_owned();
+    }
+    scopes
+        .iter()
+        .map(|scope| scope.name())
+        .collect::<Vec<_>>()
+        .join(GRANT_SEPARATOR)
 }
 
 fn sessions(counts: &SessionCounts) -> String {

@@ -47,7 +47,7 @@ https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/#code=Vb2…
 █▀▀▀▀▀█ ▄▀ █ █▀▀▀▀▀█
 …
 Run this command where another Caudra process runs to link it, once, within 5 minutes:
-caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/api/link#v=1&id=…&secret=…&hub=…&via=connect'
+caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/link#v=1&id=…&secret=…&hub=…&via=connect'
 ```
 
 The QR code appears only in a terminal. Until the address has its [certificate](#certificates), a line saying that it waits stands in for the sign-in link.
@@ -166,7 +166,7 @@ A direct connection gets the same checks as one through the relay. The server cl
 
 Most home routers and firewalls drop QUIC that the server did not start. When no offered address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends then send small signed packets at each other's public address for up to 3 seconds, from the sockets that carry their QUIC, so each router sees outgoing traffic and lets the other end's packets in. The node then dials again. The server counts a connection from an address whose punch it verified in the last 60 seconds as hole-punched. A node asks at most 3 times per link, a device at most 3 times a minute, and the server runs one round at a time for each.
 
-A client may reach the relay over IPv6 while the server offers only IPv4 addresses, as a phone on mobile data often does. Before each round, the client sends one small request to the relay over each address family it has, from the same socket, so the server learns the client's public address in both. The server punches only toward client addresses in a family it offers an address in. The client punches only toward offered addresses in a family it reached the relay over. Both ends log at the `info` level whether a round got through.
+A client may reach the relay over IPv6 while the server offers only IPv4 addresses, as a phone on mobile data often does. Before each round, the client sends one small request to the relay over each address family it has, from the same socket, so the server learns the client's public address in both. A device sends it to `POST /api/direct/punch/gather` with its device token. A node has no device token, so it sends the request to `POST /link/gather` with the number of the round it is about to ask for over its link. Only the node and the server know that number. The server punches only toward client addresses in a family it offers an address in. The client punches only toward offered addresses in a family it reached the relay over. Both ends log at the `info` level whether a round got through.
 
 Punching fails when both routers give each new destination a different public port, as many mobile networks and some corporate firewalls do, and when UDP to the relay is blocked. The node then stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port needs no punching.
 

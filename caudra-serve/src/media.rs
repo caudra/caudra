@@ -58,22 +58,26 @@ const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
 pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
 
-/// The media routes, for a page this server served: the ones that mint
-/// tickets with a credential, and the ones a ticket opens. Every reply runs
-/// sandboxed, refusals included, unless it set a policy of its own.
+/// The media routes a page this server served opens with a credential: the
+/// stored bytes and the ticket mints. Every reply runs sandboxed, refusals
+/// included, unless it set a policy of its own.
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
-    let credentialed = Router::new()
+    Router::new()
         .route(PATH, routing::get(get))
         .route(FRAME_TICKET_PATH, post(frame_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(svg_frame_ticket))
         .route(PLAY_TICKET_PATH, post(play_ticket))
-        .route_layer(middleware::from_fn(require_principal));
+        .route_layer(middleware::from_fn(require_principal))
+        .route_layer(middleware::from_fn(require_admitted_origin))
+        .layer(middleware::map_response(sandboxed))
+}
+
+/// The media routes a ticket opens, sandboxed as [`routes`] are.
+pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(FRAME_PATH, routing::get(frame))
         .route(SVG_FRAME_PATH, routing::get(svg_frame))
         .route(PLAY_PATH, routing::get(play))
-        .merge(credentialed)
-        .route_layer(middleware::from_fn(require_admitted_origin))
         .layer(middleware::map_response(sandboxed))
 }
 
@@ -99,7 +103,7 @@ enum Delivery {
 }
 
 impl Delivery {
-    /// Where the node under `prefix` serves `hash` this way.
+    /// Where the node whose frames sit under `prefix` serves `hash` this way.
     fn path(self, prefix: &str, hash: &MediaHash) -> String {
         let route = match self {
             Self::Download => PATH,
@@ -227,7 +231,7 @@ async fn published(
     delivery: Delivery,
 ) -> Result<String, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
-    let scope = delivery.path(&state.prefix, &hash);
+    let scope = delivery.path(&state.frame_prefix, &hash);
     open(Arc::clone(state), hash, delivery, None).await?;
     Ok(scope)
 }
@@ -277,7 +281,7 @@ async fn framed(
         .auth
         .redeem_workbench_ticket(
             query.ticket(),
-            &delivery.path(&state.prefix, &hash),
+            &delivery.path(&state.frame_prefix, &hash),
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -349,7 +353,7 @@ pub(crate) async fn play(
         .auth
         .admit_playback_ticket(
             query.ticket(),
-            &Delivery::Play.path(&state.prefix, &hash),
+            &Delivery::Play.path(&state.frame_prefix, &hash),
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -383,7 +387,6 @@ fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
     let separator = if scope.contains('?') { '&' } else { '?' };
     let mut url = format!("{scope}{separator}ticket={ticket}");
     if let Some(instance) = instance {
-        url.push('&');
         form_urlencoded::Serializer::new(&mut url).append_pair(INSTANCE_FIELD, instance);
     }
     url
@@ -650,8 +653,8 @@ mod tests {
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
-    use crate::node::SELF_PREFIX;
-    use crate::routes::{NO_REFERRER, NO_SNIFF, NO_STORE};
+    use crate::node::{SELF_FRAME_PREFIX, SELF_PREFIX};
+    use crate::routes::{INTERFACE_SANDBOX, NO_REFERRER, NO_SNIFF, NO_STORE};
     use crate::test_server::TestServer;
     use crate::workbench::{self, file_scope};
 
@@ -733,6 +736,11 @@ mod tests {
         path
     }
 
+    /// Where the frame routes of the media at `path` sit.
+    fn framed(path: &str) -> String {
+        path.replacen(SELF_PREFIX, SELF_FRAME_PREFIX, 1)
+    }
+
     fn save(server: &TestServer, output: ToolOutput) -> SessionId {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
         session.insert_tool_output(CALL.into(), output);
@@ -758,9 +766,11 @@ mod tests {
             .to_owned()
     }
 
-    #[test_case(false, StatusCode::UNAUTHORIZED; "no_token")]
-    #[test_case(true, StatusCode::OK; "device_token")]
-    fn media_requires_authentication(authenticated: bool, status: StatusCode) {
+    /// The hub refuses a request without a token before the node sees it,
+    /// under the policy it adds to every node interface.
+    #[test_case(false, StatusCode::UNAUTHORIZED, INTERFACE_SANDBOX; "no_token")]
+    #[test_case(true, StatusCode::OK, CSP; "device_token")]
+    fn media_requires_authentication(authenticated: bool, status: StatusCode, policy: &str) {
         let server = TestServer::start();
         let path = seeded(&server, HTML.as_bytes());
         let token = server.device_token();
@@ -772,7 +782,7 @@ mod tests {
             }
         });
         assert_eq!(reply.status, status);
-        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], policy);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
     }
 
@@ -1018,7 +1028,7 @@ mod tests {
     #[test_case(TICKET_LIFETIME, StatusCode::UNAUTHORIZED; "expired")]
     fn frame_ticket_lifetime_is_thirty_seconds(age: Duration, expected: StatusCode) {
         let server = TestServer::start();
-        let path = format!("{}/frame", seeded(&server, HTML.as_bytes()));
+        let path = format!("{}/frame", framed(&seeded(&server, HTML.as_bytes())));
         let ticket = server
             .server
             .auth
@@ -1040,7 +1050,7 @@ mod tests {
     #[test_case("play", "?ticket=invalid"; "play_invalid")]
     fn ticketed_routes_reject_bad_tickets(route: &str, query: &str) {
         let server = TestServer::start();
-        let path = seeded(&server, HTML.as_bytes());
+        let path = framed(&seeded(&server, HTML.as_bytes()));
         let reply = server.send(Method::GET, &format!("{path}/{route}{query}"), |request| {
             request
         });
@@ -1058,7 +1068,11 @@ mod tests {
             server.sign_out(&server.device_id(&token));
         } else {
             let other = MediaHash::of(SVG.as_bytes());
-            url = url.replacen(&path, &format!("{SELF_PREFIX}{PREFIX}{other}"), 1);
+            url = url.replacen(
+                &framed(&path),
+                &format!("{SELF_FRAME_PREFIX}{PREFIX}{other}"),
+                1,
+            );
         }
         assert_eq!(
             server.send(Method::GET, &url, |request| request).status,
@@ -1171,7 +1185,7 @@ mod tests {
             reply["url"]
                 .as_str()
                 .unwrap()
-                .starts_with(&format!("{path}/play?ticket="))
+                .starts_with(&format!("{}/play?ticket=", framed(&path)))
         );
         assert!((earliest..=latest).contains(&expires_at), "{expires_at}");
     }
@@ -1180,7 +1194,7 @@ mod tests {
     #[test_case(PLAYBACK_TICKET_LIFETIME, StatusCode::UNAUTHORIZED; "expired")]
     fn play_ticket_works_until_it_expires(age: Duration, expected: StatusCode) {
         let server = TestServer::start();
-        let path = format!("{}/play", saved(&server, VIDEO));
+        let path = format!("{}/play", framed(&saved(&server, VIDEO)));
         let ticket = server
             .server
             .auth
@@ -1247,7 +1261,7 @@ mod tests {
         let other_token = server.device_token();
         let mut url = ticket(&server, &path, PLAY_TICKET, &token);
         match change {
-            Change::AnotherHash => url = url.replacen(&path, &other_path, 1),
+            Change::AnotherHash => url = url.replacen(&framed(&path), &framed(&other_path), 1),
             Change::OwnSignOut => server.sign_out(&server.device_id(&token)),
             Change::AnotherSignOut => server.sign_out(&server.device_id(&other_token)),
             Change::EverySignOut => {
@@ -1276,14 +1290,15 @@ mod tests {
         });
         assert_eq!(minted.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(minted.body, NOT_PLAYABLE);
+        let play = format!("{}/play", framed(&path));
         let ticket = server
             .server
             .auth
-            .mint_playback_ticket(format!("{path}/play"), Principal::Cli, Instant::now())
+            .mint_playback_ticket(play.clone(), Principal::Cli, Instant::now())
             .unwrap();
         let played = server.send(
             Method::GET,
-            &format!("{path}/play?ticket={}", ticket.expose()),
+            &format!("{play}?ticket={}", ticket.expose()),
             |request| request,
         );
         assert_eq!(played.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -1298,7 +1313,7 @@ mod tests {
         let server = TestServer::start();
         let scope = if file {
             file_scope(
-                SELF_PREFIX,
+                SELF_FRAME_PREFIX,
                 if play {
                     workbench::PLAY_PATH
                 } else {
@@ -1309,7 +1324,7 @@ mod tests {
                 true,
             )
         } else {
-            Delivery::Play.path(SELF_PREFIX, &MediaHash::of(FIXTURE_BYTES))
+            Delivery::Play.path(SELF_FRAME_PREFIX, &MediaHash::of(FIXTURE_BYTES))
         };
         let auth = &server.server.auth;
         let url = if play {
@@ -1322,10 +1337,12 @@ mod tests {
                 .url
         };
         assert!(url.starts_with(&scope));
-        assert!(url.ends_with(&format!("&{INSTANCE_FIELD}={ENCODED_INSTANCE}")));
         let query: Vec<_> =
             form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes()).collect();
         let ticket = &query.iter().find(|(key, _)| key == TICKET_FIELD).unwrap().1;
+        assert!(url.ends_with(&format!(
+            "{TICKET_FIELD}={ticket}&{INSTANCE_FIELD}={ENCODED_INSTANCE}"
+        )));
         assert_eq!(
             query
                 .iter()
@@ -1358,11 +1375,11 @@ mod tests {
             url: ticketed(&scope, FIXTURE_TICKET, None),
         };
         match fixture {
-            FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_PREFIX, &hash))),
+            FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_FRAME_PREFIX, &hash))),
             PLAY_FIXTURE => json!([
-                play(Delivery::Play.path(SELF_PREFIX, &hash)),
+                play(Delivery::Play.path(SELF_FRAME_PREFIX, &hash)),
                 play(file_scope(
-                    SELF_PREFIX,
+                    SELF_FRAME_PREFIX,
                     workbench::PLAY_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
@@ -1371,7 +1388,7 @@ mod tests {
             ]),
             DOWNLOAD_FIXTURE => json!([FIXTURE_VIDEO, FIXTURE_FOLDER, WHOLE_WORKTREE].map(
                 |path| play(file_scope(
-                    SELF_PREFIX,
+                    SELF_FRAME_PREFIX,
                     workbench::DOWNLOAD_PATH,
                     FIXTURE_WORKTREE,
                     path,
@@ -1379,9 +1396,9 @@ mod tests {
                 ))
             )),
             _ => json!([
-                frame(Delivery::Svg.path(SELF_PREFIX, &hash)),
+                frame(Delivery::Svg.path(SELF_FRAME_PREFIX, &hash)),
                 frame(file_scope(
-                    SELF_PREFIX,
+                    SELF_FRAME_PREFIX,
                     workbench::SVG_FRAME_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_SVG,

@@ -655,14 +655,6 @@ pub struct FrameHeader {
     pub still: bool,
 }
 
-/// The body of `POST /api/n/<node>/browser/{project}/ticket`, which mints the ticket a viewer socket offers.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TicketRequest {
-    #[serde(default)]
-    pub kind: ViewerKind,
-}
-
 /// The body of `POST /api/n/<node>/browser/{project}/devtools-ticket`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

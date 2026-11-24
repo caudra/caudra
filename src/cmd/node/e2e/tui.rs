@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_lua::MANIFEST_FORMAT;
-use caudra_serve::{Claim, Instance, LinkStore, READY_LINE, hub_lines, hub_status, pair_hub};
+use caudra_serve::{
+    Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, hub_status, pair_hub,
+};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionDatabase;
 use clap::Parser;
@@ -723,13 +725,13 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     assert_eq!(visible, initial);
     let ticket = hub.json(
         Method::POST,
-        &path(&format!("/browser/{project}/ticket")),
-        Some(json!({})),
+        &path(&format!("/browser/{project}/viewer/screencast/ticket")),
+        None,
     );
     let mut browser = socket(
         &hub,
         &runtime,
-        &path(&format!("/browser/{project}/viewer/screencast")),
+        &path(&format!("/browser/{project}/viewer/screencast/connect")),
         &format!(
             "caudra.browser, caudra.ticket.{}",
             ticket["ticket"].as_str().unwrap()
@@ -1124,7 +1126,8 @@ fn attached_twice(tui: &mut Tui, check: &Check, address: &str, prompt: &str) {
 
 /// A TUI attaches a session on each kind of host, detaches, and attaches again to the same
 /// transcript. The server relays sessions that run on another TUI's embedded host on its own
-/// machine and on a paired node. Once that TUI moves its session to the server, it opens there
+/// machine and on a paired node. The paired node's own TUI attaches to nothing through the
+/// server. Once the TUI on the server's machine moves its session to the server, it opens there
 /// in a remote tab of that TUI, and the server joins it on its own host for both TUIs.
 #[test]
 fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
@@ -1226,7 +1229,7 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &embedded_cwd,
         wake.clone(),
     );
-    let paired = Tui::spawn_as(
+    let mut paired = Tui::spawn_as(
         REMOTE_ROLE,
         ptys.pop().unwrap(),
         remote.path(),
@@ -1266,6 +1269,19 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
     let on_paired = format!("{remote_node}/{remote_session}");
     attached_twice(&mut attacher, &check, &on_paired, REMOTE_PROMPT);
+    paired.command(&format!("/attach {on_embedded}"));
+    check.wait(
+        "the paired node's TUI told it attaches only on the hub's machine",
+        || {
+            let screen = paired.output();
+            (screen.contains(ATTACH_FAILED)
+                && NOT_ON_HUB
+                    .rsplit(". ")
+                    .next()
+                    .is_some_and(|advice| screen.contains(advice)))
+            .then_some(())
+        },
+    );
 
     embedded.command("/move-to-server");
     let landed = check.wait("the moved session opened in a remote tab", || {

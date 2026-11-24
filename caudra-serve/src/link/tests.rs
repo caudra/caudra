@@ -15,14 +15,14 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage, Policy,
-    ProcessKind,
+    ADDRESSES_FEATURE, Control, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage,
+    Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
-    AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
+    Acting, AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
     LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
@@ -61,7 +61,7 @@ use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
-use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
 use super::registry::node_id;
@@ -69,10 +69,12 @@ use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
 };
+use crate::access::Scope;
 use crate::acp_socket::{
-    ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
+    ACP_PATH, ACP_PROTOCOL, BEARER_SCHEME, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH,
+    TICKET_PROTOCOL_PREFIX,
 };
-use crate::auth::{Auth, Secret};
+use crate::auth::{Auth, Principal, Secret};
 use crate::browser::status_path;
 use crate::connect::DirectCandidate;
 use crate::devices::{DEVICES_PATH, Devices};
@@ -82,7 +84,9 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
-use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
+use crate::node::{
+    AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
+};
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
@@ -102,17 +106,17 @@ use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSess
 
 const INTEL_SOURCE: &str = "intel.rs";
 const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
-const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
-const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
-const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
-const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
+const CONNECT_ADDRESS: &str = "wss://hub.example/link";
+const DIRECT_ADDRESS: &str = "ws://192.168.1.2/link";
+const TAILNET_ADDRESS: &str = "ws://100.64.0.1/link";
+const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/link";
 const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
 const NO_DIRECT_OFFER: &str = "the hub did not tell its changed direct candidates";
 /// The host of [`CONNECT_ADDRESS`], which a direct dial names.
 const CONNECT_HOST: &str = "hub.example";
 const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
 const PUBLIC_VIA: &str = "public";
-const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
+const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -133,8 +137,9 @@ const ECHOES_INPUT: &str = "exec cat";
 const ENTER: &str = "\n";
 const REPLY: &str = "an answer from the node's model";
 const AGENT_SESSION: &str = "agent-session";
-const PROBED_PATH: &str = "/probed";
+const PROBED_PATH: &str = "/projects/probed";
 const SPOOFED: &str = "spoofed";
+const SPOOFED_HEADER: &str = "caudra-spoofed";
 const SOME_COOKIE: &str = "session=browser";
 const UNPAIRED_NODE: &str = "unpaired";
 const SHARING_NODE: &str = "sharing";
@@ -157,6 +162,7 @@ const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
 const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
+const LINKED_AT_FIELD: &str = "linked_at";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
 const SAVED_FIELD: &str = "saved";
@@ -191,6 +197,9 @@ const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
 const PAGE_ID: &str = "page-1";
 const FIRST_INPUT: u64 = 1;
 const NEVER_CLOSED: &str = "the socket did not close in time";
+const TICKET_OUTLIVED_SIGN_OUT: &str = "a node's ticket still opened once its device signed out";
+const URL_FIELD: &str = "url";
+const DOWNLOAD_TICKET: &str = "download-ticket";
 const REUSED_INVITATION: &str = "a spent invitation paired a second node";
 const RECONNECTED_REVOKED: &str = "a revoked node linked again";
 const STRANGER_LISTED: &str = "a key the hub never paired was listed as a node";
@@ -292,12 +301,35 @@ impl Rig {
         )
     }
 
+    /// The id of the device the rig's token signs in.
+    fn device(&self) -> String {
+        let devices = self.send(Method::GET, DEVICES_PATH, None);
+        let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
+        devices
+            .iter()
+            .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
+            .and_then(|device| device[ID_FIELD].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
     fn open_socket(&self, path: &str, protocols: &str) -> Socket {
+        self.open_socket_as(path, protocols, None)
+    }
+
+    /// Opens a socket at `path`, signed in with `bearer` when there is one.
+    fn open_socket_as(&self, path: &str, protocols: &str, bearer: Option<&str>) -> Socket {
         let addr = self.hub.server.url().addr();
         let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
         headers.insert(ORIGIN, format!("{HTTP_SCHEME}{addr}").parse().unwrap());
+        if let Some(token) = bearer {
+            headers.insert(
+                AUTHORIZATION,
+                format!("{BEARER_SCHEME} {token}").parse().unwrap(),
+            );
+        }
         self.hub.block_on(async {
             let stream = TcpStream::connect(addr).await.unwrap();
             client_async(request, stream).await.unwrap().0
@@ -420,7 +452,7 @@ impl TestNode {
                 state_dir: state_dir.clone(),
                 projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(None),
-                prefix,
+                frame_prefix: prefix,
                 policy: None,
                 diffs: Arc::default(),
             });
@@ -462,7 +494,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{NODES_PREFIX}{}", node_id(identity.public()));
+        let prefix = format!("{FRAMES_PREFIX}{}", node_id(identity.public()));
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
@@ -836,12 +868,19 @@ struct Probe(Mutex<Probed>);
 #[derive(Default)]
 struct Probed {
     headers: Option<HeaderMap>,
+    acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
 }
 
 impl Probe {
     fn heard(&self) -> HeaderMap {
         self.probed().headers.clone().unwrap_or_default()
+    }
+
+    /// Whom the hub said it acted for in the last request for the probed
+    /// path.
+    fn acting(&self) -> Option<Acting> {
+        self.probed().acting.clone()
     }
 
     /// How many requests for `path` the node answered.
@@ -864,6 +903,11 @@ impl Node for Probe {
         let mut probed = self.probed();
         if path == PROBED_PATH {
             probed.headers = Some(request.headers().clone());
+            probed.acting = request
+                .extensions()
+                .get::<Caller>()
+                .and_then(|caller| caller.principal.as_ref())
+                .and_then(Principal::acting);
         }
         *probed.asked.entry(path).or_default() += 1;
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
@@ -1093,6 +1137,74 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
     assert!(echoed, "{NEVER_ECHOED}");
 }
 
+#[cfg(unix)]
+#[test_case(false; "ticketed")]
+#[test_case(true; "bearer")]
+fn a_node_socket_closes_when_its_device_signs_out(bearer: bool) {
+    let linked = Linked::start(Arc::default());
+    let device = linked.rig.device();
+    let (path, ticket) = linked.echoing_terminal();
+    let mut socket = if bearer {
+        linked
+            .rig
+            .open_socket_as(&path, TERMINAL_PROTOCOL, Some(&linked.rig.token))
+    } else {
+        linked.rig.open_socket(
+            &path,
+            &format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
+        )
+    };
+    assert!(
+        linked.rig.hub.block_on(echoes(&mut socket)),
+        "{NEVER_ECHOED}"
+    );
+
+    let signed_out = linked
+        .rig
+        .send(Method::DELETE, &format!("{DEVICES_PATH}/{device}"), None);
+    assert!(signed_out.status.is_success(), "{}", signed_out.body);
+
+    let closed = linked.rig.hub.block_on(async {
+        time::timeout(WAIT, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+    });
+    assert!(closed.is_ok(), "{NEVER_CLOSED}");
+}
+
+#[test]
+fn a_ticket_a_node_minted_for_a_device_ends_when_it_signs_out() {
+    let linked = Linked::start(Arc::default());
+    let device = linked.rig.device();
+    let worktree = linked.add_project();
+    let minted = linked.rig.send(
+        Method::POST,
+        &linked.path(&format!("/worktrees/{worktree}/{DOWNLOAD_TICKET}")),
+        Some(json!({ PATH_FIELD: FILE })),
+    );
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.body);
+    let minted: Value = serde_json::from_str(&minted.body).unwrap();
+    let url = minted[URL_FIELD].as_str().unwrap();
+    let download = || linked.rig.hub.send(Method::GET, url, |request| request);
+    let before = download();
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+
+    let signed_out = linked
+        .rig
+        .send(Method::DELETE, &format!("{DEVICES_PATH}/{device}"), None);
+    assert!(signed_out.status.is_success(), "{}", signed_out.body);
+
+    eventually(TICKET_OUTLIVED_SIGN_OUT, || {
+        download().status == StatusCode::UNAUTHORIZED
+    });
+}
+
 /// Types into a terminal's socket, and answers whether the terminal echoed
 /// it within [`WAIT`].
 #[cfg(unix)]
@@ -1175,17 +1287,10 @@ fn paired_node_answers_a_prompt_over_the_hubs_acp_socket() {
 }
 
 #[test]
-fn browser_credentials_never_reach_a_node_and_its_controller_does() {
+fn browser_credentials_never_reach_a_node_and_whom_the_hub_acts_for_does() {
     let probe = Arc::new(Probe::default());
     let linked = Linked::start_with(TestNode::probing(Arc::clone(&probe)));
-    let devices = linked.rig.send(Method::GET, DEVICES_PATH, None);
-    let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
-    let label = devices
-        .iter()
-        .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
-        .and_then(|device| device[LABEL_FIELD].as_str())
-        .unwrap()
-        .to_owned();
+    let device = linked.rig.device();
 
     let reply = linked
         .rig
@@ -1194,16 +1299,16 @@ fn browser_credentials_never_reach_a_node_and_its_controller_does() {
             request
                 .bearer_auth(&linked.rig.token)
                 .header(COOKIE, SOME_COOKIE)
-                .header(CONTROLLER_HEADER, SPOOFED)
+                .header(SPOOFED_HEADER, SPOOFED)
         });
 
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     let heard = probe.heard();
     assert!(!heard.contains_key(AUTHORIZATION));
     assert!(!heard.contains_key(COOKIE));
-    let controller: String = form_urlencoded::byte_serialize(label.as_bytes()).collect();
-    assert_eq!(heard[CONTROLLER_HEADER], controller.as_str());
+    assert!(!heard.contains_key(SPOOFED_HEADER));
     assert_eq!(heard[SAME_ORIGIN_HEADER], SAME_ORIGIN);
+    assert_eq!(probe.acting(), Some(Acting::Device { id: device }));
 }
 
 /// Who asks without a credential learns nothing of which ids are paired;
@@ -1696,15 +1801,26 @@ pub(super) fn link_hub(state: &Path) -> LinkHub {
 }
 
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Remote, false ; "remote_ipv4")]
-#[test_case("ws://[::1]/api/link", NodeKind::Remote, false ; "remote_ipv6")]
-#[test_case("ws://[::ffff:127.0.0.1]/api/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
-#[test_case("ws://localhost/api/link", NodeKind::Remote, false ; "remote_localhost")]
+#[test_case("ws://[::1]/link", NodeKind::Remote, false ; "remote_ipv6")]
+#[test_case("ws://[::ffff:127.0.0.1]/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
+#[test_case("ws://localhost/link", NodeKind::Remote, false ; "remote_localhost")]
 #[test_case(LOOPBACK_ADDRESS, NodeKind::Local, true ; "local_node")]
 #[test_case(DIRECT_ADDRESS, NodeKind::Remote, true ; "remote_lan")]
 fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, advertised: bool) {
     let address = HubAddress::new(Url::parse(url).unwrap(), AddressKind::Direct).unwrap();
     let addresses = super::advertised_addresses(&[address], kind);
     assert_eq!(!addresses.is_empty(), advertised);
+}
+
+/// The next control message the hub sends a node besides the devices
+/// signed in to it, which it tells as a link opens.
+async fn told(control: &mut Control) -> caudra_link::Result<ControlMessage> {
+    loop {
+        match control.recv().await {
+            Ok(ControlMessage::SignedIn { .. }) => {}
+            heard => return heard,
+        }
+    }
 }
 
 #[test_case(true; "feature_advertised")]
@@ -1763,7 +1879,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
         .unwrap();
     let mut control = link.control();
-    let changed = time::timeout(WAIT, control.recv()).await;
+    let changed = time::timeout(WAIT, told(&mut control)).await;
     if supports {
         let message = changed.expect(NO_ADDRESS_UPDATE).unwrap();
         assert_eq!(
@@ -1774,7 +1890,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
         );
         hub.set_connect_address(None).unwrap();
         assert_eq!(
-            time::timeout(WAIT, control.recv())
+            time::timeout(WAIT, told(&mut control))
                 .await
                 .expect(NO_ADDRESS_UPDATE)
                 .unwrap(),
@@ -1842,7 +1958,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
     hub.direct_candidates()
         .send_replace(vec![published.clone()]);
 
-    let offered = time::timeout(WAIT, control.recv()).await;
+    let offered = time::timeout(WAIT, told(&mut control)).await;
     if supports {
         assert_eq!(
             offered.expect(NO_DIRECT_OFFER).unwrap(),
@@ -1853,7 +1969,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
         );
         hub.direct_candidates().send_replace(Vec::new());
         assert_eq!(
-            time::timeout(WAIT, control.recv())
+            time::timeout(WAIT, told(&mut control))
                 .await
                 .expect(NO_DIRECT_OFFER)
                 .unwrap(),
@@ -1971,6 +2087,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         node.to_owned(),
         LinkedNode {
             kind,
+            scopes: Scope::all(),
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
@@ -2266,6 +2383,7 @@ mod over_the_socket {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use caudra_agent::peers::hub::WakeRequest;
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
     use caudra_storage::serve_record::{read_serve_record, serve_record_path};
@@ -2276,29 +2394,37 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        HEAD_END, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND, NODES_PATH,
-        NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
-        now_ms,
+        HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH,
+        LINKED_AT_FIELD, LOCAL_KIND, NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Probe, Rig,
+        SELF_NODE, SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, WAIT, now_ms,
     };
-    use crate::link::api::{LINK_PROTOCOL, ONE_CHANGE};
-    use crate::link::command::{TUI_ALLOWED, TUI_GRANTED, TUI_UNGRANTED};
-    use crate::link::registry::TUI_GRANT;
+    use crate::access::{Refusal, Scope};
+    use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
     };
+    use crate::node::Node;
     use crate::test_server::TestServer;
     use crate::{
-        Claim, Instance, Running, ServeError, ServeRecord, grant_tui, invite_node, node_lines,
+        Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
         revoke_node,
     };
 
+    const RETIRED_TUI_FIELD: &str = "tui";
     const SCOPES_FIELD: &str = "scopes";
-    const TUI_FIELD: &str = "tui";
+    const SESSIONS_SCOPE: &str = "sessions";
+    const NOT_GRANTED_KIND: &str = "not_granted";
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
     const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
-    const LISTED_LINKED: &str = "linked, 0 sessions";
+    const LISTED_LINKED: &str =
+        "linked, 0 sessions; grants: sessions, workbench, terminal, browser, mail, mail:wake";
     const LISTED_REVOKED: &str = "  revoked ";
+    const GRANTED_NAMES: [&str; 2] = ["mail", "sessions"];
+    const LISTED_GRANTED: &str = "linked, 0 sessions; grants: sessions, mail";
+    const LISTED_NO_GRANTS: &str = "; grants: none";
+    const UNKNOWN_SCOPE: &str = "tui";
+    const WAKE_CWD: &str = "/work";
     const NOT_RUNNING: &str = "the hub did not answer as running";
 
     /// The server's socket, switched to link records as a process of this
@@ -2405,7 +2531,7 @@ mod over_the_socket {
     }
 
     #[test]
-    fn command_line_pairs_lists_and_revokes_a_node() {
+    fn command_line_pairs_lists_grants_and_revokes_a_node() {
         let rig = Rig::around(TestServer::start_claimed());
         let running = running(&rig.hub);
         let node = TestNode::local(Arc::default());
@@ -2420,6 +2546,10 @@ mod over_the_socket {
         let _open = node.pair(url).unwrap();
         rig.until_online(&node.id(), true);
         let linked = node_lines(&running).unwrap();
+        let granted = grant_node(&running, &node.id(), &GRANTED_NAMES.map(str::to_owned)).unwrap();
+        let emptied = grant_node(&running, &node.id(), &[]).unwrap();
+        let misnamed = grant_node(&running, &node.id(), &[UNKNOWN_SCOPE.to_owned()]);
+        let ungranted = grant_node(&running, UNPAIRED_NODE, &GRANTED_NAMES.map(str::to_owned));
         revoke_node(&running, &node.id()).unwrap();
         let unknown = revoke_node(&running, UNPAIRED_NODE);
 
@@ -2428,6 +2558,16 @@ mod over_the_socket {
         assert_eq!(lines.last(), Some(&SHELL_HISTORY_LINE));
         assert!(linked.starts_with(&node.id()), "{linked}");
         assert!(linked.ends_with(LISTED_LINKED), "{linked}");
+        assert!(granted.ends_with(LISTED_GRANTED), "{granted}");
+        assert!(emptied.ends_with(LISTED_NO_GRANTS), "{emptied}");
+        assert!(
+            matches!(misnamed, Err(ServeError::UnknownScope { ref name, .. }) if name == UNKNOWN_SCOPE),
+            "{misnamed:?}"
+        );
+        assert!(
+            matches!(ungranted, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{ungranted:?}"
+        );
         let revoked = node_lines(&running).unwrap();
         assert!(revoked.contains(LISTED_REVOKED), "{revoked}");
         assert!(
@@ -2437,62 +2577,125 @@ mod over_the_socket {
     }
 
     #[test]
-    fn command_line_grants_a_nodes_tui_and_takes_it_away() {
+    fn a_node_change_without_a_label_or_scopes_or_naming_the_retired_tui_grant_is_refused() {
         let rig = Rig::around(TestServer::start_claimed());
-        let running = running(&rig.hub);
         let node = TestNode::local(Arc::default());
-        let printed = invite_node(&running).unwrap();
-        let url = printed.lines().collect::<Vec<_>>()[1]
-            .strip_prefix(LINK_COMMAND_PREFIX)
-            .and_then(|quoted| quoted.strip_suffix(QUOTE))
-            .unwrap();
-        let _open = node.pair(url).unwrap();
+        let _open = node.pair(&rig.invite()).unwrap();
         rig.until_online(&node.id(), true);
-        let id = node.id();
-        let scoped = |rig: &Rig| rig.node(&id).unwrap()[SCOPES_FIELD].clone();
 
-        let granted = grant_tui(&running, &id, true).unwrap();
-        let granted_scopes = scoped(&rig);
-        let listed_granted = node_lines(&running).unwrap();
-        let ungranted = grant_tui(&running, &id, false).unwrap();
-        let ungranted_scopes = scoped(&rig);
-        let listed_ungranted = node_lines(&running).unwrap();
-        let unknown = grant_tui(&running, UNPAIRED_NODE, true);
-        let ambiguous = [
+        let refused = [
             json!({}),
-            json!({ LABEL_FIELD: NEW_LABEL, TUI_FIELD: true }),
+            json!({ RETIRED_TUI_FIELD: true }),
+            json!({ LABEL_FIELD: NEW_LABEL, RETIRED_TUI_FIELD: true }),
+            json!({ SCOPES_FIELD: [RETIRED_TUI_FIELD] }),
         ]
-        .map(|change| rig.send(Method::PATCH, &node_path(&id), Some(change)));
+        .map(|change| {
+            rig.send(Method::PATCH, &node_path(&node.id()), Some(change))
+                .status
+        });
 
-        assert_eq!(granted, format!("Node {id} {TUI_GRANTED}."));
-        assert!(
-            granted_scopes
-                .as_array()
-                .unwrap()
-                .contains(&Value::from(TUI_GRANT))
+        assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 4]);
+    }
+
+    #[test]
+    fn a_node_serves_devices_only_the_scopes_its_hub_grants() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let terminals = format!("{NODES_PREFIX}{id}{TERMINALS_PATH}");
+        let projects = format!("{NODES_PREFIX}{id}{PROJECTS_PATH}");
+        let granted = json!({ SCOPES_FIELD: [SESSIONS_SCOPE] });
+
+        let before = rig.send(Method::GET, &terminals, None).status;
+        let changed = rig.send(Method::PATCH, &node_path(&id), Some(granted));
+        rig.until_online(&id, false);
+        let _relinked = node.reconnect(&rig.hub).unwrap();
+        rig.until_online(&id, true);
+        let listed = rig.send(Method::GET, NODES_PATH, None);
+        let refused = rig.send(Method::GET, &terminals, None);
+        let kept = rig.send(Method::GET, &projects, None).status;
+
+        assert_eq!(before, StatusCode::OK);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[SCOPES_FIELD], json!([SESSIONS_SCOPE]));
+        let listed: Vec<Value> = serde_json::from_str(&listed.body).unwrap();
+        let node = listed
+            .iter()
+            .find(|node| node[ID_FIELD] == id.as_str())
+            .unwrap();
+        assert_eq!(node[SCOPES_FIELD], json!([SESSIONS_SCOPE]));
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let refused: Value = serde_json::from_str(&refused.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], NOT_GRANTED_KIND);
+        assert_eq!(kept, StatusCode::OK);
+    }
+
+    #[test]
+    fn a_node_never_granted_wakes_refuses_them_rather_than_deferring() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let granted = json!({ SCOPES_FIELD: GRANTED_NAMES });
+        let changed = rig.send(Method::PATCH, &node_path(&id), Some(granted));
+        rig.until_online(&id, false);
+        let _relinked = node.reconnect(&rig.hub).unwrap();
+        rig.until_online(&id, true);
+        let links = Arc::clone(rig.hub.server.links().unwrap());
+        let own: Arc<dyn Node> = Arc::new(Probe::default());
+
+        let woke = rig.hub.block_on(async move {
+            links
+                .agent_host(&id, WAKE_CWD, true, &own)
+                .await
+                .map(|_| ())
+        });
+
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        assert_eq!(
+            woke,
+            Err(WakeRequest::Refused {
+                reason: Refusal::NotGranted {
+                    scope: Scope::MailWake
+                }
+                .to_string()
+            })
         );
-        assert!(listed_granted.ends_with(TUI_ALLOWED), "{listed_granted}");
-        assert_eq!(ungranted, format!("Node {id} {TUI_UNGRANTED}."));
-        assert!(
-            !ungranted_scopes
-                .as_array()
-                .unwrap()
-                .contains(&Value::from(TUI_GRANT))
+    }
+
+    /// A grant that takes no scope away keeps the node's links, and what
+    /// was opened through them.
+    #[test]
+    fn a_grant_that_keeps_every_scope_keeps_the_link() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let linked_at = linked_at(&rig, &id);
+        let every = Scope::ALL.map(Scope::name);
+
+        let changed = rig.send(
+            Method::PATCH,
+            &node_path(&id),
+            Some(json!({ SCOPES_FIELD: every })),
         );
-        assert!(
-            !listed_ungranted.contains(TUI_ALLOWED),
-            "{listed_ungranted}"
-        );
-        assert!(
-            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
-            "{unknown:?}"
-        );
-        for reply in ambiguous {
-            assert_eq!(
-                (reply.status, reply.body.as_str()),
-                (StatusCode::UNPROCESSABLE_ENTITY, ONE_CHANGE)
-            );
-        }
+
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        assert_eq!(linked_at_now(&rig, &id), Some(linked_at));
+    }
+
+    /// When the one process of node `id` linked.
+    fn linked_at(rig: &Rig, id: &str) -> u64 {
+        linked_at_now(rig, id).unwrap()
+    }
+
+    fn linked_at_now(rig: &Rig, id: &str) -> Option<u64> {
+        rig.node(id)?[INSTANCES_FIELD][0][LINKED_AT_FIELD].as_u64()
     }
 
     #[test]
@@ -2525,6 +2728,7 @@ mod over_the_socket {
             invite_node(&running),
             node_lines(&running),
             revoke_node(&running, UNPAIRED_NODE),
+            grant_node(&running, UNPAIRED_NODE, &GRANTED_NAMES.map(str::to_owned)),
         ];
 
         assert_eq!(projects.status, StatusCode::OK, "{}", projects.body);

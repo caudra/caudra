@@ -16,6 +16,7 @@ const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
 const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const FIXTURE = "node-fixture.txt"
+const FIXTURE_TEXT = "Hello from the linked node.\n"
 const PWD_FILE = "pwd.txt"
 const NODE_LOG = "node.log"
 const ONLINE = "Online"
@@ -54,7 +55,7 @@ async function nodeMachine(runtime: { env: NodeJS.ProcessEnv }, name: string): P
   const providers = join(runtime.env.XDG_CONFIG_HOME!, runtime.env.CAUDRA_NAMESPACE!, "providers.toml")
   await writeFile(join(config, "providers.toml"), await readFile(providers))
   await writeFile(join(config, "caudra.toml"), NODE_CONFIG)
-  await writeFile(join(root, FIXTURE), "Hello from the linked node.\n")
+  await writeFile(join(root, FIXTURE), FIXTURE_TEXT)
   const git = (...args: string[]) => exec("git", args, { cwd: root, env })
   await git("init", "-b", "node-test")
   await git("add", ".")
@@ -222,6 +223,13 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       }, { id, path: machine.dir, tokenKey: DEVICE_TOKEN })
       expect(addressed.status).toBe(403)
       expect(addressed.body).toContain(`${machine.dir} ${OUTSIDE_ROOTS}`)
+
+      await tree.getByRole("treeitem", { name: FIXTURE, exact: true }).click({ button: "right" })
+      const downloaded = page.waitForEvent("download")
+      await page.getByRole("menuitem", { name: "Download", exact: true }).click()
+      const download = await downloaded
+      expect(new URL(download.url()).pathname, "the node's frame content serves the download").toMatch(new RegExp(`^/f/${id}/worktrees/[^/]+/download$`))
+      expect(await readFile((await download.path())!, "utf8")).toBe(FIXTURE_TEXT)
     })
 
     await test.step("4. a Terminal on the node runs pwd inside its root", async () => {

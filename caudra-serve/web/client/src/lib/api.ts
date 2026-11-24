@@ -38,7 +38,7 @@ export function signedIn(fetch: Fetch, storage: TokenStorage): Send {
     if (token) {
       headers.set("Authorization", `Bearer ${token}`)
     }
-    const response = await fetch(path, { ...init, headers })
+    const response = await fetch(path, { ...init, headers, redirect: "error" })
     if (response.status === UNAUTHORIZED) {
       throw new SignedOut()
     }

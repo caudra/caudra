@@ -91,8 +91,9 @@ export function browserClient(
       return domFrameTicketReplySchema.parse(await (await post(`${prefix}dom/frame-ticket`, { capability })).json()).url
     },
     async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
-      const { ticket } = ticketReplySchema.parse(await (await post(`${prefix}ticket`, { kind })).json())
-      const url = `${socketScheme(location)}://${location.host}${prefix}viewer/${kind}`
+      const viewer = `${prefix}viewer/${kind}`
+      const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
+      const url = `${socketScheme(location)}://${location.host}${viewer}/connect`
       const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {

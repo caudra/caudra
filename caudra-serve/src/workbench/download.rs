@@ -71,7 +71,7 @@ pub(super) async fn ticket(
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         DOWNLOAD_PATH,
         &id,
         &request.path,
@@ -99,7 +99,7 @@ pub(super) async fn download(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         DOWNLOAD_PATH,
         &id,
         &query.path,

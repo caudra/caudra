@@ -8,6 +8,7 @@ import { ConnectionNote } from "~/servers/connection-note"
 import { RouteLabel } from "~/servers/route-label"
 import { ServerSwitcher } from "~/servers/server-switcher"
 import { useServers } from "~/servers/provider"
+import { serverName } from "~/servers/server-name"
 import { NEW_SESSION } from "~/sessions/new-session"
 import { SessionList } from "~/sessions/session-list"
 import { icons } from "~/ui/icons"
@@ -25,7 +26,7 @@ export default function Home() {
     <View className="flex-1 bg-background">
       <Stack.Screen
         options={{
-          title: shown?.name,
+          title: shown && serverName(shown),
           headerTitle: ({ tintColor }) => <ServerSwitcher tint={tintColor} />,
           headerLeft: ({ tintColor }) => <HeaderAction testID="open-inbox" label={INBOX} icon={icons.inbox} tint={tintColor} onPress={() => router.push(INBOX_ROUTE)} />,
           headerRight: ({ tintColor }) => <View className="flex-row">
@@ -38,7 +39,7 @@ export default function Home() {
         <RouteLabel connection={active} />
       </View>
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
-      <SessionList connection={active} serverName={shown?.name} />
+      <SessionList connection={active} serverName={shown && serverName(shown)} />
     </View>
   )
 }

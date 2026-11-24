@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
-const LINK_COMMAND = /^caudra link 'wss?:\/\/[^']+\/api\/link#v=1&[^']+'$/
+const LINK_COMMAND = /^caudra link 'wss?:\/\/[^']+\/link#v=1&[^']+'$/
 const EXPIRY = /^Expires in \d+:\d\d$/
 
 test("the Nodes sheet lists what is linked and the Pair dialog mints a link command", async ({ page }, info) => {

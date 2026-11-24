@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import { Refused } from "@/lib/api"
 import { SignedOut } from "@/store/shell"
 import { frameTicket, mediaError, UNAVAILABLE } from "./client"
+import { framePath } from "@/lib/node"
 import { frameTicketUrl, mediaUrl } from "@/media/schema"
 
 const HASH = "a".repeat(64)
@@ -10,7 +11,7 @@ const HASH = "a".repeat(64)
 test("every frame mount and reload obtains a new ticket", async () => {
   const requests: RequestInit[] = []
   const urls = ["x".repeat(43), "y".repeat(43)].map(
-    (ticket) => `${mediaUrl(HASH)}/frame?ticket=${ticket}`
+    (ticket) => `${framePath(mediaUrl(HASH))}/frame?ticket=${ticket}`
   )
   const send = async (path: string, init?: RequestInit) => {
     expect(path).toBe(frameTicketUrl(HASH))
@@ -28,7 +29,8 @@ test("every frame mount and reload obtains a new ticket", async () => {
 
 test.each([
   "https://outside.test/frame",
-  `/api/n/self/media/${"b".repeat(64)}/frame?ticket=${"x".repeat(43)}`
+  `/f/self/media/${"b".repeat(64)}/frame?ticket=${"x".repeat(43)}`,
+  `${mediaUrl(HASH)}/frame?ticket=${"x".repeat(43)}`
 ])("ticket response %s cannot navigate to another resource", async (url) => {
   await expect(
     frameTicket(HASH, new AbortController().signal, async () => Response.json({ url }))

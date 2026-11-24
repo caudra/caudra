@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::label::redact;
+use caudra_link::Acting;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -29,10 +30,9 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
-use crate::node::Caller;
+use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
-use crate::terminal::TerminalId;
 use crate::{Ingress, ServeError};
 
 pub(crate) const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
@@ -65,8 +65,9 @@ pub const LOGIN_FRAGMENT: &str = "/#code=";
 pub const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A page asks for a ticket right before it opens its socket.
 pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
-/// A terminal's page asks for its ticket once the terminal started.
-pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
+/// A page asks for a node socket's ticket once what the socket opens is
+/// ready, such as a terminal that started.
+pub(crate) const SOCKET_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 /// A media element sends its ticket again with every seek, so it lasts long
 /// enough to watch a recording through and short enough that a link that
 /// leaked soon stops working. A page asks for another when one runs out.
@@ -75,6 +76,10 @@ pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another 
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
+pub(crate) const HUB_OWN_WORK_REFUSED: &str =
+    "refused a request the hub made for no one beyond reading its lists";
+pub(crate) const HUB_OWN_WORK: &str =
+    "Acting for no one, the hub may only read this machine's lists\n";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
@@ -261,7 +266,7 @@ impl Pairing {
         match asker {
             Principal::Cli => true,
             Principal::Device(id) => self.minter.as_ref() == Some(id),
-            Principal::Node(_) => false,
+            Principal::Hub(_) => false,
         }
     }
 }
@@ -335,6 +340,14 @@ impl<T> Codes<T> {
     }
 }
 
+/// The one socket to a node a hub ticket opens: its path under the hub, and
+/// the process of the node the opening selects, if it selects one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SocketScope {
+    pub path: String,
+    pub instance: Option<String>,
+}
+
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
     /// Each with the browser that minted it, `None` for the command line,
@@ -343,7 +356,7 @@ struct SignIn {
     /// What became of each login code minted lately.
     pairings: HashMap<PairingId, Pairing>,
     tickets: Codes<Principal>,
-    terminal_tickets: Codes<(TerminalId, Principal)>,
+    socket_tickets: Codes<(SocketScope, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
     playback_tickets: Codes<(String, Principal)>,
     /// How often every device was signed out, so a sign-in that spent its
@@ -395,10 +408,29 @@ impl SignIn {
 pub(crate) enum Principal {
     Cli,
     Device(DeviceId),
-    /// The process at the other end of an authenticated link, by its key's
-    /// fingerprint. No bearer token names one, so it reaches only what
-    /// comes over its link, never `/api`.
-    Node(String),
+    /// The hub at the other end of an authenticated link. No bearer token
+    /// names one, so it reaches only what comes over its link, never `/api`.
+    Hub(HubCaller),
+}
+
+/// A hub calling a node: its key's fingerprint, and whom it says it acts
+/// for, `None` for its own work.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct HubCaller {
+    pub hub: String,
+    pub on_behalf_of: Option<Acting>,
+}
+
+impl Principal {
+    /// Whom a request from `self` acts for, as a node sees it: the hub's
+    /// own work names no one.
+    pub(crate) fn acting(&self) -> Option<Acting> {
+        match self {
+            Self::Cli => Some(Acting::Cli),
+            Self::Device(id) => Some(Acting::Device { id: id.to_string() }),
+            Self::Hub(caller) => caller.on_behalf_of.clone(),
+        }
+    }
 }
 
 /// Who may call `/api`: the command line with the secret, or a browser with
@@ -447,7 +479,7 @@ impl Auth {
                 login_codes: Codes::new(LOGIN_CODE_LIFETIME),
                 pairings: HashMap::new(),
                 tickets: Codes::new(TICKET_LIFETIME),
-                terminal_tickets: Codes::new(TERMINAL_TICKET_LIFETIME),
+                socket_tickets: Codes::new(SOCKET_TICKET_LIFETIME),
                 workbench_tickets: Codes::new(TICKET_LIFETIME),
                 playback_tickets: Codes::new(PLAYBACK_TICKET_LIFETIME),
                 signed_out_all: 0,
@@ -611,7 +643,7 @@ impl Auth {
             let mut sign_in = self.sign_in();
             sign_in.login_codes.clear();
             sign_in.tickets.clear();
-            sign_in.terminal_tickets.clear();
+            sign_in.socket_tickets.clear();
             sign_in.workbench_tickets.clear();
             sign_in.playback_tickets.clear();
             sign_in.signed_out_all += 1;
@@ -642,7 +674,7 @@ impl Auth {
                 .devices()
                 .label(id)
                 .unwrap_or_else(|| SIGNED_OUT_DEVICE.to_owned()),
-            Principal::Node(id) => id.clone(),
+            Principal::Hub(caller) => caller.hub.clone(),
         }
     }
 
@@ -664,16 +696,17 @@ impl Auth {
         self.devices.closer(holder, Timestamp::now())
     }
 
-    /// A ticket that opens a socket to terminal `id` alone.
-    pub(crate) fn mint_terminal_ticket(
+    /// A ticket that opens the one socket to a node that `scope` names, for
+    /// `holder`.
+    pub(crate) fn mint_socket_ticket(
         &self,
-        id: TerminalId,
+        scope: SocketScope,
         holder: Principal,
         now: Instant,
     ) -> Result<Ticket, ServeError> {
         self.sign_in()
-            .terminal_tickets
-            .mint(now, (id, holder))
+            .socket_tickets
+            .mint(now, (scope, holder))
             .map(Ticket)
     }
 
@@ -695,21 +728,11 @@ impl Auth {
         scope: &str,
         now: Instant,
     ) -> Option<CancellationToken> {
-        self.redeem_workbench_connection(ticket, scope, now)
-            .map(|(_, closed)| closed)
-    }
-
-    pub(crate) fn redeem_workbench_connection(
-        &self,
-        ticket: &str,
-        scope: &str,
-        now: Instant,
-    ) -> Option<(Principal, CancellationToken)> {
         let (minted_for, holder) = self.sign_in().workbench_tickets.redeem(ticket, now)?;
         if minted_for != scope {
             return None;
         }
-        self.closer(&holder).map(|closed| (holder, closed))
+        self.closer(&holder)
     }
 
     /// A ticket a media element sends with every request for the resource
@@ -742,17 +765,20 @@ impl Auth {
         self.closer(&holder)
     }
 
-    pub(crate) fn redeem_terminal_ticket(
+    /// Whom a fresh socket `ticket` was minted for, when it was minted for
+    /// the socket `opening` names, and what ends the socket once they are
+    /// signed out. The ticket is spent whatever it opens.
+    pub(crate) fn redeem_socket_ticket(
         &self,
         ticket: &str,
-        id: TerminalId,
+        opening: &SocketScope,
         now: Instant,
-    ) -> Option<CancellationToken> {
-        let (minted_for, holder) = self.sign_in().terminal_tickets.redeem(ticket, now)?;
-        if minted_for != id {
+    ) -> Option<(Principal, CancellationToken)> {
+        let (scope, holder) = self.sign_in().socket_tickets.redeem(ticket, now)?;
+        if scope != *opening {
             return None;
         }
-        self.closer(&holder)
+        self.closer(&holder).map(|closed| (holder, closed))
     }
 
     fn principal(&self, headers: &HeaderMap) -> Option<Principal> {
@@ -1108,8 +1134,18 @@ pub(crate) async fn require_principal(mut request: Request, next: Next) -> Respo
         tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
         return unauthorized();
     };
+    if principal.acting().is_none() && !hub_reads_on_its_own(&request) {
+        tracing::debug!(route = route(&request), "{HUB_OWN_WORK_REFUSED}");
+        return (StatusCode::FORBIDDEN, HUB_OWN_WORK).into_response();
+    }
     request.extensions_mut().insert(principal);
     next.run(request).await
+}
+
+/// Whether `request` is one of the reads the hub makes for no one.
+fn hub_reads_on_its_own(request: &Request) -> bool {
+    request.method() == Method::GET
+        && route(request).is_some_and(|route| HUB_OWN_READS.contains(&route))
 }
 
 pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
@@ -1126,8 +1162,15 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
 
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware;
+    use axum::routing::any;
     use caudra_connect::label::{Label, REDACTED_LABEL};
+    use futures_lite::future;
     use http::{HeaderName, Method, StatusCode};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
     use tempfile::TempDir;
     use test_case::test_case;
     use tracing::Level;
@@ -1138,6 +1181,7 @@ pub(crate) mod tests {
     use crate::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
+    use crate::browser::STATUS_PATH as BROWSER_STATUS_PATH;
     use crate::connect::{
         CONNECT_DISABLE_PATH, CONNECT_PATH, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH,
     };
@@ -1176,6 +1220,8 @@ pub(crate) mod tests {
     use crate::workbench::{OVERVIEW_PATH, PUBLISH_PATH, TEMPLATES_PATH};
 
     const WRONG_TOKEN: &str = "not-a-credential";
+    const BROWSER_STATUS: &str = "/browser/project/status";
+    const TERMINAL_TICKET: &str = "/terminals/1/ticket";
     const SEARCHED_WORD: &str = "deploy";
     const ID_SEGMENT: &str = "{id}";
     const ANY_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -1185,8 +1231,11 @@ pub(crate) mod tests {
     const ADDRESS: &str = "192.168.1.9:51000";
     const ONE_SECOND: Duration = Duration::from_secs(1);
     const WRONG_CODE_FLOOD: usize = 1000;
-    const TERMINAL: TerminalId = TerminalId::new(1);
-    const OTHER_TERMINAL: TerminalId = TerminalId::new(2);
+    const SOCKET_PATH: &str = "/api/n/self/terminals/1/connect";
+    const SOCKET_PARENT: &str = "/api/n/self/terminals/1/";
+    const INSTANCE: &str = "one";
+    const OTHER_INSTANCE: &str = "two";
+    const OTHER_SOCKET_PATH: &str = "/api/n/self/terminals/2/connect";
     const SCOPE: &str = "/api/n/self/media/one/play";
     const OTHER_SCOPE: &str = "/api/n/self/media/other/play";
     const PLAYBACK_REQUESTS: usize = 3;
@@ -1539,69 +1588,82 @@ pub(crate) mod tests {
     }
 
     #[test_case(Duration::ZERO, true ; "fresh")]
-    #[test_case(TERMINAL_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
-    #[test_case(TERMINAL_TICKET_LIFETIME, false ; "expired")]
-    fn terminal_ticket_works_until_it_expires(age: Duration, admitted: bool) {
+    #[test_case(SOCKET_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(SOCKET_TICKET_LIFETIME, false ; "expired")]
+    fn socket_ticket_works_until_it_expires(age: Duration, admitted: bool) {
         let minted = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_terminal_ticket(TERMINAL, Principal::Cli, minted)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, minted)
             .unwrap();
 
         assert_eq!(
-            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, minted + age)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), minted + age)
                 .is_some(),
             admitted
         );
     }
 
     #[test]
-    fn terminal_ticket_opens_its_own_terminal_once() {
+    fn socket_ticket_opens_its_socket_once() {
         let now = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), now)
                 .is_some()
         );
         assert!(
-            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
     }
 
-    #[test]
-    fn terminal_ticket_offered_for_another_terminal_is_spent() {
+    /// A ticket opens only the socket it was minted for: not a sibling, not
+    /// a path its own starts with, and not another process of the node.
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(OTHER_SOCKET_PATH, Some(INSTANCE)) ; "another_path")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PARENT, Some(INSTANCE)) ; "its_parent")]
+    #[test_case(socket(SOCKET_PARENT, None), socket(SOCKET_PATH, None) ; "below_its_path")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PATH, Some(OTHER_INSTANCE)) ; "another_instance")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PATH, None) ; "no_instance")]
+    fn socket_ticket_offered_for_another_socket_is_spent(
+        minted: SocketScope,
+        offered: SocketScope,
+    ) {
         let now = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .mint_socket_ticket(minted.clone(), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_terminal_ticket(&ticket.0, OTHER_TERMINAL, now)
+            auth.redeem_socket_ticket(&ticket.0, &offered, now)
                 .is_none()
         );
-        assert!(
-            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
-                .is_none()
-        );
+        assert!(auth.redeem_socket_ticket(&ticket.0, &minted, now).is_none());
+    }
+
+    fn socket(path: &str, instance: Option<&str>) -> SocketScope {
+        SocketScope {
+            path: path.to_owned(),
+            instance: instance.map(str::to_owned),
+        }
     }
 
     #[test]
-    fn chat_and_terminal_tickets_never_stand_in_for_each_other() {
+    fn chat_and_socket_tickets_never_stand_in_for_each_other() {
         let now = Instant::now();
         let (_dir, auth) = auth();
         let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
         let terminal = auth
-            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_terminal_ticket(&chat.0, TERMINAL, now)
+            auth.redeem_socket_ticket(&chat.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
         assert!(auth.redeem_ticket(&terminal.0, now).is_none());
@@ -1646,7 +1708,7 @@ pub(crate) mod tests {
         };
         let chat = auth.mint_ticket(device.clone(), now).unwrap();
         let terminal = auth
-            .mint_terminal_ticket(TERMINAL, device.clone(), now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), device.clone(), now)
             .unwrap();
         let open = auth.redeem_ticket(&chat.0, now).unwrap();
 
@@ -1654,7 +1716,7 @@ pub(crate) mod tests {
 
         assert!(open.is_cancelled(), "{SOCKETS_LEFT_OPEN}");
         assert!(
-            auth.redeem_terminal_ticket(&terminal.0, TERMINAL, now)
+            auth.redeem_socket_ticket(&terminal.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
     }
@@ -1711,7 +1773,7 @@ pub(crate) mod tests {
         let code = auth.mint_login_code(now).unwrap().code;
         let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
         let terminal = auth
-            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
         let playback = auth
             .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
@@ -1726,7 +1788,7 @@ pub(crate) mod tests {
         );
         assert!(auth.redeem_ticket(&chat.0, now).is_none());
         assert!(
-            auth.redeem_terminal_ticket(&terminal.0, TERMINAL, now)
+            auth.redeem_socket_ticket(&terminal.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
         assert!(
@@ -1921,7 +1983,10 @@ pub(crate) mod tests {
             Watcher::CommandLine => Principal::Cli,
             Watcher::Minter => minter,
             Watcher::AnotherBrowser => signed_in(&auth, now),
-            Watcher::Node => Principal::Node(LABEL.to_owned()),
+            Watcher::Node => Principal::Hub(HubCaller {
+                hub: LABEL.to_owned(),
+                on_behalf_of: None,
+            }),
         };
 
         let heard = told(&auth, &minted.pairing, &asker, Duration::ZERO);
@@ -2433,5 +2498,42 @@ pub(crate) mod tests {
             );
         }
         assert!(!logs.contains(label.as_str()), "{logs}");
+    }
+
+    /// A hub that acts for no one reaches only the lists it reads on its
+    /// own; acting for someone, it reaches the rest.
+    #[test_case(Method::GET, projects::PROJECTS_PATH, projects::PROJECTS_PATH, None, StatusCode::OK ; "its_projects_list")]
+    #[test_case(Method::GET, TERMINALS_PATH, TERMINALS_PATH, None, StatusCode::OK ; "its_terminals_list")]
+    #[test_case(Method::GET, BROWSER_STATUS_PATH, BROWSER_STATUS, None, StatusCode::OK ; "its_browser_status")]
+    #[test_case(Method::POST, TERMINALS_PATH, TERMINALS_PATH, None, StatusCode::FORBIDDEN ; "opening_a_terminal_for_no_one")]
+    #[test_case(Method::GET, TERMINAL_TICKET_PATH, TERMINAL_TICKET, None, StatusCode::FORBIDDEN ; "another_read_for_no_one")]
+    #[test_case(Method::POST, TERMINALS_PATH, TERMINALS_PATH, Some(Acting::Cli), StatusCode::OK ; "opening_a_terminal_for_someone")]
+    fn a_hub_acting_for_no_one_reaches_only_its_own_reads(
+        method: Method,
+        route: &str,
+        path: &str,
+        on_behalf_of: Option<Acting>,
+        expected: StatusCode,
+    ) {
+        let router = Router::new()
+            .route(route, any(|| async { StatusCode::OK }))
+            .route_layer(middleware::from_fn(require_principal));
+        let caller = Caller {
+            principal: Some(Principal::Hub(HubCaller {
+                hub: LABEL.to_owned(),
+                on_behalf_of,
+            })),
+            same_origin: true,
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(caller)
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = future::block_on(TowerToHyperService::new(router).call(request)).unwrap();
+
+        assert_eq!(reply.status(), expected);
     }
 }
