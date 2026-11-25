@@ -1,12 +1,12 @@
 import { useMemo } from "react"
 
-import { isOpen } from "@/chat/calls"
+import { isOpen, isUnstarted } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Markdown } from "#web/chat/markdown"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
-import { LiveOutput, NotApplied } from "#web/chat/tools/bodies/kit"
+import { LiveOutput, NotApplied, Unstarted } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { shownCommand, type Tier } from "@/chat/tools/model"
@@ -40,9 +40,11 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
         ) : shown?.kind === "output" ? (
           <LiveOutput value={proposed && !ended}>
             <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
-              <Streaming value={drafting}>
-                <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
-              </Streaming>
+              <Unstarted value={proposed && isUnstarted(call.execution)}>
+                <Streaming value={drafting}>
+                  <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
+                </Streaming>
+              </Unstarted>
             </NotApplied>
           </LiveOutput>
         ) : shown?.kind === "markdown" ? (

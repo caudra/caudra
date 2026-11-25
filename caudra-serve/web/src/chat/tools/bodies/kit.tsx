@@ -32,6 +32,10 @@ export const LiveOutput = createContext(false)
  * stopped or denied, or ended with only the preview of what it would write. */
 export const NotApplied = createContext(false)
 
+/** Set around the preview of a call that has yet to start: the model still
+ * writes it, or it waits its turn or an approval. */
+export const Unstarted = createContext(false)
+
 /** Whether the header over a body already says how its command exited, as
  * every header does but the one over an output loaded later. */
 export const ExitInHeader = createContext(true)
