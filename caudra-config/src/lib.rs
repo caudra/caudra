@@ -112,6 +112,7 @@ pub mod images;
 pub mod interpolation;
 pub mod link;
 pub mod mcp;
+pub mod memory;
 pub mod migration;
 pub mod models;
 mod network;
@@ -136,6 +137,7 @@ pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
+pub use memory::{CollectionRule, MemoryConfig, MemoryFileConfig};
 pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
@@ -714,6 +716,8 @@ pub enum ConfigError {
     ProjectConnect,
     #[error("invalid project config: [push] is global-only; move it to the global caudra.toml")]
     ProjectPush,
+    #[error("invalid project config: [memory] is global-only; move it to the global caudra.toml")]
+    ProjectMemory,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -752,6 +756,8 @@ pub enum ConfigError {
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
     #[error(transparent)]
     Link(#[from] link::LinkConfigError),
+    #[error(transparent)]
+    Memory(#[from] memory::MemoryConfigError),
     #[error(transparent)]
     Connect(#[from] connect::ConnectConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
@@ -905,6 +911,9 @@ pub struct RawConfig {
     pub project_push_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_memory_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -955,6 +964,9 @@ pub struct RawConfig {
     /// `Some` for any `[push]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub push: Option<PushFileConfig>,
+    /// `Some` for any `[memory]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub memory: Option<MemoryFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -980,6 +992,7 @@ impl RawConfig {
         self.project_connect_override |=
             overlay.project_connect_override || overlay.connect.is_some();
         self.project_push_override |= overlay.project_push_override || overlay.push.is_some();
+        self.project_memory_override |= overlay.project_memory_override || overlay.memory.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1051,6 +1064,7 @@ impl RawConfig {
         self.project_link_override |= overlay.project_link_override;
         self.project_connect_override |= overlay.project_connect_override;
         self.project_push_override |= overlay.project_push_override;
+        self.project_memory_override |= overlay.project_memory_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1080,6 +1094,9 @@ impl RawConfig {
         }
         if let Some(push) = overlay.push.take() {
             self.push.get_or_insert_default().merge(push);
+        }
+        if let Some(memory) = overlay.memory.take() {
+            self.memory.get_or_insert_default().merge(memory);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1138,6 +1155,9 @@ impl RawConfig {
         if self.project_push_override {
             return Err(ConfigError::ProjectPush);
         }
+        if self.project_memory_override {
+            return Err(ConfigError::ProjectMemory);
+        }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
         }
@@ -1174,6 +1194,7 @@ impl RawConfig {
             ui: UiConfig::from_file(self.ui),
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
+                memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default())?,
                 browser: self.browser.take().unwrap_or_default(),
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
@@ -3180,6 +3201,11 @@ pub struct AgentConfig {
     #[config(skip, default = "CodeIntelConfig::default()")]
     pub code_intel: CodeIntelConfig,
 
+    /// `[memory]`, which the memory tool, the view and recall read through
+    /// the agent config.
+    #[config(skip, default = "MemoryConfig::default()")]
+    pub memory: MemoryConfig,
+
     #[config(
         default = CacheWarmingMode::Off,
         ty = "string",
@@ -3229,6 +3255,12 @@ pub struct AgentConfig {
     /// not be steered by a recall of them.
     #[config(skip, default = false)]
     pub no_memory_recall: bool,
+
+    /// Set on runs that write a project's `AGENTS.md`, which must never read
+    /// a global note: the memory tool refuses the global scope and recall
+    /// pools only the project's notes.
+    #[config(skip, default = false)]
+    pub no_global_memory: bool,
 
     #[config(skip, default = false)]
     pub no_rtk: bool,
@@ -3329,6 +3361,7 @@ impl AgentConfig {
             images: ImagesConfig::default(),
             browser: BrowserConfig::default(),
             code_intel: CodeIntelConfig::default(),
+            memory: MemoryConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -3340,6 +3373,7 @@ impl AgentConfig {
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
             no_memory_recall: false,
+            no_global_memory: false,
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools,
@@ -5492,6 +5526,19 @@ mod tests {
             .err()
             .expect("project [push] refused");
         assert!(matches!(error, ConfigError::ProjectPush), "{error}");
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("global_dir = '/srv/notes'"; "global_dir")]
+    #[test_case("[[memory.collections]]\nname = 'work'\nprojects = ['**']"; "collections")]
+    fn project_layers_cannot_hold_memory(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[memory]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [memory] refused");
+        assert!(matches!(error, ConfigError::ProjectMemory), "{error}");
     }
 
     #[test]

@@ -54,6 +54,7 @@ const PURGE_OPERATION: &str = "memory journal purge";
 const CLAIM_OPERATION: &str = "memory node claim";
 const STORE_NODE_OPERATION: &str = "memory node store";
 const RELEASE_OPERATION: &str = "memory node release";
+const TRANSFER_OPERATION: &str = "memory journal transfer";
 
 /// The body comes last so every other column of a row sits ahead of its
 /// overflow pages.
@@ -239,6 +240,8 @@ pub enum MemoryJournalError {
     },
     #[error("invalid memory journal {field}: {value}")]
     Invalid { field: &'static str, value: String },
+    #[error("memory note {name} already exists in {scope}")]
+    Taken { scope: String, name: String },
 }
 
 pub fn body_hash(body: &str) -> [u8; 32] {
@@ -413,6 +416,53 @@ impl MemoryJournal {
         let seq = record(&transaction, scope, &change, &origin.storage_name())?;
         transaction.commit()?;
         Ok(seq)
+    }
+
+    /// Moves a note from scope `from` to scope `to`: runs `effect`, which
+    /// writes the file in `to` and removes it from `from`, while holding the
+    /// write lock, then records `note` in `to` and its delete in `from` in the
+    /// same transaction. Returns both numbers, or `None` when `from` holds no
+    /// live note of that name. Refused when `to` already holds one.
+    pub fn transfer(
+        &self,
+        from: &str,
+        to: &str,
+        note: JournalChange,
+        origin: &EntryOrigin,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<[u64; 2]>, MemoryJournalError> {
+        let JournalChange::Note {
+            name, created_ms, ..
+        } = &note
+        else {
+            return Err(MemoryJournalError::Invalid {
+                field: KIND_FIELD,
+                value: DELETE_KIND.to_owned(),
+            });
+        };
+        note.validate()?;
+        let transaction = self.begin_write(TRANSFER_OPERATION)?;
+        if !holds_live(&transaction, from, name)? {
+            return Ok(None);
+        }
+        if holds_live(&transaction, to, name)? {
+            return Err(MemoryJournalError::Taken {
+                scope: to.to_owned(),
+                name: name.clone(),
+            });
+        }
+        effect()?;
+        let origin = origin.storage_name();
+        let delete = JournalChange::Delete {
+            name: name.clone(),
+            created_ms: *created_ms,
+        };
+        let written = record(&transaction, to, &note, &origin)?;
+        let deleted = record(&transaction, from, &delete, &origin)?;
+        transaction.commit()?;
+        Ok(written
+            .zip(deleted)
+            .map(|(written, deleted)| [written, deleted]))
     }
 
     /// Records changes found on disk under the rules [`Self::append`] skips
@@ -603,6 +653,21 @@ impl MemoryJournal {
             .query_and_then(params, read)?
             .collect()
     }
+}
+
+fn holds_live(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    name: &str,
+) -> Result<bool, MemoryJournalError> {
+    Ok(transaction
+        .query_row(
+            &format!("SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}"),
+            params![scope, name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Appends `change` unless it changes nothing, and returns its number.
@@ -874,6 +939,60 @@ mod tests {
         );
         assert_eq!(journal.entry(SCOPE, 0).unwrap().unwrap().body, BODY);
         assert_eq!(node_keys(&journal, SCOPE), [(0, 0)]);
+    }
+
+    #[test]
+    fn transfer_writes_the_target_and_deletes_the_source_together() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, OTHER_SCOPE, note(OTHER_NAME, BODY));
+        append(&journal, SCOPE, note(NAME, BODY));
+        let effects = Cell::new(0);
+        let moved = journal
+            .transfer(SCOPE, OTHER_SCOPE, note(NAME, BODY), &origin(), || {
+                effects.set(effects.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(moved, Some([1, 1]));
+        assert_eq!(effects.get(), 1);
+        assert!(journal.live(SCOPE, NAME).unwrap().is_none());
+        assert_eq!(journal.live(OTHER_SCOPE, NAME).unwrap().unwrap().body, BODY);
+    }
+
+    #[test]
+    fn a_failed_transfer_changes_neither_scope() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        let moved = journal.transfer(
+            SCOPE,
+            OTHER_SCOPE,
+            note(NAME, BODY),
+            &origin(),
+            failing_effect,
+        );
+
+        assert!(matches!(moved, Err(MemoryJournalError::Io(_))));
+        assert_eq!(journal.len(SCOPE).unwrap(), 1);
+        assert_eq!(journal.len(OTHER_SCOPE).unwrap(), 0);
+    }
+
+    #[test_case(NAME, true ; "taken")]
+    #[test_case(MISSING_NAME, false ; "nothing_to_move")]
+    fn transfer_runs_no_effect_unless_it_can_move(name: &str, taken: bool) {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        append(&journal, OTHER_SCOPE, note(NAME, OTHER_BODY));
+        let moved = journal.transfer(SCOPE, OTHER_SCOPE, note(name, BODY), &origin(), || {
+            panic!("{EFFECT_ERROR}")
+        });
+
+        match taken {
+            true => assert!(matches!(moved, Err(MemoryJournalError::Taken { .. }))),
+            false => assert_eq!(moved.unwrap(), None),
+        }
+        assert_eq!(journal.len(SCOPE).unwrap(), 1);
+        assert_eq!(journal.len(OTHER_SCOPE).unwrap(), 1);
     }
 
     #[test]

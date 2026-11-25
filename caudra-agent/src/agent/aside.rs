@@ -179,6 +179,7 @@ pub async fn run_aside(
             tools: prefix.tools.clone(),
             tools_fixed: true,
             memory_store: None,
+            recall_collections: Vec::new(),
         },
     )
     .with_mcp(ctx.mcp.clone())

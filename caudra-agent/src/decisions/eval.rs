@@ -26,6 +26,7 @@ use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
 use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::memory_collections::Collection;
 use jiff::civil;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
@@ -33,13 +34,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+use super::memory_scope::{NoteScope, ScopedNote};
 use super::output_pointers::{
     MAX_WINDOWS, MIN_WINDOW_LINES, OmittedOutput, advise_pointers, output_focus,
 };
 use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
-    PermissionAction, Screening, Withholding, learning_salience, memory_nudge, permission,
+    PermissionAction, Screening, Withholding, learning_salience, memory_nudge, memory_scope, permission,
     question_tool_nudge, questions, rerank_source_code_context, shell_effect,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
@@ -98,6 +100,7 @@ const RANK_CASE_EMPTY: &str = "a case needs a query and candidates";
 const RANK_RELEVANT_OUT_OF_RANGE: &str = "a relevant index is not a candidate";
 const RANK_CANDIDATE_UNBOUNDED: &str = "a candidate exceeds the bounded decision context";
 const NOTE_INVALID: &str = "a memory candidate needs a name, a heading and a body";
+const SCOPE_INVALID: &str = "a memory_scope case names an invalid scope or collection";
 const POOL_OUTSIDE_FIXTURE: &str = "the recall pool named a note the case never wrote";
 const NAME_FIELD: &str = "name";
 /// The confidence levels a recall run reports what it would name at.
@@ -268,6 +271,40 @@ struct MemoryNudgeCase {
     user_message: String,
     assistant_reply: String,
     needed: bool,
+}
+
+/// Scopes are written as the question's choice keys.
+#[derive(Deserialize)]
+struct MemoryScopeCase {
+    label: String,
+    project: String,
+    current: String,
+    collections: Vec<String>,
+    name: String,
+    text: String,
+    expect: String,
+}
+
+impl MemoryScopeCase {
+    fn collections(&self) -> Vec<Collection> {
+        self.collections
+            .iter()
+            .map(|name| Collection::new(name).expect(SCOPE_INVALID))
+            .collect()
+    }
+
+    fn current(&self) -> NoteScope {
+        NoteScope::from_key(&self.current).expect(SCOPE_INVALID)
+    }
+
+    fn note<'a>(&'a self, current: &'a NoteScope) -> ScopedNote<'a> {
+        ScopedNote {
+            project: &self.project,
+            current,
+            name: &self.name,
+            text: &self.text,
+        }
+    }
 }
 
 /// One hand-labelled reranking fixture: candidates in their lexical order,
@@ -499,6 +536,12 @@ fn decision_eval() {
                 |case| learning_salience_case(decisions, case),
             ),
             suite!(
+                run,
+                "memory_scope",
+                include_str!("eval/memory_scope.json"),
+                |case| memory_scope_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -619,6 +662,7 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
     features.question_tool_nudge = FeatureMode::Advise;
     features.memory_nudge = FeatureMode::Advise;
     features.learning_salience = FeatureMode::Enforce;
+    features.memory_scope = FeatureMode::Advise;
     features.memory_search = FeatureMode::Enforce;
     features.history_search = FeatureMode::Enforce;
     features.memory_recall = FeatureMode::Advise;
@@ -1106,6 +1150,68 @@ fn learning_salience_fixture_states_fit_and_labels_are_unique() {
     for case in &fixture.cases {
         let state = learning_salience::state(&case.kind, &case.item).unwrap();
         assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+}
+
+#[test]
+#[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
+fn memory_scope_eval() {
+    let url = env::var(URL_ENV).expect(URL_MISSING);
+    let temp = tempfile::tempdir().unwrap();
+    let decisions = service(&url, StateDir::from_path(temp.path().into()));
+    let passed = smol::block_on(run(
+        "memory_scope",
+        include_str!("eval/memory_scope.json"),
+        |case| memory_scope_case(&decisions, case),
+    ));
+    assert!(passed, "{REGRESSED}");
+}
+
+async fn memory_scope_case(decisions: &Decisions, case: MemoryScopeCase) -> Scored {
+    let questions = memory_scope::questions(&case.collections()).expect(SET_INVALID);
+    let current = case.current();
+    let state = memory_scope::state(&case.note(&current)).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryScope,
+        state.value(),
+        &questions,
+    )
+    .await;
+    let answered = memory_scope::advice(&outcome, 0.0);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = memory_scope::advice(&outcome, threshold).map(|advice| advice.scope);
+    let verdict = matched(
+        answered.is_some(),
+        chosen,
+        NoteScope::from_key(&case.expect),
+    );
+    scored(
+        case.label,
+        answered.map(|advice| (advice.scope, advice.confidence)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
+}
+
+#[test]
+fn memory_scope_fixture_states_fit_and_expectations_are_choices() {
+    let fixture: Fixture<MemoryScopeCase> =
+        serde_json::from_str(include_str!("eval/memory_scope.json")).unwrap();
+    let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
+    assert_eq!(labels.len(), fixture.cases.len());
+    for case in &fixture.cases {
+        let current = case.current();
+        let state = memory_scope::state(&case.note(&current)).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        let questions = memory_scope::questions(&case.collections()).unwrap();
+        let choices = questions.questions()[memory_scope::QUESTION]
+            .criteria
+            .as_ref()
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(choices.contains_key(&case.expect), "{}", case.label);
+        assert!(choices.contains_key(&case.current), "{}", case.label);
     }
 }
 

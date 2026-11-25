@@ -46,6 +46,7 @@ pub mod mail_ingress;
 pub mod mail_journal;
 pub mod mcp_trust;
 pub mod media;
+pub mod memory_collections;
 pub mod memory_journal;
 pub mod memory_nudges;
 pub mod messages;

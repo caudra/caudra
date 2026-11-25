@@ -121,10 +121,27 @@ pub fn related<'a>(
     documents: impl IntoIterator<Item = Document<'a>>,
     limit: usize,
 ) -> Vec<Candidate> {
+    related_tagged(
+        words,
+        documents.into_iter().map(|document| ((), document)),
+        limit,
+    )
+    .into_iter()
+    .map(|((), candidate)| candidate)
+    .collect()
+}
+
+/// [`related`] over documents from several places, each candidate with the
+/// tag of the place its document came from.
+pub fn related_tagged<'a, T>(
+    words: &BTreeSet<String>,
+    documents: impl IntoIterator<Item = (T, Document<'a>)>,
+    limit: usize,
+) -> Vec<(T, Candidate)> {
     let words = folded(words.iter().map(String::as_str));
-    let documents: Vec<(Document<'a>, BTreeSet<String>, BTreeSet<String>)> = documents
+    let documents: Vec<(T, Document<'a>, BTreeSet<String>, BTreeSet<String>)> = documents
         .into_iter()
-        .map(|document| {
+        .map(|(tag, document)| {
             let titled = folded(
                 name_words(document.name)
                     .iter()
@@ -132,35 +149,40 @@ pub fn related<'a>(
                     .map(String::as_str),
             );
             let body = folded(significant_words(document.body).iter().map(String::as_str));
-            (document, titled, body)
+            (tag, document, titled, body)
         })
         .collect();
     let rarity = Rarity::new(
         &words,
-        documents.iter().map(|(_, titled, body)| (titled, body)),
+        documents.iter().map(|(_, _, titled, body)| (titled, body)),
     );
-    let mut scored: Vec<(f64, Document<'a>)> = documents
+    let mut scored: Vec<(f64, T, Document<'a>)> = documents
         .into_iter()
-        .filter_map(|(document, titled, body)| {
+        .filter_map(|(tag, document, titled, body)| {
             let titled: Vec<&String> = titled.intersection(&words).collect();
             let body: Vec<&String> = body.intersection(&words).collect();
             let score =
                 NAME_WEIGHT as f64 * rarity.sum(&titled) + BODY_WEIGHT as f64 * rarity.sum(&body);
-            (!titled.is_empty() || !body.is_empty()).then_some((score, document))
+            (!titled.is_empty() || !body.is_empty()).then_some((score, tag, document))
         })
         .collect();
-    scored.sort_by(|(a_score, a), (b_score, b)| b_score.total_cmp(a_score).then(b.seq.cmp(&a.seq)));
+    scored.sort_by(|(a_score, _, a), (b_score, _, b)| {
+        b_score.total_cmp(a_score).then(b.seq.cmp(&a.seq))
+    });
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, document)| Candidate {
-            hit: Hit {
-                seq: document.seq,
-                name: document.name.to_owned(),
-                heading: document.heading.to_owned(),
-                line: None,
-            },
-            excerpt: excerpt(document.body),
+        .map(|(_, tag, document)| {
+            let candidate = Candidate {
+                hit: Hit {
+                    seq: document.seq,
+                    name: document.name.to_owned(),
+                    heading: document.heading.to_owned(),
+                    line: None,
+                },
+                excerpt: excerpt(document.body),
+            };
+            (tag, candidate)
         })
         .collect()
 }

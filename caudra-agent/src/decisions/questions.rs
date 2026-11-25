@@ -41,6 +41,15 @@ pub(crate) static LEARNING_SALIENCE: LazyLock<Option<QuestionSet>> = LazyLock::n
     )
 });
 
+/// The choices every note has; [`super::memory_scope::questions`] adds one per
+/// visible collection.
+pub(crate) static MEMORY_SCOPE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "memory_scope.v1",
+        include_str!("questions/memory_scope.json"),
+    )
+});
+
 fn embedded(id: &str, json: &str) -> Option<QuestionSet> {
     QuestionSet::new(id, serde_json::from_str(json).ok()?).ok()
 }
@@ -51,7 +60,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_NUDGE, PERMISSION, QUESTION_TOOL_NUDGE,
+        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_NUDGE, MEMORY_SCOPE, PERMISSION, QUESTION_TOOL_NUDGE,
         QuestionSet, SHELL_EFFECT, SUBAGENT,
     };
     use crate::agent::GOAL_MET_QUESTION;
@@ -59,6 +68,7 @@ mod tests {
     use crate::decisions::content::{ADDRESSED_TO_AGENT, INJECTION};
     use crate::decisions::learning_salience::QUESTION as SALIENCE;
     use crate::decisions::memory_nudge::QUESTION as CORRECTION;
+    use crate::decisions::memory_scope::QUESTION as SCOPE;
     use crate::decisions::permission::FLAGS;
     use crate::decisions::question_tool_nudge::QUESTION;
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
@@ -73,6 +83,7 @@ mod tests {
     #[test_case(&QUESTION_TOOL_NUDGE, &[(QUESTION, QuestionType::Noul)]; "question_tool_nudge")]
     #[test_case(&MEMORY_NUDGE, &[(CORRECTION, QuestionType::Noul)]; "memory_nudge")]
     #[test_case(&LEARNING_SALIENCE, &[(SALIENCE, QuestionType::Score)]; "learning_salience")]
+    #[test_case(&MEMORY_SCOPE, &[(SCOPE, QuestionType::Choice)]; "memory_scope")]
     fn every_embedded_question_set_is_valid(
         set: &LazyLock<Option<QuestionSet>>,
         required: &[(&str, QuestionType)],

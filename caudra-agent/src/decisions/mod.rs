@@ -7,6 +7,7 @@ pub(crate) mod dialect;
 mod eval;
 pub(crate) mod learning_salience;
 pub(crate) mod memory_nudge;
+pub mod memory_scope;
 mod note;
 pub(crate) mod output_pointers;
 mod permission;
@@ -112,6 +113,7 @@ pub enum DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
+    MemoryScope,
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
@@ -120,7 +122,7 @@ pub enum DecisionFeature {
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -135,6 +137,7 @@ impl DecisionFeature {
         Self::MemoryRecall,
         Self::MemoryDuplicates,
         Self::MemoryNudge,
+        Self::MemoryScope,
         Self::CompactionRetention,
         Self::OutputPointers,
         Self::SourceCodeContext,
@@ -161,6 +164,7 @@ impl DecisionFeature {
             Self::MemoryRecall => "memory_recall",
             Self::MemoryDuplicates => "memory_duplicates",
             Self::MemoryNudge => "memory_nudge",
+            Self::MemoryScope => "memory_scope",
             Self::CompactionRetention => "compaction_retention",
             Self::OutputPointers => "output_pointers",
             Self::SourceCodeContext => "source_code_context",
@@ -188,6 +192,7 @@ impl DecisionFeature {
             Self::MemoryRecall => Some("memory_recall"),
             Self::MemoryDuplicates => Some("memory_duplicates"),
             Self::MemoryNudge => Some("memory_nudge"),
+            Self::MemoryScope => Some("memory_scope"),
             Self::CompactionRetention => Some("compaction_retention"),
             Self::OutputPointers => Some("output_pointers"),
             Self::SourceCodeContext => Some("source_code_context"),
@@ -231,6 +236,7 @@ impl DecisionFeature {
             Self::MemoryRecall => &features.memory_recall,
             Self::MemoryDuplicates => &features.memory_duplicates,
             Self::MemoryNudge => &features.memory_nudge,
+            Self::MemoryScope => &features.memory_scope,
             Self::CompactionRetention => &features.compaction_retention,
             Self::OutputPointers => &features.output_pointers,
             Self::SourceCodeContext => &features.source_code_context,
@@ -261,7 +267,8 @@ impl DecisionFeature {
             | Self::QuestionToolNudge
             | Self::MemoryRecall
             | Self::MemoryNudge
-            | Self::LearningSalience => config.timeout_ms,
+            | Self::LearningSalience
+            | Self::MemoryScope => config.timeout_ms,
         }
     }
 
@@ -295,7 +302,8 @@ impl DecisionFeature {
             | Self::SubagentRouting
             | Self::QuestionToolNudge
             | Self::MemoryNudge
-            | Self::LearningSalience => None,
+            | Self::LearningSalience
+            | Self::MemoryScope => None,
         }
     }
 }

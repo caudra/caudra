@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
     Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange, MAX_ENTRY_BODY_BYTES,
     MemoryJournal, MemoryJournalError, StoredNode, body_hash,
@@ -58,6 +59,8 @@ pub enum MemoryError {
     InvalidName { name: String, reason: &'static str },
     #[error("memory note {name} is {bytes} bytes, maximum is {MAX_ENTRY_BODY_BYTES}")]
     TooLarge { name: String, bytes: u64 },
+    #[error("{} is missing, so its notes cannot change until it is back", .0.display())]
+    Unavailable(PathBuf),
 }
 
 /// Where a scope's note files live.
@@ -70,6 +73,16 @@ pub enum Source {
 }
 
 impl Source {
+    /// Whether a store already open on `self` may serve for `other`: the same
+    /// directory, or any document store, which a remote session's scope names.
+    fn serves(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(own), Self::Local(other)) => own == other,
+            (Self::Documents(_), Self::Documents(_)) => true,
+            _ => false,
+        }
+    }
+
     /// Every note's name, size and modification time, or `None` when the
     /// notes directory does not exist.
     fn list(&self) -> Result<Option<Vec<MemoryFileStat>>, MemoryError> {
@@ -125,6 +138,18 @@ impl Source {
     }
 }
 
+/// What a notes directory that is gone means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Absence {
+    /// The project went, so its journal goes too.
+    Purge,
+    /// The folder may be unmounted or not synced yet: the journal stays, and
+    /// once the journal holds entries the store is unavailable until the
+    /// folder is back. `mount`, when set, must exist before the store creates
+    /// its folder.
+    Keep { mount: Option<PathBuf> },
+}
+
 /// The journal and the tree as they stood at one moment.
 pub struct MemoryState {
     pub entries: Vec<EntryMeta>,
@@ -136,6 +161,7 @@ pub struct MemoryState {
 pub struct MemoryStore {
     scope: String,
     source: Source,
+    absence: Absence,
     journal: Mutex<MemoryJournal>,
     /// Each file's size and modification time when reconcile last looked, so
     /// a turn that changed nothing on disk only lists the directory.
@@ -144,9 +170,19 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn open(state: &StateDir, scope: String, source: Source) -> Result<Self, MemoryError> {
+        Self::open_kept(state, scope, source, Absence::Purge)
+    }
+
+    fn open_kept(
+        state: &StateDir,
+        scope: String,
+        source: Source,
+        absence: Absence,
+    ) -> Result<Self, MemoryError> {
         Ok(Self {
             scope,
             source,
+            absence,
             journal: Mutex::new(MemoryJournal::open(state)?),
             seen: Mutex::default(),
         })
@@ -156,16 +192,40 @@ impl MemoryStore {
     /// everything in this process.
     pub fn for_cwd(state: &StateDir, cwd: &Path) -> Result<Arc<Self>, MemoryError> {
         let subdir = project_subdir(cwd);
-        shared(state, joined(&subdir), || {
-            Source::Local(notes_dir(state, &subdir))
-        })
+        shared(
+            state,
+            joined(&subdir),
+            Source::Local(notes_dir(state, &subdir)),
+            Absence::Purge,
+        )
     }
 
     /// A remote session's memory, shared by everything in this process.
     pub fn for_documents(documents: &Arc<LocalDocumentStore>) -> Result<Arc<Self>, MemoryError> {
-        shared(documents.state_dir(), documents.memory_scope()?, || {
-            Source::Documents(Arc::clone(documents))
-        })
+        shared(
+            documents.state_dir(),
+            documents.memory_scope()?,
+            Source::Documents(Arc::clone(documents)),
+            Absence::Purge,
+        )
+    }
+
+    /// A global collection's memory, shared by everything in this process:
+    /// under `state`, or in `global_dir` when the user keeps collections
+    /// there. Its journal outlives a missing folder.
+    pub fn global(
+        state: &StateDir,
+        collection: &Collection,
+        global_dir: Option<&Path>,
+    ) -> Result<Arc<Self>, MemoryError> {
+        shared(
+            state,
+            collection.scope(),
+            Source::Local(collection_dir(state, collection, global_dir)),
+            Absence::Keep {
+                mount: global_dir.map(Path::to_path_buf),
+            },
+        )
     }
 
     pub fn scope(&self) -> &str {
@@ -187,15 +247,29 @@ impl MemoryStore {
         lock(&self.journal)
     }
 
+    /// Whether the notes can be read and changed: always, unless the store
+    /// keeps its journal past a missing folder and that folder held notes,
+    /// or its mount is gone.
+    pub fn available(&self) -> bool {
+        let (Absence::Keep { mount }, Source::Local(dir)) = (&self.absence, &self.source) else {
+            return true;
+        };
+        dir.is_dir()
+            || (mount.as_deref().is_none_or(Path::is_dir)
+                && matches!(self.journal().len(&self.scope), Ok(0)))
+    }
+
     /// Records the changes made to the files since the last look: new and
     /// edited notes, oldest first, and notes whose file is gone. When the
-    /// notes directory itself is gone, so is the journal. Returns the entries
-    /// appended.
+    /// notes directory itself is gone, a project's journal goes too, and a
+    /// collection's stays. Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
         let mut seen = lock(&self.seen);
         let Some(listing) = self.source.list()? else {
             seen.clear();
-            self.purge()?;
+            if self.absence == Absence::Purge {
+                self.purge()?;
+            }
             return Ok(Vec::new());
         };
         if listing.len() == seen.len()
@@ -264,6 +338,7 @@ impl MemoryStore {
     ) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
         self.source.admits(&name)?;
+        self.ensure_available()?;
         let change = JournalChange::Note {
             name: name.clone(),
             body: journal_body(content).to_owned(),
@@ -278,6 +353,7 @@ impl MemoryStore {
     /// held no live version of it.
     pub fn delete(&self, name: &str, origin: &EntryOrigin) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
+        self.ensure_available()?;
         let change = JournalChange::Delete {
             name: name.clone(),
             created_ms: now_ms(),
@@ -285,6 +361,39 @@ impl MemoryStore {
         Ok(self
             .journal()
             .append(&self.scope, change, origin, || self.source.remove(&name))?)
+    }
+
+    /// Moves the note into `target` as one journaled step: its file is written
+    /// there and removed here, and both journals record it, or nothing
+    /// changes. `None` when this store holds no live note of that name.
+    pub fn move_to(
+        &self,
+        name: &str,
+        target: &MemoryStore,
+        origin: &EntryOrigin,
+    ) -> Result<Option<[u64; 2]>, MemoryError> {
+        let name = note_name(name)?;
+        target.source.admits(&name)?;
+        self.ensure_available()?;
+        target.ensure_available()?;
+        self.reconcile()?;
+        target.reconcile()?;
+        let content = self.source.read(&name)?;
+        let note = JournalChange::Note {
+            name: name.clone(),
+            body: journal_body(&content).to_owned(),
+            created_ms: now_ms(),
+        };
+        Ok(self
+            .journal()
+            .transfer(&self.scope, &target.scope, note, origin, || {
+                target.source.write(&name, &content)?;
+                self.source.remove(&name).inspect_err(|_| {
+                    if let Err(error) = target.source.remove(&name) {
+                        warn!(scope = %target.scope, note = %name, %error, "moved note copy not removed");
+                    }
+                })
+            })?)
     }
 
     /// Purges every version of the note, its file, and every summary that
@@ -336,8 +445,18 @@ impl MemoryStore {
 
     /// The view as the system prompt carries it.
     pub fn view(&self) -> Result<Block, MemoryError> {
+        self.view_within(VIEW)
+    }
+
+    /// [`Self::view`] with `budget` bytes of lines instead of [`VIEW`].
+    pub fn view_within(&self, budget: usize) -> Result<Block, MemoryError> {
         let tree = self.load()?.tree;
-        Ok(tree.block(&tree.fold(VIEW), VIEW))
+        Ok(tree.block(&tree.fold(budget), budget))
+    }
+
+    /// The live notes as the journal last recorded them.
+    pub fn current(&self) -> Result<Vec<Entry>, MemoryError> {
+        Ok(self.journal().current(&self.scope)?)
     }
 
     /// The live notes that best match `query`, best first.
@@ -389,6 +508,13 @@ impl MemoryStore {
         let content = self.source.read(&stat.name)?;
         let body = journal_body(&content);
         Ok((live.get(&stat.name) != Some(&body_hash(body))).then(|| body.to_owned()))
+    }
+
+    fn ensure_available(&self) -> Result<(), MemoryError> {
+        match (self.available(), &self.source) {
+            (false, Source::Local(dir)) => Err(MemoryError::Unavailable(dir.clone())),
+            _ => Ok(()),
+        }
     }
 
     fn purge(&self) -> Result<(), MemoryError> {
@@ -465,23 +591,47 @@ pub fn local_dir(cwd: &Path) -> Result<PathBuf, MemoryError> {
     Ok(notes_dir(&StateDir::resolve()?, &project_subdir(cwd)))
 }
 
+/// The directory a global collection's notes live in: under `state`, or in
+/// `global_dir` when the user keeps collections there.
+pub fn collection_dir(
+    state: &StateDir,
+    collection: &Collection,
+    global_dir: Option<&Path>,
+) -> PathBuf {
+    match global_dir {
+        Some(root) => root.join(collection.as_str()).join(MEMORIES_DIR),
+        None => notes_dir(state, &collection.subdir()),
+    }
+}
+
 /// The name comes from [`project_subdir`], which plans share: any drift
 /// silently orphans notes a user already wrote.
 fn notes_dir(state: &StateDir, subdir: &Path) -> PathBuf {
     state.persistent_path().join(subdir).join(MEMORIES_DIR)
 }
 
+/// The store open on `scope`, or a new one when none is, or the one open
+/// reads another folder, as a collection does after `global_dir` changed.
 fn shared(
     state: &StateDir,
     scope: String,
-    source: impl FnOnce() -> Source,
+    source: Source,
+    absence: Absence,
 ) -> Result<Arc<MemoryStore>, MemoryError> {
     let key = (state.persistent_path().to_path_buf(), scope);
     let mut stores = lock(&STORES);
-    if let Some(store) = stores.get(&key) {
+    if let Some(store) = stores
+        .get(&key)
+        .filter(|store| store.source.serves(&source))
+    {
         return Ok(Arc::clone(store));
     }
-    let store = Arc::new(MemoryStore::open(state, key.1.clone(), source())?);
+    let store = Arc::new(MemoryStore::open_kept(
+        state,
+        key.1.clone(),
+        source,
+        absence,
+    )?);
     stores.insert(key, Arc::clone(&store));
     Ok(store)
 }
@@ -573,7 +723,7 @@ fn leaf(meta: &EntryMeta, body: Option<String>) -> Leaf {
     }
 }
 
-fn document(entry: &Entry) -> Document<'_> {
+pub(super) fn document(entry: &Entry) -> Document<'_> {
     Document {
         seq: entry.meta.seq,
         name: &entry.meta.name,
@@ -613,6 +763,10 @@ mod tests {
     const BODY: &str = "# Alpha\nfirst body\n";
     const EDITED: &str = "# Alpha\nedited body\n";
     const TAGGED: &str = "---\ntags: [gotchas]\n---\n# Alpha\nfirst body\n";
+    const COLLECTION: &str = "work";
+    const EMPTY_IS_AVAILABLE: &str = "a collection that never held notes is ready to write";
+    const JOURNAL_KEPT: &str = "a missing collection folder must never purge its journal";
+    const NOT_RECREATED: &str = "a refused write must not create the missing folder";
 
     struct Fixture {
         _state: TempDir,
@@ -775,6 +929,189 @@ mod tests {
         fixture.store.reconcile().unwrap();
 
         assert_eq!(fixture.store.journal().len(SCOPE).unwrap(), 0);
+    }
+
+    struct Global {
+        state: TempDir,
+        collection: Collection,
+    }
+
+    fn global() -> Global {
+        Global {
+            state: TempDir::new().unwrap(),
+            collection: Collection::new(COLLECTION).unwrap(),
+        }
+    }
+
+    impl Global {
+        fn state(&self) -> StateDir {
+            StateDir::from_path(self.state.path().to_path_buf())
+        }
+
+        fn open(&self, global_dir: Option<&Path>) -> Arc<MemoryStore> {
+            MemoryStore::global(&self.state(), &self.collection, global_dir).unwrap()
+        }
+
+        fn dir(&self, store: &MemoryStore) -> PathBuf {
+            match store.source() {
+                Source::Local(dir) => dir.clone(),
+                Source::Documents(_) => unreachable!("a collection is a local folder"),
+            }
+        }
+
+        /// A project's store in the same state directory.
+        fn project(&self) -> MemoryStore {
+            let dir = self.state.path().join(MEMORIES_DIR);
+            MemoryStore::open(&self.state(), SCOPE.to_owned(), Source::Local(dir)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_move_writes_the_collection_and_deletes_the_project_note_in_one_step() {
+        let global = global();
+        let project = global.project();
+        let collection = global.open(None);
+        project.write(NOTE, TAGGED, &session()).unwrap();
+
+        let moved = project
+            .move_to(NOTE, &collection, &EntryOrigin::External)
+            .unwrap();
+
+        assert_eq!(moved, Some([0, 1]));
+        assert!(!global.state.path().join(MEMORIES_DIR).join(NOTE).exists());
+        assert_eq!(
+            fs::read_to_string(global.dir(&collection).join(NOTE)).unwrap(),
+            TAGGED
+        );
+        assert!(project.journal().live(SCOPE, NOTE).unwrap().is_none());
+        assert_eq!(
+            collection
+                .journal()
+                .live(collection.scope(), NOTE)
+                .unwrap()
+                .unwrap()
+                .body,
+            BODY
+        );
+        assert!(project.reconcile().unwrap().is_empty());
+        assert!(collection.reconcile().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_onto_a_note_of_the_same_name_changes_nothing() {
+        let global = global();
+        let project = global.project();
+        let collection = global.open(None);
+        project.write(NOTE, BODY, &session()).unwrap();
+        collection.write(NOTE, EDITED, &session()).unwrap();
+
+        assert!(matches!(
+            project.move_to(NOTE, &collection, &EntryOrigin::External),
+            Err(MemoryError::Journal(MemoryJournalError::Taken { .. }))
+        ));
+        assert_eq!(
+            fs::read_to_string(global.state.path().join(MEMORIES_DIR).join(NOTE)).unwrap(),
+            BODY
+        );
+        assert_eq!(
+            fs::read_to_string(global.dir(&collection).join(NOTE)).unwrap(),
+            EDITED
+        );
+    }
+
+    #[test]
+    fn a_collection_lives_under_global_in_the_state_directory() {
+        let global = global();
+
+        let store = global.open(None);
+
+        assert_eq!(store.scope(), format!("global/{COLLECTION}"));
+        assert_eq!(
+            global.dir(&store),
+            global
+                .state
+                .path()
+                .join("global")
+                .join(COLLECTION)
+                .join(MEMORIES_DIR)
+        );
+        assert!(store.available(), "{EMPTY_IS_AVAILABLE}");
+    }
+
+    #[test]
+    fn a_missing_collection_folder_purges_nothing_and_comes_back_whole() {
+        let global = global();
+        let store = global.open(None);
+        store.write(NOTE, BODY, &session()).unwrap();
+        let dir = global.dir(&store);
+        let parked = global.state.path().join("parked");
+        fs::rename(&dir, &parked).unwrap();
+
+        assert!(store.reconcile().unwrap().is_empty());
+        assert_eq!(
+            store.journal().len(store.scope()).unwrap(),
+            1,
+            "{JOURNAL_KEPT}"
+        );
+        assert!(!store.available());
+        assert!(matches!(
+            store.write(OTHER, BODY, &session()),
+            Err(MemoryError::Unavailable(_))
+        ));
+        assert!(matches!(
+            store.delete(NOTE, &session()),
+            Err(MemoryError::Unavailable(_))
+        ));
+        assert!(!dir.exists(), "{NOT_RECREATED}");
+
+        fs::rename(&parked, &dir).unwrap();
+
+        assert!(store.available());
+        assert!(store.reconcile().unwrap().is_empty());
+        assert_eq!(
+            store
+                .journal()
+                .live(store.scope(), NOTE)
+                .unwrap()
+                .unwrap()
+                .body,
+            BODY
+        );
+    }
+
+    #[test]
+    fn a_missing_mount_makes_even_an_empty_collection_unavailable() {
+        let global = global();
+        let mount = global.state.path().join("unmounted");
+
+        let store = global.open(Some(&mount));
+
+        assert!(!store.available());
+        assert!(matches!(
+            store.write(NOTE, BODY, &session()),
+            Err(MemoryError::Unavailable(_))
+        ));
+        assert!(!mount.exists(), "{NOT_RECREATED}");
+    }
+
+    /// The scope key never names the folder, so moving the notes into
+    /// `global_dir` and pointing the config at it orphans nothing.
+    #[test]
+    fn a_collection_moved_into_the_global_dir_reconciles_the_same_notes() {
+        let global = global();
+        let store = global.open(None);
+        store.write(NOTE, BODY, &session()).unwrap();
+        let synced = global.state.path().join("synced");
+        let moved = synced.join(COLLECTION).join(MEMORIES_DIR);
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(global.dir(&store), &moved).unwrap();
+
+        let reopened = global.open(Some(&synced));
+
+        assert!(!Arc::ptr_eq(&store, &reopened));
+        assert_eq!(global.dir(&reopened), moved);
+        assert!(reopened.reconcile().unwrap().is_empty());
+        assert_eq!(reopened.live_count().unwrap(), 1);
     }
 
     #[test]
