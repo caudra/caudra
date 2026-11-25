@@ -193,6 +193,11 @@ fn folded<'a>(words: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     words.map(|word| stem(word).to_owned()).collect()
 }
 
+/// The stems of `words`, as [`related`] compares them.
+pub fn stems(words: &BTreeSet<String>) -> BTreeSet<String> {
+    folded(words.iter().map(String::as_str))
+}
+
 /// `word` without a plural ending, then without an `-ing`, `-ed` or `-e`. The
 /// stem need not be a word, only the same for every form of one.
 fn stem(word: &str) -> &str {

@@ -1,0 +1,310 @@
+//! Cheap checks of what a note names: a path in the repository or the home
+//! directory that is gone, a commit called unpushed that the main branch
+//! already holds, a branch that is gone, a make target or variable the
+//! Makefile no longer has. Each runs locally, never on the network, and git
+//! runs a bounded number of times per worklist.
+
+use std::cell::Cell;
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::worktree::git::Git;
+
+/// Most git commands one worklist runs.
+const MAX_GIT_CHECKS: usize = 48;
+const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
+const MAKEFILE: &str = "Makefile";
+const MAKE_INCLUDE_SUFFIX: &str = ".mk";
+const MAKE_INCLUDE_DIRS: [&str; 2] = [".", "scripts"];
+const HOME_PREFIX: &str = "~/";
+const URL_MARK: &str = "://";
+const PATTERN_CHARACTERS: &[char] = &['*', '?', '{', '}', '<', '>', '$', ' ', '|', '[', ']', '#'];
+const SYMBOL_SEPARATOR: &str = "::";
+const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', ')', '('];
+
+static SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").expect("span regex"));
+static LINE_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?::\d+(?:-\d+)?)+$").expect("line suffix regex"));
+static HASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[0-9a-f]{7,40}\b").expect("hash regex"));
+static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(unpushed|not (?:yet )?pushed|wip|uncommitted|local[- ]only)\b")
+        .expect("status regex")
+});
+static VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?\b").expect("version regex"));
+static BRANCH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bbranch\s+`([^`\s]+)`|`([^`\s]+)`\s+branch\b").expect("branch regex")
+});
+static MAKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^make\s+([A-Za-z0-9][A-Za-z0-9_.-]*)((?:\s+[A-Z][A-Z0-9_]*=\S*)*)\s*$")
+        .expect("make regex")
+});
+static MAKE_VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Z][A-Z0-9_]*)=").expect("make variable regex"));
+
+/// Whether `body` says something that goes stale on its own: a commit hash,
+/// a work-in-progress status, or a version number.
+pub fn volatile(body: &str) -> bool {
+    STATUS.is_match(body) || VERSION.is_match(body) || commits(body).next().is_some()
+}
+
+/// Hex runs that look like commit hashes rather than words or numbers.
+fn commits(body: &str) -> impl Iterator<Item = &str> {
+    HASH.find_iter(body)
+        .map(|found| found.as_str())
+        .filter(|hash| {
+            hash.bytes().any(|byte| byte.is_ascii_digit())
+                && hash.bytes().any(|byte| byte.is_ascii_lowercase())
+        })
+}
+
+/// The checks of one repository, sharing one git budget.
+pub struct Anchors<'a> {
+    root: &'a Path,
+    home: Option<PathBuf>,
+    git: Option<Git<'a>>,
+    main: Option<String>,
+    /// Every file git tracks, by path from the root, when git runs here.
+    tracked: Option<Vec<String>>,
+    make: Option<String>,
+    git_budget: Cell<usize>,
+}
+
+impl<'a> Anchors<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        let git = root.join(".git").exists().then(|| Git::new(root));
+        let main = git.and_then(|git| {
+            MAIN_BRANCHES
+                .into_iter()
+                .find(|branch| git.commit(branch).is_ok())
+                .map(str::to_owned)
+        });
+        let tracked = git
+            .and_then(|git| git.read("ls-files", &["ls-files"]).ok())
+            .map(|listed| listed.lines().map(str::to_owned).collect());
+        Self {
+            root,
+            home: env::home_dir(),
+            git,
+            main,
+            tracked,
+            make: makefiles(root),
+            git_budget: Cell::new(MAX_GIT_CHECKS.saturating_sub(MAIN_BRANCHES.len() + 1)),
+        }
+    }
+
+    /// What the first failed check found in `body`, `None` when every check
+    /// passed or could not tell.
+    pub fn failed(&self, body: &str) -> Option<String> {
+        let spans: Vec<&str> = SPAN
+            .captures_iter(body)
+            .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
+            .collect();
+        spans
+            .iter()
+            .find_map(|span| self.missing_path(span))
+            .or_else(|| spans.iter().find_map(|span| self.missing_make(span)))
+            .or_else(|| self.merged_commit(body))
+            .or_else(|| self.gone_branch(body))
+    }
+
+    fn missing_path(&self, span: &str) -> Option<String> {
+        let span = span.split(SYMBOL_SEPARATOR).next()?;
+        let path = LINE_SUFFIX
+            .replace(span.trim_end_matches(TRAILING_PUNCTUATION), "")
+            .into_owned();
+        if !path.contains('/') || path.contains(URL_MARK) || path.contains(PATTERN_CHARACTERS) {
+            return None;
+        }
+        let resolved = match path.strip_prefix(HOME_PREFIX) {
+            Some(rest) => self.within_home(self.home.as_ref()?.join(rest))?,
+            None if Path::new(&path).is_absolute() => self.within_home(PathBuf::from(&path))?,
+            None => {
+                let first = Path::new(&path).components().next()?;
+                let Component::Normal(first) = first else {
+                    return None;
+                };
+                let resolved = self.root.join(&path);
+                if !self.root.join(first).exists() || resolved.exists() {
+                    return None;
+                }
+                if let Some(tracked) = &self.tracked {
+                    let first = first.to_str()?;
+                    if !tracked
+                        .iter()
+                        .any(|file| file.split('/').next() == Some(first))
+                        || tracked.iter().any(|file| holds(file, &path))
+                    {
+                        return None;
+                    }
+                }
+                resolved
+            }
+        };
+        (!resolved.exists()).then(|| format!("`{path}` no longer exists"))
+    }
+
+    /// `path` when it lies in the home directory beside something that still
+    /// exists, so an alias such as a bundler's `~/` is never taken for home.
+    fn within_home(&self, path: PathBuf) -> Option<PathBuf> {
+        let home = self.home.as_ref()?;
+        (path.starts_with(home) && path.parent()?.exists()).then_some(path)
+    }
+
+    fn missing_make(&self, span: &str) -> Option<String> {
+        let make = self.make.as_deref()?;
+        let captures = MAKE.captures(span)?;
+        let target = captures.get(1)?.as_str();
+        if !has_target(make, target) {
+            return Some(format!("the Makefile has no `{target}` target"));
+        }
+        MAKE_VARIABLE
+            .captures_iter(captures.get(2)?.as_str())
+            .filter_map(|variable| Some(variable.get(1)?.as_str()))
+            .find(|variable| !make.contains(variable))
+            .map(|variable| format!("the Makefile never reads `{variable}`"))
+    }
+
+    fn merged_commit(&self, body: &str) -> Option<String> {
+        if !STATUS.is_match(body) {
+            return None;
+        }
+        let (git, main) = (self.git?, self.main.as_deref()?);
+        commits(body)
+            .find(|hash| self.spend() && git.is_ancestor(hash, main).unwrap_or(false))
+            .map(|hash| format!("commit {hash} is on {main} now"))
+    }
+
+    fn gone_branch(&self, body: &str) -> Option<String> {
+        let git = self.git?;
+        BRANCH
+            .captures_iter(body)
+            .filter_map(|captures| Some(captures.get(1).or(captures.get(2))?.as_str()))
+            .find(|branch| {
+                self.spend()
+                    && git.branch_name(branch).is_ok()
+                    && matches!(git.has_branch(branch), Ok(false))
+                    && git.commit(&format!("{ORIGIN_PREFIX}{branch}")).is_err()
+            })
+            .map(|branch| format!("branch `{branch}` is gone"))
+    }
+
+    /// Takes one git command from the budget, false once it is spent.
+    fn spend(&self) -> bool {
+        let left = self.git_budget.get();
+        self.git_budget.set(left.saturating_sub(1));
+        left > 0
+    }
+}
+
+/// The Makefile and the `.mk` files beside it or under `scripts/`, joined.
+fn makefiles(root: &Path) -> Option<String> {
+    let mut text = fs::read_to_string(root.join(MAKEFILE)).ok()?;
+    for dir in MAKE_INCLUDE_DIRS {
+        let Ok(entries) = fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(MAKE_INCLUDE_SUFFIX)
+            {
+                text.extend(fs::read_to_string(entry.path()));
+            }
+        }
+    }
+    Some(text)
+}
+
+/// Whether the tracked `file` is `path`, or lies within it, from the root or
+/// from deeper down: a note may name a path from a subproject's root.
+fn holds(file: &str, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let at = |start: usize| {
+        file[start..]
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    at(0) || file.match_indices('/').any(|(slash, _)| at(slash + 1))
+}
+
+/// Whether a rule line of `make` names `target` before its colon.
+fn has_target(make: &str, target: &str) -> bool {
+    make.lines()
+        .filter(|line| !line.starts_with(['\t', '#']))
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(targets, _)| !targets.contains('='))
+        .any(|(targets, _)| targets.split_whitespace().any(|named| named == target))
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::worktree::git::fixture::{Repository, git};
+
+    const MAKEFILE_TEXT: &str = ".PHONY: check\ncheck:\n\tcargo check $(ARGS)\nlint test: check\n";
+
+    fn repository() -> Repository {
+        let repository = Repository::new();
+        let root = &repository.root;
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/kept.rs"), "").unwrap();
+        fs::create_dir_all(root.join("web/src")).unwrap();
+        fs::write(root.join("web/src/app.tsx"), "").unwrap();
+        fs::write(root.join(MAKEFILE), MAKEFILE_TEXT).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "--message", "anchors"]);
+        fs::create_dir(root.join("target")).unwrap();
+        repository
+    }
+
+    #[test_case("Edit `src/kept.rs:12` first.", None ; "a_path_that_exists")]
+    #[test_case("Edit `src/gone.rs`.", Some("`src/gone.rs` no longer exists") ; "a_path_that_is_gone")]
+    #[test_case("Edit `other/gone.rs`.", None ; "a_path_outside_the_repository")]
+    #[test_case("See `src/kept.rs::helper`.", None ; "a_symbol_in_a_path")]
+    #[test_case("Edit `src/app.tsx`.", None ; "a_path_from_a_subproject_root")]
+    #[test_case("Run `target/debug/caudra`.", None ; "a_path_git_does_not_track")]
+    #[test_case("Run `make lint ARGS=-q`.", None ; "a_target_and_a_variable")]
+    #[test_case("Run `make docs`.", Some("the Makefile has no `docs` target") ; "a_missing_target")]
+    #[test_case("Run `make check FAST=1`.", Some("the Makefile never reads `FAST`") ; "a_missing_variable")]
+    #[test_case("Work on branch `feature` next.", Some("branch `feature` is gone") ; "a_gone_branch")]
+    #[test_case("Work on branch `main` next.", None ; "a_branch_that_exists")]
+    fn a_check_finds_what_is_gone(body: &str, failed: Option<&str>) {
+        let repository = repository();
+
+        assert_eq!(
+            Anchors::new(&repository.root).failed(body).as_deref(),
+            failed
+        );
+    }
+
+    #[test]
+    fn an_unpushed_commit_main_holds_fails() {
+        let repository = repository();
+        let commit = repository.git().head().unwrap();
+        let anchors = Anchors::new(&repository.root);
+
+        let failed = anchors.failed(&format!("Commit {commit} is unpushed."));
+
+        assert_eq!(failed, Some(format!("commit {commit} is on main now")));
+        assert_eq!(anchors.failed(&format!("Commit {commit} fixed it.")), None);
+    }
+
+    #[test_case("Commit 1a2b3c4 is the fix.", true ; "a_hash")]
+    #[test_case("Release v0.3.0 shipped.", true ; "a_version")]
+    #[test_case("The WIP branch.", true ; "a_status")]
+    #[test_case("Run make check before a commit.", false ; "a_lasting_rule")]
+    #[test_case("The deadbeef sentinel.", false ; "a_hex_word")]
+    fn volatile_notes(body: &str, expected: bool) {
+        assert_eq!(volatile(body), expected);
+    }
+}

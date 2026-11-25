@@ -3,7 +3,9 @@
 //! to them. Each operation applies whole through the memory journal as the
 //! run's, and reverts whole.
 
+pub mod anchors;
 pub mod report;
+pub mod worklist;
 
 use std::collections::HashMap;
 use std::sync::Arc;
