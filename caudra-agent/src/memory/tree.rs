@@ -584,6 +584,40 @@ pub fn zoom_path(parts: &[Part], seq: u64) -> Vec<Part> {
     path
 }
 
+/// The view lines a model wrote that went stale, at most `limit`, the most
+/// stale first and the newest of equals: half or more of the entries a line
+/// covers were rewritten, retired or deleted after the line was written.
+/// `written_ms` holds when each stored node was written, and
+/// `superseded_ms[seq]` when a later entry of its name replaced entry `seq`.
+/// Only view lines count, so a rebuild is spent on what the agent reads.
+pub fn stale(
+    parts: &[Part],
+    written_ms: &HashMap<Part, i64>,
+    superseded_ms: &[Option<i64>],
+    limit: usize,
+) -> Vec<Part> {
+    let mut stale: Vec<(u64, &Part)> = parts
+        .iter()
+        .filter_map(|part| {
+            let written = *written_ms.get(part)?;
+            let start = usize::try_from(part.start()).ok()?;
+            let end = usize::try_from(part.end()).ok()?.min(superseded_ms.len());
+            let replaced = superseded_ms
+                .get(start..end)?
+                .iter()
+                .filter(|superseded| superseded.is_some_and(|at| at > written))
+                .count() as u64;
+            (replaced * 2 >= part.count()).then_some((replaced, part))
+        })
+        .collect();
+    stale.sort_by(|(a, a_part), (b, b_part)| b.cmp(a).then(b_part.start().cmp(&a_part.start())));
+    stale
+        .into_iter()
+        .take(limit)
+        .map(|(_, part)| part.clone())
+        .collect()
+}
+
 /// A ruler exactly [`NODE`] bytes long. Models cannot count bytes, so the
 /// compactor shows them the limit instead.
 pub fn scale() -> String {
@@ -636,6 +670,9 @@ mod tests {
     const HEADING: &str = "Heading";
     const SHORT: &str = "short";
     const SUMMARY: &str = "summary";
+    const WRITTEN_MS: i64 = 100;
+    const BEFORE_MS: i64 = 50;
+    const AFTER_MS: i64 = 150;
 
     fn leaf(kind: LeafKind, body: Option<&str>) -> Leaf {
         Leaf {
@@ -946,6 +983,46 @@ mod tests {
 
         assert_eq!(view.len(), 4);
         assert_eq!(tree.work(&view), parts(&[(0, 4)]));
+    }
+
+    #[test_case(&[None, None, None, None], false ; "nothing_replaced")]
+    #[test_case(&[Some(AFTER_MS), None, None, None], false ; "a_quarter_replaced")]
+    #[test_case(&[Some(AFTER_MS), None, Some(AFTER_MS), None], true ; "half_replaced")]
+    #[test_case(&[Some(BEFORE_MS), Some(BEFORE_MS), Some(BEFORE_MS), None], false ; "replaced_before_the_line_was_written")]
+    fn a_line_is_stale_once_half_its_entries_were_replaced_after_it(
+        superseded: &[Option<i64>],
+        expected: bool,
+    ) {
+        let view = parts(&[(0, 4)]);
+        let written = HashMap::from([(view[0].clone(), WRITTEN_MS)]);
+
+        let stale = stale(&view, &written, superseded, 1);
+
+        assert_eq!(stale == view, expected);
+    }
+
+    #[test]
+    fn stale_lines_come_most_stale_first_within_the_limit() {
+        let view = parts(&[(0, 4), (4, 2), (6, 1), (7, 1)]);
+        let written: HashMap<Part, i64> =
+            view.iter().map(|part| (part.clone(), WRITTEN_MS)).collect();
+        let superseded = [Some(AFTER_MS); 8];
+
+        assert_eq!(
+            stale(&view, &written, &superseded, 2),
+            parts(&[(0, 4), (4, 2)])
+        );
+        assert_eq!(
+            stale(&view, &written, &superseded, 4)[2..],
+            parts(&[(7, 1), (6, 1)])
+        );
+    }
+
+    #[test]
+    fn a_line_no_model_wrote_is_never_stale() {
+        let view = parts(&[(0, 1)]);
+
+        assert!(stale(&view, &HashMap::new(), &[Some(AFTER_MS)], 1).is_empty());
     }
 
     #[test]

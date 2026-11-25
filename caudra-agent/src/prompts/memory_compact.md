@@ -30,6 +30,10 @@ holds. State the current fact; mention a replaced one only as replaced.
 3. Least of all, progress and status: plans, task lists, verification logs, what was committed.
 Say in a few words what the work was and where it ended up.
 
+A step may end with the notes of its stretch that later entries replaced, deleted or retired. Never
+present those as current: name each with what became of it in a word or two ("release: replaced",
+"flaky-tests: retired"), and give the space to what still holds.
+
 Avoid dropping an item entirely: an absent item can never be found by zooming, while a word or two
 keeps it findable. When space is tight, give the durable items most of it and the minor ones just
 enough to be named.

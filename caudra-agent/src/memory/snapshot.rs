@@ -163,7 +163,7 @@ fn held(node: &StoredNode, now_ms: i64) -> bool {
             .is_some_and(|expires| expires > now_ms)
 }
 
-fn statuses(entries: &[EntryMeta]) -> Vec<EntryStatus> {
+pub(super) fn statuses(entries: &[EntryMeta]) -> Vec<EntryStatus> {
     let mut later: HashMap<&str, (u64, EntryKind)> = HashMap::new();
     let mut statuses: Vec<EntryStatus> = entries
         .iter()

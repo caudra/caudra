@@ -151,6 +151,7 @@ const PURGE_OPERATION: &str = "memory journal purge";
 const CLAIM_OPERATION: &str = "memory node claim";
 const STORE_NODE_OPERATION: &str = "memory node store";
 const RELEASE_OPERATION: &str = "memory node release";
+const UNBUILD_OPERATION: &str = "memory node unbuild";
 const TRANSFER_OPERATION: &str = "memory journal transfer";
 const ACCESS_OPERATION: &str = "memory access count";
 const CONFIRM_OPERATION: &str = "memory note confirm";
@@ -725,6 +726,36 @@ impl MemoryJournal {
             params![scope, level, sql_integer(index, INDEX_FIELD)?, owner],
         )?;
         Ok(())
+    }
+
+    /// Drops the text of node `(level, index)`, as [`Self::forget`] drops the
+    /// nodes that read a forgotten note, so the summarizer writes it again.
+    /// Only the text written at `written_ms` goes, so a line rebuilt since
+    /// stays. Every stored node above it goes too, since each was merged from
+    /// its text. False when the node was rebuilt or dropped meanwhile.
+    pub fn unbuild(
+        &self,
+        scope: &str,
+        level: u32,
+        index: u64,
+        written_ms: i64,
+    ) -> Result<bool, MemoryJournalError> {
+        let index = sql_integer(index, INDEX_FIELD)?;
+        let transaction = self.begin_write(UNBUILD_OPERATION)?;
+        let dropped = transaction.execute(
+            "DELETE FROM memory_nodes WHERE scope = ?1 AND level = ?2 AND idx = ?3 \
+             AND created_ms = ?4 AND text IS NOT NULL",
+            params![scope, level, index, written_ms],
+        )? > 0;
+        if dropped {
+            transaction.execute(
+                "DELETE FROM memory_nodes WHERE scope = ?1 AND level > ?2 \
+                 AND idx = (?3 >> (level - ?2)) AND text IS NOT NULL",
+                params![scope, level, index],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(dropped)
     }
 
     /// Runs `effect`, which deletes the note's file, while holding the write
