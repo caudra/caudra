@@ -1335,6 +1335,12 @@ version = 8
 # Type: float.
 # recall_confidence = 0.75
 
+# Relevance probability a row of the topic index needs before memory recall
+# weighs the notes it names. Recall still judges each note against
+# `recall_confidence`.
+# Type: float.
+# index_confidence = 0.5
+
 [automations]
 # Limits for automations, which need `automations = true` under [experimental].
 # Only the global caudra.toml may hold this table.

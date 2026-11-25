@@ -27,6 +27,7 @@ const DEFAULT_GOAL_SKIP_BELOW: f64 = 0.05;
 const DEFAULT_QUESTION_TOOL_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
+const DEFAULT_INDEX_CONFIDENCE: f64 = 0.5;
 const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
@@ -359,6 +360,7 @@ pub struct DecisionThresholds {
     pub question_tool_nudge: f64,
     pub relevance_floor: f64,
     pub recall_confidence: f64,
+    pub index_confidence: f64,
     pub shell_writes: Option<f64>,
 }
 
@@ -374,6 +376,7 @@ impl Default for DecisionThresholds {
             question_tool_nudge: DEFAULT_QUESTION_TOOL_NUDGE,
             relevance_floor: DEFAULT_RELEVANCE_FLOOR,
             recall_confidence: DEFAULT_RECALL_CONFIDENCE,
+            index_confidence: DEFAULT_INDEX_CONFIDENCE,
             shell_writes: None,
         }
     }
@@ -481,6 +484,16 @@ impl DecisionThresholds {
             choices: &[],
             description: "Relevance probability a note needs before memory recall names it in a reminder.",
         },
+        ConfigField {
+            name: "index_confidence",
+            ty: "float",
+            default: ConfigValue::F64(DEFAULT_INDEX_CONFIDENCE),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`.",
+        },
     ];
 
     fn validate(&self) -> Result<(), DecisionsConfigError> {
@@ -503,6 +516,7 @@ impl DecisionThresholds {
             ),
             ("thresholds.relevance_floor", Some(self.relevance_floor)),
             ("thresholds.recall_confidence", Some(self.recall_confidence)),
+            ("thresholds.index_confidence", Some(self.index_confidence)),
             ("thresholds.shell_writes", self.shell_writes),
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {

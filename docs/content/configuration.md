@@ -857,6 +857,7 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 | `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
 | `relevance_floor` | float | `0.1` | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
 | `recall_confidence` | float | `0.75` | Relevance probability a note needs before memory recall names it in a reminder. |
+| `index_confidence` | float | `0.5` | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
 
 #### Question-tool nudge
 

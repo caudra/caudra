@@ -307,9 +307,9 @@ impl DecisionFeature {
             Self::MemorySearch
             | Self::HistorySearch
             | Self::CompactionRetention
-            | Self::MemoryIndex
             | Self::SourceCodeContext => Some(thresholds.relevance_floor),
             Self::MemoryRecall => Some(thresholds.recall_confidence),
+            Self::MemoryIndex => Some(thresholds.index_confidence),
             Self::MemoryDuplicates | Self::OutputPointers => Some(thresholds.routing_confidence),
             Self::Code
             | Self::PermissionAdvice

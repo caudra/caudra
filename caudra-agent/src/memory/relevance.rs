@@ -505,20 +505,8 @@ impl Recall {
             rows,
             indexed,
         } = self;
-        let words = query.words();
-        let (topics, store) = match indexed {
-            true => smol::unblock(move || (current_topics(&store), store)).await,
-            false => (Vec::new(), store),
-        };
-        let named = match topics.is_empty() {
-            true => Vec::new(),
-            false => topic_notes(&judge, &query, &words, &topics, &rows).await,
-        };
-        let (Pool { notes, places }, store, collections) = smol::unblock(move || {
-            let pool = recall_pool(&store, &collections, &words, &named, &known);
-            (pool, store, collections)
-        })
-        .await;
+        let (Pool { notes, places }, store, collections) =
+            gather(&judge, store, collections, known, &query, &rows, indexed).await;
         if notes.is_empty() {
             rows.skipped(
                 &judge.decisions,
@@ -563,6 +551,50 @@ impl Recall {
     }
 }
 
+/// The pool a recall judges, off the executor, with the notes of the index
+/// rows that fit `query` first when `indexed`.
+async fn gather(
+    judge: &Judge,
+    store: Arc<MemoryStore>,
+    collections: Vec<GlobalStore>,
+    known: Known,
+    query: &RecallQuery,
+    rows: &NoteSink,
+    indexed: bool,
+) -> (Pool, Arc<MemoryStore>, Vec<GlobalStore>) {
+    let words = query.words();
+    let (topics, store) = match indexed {
+        true => smol::unblock(move || (current_topics(&store), store)).await,
+        false => (Vec::new(), store),
+    };
+    let named = match topics.is_empty() {
+        true => Vec::new(),
+        false => topic_notes(judge, query, &words, &topics, rows).await,
+    };
+    smol::unblock(move || {
+        let pool = recall_pool(&store, &collections, &words, &named, &known);
+        (pool, store, collections)
+    })
+    .await
+}
+
+/// The pool a recall of `query` judges in a conversation that has read no
+/// notes yet, with the notes of fitting index rows first when `indexed`.
+#[cfg(test)]
+pub(crate) async fn gathered_pool(
+    judge: &Judge,
+    store: Arc<MemoryStore>,
+    query: &RecallQuery,
+    rows: &NoteSink,
+    indexed: bool,
+) -> Vec<Candidate> {
+    let known = Known::default();
+    gather(judge, store, Vec::new(), known, query, rows, indexed)
+        .await
+        .0
+        .notes
+}
+
 /// The current rows of the project's topic index, none when it is unreadable.
 fn current_topics(store: &MemoryStore) -> Vec<IndexRow> {
     store
@@ -591,35 +623,24 @@ async fn topic_notes(
     let mut chosen = index::lexical(&ranked);
     if judge.enabled(&feature) {
         let pending = rows.begin(&judge.decisions, feature.clone());
-        let offered: Vec<Value> = ranked
+        let offered: Vec<&IndexRow> = ranked
             .iter()
-            .map(|(position, _)| topic_candidate(&topics[*position]))
+            .map(|(position, _)| &topics[*position])
             .collect();
-        match judge
-            .rerank(
-                feature.clone(),
-                &INDEX,
-                &query.state(),
-                &offered,
-                KEPT_SHARED_WORDS,
-            )
-            .await
-        {
-            Ok((reranked, outcome, floor)) => {
-                let scores = reranked.scores();
-                let picked: Vec<usize> = reranked
-                    .order()
-                    .into_iter()
-                    .take_while(|offer| scores[*offer] >= floor)
-                    .take(MAX_RECALL_ROWS)
-                    .collect();
+        match pick_topics(judge, query, &offered).await {
+            Ok(Picked {
+                reranked,
+                outcome,
+                picked,
+            }) => {
                 if !picked.is_empty() {
                     let acted =
                         format!("{PICKED} {}", counted(picked.len(), TOPIC_ONE, TOPIC_MANY));
+                    let scores = reranked.scores();
                     let details = picked
                         .iter()
                         .map(|offer| {
-                            let topic = &topics[ranked[*offer].0].topic;
+                            let topic = &offered[*offer].topic;
                             score_line(scores[*offer], &bounded(topic, NAME_BYTES), PICKED)
                         })
                         .collect();
@@ -639,6 +660,44 @@ async fn topic_notes(
         }
     }
     index::names(topics, &chosen)
+}
+
+/// What the engine said of the index rows it was offered, and the ones it
+/// picked: at most [`MAX_RECALL_ROWS`] at or above `index_confidence`, best
+/// first, by position in the offer.
+pub(crate) struct Picked {
+    pub reranked: Reranked,
+    pub outcome: NoteOutcome,
+    pub picked: Vec<usize>,
+}
+
+pub(crate) async fn pick_topics(
+    judge: &Judge,
+    query: &RecallQuery,
+    offered: &[&IndexRow],
+) -> Result<Picked, Option<NoteDraft>> {
+    let candidates: Vec<Value> = offered.iter().map(|row| topic_candidate(row)).collect();
+    let (reranked, outcome, bar) = judge
+        .rerank(
+            DecisionFeature::MemoryIndex,
+            &INDEX,
+            &query.state(),
+            &candidates,
+            KEPT_SHARED_WORDS,
+        )
+        .await?;
+    let scores = reranked.scores();
+    let picked = reranked
+        .order()
+        .into_iter()
+        .take_while(|offer| scores[*offer] >= bar)
+        .take(MAX_RECALL_ROWS)
+        .collect();
+    Ok(Picked {
+        reranked,
+        outcome,
+        picked,
+    })
 }
 
 fn topic_candidate(row: &IndexRow) -> Value {
