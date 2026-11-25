@@ -476,8 +476,8 @@ test("a change in the room the grid has makes IronCalc fit the grid to it as at 
   const original = globalThis.ResizeObserver
   let resized = () => {}
   globalThis.ResizeObserver = class {
-    constructor(callback: () => void) {
-      resized = callback
+    constructor(callback: ResizeObserverCallback) {
+      resized = () => callback([], this)
     }
     observe() {}
     unobserve() {}
