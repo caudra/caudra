@@ -34,7 +34,8 @@ export class SheetSaver {
   private write: WriteSheet | null = null
   private generation = 0
   private base = ""
-  private readonly seen = new Set<string>()
+  /** The file versions the view's saves wrote that it has not taken as its base yet. */
+  private readonly landing = new Set<string>()
   private edited = false
   private failure: unknown = null
   private flight: Promise<void> | null = null
@@ -60,15 +61,13 @@ export class SheetSaver {
   }
 
   /** Shows `engine`, loaded from the file version `hash`, which `write` saves over, in place of the
-   * view's earlier engine and the edits it held. Versions known before are forgotten, so a file
-   * back at one of them, as after a revert, reloads the view. */
+   * view's earlier engine and the edits it held. */
   adopt(engine: SheetEngine, hash: string, write: WriteSheet) {
     this.engine = engine
     this.write = write
     this.generation++
     this.base = hash
-    this.seen.clear()
-    this.seen.add(hash)
+    this.landing.clear()
     this.edited = false
     this.failure = null
     clearTimeout(this.delay)
@@ -76,13 +75,15 @@ export class SheetSaver {
     this.publish()
   }
 
-  /** Whether the view loaded, saved, or caught up with the file version `hash` since it last loaded. */
+  /** Whether the file version `hash` is the one the view's edits build on, or one a save of them
+   * wrote, so the view need not load it. A file back at an earlier version is news. */
   knows(hash: string): boolean {
-    return this.seen.has(hash)
+    return hash === this.base || this.landing.has(hash)
   }
 
+  /** Tells the view that its save wrote the file version `hash`, before the save's answer reaches it. */
   know(hash: string) {
-    this.seen.add(hash)
+    this.landing.add(hash)
   }
 
   /** Takes the engine's edits as the person's from now on, or drops them while the view is
@@ -153,9 +154,9 @@ export class SheetSaver {
     this.flight = write(new Uint8Array(engine.toBytes()), base)
       .then(
         (hash) => {
+          this.landing.delete(hash)
           if (generation !== this.generation) return
           this.base = hash
-          this.seen.add(hash)
           this.failure = null
         },
         (error: unknown) => {

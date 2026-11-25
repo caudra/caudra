@@ -519,6 +519,24 @@ test("the change the view's own save made leaves the view as it is, and another 
   expect(shownEngine.freed).toBe(1)
 })
 
+test.each<[string, number[], number[], string | undefined]>([
+  ["reloads it", [], LOADED, undefined],
+  ["leaves the edits that wait, whose save then stops at a conflict", [8], [...LOADED, 7, 8], CHANGED_ON_DISK],
+])("a file back at a version the view saved over %s", async (_name, waiting, shown, refusal) => {
+  const disk = new Disk()
+  disk.hashes.set(String(LOADED), disk.hash())
+  const show = await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  show(disk.hash())
+  await edit(...waiting)
+  show(disk.write(BOOK, LOADED))
+  await elapse(SAVE_DELAY_MS)
+
+  expect([...shownModel()!.toBytes()]).toEqual(shown)
+  expect(conflict()?.querySelector("p")?.textContent).toBe(refusal)
+})
+
 test("a change on disk leaves the edits that wait for their save, which then stops at a conflict that holds every later edit", async () => {
   const disk = new Disk()
   const show = await opened(disk)

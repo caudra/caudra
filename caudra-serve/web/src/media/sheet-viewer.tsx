@@ -209,9 +209,7 @@ export default function SheetViewer({
 
   const heard = useCallback(
     (hash: string) => {
-      if (saver.knows(hash)) return
-      saver.know(hash)
-      reloadSoon()
+      if (!saver.knows(hash)) reloadSoon()
     },
     [saver, reloadSoon]
   )
