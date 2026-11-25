@@ -107,7 +107,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} /> : shown && (media.kind === "image"
+      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} notes={{ client, workbench }} /> : shown && (media.kind === "image"
         ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
         : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />

@@ -139,9 +139,10 @@ export type ImageSource = Named & { media: "image"; width: number; height: numbe
 export type PdfSource = Named & { media: "pdf"; pages: number }
 export type AudioSource = Named & { media: "audio"; duration?: number }
 export type VideoSource = Named & { media: "video"; duration?: number; width: number; height: number }
+export type SheetSource = Named & { media: "sheet" }
 /** The file the notes are on, as it was when they were last edited. A duration the file did not
  * report is left out. */
-export type SidecarSource = (ImageSource | PdfSource | AudioSource | VideoSource | (Named & { media: "sheet" })) & Loose
+export type SidecarSource = (ImageSource | PdfSource | AudioSource | VideoSource | SheetSource) & Loose
 /** A stretch of audio or video, in seconds from its start. */
 export type Stretch = { start: number; end: number }
 export type Sidecar = { format: typeof SIDECAR_FORMAT; version: number; source: SidecarSource; notes: Note[] } & Loose
@@ -258,6 +259,17 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSo
     ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
     source: { ...sidecar?.source, ...source },
     notes: [...kept, ...added]
+  }
+}
+
+/** `sidecar`, or a new one, on the workbook `source` as it is now, with a note without text on the
+ * cells `range` names, stamped `created`. */
+export function withSheetNote(sidecar: Sidecar | null, range: string, source: SheetSource, created: string): Sidecar {
+  const notes = sidecar?.notes ?? []
+  return {
+    ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
+    source: { ...sidecar?.source, ...source },
+    notes: [...notes, { id: `${NOTE_ID_PREFIX}${firstFreeNumber(notes)}`, created, target: { type: "sheet", range }, marks: [] }]
   }
 }
 

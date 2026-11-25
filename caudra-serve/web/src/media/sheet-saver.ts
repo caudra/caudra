@@ -61,12 +61,14 @@ export class SheetSaver {
   }
 
   /** Shows `engine`, loaded from the file version `hash`, which `write` saves over, in place of the
-   * view's earlier engine and the edits it held. */
+   * view's earlier engine and the edits it held. Versions known before are forgotten, so a file
+   * back at one of them, as after a revert, reloads the view. */
   adopt(engine: SheetEngine, hash: string, write: WriteSheet) {
     this.engine = engine
     this.write = write
     this.generation++
     this.base = hash
+    this.seen.clear()
     this.seen.add(hash)
     this.edited = false
     this.failure = null
@@ -75,7 +77,7 @@ export class SheetSaver {
     this.publish()
   }
 
-  /** Whether the view loaded, saved, or caught up with the file version `hash`. */
+  /** Whether the view loaded, saved, or caught up with the file version `hash` since it last loaded. */
   knows(hash: string): boolean {
     return this.seen.has(hash)
   }

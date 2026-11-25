@@ -21,3 +21,45 @@ export const RELOAD_TITLE = "Reload from disk?"
 export const RELOAD_DESCRIPTION = "Your unsaved edits will be replaced by the file on disk."
 export const RETRY = "Retry"
 export const OPEN = "Open"
+export const ASK_ABOUT_SELECTION = "Ask about selection"
+export const NOT_ATTACHED = "Not attached"
+export const CHANGES = "Changes"
+export const EMPTY_CELL = "empty"
+export const VALUE = "Value"
+export const NO_NET_CHANGE = "The turn left every cell as it found it."
+export const REVERT_CHANGES = "Revert these changes"
+export const REVERT_TITLE = "Revert these changes?"
+export const REVERT_DESCRIPTION = "The file goes back to the version this turn started from."
+export const REVERT = "Revert"
+export const REVERT_REFUSED = "The file changed after this turn, so Caudra did not revert it."
+/** Why a view offers no revert of a turn's changes, by what stops it. */
+export const REVERT_BLOCKS = {
+  phone: ON_A_PHONE,
+  created: "This turn made the file, so it has no earlier version to go back to.",
+  gap: "Something else changed the file between this turn's writes.",
+  large: "The version this turn started from is over the 8 MiB a revert can write.",
+  agent: AGENT_EDITING,
+  unsaved: "Your edits here are not saved yet.",
+  reverted: "The file is back to the version this turn started from.",
+  changed: "The file changed after this turn.",
+} as const
+export const ADD_NOTE = "Add note"
+export const ADD_NOTE_TITLE = "Add a note on the selected cells"
+export const SELECT = "Select"
+export const NOTES_STALE = "The workbook changed after these notes were made."
+export const UNREADABLE_NOTES = "Caudra cannot read the notes file beside this workbook, so it leaves it unchanged."
+
+/** The line that counts the changed cells a list leaves out. */
+export function moreCells(count: number): string {
+  return `and ${count} more ${count === 1 ? "cell" : "cells"}`
+}
+
+/** The line about the cells of one sheet whose formatting alone changed. */
+export function formatLine(count: number, range: string): string {
+  return `Formatting of ${count} ${count === 1 ? "cell" : "cells"} in ${range}`
+}
+
+/** The name of the cells `range` of the workbook `name` attached to the chat. */
+export function cellsName(name: string, range: string): string {
+  return `${name} ${range}`
+}

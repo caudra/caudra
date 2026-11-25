@@ -79,3 +79,5 @@ export function frameTicketUrl(hash: string, node?: NodeId, instance?: string): 
 export type StoredMedia = z.infer<typeof storedMediaSchema>
 export type HtmlRender = z.infer<typeof htmlRenderSchema>
 export type SheetPreview = z.infer<typeof sheetPreviewSchema>
+export type SheetCell = z.infer<typeof sheetCellSchema>
+export type SheetOutput = z.infer<typeof sheetOutputSchema>
