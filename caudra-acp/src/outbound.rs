@@ -23,7 +23,7 @@ use caudra_agent::{HistorySnapshot, stored_todos};
 use caudra_link::todos::TodoSummary;
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::ControllerId;
-use caudra_terminal_host::status::{BlockKind, PaneShell};
+use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell};
 #[cfg(test)]
 use flume::Receiver;
 use serde::Serialize;
@@ -480,6 +480,8 @@ struct Audience {
     /// What the main agent's todo updates returned by call ID, so a replaced
     /// history reads back the list it last committed.
     todo_calls: HashMap<String, Arc<ToolOutput>>,
+    /// The mode the session's agent works in now, kept for a sink told later.
+    mode: PaneMode,
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
@@ -579,6 +581,7 @@ impl Audience {
             session_state(waiting, busy, self.ready_plan.is_some()),
             &self.shells,
             self.todos.as_ref(),
+            self.mode,
         );
     }
 
@@ -588,8 +591,21 @@ impl Audience {
             return;
         }
         self.todos = summary;
+        self.retell();
+    }
+
+    fn set_mode(&mut self, mode: PaneMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.retell();
+    }
+
+    /// Tells the sink again after something it lists changed.
+    fn retell(&mut self) {
         if let Some(activity) = self.activity.as_mut() {
-            activity.todos_changed();
+            activity.listed_changed();
             self.tell_activity();
         }
     }
@@ -1159,6 +1175,11 @@ impl Outbound {
                 .map(|(id, output)| (id.clone(), Arc::clone(output))),
         );
         audience.set_todos(todos);
+    }
+
+    /// The session's agent works in `mode` now.
+    pub(crate) fn mode_in_force(&self, mode: PaneMode) {
+        locked(&self.0).set_mode(mode);
     }
 
     /// The session's history was replaced by `history`, as a revert, an
@@ -4013,6 +4034,19 @@ mod tests {
             connection,
             request: RequestId::Number(1),
         }
+    }
+
+    #[test]
+    fn each_change_of_mode_is_told_once() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.mode_in_force(PaneMode::Plan);
+        session.mode_in_force(PaneMode::Plan);
+        session.mode_in_force(PaneMode::Build);
+
+        let modes: Vec<PaneMode> = locked(&told).iter().map(|activity| activity.mode).collect();
+        assert_eq!(modes, [PaneMode::Build, PaneMode::Plan, PaneMode::Build]);
     }
 
     #[test]

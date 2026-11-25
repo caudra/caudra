@@ -958,6 +958,7 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                 })
                 .collect(),
             todos: activity.todos.clone(),
+            mode: Some(activity.mode),
         }),
     }
 }

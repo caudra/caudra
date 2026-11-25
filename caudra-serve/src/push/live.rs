@@ -491,7 +491,7 @@ mod tests {
             pid: TERMINAL_PID,
         };
         SessionStatus::held(session, held_by, Some(PaneState::Working), offline)
-            .running(Vec::new(), 0, SHELLS, Vec::new(), None)
+            .running(Vec::new(), 0, SHELLS, Vec::new(), None, None)
             .in_local_terminal()
     }
 

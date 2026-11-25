@@ -8,6 +8,7 @@ import {
   activity,
   age,
   attention,
+  attentionLabel,
   byWorkingOrder,
   JUST_NOW,
   organize,
@@ -25,9 +26,13 @@ import {
   recentGroups,
   rollUp,
   section,
+  sessionMode,
   shownOrder,
   stepped,
+  workingLabel,
   workingOrder,
+  PLANNING,
+  ATTENTION_LABELS,
   type Attention,
   type PlanLine,
   type PlanMetrics,
@@ -36,7 +41,8 @@ import {
   type Section,
 } from "@/sessions/organization"
 import { focusOf } from "@/chat/todos/model"
-import type { BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
+import type { AgentMode, BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
+import { MODE_OPTION } from "@/acp/wire"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({
@@ -72,6 +78,38 @@ test("approval wins over working, failure and unseen completion, and an unfinish
   expect(attention(status("idle"), session, true)).toBe("failed")
   expect(attention(status("idle"), { ...session, failure: null }, true)).toBe("unseen")
   expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
+})
+
+const modeOption = (currentValue: string) => ({
+  id: MODE_OPTION,
+  name: "Mode",
+  type: "select" as const,
+  currentValue,
+  options: [
+    { value: "build", name: "Build" },
+    { value: "plan", name: "Plan" },
+  ],
+})
+
+test.each<[string, AgentMode | undefined, Partial<ChatSession> | null, AgentMode]>([
+  ["the status's mode while the chat is not loaded", "plan", null, "plan"],
+  ["build where nothing says", undefined, null, "build"],
+  ["the loaded chat's selected mode over the status's", "build", { configOptions: [modeOption("plan")] }, "plan"],
+  ["the mode in force while a switch waits", "plan", { configOptions: [modeOption("plan")], inForce: "build" }, "build"],
+  ["the status's mode where the loaded chat lists no mode", "plan", {}, "plan"],
+])("a session's mode reads %s", (_, told, loaded, expected) => {
+  const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), ...loaded } } : {}
+
+  expect(sessionMode({ statuses: { [ROW.id]: { ...status("working"), mode: told } }, sessions }, ROW.id)).toBe(expected)
+})
+
+test.each<[AgentMode, string]>([
+  ["build", ATTENTION_LABELS.working],
+  ["plan", PLANNING],
+])("a session working in %s mode is said to be %s", (mode, expected) => {
+  expect(workingLabel(mode)).toBe(expected)
+  expect(attentionLabel("working", mode)).toBe(expected)
+  expect(attentionLabel("approval", mode)).toBe(ATTENTION_LABELS.approval)
 })
 
 const TOLD_TODOS: TodoSummary = {

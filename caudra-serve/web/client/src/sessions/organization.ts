@@ -1,8 +1,9 @@
 import { isSecretAsk } from "@/chat/question"
 import { doneCount, focusOf, todosOf, type TodoStatus } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
+import { selectedMode } from "@/controls/model"
 import type { ListedSession } from "@/sessions/api"
-import type { SessionStatus } from "@/events/stream"
+import type { AgentMode, SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
 /** The most steps a plan's lineage lists. */
@@ -39,6 +40,28 @@ export function attention(
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
   return unseen ? "unseen" : null
+}
+
+const PLAN_MODE: AgentMode = "plan"
+export const PLANNING = "Planning"
+
+/** The mode the agent of the session `id` works in: its loaded chat's mode
+ * in force, else the one its status tells. Build where neither says. */
+export function sessionMode(state: Pick<AppState, "statuses" | "sessions">, id: string): AgentMode {
+  const session = Object.hasOwn(state.sessions, id) ? state.sessions[id]! : null
+  const loaded = session && (session.inForce ?? selectedMode(session.configOptions))
+  if (loaded) return loaded === PLAN_MODE ? PLAN_MODE : "build"
+  return (Object.hasOwn(state.statuses, id) && state.statuses[id]!.mode) || "build"
+}
+
+/** What a session whose agent works in `mode` is said to do while it works. */
+export function workingLabel(mode: AgentMode): string {
+  return mode === PLAN_MODE ? PLANNING : ATTENTION_LABELS.working
+}
+
+/** The word for `pill` of a session whose agent works in `mode`. */
+export function attentionLabel(pill: Attention, mode: AgentMode): string {
+  return pill === "working" ? workingLabel(mode) : ATTENTION_LABELS[pill]
 }
 
 /** What the session `id` wants, from all the page knows of it. */

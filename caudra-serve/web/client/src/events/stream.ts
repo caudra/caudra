@@ -90,6 +90,8 @@ export interface RunningShell {
   started_at_ms?: number
 }
 
+export type AgentMode = "build" | "plan"
+
 /** One session as the server tells it. `holder` is null once the session
  * is open nowhere; `state` is null where its holder does not say. */
 export interface SessionStatus {
@@ -107,6 +109,9 @@ export interface SessionStatus {
   /** The main agent's todo list, absent where it never wrote one or the
    * holder does not say, as a terminal or an older node. */
   todos?: TodoSummary
+  /** Whether the main agent builds or plans, absent where the holder does
+   * not say, as a terminal or an older node. */
+  mode?: AgentMode
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean

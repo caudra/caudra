@@ -14,6 +14,16 @@ pub enum PaneState {
     Error,
 }
 
+/// The mode the agent in a pane works in: building, or planning, where it
+/// writes only its plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneMode {
+    #[default]
+    Build,
+    Plan,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {

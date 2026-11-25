@@ -424,6 +424,7 @@ pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
             ActivityChange::Doing(activity) => {
                 let doing = StatusActivity {
                     todos: activity.todos,
+                    mode: activity.mode,
                     ..StatusActivity::new(activity.state, activity.subagents, activity.shells)
                 };
                 (activity.session, Some(doing))
