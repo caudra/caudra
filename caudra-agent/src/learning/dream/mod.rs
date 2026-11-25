@@ -796,6 +796,20 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_note_comes_back_with_its_counts() {
+        let fixture = Fixture::new();
+        fixture.memory.count_recalls(&[STALE]).unwrap();
+        let (run, _) = fixture.dream(vec![
+            json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
+        ]);
+        assert!(!fixture.memory.accesses().unwrap().contains_key(STALE));
+
+        revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
+
+        assert_eq!(fixture.memory.accesses().unwrap()[STALE].recalled, 1);
+    }
+
+    #[test]
     fn a_later_edit_to_one_note_leaves_the_whole_run_alone() {
         let fixture = Fixture::new();
         let (run, _) = fixture.dream(vec![

@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use caudra_config::decisions::FeatureMode;
 use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistoryScope, HistorySort};
 use caudra_storage::learning::{DREAM, FinishedRun, LearningRun, RunCap};
+use caudra_storage::memory_journal::body_hash;
 use futures_lite::future;
 use serde_json::json;
 use smol::Timer;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{
     BOOTSTRAP_WINDOW, CONFLICT, DAILY_CAP, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
@@ -446,26 +447,40 @@ impl Shared {
             .iter()
             .map(|note| (note.address(), note))
             .collect();
+        let places = ground.reach.places.clone();
+        let known = smol::unblock(move || stable_versions(&places)).await;
         let mut stable = HashSet::new();
+        let mut judged_now: Vec<&Note> = Vec::new();
         let volatile = candidates
             .iter()
             .filter(|candidate| candidate.source == Source::Volatile)
-            .filter(|candidate| {
-                notes
-                    .get(&candidate.address)
-                    .is_some_and(|note| ground.reach.decides(&note.place))
-            })
-            .take(MAX_VOLATILITY);
-        for candidate in volatile {
-            let Some(note) = notes.get(&candidate.address) else {
+            .filter_map(|candidate| notes.get(&candidate.address))
+            .filter(|note| ground.reach.decides(&note.place));
+        for note in volatile {
+            let hash = body_hash(&note.entry.body);
+            if known.get(&note.address()) == Some(&hash) {
+                stable.insert(note.address());
                 continue;
-            };
+            }
+            if judged_now.len() == MAX_VOLATILITY {
+                continue;
+            }
             let judged = decisions.memory_volatility(note_text(note), &context).await;
             if judged.is_some_and(|volatility| volatility <= stable_below) {
-                stable.insert(candidate.address.clone());
+                stable.insert(note.address());
+                judged_now.push(note);
             }
         }
-        info!(project = %self.project.label, judged_stable = stable.len(), "dream volatility check");
+        info!(project = %self.project.label, judged_stable = stable.len(), newly = judged_now.len(), "dream volatility check");
+        let places = ground.reach.places.clone();
+        let fresh: Vec<(Place, String, [u8; 32])> = judged_now
+            .iter()
+            .map(|note| {
+                let hash = body_hash(&note.entry.body);
+                (note.place.clone(), note.entry.meta.name.clone(), hash)
+            })
+            .collect();
+        smol::unblock(move || mark_stable(&places, &fresh)).await;
         match *decisions.mode(&feature) {
             FeatureMode::Enforce => candidates
                 .into_iter()
@@ -667,5 +682,39 @@ fn finished(
         through_ms: None,
         edits: Vec::new(),
         transcript,
+    }
+}
+
+/// The version of each note last judged stable, by address. A store that
+/// cannot say adds nothing.
+fn stable_versions(places: &[(Place, Arc<MemoryStore>)]) -> HashMap<String, [u8; 32]> {
+    let mut known = HashMap::new();
+    for (place, store) in places {
+        match store.journal().stable(store.scope()) {
+            Ok(stable) => known.extend(
+                stable
+                    .into_iter()
+                    .map(|(name, hash)| (place.address(&name), hash)),
+            ),
+            Err(error) => warn!(scope = store.scope(), %error, "stable notes not read"),
+        }
+    }
+    known
+}
+
+/// Records each `(place, name, hash)` version as judged stable.
+fn mark_stable(places: &[(Place, Arc<MemoryStore>)], fresh: &[(Place, String, [u8; 32])]) {
+    for (place, store) in places {
+        let notes: Vec<(String, [u8; 32])> = fresh
+            .iter()
+            .filter(|(at, ..)| at == place)
+            .map(|(_, name, hash)| (name.clone(), *hash))
+            .collect();
+        if notes.is_empty() {
+            continue;
+        }
+        if let Err(error) = store.journal().mark_stable(store.scope(), &notes) {
+            warn!(scope = store.scope(), %error, "stable notes not recorded");
+        }
     }
 }

@@ -22,7 +22,8 @@ use serde_json::Value;
 use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
-    EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
+    EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
+    live_note, record,
 };
 
 const PENDING_OPERATION: &str = "memory group pending";
@@ -32,6 +33,7 @@ const CLAIM_OPERATION: &str = "memory note claim";
 const PROPOSE_OPERATION: &str = "memory group propose";
 const DREAM_DAY_OPERATION: &str = "memory dream day";
 const DREAMED_OPERATION: &str = "memory note dreamed";
+const STABLE_OPERATION: &str = "memory note stable";
 const CUES_FIELD: &str = "note cues";
 /// The latest body of note `?2` in scope `?1`, when it is live.
 const LATEST_BODY: &str = "SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
@@ -43,7 +45,8 @@ const LATEST_HASH: &str = "SELECT hash FROM memory_entries WHERE scope = ?1 AND 
 pub const PENDING_LEASE_MS: i64 = 60_000;
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
-/// words, the sessions that read each note, which dreaming run holds a
+/// words, the sessions that read each note, the version of each note judged
+/// stable, which dreaming run holds a
 /// note, the scopes each dream read, and the operation each learned edit
 /// belongs to.
 pub(crate) const DREAM_SCHEMA: &str = r#"
@@ -79,6 +82,12 @@ CREATE TABLE memory_dreamed (
     name       TEXT NOT NULL,
     hash       BLOB NOT NULL,
     dreamed_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_stable (
+    scope TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    hash  BLOB NOT NULL,
     PRIMARY KEY(scope, name)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE memory_reads (
@@ -409,10 +418,13 @@ impl MemoryJournal {
             .collect()
     }
 
-    /// Every note's cue words, by name.
+    /// Every live note's cue words, by name.
     pub fn cues(&self, scope: &str) -> Result<HashMap<String, Vec<String>>, MemoryJournalError> {
         self.connection()
-            .prepare("SELECT name, cues FROM memory_cues WHERE scope = ?1")?
+            .prepare(&format!(
+                "SELECT name, cues FROM memory_cues WHERE scope = ?1 AND {}",
+                live_note("memory_cues")
+            ))?
             .query_and_then([scope], |row| {
                 let cues: String = row.get(1)?;
                 let parsed =
@@ -522,6 +534,33 @@ impl MemoryJournal {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Records that the version of each note whose body hashes to the hash
+    /// beside it was judged to stay true on its own.
+    pub fn mark_stable(
+        &self,
+        scope: &str,
+        notes: &[(String, [u8; 32])],
+    ) -> Result<(), MemoryJournalError> {
+        let transaction = self.begin_write(STABLE_OPERATION)?;
+        for (name, hash) in notes {
+            transaction.execute(
+                "INSERT INTO memory_stable (scope, name, hash) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(scope, name) DO UPDATE SET hash = excluded.hash",
+                params![scope, name, hash],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The hash of the version of each note last judged stable, by name.
+    pub fn stable(&self, scope: &str) -> Result<HashMap<String, [u8; 32]>, MemoryJournalError> {
+        self.connection()
+            .prepare("SELECT name, hash FROM memory_stable WHERE scope = ?1")?
+            .query_and_then([scope], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
     }
 
     /// When a dream last reread each note, by name, with the hash of the
@@ -1162,6 +1201,20 @@ mod tests {
         assert!(journal.dreamed_since(SCOPE, NOW_MS).unwrap());
         assert!(journal.take_dream_day(SCOPE, LATER_MS, LATER_MS).unwrap());
         assert!(!journal.dreamed_since(SCOPE, LATER_MS + 1).unwrap());
+    }
+
+    #[test]
+    fn a_stable_verdict_stays_with_its_version_until_the_note_is_forgotten() {
+        let (_root, journal) = journal();
+        let hash = body_hash(KEPT_BODY);
+
+        journal
+            .mark_stable(SCOPE, &[(KEPT.to_owned(), hash)])
+            .unwrap();
+
+        assert_eq!(journal.stable(SCOPE).unwrap()[KEPT], hash);
+        journal.forget(SCOPE, KEPT, || Ok(())).unwrap();
+        assert!(journal.stable(SCOPE).unwrap().is_empty());
     }
 
     #[test]

@@ -154,17 +154,29 @@ const RELEASE_OPERATION: &str = "memory node release";
 const TRANSFER_OPERATION: &str = "memory journal transfer";
 const ACCESS_OPERATION: &str = "memory access count";
 const CONFIRM_OPERATION: &str = "memory note confirm";
-/// What a note keeps beside its entries, and loses when it goes.
+/// What a note keeps beside its entries: kept when it goes, so undoing its
+/// removal brings them back, and dropped when a note of its name starts
+/// anew.
 const CARRIED_TABLES: [&str; 3] = ["memory_access", "memory_cues", "memory_reads"];
 /// Every row a note has outside its entries, which Forget and purge drop.
-const NOTE_SIDE_TABLES: [&str; 6] = [
+const NOTE_SIDE_TABLES: [&str; 7] = [
     "memory_access",
     "memory_cues",
     "memory_reads",
+    "memory_stable",
     "memory_pending",
     "memory_claims",
     "memory_dreamed",
 ];
+
+/// Holds for a row of `table`, keyed by scope `?1` and name, whose note is
+/// live: a side row a deleted note keeps for its undoing stays out of sight.
+pub(crate) fn live_note(table: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM memory_entries WHERE memory_entries.scope = ?1 \
+         AND memory_entries.name = {table}.name AND {LIVE})"
+    )
+}
 
 /// The journal as a fresh database creates it.
 pub(crate) const TABLES: &str = concat!(entries_table!(), nodes_table!(), access_table!());
@@ -584,6 +596,13 @@ impl MemoryJournal {
             });
         }
         effect()?;
+        let origin = origin.storage_name();
+        let delete = JournalChange::Delete {
+            name: name.clone(),
+            created_ms: *created_ms,
+        };
+        let written = record(&transaction, to, &note, &origin)?;
+        let deleted = record(&transaction, from, &delete, &origin)?;
         for table in CARRIED_TABLES {
             transaction.execute(
                 &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
@@ -594,13 +613,6 @@ impl MemoryJournal {
                 params![from, to, name],
             )?;
         }
-        let origin = origin.storage_name();
-        let delete = JournalChange::Delete {
-            name: name.clone(),
-            created_ms: *created_ms,
-        };
-        let written = record(&transaction, to, &note, &origin)?;
-        let deleted = record(&transaction, from, &delete, &origin)?;
         transaction.commit()?;
         Ok(written
             .zip(deleted)
@@ -870,11 +882,14 @@ impl MemoryJournal {
         Ok(confirmed > 0)
     }
 
-    /// The access counts of every note that has any, by name.
+    /// The access counts of every live note that has any, by name.
     pub fn accesses(&self, scope: &str) -> Result<HashMap<String, Access>, MemoryJournalError> {
         self.query_rows(
-            "SELECT name, recalled, read, last_read_ms, last_verified_ms FROM memory_access \
-             WHERE scope = ?1",
+            &format!(
+                "SELECT name, recalled, read, last_read_ms, last_verified_ms FROM memory_access \
+                 WHERE scope = ?1 AND {}",
+                live_note("memory_access")
+            ),
             [scope],
             |row| {
                 Ok((
@@ -977,18 +992,18 @@ pub(crate) fn record(
             if live == Some(hash) {
                 return Ok(None);
             }
+            if live.is_none() && !origin.starts_with(REVERT_ORIGIN_PREFIX) {
+                for table in CARRIED_TABLES {
+                    transaction.execute(
+                        &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+                        params![scope, change.name()],
+                    )?;
+                }
+            }
             (EntryKind::Note, body.as_str(), Some(hash), Some(provenance))
         }
         JournalChange::Delete { .. } if live.is_none() => return Ok(None),
-        JournalChange::Delete { name, .. } => {
-            for table in CARRIED_TABLES {
-                transaction.execute(
-                    &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
-                    params![scope, name],
-                )?;
-            }
-            (EntryKind::Delete, "", None, None)
-        }
+        JournalChange::Delete { .. } => (EntryKind::Delete, "", None, None),
     };
     let evidence = provenance
         .filter(|provenance| !provenance.evidence.is_empty())
@@ -1476,8 +1491,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_transfer_moves_the_access_counts_and_a_delete_drops_them() {
+    #[test_case(EntryOrigin::Revert(7), Some(1) ; "an_undo_brings_them_back")]
+    #[test_case(origin(), None ; "a_new_note_starts_anew")]
+    fn a_transfer_moves_the_access_counts_and_a_delete_keeps_them_for_an_undo(
+        back: EntryOrigin,
+        recalled: Option<u64>,
+    ) {
         let (_root, _state, journal) = fixture();
         append(&journal, SCOPE, note(NAME, BODY));
         journal.count_recalls(SCOPE, &[NAME]).unwrap();
@@ -1490,6 +1509,17 @@ mod tests {
         assert_eq!(journal.accesses(OTHER_SCOPE).unwrap()[NAME].recalled, 1);
         append(&journal, OTHER_SCOPE, delete(NAME));
         assert!(journal.accesses(OTHER_SCOPE).unwrap().is_empty());
+        journal
+            .append(OTHER_SCOPE, note(NAME, BODY), &back, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            journal
+                .accesses(OTHER_SCOPE)
+                .unwrap()
+                .get(NAME)
+                .map(|access| access.recalled),
+            recalled
+        );
     }
 
     #[test_case(true ; "forget")]
@@ -1515,6 +1545,7 @@ mod tests {
     #[test_case(EntryOrigin::Import; "import")]
     #[test_case(EntryOrigin::Learner(42); "learner")]
     #[test_case(EntryOrigin::Dream(43); "dream")]
+    #[test_case(EntryOrigin::Revert(44); "revert")]
     fn origin_survives_storage(origin: EntryOrigin) {
         let (_root, _state, journal) = fixture();
         journal
