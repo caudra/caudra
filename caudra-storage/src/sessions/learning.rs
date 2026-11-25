@@ -20,7 +20,7 @@ const FINISH_OPERATION: &str = "learning run finish";
 const RENEW_OPERATION: &str = "learning lease renew";
 const PAUSE_OPERATION: &str = "learning pause";
 const REVERT_OPERATION: &str = "learning edit revert";
-const RUNNING: &str = "running";
+pub(crate) const RUNNING: &str = "running";
 const INTERRUPTED: &str = "interrupted";
 /// A run the pre-screen ended with no learner, which a daily cap never counts.
 pub const SKIPPED: &str = "skipped";
@@ -102,6 +102,16 @@ pub struct LearningProject {
     pub paused: bool,
     pub lease_owner: Option<String>,
     pub lease_until_ms: Option<i64>,
+}
+
+/// How many runs a project may have started since `since_ms` for another to
+/// begin: `runs` of every kind, `of_kind` of the kind beginning. Skipped runs
+/// never count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCap {
+    pub since_ms: i64,
+    pub runs: usize,
+    pub of_kind: usize,
 }
 
 /// The run a [`LearningStore::begin`] opened, and the history it starts from.
@@ -236,8 +246,15 @@ impl LearningStore {
         lease_ms: i64,
         first_from_ms: i64,
         kind: &str,
+        cap: Option<&RunCap>,
     ) -> Result<Option<BegunRun>, SessionError> {
         let transaction = self.begin_write(BEGIN_OPERATION)?;
+        if let Some(cap) = cap
+            && (count_runs(&transaction, project, None, cap.since_ms)? >= cap.runs
+                || count_runs(&transaction, project, Some(kind), cap.since_ms)? >= cap.of_kind)
+        {
+            return Ok(None);
+        }
         let state = match project_row(&transaction, project)? {
             Some(state) => state,
             None => {
@@ -387,13 +404,7 @@ impl LearningStore {
     /// Runs of the project that started at or after `since_ms`, leaving out
     /// skipped ones.
     pub fn runs_since(&self, project: &str, since_ms: i64) -> Result<usize, SessionError> {
-        let count: i64 = self.connection().query_row(
-            "SELECT count(*) FROM learning_runs \
-             WHERE project = ?1 AND started_ms >= ?2 AND outcome != ?3",
-            params![project, since_ms, SKIPPED],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or_default())
+        count_runs(&self.connection(), project, None, since_ms)
     }
 
     /// The project's newest run of `kind`.
@@ -419,13 +430,7 @@ impl LearningStore {
         kind: &str,
         since_ms: i64,
     ) -> Result<usize, SessionError> {
-        let count: i64 = self.connection().query_row(
-            "SELECT count(*) FROM learning_runs \
-             WHERE project = ?1 AND kind = ?2 AND started_ms >= ?3 AND outcome != ?4",
-            params![project, kind, since_ms, SKIPPED],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or_default())
+        count_runs(&self.connection(), project, Some(kind), since_ms)
     }
 
     /// The `contradicted` JSON of every learning run that started at or
@@ -527,6 +532,23 @@ impl LearningStore {
     }
 }
 
+/// Runs of `project`, of `kind` when given, that started at or after
+/// `since_ms`, leaving out skipped ones.
+fn count_runs(
+    connection: &Connection,
+    project: &str,
+    kind: Option<&str>,
+    since_ms: i64,
+) -> Result<usize, SessionError> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM learning_runs \
+         WHERE project = ?1 AND (?2 IS NULL OR kind = ?2) AND started_ms >= ?3 AND outcome != ?4",
+        params![project, kind, since_ms, SKIPPED],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or_default())
+}
+
 fn project_row(
     connection: &Connection,
     project: &str,
@@ -599,6 +621,7 @@ mod tests {
     const OTHER_OWNER: &str = "owner-b";
     const NOW_MS: i64 = 1_767_225_600_000;
     const LEASE_MS: i64 = 60_000;
+    const RUNS_PER_DAY: usize = 8;
     const FIRST_FROM_MS: i64 = NOW_MS - 7 * 24 * 3_600_000;
     const THROUGH_MS: i64 = NOW_MS - 60_000;
     const DONE: &str = "done";
@@ -640,7 +663,7 @@ mod tests {
     fn a_new_project_starts_from_the_first_window() {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
             .unwrap()
             .unwrap();
         assert_eq!(begun.from_ms, FIRST_FROM_MS);
@@ -652,11 +675,19 @@ mod tests {
     fn another_owner_waits_for_the_lease(at_ms: i64, admitted: bool) {
         let (_temp, store) = store();
         store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
             .unwrap()
             .unwrap();
         let second = store
-            .begin(PROJECT, OTHER_OWNER, at_ms, LEASE_MS, FIRST_FROM_MS, LEARN)
+            .begin(
+                PROJECT,
+                OTHER_OWNER,
+                at_ms,
+                LEASE_MS,
+                FIRST_FROM_MS,
+                LEARN,
+                None,
+            )
             .unwrap();
         assert_eq!(second.is_some(), admitted, "{BLOCKED}");
         if admitted {
@@ -664,12 +695,52 @@ mod tests {
         }
     }
 
+    #[test_case(DREAM, RUNS_PER_DAY => false ; "a_second_dream_the_same_day")]
+    #[test_case(LEARN, RUNS_PER_DAY => true ; "a_learner_run_under_the_daily_cap")]
+    #[test_case(LEARN, 1 => false ; "any_run_past_the_daily_cap")]
+    fn a_run_begins_only_under_the_daily_cap(kind: &str, runs: usize) -> bool {
+        let (_temp, store) = store();
+        let cap = RunCap {
+            since_ms: FIRST_FROM_MS,
+            runs,
+            of_kind: 1,
+        };
+        let begun = store
+            .begin(
+                PROJECT,
+                OWNER,
+                NOW_MS,
+                LEASE_MS,
+                FIRST_FROM_MS,
+                DREAM,
+                Some(&cap),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .finish(PROJECT, OWNER, begun.id, NOW_MS, &finished(None))
+            .unwrap();
+
+        store
+            .begin(
+                PROJECT,
+                OTHER_OWNER,
+                NOW_MS,
+                LEASE_MS,
+                FIRST_FROM_MS,
+                kind,
+                Some(&cap),
+            )
+            .unwrap()
+            .is_some()
+    }
+
     #[test_case(Some(THROUGH_MS), THROUGH_MS ; "a_learned_run_moves_the_cursor")]
     #[test_case(None, FIRST_FROM_MS ; "a_failed_run_leaves_it")]
     fn finishing_records_the_run(through: Option<i64>, expected: i64) {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
             .unwrap()
             .unwrap();
         store
@@ -702,6 +773,7 @@ mod tests {
                         LEASE_MS,
                         FIRST_FROM_MS,
                         LEARN,
+                        None,
                     )
                     .unwrap()
                     .unwrap();
@@ -724,14 +796,14 @@ mod tests {
         store.set_paused(PROJECT, true).unwrap();
         assert_eq!(
             store
-                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
                 .unwrap(),
             None
         );
         store.set_paused(PROJECT, false).unwrap();
         assert!(
             store
-                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
                 .unwrap()
                 .is_some()
         );
@@ -743,7 +815,7 @@ mod tests {
     fn the_daily_count(outcome: &str, counted: usize) {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
             .unwrap()
             .unwrap();
         let run = FinishedRun {

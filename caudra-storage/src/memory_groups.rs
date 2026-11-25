@@ -16,7 +16,7 @@ use std::io;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use crate::learning::{LearningEdit, Proposal};
+use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
     EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
 };
@@ -109,9 +109,12 @@ pub struct NoteChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ledger {
     Silent,
-    /// Operation `op` of run `run_id` made these edits.
+    /// Operation `op` of run `run_id` made these edits. The group applies
+    /// only while the run is still running under `owner`'s live lease and
+    /// claims every note it expects to find.
     Applied {
         run_id: i64,
+        owner: String,
         op: i64,
         edits: Vec<LearningEdit>,
     },
@@ -172,7 +175,7 @@ impl MemoryJournal {
         changes.iter().try_for_each(JournalChange::validate)?;
         let transaction = self.begin_write(PENDING_OPERATION)?;
         if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, &group.ledger)?
+            || !ledger_holds(&transaction, scope, group)?
         {
             return Ok(None);
         }
@@ -188,7 +191,7 @@ impl MemoryJournal {
         transaction.commit()?;
         let transaction = self.begin_write(GROUP_OPERATION)?;
         if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, &group.ledger)?
+            || !ledger_holds(&transaction, scope, group)?
         {
             clear_pending(&transaction, scope, group)?;
             transaction.commit()?;
@@ -371,18 +374,25 @@ impl MemoryJournal {
             .collect()
     }
 
-    /// Records `edits` as operation `op` of run `run_id`, proposed for the
-    /// user to accept or reject rather than applied.
-    pub fn propose(
-        &self,
-        run_id: i64,
-        op: i64,
-        edits: &[LearningEdit],
-    ) -> Result<(), MemoryJournalError> {
+    /// Records the edits of `group`, an operation of a dream run, proposed for
+    /// the user to accept or reject rather than applied. False, and nothing
+    /// recorded, when a note moved or the run no longer holds them.
+    pub fn propose(&self, scope: &str, group: &ChangeGroup) -> Result<bool, MemoryJournalError> {
+        let Ledger::Applied {
+            run_id, op, edits, ..
+        } = &group.ledger
+        else {
+            return Ok(false);
+        };
         let transaction = self.begin_write(PROPOSE_OPERATION)?;
-        insert_edits(&transaction, run_id, op, edits, Some(Proposal::Open))?;
+        if !holds(&transaction, scope, &group.changes)?
+            || !ledger_holds(&transaction, scope, group)?
+        {
+            return Ok(false);
+        }
+        insert_edits(&transaction, *run_id, *op, edits, Some(Proposal::Open))?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Lets go of every note run `run_id` holds.
@@ -487,14 +497,60 @@ fn clear_pending(
     Ok(())
 }
 
+/// Whether run `run_id` is still running under `owner`'s live lease and
+/// claims every note of `group` that it expects to find.
+fn run_holds(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    group: &ChangeGroup,
+    run_id: i64,
+    owner: &str,
+) -> Result<bool, MemoryJournalError> {
+    let leased = transaction
+        .query_row(
+            "SELECT 1 FROM learning_runs JOIN learning_projects USING (project) \
+             WHERE id = ?1 AND outcome = ?2 AND lease_owner = ?3 AND lease_until_ms > ?4",
+            params![run_id, RUNNING, owner, group.now_ms],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !leased {
+        return Ok(false);
+    }
+    for change in &group.changes {
+        if change.expected.body == Holds::Absent {
+            continue;
+        }
+        let claimed = transaction
+            .query_row(
+                "SELECT 1 FROM memory_claims \
+                 WHERE scope = ?1 AND name = ?2 AND run_id = ?3 AND until_ms > ?4",
+                params![scope, change.name, run_id, group.now_ms],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !claimed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether every ledger row the group settles is still as it found it: a
-/// revert's edits not reverted yet, an acceptance's still open.
+/// dream's run still holds what it changes, a revert's edits are not
+/// reverted yet, an acceptance's are still open.
 fn ledger_holds(
     transaction: &Transaction<'_>,
-    ledger: &Ledger,
+    scope: &str,
+    group: &ChangeGroup,
 ) -> Result<bool, MemoryJournalError> {
-    let (edits, condition) = match ledger {
-        Ledger::Silent | Ledger::Applied { .. } => return Ok(true),
+    let (edits, condition) = match &group.ledger {
+        Ledger::Silent => return Ok(true),
+        Ledger::Applied { run_id, owner, .. } => {
+            return run_holds(transaction, scope, group, *run_id, owner);
+        }
         Ledger::Reverted { edits, .. } => (edits, "reverted_ms IS NULL".to_owned()),
         Ledger::Accepted { edits } => (
             edits,
@@ -549,9 +605,9 @@ fn insert_edits(
 fn write_ledger(transaction: &Transaction<'_>, ledger: &Ledger) -> Result<(), MemoryJournalError> {
     match ledger {
         Ledger::Silent => {}
-        Ledger::Applied { run_id, op, edits } => {
-            insert_edits(transaction, *run_id, *op, edits, None)?
-        }
+        Ledger::Applied {
+            run_id, op, edits, ..
+        } => insert_edits(transaction, *run_id, *op, edits, None)?,
         Ledger::Accepted { edits } => {
             for (run_id, seq) in edits {
                 transaction.execute(
@@ -762,12 +818,21 @@ mod tests {
         let (root, journal) = journal();
         let learning = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
         let run = learning
-            .begin(SCOPE, SCOPE, NOW_MS, NOW_MS, 0, DREAM)
+            .begin(SCOPE, SCOPE, NOW_MS, NOW_MS, 0, DREAM, None)
             .unwrap()
             .unwrap();
         let mut group = merge();
+        let names: Vec<String> = group
+            .changes
+            .iter()
+            .map(|change| change.name.clone())
+            .collect();
+        journal
+            .claim_notes(SCOPE, &names, run.id, NOW_MS, LATER_MS)
+            .unwrap();
         group.ledger = Ledger::Applied {
             run_id: run.id,
+            owner: SCOPE.to_owned(),
             op: 0,
             edits: vec![LearningEdit {
                 target: "memory".to_owned(),

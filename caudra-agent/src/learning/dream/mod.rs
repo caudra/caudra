@@ -212,36 +212,35 @@ pub fn mark_dreamed(
     }
 }
 
-/// Applies each planned operation as run `run`'s, written by `model`, in the
-/// store its place names. An operation whose notes moved since the dream read
-/// them is left out and counted as conflicted; one that fails is left out,
-/// counted as failed, and the rest still apply.
+/// The dream run that applies a plan: its id, the owner of the lease it runs
+/// under, and the model that wrote the plan.
+pub struct Dreamer<'a> {
+    pub run_id: i64,
+    pub owner: &'a str,
+    pub model: &'a str,
+}
+
+/// Applies each planned operation as `dreamer`'s in the store its place
+/// names. An operation whose notes moved since the dream read them, or that
+/// the run no longer holds, is left out and counted as conflicted; one that
+/// fails is left out, counted as failed, and the rest still apply.
 pub fn apply(
     plan: &DreamPlan,
     stores: &HashMap<Place, Arc<MemoryStore>>,
-    run: i64,
-    model: &str,
+    dreamer: &Dreamer<'_>,
 ) -> RunCounts {
     let mut counts = RunCounts {
         proposed: plan.proposed,
         ..RunCounts::default()
     };
+    let run = dreamer.run_id;
     for (index, op) in plan.ops.iter().enumerate() {
         let Some(store) = stores.get(&op.place) else {
             counts.conflicted += 1;
             continue;
         };
-        if op.proposal {
-            match store.journal().propose(run, op_index(index), &op.edits) {
-                Ok(()) => counts.awaiting += 1,
-                Err(error) => {
-                    warn!(run, op = index, %error, "dream proposal not recorded");
-                    counts.failed += 1;
-                }
-            }
-            continue;
-        }
-        match apply_op(store, op, index, run, model) {
+        match apply_op(store, op, index, dreamer) {
+            Ok(true) if op.proposal => counts.awaiting += 1,
             Ok(true) => counts.applied += 1,
             Ok(false) => counts.conflicted += 1,
             Err(error) => {
@@ -257,28 +256,29 @@ fn apply_op(
     store: &MemoryStore,
     op: &PlannedOp,
     index: usize,
-    run: i64,
-    model: &str,
+    dreamer: &Dreamer<'_>,
 ) -> Result<bool, MemoryError> {
-    Ok(match op.kind {
-        OpKind::Confirm => confirm(store, &op.changes)?,
-        _ => {
-            let group = ChangeGroup {
-                changes: op.changes.clone(),
-                origin: EntryOrigin::Dream(run),
-                provenance: Provenance {
-                    model: (!model.is_empty()).then(|| model.to_owned()),
-                    evidence: op.evidence.clone(),
-                },
-                ledger: Ledger::Applied {
-                    run_id: run,
-                    op: op_index(index),
-                    edits: op.edits.clone(),
-                },
-                now_ms: now_ms(),
-            };
-            store.apply_group(&group)?.is_some()
-        }
+    if op.kind == OpKind::Confirm {
+        return confirm(store, &op.changes);
+    }
+    let group = ChangeGroup {
+        changes: op.changes.clone(),
+        origin: EntryOrigin::Dream(dreamer.run_id),
+        provenance: Provenance {
+            model: (!dreamer.model.is_empty()).then(|| dreamer.model.to_owned()),
+            evidence: op.evidence.clone(),
+        },
+        ledger: Ledger::Applied {
+            run_id: dreamer.run_id,
+            owner: dreamer.owner.to_owned(),
+            op: op_index(index),
+            edits: op.edits.clone(),
+        },
+        now_ms: now_ms(),
+    };
+    Ok(match op.proposal {
+        true => store.journal().propose(store.scope(), &group)?,
+        false => store.apply_group(&group)?.is_some(),
     })
 }
 
@@ -499,6 +499,7 @@ mod tests {
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
+    const OTHER_OWNER: &str = "another-process";
     const LEASE_MS: i64 = 60_000;
     const KEPT: &str = "build.md";
     const DUPLICATE: &str = "building.md";
@@ -613,12 +614,29 @@ mod tests {
 
         /// Begins a dream run and applies `ops` as its report.
         fn dream(&self, ops: Vec<serde_json::Value>) -> (i64, RunCounts) {
+            let run = self.begin();
+            (run, self.apply(ops, run))
+        }
+
+        /// Begins a dream run that claims every note.
+        fn begin(&self) -> i64 {
+            let now = now_ms();
             let run = self
                 .learning
-                .begin(PROJECT, OWNER, 1, LEASE_MS, 0, DREAM)
+                .begin(PROJECT, OWNER, now, LEASE_MS, 0, DREAM, None)
                 .unwrap()
                 .unwrap()
                 .id;
+            let names = [KEPT, DUPLICATE, STALE].map(str::to_owned);
+            self.memory
+                .journal()
+                .claim_notes(self.memory.scope(), &names, run, now, now + LEASE_MS)
+                .unwrap();
+            run
+        }
+
+        /// Applies `ops` as run `run`'s report.
+        fn apply(&self, ops: Vec<serde_json::Value>, run: i64) -> RunCounts {
             let report = DreamReport {
                 ops,
                 ..DreamReport::default()
@@ -627,7 +645,12 @@ mod tests {
             let plan = validate(&report, &self.shown(), &exists, &self.evidence);
             assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
             let stores = HashMap::from([(Place::Project, self.memory.clone())]);
-            (run, apply(&plan, &stores, run, MODEL))
+            let dreamer = Dreamer {
+                run_id: run,
+                owner: OWNER,
+                model: MODEL,
+            };
+            apply(&plan, &stores, &dreamer)
         }
 
         fn store_for(&self) -> impl Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError> + '_ {
@@ -943,6 +966,40 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(KEPT)).unwrap(), KEPT_BODY);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Lost {
+        Lease,
+        Claims,
+    }
+
+    #[test_case(Lost::Lease ; "the_lease_passed_to_another_process")]
+    #[test_case(Lost::Claims ; "its_claims_were_let_go")]
+    fn a_run_that_lost_its_hold_changes_nothing(lost: Lost) {
+        let fixture = Fixture::new();
+        let run = fixture.begin();
+        match lost {
+            Lost::Lease => {
+                let after_lease = now_ms() + LEASE_MS + 1;
+                fixture
+                    .learning
+                    .begin(PROJECT, OTHER_OWNER, after_lease, LEASE_MS, 0, DREAM, None)
+                    .unwrap()
+                    .unwrap();
+            }
+            Lost::Claims => fixture.memory.journal().release_claims(run).unwrap(),
+        }
+
+        let counts = fixture.apply(
+            vec![json!({"op": "revise", "name": KEPT,
+                "content": REVISED_BODY, "evidence": fixture.cited})],
+            run,
+        );
+
+        assert_eq!((counts.applied, counts.conflicted), (0, 1));
+        assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
+        assert!(fixture.learning.edits(run).unwrap().is_empty());
     }
 
     #[test]

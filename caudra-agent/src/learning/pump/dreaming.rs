@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
 use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistoryScope, HistorySort};
-use caudra_storage::learning::{DREAM, FinishedRun, LearningRun};
+use caudra_storage::learning::{DREAM, FinishedRun, LearningRun, RunCap};
 use futures_lite::future;
 use serde_json::json;
 use smol::Timer;
@@ -28,7 +28,9 @@ use crate::learning::apply::{Contradiction, Dropped, RunCounts};
 use crate::learning::dream::anchors::Anchors;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
-use crate::learning::dream::{self, COLLECTION_DREAM_EVERY_MS, Cluster, Place, Reach, ShownNote};
+use crate::learning::dream::{
+    self, COLLECTION_DREAM_EVERY_MS, Cluster, Dreamer, Place, Reach, ShownNote,
+};
 use crate::learning::runner::{self, RUN_TIMEOUT};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::search::{name_words, significant_words};
@@ -184,13 +186,26 @@ impl Shared {
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
             let first_from = now - millis(BOOTSTRAP_WINDOW);
+            let cap = RunCap {
+                since_ms: now - millis(DAY),
+                runs: MAX_RUNS_PER_DAY,
+                of_kind: MAX_DREAMS_PER_DAY,
+            };
             smol::unblock(move || {
-                store.begin(&project, &owner, now, millis(LEASE), first_from, DREAM)
+                store.begin(
+                    &project,
+                    &owner,
+                    now,
+                    millis(LEASE),
+                    first_from,
+                    DREAM,
+                    Some(&cap),
+                )
             })
             .await?
         };
         let Some(begun) = begun else {
-            debug!(%project, "another process is learning this project");
+            debug!(%project, "another process is learning this project, or one took the day's last run");
             return Ok(());
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
@@ -308,9 +323,14 @@ impl Shared {
             reason: unresolved.reason.clone(),
         }));
         let counts = {
-            let model = model.clone();
+            let (model, owner) = (model.clone(), self.owner.clone());
             smol::unblock(move || {
-                let counts = dream::apply(&plan, &stores, run_id, &model);
+                let dreamer = Dreamer {
+                    run_id,
+                    owner: &owner,
+                    model: &model,
+                };
+                let counts = dream::apply(&plan, &stores, &dreamer);
                 dream::mark_dreamed(&shown, &stores, run_id, now_ms());
                 counts
             })

@@ -527,7 +527,7 @@ mod tests {
     ) -> i64 {
         let store = LearningStore::open(state).expect("learning store");
         let begun = store
-            .begin(project, OWNER, 1, LEASE_MS, 0, LEARN)
+            .begin(project, OWNER, 1, LEASE_MS, 0, LEARN, None)
             .expect("begin")
             .expect("lease");
         let finished = FinishedRun {
@@ -650,6 +650,44 @@ mod tests {
             .map(|entry| entry.body)
     }
 
+    /// Operation `op` of dream run `run`, rewriting `name` from the original.
+    fn dream_op(name: &str, op: i64, run: i64) -> ChangeGroup {
+        ChangeGroup {
+            changes: vec![NoteChange {
+                name: name.to_owned(),
+                expected: Expected {
+                    body: Holds::Body(body_hash(ORIGINAL)),
+                    cues: None,
+                },
+                body: BodyChange::Write(LEARNED_NOTE.to_owned()),
+                cues: None,
+            }],
+            origin: EntryOrigin::Dream(run),
+            provenance: Provenance::default(),
+            ledger: Ledger::Applied {
+                run_id: run,
+                owner: OWNER.to_owned(),
+                op,
+                edits: vec![LearningEdit {
+                    target: LearningTarget::Memory.as_str().to_owned(),
+                    path: name.to_owned(),
+                    before: Some(ORIGINAL.to_owned()),
+                    after: Some(LEARNED_NOTE.to_owned()),
+                    evidence: NO_EVIDENCE.to_owned(),
+                }],
+            },
+            now_ms: 2,
+        }
+    }
+
+    fn claim(memory: &MemoryStore, names: &[&str], run: i64) {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        memory
+            .journal()
+            .claim_notes(memory.scope(), &names, run, 1, LEASE_MS)
+            .expect("claim");
+    }
+
     #[test]
     fn a_proposed_dream_operation_applies_once_accepted() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -661,21 +699,17 @@ mod tests {
         let project = HistoryProject::local(root.path()).label;
         let learning = LearningStore::open(&state).expect("learning store");
         let run = learning
-            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM)
+            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM, None)
             .expect("begin")
             .expect("lease")
             .id;
-        let proposed = LearningEdit {
-            target: LearningTarget::Memory.as_str().to_owned(),
-            path: NOTE.to_owned(),
-            before: Some(ORIGINAL.to_owned()),
-            after: Some(LEARNED_NOTE.to_owned()),
-            evidence: NO_EVIDENCE.to_owned(),
-        };
-        memory
-            .journal()
-            .propose(run, 0, &[proposed])
-            .expect("proposal");
+        claim(&memory, &[NOTE], run);
+        assert!(
+            memory
+                .journal()
+                .propose(memory.scope(), &dream_op(NOTE, 0, run))
+                .expect("proposal")
+        );
         let mut app = test_app();
         app.storage = state;
         app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
@@ -709,36 +743,13 @@ mod tests {
         let project = HistoryProject::local(root.path()).label;
         let learning = LearningStore::open(&state).expect("learning store");
         let run = learning
-            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM)
+            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM, None)
             .expect("begin")
             .expect("lease")
             .id;
+        claim(&memory, &notes, run);
         for (op, name) in (0..).zip(notes) {
-            let group = ChangeGroup {
-                changes: vec![NoteChange {
-                    name: name.to_owned(),
-                    expected: Expected {
-                        body: Holds::Body(body_hash(ORIGINAL)),
-                        cues: None,
-                    },
-                    body: BodyChange::Write(LEARNED_NOTE.to_owned()),
-                    cues: None,
-                }],
-                origin: EntryOrigin::Dream(run),
-                provenance: Provenance::default(),
-                ledger: Ledger::Applied {
-                    run_id: run,
-                    op,
-                    edits: vec![LearningEdit {
-                        target: LearningTarget::Memory.as_str().to_owned(),
-                        path: name.to_owned(),
-                        before: Some(ORIGINAL.to_owned()),
-                        after: Some(LEARNED_NOTE.to_owned()),
-                        evidence: NO_EVIDENCE.to_owned(),
-                    }],
-                },
-                now_ms: 2,
-            };
+            let group = dream_op(name, op, run);
             memory.apply_group(&group).expect("apply").expect("applied");
         }
         let mut app = test_app();

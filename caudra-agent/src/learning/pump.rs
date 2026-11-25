@@ -18,7 +18,9 @@ use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
 pub use caudra_storage::learning::SKIPPED;
-use caudra_storage::learning::{FinishedRun, LEARN, LearningProject, LearningRun, LearningStore};
+use caudra_storage::learning::{
+    FinishedRun, LEARN, LearningProject, LearningRun, LearningStore, RunCap,
+};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -368,13 +370,26 @@ impl Shared {
         let store = self.store().await?;
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
+            let cap = RunCap {
+                since_ms: now - millis(DAY),
+                runs: MAX_RUNS_PER_DAY,
+                of_kind: MAX_RUNS_PER_DAY,
+            };
             smol::unblock(move || {
-                store.begin(&project, &owner, now, millis(LEASE), first_from, LEARN)
+                store.begin(
+                    &project,
+                    &owner,
+                    now,
+                    millis(LEASE),
+                    first_from,
+                    LEARN,
+                    Some(&cap),
+                )
             })
             .await?
         };
         let Some(begun) = begun else {
-            debug!(%project, "another process is learning this project");
+            debug!(%project, "another process is learning this project, or one took the day's last run");
             return Ok(false);
         };
         let window_end = match items.len() >= TIMELINE_LIMIT {
