@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -7,6 +7,7 @@ import { COPY, PASTE, SELECT_ALL } from "#web/terminal/clipboard"
 import { renderService } from "#web/terminal/measure"
 import { OPEN_FILE, OPEN_LINK, SelectionBar, SelectionOverlay, type SelectionAction } from "#web/terminal/selection-overlay"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
+import { LONG_PRESS_MS } from "#web/terminal/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -128,7 +129,7 @@ describe("the bar", () => {
 async function overlaid(line: string) {
   const element = document.body.appendChild(document.createElement("div"))
   const noop = () => undefined
-  const opened = openTerminalSession(element, { fontSize: DEFAULT_FONT_SIZE }, {
+  const opened = openTerminalSession(element, { fontSize: DEFAULT_FONT_SIZE, touchSelects: true }, {
     input: noop, rtt: () => null, resize: noop, fontSizeSettled: noop, controlHeld: noop,
     title: noop, bell: noop, notify: noop, progress: noop, clipboard: noop, cwd: noop,
     openUrl: noop, openFile: noop,
@@ -171,4 +172,29 @@ test.each<[string, string, string, "onOpenUrl" | "onOpenFile", unknown]>([
   tapBar(label)
   expect(handlers[handler].mock.calls).toEqual([[opened]])
   expect(session.xterm.hasSelection()).toBe(false)
+})
+
+test("a long press shows the bar again on the link a cleared selection held", async () => {
+  const { session } = await overlaid(LINK)
+  const element = session.xterm.element!.parentElement!
+  const longPress = () => {
+    const touches = [new Touch({ identifier: 0, target: element, clientX: CELL_WIDTH / 2, clientY: CELL_HEIGHT / 2 })]
+    act(() => {
+      element.dispatchEvent(new TouchEvent("touchstart", { touches, cancelable: true }))
+      jest.advanceTimersByTime(LONG_PRESS_MS)
+      element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+    })
+  }
+  jest.useFakeTimers()
+  try {
+    longPress()
+    expect(labels()).toEqual([COPY, PASTE, SELECT_ALL, OPEN_LINK])
+    tapBar(COPY)
+    expect(labels()).toEqual([])
+    longPress()
+  } finally {
+    jest.useRealTimers()
+  }
+  expect(session.xterm.getSelection()).toBe(LINK)
+  expect(labels()).toEqual([COPY, PASTE, SELECT_ALL, OPEN_LINK])
 })

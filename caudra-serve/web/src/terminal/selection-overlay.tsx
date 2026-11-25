@@ -126,7 +126,7 @@ export function SelectionOverlay({ session, onCopy, onPaste, onOpenUrl, onOpenFi
       setMarks((shown) => (sameMarks(shown, next) ? shown : next))
     }
     const watches = [
-      session.xterm.onSelectionChange(() => {
+      session.onSelectionChange(() => {
         place()
         setTarget(selectedTarget(session.xterm.getSelection()))
       }),

@@ -1,10 +1,10 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 
 import { DEFAULT_FONT_SIZE } from "@/terminal/font-size"
 import type { PlacedMark } from "@/terminal/link"
 import { renderService } from "#web/terminal/measure"
 import { openTerminalSession, type TerminalSession, type TerminalSessionHost } from "#web/terminal/session"
-import type { Point } from "#web/terminal/touch"
+import { LONG_PRESS_MS, type Point } from "#web/terminal/touch"
 
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
@@ -538,4 +538,31 @@ test.each([
   await draw(session, "a" + CLEAR_LINE, [{ at, mark: { kind: "echoed", seq } }])
   session.xterm.input("b", true)
   expect(decorate).toHaveBeenCalledTimes(decorations)
+})
+
+/** A finger held on `at` until it selects the word there, then lifted. */
+function longPress(session: TerminalSession, at: Point) {
+  const element = session.xterm.element!.parentElement!
+  element.dispatchEvent(new TouchEvent("touchstart", { touches: [new Touch({ identifier: 0, target: element, clientX: at.x, clientY: at.y })], cancelable: true }))
+  jest.advanceTimersByTime(LONG_PRESS_MS)
+  element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+}
+
+test("a long press tells of its selection again after a clear, on the word it selected before", async () => {
+  const session = open({}, { touchSelects: true })
+  measure(session)
+  await draw(session, "word42")
+  const told = mock()
+  session.onSelectionChange(told)
+  jest.useFakeTimers()
+  try {
+    longPress(session, { x: 2 * CELL_WIDTH, y: CELL_HEIGHT / 2 })
+    session.xterm.clearSelection()
+    told.mockClear()
+    longPress(session, { x: 2 * CELL_WIDTH, y: CELL_HEIGHT / 2 })
+  } finally {
+    jest.useRealTimers()
+  }
+  expect(session.xterm.getSelection()).toBe("word42")
+  expect(told).toHaveBeenCalled()
 })

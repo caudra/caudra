@@ -436,6 +436,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
   // The cells a drag keeps selected wherever the finger goes: the word a long press chose, or the end a handle did not hold.
   let anchor: Span | null = null
+  const wordSelected = new Set<() => void>()
   const dragSelection = (at: Point) => {
     const screen = screenGeometry()
     if (anchor === null || screen === null) return
@@ -453,6 +454,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const word = wordAt(line, screen.cols, cell.col, xterm.options.wordSeparator ?? "")
       anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
       selectSpan(anchor)
+      for (const listener of wordSelected) listener()
       host.selectionStarted?.()
     },
     extend: dragSelection,
@@ -565,6 +567,18 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       anchor = span && (end === "end" ? { start: span.start, end: span.start + 1 } : { start: span.end - 1, end: span.end })
     },
     dragSelection,
+    /** Calls `listener` as the selection changes, and as a long press selects a word even where xterm tells of no
+     * change: it tells only of a span other than the last it told of, which clearing the selection never resets. */
+    onSelectionChange: (listener: () => void): IDisposable => {
+      const changed = xterm.onSelectionChange(listener)
+      wordSelected.add(listener)
+      return {
+        dispose: () => {
+          changed.dispose()
+          wordSelected.delete(listener)
+        },
+      }
+    },
     /** The first and last selected cells on the page, or null with nothing selected. */
     selectionCells: (): { first: CellBox; last: CellBox } | null => {
       const span = selectedSpan()
