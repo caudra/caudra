@@ -8,19 +8,23 @@
 //! the import of the notes already there.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
-use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Holds, NoteChange, ScopedGroup};
+use caudra_storage::memory_groups::{
+    BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, ScopedGroup,
+};
 use caudra_storage::memory_journal::{
-    Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
+    Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, Forgot, JournalChange,
     MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
 };
+use caudra_storage::memory_sync::{Erasure, SyncLedger};
 use caudra_storage::projects::project_subdir;
 use caudra_storage::{StateDir, StorageError, atomic_write};
 use jiff::Timestamp;
@@ -46,11 +50,28 @@ pub const NAME_NOT_MARKDOWN: &str = "a remote session's notes must end in .md";
 pub const NAME_NOT_CANONICAL: &str = "a note in a group must be named as the journal names it";
 pub const NOTE_THROUGH_LINK: &str = "a group never changes a note reached through a symbolic link";
 const NOTE_MOVED: &str = "a note changed on disk while its group was applying";
+/// A size and modification time no file has, which a reconcile never takes
+/// as unchanged.
+const UNSEEN: (u64, i64) = (u64::MAX, i64::MIN);
+#[cfg(debug_assertions)]
+const STOPPED_BEFORE_COMMIT: &str = "a test stopped the group after it wrote its files";
 
 /// Every open store, by persistent state root and scope.
 type Registry = HashMap<(PathBuf, String), Arc<MemoryStore>>;
 
 static STORES: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static STOP_BEFORE_COMMIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Makes the next group this thread applies stop after it wrote its files
+/// and before it records them, as a process that dies there does.
+#[cfg(debug_assertions)]
+pub fn stop_next_group_before_commit() {
+    STOP_BEFORE_COMMIT.set(true);
+}
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -77,6 +98,21 @@ pub enum Source {
     /// A remote session's notes, which the document store keeps on this
     /// machine.
     Documents(Arc<LocalDocumentStore>),
+    /// A global collection in the state directory, which other machines
+    /// change through the hub sync: reached through no symbolic link below
+    /// the state directory.
+    Anchored(AnchoredDir),
+}
+
+/// What a note's file holds, as the sync sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteFile {
+    Text(String),
+    /// No file, as the folder's listing confirms.
+    Absent,
+    /// A file the sync leaves alone: too large, not text, reached through a
+    /// link, unreadable, or being rewritten by a change cut short.
+    Skipped,
 }
 
 impl Source {
@@ -86,6 +122,7 @@ impl Source {
         match (self, other) {
             (Self::Local(own), Self::Local(other)) => own == other,
             (Self::Documents(_), Self::Documents(_)) => true,
+            (Self::Anchored(own), Self::Anchored(other)) => own == other,
             _ => false,
         }
     }
@@ -96,6 +133,16 @@ impl Source {
         match self {
             Self::Local(dir) => local_listing(dir),
             Self::Documents(store) => Ok(Some(store.memory_stats(store.project_key())?)),
+            Self::Anchored(dir) => Ok(dir.list()?),
+        }
+    }
+
+    /// The folder the notes live in, for a source on this machine's disk.
+    pub fn dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(dir) => Some(dir.clone()),
+            Self::Anchored(dir) => Some(dir.path()),
+            Self::Documents(_) => None,
         }
     }
 
@@ -103,6 +150,9 @@ impl Source {
         match self {
             Self::Local(dir) => Ok(fs::read_to_string(dir.join(name))?),
             Self::Documents(store) => Ok(store.read_memory(store.project_key(), name)?),
+            Self::Anchored(dir) => dir
+                .read(name, MAX_ENTRY_BODY_BYTES as u64)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into()),
         }
     }
 
@@ -131,6 +181,7 @@ impl Source {
                 .write_memory(store.project_key(), name, content)
                 .map(drop)
                 .map_err(document_io),
+            Self::Anchored(dir) => dir.replace(name, content.as_bytes()),
         }
     }
 
@@ -141,6 +192,7 @@ impl Source {
                 .delete_memory(store.project_key(), name)
                 .map(drop)
                 .map_err(document_io),
+            Self::Anchored(dir) => dir.unlink(name),
         }
     }
 
@@ -152,6 +204,7 @@ impl Source {
                 Err(LocalDocumentError::WrongOwner) => return Ok(None),
                 read => read.map_err(document_io),
             },
+            Self::Anchored(dir) => return dir.read(name, MAX_ENTRY_BODY_BYTES as u64),
         };
         match read {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -169,7 +222,7 @@ impl Source {
                 }
                 atomic_write(&confined(dir, name)?, content.as_bytes()).map_err(io::Error::other)
             }
-            Self::Documents(_) => self.write(name, content),
+            Self::Documents(_) | Self::Anchored(_) => self.write(name, content),
         }
     }
 
@@ -177,7 +230,7 @@ impl Source {
     fn unlink(&self, name: &str) -> io::Result<()> {
         let removed = match self {
             Self::Local(dir) => fs::remove_file(confined(dir, name)?),
-            Self::Documents(_) => self.remove(name),
+            Self::Documents(_) | Self::Anchored(_) => self.remove(name),
         };
         match removed {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -289,10 +342,17 @@ impl MemoryStore {
         collection: &Collection,
         global_dir: Option<&Path>,
     ) -> Result<Arc<Self>, MemoryError> {
+        let source = match global_dir {
+            Some(_) => Source::Local(collection_dir(state, collection, global_dir)),
+            None => Source::Anchored(AnchoredDir::new(
+                state.persistent_path().to_path_buf(),
+                collection.subdir().join(MEMORIES_DIR),
+            )),
+        };
         shared(
             state,
             collection.scope(),
-            Source::Local(collection_dir(state, collection, global_dir)),
+            source,
             Absence::Keep {
                 mount: global_dir.map(Path::to_path_buf),
             },
@@ -307,30 +367,10 @@ impl MemoryStore {
         &self.source
     }
 
-    /// Every note's text by name, as its file holds it, or `None` when the
-    /// notes directory does not exist. A file that is not text, or larger
-    /// than the journal keeps, is left out.
-    pub fn files(&self) -> Result<Option<BTreeMap<String, String>>, MemoryError> {
-        let Some(listing) = self.source.list()? else {
-            return Ok(None);
-        };
-        let mut files = BTreeMap::new();
-        for stat in listing {
-            if stat.size > MAX_ENTRY_BODY_BYTES as u64 {
-                warn!(scope = %self.scope, note = %stat.name, bytes = stat.size, "memory note too large to sync");
-                continue;
-            }
-            match self.source.image(&stat.name) {
-                Ok(Some(text)) => {
-                    files.insert(stat.name, text);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    warn!(scope = %self.scope, note = %stat.name, %error, "memory note not read")
-                }
-            }
-        }
-        Ok(Some(files))
+    /// Every note file's name, size and modification time, or `None` when
+    /// the notes directory does not exist.
+    pub fn listing(&self) -> Result<Option<Vec<MemoryFileStat>>, MemoryError> {
+        self.source.list()
     }
 
     /// Note `name`'s text as its file holds it, `None` when it has no file.
@@ -347,6 +387,36 @@ impl MemoryStore {
             });
         }
         Ok(self.source.image(&name)?)
+    }
+
+    /// What note `name`'s file holds for the sync. Only a file the folder
+    /// confirms is gone is absent; one the sync cannot read, or a change
+    /// cut short is rewriting, is skipped.
+    pub fn note_file(&self, name: &str) -> Result<NoteFile, MemoryError> {
+        if self.journal().pending(&self.scope)?.contains(name) {
+            return Ok(NoteFile::Skipped);
+        }
+        match self.file(name) {
+            Ok(Some(text)) => Ok(NoteFile::Text(text)),
+            Ok(None) => Ok(NoteFile::Absent),
+            Err(MemoryError::Io(error))
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::FileTooLarge
+                        | io::ErrorKind::IsADirectory
+                ) =>
+            {
+                Err(error.into())
+            }
+            Err(MemoryError::Journal(error)) => Err(error.into()),
+            Err(error) => {
+                warn!(scope = %self.scope, note = %name, %error, "the memory sync leaves this note alone");
+                Ok(NoteFile::Skipped)
+            }
+        }
     }
 
     /// Wakes the memory sync after a global collection's notes changed.
@@ -371,10 +441,15 @@ impl MemoryStore {
     /// keeps its journal past a missing folder and that folder held notes,
     /// or its mount is gone.
     pub fn available(&self) -> bool {
-        let (Absence::Keep { mount }, Source::Local(dir)) = (&self.absence, &self.source) else {
+        let Absence::Keep { mount } = &self.absence else {
             return true;
         };
-        dir.is_dir()
+        let present = match &self.source {
+            Source::Local(dir) => dir.is_dir(),
+            Source::Anchored(dir) => dir.exists().unwrap_or(false),
+            Source::Documents(_) => return true,
+        };
+        present
             || (mount.as_deref().is_none_or(Path::is_dir)
                 && matches!(self.journal().len(&self.scope), Ok(0)))
     }
@@ -481,18 +556,6 @@ impl MemoryStore {
         self.record_write(name, content, origin, provenance, Source::write)
     }
 
-    /// Writes a note another machine sent: replaced whole, never through a
-    /// symbolic link.
-    pub fn write_synced(&self, name: &str, content: &str) -> Result<Option<u64>, MemoryError> {
-        self.record_write(
-            name,
-            content,
-            &EntryOrigin::Synced,
-            Provenance::default(),
-            Source::replace,
-        )
-    }
-
     fn record_write(
         &self,
         name: &str,
@@ -538,22 +601,35 @@ impl MemoryStore {
         Ok(seq)
     }
 
-    /// Deletes a note as another machine did, never through a symbolic
-    /// link. A note with no file is recorded as deleted all the same.
-    pub fn delete_synced(&self, name: &str) -> Result<Option<u64>, MemoryError> {
-        let name = note_name(name)?;
-        self.ensure_available()?;
-        let change = JournalChange::Delete {
-            name: name.clone(),
-            created_ms: now_ms(),
+    /// Writes or deletes note `name` as the hub sync asks, as one step with
+    /// `ledger`'s rows: the journal must hold `expected`, the file must hold
+    /// it too at the moment it is replaced, and `ledger`'s preconditions
+    /// must hold, or nothing changes and the answer is false. A change cut
+    /// short is put back before the folder is read again.
+    pub fn apply_synced(
+        &self,
+        name: &str,
+        expected: Holds,
+        body: BodyChange,
+        ledger: SyncLedger,
+    ) -> Result<bool, MemoryError> {
+        let group = ChangeGroup {
+            changes: vec![NoteChange {
+                name: name.to_owned(),
+                expected: Expected {
+                    body: expected,
+                    cues: None,
+                },
+                body,
+                cues: None,
+                verified: None,
+            }],
+            origin: EntryOrigin::Synced,
+            provenance: Provenance::default(),
+            ledger: Ledger::Sync(ledger),
+            now_ms: now_ms(),
         };
-        let seq = self
-            .journal()
-            .append(&self.scope, change, &EntryOrigin::Synced, || {
-                self.source.unlink(&name)
-            })?;
-        self.tell();
-        Ok(seq)
+        Ok(self.apply_group(&group)?.is_some())
     }
 
     /// Moves the note into `target` as one journaled step: its file is written
@@ -610,15 +686,25 @@ impl MemoryStore {
         Ok(report)
     }
 
-    /// [`Self::forget`] as another machine asked: the file goes only when it
-    /// is reached through no symbolic link.
-    pub fn forget_synced(&self, name: &str) -> Result<ForgetReport, MemoryError> {
+    /// [`Self::forget`] as `erasure` asks, for a Forget another machine
+    /// made: the file goes only when it is reached through no symbolic link.
+    pub fn forget_synced(&self, name: &str, erasure: &Erasure<'_>) -> Result<Forgot, MemoryError> {
         let name = note_name(name)?;
-        let report = self
+        let forgot = self
             .journal()
-            .forget(&self.scope, &name, || self.source.unlink(&name))?;
+            .forget_as(&self.scope, &name, erasure, || self.source.unlink(&name))?;
         self.tell();
-        Ok(report)
+        Ok(forgot)
+    }
+
+    /// Finishes every Forget of this scope cut short between its intent and
+    /// its erasure, so the sync never reads a file a Forget meant to erase.
+    pub fn finish_forgets(&self) -> Result<(), MemoryError> {
+        let names = self.journal().forgotten(&self.scope)?;
+        for name in names {
+            self.forget(&name)?;
+        }
+        Ok(())
     }
 
     /// Counts one recall of each live note among `names`.
@@ -720,9 +806,14 @@ impl MemoryStore {
                     _ => store.source.unlink(&change.name),
                 })?;
             }
+            #[cfg(debug_assertions)]
+            if STOP_BEFORE_COMMIT.take() {
+                return Err(io::Error::other(STOPPED_BEFORE_COMMIT));
+            }
             Ok(())
         });
-        for ((store, _), images) in parts.iter().zip(&images) {
+        for (((store, _), images), written) in parts.iter().zip(&images).zip(&written) {
+            store.unsee(written);
             match moved.get() {
                 true => {
                     let untouched: HashSet<&str> = images.keys().map(String::as_str).collect();
@@ -744,14 +835,29 @@ impl MemoryStore {
         Ok(applied?)
     }
 
+    /// Makes the next reconcile read the files of `changes`, which a group
+    /// may have written or removed, so a file it wrote and that went since
+    /// is never missed.
+    fn unsee(&self, changes: &[&NoteChange]) {
+        let mut seen = lock(&self.seen);
+        for change in changes {
+            seen.insert(change.name.clone(), UNSEEN);
+        }
+    }
+
     /// Whether note `change` names still has the file it had when its group
     /// began, `image`, and that file holds what the group expects.
     fn holds_on_disk(&self, change: &NoteChange, image: &Option<String>) -> io::Result<bool> {
-        let now = self.source.image(&change.name)?;
+        let now = match self.source.image(&change.name) {
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => return Ok(false),
+            now => now?,
+        };
         Ok(now == *image
             && match change.expected.body {
                 Holds::Any => true,
-                Holds::Absent | Holds::RemovedBy(_) => now.is_none(),
+                Holds::Absent | Holds::RemovedBy(_) | Holds::NoLive | Holds::Lost(_) => {
+                    now.is_none()
+                }
                 Holds::Body(hash) => now.is_some_and(|now| body_hash(journal_body(&now)) == hash),
             })
     }
@@ -945,8 +1051,8 @@ impl MemoryStore {
     }
 
     fn ensure_available(&self) -> Result<(), MemoryError> {
-        match (self.available(), &self.source) {
-            (false, Source::Local(dir)) => Err(MemoryError::Unavailable(dir.clone())),
+        match (self.available(), self.source.dir()) {
+            (false, Some(dir)) => Err(MemoryError::Unavailable(dir)),
             _ => Ok(()),
         }
     }
@@ -1409,10 +1515,10 @@ mod tests {
         }
 
         fn dir(&self, store: &MemoryStore) -> PathBuf {
-            match store.source() {
-                Source::Local(dir) => dir.clone(),
-                Source::Documents(_) => unreachable!("a collection is a local folder"),
-            }
+            store
+                .source()
+                .dir()
+                .expect("a collection is a local folder")
         }
 
         /// A project's store in the same state directory.

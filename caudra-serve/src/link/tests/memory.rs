@@ -10,17 +10,18 @@ use std::sync::Arc;
 
 use caudra_agent::memory::store::{MemoryStore, collection_dir};
 use caudra_agent::memory::sync::{
-    MEMORY_SYNC_VERSION, NodeChange, NodeSync, Refusal, SyncFrame, read_frame, tell_changed,
+    Held, MEMORY_SYNC_VERSION, NodeSync, Refusal, SyncFrame, read_frame, tell_changed, text_hash,
     write_frame,
 };
 use caudra_config::LinkService;
-use caudra_link::control::{MEMORY_FEATURE, Policy};
+use caudra_link::control::{Counter, MEMORY_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
-use caudra_link::{Channel, ChannelKind, CloseCode, LinkError, OpenHeader};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
-use caudra_storage::memory_sync::Outgoing;
+use caudra_storage::memory_sync::Queued;
+use futures_lite::io::AsyncWriteExt;
 use http::{Method, StatusCode};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -29,14 +30,15 @@ use tokio::runtime::Handle;
 use tokio::{task, time};
 
 use super::headless::{parts, state_dir};
-use super::relay::{Process, refusal};
-use super::{HUB_LABEL, Rig, WAIT, eventually, link_hub};
+use super::relay::{Paired, Process, refusal};
+use super::{FIRST_EPOCH, HUB_LABEL, Rig, WAIT, eventually, link_hub};
 use crate::access::Scope;
-use crate::link::LinkHub;
-use crate::link::dial::LinkStore;
+use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
+use crate::link::memory::NodeMemory;
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
 use crate::link::registry::node_id;
+use crate::link::{LinkHub, hello};
 use crate::test_server::{TestServer, private_dir};
 use crate::{
     Access, CollectionsError, accept_collection, collection_lines, leave_collection,
@@ -64,6 +66,8 @@ const NEVER_ANSWERED: &str = "the hub never answered";
 const STILL_SYNCING: &str = "the node's memory channel never closed";
 const NEVER_SYNCING: &str = "the node never opened its memory channel";
 const NEVER_ONLINE: &str = "the hub never showed the older process online";
+const NEVER_DECIDED: &str = "the node neither opened a memory channel nor stopped";
+const NEVER_REFUSED: &str = "the hub never refused the change";
 
 fn collection(name: &str) -> Collection {
     Collection::new(name).unwrap()
@@ -190,7 +194,7 @@ impl Node {
 
     /// Queues what changed in collection `name` while this node was not
     /// linked, as its next link does first, and answers its outbox.
-    fn queued(&self, name: &str) -> Vec<Outgoing> {
+    fn queued(&self, name: &str) -> Vec<Queued> {
         let hub = self
             .journal()
             .accepted_collections()
@@ -283,6 +287,16 @@ async fn next(channel: &mut Channel) -> SyncFrame {
         .expect(NEVER_ANSWERED)
 }
 
+/// Says hello as a node that accepted [`TEAM`], and answers the welcome.
+async fn greet(channel: &mut Channel) -> SyncFrame {
+    let hello = SyncFrame::Hello {
+        v: MEMORY_SYNC_VERSION,
+        accepted: BTreeSet::from([TEAM.to_owned()]),
+    };
+    write_frame(channel, &hello).await.unwrap();
+    next(channel).await
+}
+
 fn memory_policy(services: &[LinkService]) -> Policy {
     Policy {
         services: services
@@ -293,9 +307,16 @@ fn memory_policy(services: &[LinkService]) -> Policy {
     }
 }
 
+/// Change `id` of [`NAME`], sent while it is the oldest change waiting.
 fn put(id: u64, base: Option<u64>, body: &str) -> SyncFrame {
+    put_above(id, id, base, body)
+}
+
+/// Change `id` of [`NAME`], sent while change `low` is the oldest waiting.
+fn put_above(id: u64, low: u64, base: Option<u64>, body: &str) -> SyncFrame {
     SyncFrame::Change {
         id,
+        low,
         collection: TEAM.to_owned(),
         name: NAME.to_owned(),
         base,
@@ -327,13 +348,7 @@ impl Wire {
                 .unwrap();
         }
         let mut channel = open_memory(&process).await.unwrap();
-        let hello = SyncFrame::Hello {
-            v: MEMORY_SYNC_VERSION,
-            accepted: BTreeSet::from([TEAM.to_owned()]),
-            low: 1,
-        };
-        write_frame(&mut channel, &hello).await.unwrap();
-        let welcome = next(&mut channel).await;
+        let welcome = greet(&mut channel).await;
         let wire = Self {
             state,
             hub,
@@ -341,6 +356,17 @@ impl Wire {
             channel,
         };
         (wire, welcome)
+    }
+
+    /// Ends the channel, as a link that broke does, and opens another once
+    /// the hub let the first go.
+    async fn reopen(&mut self) {
+        self.channel.close().await.unwrap();
+        let hub = Arc::clone(&self.hub);
+        let node = self.process.key.clone();
+        task::block_in_place(|| eventually(STILL_SYNCING, || !hub.syncs_memory(&node)));
+        self.channel = open_memory(&self.process).await.unwrap();
+        greet(&mut self.channel).await;
     }
 
     fn state(&self) -> StateDir {
@@ -360,16 +386,31 @@ impl Wire {
             .version
     }
 
-    /// Sends a manifest of [`TEAM`] holding `held`, and answers what the
-    /// hub sent back before [`SyncFrame::Synced`].
-    async fn manifest(&mut self, held: BTreeMap<String, u64>) -> Vec<SyncFrame> {
-        let manifest = SyncFrame::Manifest {
-            collection: TEAM.to_owned(),
-            held,
-            missing: BTreeSet::new(),
-            done: true,
-        };
-        write_frame(&mut self.channel, &manifest).await.unwrap();
+    fn held(&self, notes: &[&str]) -> BTreeMap<String, Held> {
+        notes
+            .iter()
+            .map(|note| {
+                let held = Held {
+                    version: Some(self.version(note)),
+                    erased: None,
+                };
+                ((*note).to_owned(), held)
+            })
+            .collect()
+    }
+
+    /// Sends a manifest of [`TEAM`] in `pages`, and answers what the hub
+    /// sent back before [`SyncFrame::Synced`].
+    async fn manifest(&mut self, pages: &[BTreeMap<String, Held>]) -> Vec<SyncFrame> {
+        for (page, held) in pages.iter().enumerate() {
+            let manifest = SyncFrame::Manifest {
+                collection: TEAM.to_owned(),
+                held: held.clone(),
+                missing: BTreeSet::new(),
+                done: page + 1 == pages.len(),
+            };
+            write_frame(&mut self.channel, &manifest).await.unwrap();
+        }
         let mut frames = Vec::new();
         loop {
             match next(&mut self.channel).await {
@@ -438,27 +479,89 @@ async fn a_node_dropped_from_a_collection_is_told_at_once_and_refused() {
     assert_eq!(wire.store().file(NAME).unwrap(), None);
 }
 
+/// Every note of `store` with its text.
+fn notes(store: &MemoryStore) -> BTreeMap<String, String> {
+    store
+        .listing()
+        .unwrap()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|stat| Some((stat.name.clone(), store.file(&stat.name).unwrap()?)))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_sent_again_after_its_answer_was_lost_gets_the_same_answer() {
+async fn a_change_sent_again_on_a_new_channel_after_its_answer_was_lost_gets_the_same_answer() {
     let (mut wire, _) = Wire::hello(true).await;
     let first = wire.send(&put(1, None, BODY)).await;
+    wire.reopen().await;
 
     let again = wire.send(&put(1, None, BODY)).await;
+    let altered = wire.send(&put(1, None, FIRST_EDIT)).await;
 
     assert!(
         matches!(
             first,
             SyncFrame::Applied {
                 id: 1,
-                version: Some(_)
+                version: Some(_),
+                sibling: None,
             }
         ),
         "{first:?}"
     );
     assert_eq!(again, first);
     assert_eq!(
-        wire.store().files().unwrap().unwrap(),
+        altered,
+        SyncFrame::Refused {
+            id: 1,
+            code: Refusal::Invalid
+        }
+    );
+    assert_eq!(
+        notes(&wire.store()),
         BTreeMap::from([(NAME.to_owned(), BODY.to_owned())])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_below_the_oldest_one_the_node_waits_on_is_refused() {
+    let (mut wire, _) = Wire::hello(true).await;
+    wire.send(&put(1, None, BODY)).await;
+    let version = wire.version(NAME);
+    wire.send(&put_above(2, 2, Some(version), FIRST_EDIT)).await;
+
+    let replayed = wire.send(&put_above(1, 2, None, BODY)).await;
+
+    assert_eq!(
+        replayed,
+        SyncFrame::Refused {
+            id: 1,
+            code: Refusal::Invalid
+        }
+    );
+    assert_eq!(
+        wire.store().file(NAME).unwrap().as_deref(),
+        Some(FIRST_EDIT)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_in_pages_is_answered_once_its_last_page_came() {
+    let (mut wire, _) = Wire::hello(true).await;
+    let store = wire.store();
+    for note in [NAME, OTHER, SETTLED] {
+        written(&store, note, BODY);
+    }
+    let sync = wire.hub.memory_sync().unwrap();
+    sync.refresh(&collection(TEAM)).unwrap();
+    let pages = [wire.held(&[NAME]), wire.held(&[OTHER])];
+
+    let frames = wire.manifest(&pages).await;
+
+    assert!(
+        matches!(&frames[..], [SyncFrame::Note { name, .. }] if name == SETTLED),
+        "{frames:?}"
     );
 }
 
@@ -471,16 +574,13 @@ async fn a_manifest_is_answered_with_forgets_then_tombstones_then_notes() {
     }
     let sync = wire.hub.memory_sync().unwrap();
     sync.refresh(&collection(TEAM)).unwrap();
-    let held = BTreeMap::from([
-        (NAME.to_owned(), wire.version(NAME)),
-        (OTHER.to_owned(), wire.version(OTHER)),
-    ]);
+    let held = wire.held(&[NAME, OTHER]);
     store
         .delete(OTHER, &EntryOrigin::Session(SESSION.to_owned()))
         .unwrap();
     store.forget(NAME).unwrap();
 
-    let frames = wire.manifest(held).await;
+    let frames = wire.manifest(&[held]).await;
 
     let order: Vec<(&str, Option<&str>)> = frames
         .iter()
@@ -542,11 +642,7 @@ fn concurrent_edits_from_one_version_both_stay_visible() {
 
     let mut siblings = Vec::new();
     eventually(NEVER_SYNCED, || {
-        siblings = rig
-            .hub_store(TEAM)
-            .files()
-            .unwrap()
-            .unwrap()
+        siblings = notes(&rig.hub_store(TEAM))
             .into_iter()
             .filter(|(name, _)| name.starts_with(CONFLICT))
             .collect();
@@ -684,7 +780,7 @@ fn an_offline_node_applies_the_forget_first_and_its_queued_edit_never_returns() 
     assert!(
         queued
             .iter()
-            .any(|change| change.name == NAME && change.body.as_deref() == Some(SECOND_EDIT)),
+            .any(|change| change.name == NAME && change.hash == Some(text_hash(SECOND_EDIT))),
         "{queued:?}"
     );
     assert!(second.journal().outbox(TEAM).unwrap().is_empty());
@@ -736,7 +832,7 @@ fn a_note_forgotten_and_written_again_offline_comes_back_only_as_its_new_text() 
     holds(&second, TEAM, NAME, Some(SECOND_EDIT));
     let hub_journal = MemoryJournal::open(&rig.hub_state()).unwrap();
     assert_eq!(entries_of(&hub_journal, NAME), 1);
-    let files = rig.hub_store(TEAM).files().unwrap().unwrap();
+    let files = notes(&rig.hub_store(TEAM));
     assert!(
         !files.keys().any(|name| name.starts_with(CONFLICT)),
         "{files:?}"
@@ -748,7 +844,9 @@ fn a_note_forgotten_and_written_again_offline_comes_back_only_as_its_new_text() 
 fn leaving_memory_out_of_the_services_stops_both_directions() {
     let rig = sharing_hub();
     let node = Node::paired(&rig);
+    let witness = Node::paired(&rig);
     joined(&rig, &node, &[TEAM]);
+    joined(&rig, &witness, &[TEAM]);
     rig.syncs(&node, true);
     let without: BTreeSet<_> = LinkService::ALL
         .into_iter()
@@ -760,8 +858,10 @@ fn leaving_memory_out_of_the_services_stops_both_directions() {
     written(&rig.hub_store(TEAM), NAME, BODY);
     written(&node.store(TEAM), OTHER, FIRST_EDIT);
     tell_changed();
+    holds(&witness, TEAM, NAME, Some(BODY));
 
     assert_eq!(node.file(TEAM, NAME), None);
+    assert!(!rig.hub.server.links().unwrap().syncs_memory(&node.id));
     assert_eq!(rig.hub_store(TEAM).file(OTHER).unwrap(), None);
     node.serve(LinkService::ALL.into());
     holds(&node, TEAM, NAME, Some(BODY));
@@ -772,34 +872,21 @@ fn leaving_memory_out_of_the_services_stops_both_directions() {
 fn a_revoked_node_gets_nothing_more_and_keeps_its_copy() {
     let rig = sharing_hub();
     let node = Node::paired(&rig);
+    let witness = Node::paired(&rig);
     written(&rig.hub_store(TEAM), NAME, BODY);
     joined(&rig, &node, &[TEAM]);
+    joined(&rig, &witness, &[TEAM]);
     holds(&node, TEAM, NAME, Some(BODY));
 
     assert_eq!(rig.revoke(&node.id), StatusCode::NO_CONTENT);
     rig.syncs(&node, false);
     written(&rig.hub_store(TEAM), NAME, FIRST_EDIT);
+    holds(&witness, TEAM, NAME, Some(FIRST_EDIT));
     let sync = rig.hub.server.links().unwrap().memory_sync().unwrap();
-    let change = NodeChange {
-        id: 1,
-        collection: collection(TEAM),
-        name: NAME.to_owned(),
-        base: Some(1),
-        body: Some(SECOND_EDIT.to_owned()),
-        forget: false,
-    };
-    let refused = sync.change(&node.id, HUB_LABEL, &change).unwrap();
 
-    assert_eq!(
-        refused,
-        [SyncFrame::Refused {
-            id: 1,
-            code: Refusal::NotMember
-        }]
-    );
     assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
     assert!(node.journal().mirrors(TEAM).unwrap());
-    assert!(sync.collections().unwrap()[&collection(TEAM)].is_empty());
+    assert!(!sync.collections().unwrap()[&collection(TEAM)].contains(&node.id));
 }
 
 #[test]
@@ -877,6 +964,153 @@ fn the_command_line_shares_accepts_and_lists_a_collection() {
     );
     assert!(node.journal().accepted_collections().unwrap().is_empty());
     assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
+}
+
+#[test]
+fn a_forget_the_hub_cannot_take_yet_waits_and_goes_once_it_can() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM, TRAIL]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    let folder = rig.hub_store(TEAM).source().dir().unwrap();
+    let aside = folder.with_file_name(MOVED_ASIDE);
+    fs::rename(&folder, &aside).unwrap();
+
+    node.store(TEAM).forget(NAME).unwrap();
+    trail(&rig, &node, OTHER);
+    eventually(NEVER_REFUSED, || {
+        node.journal().outbox(TRAIL).unwrap().is_empty()
+    });
+    let waiting = node.journal().outbox(TEAM).unwrap();
+    fs::rename(&aside, &folder).unwrap();
+    tell_changed();
+
+    hub_holds(&rig, TEAM, NAME, None);
+    assert!(
+        waiting
+            .iter()
+            .any(|change| change.name == NAME && change.forget),
+        "{waiting:?}"
+    );
+    eventually(NEVER_GONE, || {
+        node.journal().outbox(TEAM).unwrap().is_empty()
+            && entries_of(&MemoryJournal::open(&rig.hub_state()).unwrap(), NAME) == 0
+    });
+}
+
+#[test]
+fn a_node_that_joins_after_a_forget_keeps_its_own_note_of_that_name() {
+    let rig = sharing_hub();
+    let witness = Node::paired(&rig);
+    let node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &witness, &[TEAM]);
+    holds(&witness, TEAM, NAME, Some(BODY));
+    rig.hub_store(TEAM).forget(NAME).unwrap();
+    holds(&witness, TEAM, NAME, None);
+    written(&node.store(TEAM), NAME, SECOND_EDIT);
+
+    joined(&rig, &node, &[TEAM]);
+
+    hub_holds(&rig, TEAM, NAME, Some(SECOND_EDIT));
+    holds(&witness, TEAM, NAME, Some(SECOND_EDIT));
+    assert_eq!(node.file(TEAM, NAME).as_deref(), Some(SECOND_EDIT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_node_loses_its_memory_channel_and_cannot_open_another() {
+    let (mut wire, _) = Wire::hello(true).await;
+    wire.send(&put(1, None, BODY)).await;
+
+    assert!(wire.hub.revoke(&wire.process.key).await.unwrap());
+    time::timeout(WAIT, async {
+        while let Ok(Some(_)) = read_frame(&mut wire.channel).await {}
+    })
+    .await
+    .expect(STILL_SYNCING);
+
+    assert!(open_memory(&wire.process).await.is_err());
+    assert!(
+        wire.hub
+            .memory_sync()
+            .unwrap()
+            .offered(&wire.process.key)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(wire.store().file(NAME).unwrap().as_deref(), Some(BODY));
+}
+
+/// A node's link to a server that offers memory sync when `offers`, and
+/// serves nothing on it: the server's end, then the node's.
+async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    let paired = Paired::with(&hub).await;
+    let options = |hello| LinkOptions {
+        addresses: Vec::new(),
+        hello,
+        link_epoch: Counter(FIRST_EPOCH),
+        authorize: Arc::new(|_| Ok(())),
+    };
+    let mut server_hello = hello(
+        paired.hub_session.local_identity(),
+        random_id().unwrap(),
+        ProcessKind::Server,
+    );
+    if !offers {
+        server_hello.features.remove(MEMORY_FEATURE);
+    }
+    let node_hello = hello(
+        paired.identity.public(),
+        random_id().unwrap(),
+        ProcessKind::Headless,
+    );
+    let (server, server_driver) = Link::start(paired.hub_session, options(server_hello)).unwrap();
+    let (node, node_driver) = Link::start(paired.node_session, options(node_hello)).unwrap();
+    tokio::spawn(server_driver);
+    tokio::spawn(node_driver);
+    (server, node, paired.state)
+}
+
+#[test_case(true ; "a_server_that_offers_memory_gets_a_memory_channel")]
+#[test_case(false ; "a_server_without_memory_gets_none")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_opens_a_memory_channel_only_to_a_server_that_offers_memory(offers: bool) {
+    let (server, node, state) = bare_link(offers).await;
+    let policy = parts(
+        &state_dir(&state),
+        state.path(),
+        LinkService::ALL.into(),
+        false,
+    )
+    .policy;
+    let hub = Hub::Paired {
+        id: HUB_LABEL.to_owned(),
+        label: HUB_LABEL.to_owned(),
+    };
+    let mut syncing = NodeMemory::new(state_dir(&state))
+        .open(&hub, &node, CONTROLLER.to_owned(), &policy)
+        .unwrap();
+
+    let opened = time::timeout(WAIT, async {
+        tokio::select! {
+            opened = server.accept() => Some(opened.unwrap().0.kind),
+            ended = &mut syncing => {
+                ended.unwrap();
+                None
+            }
+        }
+    })
+    .await
+    .expect(NEVER_DECIDED);
+
+    syncing.abort();
+    assert_eq!(
+        opened.as_deref(),
+        offers.then_some(ChannelKind::Memory.as_str())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

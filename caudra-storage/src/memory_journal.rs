@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
+use crate::memory_sync::{Erasing, Erasure};
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 use crate::{memory_index, memory_sync};
@@ -149,6 +150,7 @@ const NEXT_SEQ: &str = "SELECT coalesce(max(seq) + 1, 0) FROM memory_entries WHE
 const APPEND_OPERATION: &str = "memory journal append";
 const RECONCILE_OPERATION: &str = "memory journal reconcile";
 const FORGET_OPERATION: &str = "memory journal forget";
+const FORGET_INTENT_OPERATION: &str = "memory journal forget intent";
 const PURGE_OPERATION: &str = "memory journal purge";
 const CLAIM_OPERATION: &str = "memory node claim";
 const STORE_NODE_OPERATION: &str = "memory node store";
@@ -392,6 +394,21 @@ impl JournalChange {
 pub struct ForgetReport {
     pub entries: usize,
     pub nodes: usize,
+}
+
+/// What [`MemoryJournal::forget_as`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forgot {
+    /// The note was erased; `version` is the hub version the erasure took.
+    Erased {
+        report: ForgetReport,
+        version: Option<u64>,
+    },
+    /// Only the sync recorded the Forget: the note here is not the one it
+    /// erased.
+    Recorded,
+    /// The sync may not apply this Forget now.
+    Refused,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -797,7 +814,39 @@ impl MemoryJournal {
         name: &str,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<ForgetReport, MemoryJournalError> {
+        match self.forget_as(scope, name, &Erasure::Local, effect)? {
+            Forgot::Erased { report, .. } => Ok(report),
+            Forgot::Recorded | Forgot::Refused => Ok(ForgetReport::default()),
+        }
+    }
+
+    /// [`Self::forget`] as `erasure` asks, which the sync uses for the
+    /// Forgets another machine made. In a collection with sync state, the
+    /// Forget's intent is committed first, so a Forget cut short is finished
+    /// before the sync reads the folder again, and the sync's own rows change
+    /// in the transaction that blanks the journal.
+    pub fn forget_as(
+        &self,
+        scope: &str,
+        name: &str,
+        erasure: &Erasure<'_>,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Forgot, MemoryJournalError> {
+        if erasure.intended() {
+            let intent = self.begin_write(FORGET_INTENT_OPERATION)?;
+            memory_sync::mark_forgotten(&intent, scope, name)?;
+            intent.commit()?;
+        }
         let transaction = self.begin_write(FORGET_OPERATION)?;
+        let erasing = memory_sync::erasing(&transaction, scope, name, erasure)?;
+        if erasing != Erasing::Erase {
+            memory_sync::erased(&transaction, scope, name, erasure, erasing)?;
+            transaction.commit()?;
+            return Ok(match erasing {
+                Erasing::Record => Forgot::Recorded,
+                _ => Forgot::Refused,
+            });
+        }
         effect()?;
         let address = match Collection::from_scope(scope) {
             Some(_) => format!("{scope}{SCOPE_SEPARATOR}{name}"),
@@ -847,9 +896,12 @@ impl MemoryJournal {
             )?;
         }
         transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
-        memory_sync::mark_forgotten(&transaction, scope, name)?;
+        let version = memory_sync::erased(&transaction, scope, name, erasure, erasing)?;
         transaction.commit()?;
-        Ok(ForgetReport { entries, nodes })
+        Ok(Forgot::Erased {
+            report: ForgetReport { entries, nodes },
+            version,
+        })
     }
 
     /// Deletes the scope's whole journal and tree. Returns how many entries

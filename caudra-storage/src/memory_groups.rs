@@ -25,6 +25,7 @@ use crate::memory_journal::{
     EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
     live_note, record_deliberate,
 };
+use crate::memory_sync::{self, SyncLedger};
 
 const PENDING_OPERATION: &str = "memory group pending";
 const GROUP_OPERATION: &str = "memory group apply";
@@ -124,6 +125,13 @@ pub enum Holds {
     Absent,
     /// A live body with this hash.
     Body([u8; 32]),
+    /// No live note, a forgotten one included, as the sync writes a note
+    /// another machine made.
+    NoLive,
+    /// A note whose file went: its latest entry is a live body with this
+    /// hash, or a delete that no Forget made, as the sync writes back a
+    /// note it holds.
+    Lost([u8; 32]),
     /// The deletion dreaming run `run` made, still the note's latest entry:
     /// never a later one, and never a note forgotten since.
     RemovedBy(i64),
@@ -186,6 +194,8 @@ pub enum Ledger {
     Accepted {
         edits: Vec<(i64, i64)>,
     },
+    /// The memory sync's rows for a note it writes.
+    Sync(SyncLedger),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,6 +664,10 @@ fn holds(
         let held = match (change.expected.body, latest) {
             (Holds::Any, _) | (Holds::Absent, None | Some((None, false, _, _))) => true,
             (Holds::Absent, Some(_)) => false,
+            (Holds::NoLive, latest) => latest.is_none_or(|(hash, ..)| hash.is_none()),
+            (Holds::Lost(expected), latest) => latest.is_some_and(|(hash, forgotten, ..)| {
+                hash == Some(expected) || (hash.is_none() && !forgotten)
+            }),
             (Holds::Body(expected), latest) => latest.and_then(|(hash, ..)| hash) == Some(expected),
             (Holds::RemovedBy(run), latest) => {
                 latest.is_some_and(|(_, forgotten, kind, origin)| {
@@ -809,6 +823,7 @@ fn ledger_holds(
 ) -> Result<bool, MemoryJournalError> {
     let (edits, condition) = match &group.ledger {
         Ledger::Silent => return Ok(true),
+        Ledger::Sync(sync) => return memory_sync::ledger_holds(transaction, scope, sync),
         Ledger::Applied { run_id, owner, .. } => {
             return run_holds(transaction, scope, group, *run_id, owner);
         }
@@ -866,6 +881,7 @@ fn insert_edits(
 fn write_ledger(transaction: &Transaction<'_>, ledger: &Ledger) -> Result<(), MemoryJournalError> {
     match ledger {
         Ledger::Silent => {}
+        Ledger::Sync(sync) => memory_sync::write_ledger(transaction, sync)?,
         Ledger::Applied {
             run_id, op, edits, ..
         } => insert_edits(transaction, *run_id, *op, edits, None)?,

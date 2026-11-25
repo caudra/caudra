@@ -6,6 +6,7 @@
 pub mod account_switches;
 pub mod accounts;
 pub mod agents;
+pub mod anchored;
 pub mod auth;
 #[path = "sessions/automation.rs"]
 pub mod automation;

@@ -49,7 +49,7 @@ pub(crate) struct CollectionNotes {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NoteView {
     pub name: String,
-    pub bytes: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,10 +141,7 @@ async fn notes(
         notes: notes.map(|notes| {
             notes
                 .into_iter()
-                .map(|(name, body)| NoteView {
-                    name,
-                    bytes: body.len(),
-                })
+                .map(|(name, bytes)| NoteView { name, bytes })
                 .collect()
         }),
     }))
