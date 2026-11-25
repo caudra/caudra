@@ -101,6 +101,17 @@ To refresh a note, rewrite it under its existing name. This appends it again and
 
 Sessions saved by this version that hold the new kinds of `memory` result, such as a view or search hits, cannot be opened by older Caudra builds.
 
+## Who wrote a note and how it is used
+
+An entry that the `memory` tool writes records the model that wrote it. In the main session it also records the history item of the `write` call as its evidence. A subagent's write records only the model. An entry from the [learner](/docs/learning/) records the learner's model and the history items it drew the note from. An edit made outside Caudra and an imported note record neither.
+
+Caudra also counts how each current note is used:
+
+- Each recall counts every note its reminder names.
+- A `read`, or a `zoom` with `n` = 1 on the note's newest entry, counts as a read once per session. Reading the note again in the same session adds nothing until Caudra restarts.
+
+A [move](#moving-a-note) keeps the note's writer, evidence and counts. Deleting or [forgetting](#forget) a note drops its counts, and forgetting also drops the writer and evidence of every version. The [inspector](#the-inspector) shows all of it.
+
 ## When the view changes
 
 Caudra captures the view in the system prompt when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. Between rebuilds, the view stays unchanged. Writing a note never changes the system prompt mid-session, so the conversation the provider has cached stays valid.
@@ -235,7 +246,7 @@ The outline lists the view in the order the model reads it. Each line expands on
 
 The bar after each address grows with the line's level, so a line covering 8 entries has a longer bar than one covering 2. A note that was rewritten or deleted later is dimmed, with the entry that replaced it, such as `→ 547`.
 
-The detail pane sits beside the outline on a wide terminal and below it on a narrow one. For the selected line it shows the range of entries, the dates, the size out of 512 B, and the model that wrote it, or `verbatim`. A sentence places the line in the mechanism. For a view line it says what the line merges with next or what it waits for. For a line below the view it names the view line that holds it and the zoom that opens it. On a single entry, the pane then says who wrote it and whether it is still the newest entry of its name. The line's text follows, then a small drawing of the tree around the selection, with at most 7 boxes. In the drawing a view line has a double border, a line still waiting for its text has a dotted edge into it, and the selected line sits between `‹` and `›`. With `mermaid = "off"` under [`[ui]`](/docs/configuration/#ui), the drawing uses the outline's tree lines instead.
+The detail pane sits beside the outline on a wide terminal and below it on a narrow one. For the selected line it shows the range of entries, the dates, the size out of 512 B, and the model that wrote it, or `verbatim`. A sentence places the line in the mechanism. For a view line it says what the line merges with next or what it waits for. For a line below the view it names the view line that holds it and the zoom that opens it. On a single entry, the pane then says who wrote it, the model that wrote it, the history it cites, and whether it is still the newest entry of its name. On a note's newest entry it also counts the [recalls and reads](#who-wrote-a-note-and-how-it-is-used), with when a session last read it. The line's text follows, then a small drawing of the tree around the selection, with at most 7 boxes. In the drawing a view line has a double border, a line still waiting for its text has a dotted edge into it, and the selected line sits between `‹` and `›`. With `mermaid = "off"` under [`[ui]`](/docs/configuration/#ui), the drawing uses the outline's tree lines instead.
 
 On the project's notes, `s` switches between two modes:
 
