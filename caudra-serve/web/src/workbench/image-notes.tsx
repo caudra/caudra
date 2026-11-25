@@ -1,30 +1,17 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useMemo, useState } from "react"
 import { AtSignIcon, StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
-import {
-  annotated,
-  describeSidecar,
-  parseSidecar,
-  serializeSidecar,
-  sidecarMarks,
-  sidecarPath,
-  targetPhrase,
-  withNoteText,
-  withoutNote,
-  type ImageSource,
-  type Sidecar,
-  type SidecarRead
-} from "@/annotate/sidecar"
+import { annotated, describeSidecar, sidecarMarks, targetPhrase, withNoteText, withoutNote, type ImageSource } from "@/annotate/sidecar"
 import { MAX_ATTACHMENT_BYTES, WITH_MARKS, imageRefusal, textAttachment, type ImageAttachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { ImageMedia } from "@/media/model"
-import { WorkbenchError } from "@/workbench/client"
 import { NotesList } from "#web/annotate/notes-list"
 import { pictureBlob, withMarks, type Picture } from "#web/annotate/render"
+import { isConflict, useSidecar, type Notes } from "#web/annotate/use-sidecar"
 import { usePanel } from "#web/router"
 import type { HostedWorkbench } from "./editors"
 import { useAddToChat } from "./open"
@@ -41,52 +28,12 @@ export const NEWER_NOTES = "A newer version of Caudra wrote these notes, so they
 export const UNREADABLE_NOTES = "Caudra cannot read the notes file beside this image, so it leaves it unchanged."
 export const IMAGE_UNREADABLE = "Could not read this image."
 export const NOTES_CHANGED = "The notes changed on disk while you edited them. Cancel, then annotate again to see them."
-export const NOTES_NOT_SAVED = "The notes changed on disk, so Caudra did not save this change. Check them, then try again."
-/** The refusals of a write over notes that changed, or of a first save where notes appeared. */
-const CONFLICTS: ReadonlySet<number> = new Set([409, 412])
-const NOT_FOUND = 404
 
-type Notes =
-  | { kind: "loading" }
-  | { kind: "none" }
-  | { kind: "unreadable" }
-  | { kind: "failed"; error: string }
-  | ({ kind: "read"; hash: string } & SidecarRead)
 /** The editor open over `picture`, started from the notes as they were then. */
 type Editing = { picture: Picture; source: ImageSource; base: Notes; initial: Mark[] }
 
 export function notesName(name: string): string {
   return `Notes on ${name}`
-}
-
-/** The notes kept beside the image at `path`, read again whenever the watch says they changed. */
-function useNotes(client: HostedWorkbench["client"], workbench: Workbench, path: string) {
-  const notesPath = sidecarPath(path)
-  const { batch, includeIgnored } = workbench
-  const [notes, setNotes] = useState<Notes>({ kind: "loading" })
-  const [changed, setChanged] = useState(batch.sequence)
-  const [reloads, setReloads] = useState(0)
-  useEffect(() => {
-    if (batch.all || batch.paths.has(notesPath)) setChanged(batch.sequence)
-  }, [batch, notesPath])
-  useEffect(() => {
-    let live = true
-    client.read(notesPath, { include_ignored: includeIgnored }).then(
-      (read) => {
-        if (!live || read.status === 304) return
-        const parsed = read.binary ? null : parseSidecar(new TextDecoder().decode(read.bytes))
-        setNotes(parsed?.sidecar.source.media === "image" ? { kind: "read", hash: read.hash, ...parsed } : { kind: "unreadable" })
-      },
-      (error: unknown) => {
-        if (!live) return
-        setNotes(error instanceof WorkbenchError && error.status === NOT_FOUND ? { kind: "none" } : { kind: "failed", error: errorMessage(error) })
-      }
-    )
-    return () => {
-      live = false
-    }
-  }, [client, notesPath, includeIgnored, changed, reloads])
-  return [notes, setNotes, () => setReloads((count) => count + 1)] as const
 }
 
 /** An image file in a tab, with the notes kept beside it drawn over it. Annotate edits them in the
@@ -107,13 +54,9 @@ export default function ImageNotes({
   client: HostedWorkbench["client"]
   workbench: Workbench
 }) {
-  const [notes, setNotes, reload] = useNotes(client, workbench, path)
+  const { notes, save, change, settled } = useSidecar(client, workbench, path, "image")
   const [editing, setEditing] = useState<Editing | null>(null)
   const [active, setActive] = useState<string | null>(null)
-  /** The notes as last read or written, which each list edit applies to in turn. */
-  const latest = useRef(notes)
-  latest.current = notes
-  const writes = useRef(Promise.resolve(true))
   const { sessionId } = usePanel()
   const addToChat = useAddToChat()
   const name = path.split("/").at(-1) || path
@@ -154,48 +97,19 @@ export default function ImageNotes({
     setEditing({ picture, source, base: notes, initial: sidecarMarks(sidecar) })
   }
 
-  const save = async ({ source, base }: Editing, list: Mark[]) => {
-    const kept: Sidecar | null = base.kind === "read" ? base.sidecar : null
-    const next = annotated(kept, list, source, new Date().toISOString())
-    const text = serializeSidecar(next)
+  const saveEdited = async ({ source, base }: Editing, list: Mark[]) => {
+    const next = annotated(base.kind === "read" ? base.sidecar : null, list, source, new Date().toISOString())
     try {
-      const written =
-        base.kind === "read"
-          ? await client.write(sidecarPath(path), text, base.hash, workbench.includeIgnored)
-          : await client.createFile(sidecarPath(path), text)
-      setNotes({ kind: "read", hash: written.hash, sidecar: next, readOnly: false })
+      await save(base, next)
       setEditing(null)
     } catch (error) {
-      toast.error(error instanceof WorkbenchError && CONFLICTS.has(error.status) ? NOTES_CHANGED : errorMessage(error))
+      toast.error(isConflict(error) ? NOTES_CHANGED : errorMessage(error))
     }
   }
 
-  /** Writes the notes `edit` makes of them, once every list edit before it is done, and answers
-   * whether the file took them. A refusal over notes that changed reads them again. */
-  const change = (edit: (sidecar: Sidecar) => Sidecar) => {
-    const turn = writes.current.then(async () => {
-      const base = latest.current
-      if (base.kind !== "read") return false
-      const next = edit(base.sidecar)
-      try {
-        const written = await client.write(sidecarPath(path), serializeSidecar(next), base.hash, workbench.includeIgnored)
-        latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
-        setNotes(latest.current)
-        return true
-      } catch (error) {
-        const conflict = error instanceof WorkbenchError && CONFLICTS.has(error.status)
-        toast.error(conflict ? NOTES_NOT_SAVED : errorMessage(error))
-        if (conflict) reload()
-        return false
-      }
-    })
-    writes.current = turn
-    return turn
-  }
-
   const attach = async () => {
-    await writes.current
-    const kept = latest.current.kind === "read" ? latest.current.sidecar : null
+    const written = await settled()
+    const kept = written.kind === "read" ? written.sidecar : null
     const { picture, hash: current, size } = await readPicture()
     const refusal = imageRefusal({ size, type: picture.mimeType })
     if (refusal) return toast.error(refusal)
@@ -258,7 +172,7 @@ export default function ImageNotes({
             image={editing.picture}
             initial={editing.initial}
             confirmLabel={SAVE_NOTES}
-            onConfirm={(list) => void save(editing, list)}
+            onConfirm={(list) => void saveEdited(editing, list)}
             onCancel={() => setEditing(null)}
           />
         </Suspense>

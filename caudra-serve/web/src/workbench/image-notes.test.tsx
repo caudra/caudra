@@ -9,8 +9,9 @@ import { toBase64 } from "@/lib/base64"
 import { WorkbenchError } from "@/workbench/client"
 import type { ImageMedia } from "@/media/model"
 import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes-list"
+import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import type { HostedWorkbench } from "./editors"
-import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, NOTES_NOT_SAVED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
+import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
 
@@ -137,6 +138,7 @@ test.each([
   ["the image changed after the notes", JSON.stringify(sidecar()), OTHER_HASH, ORIGINAL_CHANGED, false],
   ["a newer Caudra wrote the notes", JSON.stringify(sidecar({ version: SIDECAR_VERSION + 1 })), IMAGE_HASH, NEWER_NOTES, true],
   ["the notes file is not one Caudra reads", "{\"format\": \"other\"}", IMAGE_HASH, UNREADABLE_NOTES, true],
+  ["the notes are on another kind of file", JSON.stringify(sidecar({ source: { name: "photo.png", sha256: IMAGE_HASH, media: "pdf", pages: 3 }, notes: [] })), IMAGE_HASH, UNREADABLE_NOTES, true],
 ])("when %s, the tab says so", async (_case, notes, hash, message, locked) => {
   await mount(notes, { hash })
   expect(status()).toBe(message)
