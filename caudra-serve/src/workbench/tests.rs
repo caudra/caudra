@@ -104,6 +104,12 @@ const IMAGE_NOTES: &str = "image.png.caudra.json";
 const MOVED_IMAGE: &str = "shots/shot.png";
 const MOVED_NOTES: &str = "shots/shot.png.caudra.json";
 const NOTES: &str = "{\"notes\": []}";
+const RENAMED_IMAGE: &str = "renamed.png";
+const RENAMED_NOTES: &str = "renamed.png.caudra.json";
+#[cfg(unix)]
+const LINKED_NOTES: &str = "linked.json";
+const RENAME_ROUTE: &str = "rename";
+const DELETE_ROUTE: &str = "delete";
 const GITATTRIBUTES: &str = ".gitattributes";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const OTHER_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDX";
@@ -603,6 +609,66 @@ fn a_deleted_file_takes_its_notes_along(notes: bool) {
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     assert!(!root.join(IMAGE).exists());
     assert!(!root.join(IMAGE_NOTES).exists());
+}
+
+/// What stands at [`IMAGE`] and where its notes would be, when the notes must stay put.
+#[derive(Clone, Copy)]
+enum NotNotes {
+    /// A folder named like the notes on a file.
+    NotesFolder,
+    /// A link named like the notes on a file.
+    #[cfg(unix)]
+    NotesLink,
+    /// A folder named like a file with notes.
+    Folder,
+}
+
+impl NotNotes {
+    fn lay_out(self, root: &Path) {
+        match self {
+            Self::Folder => fs::create_dir(root.join(IMAGE)).unwrap(),
+            _ => fs::write(root.join(IMAGE), ORIGINAL).unwrap(),
+        }
+        match self {
+            Self::NotesFolder => fs::create_dir(root.join(IMAGE_NOTES)).unwrap(),
+            #[cfg(unix)]
+            Self::NotesLink => {
+                fs::write(root.join(LINKED_NOTES), NOTES).unwrap();
+                symlink(LINKED_NOTES, root.join(IMAGE_NOTES)).unwrap();
+            }
+            Self::Folder => fs::write(root.join(IMAGE_NOTES), NOTES).unwrap(),
+        }
+    }
+}
+
+#[test_case(NotNotes::NotesFolder, RENAME_ROUTE; "renamed_beside_a_folder")]
+#[test_case(NotNotes::NotesFolder, DELETE_ROUTE; "deleted_beside_a_folder")]
+#[cfg_attr(unix, test_case(NotNotes::NotesLink, RENAME_ROUTE; "renamed_beside_a_link"))]
+#[cfg_attr(unix, test_case(NotNotes::NotesLink, DELETE_ROUTE; "deleted_beside_a_link"))]
+#[test_case(NotNotes::Folder, RENAME_ROUTE; "a_renamed_folder")]
+#[test_case(NotNotes::Folder, DELETE_ROUTE; "a_deleted_folder")]
+fn only_a_file_takes_notes_along_and_only_notes_in_a_file(laid_out: NotNotes, route: &str) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    laid_out.lay_out(root);
+    let notes = fs::symlink_metadata(root.join(IMAGE_NOTES))
+        .unwrap()
+        .file_type();
+    let body = match route {
+        RENAME_ROUTE => json!({"from": IMAGE, "to": RENAMED_IMAGE}),
+        _ => json!({"path": IMAGE}),
+    };
+
+    let reply = fixture.post(route, body);
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(
+        fs::symlink_metadata(root.join(IMAGE_NOTES))
+            .unwrap()
+            .file_type(),
+        notes
+    );
+    assert!(fs::symlink_metadata(root.join(RENAMED_NOTES)).is_err());
 }
 
 #[cfg(unix)]

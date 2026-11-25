@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -581,11 +581,14 @@ pub(super) async fn rename(
     Json(request): Json<RenameRequest>,
 ) -> Result<StatusCode, ApiError> {
     run(state, id, Access::Write, move |root, _| {
+        let noted = has_sidecar(root, &request.from);
         root.rename(&request.from, &request.to)?;
-        follow_sidecar(
-            root.rename(&sidecar(&request.from), &sidecar(&request.to)),
-            &request.from,
-        );
+        if noted {
+            follow_sidecar(
+                root.rename(&sidecar(&request.from), &sidecar(&request.to)),
+                &request.from,
+            );
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -594,6 +597,17 @@ pub(super) async fn rename(
 /// The file beside `path` where the web workbench keeps its notes on it.
 fn sidecar(path: &str) -> String {
     format!("{path}{SIDECAR_SUFFIX}")
+}
+
+/// Whether `path` and the notes beside it are both regular files, neither a folder nor a link,
+/// which is when the notes follow the file as it moves or goes.
+fn has_sidecar(root: &Root, path: &str) -> bool {
+    regular_file(root, path) && regular_file(root, &sidecar(path))
+}
+
+fn regular_file(root: &Root, path: &str) -> bool {
+    root.entry_path(path, true)
+        .is_ok_and(|entry| fs::symlink_metadata(entry).is_ok_and(|metadata| metadata.is_file()))
 }
 
 /// Logs a sidecar that could not follow its file. The file itself already
@@ -616,8 +630,11 @@ pub(super) async fn delete(
             return Err(ApiError::bad(EMPTY_PATH));
         }
         root.entry_path(&request.path, request.include_ignored)?;
+        let noted = has_sidecar(root, &request.path);
         root.delete(&request.path)?;
-        follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
+        if noted {
+            follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
