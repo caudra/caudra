@@ -320,7 +320,8 @@ pub(super) async fn play_ticket(
     let scope = play_scope(
         &state.frame_prefix,
         &id,
-        &request.file,
+        &request.file.path,
+        request.file.include_ignored,
         request.v.as_deref(),
     );
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
@@ -351,7 +352,13 @@ pub(super) async fn play(
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = play_scope(&state.frame_prefix, &id, &query, version.v.as_deref());
+    let scope = play_scope(
+        &state.frame_prefix,
+        &id,
+        &query.path,
+        query.include_ignored,
+        version.v.as_deref(),
+    );
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
@@ -375,10 +382,16 @@ pub(super) async fn play(
     Ok(media::playback(response, kind))
 }
 
-/// Where a play ticket for `file` opens it: at `version` alone, when it names
-/// one.
-fn play_scope(prefix: &str, id: &str, file: &FileQuery, version: Option<&str>) -> String {
-    let scope = file_scope(prefix, PLAY_PATH, id, &file.path, file.include_ignored);
+/// Where a play ticket for the file at `path` opens it: at `version` alone,
+/// when it names one.
+pub(crate) fn play_scope(
+    prefix: &str,
+    id: &str,
+    path: &str,
+    include_ignored: bool,
+    version: Option<&str>,
+) -> String {
+    let scope = file_scope(prefix, PLAY_PATH, id, path, include_ignored);
     match version {
         Some(version) => format!(
             "{scope}&{}",

@@ -12,6 +12,7 @@ import {
   getDocument,
   GlobalWorkerOptions,
   TextLayer,
+  type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
   type RenderTask
 } from "pdfjs-dist"
@@ -21,7 +22,15 @@ import "pdfjs-dist/web/pdf_viewer.css"
 import { useNear } from "#web/chat/near"
 import { fromBase64 } from "@/lib/base64"
 import { DEVICE_TOKEN } from "@/store/shell"
-import { downloadBlob, mediaError, mediaRequest, UNAVAILABLE } from "./client"
+import {
+  changedSince,
+  downloadBlob,
+  downloadFile,
+  mediaError,
+  mediaRequest,
+  rangedUrl,
+  UNAVAILABLE
+} from "./client"
 import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import type { PdfMedia } from "@/media/model"
@@ -32,16 +41,24 @@ const THUMBNAIL_WIDTH = 88
 const MAX_PAGE_EDGE = 4096
 const EMPTY_PAGES: number[] = []
 const PDF_TYPE = "application/pdf"
+const RANGE_CHUNK_BYTES = 64 * 1024
+/** A worktree file's ranges are larger, since each pays for an admission and a path check on the
+ * server. */
+const FILE_RANGE_CHUNK_BYTES = 256 * 1024
+const FILE_CHANGED = "This PDF changed on disk. Open it again to see the new version."
 
 function PdfPage({
   document,
   page,
   width,
+  changed,
   text = false
 }: {
   document: PDFDocumentProxy
   page: number
   width: number
+  /** Hears when the page's bytes were refused because the file changed. */
+  changed: () => void
   text?: boolean
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -85,7 +102,9 @@ function PdfPage({
         await textLayer.render()
       })
       .catch((error) => {
-        if (active) setError(mediaError(error))
+        if (!active) return
+        if (changedSince(error)) changed()
+        else setError(mediaError(error))
       })
     return () => {
       active = false
@@ -119,12 +138,14 @@ function PdfThumbnail({
   document,
   page,
   selected,
-  select
+  select,
+  changed
 }: {
   document: PDFDocumentProxy
   page: number
   selected: boolean
   select: () => void
+  changed: () => void
 }) {
   const { ref, near } = useNear()
   return (
@@ -136,7 +157,7 @@ function PdfThumbnail({
         onClick={select}
       >
         {near ? (
-          <PdfPage document={document} page={page} width={THUMBNAIL_WIDTH} />
+          <PdfPage document={document} page={page} width={THUMBNAIL_WIDTH} changed={changed} />
         ) : (
           <div style={{ width: THUMBNAIL_WIDTH, height: THUMBNAIL_WIDTH * 1.414 }} />
         )}
@@ -146,11 +167,22 @@ function PdfThumbnail({
   )
 }
 
-/** Shows `item`, or the PDF whose bytes `data` holds in base64. */
-export default function PdfViewer({ item, data }: { item: PdfMedia; data?: string }) {
+/** Shows `item`, or the PDF whose bytes `data` holds in base64. A worktree file is read in
+ * ranges of one version: the one its source names, after which `changed` hears when the file
+ * has left it, or else the one a probe finds, read again once the file has left it. */
+export default function PdfViewer({
+  item,
+  data,
+  changed
+}: {
+  item: PdfMedia
+  data?: string
+  changed?: () => void
+}) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [downloading, setDownloading] = useState(false)
+  const [reloads, setReloads] = useState(0)
   const [page, setPage] = useState(1)
   const [zoom, setZoom] = useState(1)
   const [thumbnails, setThumbnails] = useState(false)
@@ -163,15 +195,24 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
   const stage = useRef<HTMLDivElement>(null)
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
+  const source = item.source
+  const version = source?.type === "file" ? source.version : undefined
   let url: string | null = null
   let sourceError = UNAVAILABLE
   try {
-    url = item.source ? sourceUrl(item.source, worktree(), node, instance) : null
+    url = source ? sourceUrl(source, worktree(), node, instance) : null
   } catch (error) {
     sourceError = mediaError(error)
   }
+  const stale = () => {
+    if (source?.type === "file" && version === undefined) setReloads((count) => count + 1)
+    else if (changed) changed()
+    else setError(FILE_CHANGED)
+  }
+  const failed = (error: unknown) => (changedSince(error) ? stale() : setError(mediaError(error)))
   useEffect(() => {
-    let active = true
+    const controller = new AbortController()
+    let loading: PDFDocumentLoadingTask | undefined
     setDocument(null)
     setPage(1)
     setError(null)
@@ -179,36 +220,42 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
       setError(sourceError)
       return
     }
-    const token = localStorage.getItem(DEVICE_TOKEN)
-    const loading = getDocument({
-      ...(data
+    void (async () => {
+      const token = localStorage.getItem(DEVICE_TOKEN)
+      const bytes = data
         ? { data: fromBase64(data) }
-        : { url: url!, httpHeaders: token ? { Authorization: `Bearer ${token}` } : {}, withCredentials: false }),
-      disableStream: true,
-      disableAutoFetch: true,
-      rangeChunkSize: 64 * 1024,
-      disableFontFace: true,
-      useSystemFonts: true,
-      useWasm: false
+        : {
+            url: await rangedUrl(source!, controller.signal, worktree(), node, instance),
+            httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
+            withCredentials: false
+          }
+      if (controller.signal.aborted) return
+      const task = getDocument({
+        ...bytes,
+        disableStream: true,
+        disableAutoFetch: true,
+        rangeChunkSize: source?.type === "file" ? FILE_RANGE_CHUNK_BYTES : RANGE_CHUNK_BYTES,
+        disableFontFace: true,
+        useSystemFonts: true,
+        useWasm: false
+      })
+      loading = task
+      task.onPassword = () => {
+        if (!controller.signal.aborted)
+          setError("This PDF is password-protected. Download it to open it in a PDF reader.")
+        controller.abort()
+        void task.destroy()
+      }
+      const pdf = await task.promise
+      if (!controller.signal.aborted) setDocument(pdf)
+    })().catch((error) => {
+      if (!controller.signal.aborted) failed(error)
     })
-    loading.onPassword = () => {
-      if (active)
-        setError("This PDF is password-protected. Download it to open it in a PDF reader.")
-      active = false
-      void loading.destroy()
-    }
-    void loading.promise
-      .then((pdf) => {
-        if (active) setDocument(pdf)
-      })
-      .catch((error) => {
-        if (active) setError(mediaError(error))
-      })
     return () => {
-      active = false
-      void loading.destroy()
+      controller.abort()
+      void loading?.destroy()
     }
-  }, [url, data, sourceError])
+  }, [url, version, data, sourceError, reloads])
   useEffect(() => {
     if (!stage.current) return
     const observer = new ResizeObserver(([entry]) =>
@@ -245,7 +292,7 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
           if (pages[0]) setPage(pages[0])
         }
       })().catch((error) => {
-        if (active) setError(mediaError(error))
+        if (active) failed(error)
       })
     }, 200)
     return () => {
@@ -328,11 +375,15 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
           onClick={() => {
             const name = item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`
             if (data) return downloadBlob(new Blob([fromBase64(data)], { type: PDF_TYPE }), name)
-            if (!url) return
+            if (!url || !source) return
             setDownloading(true)
-            void mediaRequest(url)
-              .then((response) => response.blob())
-              .then((blob) => downloadBlob(blob, name))
+            void (
+              source.type === "file"
+                ? downloadFile(source, worktree(), node, instance)
+                : mediaRequest(url)
+                    .then((response) => response.blob())
+                    .then((blob) => downloadBlob(blob, name))
+            )
               .catch((error) => setError(mediaError(error)))
               .finally(() => setDownloading(false))
           }}
@@ -385,6 +436,7 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
                 page={index + 1}
                 selected={page === index + 1}
                 select={() => goTo(index + 1)}
+                changed={stale}
               />
             ))}
           </nav>
@@ -396,6 +448,7 @@ export default function PdfViewer({ item, data }: { item: PdfMedia; data?: strin
               document={document}
               page={page}
               width={Math.min(width, 1000) * zoom}
+              changed={stale}
               text
             />
           )}

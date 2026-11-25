@@ -7,6 +7,9 @@ import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
 const NEXT_HASH = "b".repeat(64)
+const VERSION = "c".repeat(32)
+const NEXT_VERSION = "d".repeat(32)
+const STREAMED_BYTES = 9 * 1024 * 1024
 const ORIGINAL = "original\n"
 const EDITED = "edited\n"
 const EXTERNAL = "external\n"
@@ -99,6 +102,27 @@ describe("file drafts and save conflicts", () => {
 
   test("invalid UTF-8 is not silently decoded and written with replacement characters", () => {
     expect(snapshot({ status: 200, hash: HASH, etag: HASH, binary: false, bytes: new Uint8Array([0xff]).buffer, contentType: "text/plain", contentRange: null }).kind).toBe("binary")
+  })
+})
+
+describe("streamed files", () => {
+  const stream = (version: string) => ({ kind: "stream" as const, contentType: "application/pdf", bytes: STREAMED_BYTES, version })
+  const changed: Document = { ...doc(""), snapshot: stream(VERSION), issue: "external" }
+  const failed: Document = { ...doc(""), snapshot: stream(VERSION), issue: "removed", error: FAILURE }
+
+  test.each<[string, Document, string, boolean, Document["issue"]]>([
+    ["the version it holds keeps a changed file noticed", changed, VERSION, false, "external"],
+    ["the version it holds clears a failed read", failed, VERSION, false, null],
+    ["a new version replaces it", changed, NEXT_VERSION, false, null],
+    ["a reload replaces it at any version", changed, VERSION, true, null],
+  ])("%s", (_, held, version, reload, issue) => {
+    const received = receiveSnapshot(held, stream(version), reload)
+    expect(received.snapshot).toEqual(stream(version))
+    expect(received).toMatchObject({ issue, error: null })
+  })
+
+  test("a draft whose file became a stream keeps its edits and notices the change", () => {
+    expect(receiveSnapshot(doc(EDITED), stream(VERSION))).toMatchObject({ draft: EDITED, snapshot: text(), issue: "external" })
   })
 })
 

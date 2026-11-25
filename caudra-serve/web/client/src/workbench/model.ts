@@ -4,10 +4,12 @@ import { errorMessage } from "@/lib/error-message"
 import { within } from "@/lib/paths"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
-import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
+import type { GitEntry, GitStatus, Stream, Tree, TreeEntry } from "./schema"
 
 export const SHORT_HASH = 7
 export const PICK_WORKTREE = "Pick a project or worktree to browse its files and changes."
+/** What a tab streaming a file says once the file has left the version it shows. */
+export const CHANGED_ON_DISK = "The file changed on disk."
 export const OUTSIDE_PROJECTS =
   "This session runs outside every listed project. Pick a project or worktree to browse its files and changes. The session keeps running."
 
@@ -40,7 +42,10 @@ export function browsable(project: Project): Worktree[] {
 
 export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean; annotated?: true }
 export type TextSnapshot = { kind: "text"; contents: string; hash: string }
-export type Snapshot = TextSnapshot | { kind: "binary"; bytes: number; contentType: string; hash: string }
+/** A PDF, audio or video file past what a read holds, which its viewer streams at the version a
+ * probe named. It has no hash until a read at that version hashes it. */
+export type StreamSnapshot = Stream & { kind: "stream"; hash?: undefined }
+export type Snapshot = TextSnapshot | { kind: "binary"; bytes: number; contentType: string; hash: string } | StreamSnapshot
 export type Document = {
   path: string
   snapshot: Snapshot | null
@@ -157,7 +162,10 @@ export function snapshot(read: Exclude<FileRead, { status: 304 }>): Snapshot {
   }
 }
 
+/** `document` holding `next`. A stream at the version it holds only clears a failed read, so a
+ * changed file stays noticed until its new version arrives or `reload` asks for it. */
 export function receiveSnapshot(document: Document, next: Snapshot, reload = false): Document {
+  if (!reload && !document.error && next.kind === "stream" && document.snapshot?.kind === "stream" && next.version === document.snapshot.version) return document
   if (!reload && (dirty(document) || document.saving) && !(next.kind === "text" && next.contents === document.draft)) {
     return next.hash === document.snapshot?.hash ? document : { ...document, issue: document.issue === "conflict" ? "conflict" : "external" }
   }

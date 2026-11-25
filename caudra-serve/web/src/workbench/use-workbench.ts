@@ -7,7 +7,7 @@ import { within } from "@/lib/paths"
 import { Listings } from "./listings"
 import { shared } from "@/lib/share"
 import type { Socket } from "@/transport/socket"
-import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
+import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document, type Snapshot } from "@/workbench/model"
 import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 
 const RECONNECT_DELAY = 1500
@@ -18,6 +18,8 @@ const DRAFT_BACKUP_DELAY = 300
 /** The statuses of a worktree the server does not serve: unknown, or a
  * folder a terminal opened once terminals were turned off. */
 const UNSERVED: ReadonlySet<number> = new Set([403, 404])
+const TOO_LARGE = 413
+const NOT_STREAMED = 415
 
 /** What the watch last told: the paths that changed, whether the
  * repository's own state moved, and whether anything may have changed.
@@ -25,6 +27,17 @@ const UNSERVED: ReadonlySet<number> = new Set([403, 404])
 export type Batch = { sequence: number; moved: number; paths: ReadonlySet<string>; git: boolean; all: boolean }
 
 const FIRST_BATCH: Batch = { sequence: 0, moved: 0, paths: new Set(), git: true, all: true }
+
+/** What a tab shows of `path` once its read was refused with `error`: past what a read holds, a
+ * PDF, audio or video file its viewer streams, and otherwise the refusal. */
+async function streamed(client: ReturnType<typeof workbenchClient>, path: string, includeIgnored: boolean, error: unknown): Promise<Snapshot> {
+  if (!(error instanceof WorkbenchError && error.status === TOO_LARGE)) throw error
+  try {
+    return { kind: "stream", ...await client.probe(path, includeIgnored) }
+  } catch (refusal) {
+    throw refusal instanceof WorkbenchError && refusal.status === NOT_STREAMED ? error : refusal
+  }
+}
 
 /** The tree, status and open files of the worktree `key` names, with drafts
  * kept in this tab's session storage under that key. While `active`, a watch
@@ -67,11 +80,12 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     const request = (reads.current.get(path) ?? 0) + 1
     reads.current.set(path, request)
     const held = docs.current[path]
-    const etag = !reload && held?.snapshot && !held.issue && !held.error ? `"${held.snapshot.hash}"` : undefined
+    const etag = !reload && held?.snapshot?.hash && !held.issue && !held.error ? `"${held.snapshot.hash}"` : undefined
     try {
       const next = await client.read(path, { include_ignored: includeIgnored, etag })
-      if (reads.current.get(path) !== request || next.status === 304) return
-      update(path, document => receiveSnapshot(document, snapshot(next), reload))
+        .then(reply => reply.status === 304 ? null : snapshot(reply), (error: unknown) => streamed(client, path, includeIgnored, error))
+      if (reads.current.get(path) !== request || next === null) return
+      update(path, document => receiveSnapshot(document, next, reload))
     } catch (error) {
       if (reads.current.get(path) !== request) return
       update(path, document => ({ ...document, issue: error instanceof WorkbenchError && error.status === 404 ? "removed" : document.issue, error: errorMessage(error) }))

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { DownloadIcon } from "lucide-react"
 
-import { downloadBlob, mediaError, mediaRequest } from "./client"
+import { downloadBlob, downloadFile, mediaError, mediaRequest } from "./client"
 import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import type { MediaSource } from "@/media/model"
@@ -33,6 +33,8 @@ export function Download({
           setBusy(true)
           setError("")
           void (async () => {
+            if (contents === undefined && source.type === "file")
+              return downloadFile(source, worktree(), node, instance, controller.signal)
             const result =
               contents === undefined
                 ? await boundedBlob(
