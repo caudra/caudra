@@ -51,7 +51,7 @@ const OUT_OF_TURN: &str = "a memory frame came out of turn";
 const NO_COLLECTION: &str = "the frame names no valid collection";
 const MANIFEST_TOO_LONG: &str = "a memory manifest named more notes than the hub takes";
 /// How many notes one manifest names at most, over all its pages.
-const MAX_MANIFEST_NOTES: usize = 65_536;
+pub(super) const MAX_MANIFEST_NOTES: usize = 65_536;
 /// How many bytes of note names one manifest carries at most, over all its
 /// pages.
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;

@@ -35,7 +35,7 @@ use super::{FIRST_EPOCH, HUB_LABEL, Rig, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
-use crate::link::memory::NodeMemory;
+use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
 use crate::link::registry::node_id;
 use crate::link::{LinkHub, hello};
@@ -563,6 +563,33 @@ async fn a_manifest_in_pages_is_answered_once_its_last_page_came() {
         matches!(&frames[..], [SyncFrame::Note { name, .. }] if name == SETTLED),
         "{frames:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_over_the_cap_across_its_pages_closes_the_channel() {
+    let (mut wire, _) = Wire::hello(true).await;
+    let half = MAX_MANIFEST_NOTES / 2 + 1;
+    for page in 0..2 {
+        let held = (0..half)
+            .map(|note| (format!("{page}-{note}.md"), Held::default()))
+            .collect();
+        let manifest = SyncFrame::Manifest {
+            collection: TEAM.to_owned(),
+            held,
+            missing: BTreeSet::new(),
+            done: false,
+        };
+        write_frame(&mut wire.channel, &manifest).await.unwrap();
+    }
+
+    time::timeout(WAIT, async {
+        while let Ok(Some(_)) = read_frame(&mut wire.channel).await {}
+    })
+    .await
+    .expect(STILL_SYNCING);
+    let hub = Arc::clone(&wire.hub);
+    let node = wire.process.key.clone();
+    task::block_in_place(|| eventually(STILL_SYNCING, || !hub.syncs_memory(&node)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
