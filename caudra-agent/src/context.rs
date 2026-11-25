@@ -1537,11 +1537,11 @@ mod tests {
             ..ContextInventory::default()
         };
         let view = Block {
-            hidden: 0,
             lines: vec![Line {
                 part: Part::leaf(0),
                 text: MEMORY_LINE.into(),
             }],
+            ..Block::default()
         };
         let system = format!("{SYSTEM_TEXT}\n\n{}", view.render());
         let messages = messages();

@@ -27,6 +27,7 @@ use jiff::Timestamp;
 use thiserror::Error;
 use tracing::{info, warn};
 
+use super::index;
 use super::search::{self, Candidate, Document, Hit};
 use super::tree::{self, Block, Leaf, LeafKind, Part, Tree, VIEW};
 
@@ -736,6 +737,25 @@ impl MemoryStore {
         Ok(tree.block(&tree.fold(budget), budget))
     }
 
+    /// [`Self::view_within`] headed by the current rows of the topic index
+    /// once the view folds, the tree's lines folded into the room the rows
+    /// leave.
+    pub fn view_indexed(&self, budget: usize) -> Result<Block, MemoryError> {
+        let tree = self.load()?.tree;
+        let parts = tree.fold(budget);
+        if !index::folds(&tree, &parts, budget) {
+            return Ok(tree.block(&parts, budget));
+        }
+        let rows = index::shown(&self.journal().index(&self.scope)?);
+        if rows.is_empty() {
+            return Ok(tree.block(&parts, budget));
+        }
+        let room = budget.saturating_sub(rows.iter().map(|row| index::row_size(row)).sum());
+        let mut block = tree.block(&tree.fold(room), room);
+        block.index = rows;
+        Ok(block)
+    }
+
     /// The live notes as the journal last recorded them.
     pub fn current(&self) -> Result<Vec<Entry>, MemoryError> {
         Ok(self.journal().current(&self.scope)?)
@@ -1045,6 +1065,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::memory_groups::{Expected, Ledger};
+    use caudra_storage::memory_index::IndexRow;
 
     use super::*;
 
@@ -1066,6 +1087,10 @@ mod tests {
     const SAME_SIZE_EDIT: &str = "# Alpha\nfirst BODY\n";
     const GROUP_BODY: &str = "# Alpha\nrevised\n";
     const TARGET: &str = "target.md";
+    /// Too few bytes for eight short notes a line each.
+    const FOLDING_BUDGET: usize = 250;
+    const INDEX_TOPIC: &str = "alpha";
+    const INDEX_CUE: &str = "write the first body";
     const CRASHED: &str = "the process stopped mid group";
     const CONFIRM_APPENDED: &str =
         "a confirmation must leave the journal and the view as they were";
@@ -1473,6 +1498,34 @@ mod tests {
             2,
             "{READ_ONCE}"
         );
+    }
+
+    #[test_case(FOLDING_BUDGET, true ; "a_view_that_folds_opens_with_its_index")]
+    #[test_case(VIEW, false ; "a_view_with_a_line_per_entry_gets_none")]
+    fn the_index_heads_only_a_view_that_folds(budget: usize, indexed: bool) {
+        let fixture = fixture();
+        for index in 0..8 {
+            fixture
+                .store
+                .write(&format!("{index}.md"), BODY, &session())
+                .unwrap();
+        }
+        let row = IndexRow {
+            topic: INDEX_TOPIC.to_owned(),
+            cue: INDEX_CUE.to_owned(),
+            names: vec!["0.md".to_owned()],
+        };
+        fixture
+            .store
+            .journal()
+            .replace_index(SCOPE, &[row], None)
+            .unwrap();
+
+        let view = fixture.store.view_indexed(budget).unwrap();
+
+        assert_eq!(!view.index.is_empty(), indexed);
+        assert!(view.size() <= budget);
+        assert_eq!(Block::parse(&view.render()), Some(view));
     }
 
     #[test]

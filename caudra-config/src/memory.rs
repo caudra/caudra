@@ -12,6 +12,8 @@ pub const MEMORY_TABLE: &str = "memory";
 pub const COLLECTIONS_TABLE: &str = "memory.collections";
 const HOME_PREFIX: &str = "~/";
 const CATCH_ALL_PREFIX: &str = "**";
+/// Whether a project keeps a topic index when `[memory] index` is unset.
+pub const INDEX_DEFAULT: bool = false;
 
 /// The `[memory]` table as written. Global-only, so a repository cannot move
 /// its notes into a collection other projects read, or read theirs.
@@ -20,6 +22,7 @@ const CATCH_ALL_PREFIX: &str = "**";
 pub struct MemoryFileConfig {
     pub global_dir: Option<String>,
     pub global_decisions: Option<bool>,
+    pub index: Option<bool>,
     pub collections: Option<Vec<CollectionRuleFile>>,
 }
 
@@ -35,6 +38,7 @@ impl MemoryFileConfig {
     pub(crate) fn merge(&mut self, overlay: Self) {
         self.global_dir = overlay.global_dir.or(self.global_dir.take());
         self.global_decisions = overlay.global_decisions.or(self.global_decisions);
+        self.index = overlay.index.or(self.index);
         self.collections = overlay.collections.or(self.collections.take());
     }
 }
@@ -47,6 +51,9 @@ pub struct MemoryConfig {
     pub global_dir: Option<PathBuf>,
     /// Lets the decision engine read global notes.
     pub global_decisions: bool,
+    /// Keeps a topic index at the head of a project's memory view, which
+    /// dreams write and recall reads.
+    pub index: bool,
     pub collections: Vec<CollectionRule>,
 }
 
@@ -99,6 +106,16 @@ impl MemoryConfig {
             choices: &[],
             description: "Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` and a dream's decision features may judge them. When off, the engine reads only project notes",
         },
+        ConfigField {
+            name: "index",
+            ty: "bool",
+            default: ConfigValue::Bool(INDEX_DEFAULT),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index",
+        },
     ];
 
     pub const COLLECTION_FIELDS: &[ConfigField] = &[
@@ -138,6 +155,7 @@ impl MemoryConfig {
         Ok(Self {
             global_dir,
             global_decisions: file.global_decisions.unwrap_or_default(),
+            index: file.index.unwrap_or(INDEX_DEFAULT),
             collections,
         })
     }

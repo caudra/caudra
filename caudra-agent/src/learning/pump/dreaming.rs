@@ -119,6 +119,7 @@ impl Shared {
                 let index = reach
                     .places
                     .iter()
+                    .filter(|_| config.index)
                     .find(|(place, _)| *place == Place::Project)
                     .and_then(|(_, store)| {
                         IndexGround::new(store, &notes)

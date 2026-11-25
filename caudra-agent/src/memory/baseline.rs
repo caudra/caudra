@@ -42,15 +42,20 @@ pub struct MemoryBaseline {
     /// The same for each visible collection, in [`GlobalMemory`] order.
     global_through: Vec<u64>,
     key: Option<ItemId>,
+    /// Whether the view opens with the project's topic index.
+    index: bool,
 }
 
 impl MemoryBaseline {
     /// Takes the view as it is now: the collections' lines first, then the
-    /// project's in the room they leave. Reads the disk and the database.
+    /// project's in the room they leave, headed by its topic index when
+    /// `index`. Reads the disk and the database. The index changes only
+    /// here, where the prompt is rebuilt anyway, and never in a reminder.
     pub fn adopt(
         store: Option<Arc<MemoryStore>>,
         global: GlobalMemory,
         key: Option<ItemId>,
+        index: bool,
     ) -> Self {
         let sections = global.view();
         let global_size: usize = sections
@@ -62,12 +67,13 @@ impl MemoryBaseline {
             if let Err(error) = store.reconcile() {
                 warn!(scope = store.scope(), %error, "memory notes not reconciled");
             }
-            store
-                .view_within(VIEW.saturating_sub(global_size))
-                .inspect_err(
-                    |error| warn!(scope = store.scope(), %error, "memory view unavailable"),
-                )
-                .ok()
+            let room = VIEW.saturating_sub(global_size);
+            match index {
+                true => store.view_indexed(room),
+                false => store.view_within(room),
+            }
+            .inspect_err(|error| warn!(scope = store.scope(), %error, "memory view unavailable"))
+            .ok()
         });
         let view = block.as_ref().map(|block| {
             let mut view = block.render();
@@ -81,6 +87,7 @@ impl MemoryBaseline {
             store,
             global,
             key,
+            index,
         }
     }
 
@@ -108,7 +115,12 @@ impl MemoryBaseline {
         announced: Option<&str>,
     ) -> Option<String> {
         if key != self.key {
-            *self = Self::adopt(self.store.take(), mem::take(&mut self.global), key);
+            *self = Self::adopt(
+                self.store.take(),
+                mem::take(&mut self.global),
+                key,
+                self.index,
+            );
         } else {
             let collections = self.global.collections().iter().map(|global| &global.store);
             for store in self.store.iter().chain(collections) {
@@ -163,6 +175,7 @@ impl MemoryBaseline {
                 open_store(documents.as_ref(), state.as_ref(), &cwd),
                 global,
                 key,
+                config.index,
             )
         })
         .await
@@ -185,7 +198,8 @@ impl MemoryBaseline {
         let mut next = self.clone();
         let (next, notice) = smol::unblock(move || {
             if retake {
-                next = Self::adopt(next.store.take(), mem::take(&mut next.global), key);
+                let index = next.index;
+                next = Self::adopt(next.store.take(), mem::take(&mut next.global), key, index);
             }
             let notice = next.drift(key, session.as_deref(), announced.as_deref());
             (next, notice)
@@ -290,6 +304,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::memory_index::IndexRow;
 
     use super::*;
     use crate::memory::global::tests::{
@@ -305,6 +320,13 @@ mod tests {
     const SUMMARY: &str = "summary";
     const FIRST_GLOBAL: &str = "first-global.md";
     const LATER_GLOBAL: &str = "later-global.md";
+    /// Notes of a line each that hold more than the view.
+    const FOLDING_NOTES: usize = 70;
+    const LINE_BODY_BYTES: usize = 480;
+    const FIRST_TOPIC: &str = "first-topic";
+    const LATER_TOPIC: &str = "later-topic";
+    const INDEX_CUE: &str = "a task that needs the first note";
+    const INDEXED_NOTE: &str = "note-0.md";
 
     struct Fixture {
         state: TempDir,
@@ -362,6 +384,7 @@ mod tests {
             Some(Arc::clone(&fixture.store)),
             GlobalMemory::default(),
             None,
+            false,
         );
         let view = baseline.view().unwrap().to_owned();
 
@@ -376,12 +399,57 @@ mod tests {
     }
 
     #[test]
+    fn the_index_changes_only_when_the_view_is_taken_again() {
+        let fixture = fixture();
+        let body = format!("# Heading\n{}\n", "x".repeat(LINE_BODY_BYTES));
+        for index in 0..FOLDING_NOTES {
+            fixture
+                .store
+                .write(
+                    &format!("note-{index}.md"),
+                    &body,
+                    &EntryOrigin::Session(OTHER.to_owned()),
+                )
+                .unwrap();
+        }
+        let index = |topic: &str| {
+            let row = IndexRow {
+                topic: topic.to_owned(),
+                cue: INDEX_CUE.to_owned(),
+                names: vec![INDEXED_NOTE.to_owned()],
+            };
+            fixture
+                .store
+                .journal()
+                .replace_index(SCOPE, &[row], None)
+                .unwrap();
+        };
+        index(FIRST_TOPIC);
+        let mut baseline = MemoryBaseline::adopt(
+            Some(Arc::clone(&fixture.store)),
+            GlobalMemory::default(),
+            None,
+            true,
+        );
+        let view = baseline.view().unwrap().to_owned();
+
+        index(LATER_TOPIC);
+
+        assert!(view.contains(FIRST_TOPIC));
+        assert_eq!(baseline.drift(None, Some(OWN), None), None);
+        assert_eq!(baseline.view(), Some(view.as_str()));
+        baseline.drift(compacted(), Some(OWN), None);
+        assert!(baseline.view().unwrap().contains(LATER_TOPIC));
+    }
+
+    #[test]
     fn own_notes_alone_need_no_reminder() {
         let fixture = fixture();
         let mut baseline = MemoryBaseline::adopt(
             Some(Arc::clone(&fixture.store)),
             GlobalMemory::default(),
             None,
+            false,
         );
 
         fixture.write("mine.md", OWN);
@@ -396,6 +464,7 @@ mod tests {
             Some(Arc::clone(&fixture.store)),
             GlobalMemory::default(),
             None,
+            false,
         );
         fixture.write("theirs.md", OTHER);
         let notice = baseline.drift(None, Some(OWN), None).unwrap();
@@ -414,7 +483,7 @@ mod tests {
 
     #[test]
     fn without_a_store_there_is_no_view_or_reminder() {
-        let mut baseline = MemoryBaseline::adopt(None, GlobalMemory::default(), None);
+        let mut baseline = MemoryBaseline::adopt(None, GlobalMemory::default(), None, false);
 
         assert_eq!(baseline.view(), None);
         assert_eq!(baseline.drift(compacted(), None, None), None);
@@ -428,6 +497,7 @@ mod tests {
             Some(Arc::clone(&fixture.store)),
             GlobalMemory::default(),
             None,
+            false,
         );
         for index in 0..entries {
             fixture.write(&format!("note-{index}.md"), OTHER);
@@ -452,7 +522,8 @@ mod tests {
         target
             .write(FIRST_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
             .unwrap();
-        let mut baseline = MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None);
+        let mut baseline =
+            MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None, false);
         let view = baseline.view().unwrap().to_owned();
 
         target
@@ -473,7 +544,8 @@ mod tests {
         let fixture = fixture();
         fixture.write("project.md", OTHER);
         let global = adversarial(&fixture.state_dir(), fixture.project.path(), true);
-        let mut baseline = MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None);
+        let mut baseline =
+            MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None, false);
 
         let private = MemoryStore::global(
             &fixture.state_dir(),

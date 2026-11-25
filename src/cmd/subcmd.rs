@@ -2069,6 +2069,7 @@ pub fn prompt(
                 open_memory_store(documents, Some(&storage), &cwd),
                 global,
                 None,
+                config.agent.memory.index,
             );
             let system = build_system_prompt(
                 &instructions,

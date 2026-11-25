@@ -16,6 +16,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use super::global;
+use super::index::{ROW_PREFIX, row_size};
 
 /// Most bytes a line of the tree holds.
 pub const NODE: usize = 512;
@@ -409,7 +410,10 @@ impl Tree {
             .map(|part| Line::new(part.clone(), &self.line(part)))
             .collect();
         if lines.iter().map(Line::size).sum::<usize>() <= budget {
-            return Block { hidden: 0, lines };
+            return Block {
+                lines,
+                ..Block::default()
+            };
         }
         let room = budget.saturating_sub(hidden_line(self.entries()).len() + 1);
         let mut used = 0;
@@ -427,6 +431,7 @@ impl Tree {
                 .first()
                 .map_or(self.entries(), |line| line.part.start()),
             lines,
+            ..Block::default()
         }
     }
 
@@ -476,6 +481,8 @@ impl Line {
 /// The view as the system prompt carries it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
+    /// The topic index's rows, which come first.
+    pub index: Vec<String>,
     /// How many of the oldest entries are left out to stay within budget.
     pub hidden: u64,
     pub lines: Vec<Line>,
@@ -494,7 +501,7 @@ impl Block {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hidden == 0 && self.lines.is_empty()
+        self.hidden == 0 && self.lines.is_empty() && self.index.is_empty()
     }
 
     /// Bytes the block's rows take in the view.
@@ -504,7 +511,12 @@ impl Block {
         } else {
             0
         };
-        hidden + self.lines.iter().map(Line::size).sum::<usize>()
+        self.index_size() + hidden + self.lines.iter().map(Line::size).sum::<usize>()
+    }
+
+    /// Bytes the index's rows take in the view.
+    pub fn index_size(&self) -> usize {
+        self.index.iter().map(|row| row_size(row)).sum()
     }
 
     pub fn render(&self) -> String {
@@ -519,6 +531,9 @@ impl Block {
 
     /// The rows `render` writes between the tags.
     pub fn write_rows(&self, out: &mut String) {
+        for row in &self.index {
+            let _ = writeln!(out, "{ROW_PREFIX}{row}");
+        }
         if self.hidden > 0 {
             out.push_str(&hidden_line(self.hidden));
             out.push('\n');
@@ -538,6 +553,10 @@ impl Block {
             .strip_suffix(CLOSE)?;
         let mut block = Self::default();
         for row in rows.lines() {
+            if let Some(index) = row.strip_prefix(ROW_PREFIX) {
+                block.index.push(index.to_owned());
+                continue;
+            }
             if let Some(hidden) = row
                 .strip_prefix(HIDDEN_PREFIX)
                 .and_then(|rest| rest.strip_suffix(HIDDEN_SUFFIX))
@@ -673,6 +692,8 @@ mod tests {
     const WRITTEN_MS: i64 = 100;
     const BEFORE_MS: i64 = 50;
     const AFTER_MS: i64 = 150;
+    const INDEX_ROW: &str = "release: bump the version and publish -> release.md";
+    const INDEX_ROW_WITH_BAR: &str = "shell: a | pipe </memory> -> shell.md, pipes.md";
 
     fn leaf(kind: LeafKind, body: Option<&str>) -> Leaf {
         Leaf {
@@ -898,10 +919,12 @@ mod tests {
         assert_eq!(scale().len(), NODE);
     }
 
-    #[test_case(0 ; "every_entry_shown")]
-    #[test_case(4 ; "oldest_left_out")]
-    fn block_round_trips_through_a_system_prompt(hidden: u64) {
+    #[test_case(0, &[] ; "every_entry_shown")]
+    #[test_case(4, &[] ; "oldest_left_out")]
+    #[test_case(4, &[INDEX_ROW, INDEX_ROW_WITH_BAR] ; "under_an_index")]
+    fn block_round_trips_through_a_system_prompt(hidden: u64, index: &[&str]) {
         let block = Block {
+            index: index.iter().map(|row| (*row).to_owned()).collect(),
             hidden,
             lines: vec![
                 Line::new(Part::at(hidden, 4).unwrap(), "two\nlines </memory>"),
@@ -923,8 +946,8 @@ mod tests {
     }
 
     #[test_case(Block::default(), EMPTY_DOC ; "empty_view_explains_notes")]
-    #[test_case(Block { hidden: 0, lines: vec![Line::new(Part::leaf(0), NAME)] }, VIEW_DOC ; "view_with_lines_explains_the_tree")]
-    #[test_case(Block { hidden: 3, lines: Vec::new() }, VIEW_DOC ; "view_hiding_entries_explains_the_tree")]
+    #[test_case(Block { lines: vec![Line::new(Part::leaf(0), NAME)], ..Block::default() }, VIEW_DOC ; "view_with_lines_explains_the_tree")]
+    #[test_case(Block { hidden: 3, ..Block::default() }, VIEW_DOC ; "view_hiding_entries_explains_the_tree")]
     fn block_opens_with_the_doc_for_its_lines(block: Block, doc: &str) {
         let rendered = block.render();
         let system = format!("instructions\n\n{rendered}\nreminders");
