@@ -57,6 +57,10 @@ flowchart TD
 
 Double borders mark the four lines in the view, and the label on `7+1` says its summary is still pending. Of the other lines, square corners mark those already written, and round corners with dotted edges mark those not written yet. `6+1` and `7+1` are the only pair of sibling lines in the view, so they are the next to merge, into `6+2`. That line can be written once entry 7 is summarized, and `4+4` and `0+8` can follow it.
 
+### Stale lines
+
+A summary line goes stale once a later entry rewrote, deleted or retired half or more of the entries it covers. When nothing else waits to be summarized, Caudra drops up to 2 stale lines of the view at a time, the most stale first, together with every line merged from them, and the Memory model writes them again. The new line names each note a later entry replaced, deleted or retired, with what became of it, such as `flaky-tests: retired`, and gives the rest of its space to what still holds.
+
 ## The view
 
 The main session's system prompt carries the view: at most 32 KiB of lines, about 8k tokens, oldest first, inside `<memory>` tags. A line reads `id+n|text`, with the newlines of its text turned into spaces. An entry not summarized yet shows its name and first heading after `(not summarized yet)`. A shortened example, with invented notes:
@@ -117,6 +121,27 @@ A [move](#moving-a-note) keeps the note's writer, evidence and counts. A deleted
 A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire or confirm them. Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
 
 A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them. Deleting the note hides them like its counts, and forgetting it drops them.
+
+## The topic index
+
+A project whose view no longer fits a line per entry can keep a topic index at the head of the view. Each row names a kind of task, what a request for it looks like, and up to 4 notes that task needs:
+
+```
+index|releasing: cut a release, bump the version and publish the crates -> release.md, changelog.md
+```
+
+[Dreams](/docs/learning/#dreams) write the index. A row may name only a note read in at least 2 sessions, or one that a current row already names. The index holds at most 40 rows and 4 KiB, which come out of the view's 32 KiB, so the summary lines fold into the room left. A row goes stale when a note it names changes, and leaves the view until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream.
+
+Recall reads the index too. With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine picks up to 3 rows for the request, each scored at or above `index_confidence`, 0.5 by default. When the feature is off or the engine fails, recall takes the 3 rows that share the most words with the request instead. The notes of the rows taken join the notes recall weighs, ahead of the word matches, and `memory_recall` then judges each note as usual. The index changes only when the view is taken again, never mid-session.
+
+The index is off by default:
+
+```toml
+[memory]
+index = true
+```
+
+On a 32-note test project with a 2 KiB view, the index brought 29 of the 30 notes its requests needed into recall, where the plain notes and the summary tree each brought 15, and it named no wrong notes. It also added an engine call to each recall, which took the median recall from 0.4 to 1.9 seconds.
 
 ## When the view changes
 
@@ -204,7 +229,7 @@ The `memory_nudge` decision feature is off by default and supports `shadow` and 
 
 ## Relevance from the decision engine
 
-Three [decision features](/docs/configuration/#reranking) can judge which notes matter. Each is on by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. They send note names, headings, and redacted excerpts of up to 400 bytes to that engine.
+Three [decision features](/docs/configuration/#reranking) can judge which notes matter, and a fourth, `memory_index`, picks rows of the [topic index](#the-topic-index). Each is on by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. They send note names, headings, and redacted excerpts of up to 400 bytes to that engine.
 
 | Feature | Mode | Effect |
 |---------|------|--------|

@@ -849,9 +849,10 @@ type Cues = HashMap<String, Vec<String>>;
 
 /// The project's notes `named` by its topic index, then the notes of the
 /// project and of `collections` sharing the most of a query's `words`, under
-/// one limit, leaving out those the conversation already has. A name the project holds hides a collection's note of that
-/// name, and an earlier collection's hides a later one's. Only `collections`
-/// are read, so a collection the project cannot see never reaches the pool.
+/// one limit, leaving out those the conversation already has. A name the
+/// project holds hides a collection's note of that name, and an earlier
+/// collection's hides a later one's. Only `collections` are read, so a
+/// collection the project cannot see never reaches the pool.
 fn recall_pool(
     store: &MemoryStore,
     collections: &[GlobalStore],
