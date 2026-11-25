@@ -169,8 +169,8 @@ impl Book {
     }
 
     /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
-    /// recalculated once it passed the bounds and its formulas passed Excel's limits. Pairs with
-    /// [`Book::to_bytes`].
+    /// recalculated once it passed the bounds, the cell bound before IronCalc models it, and its
+    /// formulas passed Excel's limits. Pairs with [`Book::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > MAX_ENGINE_BYTES {
@@ -182,6 +182,15 @@ impl Book {
         }
         let workbook: Workbook =
             bitcode::decode(bytes).map_err(|error| engine(format!("{UNDECODABLE}: {error}")))?;
+        let cells = workbook
+            .worksheets
+            .iter()
+            .flat_map(|sheet| sheet.sheet_data.cells())
+            .take(MAX_CELLS + 1)
+            .count();
+        if cells > MAX_CELLS {
+            return Err(SheetError::TooManyCells);
+        }
         check_formulas(&workbook)?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, Vec::new());
@@ -526,11 +535,13 @@ fn rule_formulas(rule: &CfRule) -> Vec<&str> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use ironcalc::base::types::Cell;
     use test_case::test_case;
 
     use super::*;
 
     const SHEET: &str = "Q1";
+    const UNKNOWN_LOCALE: &str = "xx";
     pub const LONG_TEXT_BYTES: usize = 1024 * 1024;
     const LONG_TEXT: &str = "x";
     const REPEAT_LONG_TEXT: &str = "=A1";
@@ -560,6 +571,23 @@ pub(super) mod tests {
             .chain(rows.map(|row| (row, 2, REPEAT_LONG_TEXT)))
             .collect();
         book(&cells)
+    }
+
+    /// Its locale is one IronCalc refuses as it models the workbook, so only a refusal before
+    /// that names the cells.
+    #[test]
+    fn a_decoded_workbook_past_the_cell_bound_is_refused_before_ironcalc_models_it() {
+        let mut workbook = book(&[]).model.workbook.clone();
+        for row in 1..=i32::try_from(MAX_CELLS).unwrap() + 1 {
+            workbook.worksheets[0]
+                .sheet_data
+                .set_cell(row, 1, Cell::NumberCell { v: 1.0, s: 0 });
+        }
+        workbook.settings.locale = UNKNOWN_LOCALE.to_owned();
+        assert_eq!(
+            Book::from_bytes(&bitcode::encode(&workbook)).err(),
+            Some(SheetError::TooManyCells)
+        );
     }
 
     #[test]

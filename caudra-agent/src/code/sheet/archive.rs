@@ -10,7 +10,8 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
-use super::{MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError, formula};
+use super::address::Address;
+use super::{MAX_CELLS, MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError, formula};
 
 const TABLES: &str = "tables";
 const DATA_VALIDATION: &str = "data validation";
@@ -76,10 +77,17 @@ const DROPPED_BOOK_SETTINGS: &[(&str, &str, &str)] = &[
 ];
 /// The values that set a boolean attribute.
 const SET: &[&str] = &["1", "true"];
+const CELL: &str = "c";
+const FORMULA: &str = "f";
+const FORMULA_KIND: &str = "t";
+const ARRAY_FORMULA: &str = "array";
+/// The attribute naming the cells an array formula spills into.
+const SPILL_RANGE: &str = "ref";
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
 /// each once, in the order first met. A formula of a worksheet or a defined name past Excel's
-/// limits refuses the workbook. Runs in the engine's process only: another asks
+/// limits refuses the workbook, as do worksheets holding more than [`MAX_CELLS`] cells, before
+/// IronCalc makes any of them. Runs in the engine's process only: another asks
 /// [`Engine::inspect`](super::engine::Engine::inspect).
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -97,6 +105,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     let worksheets = worksheet_parts(&mut archive)?;
     let mut dropped = Vec::new();
     let mut unpacked = 0u64;
+    let mut cells = 0u64;
     for index in 0..archive.len() {
         let mut part = archive
             .by_index(index)
@@ -113,8 +122,14 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
                 let mut markup = Vec::new();
                 limited.read_to_end(&mut markup)?;
                 formula::check_part(&name, &markup, |element| {
+                    if worksheet {
+                        cells = cells.saturating_add(cells_of(element));
+                    }
                     note_element(&mut dropped, element, worksheet);
                 })?;
+                if cells > MAX_CELLS as u64 {
+                    return Err(SheetError::TooManyCells);
+                }
                 markup.len() as u64
             }
             false => io::copy(&mut limited, &mut io::sink())?,
@@ -179,6 +194,25 @@ fn worksheet_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<HashSet<St
     }
 }
 
+/// The cells IronCalc makes or marks for a worksheet's `element`: one for a cell, and for an
+/// array formula, each cell its range spills into.
+fn cells_of(element: &BytesStart) -> u64 {
+    let value = |key| {
+        let attribute = element.try_get_attribute(key).ok().flatten()?;
+        attribute
+            .normalized_value(XmlVersion::Implicit1_0)
+            .ok()
+            .map(Cow::into_owned)
+    };
+    match element.local_name().as_ref() {
+        CELL => 1,
+        FORMULA if value(FORMULA_KIND).as_deref() == Some(ARRAY_FORMULA) => value(SPILL_RANGE)
+            .and_then(|range| Address::parse(&range).ok()?.rect)
+            .map_or(0, |rect| rect.cells()),
+        _ => 0,
+    }
+}
+
 fn note(dropped: &mut Vec<&'static str>, feature: &'static str) {
     if !dropped.contains(&feature) {
         dropped.push(feature);
@@ -230,6 +264,7 @@ pub(super) mod tests {
 
     const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
     const SHEET_END: &str = "</worksheet>";
+    const EMPTY_CELL: &str = "<c r=\"A1\"/>";
     const SHEET_DATA_END: &str = "</sheetData>";
     const WORKSHEET_RELATIONSHIP: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
@@ -436,6 +471,25 @@ pub(super) mod tests {
             Saved::Named(feature) => assert!(!written && named == [feature], "{named:?}"),
             Saved::Unnamed => assert!(!written && named.is_empty(), "{named:?}"),
         }
+    }
+
+    /// A worksheet holding `cells`.
+    fn sheet_with(cells: &str) -> Vec<u8> {
+        archive(&[(
+            SHEET_PART,
+            format!("<worksheet><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>")
+                .as_bytes(),
+        )])
+    }
+
+    #[test_case(&EMPTY_CELL.repeat(MAX_CELLS), Ok(Vec::new()) ; "at_the_bound")]
+    #[test_case(&EMPTY_CELL.repeat(MAX_CELLS + 1), Err(SheetError::TooManyCells) ; "past_the_bound")]
+    #[test_case("<c r=\"A1\"><f t=\"array\" ref=\"A1:XFD1048576\">1</f></c>", Err(SheetError::TooManyCells) ; "an_array_formula_spilling_past_the_bound")]
+    fn inspection_counts_the_cells_ironcalc_would_make(
+        cells: &str,
+        expected: Result<Vec<&str>, SheetError>,
+    ) {
+        assert_eq!(inspect(&sheet_with(cells)), expected);
     }
 
     #[test]
