@@ -1847,6 +1847,7 @@ pub(super) mod tests {
                 created_ms: START_MS,
                 lease_owner: None,
                 lease_expires_ms: None,
+                through: Some(part.end()),
             });
             self
         }
@@ -1868,6 +1869,7 @@ pub(super) mod tests {
                 created_ms: START_MS,
                 lease_owner: Some(OWNER.to_owned()),
                 lease_expires_ms: Some(i64::MAX),
+                through: None,
             });
             self
         }

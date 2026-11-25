@@ -2073,9 +2073,10 @@ async fn report_arm(bench: &IndexFixture, topics: &[IndexRow], arm: Arm, label: 
     let store = note_store(state.path(), &written);
     build_tree(&store, &bench.notes, arm != Arm::Plain);
     if arm == Arm::Indexed {
+        let read = store.live_seqs().unwrap();
         store
             .journal()
-            .replace_index(store.scope(), topics, None)
+            .replace_index(store.scope(), topics, &read, None)
             .expect(INDEX_FIXTURE_INVALID);
     }
     let view = match arm {
@@ -2164,7 +2165,7 @@ fn build_tree(store: &MemoryStore, notes: &[FixtureNote], summaries: bool) {
                 .claim(scope, level, index, TREE_OWNER, 0, TREE_LEASE_MS)
                 .expect(INDEX_FIXTURE_INVALID);
             let built = journal
-                .store_node(scope, level, index, TREE_OWNER, &text, TREE_MODEL, 0)
+                .store_node(scope, level, index, TREE_OWNER, &text, TREE_MODEL, 0, notes.len() as u64)
                 .expect(INDEX_FIXTURE_INVALID);
             assert!(claimed && built, "{INDEX_FIXTURE_INVALID}");
         }
@@ -2727,9 +2728,10 @@ fn the_index_bench_arms_differ_only_in_their_view() {
         let state = tempfile::tempdir().unwrap();
         let store = note_store(state.path(), &written);
         build_tree(&store, &bench.notes, arm != Arm::Plain);
+        let read = store.live_seqs().unwrap();
         store
             .journal()
-            .replace_index(store.scope(), &topics, None)
+            .replace_index(store.scope(), &topics, &read, None)
             .unwrap();
         match arm {
             Arm::Indexed => store.view_indexed(bench.budget),

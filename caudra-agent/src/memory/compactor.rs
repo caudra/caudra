@@ -6,7 +6,7 @@
 //! asks the model for its line and stores it. The Memory job resolves
 //! against the session's chat model, so a switch reaches the next line.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 
 use super::snapshot::{EntryStatus, statuses};
 use super::store::{MemoryError, MemoryState, MemoryStore, leaf_kind, now_ms};
-use super::tree::{NODE, Part, VIEW, entry_text, scale, stale};
+use super::tree::{NODE, Part, VIEW, entry_text, replaced_after, scale, stale};
 use crate::agent::requirements::{clean, response_text};
 use crate::agent::task_runner::ModelResolver;
 use crate::nudge::Nudge;
@@ -53,6 +53,10 @@ pub const RETRY: Duration = Duration::from_secs(10);
 /// Stale lines dropped for rebuilding at once, and only while nothing else
 /// waits to be built, so a dream that rewrote many notes starts no storm.
 pub const STALE_PER_PASS: usize = JOBS;
+/// Stale lines one pump drops for rebuilding within [`STALE_WINDOW`], so a
+/// project whose notes keep changing pays for a bounded number of rebuilds.
+pub const STALE_PER_WINDOW: usize = 8;
+pub const STALE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// Notes of a node's stretch named as replaced or retired, at most.
 const MAX_LATER: usize = 16;
 /// A reply slower than this is a failed try, so every try of a node fits
@@ -368,8 +372,11 @@ struct Job {
     part: Part,
     memory: String,
     material: Material,
-    /// What became of the stretch's notes after it.
+    /// What became of the stretch's notes after its material was written.
     later: Option<String>,
+    /// How many entries the journal held when the job was planned, all of
+    /// which the line then knows of: through its material, or `later`.
+    through: u64,
     summarizer: Arc<Summarizer>,
 }
 
@@ -382,16 +389,22 @@ impl Job {
         summarizer: &Arc<Summarizer>,
     ) -> Option<Self> {
         let tree = &state.tree;
-        let material = match part.children() {
-            None => Material::Entry(part.index),
-            Some([first, second]) => Material::Lines(
-                tree.built(&first)?.text.clone(),
-                tree.built(&second)?.text.clone(),
+        let (material, known) = match part.children() {
+            None => (Material::Entry(part.index), part.end()),
+            Some([first, second]) => (
+                Material::Lines(
+                    tree.built(&first)?.text.clone(),
+                    tree.built(&second)?.text.clone(),
+                ),
+                through_of(&state.nodes, &first)
+                    .min(through_of(&state.nodes, &second))
+                    .unwrap_or(part.start()),
             ),
         };
         Some(Self {
             memory: memory_block(&tree.context(parts, &part)),
-            later: later(&part, &state.entries, statuses),
+            later: later(&part, &state.entries, statuses, known),
+            through: state.entries.len() as u64,
             part,
             material,
             summarizer: Arc::clone(summarizer),
@@ -448,6 +461,7 @@ impl Shared {
         let mut warned: HashSet<Part> = HashSet::new();
         let mut choice = Choice::default();
         let mut lapse: Option<Task<()>> = None;
+        let mut rebuilt: VecDeque<i64> = VecDeque::new();
         // Kept across wakes, so a nudge that lands while one is handled waits
         // its turn instead of being lost.
         let mut nudged = nudge.listen();
@@ -459,7 +473,7 @@ impl Shared {
                 match self.load().await {
                     Ok(state) => {
                         let state = match building.is_empty() {
-                            true => self.unbuild_stale(state).await,
+                            true => self.unbuild_stale(state, &mut rebuilt).await,
                             false => state,
                         };
                         let lapses = self.start(
@@ -557,33 +571,43 @@ impl Shared {
     }
 
     /// Once nothing waits to be built, drops the stale view lines for
-    /// rebuilding and loads the memory again, or keeps `state` when none
-    /// went.
-    async fn unbuild_stale(&self, state: MemoryState) -> MemoryState {
+    /// rebuilding, at most [`STALE_PER_WINDOW`] within each [`STALE_WINDOW`]
+    /// as `rebuilt` counts them, and loads the memory again, or keeps
+    /// `state` when none went.
+    async fn unbuild_stale(&self, state: MemoryState, rebuilt: &mut VecDeque<i64>) -> MemoryState {
         if !state.tree.work(&state.tree.fold(VIEW)).is_empty() {
             return state;
         }
-        let (store, now_ms) = (Arc::clone(&self.store), self.timer.now_ms());
-        smol::unblock(move || {
-            let reloaded = match unbuild_stale(&store, &state, STALE_PER_PASS, now_ms) {
-                Ok(dropped) if dropped.is_empty() => return state,
-                Ok(dropped) => {
-                    let lines: Vec<String> = dropped.iter().map(Part::to_string).collect();
-                    info!(
-                        scope = store.scope(),
-                        ?lines,
-                        "stale memory lines dropped for rebuilding"
-                    );
-                    store.load()
-                }
-                Err(error) => Err(error),
-            };
-            reloaded.unwrap_or_else(|error| {
-                warn!(scope = store.scope(), %error, "stale memory lines not dropped");
+        let now_ms = self.timer.now_ms();
+        let window_ms = STALE_WINDOW.as_millis() as i64;
+        while rebuilt.front().is_some_and(|at| now_ms - at >= window_ms) {
+            rebuilt.pop_front();
+        }
+        let limit = STALE_PER_PASS.min(STALE_PER_WINDOW.saturating_sub(rebuilt.len()));
+        if limit == 0 {
+            return state;
+        }
+        let store = Arc::clone(&self.store);
+        let (state, dropped) = smol::unblock(move || {
+            let dropped = unbuild_stale(&store, &state, limit);
+            if dropped.is_empty() {
+                return (state, dropped);
+            }
+            let lines: Vec<String> = dropped.iter().map(Part::to_string).collect();
+            info!(
+                scope = store.scope(),
+                ?lines,
+                "stale memory lines dropped for rebuilding"
+            );
+            let state = store.load().unwrap_or_else(|error| {
+                warn!(scope = store.scope(), %error, "memory not reloaded after dropping stale lines");
                 state
-            })
+            });
+            (state, dropped)
         })
-        .await
+        .await;
+        rebuilt.extend(dropped.iter().map(|_| now_ms));
+        state
     }
 
     fn cool(&self, part: Part, wake: &Sender<Wake>) -> Task<()> {
@@ -659,7 +683,7 @@ impl Shared {
             step.push_str(later);
         }
         let line = self.line(&job.summarizer, &job.memory, step).await?;
-        Ok(self.store_line(&job.part, &job.summarizer, line).await?)
+        Ok(self.store_line(job, line).await?)
     }
 
     /// Up to [`TRIES`] replies in one conversation, each one too long
@@ -768,68 +792,110 @@ impl Shared {
 
     async fn store_line(
         &self,
-        part: &Part,
-        summarizer: &Summarizer,
+        job: &Job,
         line: String,
     ) -> Result<bool, MemoryError> {
-        let (level, index, owner) = (part.level, part.index, self.owner.clone());
-        let (model, now_ms) = (summarizer.model.spec(), self.timer.now_ms());
+        let (level, index, owner) = (job.part.level, job.part.index, self.owner.clone());
+        let (model, now_ms, through) = (job.summarizer.model.spec(), self.timer.now_ms(), job.through);
         self.journal(move |journal, scope| {
-            journal.store_node(scope, level, index, &owner, &line, &model, now_ms)
+            journal.store_node(scope, level, index, &owner, &line, &model, now_ms, through)
         })
         .await
     }
 }
 
-/// Drops the text of at most `limit` stale view lines of `state`, those half
-/// or more of whose entries a later entry replaced, so the summarizer writes
-/// them again. Returns the lines dropped. An entry dated after `now_ms`, as
-/// a file with a future time reconciles, counts for nothing, or the line
-/// rebuilt from it would go stale again at once.
-fn unbuild_stale(
-    store: &MemoryStore,
-    state: &MemoryState,
-    limit: usize,
-    now_ms: i64,
-) -> Result<Vec<Part>, MemoryError> {
-    let written: HashMap<Part, i64> = state
+/// Drops the text of the stale view lines of `state` that [`stale_lines`]
+/// picks, at most `limit`, and of their stale ancestors, so the summarizer
+/// writes them again. Returns the view lines dropped. A line that fails to
+/// drop is logged and skipped, so the lines dropped before it still count.
+fn unbuild_stale(store: &MemoryStore, state: &MemoryState, limit: usize) -> Vec<Part> {
+    let journal = store.journal();
+    let written: HashMap<(u32, u64), i64> = state
+        .nodes
+        .iter()
+        .map(|node| ((node.level, node.index), node.created_ms))
+        .collect();
+    let unbuild = |part: &Part| {
+        let written = written[&(part.level, part.index)];
+        journal
+            .unbuild(store.scope(), part.level, part.index, written)
+            .inspect_err(|error| {
+                warn!(scope = store.scope(), node = %part, %error, "stale memory line not dropped")
+            })
+            .unwrap_or(false)
+    };
+    let mut dropped = Vec::new();
+    for lines in stale_lines(state, &state.tree.fold(VIEW), limit) {
+        let [line, ancestors @ ..] = lines.as_slice() else {
+            continue;
+        };
+        if unbuild(line) {
+            ancestors.iter().for_each(|ancestor| {
+                unbuild(ancestor);
+            });
+            dropped.push(line.clone());
+        }
+    }
+    dropped
+}
+
+/// The stale lines among `view`, at most `limit`, by [`stale`], each first
+/// in a list followed by its built ancestors that are stale by the same
+/// rule. An ancestor still holding enough of its notes stays: its text
+/// stands until the view next needs it rebuilt.
+fn stale_lines(state: &MemoryState, view: &[Part], limit: usize) -> Vec<Vec<Part>> {
+    let through: HashMap<Part, u64> = state
         .nodes
         .iter()
         .filter(|node| node.text.is_some())
-        .map(|node| {
+        .filter_map(|node| {
             let part = Part {
                 level: node.level,
                 index: node.index,
             };
-            (part, node.created_ms)
+            Some((part, node.through?))
         })
         .collect();
-    let superseded: Vec<Option<i64>> = statuses(&state.entries)
+    let superseded: Vec<Option<u64>> = statuses(&state.entries)
         .into_iter()
         .map(|status| match status {
-            EntryStatus::Rewritten(seq) | EntryStatus::Deleted(seq) => state
-                .entries
-                .get(usize::try_from(seq).ok()?)
-                .map(|meta| meta.created_ms)
-                .filter(|&at| at <= now_ms),
+            EntryStatus::Rewritten(seq) | EntryStatus::Deleted(seq) => Some(seq),
             EntryStatus::Current | EntryStatus::Forgotten => None,
         })
         .collect();
-    let view = state.tree.fold(VIEW);
-    let mut dropped = Vec::new();
-    let journal = store.journal();
-    for part in stale(&view, &written, &superseded, limit) {
-        if journal.unbuild(store.scope(), part.level, part.index, written[&part])? {
-            dropped.push(part);
-        }
-    }
-    Ok(dropped)
+    let entries = state.entries.len() as u64;
+    stale(view, &through, &superseded, limit)
+        .into_iter()
+        .map(|line| {
+            let mut lines = vec![line.clone()];
+            let mut ancestor = line.parent();
+            while ancestor.formed(entries) {
+                if through
+                    .get(&ancestor)
+                    .is_some_and(|known| replaced_after(&ancestor, *known, &superseded).is_some())
+                {
+                    lines.push(ancestor.clone());
+                }
+                ancestor = ancestor.parent();
+            }
+            lines
+        })
+        .collect()
 }
 
-/// What became of the notes `part` covers after its stretch: each replaced,
-/// deleted or retired by a later entry, once, at most [`MAX_LATER`]. `None`
-/// when every note still stands.
-fn later(part: &Part, entries: &[EntryMeta], statuses: &[EntryStatus]) -> Option<String> {
+/// How many entries the writer of built node `part` knew of.
+fn through_of(nodes: &[StoredNode], part: &Part) -> Option<u64> {
+    nodes
+        .iter()
+        .find(|node| node.level == part.level && node.index == part.index && node.text.is_some())
+        .and_then(|node| node.through)
+}
+
+/// What became of the notes `part` covers since its material knew of the
+/// first `known` entries: each replaced, deleted or retired by an entry at
+/// or past `known`, once, at most [`MAX_LATER`]. `None` when the material
+/// already knew of every change, as a line built from fresh material does.
+fn later(part: &Part, entries: &[EntryMeta], statuses: &[EntryStatus], known: u64) -> Option<String> {
     let start = usize::try_from(part.start()).ok()?;
     let end = usize::try_from(part.end()).ok()?.min(entries.len());
     let mut named: Vec<&str> = Vec::new();
@@ -838,7 +904,7 @@ fn later(part: &Part, entries: &[EntryMeta], statuses: &[EntryStatus]) -> Option
         let (EntryStatus::Rewritten(seq) | EntryStatus::Deleted(seq)) = *status else {
             continue;
         };
-        if seq < part.end() || named.contains(&meta.name.as_str()) || named.len() == MAX_LATER {
+        if seq < known || named.contains(&meta.name.as_str()) || named.len() == MAX_LATER {
             continue;
         }
         let fate = match (status, entries.get(usize::try_from(seq).ok()?)) {
@@ -992,6 +1058,7 @@ mod tests {
     const LEASE_IGNORED: &str = "a node another runtime holds was built before its lease ran out";
     const LEASE_STALLED: &str = "a node whose lease ran out was never built";
     const STALE_OWNER: &str = "a-runtime-that-wrote-early";
+    const STALE_NOTES: u64 = 8;
     const WRITTEN_LINE: &str = "a line written before the notes changed";
     const REVIEW_RUN: i64 = 7;
 
@@ -1598,8 +1665,9 @@ mod tests {
         });
     }
 
-    /// Stores `text` as the line of each of `parts`, written at time zero.
-    fn written_early(store: &MemoryStore, parts: &[Part]) {
+    /// Stores [`WRITTEN_LINE`] as the line of each of `parts`, written at
+    /// time zero by a writer that knew of the first `through` entries.
+    fn written_early(store: &MemoryStore, parts: &[Part], through: u64) {
         let journal = store.journal();
         for part in parts {
             let (level, index) = (part.level, part.index);
@@ -1610,48 +1678,88 @@ mod tests {
             );
             assert!(
                 journal
-                    .store_node(SCOPE, level, index, STALE_OWNER, WRITTEN_LINE, FAST_SPEC, 0)
+                    .store_node(
+                        SCOPE,
+                        level,
+                        index,
+                        STALE_OWNER,
+                        WRITTEN_LINE,
+                        FAST_SPEC,
+                        0,
+                        through
+                    )
                     .unwrap()
             );
         }
     }
 
-    #[test_case(i64::MAX, true ; "replaced_after_the_line")]
-    #[test_case(0, false ; "replacement_dated_ahead_of_the_clock")]
-    fn a_stale_line_is_dropped_with_the_lines_merged_from_it(now_ms: i64, dropped: bool) {
-        let fixture = Fixture::new(2);
-        let [first, second, pair] = [Part::leaf(0), Part::leaf(1), Part::at(0, 2).unwrap()];
-        written_early(
-            &fixture.store,
-            &[first.clone(), second.clone(), pair.clone()],
-        );
-        fixture
-            .store
-            .write(
-                "0.md",
-                &"z".repeat(BODY_BYTES),
-                &EntryOrigin::Session(SESSION.to_owned()),
-            )
-            .unwrap();
+    /// Eight notes summarized up to one line, then the first two rewritten.
+    fn two_of_eight_rewritten(through: u64) -> (Fixture, MemoryState) {
+        let fixture = Fixture::new(STALE_NOTES);
+        let built: Vec<Part> = (0..=STALE_NOTES.ilog2())
+            .flat_map(|level| (0..STALE_NOTES >> level).map(move |index| Part { level, index }))
+            .collect();
+        written_early(&fixture.store, &built, through);
+        let origin = EntryOrigin::Session(SESSION.to_owned());
+        for name in ["0.md", "1.md"] {
+            fixture.store.write(name, "rewritten", &origin).unwrap();
+        }
         let state = fixture.store.load().unwrap();
+        (fixture, state)
+    }
 
-        let unbuilt = unbuild_stale(&fixture.store, &state, STALE_PER_PASS, now_ms).unwrap();
+    /// The pair over both rewritten notes is stale, and so is the four over
+    /// it, while the line over all eight still holds six of them. A line
+    /// written knowing of the rewrites is not stale, whatever the clock said.
+    #[test_case(STALE_NOTES => vec![vec![Part::at(0, 2).unwrap(), Part::at(0, 4).unwrap()]] ; "written_before_the_rewrites")]
+    #[test_case(STALE_NOTES + 2 => Vec::<Vec<Part>>::new() ; "written_knowing_the_rewrites")]
+    fn a_stale_line_takes_only_its_stale_ancestors_with_it(through: u64) -> Vec<Vec<Part>> {
+        let (_fixture, state) = two_of_eight_rewritten(through);
+        let view = [
+            Part::at(0, 2).unwrap(),
+            Part::at(2, 2).unwrap(),
+            Part::at(4, 4).unwrap(),
+            Part::leaf(STALE_NOTES),
+            Part::leaf(STALE_NOTES + 1),
+        ];
 
-        let tree = fixture.store.load().unwrap().tree;
-        assert_eq!(
-            unbuilt,
-            dropped
-                .then(|| first.clone())
-                .into_iter()
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(tree.is_built(&first), !dropped);
-        assert_eq!(tree.is_built(&pair), !dropped);
-        assert!(tree.is_built(&second));
+        stale_lines(&state, &view, STALE_PER_PASS)
     }
 
     #[test]
-    fn a_rebuilt_line_learns_which_notes_were_replaced_or_retired_after_it() {
+    fn dropping_a_stale_line_keeps_the_ancestor_that_still_holds() {
+        let (fixture, state) = two_of_eight_rewritten(STALE_NOTES);
+        let mut lines = stale_lines(&state, &[Part::at(0, 2).unwrap()], STALE_PER_PASS);
+        for part in lines.remove(0) {
+            assert!(
+                fixture
+                    .store
+                    .journal()
+                    .unbuild(SCOPE, part.level, part.index, 0)
+                    .unwrap()
+            );
+        }
+
+        let written: Vec<Part> = fixture
+            .store
+            .load()
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter(|node| node.text.is_some())
+            .map(|node| Part {
+                level: node.level,
+                index: node.index,
+            })
+            .collect();
+        assert!(!written.contains(&Part::at(0, 2).unwrap()));
+        assert!(!written.contains(&Part::at(0, 4).unwrap()));
+        assert!(written.contains(&Part::at(0, 8).unwrap()));
+        assert!(written.contains(&Part::leaf(0)));
+    }
+
+    #[test]
+    fn a_rebuilt_line_learns_which_notes_were_replaced_or_retired_after_its_material() {
         let fixture = Fixture::new(2);
         let origin = EntryOrigin::Session(SESSION.to_owned());
         fixture.store.write("0.md", "rewritten", &origin).unwrap();
@@ -1661,14 +1769,20 @@ mod tests {
             .unwrap();
         let state = fixture.store.load().unwrap();
         let statuses = statuses(&state.entries);
+        let pair_part = Part::at(0, 2).unwrap();
 
-        let pair = later(&Part::at(0, 2).unwrap(), &state.entries, &statuses);
-        let whole = later(&Part::at(0, 4).unwrap(), &state.entries, &statuses);
+        let pair = later(&pair_part, &state.entries, &statuses, pair_part.end());
+        let fresh = later(
+            &pair_part,
+            &state.entries,
+            &statuses,
+            state.entries.len() as u64,
+        );
 
         assert_eq!(
             pair.as_deref(),
             Some(format!("{LATER}\n- 0.md: {REPLACED}\n- 1.md: {RETIRED}").as_str())
         );
-        assert_eq!(whole, None);
+        assert_eq!(fresh, None);
     }
 }

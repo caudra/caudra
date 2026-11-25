@@ -1,9 +1,10 @@
 //! When a dream runs, and the run itself. A project looks for a dream after a
 //! learner run that changed memory, and otherwise at most every
 //! [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
-//! rereads, dreams follow each other until it is empty, a dream fails or
-//! rereads nothing, or the day's dreams are spent. An empty worklist makes no
-//! run and no model call unless the index alone is due, at most once a day.
+//! rereads, dreams follow each other until it is empty, a dream fails,
+//! rereads nothing or cannot record what it reread, or the day's dreams are
+//! spent. An empty worklist makes no run and no model call unless the index
+//! alone is due, at most once a day.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -37,8 +38,11 @@ use crate::learning::dream::{
 };
 use crate::learning::runner::{self, RUN_TIMEOUT};
 use crate::learning::{LearnedNotice, LearnerStep};
+use crate::memory::baseline::project_room;
+use crate::memory::global::GlobalMemory;
 use crate::memory::search::{name_words, significant_words};
 use crate::memory::store::{MemoryError, MemoryStore, now_ms};
+use crate::memory::tree::VIEW;
 use crate::types::AgentEvent;
 
 /// Dreams one project may run a day, however far behind its worklist is.
@@ -63,8 +67,12 @@ struct Ground {
     contradicted: HashMap<String, String>,
     held: HashSet<String>,
     last_dream: Option<LearningRun>,
-    /// The project's index, when its view folds.
+    /// When the project's first dream started.
+    dreams_began: Option<i64>,
+    /// The project's index, when its view folds at `index_room`.
     index: Option<IndexGround>,
+    /// The bytes of the view the project's lines get.
+    index_room: usize,
 }
 
 impl Shared {
@@ -82,18 +90,15 @@ impl Shared {
         let project = self.project.label.clone();
         let now = now_ms();
         let store = self.store().await?;
-        let (state, dreams_today, last_dream, contradicted) = {
+        let (state, dreams_today, last_dream, dreams_began, contradicted) = {
             let project = project.clone();
             smol::unblock(move || {
-                let last = store.last_run(&project, DREAM)?;
-                let since = last
-                    .as_ref()
-                    .map_or(now - millis(FIRST_LOOKBACK), |run| run.started_ms);
                 Ok::<_, LearnError>((
                     store.project(&project)?,
                     store.kind_since(&project, DREAM, now - millis(DAY))?,
-                    last,
-                    store.contradicted_since(&project, since)?,
+                    store.last_run(&project, DREAM)?,
+                    store.first_started(&project, DREAM)?,
+                    store.contradicted_since(&project, now - millis(FIRST_LOOKBACK))?,
                 ))
             })
             .await?
@@ -117,17 +122,14 @@ impl Shared {
             smol::unblock(move || {
                 let reach = dream::reach(memory, &state, &config, no_global_memory, &cwd, now);
                 let notes = worklist::notes(&reach.places)?;
-                let index = reach
-                    .places
-                    .iter()
-                    .filter(|_| config.index)
-                    .find(|(place, _)| *place == Place::Project)
-                    .and_then(|(_, store)| {
-                        IndexGround::new(store, &notes)
-                            .inspect_err(|error| warn!(scope = store.scope(), %error, "memory index unreadable"))
-                            .ok()
-                            .flatten()
-                    });
+                let index_room = match no_global_memory {
+                    true => VIEW,
+                    false => project_room(&GlobalMemory::open(&state, &config, &cwd).view()),
+                };
+                let index = config
+                    .index
+                    .then(|| index_ground(&reach.places, &notes, index_room))
+                    .flatten();
                 let mut held = HashSet::new();
                 for (place, store) in &reach.places {
                     let claimed = store
@@ -137,12 +139,14 @@ impl Shared {
                     held.extend(claimed.iter().map(|name| place.address(name)));
                 }
                 Ok::<_, LearnError>(Ground {
+                    contradicted: contradicted_notes(&contradicted, &notes),
                     reach,
                     notes,
-                    contradicted: contradicted_notes(&contradicted),
                     held,
                     last_dream,
+                    dreams_began,
                     index,
+                    index_room,
                 })
             })
             .await?
@@ -182,7 +186,7 @@ impl Shared {
                 notes: &ground.notes,
                 contradicted: &ground.contradicted,
                 held: &ground.held,
-                last_dream_ms: since,
+                new_since: ground.dreams_began,
                 now_ms: now_ms(),
                 anchors: Some(&anchors),
             });
@@ -199,8 +203,7 @@ impl Shared {
             self.file_decision_spend(decisions).await;
         }
         let now = now_ms();
-        let index_due = ground.index.as_ref().is_some_and(IndexGround::due)
-            && since.is_none_or(|since| now - since >= millis(DAY));
+        let index_due = index_alone_due(ground.index.as_ref(), since, now);
         if picked.is_empty() && !index_due {
             debug!(%project, notes = ground.notes.len(), "dream worklist empty");
             return Ok(false);
@@ -230,17 +233,28 @@ impl Shared {
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
-        let claimed = claim(&ground.reach.places, &picked, begun.id, now).await;
-        let (reread, finished) = match claimed {
-            Ok(shown) if !shown.is_empty() || index_due => (
-                shown.len(),
-                self.dream_run(begun.id, &picked, shown, &ground).await,
+        let claimed = match enter(&ground, &picked, begun.id).await {
+            Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
+            Err(error) => Err(error),
+        };
+        let (reread, rested, finished) = match claimed {
+            Ok(shown) if !shown.is_empty() || index_due => {
+                let index = self.shown_index(&ground, &shown).await;
+                let reread = shown.len();
+                let (finished, rested) = self
+                    .dream_run(begun.id, &picked, shown, &ground, index.as_ref())
+                    .await;
+                (reread, rested, finished)
+            }
+            Ok(_) => (0, false, idle_dream()),
+            Err(error) => (
+                0,
+                false,
+                failed_dream(error.to_string(), String::new(), 0, None),
             ),
-            Ok(_) => (0, idle_dream()),
-            Err(error) => (0, failed_dream(error.to_string(), String::new(), 0, None)),
         };
         *self.dream_checked() = Some(Instant::now());
-        let more = catches_up(&finished.outcome, reread, left);
+        let more = rested && catches_up(&finished.outcome, reread, left);
         let places = ground.reach.places.clone();
         let released = smol::unblock(move || {
             places
@@ -280,16 +294,50 @@ impl Shared {
         Ok(more)
     }
 
+    /// The project's index as the dream is shown it, read again now that
+    /// the run entered the project, so a note forgotten since the ground was
+    /// read never reaches the prompt. `None` when the index is off, the view
+    /// does not fold, or the dream was shown a collection's notes, whose
+    /// text must never reach the project's index.
+    async fn shown_index(
+        &self,
+        ground: &Ground,
+        shown: &HashMap<String, ShownNote>,
+    ) -> Option<IndexGround> {
+        if ground.index.is_none() || shown.values().any(|note| note.place != Place::Project) {
+            return None;
+        }
+        let project: Vec<(Place, Arc<MemoryStore>)> = ground
+            .reach
+            .places
+            .iter()
+            .filter(|(place, _)| *place == Place::Project)
+            .cloned()
+            .collect();
+        let room = ground.index_room;
+        smol::unblock(move || {
+            let notes = worklist::notes(&project)
+                .inspect_err(|error| warn!(%error, "memory index notes unreadable"))
+                .ok()?;
+            index_ground(&project, &notes, room)
+        })
+        .await
+    }
+
+    /// Runs the dream, and says whether the notes it reread now rest, which
+    /// a dream that changed nothing needs to leave the worklist.
     async fn dream_run(
         &self,
         run_id: i64,
         picked: &[Candidate],
         shown: HashMap<String, ShownNote>,
         ground: &Ground,
-    ) -> FinishedRun {
-        let mut prompt = dream::prompt::prompt(picked, &shown, &dream::prompt::nonce());
-        if let Some(index) = &ground.index {
-            prompt.push_str(&index.section());
+        index: Option<&IndexGround>,
+    ) -> (FinishedRun, bool) {
+        let nonce = dream::prompt::nonce();
+        let mut prompt = dream::prompt::prompt(picked, &shown, &nonce);
+        if let Some(index) = index {
+            prompt.push_str(&index.section(&nonce));
         }
         self.announce(
             run_id,
@@ -324,23 +372,34 @@ impl Shared {
             ..
         }) = ran
         else {
-            return failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None);
+            return (
+                failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None),
+                false,
+            );
         };
         let report = match report {
             Ok(report) => report,
-            Err(error) => return failed_dream(error, model, tokens, transcript),
+            Err(error) => return (failed_dream(error, model, tokens, transcript), false),
         };
         if !self.holds_lease().await {
-            return failed_dream(LEASE_LOST.to_owned(), model, tokens, transcript);
+            return (
+                failed_dream(LEASE_LOST.to_owned(), model, tokens, transcript),
+                false,
+            );
         }
         let scope = HistoryScope::Project(self.project.scope.clone());
         let evidence = match self.evidence(report.cited(), &scope).await {
             Ok(evidence) => evidence,
-            Err(error) => return failed_dream(error.to_string(), model, tokens, transcript),
+            Err(error) => {
+                return (
+                    failed_dream(error.to_string(), model, tokens, transcript),
+                    false,
+                );
+            }
         };
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
         let mut plan = report::validate(&report, &shown, &exists, &evidence);
-        let (index, index_dropped) = dream::index::validate(&report, ground.index.as_ref());
+        let (index, index_dropped) = dream::index::validate(&report, index);
         plan.index = index;
         let stores: HashMap<Place, Arc<MemoryStore>> =
             ground.reach.places.iter().cloned().collect();
@@ -351,7 +410,7 @@ impl Shared {
             item: unresolved.name.clone(),
             reason: unresolved.reason.clone(),
         }));
-        let counts = {
+        let (counts, moved, rested) = {
             let (model, owner) = (model.clone(), self.owner.clone());
             smol::unblock(move || {
                 let dreamer = Dreamer {
@@ -359,13 +418,17 @@ impl Shared {
                     owner: &owner,
                     model: &model,
                 };
-                let counts = dream::apply(&plan, &stores, &dreamer);
-                dream::mark_dreamed(&shown, &stores, run_id, now_ms());
-                counts
+                let mut counts = dream::apply(&plan, &stores, &dreamer);
+                let moved = plan.index.as_ref().map_or_else(Vec::new, |index| {
+                    dream::apply_index(index, &stores, &dreamer, &mut counts)
+                });
+                let rested = dream::mark_dreamed(&shown, &stores, run_id, now_ms());
+                (counts, moved, rested)
             })
             .await
         };
-        FinishedRun {
+        dropped.extend(moved);
+        let finished = FinishedRun {
             outcome: match counts.conflicted + counts.failed {
                 0 => LEARNED,
                 _ => CONFLICT,
@@ -380,7 +443,8 @@ impl Shared {
             through_ms: None,
             edits: Vec::new(),
             transcript,
-        }
+        };
+        (finished, rested)
     }
 
     /// The decision service apart from the session's, when any dream
@@ -573,13 +637,73 @@ fn catches_up(outcome: &str, reread: usize, left: bool) -> bool {
     left && reread > 0 && [LEARNED, CONFLICT].contains(&outcome)
 }
 
-/// The notes learner runs found contradicted, by address, with why.
-fn contradicted_notes(runs: &[String]) -> HashMap<String, String> {
+/// Whether the index alone makes a dream worth running: it is due, and no
+/// dream started within a day of `now`, so an index a dream leaves as it was
+/// waits a day rather than starting one dream after another.
+fn index_alone_due(index: Option<&IndexGround>, last_dream_ms: Option<i64>, now: i64) -> bool {
+    index.is_some_and(IndexGround::due) && last_dream_ms.is_none_or(|since| now - since >= millis(DAY))
+}
+
+/// The live notes learner runs found contradicted, by address, with why,
+/// from `runs`, each `(started_ms, contradicted)`. A contradiction stays on
+/// the worklist until a dream rereads the note or the note changes after
+/// the run that found it, however many dreams pass it by meanwhile.
+fn contradicted_notes(runs: &[(i64, String)], notes: &[Note]) -> HashMap<String, String> {
+    let notes: HashMap<String, &Note> = notes.iter().map(|note| (note.address(), note)).collect();
     runs.iter()
-        .filter_map(|run| serde_json::from_str::<Vec<Contradiction>>(run).ok())
-        .flatten()
-        .map(|contradiction| (contradiction.name, contradiction.reason))
+        .filter_map(|(started_ms, run)| {
+            Some((*started_ms, serde_json::from_str::<Vec<Contradiction>>(run).ok()?))
+        })
+        .flat_map(|(started_ms, found)| found.into_iter().map(move |found| (started_ms, found)))
+        .filter(|(started_ms, found)| {
+            notes.get(&found.name).is_some_and(|note| {
+                note.entry.meta.created_ms <= *started_ms
+                    && note.dreamed_ms.is_none_or(|dreamed| dreamed < *started_ms)
+            })
+        })
+        .map(|(_, found)| (found.name, found.reason))
         .collect()
+}
+
+/// The index a dream may rewrite, from the project among `places`, `None`
+/// when it is unreadable or the view at `room` does not fold.
+fn index_ground(places: &[(Place, Arc<MemoryStore>)], notes: &[Note], room: usize) -> Option<IndexGround> {
+    let (_, store) = places.iter().find(|(place, _)| *place == Place::Project)?;
+    IndexGround::new(store, notes, room)
+        .inspect_err(|error| warn!(scope = store.scope(), %error, "memory index unreadable"))
+        .ok()
+        .flatten()
+}
+
+/// Records every scope whose text may enter run `run_id`'s prompt: each
+/// place a picked note lives in, and the project when its index may be
+/// shown. Done before any note is read for the prompt, and whether or not
+/// the run gets to claim one.
+async fn enter(ground: &Ground, picked: &[Candidate], run_id: i64) -> Result<(), LearnError> {
+    let addresses: Vec<&String> = picked
+        .iter()
+        .flat_map(|candidate| iter::once(&candidate.address).chain(&candidate.beside))
+        .collect();
+    let entered: Vec<Arc<MemoryStore>> = ground
+        .reach
+        .places
+        .iter()
+        .filter(|(place, _)| {
+            (*place == Place::Project && ground.index.is_some())
+                || addresses.iter().any(|address| place.name_in(address).is_some())
+        })
+        .map(|(_, store)| Arc::clone(store))
+        .collect();
+    smol::unblock(move || {
+        entered.iter().try_for_each(|store| {
+            store
+                .journal()
+                .enter_dream(run_id, &[store.scope()])
+                .map_err(MemoryError::from)
+        })
+    })
+    .await?;
+    Ok(())
 }
 
 fn note_text(note: &Note) -> NoteText<'_> {
@@ -756,11 +880,18 @@ fn mark_stable(places: &[(Place, Arc<MemoryStore>)], fresh: &[(Place, String, [u
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::memory_index::{IndexRow, StoredRow};
+    use caudra_storage::memory_journal::{Access, Entry, EntryKind, EntryMeta, EntryOrigin};
     use test_case::test_case;
 
     use super::*;
 
     const ONE_DREAM: usize = worklist::MAX_NOTES;
+    const NOW_MS: i64 = 100 * 24 * 60 * 60 * 1000;
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    const FOUND_MS: i64 = NOW_MS - 10 * HOUR_MS;
+    const PORTS: &str = "ports.md";
+    const REASON: &str = "the server moved to port 5000";
 
     #[test_case(LEARNED, ONE_DREAM, true => true ; "notes_left_after_a_dream")]
     #[test_case(CONFLICT, ONE_DREAM, true => true ; "notes_left_after_a_conflict")]
@@ -770,5 +901,68 @@ mod tests {
     #[test_case(LEARNED, 0, true => false ; "an_index_dream_backs_off")]
     fn when_dreams_catch_up(outcome: &str, reread: usize, left: bool) -> bool {
         catches_up(outcome, reread, left)
+    }
+
+    fn stale_index() -> IndexGround {
+        IndexGround {
+            rows: vec![StoredRow {
+                row: IndexRow {
+                    topic: PORTS.to_owned(),
+                    cue: REASON.to_owned(),
+                    names: vec![PORTS.to_owned()],
+                },
+                current: false,
+            }],
+            ..IndexGround::default()
+        }
+    }
+
+    /// An index a dream left stale, or one no dream manages to write, makes
+    /// a dream of its own at most once a day, so it never chains dreams.
+    #[test_case(Some(stale_index()), None => true ; "a_project_that_never_dreamed")]
+    #[test_case(Some(stale_index()), Some(NOW_MS - HOUR_MS) => false ; "a_dream_started_within_the_day")]
+    #[test_case(Some(stale_index()), Some(NOW_MS - millis(DAY)) => true ; "the_last_dream_started_a_day_ago")]
+    #[test_case(Some(IndexGround::default()), None => false ; "an_index_that_is_not_due")]
+    #[test_case(None, None => false ; "no_index")]
+    fn the_index_alone_dreams_at_most_once_a_day(
+        index: Option<IndexGround>,
+        last_dream_ms: Option<i64>,
+    ) -> bool {
+        index_alone_due(index.as_ref(), last_dream_ms, NOW_MS)
+    }
+
+    fn ports(created_ms: i64, dreamed_ms: Option<i64>) -> Note {
+        Note {
+            place: Place::Project,
+            entry: Entry {
+                meta: EntryMeta {
+                    seq: 0,
+                    kind: EntryKind::Note,
+                    name: PORTS.to_owned(),
+                    heading: String::new(),
+                    body_bytes: 0,
+                    origin: EntryOrigin::External,
+                    created_ms,
+                    forgotten: false,
+                    provenance: Default::default(),
+                },
+                body: String::new(),
+            },
+            access: Access::default(),
+            cues: Vec::new(),
+            dreamed_ms,
+        }
+    }
+
+    /// A contradiction stays on the worklist past the dreams that did not
+    /// pick its note, until one rereads the note or the note changes.
+    #[test_case(ports(FOUND_MS - HOUR_MS, None) => true ; "no_dream_reread_it_yet")]
+    #[test_case(ports(FOUND_MS - HOUR_MS, Some(FOUND_MS - HOUR_MS)) => true ; "a_dream_reread_it_before_the_finding")]
+    #[test_case(ports(FOUND_MS - HOUR_MS, Some(FOUND_MS + HOUR_MS)) => false ; "a_dream_reread_it_since")]
+    #[test_case(ports(FOUND_MS + HOUR_MS, None) => false ; "it_changed_since")]
+    fn a_contradiction_waits_for_a_dream_to_reread_its_note(note: Note) -> bool {
+        let found = json!([{"name": PORTS, "evidence": [], "reason": REASON}]).to_string();
+
+        contradicted_notes(&[(FOUND_MS, found)], &[note]).contains_key(PORTS)
     }
 }

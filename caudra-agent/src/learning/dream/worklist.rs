@@ -1,9 +1,10 @@
 //! Which notes a dream rereads, chosen without a model: notes a learner run
 //! found contradicted, clusters of near-duplicates, notes whose anchors fail
 //! a cheap check, volatile notes nobody confirmed for a month, notes recalled
-//! often and never read, and notes new since the last dream beside the older
-//! notes nearest them. A note a dream reread rests two weeks unless it
-//! changes or is contradicted. An empty worklist means no dream runs.
+//! often and never read, and notes written since dreaming began that no dream
+//! reread yet, beside the older notes nearest them. A note a dream reread
+//! rests two weeks unless it changes or is contradicted. An empty worklist
+//! means no dream runs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -120,7 +121,9 @@ pub struct Inputs<'a> {
     pub contradicted: &'a HashMap<String, String>,
     /// Addresses another dream holds.
     pub held: &'a HashSet<String>,
-    pub last_dream_ms: Option<i64>,
+    /// When the project's first dream started: a note written since that no
+    /// dream reread in its version is new, however many dreams passed it by.
+    pub new_since: Option<i64>,
     pub now_ms: i64,
     pub anchors: Option<&'a Anchors<'a>>,
 }
@@ -195,15 +198,16 @@ pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
             add(Source::RecalledUnread, note, String::new(), Vec::new());
         }
     }
-    if let Some(since) = inputs.last_dream_ms {
+    if let Some(since) = inputs.new_since {
         for (index, note) in inputs.notes.iter().enumerate() {
             if note.entry.meta.created_ms > since
+                && note.dreamed_ms.is_none()
                 && !matches!(
                     note.entry.meta.origin,
                     EntryOrigin::Dream(_) | EntryOrigin::Revert(_)
                 )
             {
-                let beside = nearest_older(inputs.notes, &words, index, since);
+                let beside = nearest_older(inputs.notes, &words, index);
                 add(Source::New, note, String::new(), beside);
             }
         }
@@ -375,12 +379,14 @@ fn root(parent: &mut [usize], mut index: usize) -> usize {
 
 /// The older notes in the same place sharing the most words with note
 /// `index`, at most [`NEIGHBOURS`].
-fn nearest_older(notes: &[Note], words: &[Words], index: usize, since: i64) -> Vec<String> {
+fn nearest_older(notes: &[Note], words: &[Words], index: usize) -> Vec<String> {
     let note = &notes[index];
     let mut scored: Vec<(usize, i64, String)> = notes
         .iter()
         .zip(words)
-        .filter(|(other, _)| other.place == note.place && other.entry.meta.created_ms <= since)
+        .filter(|(other, _)| {
+            other.place == note.place && other.entry.meta.created_ms < note.entry.meta.created_ms
+        })
         .map(|(other, other_words)| {
             (
                 words[index].shared(other_words),
@@ -415,7 +421,7 @@ mod tests {
 
     const NOW_MS: i64 = 400 * DAY_MS;
     const OLD_MS: i64 = 100 * DAY_MS;
-    const LAST_DREAM_MS: i64 = 390 * DAY_MS;
+    const DREAMS_BEGAN_MS: i64 = 390 * DAY_MS;
     const FRESH_MS: i64 = 395 * DAY_MS;
     const DRY_RUN_NOTES: &str = "DREAM_DRY_RUN_NOTES";
     const DRY_RUN_CREATED: &str = "DREAM_DRY_RUN_CREATED";
@@ -491,7 +497,7 @@ mod tests {
             notes,
             contradicted,
             held: &HashSet::new(),
-            last_dream_ms: Some(LAST_DREAM_MS),
+            new_since: Some(DREAMS_BEGAN_MS),
             now_ms: NOW_MS,
             anchors: None,
         };
@@ -524,7 +530,7 @@ mod tests {
             notes: &notes,
             contradicted: &HashMap::new(),
             held: &HashSet::new(),
-            last_dream_ms: Some(LAST_DREAM_MS),
+            new_since: Some(DREAMS_BEGAN_MS),
             now_ms: NOW_MS,
             anchors: None,
         };
@@ -546,7 +552,7 @@ mod tests {
             notes: &notes,
             contradicted: &HashMap::new(),
             held: &held,
-            last_dream_ms: Some(LAST_DREAM_MS),
+            new_since: Some(DREAMS_BEGAN_MS),
             now_ms: NOW_MS,
             anchors: None,
         };
@@ -593,7 +599,7 @@ mod tests {
             notes: &notes,
             contradicted: &HashMap::new(),
             held: &HashSet::new(),
-            last_dream_ms: None,
+            new_since: None,
             now_ms: now_ms(),
             anchors: Some(&anchors),
         };
@@ -630,7 +636,7 @@ mod tests {
                 notes,
                 contradicted,
                 held: &HashSet::new(),
-                last_dream_ms: Some(LAST_DREAM_MS),
+                new_since: Some(DREAMS_BEGAN_MS),
                 now_ms,
                 anchors: None,
             };
@@ -692,6 +698,28 @@ mod tests {
         let picked_on = dream_daily(&mut notes, &contradicted);
 
         assert_eq!(picked_on["ports.md"].len(), SIMULATED_DAYS as usize);
+    }
+
+    /// However many dreams pass a new note by, it stays new until one
+    /// rereads it.
+    #[test_case(None => true ; "no_dream_reread_it")]
+    #[test_case(Some(NOW_MS) => false ; "a_dream_reread_it")]
+    fn a_new_note_stays_new_until_a_dream_rereads_it(dreamed_ms: Option<i64>) -> bool {
+        let mut fresh = note("shell.md", "Shell", "The user runs fish.", FRESH_MS);
+        fresh.dreamed_ms = dreamed_ms;
+        let notes = [fresh];
+        let inputs = Inputs {
+            notes: &notes,
+            contradicted: &HashMap::new(),
+            held: &HashSet::new(),
+            new_since: Some(DREAMS_BEGAN_MS),
+            now_ms: NOW_MS + REST_MS + SIMULATED_DAYS * DAY_MS,
+            anchors: None,
+        };
+
+        candidates(&inputs)
+            .iter()
+            .any(|candidate| candidate.source == Source::New)
     }
 
     #[test]

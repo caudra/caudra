@@ -20,7 +20,7 @@ use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{EntryMeta, EntryOrigin};
 use tracing::warn;
 
-use super::global::{self, GlobalMemory};
+use super::global::{self, GlobalMemory, Section};
 use super::store::{MemoryStore, leaf_kind};
 use super::tree::{Block, Part, VIEW};
 use crate::agent::{History, last_announced};
@@ -46,6 +46,17 @@ pub struct MemoryBaseline {
     index: bool,
 }
 
+/// The bytes of the view the project's lines get once the collections'
+/// `sections` took theirs.
+pub fn project_room(sections: &[Section]) -> usize {
+    let global_size: usize = sections
+        .iter()
+        .filter_map(|section| section.block.as_ref())
+        .map(Block::size)
+        .sum();
+    VIEW.saturating_sub(global_size)
+}
+
 impl MemoryBaseline {
     /// Takes the view as it is now: the collections' lines first, then the
     /// project's in the room they leave, headed by its topic index when
@@ -58,16 +69,11 @@ impl MemoryBaseline {
         index: bool,
     ) -> Self {
         let sections = global.view();
-        let global_size: usize = sections
-            .iter()
-            .filter_map(|section| section.block.as_ref())
-            .map(Block::size)
-            .sum();
+        let room = project_room(&sections);
         let block = store.as_deref().and_then(|store| {
             if let Err(error) = store.reconcile() {
                 warn!(scope = store.scope(), %error, "memory notes not reconciled");
             }
-            let room = VIEW.saturating_sub(global_size);
             match index {
                 true => store.view_indexed(room),
                 false => store.view_within(room),
@@ -418,10 +424,11 @@ mod tests {
                 cue: INDEX_CUE.to_owned(),
                 names: vec![INDEXED_NOTE.to_owned()],
             };
+            let read = fixture.store.live_seqs().unwrap();
             fixture
                 .store
                 .journal()
-                .replace_index(SCOPE, &[row], None)
+                .replace_index(SCOPE, &[row], &read, None)
                 .unwrap();
         };
         index(FIRST_TOPIC);

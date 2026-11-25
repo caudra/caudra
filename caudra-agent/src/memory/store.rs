@@ -761,6 +761,17 @@ impl MemoryStore {
         Ok(self.journal().current(&self.scope)?)
     }
 
+    /// The live version of each note, by name, as a writer that just read
+    /// them all binds index rows to.
+    #[cfg(test)]
+    pub fn live_seqs(&self) -> Result<HashMap<String, u64>, MemoryError> {
+        Ok(self
+            .current()?
+            .into_iter()
+            .map(|entry| (entry.meta.name, entry.meta.seq))
+            .collect())
+    }
+
     /// The live notes that best match `query`, best first.
     pub fn search(&self, query: &str) -> Result<Vec<Hit>, MemoryError> {
         let current = self.journal().current(&self.scope)?;
@@ -1515,10 +1526,11 @@ mod tests {
             cue: INDEX_CUE.to_owned(),
             names: vec!["0.md".to_owned()],
         };
+        let read = fixture.store.live_seqs().unwrap();
         fixture
             .store
             .journal()
-            .replace_index(SCOPE, &[row], None)
+            .replace_index(SCOPE, &[row], &read, None)
             .unwrap();
 
         let view = fixture.store.view_indexed(budget).unwrap();

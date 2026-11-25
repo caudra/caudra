@@ -285,6 +285,8 @@ pub struct RunCounts {
     /// Operations proposed for the user to accept, because they change
     /// notes a person wrote.
     pub awaiting: usize,
+    /// Rows of the topic index a dream wrote.
+    pub indexed: usize,
 }
 
 impl RunCounts {

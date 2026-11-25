@@ -82,6 +82,7 @@ const CONFLICTED: &str = "conflicted";
 const SCREENED_OUT: &str = "screened out";
 const FAILED_OPS: &str = "failed";
 const AWAITING: &str = "awaiting review";
+const INDEXED: &str = "index rows";
 const DROPPED: &str = "dropped";
 const REASON_SEPARATOR: &str = ", ";
 pub(crate) const NOTHING_SELECTED: &str = "This run changed nothing to revert";
@@ -673,6 +674,7 @@ fn count_line(run: &LearnRun) -> Option<String> {
         skipped,
         failed,
         awaiting,
+        indexed,
     } = run.counts;
     let mut parts: Vec<String> = [
         (PROPOSED, proposed),
@@ -682,6 +684,7 @@ fn count_line(run: &LearnRun) -> Option<String> {
         (SCREENED_OUT, skipped),
         (FAILED_OPS, failed),
         (AWAITING, awaiting),
+        (INDEXED, indexed),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)

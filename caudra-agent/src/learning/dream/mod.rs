@@ -20,13 +20,15 @@ use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{
     BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, Verified,
 };
+use caudra_storage::memory_index::IndexWriter;
 use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
 use caudra_storage::sessions::SessionError;
 use thiserror::Error;
 use tracing::warn;
 
+use self::index::PlannedIndex;
 use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
-use super::apply::{GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
+use super::apply::{Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, Source, journal_body, now_ms};
 
@@ -191,13 +193,15 @@ pub fn reach(
 
 /// Records each note run `run_id` was shown as reread at `now_ms`, in its
 /// live version when that is the one shown or the one the run wrote. A note
-/// someone else changed since stays due.
+/// someone else changed since stays due. False when a place could not record
+/// its notes, which then stay on the worklist.
 pub fn mark_dreamed(
     shown: &HashMap<String, ShownNote>,
     stores: &HashMap<Place, Arc<MemoryStore>>,
     run_id: i64,
     now_ms: i64,
-) {
+) -> bool {
+    let mut rested = true;
     for (place, store) in stores {
         let reread: Vec<(String, [u8; 32])> = shown
             .values()
@@ -211,8 +215,10 @@ pub fn mark_dreamed(
             .collect();
         if let Err(error) = store.journal().mark_dreamed(store.scope(), &reread, now_ms) {
             warn!(scope = store.scope(), %error, "dreamed notes not recorded");
+            rested = false;
         }
     }
+    rested
 }
 
 /// The dream run that applies a plan: its id, the owner of the lease it runs
@@ -252,23 +258,49 @@ pub fn apply(
             }
         }
     }
-    if let Some(rows) = &plan.index {
-        let Some(store) = stores.get(&Place::Project) else {
+    counts
+}
+
+/// Replaces the project's topic index with the rows `index` holds, while
+/// `dreamer` still holds its run, and counts the rows stored. Returns the
+/// rows left out because a note they name changed while the dream ran.
+pub fn apply_index(
+    index: &PlannedIndex,
+    stores: &HashMap<Place, Arc<MemoryStore>>,
+    dreamer: &Dreamer<'_>,
+    counts: &mut RunCounts,
+) -> Vec<Dropped> {
+    let Some(store) = stores.get(&Place::Project) else {
+        counts.conflicted += 1;
+        return Vec::new();
+    };
+    let writer = IndexWriter {
+        run_id: dreamer.run_id,
+        owner: dreamer.owner,
+        now_ms: now_ms(),
+    };
+    match store
+        .journal()
+        .replace_index(store.scope(), &index.rows, &index.read, Some(&writer))
+    {
+        Ok(Some(replaced)) => {
+            counts.indexed = replaced.stored;
+            replaced
+                .moved
+                .iter()
+                .map(|topic| index::drop_reason(topic, index::MOVED))
+                .collect()
+        }
+        Ok(None) => {
             counts.conflicted += 1;
-            return counts;
-        };
-        match store
-            .journal()
-            .replace_index(store.scope(), rows, Some(run))
-        {
-            Ok(_) => counts.applied += 1,
-            Err(error) => {
-                warn!(run, %error, "dream index failed to apply");
-                counts.failed += 1;
-            }
+            Vec::new()
+        }
+        Err(error) => {
+            warn!(run = dreamer.run_id, %error, "dream index failed to apply");
+            counts.failed += 1;
+            Vec::new()
         }
     }
-    counts
 }
 
 fn apply_op(
@@ -359,17 +391,24 @@ pub fn revert_op(
 }
 
 /// Undoes every operation of run `run_id` not yet undone, all together or,
-/// when any note one changed moved since, none. Returns how many operations
+/// when any note one changed moved since, none, and drops the index rows it
+/// wrote, which then count as one operation. Returns how many operations
 /// were reverted and how many were left as they are.
 pub fn revert_run(
     learning: &LearningStore,
     run_id: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
-    Ok(match revert(learning, run_id, None, store_for)? {
-        (ops, true) => (ops, 0),
-        (ops, false) => (0, ops),
-    })
+    let (ops, reverted) = revert(learning, run_id, None, store_for)?;
+    if ops > 0 && !reverted {
+        return Ok((0, ops));
+    }
+    let project = store_for(&Place::Project)?;
+    let index = project
+        .journal()
+        .drop_run_index(project.scope(), run_id)
+        .map_err(MemoryError::from)?;
+    Ok((ops + usize::from(index > 0), 0))
 }
 
 /// Undoes the standing edits of operation `op` of run `run_id`, or of every
@@ -790,16 +829,26 @@ mod tests {
     }
 
     #[test]
-    fn an_index_holds_over_the_dreams_own_changes_and_goes_stale_once_they_revert() {
+    fn an_index_holds_over_the_dreams_own_changes_and_goes_with_the_run_undone() {
         let fixture = Fixture::new();
         let run = fixture.begin();
         let shown = fixture.shown();
+        let read = fixture
+            .memory
+            .current()
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.meta.name, entry.meta.seq))
+            .collect();
         let mut plan = fixture.plan(fixture.merge(), &shown, &[]);
-        plan.index = Some(vec![IndexRow {
-            topic: INDEX_TOPIC.to_owned(),
-            cue: INDEX_CUE.to_owned(),
-            names: vec![KEPT.to_owned()],
-        }]);
+        plan.index = Some(PlannedIndex {
+            rows: vec![IndexRow {
+                topic: INDEX_TOPIC.to_owned(),
+                cue: INDEX_CUE.to_owned(),
+                names: vec![KEPT.to_owned()],
+            }],
+            read,
+        });
         let stores = HashMap::from([(Place::Project, fixture.memory.clone())]);
         let dreamer = Dreamer {
             run_id: run,
@@ -811,12 +860,17 @@ mod tests {
             index.unwrap().iter().map(|stored| stored.current).collect()
         };
 
-        let counts = apply(&plan, &stores, &dreamer);
+        let mut counts = apply(&plan, &stores, &dreamer);
+        let moved = apply_index(plan.index.as_ref().unwrap(), &stores, &dreamer, &mut counts);
 
-        assert_eq!(counts.applied, 2);
+        assert!(moved.is_empty());
+        assert_eq!((counts.applied, counts.indexed), (1, 1));
         assert_eq!(current(), [true]);
-        revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
-        assert_eq!(current(), [false]);
+        assert_eq!(
+            revert_run(&fixture.learning, run, &fixture.store_for()).unwrap(),
+            (2, 0)
+        );
+        assert!(current().is_empty());
     }
 
     #[test]

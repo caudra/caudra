@@ -198,6 +198,28 @@ pub(crate) const PROVENANCE_MIGRATION: &str = concat!(
     access_table!()
 );
 
+macro_rules! watermark_columns {
+    () => {
+        "ALTER TABLE memory_nodes ADD COLUMN through_seq INTEGER;\n\
+         ALTER TABLE memory_dream_scopes ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0;\n"
+    };
+}
+
+/// Schema 65: how many entries of its scope the journal held when each
+/// summary line's material was read, and which dreams read a scope a note
+/// was forgotten from since.
+pub(crate) const WATERMARKS: &str = watermark_columns!();
+
+/// [`WATERMARKS`] for a database written before them: a built line is taken
+/// to know every entry written by the time it was, the one time a clock
+/// stands in for the journal's order.
+pub(crate) const WATERMARKS_MIGRATION: &str = concat!(
+    watermark_columns!(),
+    "UPDATE memory_nodes SET through_seq = max((idx + 1) << level, (SELECT coalesce(max(seq) + 1, 0) \
+     FROM memory_entries WHERE memory_entries.scope = memory_nodes.scope \
+     AND memory_entries.created_ms <= memory_nodes.created_ms)) WHERE text IS NOT NULL;\n"
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     Note,
@@ -316,6 +338,9 @@ pub struct StoredNode {
     pub created_ms: i64,
     pub lease_owner: Option<String>,
     pub lease_expires_ms: Option<i64>,
+    /// Of a built node, how many entries of the scope its writer knew of:
+    /// an entry replaced by one at or past this seq was replaced after it.
+    pub through: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,10 +551,11 @@ impl MemoryJournal {
     /// Every node row, built or only leased, by level then index.
     pub fn nodes(&self, scope: &str) -> Result<Vec<StoredNode>, MemoryJournalError> {
         self.query_rows(
-            "SELECT level, idx, text, model, created_ms, lease_owner, lease_expires_ms \
-             FROM memory_nodes WHERE scope = ?1 ORDER BY level, idx",
+            "SELECT level, idx, text, model, created_ms, lease_owner, lease_expires_ms, \
+             through_seq FROM memory_nodes WHERE scope = ?1 ORDER BY level, idx",
             [scope],
             |row| {
+                let through: Option<i64> = row.get(7)?;
                 Ok(StoredNode {
                     level: row.get(0)?,
                     index: row_u64(row, 1, INDEX_FIELD)?,
@@ -538,6 +564,7 @@ impl MemoryJournal {
                     created_ms: row.get(4)?,
                     lease_owner: row.get(5)?,
                     lease_expires_ms: row.get(6)?,
+                    through: through.and_then(|through| u64::try_from(through).ok()),
                 })
             },
         )
@@ -673,9 +700,9 @@ impl MemoryJournal {
         Ok(claimed > 0)
     }
 
-    /// Builds the node `owner` holds the lease on, expired or not. False when
-    /// the lease is gone: forgetting a note removed it, or another owner took
-    /// it over.
+    /// Builds the node `owner` holds the lease on, expired or not, written
+    /// knowing the scope's first `through` entries. False when the lease is
+    /// gone: forgetting a note removed it, or another owner took it over.
     #[allow(clippy::too_many_arguments)]
     pub fn store_node(
         &self,
@@ -686,6 +713,7 @@ impl MemoryJournal {
         text: &str,
         model: &str,
         now_ms: i64,
+        through: u64,
     ) -> Result<bool, MemoryJournalError> {
         if text.len() > MAX_NODE_TEXT_BYTES {
             return Err(MemoryJournalError::NodeTooLarge {
@@ -697,7 +725,7 @@ impl MemoryJournal {
         let stored = self.write_one(
             STORE_NODE_OPERATION,
             "UPDATE memory_nodes SET text = ?5, model = ?6, created_ms = ?7, lease_owner = NULL, \
-             lease_expires_ms = NULL \
+             lease_expires_ms = NULL, through_seq = ?8 \
              WHERE scope = ?1 AND level = ?2 AND idx = ?3 AND text IS NULL AND lease_owner = ?4",
             params![
                 scope,
@@ -706,7 +734,8 @@ impl MemoryJournal {
                 owner,
                 text,
                 model,
-                now_ms
+                now_ms,
+                sql_integer(through, SEQ_FIELD)?
             ],
         )?;
         Ok(stored > 0)
@@ -732,8 +761,7 @@ impl MemoryJournal {
     /// Drops the text of node `(level, index)`, as [`Self::forget`] drops the
     /// nodes that read a forgotten note, so the summarizer writes it again.
     /// Only the text written at `written_ms` goes, so a line rebuilt since
-    /// stays. Every stored node above it goes too, since each was merged from
-    /// its text. False when the node was rebuilt or dropped meanwhile.
+    /// stays. False when the node was rebuilt or dropped meanwhile.
     pub fn unbuild(
         &self,
         scope: &str,
@@ -741,22 +769,12 @@ impl MemoryJournal {
         index: u64,
         written_ms: i64,
     ) -> Result<bool, MemoryJournalError> {
-        let index = sql_integer(index, INDEX_FIELD)?;
-        let transaction = self.begin_write(UNBUILD_OPERATION)?;
-        let dropped = transaction.execute(
+        Ok(self.write_one(
+            UNBUILD_OPERATION,
             "DELETE FROM memory_nodes WHERE scope = ?1 AND level = ?2 AND idx = ?3 \
              AND created_ms = ?4 AND text IS NOT NULL",
-            params![scope, level, index, written_ms],
-        )? > 0;
-        if dropped {
-            transaction.execute(
-                "DELETE FROM memory_nodes WHERE scope = ?1 AND level > ?2 \
-                 AND idx = (?3 >> (level - ?2)) AND text IS NOT NULL",
-                params![scope, level, index],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(dropped)
+            params![scope, level, sql_integer(index, INDEX_FIELD)?, written_ms],
+        )? > 0)
     }
 
     /// Runs `effect`, which deletes the note's file, while holding the write
@@ -766,7 +784,9 @@ impl MemoryJournal {
     /// `first` exactly when `idx >= first >> level`, which, unlike
     /// `(idx + 1) << level`, cannot overflow. The learned edits of the note
     /// go too, so nothing can bring it back, with the conversation of every
-    /// run that wrote it and of every dream that read its scope.
+    /// run that wrote it and of every dream that read its scope. A dream
+    /// still running over the scope can then neither save its conversation
+    /// nor change memory.
     pub fn forget(
         &self,
         scope: &str,
@@ -793,6 +813,10 @@ impl MemoryJournal {
                 _ => None,
             }
         }));
+        transaction.execute(
+            "UPDATE memory_dream_scopes SET forgotten = 1 WHERE scope = ?1",
+            [scope],
+        )?;
         let runs = Value::from(runs).to_string();
         transaction.execute(
             "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
@@ -1169,6 +1193,7 @@ mod tests {
     const LEASE_MS: i64 = 500;
     const EXPIRY_MS: i64 = NOW_MS + LEASE_MS;
     const MISSING_SEQ: u64 = 99;
+    const THROUGH: u64 = 8;
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const EVIDENCE_REF: &str = "session/item";
     const FORGOTTEN_PROVENANCE: &str = "forget must purge who wrote the note and what it cites";
@@ -1224,7 +1249,7 @@ mod tests {
         );
         assert!(
             journal
-                .store_node(scope, level, index, OWNER, SUMMARY, MODEL, NOW_MS)
+                .store_node(scope, level, index, OWNER, SUMMARY, MODEL, NOW_MS, THROUGH)
                 .unwrap()
         );
     }
@@ -1654,6 +1679,7 @@ mod tests {
                 created_ms: NOW_MS,
                 lease_owner: Some(OWNER.to_owned()),
                 lease_expires_ms: Some(EXPIRY_MS),
+                through: None,
             }]
         );
         assert!(
@@ -1679,12 +1705,12 @@ mod tests {
         );
         assert!(
             !journal
-                .store_node(SCOPE, 0, 0, OWNER, SUMMARY, MODEL, renewed_expiry)
+                .store_node(SCOPE, 0, 0, OWNER, SUMMARY, MODEL, renewed_expiry, THROUGH)
                 .unwrap()
         );
         assert!(
             journal
-                .store_node(SCOPE, 0, 0, OTHER_OWNER, SUMMARY, MODEL, renewed_expiry)
+                .store_node(SCOPE, 0, 0, OTHER_OWNER, SUMMARY, MODEL, renewed_expiry, THROUGH)
                 .unwrap()
         );
         assert!(
@@ -1702,6 +1728,7 @@ mod tests {
                 created_ms: renewed_expiry,
                 lease_owner: None,
                 lease_expires_ms: None,
+                through: Some(THROUGH),
             }]
         );
     }
@@ -1718,7 +1745,7 @@ mod tests {
         journal.claim(SCOPE, 1, 2, OWNER, NOW_MS, LEASE_MS).unwrap();
         assert!(
             journal
-                .store_node(SCOPE, 1, 2, OWNER, SUMMARY, MODEL, EXPIRY_MS)
+                .store_node(SCOPE, 1, 2, OWNER, SUMMARY, MODEL, EXPIRY_MS, THROUGH)
                 .unwrap()
         );
         journal.release(SCOPE, 1, 2, OWNER).unwrap();
@@ -1730,13 +1757,13 @@ mod tests {
         let (_root, _state, journal) = fixture();
         journal.claim(SCOPE, 0, 0, OWNER, NOW_MS, LEASE_MS).unwrap();
         let text = "x".repeat(MAX_NODE_TEXT_BYTES + 1);
-        let stored = journal.store_node(SCOPE, 0, 0, OWNER, &text, MODEL, NOW_MS);
+        let stored = journal.store_node(SCOPE, 0, 0, OWNER, &text, MODEL, NOW_MS, THROUGH);
         assert!(
             matches!(stored, Err(MemoryJournalError::NodeTooLarge { bytes, .. }) if bytes == text.len())
         );
         assert!(
             journal
-                .store_node(SCOPE, 0, 0, OWNER, &text[1..], MODEL, NOW_MS)
+                .store_node(SCOPE, 0, 0, OWNER, &text[1..], MODEL, NOW_MS, THROUGH)
                 .unwrap()
         );
     }

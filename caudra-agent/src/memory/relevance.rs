@@ -1989,7 +1989,11 @@ pub(crate) mod tests {
                 cue: cue.to_owned(),
                 names: vec![DEPLOY.to_owned()],
             };
-            store.journal().replace_index(SCOPE, &[row], None).unwrap();
+            let read = store.live_seqs().unwrap();
+            store
+                .journal()
+                .replace_index(SCOPE, &[row], &read, None)
+                .unwrap();
             let judge = note_judge(
                 state.path(),
                 |features| {

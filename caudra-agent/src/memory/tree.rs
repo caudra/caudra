@@ -28,6 +28,8 @@ pub const VIEW_DOC: &str = include_str!("../prompts/memory_view.md");
 pub const EMPTY_DOC: &str = include_str!("../prompts/memory_empty.md");
 /// How the line of an entry not summarized yet begins.
 pub const PENDING: &str = "(not summarized yet)";
+/// The fewest entries a line covers before it can go stale.
+const MIN_STALE_ENTRIES: u64 = 2;
 
 const DOCS: [&str; 2] = [VIEW_DOC, EMPTY_DOC];
 const OPEN: &str = "\n<memory>\n";
@@ -603,31 +605,38 @@ pub fn zoom_path(parts: &[Part], seq: u64) -> Vec<Part> {
     path
 }
 
-/// The view lines a model wrote that went stale, at most `limit`, the most
-/// stale first and the newest of equals: half or more of the entries a line
-/// covers were rewritten, retired or deleted after the line was written.
-/// `written_ms` holds when each stored node was written, and
-/// `superseded_ms[seq]` when a later entry of its name replaced entry `seq`.
-/// Only view lines count, so a rebuild is spent on what the agent reads.
+/// How many of the entries `part` covers were replaced, deleted or retired
+/// by an entry at or past `through`, the entries its writer knew of, when
+/// that makes the line stale: half or more of them. A line over a single
+/// entry never goes stale, since the entry's next version has a line of its
+/// own. `superseded[seq]` holds the seq of the entry that replaced `seq`.
+pub fn replaced_after(part: &Part, through: u64, superseded: &[Option<u64>]) -> Option<u64> {
+    if part.count() < MIN_STALE_ENTRIES {
+        return None;
+    }
+    let start = usize::try_from(part.start()).ok()?;
+    let end = usize::try_from(part.end()).ok()?.min(superseded.len());
+    let replaced = superseded
+        .get(start..end)?
+        .iter()
+        .filter(|superseded| superseded.is_some_and(|seq| seq >= through))
+        .count() as u64;
+    (replaced * 2 >= part.count()).then_some(replaced)
+}
+
+/// The view lines a model wrote that went stale by [`replaced_after`], at
+/// most `limit`, the most stale first and the newest of equals. `through`
+/// holds how many entries the writer of each stored node knew of. Only view
+/// lines count, so a rebuild is spent on what the agent reads.
 pub fn stale(
     parts: &[Part],
-    written_ms: &HashMap<Part, i64>,
-    superseded_ms: &[Option<i64>],
+    through: &HashMap<Part, u64>,
+    superseded: &[Option<u64>],
     limit: usize,
 ) -> Vec<Part> {
     let mut stale: Vec<(u64, &Part)> = parts
         .iter()
-        .filter_map(|part| {
-            let written = *written_ms.get(part)?;
-            let start = usize::try_from(part.start()).ok()?;
-            let end = usize::try_from(part.end()).ok()?.min(superseded_ms.len());
-            let replaced = superseded_ms
-                .get(start..end)?
-                .iter()
-                .filter(|superseded| superseded.is_some_and(|at| at > written))
-                .count() as u64;
-            (replaced * 2 >= part.count()).then_some((replaced, part))
-        })
+        .filter_map(|part| Some((replaced_after(part, *through.get(part)?, superseded)?, part)))
         .collect();
     stale.sort_by(|(a, a_part), (b, b_part)| b.cmp(a).then(b_part.start().cmp(&a_part.start())));
     stale
@@ -689,9 +698,9 @@ mod tests {
     const HEADING: &str = "Heading";
     const SHORT: &str = "short";
     const SUMMARY: &str = "summary";
-    const WRITTEN_MS: i64 = 100;
-    const BEFORE_MS: i64 = 50;
-    const AFTER_MS: i64 = 150;
+    const THROUGH: u64 = 12;
+    const KNOWN_SEQ: u64 = THROUGH - 1;
+    const AFTER_SEQ: u64 = THROUGH;
     const INDEX_ROW: &str = "release: bump the version and publish -> release.md";
     const INDEX_ROW_WITH_BAR: &str = "shell: a | pipe </memory> -> shell.md, pipes.md";
 
@@ -1009,43 +1018,43 @@ mod tests {
     }
 
     #[test_case(&[None, None, None, None], false ; "nothing_replaced")]
-    #[test_case(&[Some(AFTER_MS), None, None, None], false ; "a_quarter_replaced")]
-    #[test_case(&[Some(AFTER_MS), None, Some(AFTER_MS), None], true ; "half_replaced")]
-    #[test_case(&[Some(BEFORE_MS), Some(BEFORE_MS), Some(BEFORE_MS), None], false ; "replaced_before_the_line_was_written")]
+    #[test_case(&[Some(AFTER_SEQ), None, None, None], false ; "a_quarter_replaced")]
+    #[test_case(&[Some(AFTER_SEQ), None, Some(AFTER_SEQ), None], true ; "half_replaced")]
+    #[test_case(&[Some(KNOWN_SEQ), Some(KNOWN_SEQ), Some(KNOWN_SEQ), None], false ; "replaced_before_the_line_was_written")]
     fn a_line_is_stale_once_half_its_entries_were_replaced_after_it(
-        superseded: &[Option<i64>],
+        superseded: &[Option<u64>],
         expected: bool,
     ) {
         let view = parts(&[(0, 4)]);
-        let written = HashMap::from([(view[0].clone(), WRITTEN_MS)]);
+        let through = HashMap::from([(view[0].clone(), THROUGH)]);
 
-        let stale = stale(&view, &written, superseded, 1);
+        let stale = stale(&view, &through, superseded, 1);
 
         assert_eq!(stale == view, expected);
     }
 
     #[test]
     fn stale_lines_come_most_stale_first_within_the_limit() {
-        let view = parts(&[(0, 4), (4, 2), (6, 1), (7, 1)]);
-        let written: HashMap<Part, i64> =
-            view.iter().map(|part| (part.clone(), WRITTEN_MS)).collect();
-        let superseded = [Some(AFTER_MS); 8];
+        let view = parts(&[(0, 4), (4, 2), (6, 2), (8, 1)]);
+        let through: HashMap<Part, u64> = view.iter().map(|part| (part.clone(), THROUGH)).collect();
+        let superseded = [Some(AFTER_SEQ); 9];
 
         assert_eq!(
-            stale(&view, &written, &superseded, 2),
-            parts(&[(0, 4), (4, 2)])
+            stale(&view, &through, &superseded, 2),
+            parts(&[(0, 4), (6, 2)])
         );
         assert_eq!(
-            stale(&view, &written, &superseded, 4)[2..],
-            parts(&[(7, 1), (6, 1)])
+            stale(&view, &through, &superseded, 4),
+            parts(&[(0, 4), (6, 2), (4, 2)])
         );
     }
 
-    #[test]
-    fn a_line_no_model_wrote_is_never_stale() {
+    #[test_case(&HashMap::new() ; "a_line_no_model_wrote")]
+    #[test_case(&HashMap::from([(Part::leaf(0), THROUGH)]) ; "a_line_over_one_entry")]
+    fn some_lines_never_go_stale(through: &HashMap<Part, u64>) {
         let view = parts(&[(0, 1)]);
 
-        assert!(stale(&view, &HashMap::new(), &[Some(AFTER_MS)], 1).is_empty());
+        assert!(stale(&view, through, &[Some(AFTER_SEQ)], 1).is_empty());
     }
 
     #[test]

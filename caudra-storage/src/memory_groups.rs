@@ -34,6 +34,7 @@ const PROPOSE_OPERATION: &str = "memory group propose";
 const DREAM_DAY_OPERATION: &str = "memory dream day";
 const DREAMED_OPERATION: &str = "memory note dreamed";
 const STABLE_OPERATION: &str = "memory note stable";
+const DREAM_SCOPES_OPERATION: &str = "memory dream scopes";
 const CUES_FIELD: &str = "note cues";
 /// The latest body of note `?2` in scope `?1`, when it is live.
 const LATEST_BODY: &str = "SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
@@ -460,14 +461,23 @@ impl MemoryJournal {
                 claimed.push(name.clone());
             }
         }
-        if !claimed.is_empty() {
+        transaction.commit()?;
+        Ok(claimed)
+    }
+
+    /// Records that dream run `run_id` may read `scopes`, before any of
+    /// their text enters its prompt, so Forgetting a note of one finds the
+    /// run's conversation and stops the run.
+    pub fn enter_dream(&self, run_id: i64, scopes: &[&str]) -> Result<(), MemoryJournalError> {
+        let transaction = self.begin_write(DREAM_SCOPES_OPERATION)?;
+        for scope in scopes {
             transaction.execute(
                 "INSERT OR IGNORE INTO memory_dream_scopes (run_id, scope) VALUES (?1, ?2)",
                 params![run_id, scope],
             )?;
         }
         transaction.commit()?;
-        Ok(claimed)
+        Ok(())
     }
 
     /// The notes of `scope` another run than `run_id` holds at `now_ms`.
@@ -741,16 +751,7 @@ fn run_holds(
     run_id: i64,
     owner: &str,
 ) -> Result<bool, MemoryJournalError> {
-    let leased = transaction
-        .query_row(
-            "SELECT 1 FROM learning_runs JOIN learning_projects USING (project) \
-             WHERE id = ?1 AND outcome = ?2 AND lease_owner = ?3 AND lease_until_ms > ?4",
-            params![run_id, RUNNING, owner, group.now_ms],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !leased {
+    if !run_live(transaction, run_id, owner, group.now_ms)? {
         return Ok(false);
     }
     for change in &group.changes {
@@ -771,6 +772,27 @@ fn run_holds(
         }
     }
     Ok(true)
+}
+
+/// Whether run `run_id` is still running under `owner`'s lease at `now_ms`,
+/// and no note was forgotten from a scope it reads since it began.
+pub(crate) fn run_live(
+    transaction: &Transaction<'_>,
+    run_id: i64,
+    owner: &str,
+    now_ms: i64,
+) -> Result<bool, MemoryJournalError> {
+    Ok(transaction
+        .query_row(
+            "SELECT 1 FROM learning_runs JOIN learning_projects USING (project) \
+             WHERE id = ?1 AND outcome = ?2 AND lease_owner = ?3 AND lease_until_ms > ?4 \
+             AND NOT EXISTS (SELECT 1 FROM memory_dream_scopes \
+             WHERE memory_dream_scopes.run_id = ?1 AND forgotten = 1)",
+            params![run_id, RUNNING, owner, now_ms],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Whether every ledger row the group settles is still as it found it: a
@@ -870,7 +892,9 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::learning::{DREAM, LearningStore};
+    use test_case::test_case;
+
+    use crate::learning::{DREAM, FinishedRun, LearningStore};
     use crate::memory_journal::body_hash;
 
     const SCOPE: &str = "project-a";
@@ -890,6 +914,10 @@ mod tests {
     const TAKEN_OVER: &str = "a group whose rows recovery took applies nothing";
     const OWNER: &str = "group-a";
     const OTHER_OWNER: &str = "group-b";
+    const OTHER_SCOPE: &str = "project-b";
+    const TRANSCRIPT: &str = r#"[{"role":"user","content":"dream"}]"#;
+    const CHANGED_AFTER_FORGET: &str =
+        "a dream that read a scope a note was forgotten from changes nothing after";
 
     fn journal() -> (TempDir, MemoryJournal) {
         let root = tempdir().unwrap();
@@ -1190,6 +1218,87 @@ mod tests {
             Some(LATER_MS)
         );
         assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
+    }
+
+    fn finished_dream() -> FinishedRun {
+        FinishedRun {
+            outcome: DREAM.to_owned(),
+            model: String::new(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: "[]".to_owned(),
+            counts: "{}".to_owned(),
+            contradicted: "[]".to_owned(),
+            through_ms: None,
+            edits: Vec::new(),
+            transcript: Some(TRANSCRIPT.to_owned()),
+        }
+    }
+
+    /// A dream that claimed no note, as one writing only the index does,
+    /// still read the scope it entered.
+    #[test_case(true, SCOPE => false ; "forgotten_after_the_dream_finished")]
+    #[test_case(false, SCOPE => false ; "forgotten_while_the_dream_ran")]
+    #[test_case(true, OTHER_SCOPE => true ; "forgotten_from_a_scope_it_never_read")]
+    fn forget_drops_the_conversation_of_every_dream_that_read_the_scope(
+        finished_first: bool,
+        read: &str,
+    ) -> bool {
+        let (root, journal) = journal();
+        let learning = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let run = learning
+            .begin(SCOPE, OWNER, NOW_MS, NOW_MS, 0, DREAM, None)
+            .unwrap()
+            .unwrap();
+        journal.enter_dream(run.id, &[read]).unwrap();
+        let finish = || {
+            learning
+                .finish(SCOPE, OWNER, run.id, LATER_MS, &finished_dream())
+                .unwrap()
+        };
+
+        if finished_first {
+            finish();
+        }
+        journal.forget(SCOPE, KEPT, || Ok(())).unwrap();
+        if !finished_first {
+            finish();
+        }
+
+        learning.transcript(run.id).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_dream_changes_nothing_once_a_note_of_a_scope_it_read_is_forgotten() {
+        let (root, journal) = journal();
+        let learning = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let run = learning
+            .begin(SCOPE, OWNER, NOW_MS, NOW_MS, 0, DREAM, None)
+            .unwrap()
+            .unwrap();
+        journal.enter_dream(run.id, &[SCOPE]).unwrap();
+        journal
+            .claim_notes(SCOPE, &[MERGED.to_owned()], run.id, NOW_MS, LATER_MS)
+            .unwrap();
+        let mut group = merge();
+        group.changes.remove(0);
+        group.ledger = Ledger::Applied {
+            run_id: run.id,
+            owner: OWNER.to_owned(),
+            op: 0,
+            edits: Vec::new(),
+        };
+
+        journal.forget(SCOPE, KEPT, || Ok(())).unwrap();
+
+        assert_eq!(
+            journal
+                .apply_group(SCOPE, &group, &HashMap::new(), || Ok(()))
+                .unwrap(),
+            None,
+            "{CHANGED_AFTER_FORGET}"
+        );
+        assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
     }
 
     #[test]

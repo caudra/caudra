@@ -377,7 +377,7 @@ mod tests {
             .claim(SCOPE, leaf.level, leaf.index, OWNER, 0, LEASE_MS)
             .unwrap();
         journal
-            .store_node(SCOPE, leaf.level, leaf.index, OWNER, SHORT, MODEL, 0)
+            .store_node(SCOPE, leaf.level, leaf.index, OWNER, SHORT, MODEL, 0, leaf.end())
             .unwrap();
         drop(journal);
 

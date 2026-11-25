@@ -358,7 +358,9 @@ impl LearningStore {
         }
         if let Some(transcript) = &finished.transcript {
             transaction.execute(
-                "INSERT OR REPLACE INTO learning_transcripts (run_id, body) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO learning_transcripts (run_id, body) SELECT ?1, ?2 \
+                 WHERE NOT EXISTS (SELECT 1 FROM memory_dream_scopes \
+                 WHERE run_id = ?1 AND forgotten = 1)",
                 params![run_id, compress_payload(transcript)?],
             )?;
         }
@@ -427,19 +429,30 @@ impl LearningStore {
         count_runs(self.connection(), project, Some(kind), since_ms)
     }
 
-    /// The `contradicted` JSON of every learning run that started at or
-    /// after `since_ms`, oldest first.
+    /// When each learning run that started at or after `since_ms` started,
+    /// with its `contradicted` JSON, oldest first.
     pub fn contradicted_since(
         &self,
         project: &str,
         since_ms: i64,
-    ) -> Result<Vec<String>, SessionError> {
+    ) -> Result<Vec<(i64, String)>, SessionError> {
         let mut statement = self.connection().prepare(
-            "SELECT contradicted FROM learning_runs \
+            "SELECT started_ms, contradicted FROM learning_runs \
              WHERE project = ?1 AND kind = ?2 AND started_ms >= ?3 ORDER BY id",
         )?;
-        let rows = statement.query_map(params![project, LEARN, since_ms], |row| row.get(0))?;
+        let rows = statement.query_map(params![project, LEARN, since_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When the project's first run of `kind` started.
+    pub fn first_started(&self, project: &str, kind: &str) -> Result<Option<i64>, SessionError> {
+        Ok(self.connection().query_row(
+            "SELECT min(started_ms) FROM learning_runs WHERE project = ?1 AND kind = ?2",
+            params![project, kind],
+            |row| row.get(0),
+        )?)
     }
 
     /// Whether a learning run that started at or after `since_ms` changed a
