@@ -17,7 +17,7 @@ export const PREVIEW = "Preview"
 export const HEX = "Hex"
 export const FIND = "Find"
 export const SAVE_AS = "Save…"
-const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "markdown"])
+const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "markdown", "drawing"])
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
 /** The viewer a file tab's document opens in, if any. */

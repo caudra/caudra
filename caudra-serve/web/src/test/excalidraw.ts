@@ -1,0 +1,39 @@
+import { mock } from "bun:test"
+
+/** The folder the build names `__DRAWING_ASSETS__`, as the test page serves it. */
+export const DRAWING_ASSETS = "/assets/excalidraw-test/"
+/** The bytes of every picture the stand-in draws. */
+export const STAND_IN_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+
+type Element = { id: string; isDeleted?: boolean }
+type Picture = { type: string; data: { elements: readonly Element[] }; config: Record<string, unknown> & { scale: (width: number, height: number) => number } }
+type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)[] }[] }
+
+const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${folder}-Regular.woff2`, location.origin)
+
+/** What the stand-in was asked: the options of each picture it drew, in order, and the font families
+ * it registers as the package registers its own, one each of a family this page serves, a local
+ * one, one whose files this page lacks, and one from another origin. */
+export const shownDrawings: { pictures: Picture[]; fonts: Map<string, Family> } = {
+  pictures: [],
+  fonts: new Map([
+    ["Virgil", { metadata: {}, fontFaces: [{ urls: [served("Virgil")] }] }],
+    ["Helvetica", { metadata: { local: true }, fontFaces: [{ urls: ["local:Helvetica"] }] }],
+    ["Xiaolai", { metadata: {}, fontFaces: [{ urls: [served("Xiaolai")] }] }],
+    ["Nunito", { metadata: {}, fontFaces: [{ urls: [new URL("https://esm.sh/fonts/Nunito/Nunito-Regular.woff2")] }] }],
+  ]),
+}
+
+Object.assign(globalThis, { __DRAWING_ASSETS__: DRAWING_ASSETS })
+
+/** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring keeps the
+ * elements as they are, and a picture is recorded and always holds the same bytes. */
+void mock.module("@excalidraw/excalidraw", () => ({
+  Fonts: { registered: shownDrawings.fonts },
+  restoreElements: (elements: readonly Element[]) => elements,
+  getNonDeletedElements: (elements: readonly Element[]) => elements.filter((element) => !element.isDeleted),
+  exportScene: async (picture: Picture) => {
+    shownDrawings.pictures.push(picture)
+    return new Blob([STAND_IN_PNG], { type: "image/png" })
+  },
+}))

@@ -20,6 +20,7 @@ const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("#web/media/preview"))
 const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
+const DrawingViewer = lazy(() => import("#web/media/drawing-viewer"))
 const BinaryFile = lazy(() => import("./binary-file"))
 const ImageNotes = lazy(() => import("./image-notes"))
 const PdfNotes = lazy(() => import("./pdf-notes"))
@@ -104,7 +105,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       </div>
     </div>}
     {(document?.error || error) && <p role="alert" className="wb-error">{document?.error ?? error}</p>}
-    {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
+    {document && (media?.kind === "svg" || media?.kind === "drawing") && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">{media.kind === "svg" ? "The SVG preview" : "The drawing"} shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} notes={{ client, workbench }} /> : shown && (media.kind === "image"
@@ -126,6 +127,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && (takesNotes(media, "pdf")
         ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : media.kind === "drawing" ? <DrawingViewer key={`${path}:${document.snapshot.hash}`} item={media} snapshot={document.snapshot} />
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>}
     </Suspense>}

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react"
 import { PanelRightIcon } from "lucide-react"
 
 import { FileLink } from "#web/chat/file-link"
@@ -7,12 +8,31 @@ import { useShowPanel } from "#web/router"
 import { ARTIFACTS_PANEL } from "@/media/artifacts"
 import { captionLine, savedImageNote } from "#web/media/caption"
 import { useMedia } from "#web/media/context"
-import { outputMedia, type MediaItem } from "@/media/model"
+import { drawingMedia, outputMedia, type MediaItem } from "@/media/model"
 import { MediaRow } from "#web/media/row"
 import { previewRange } from "@/media/sheet"
 import { SheetGrid } from "#web/media/sheet-grid"
 
+const DrawingThumbnail = lazy(() => import("#web/media/drawing-thumbnail"))
+
 export const OPEN_IN_ARTIFACTS = "Open in Artifacts"
+
+/** A button that shows the stored version whose hash is `media` in the Artifacts panel. */
+function OpenInArtifacts({ media }: { media: string }) {
+  const showPanel = useShowPanel()
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="outline"
+      className="pointer-coarse:min-h-11"
+      onClick={() => showPanel(ARTIFACTS_PANEL, { media, artifact: undefined })}
+    >
+      <PanelRightIcon aria-hidden />
+      {OPEN_IN_ARTIFACTS}
+    </Button>
+  )
+}
 
 /** The path the call that made an image named, as `view_image` takes it. */
 function inputPath(input: unknown): string | undefined {
@@ -83,7 +103,6 @@ export function HtmlBody({ value }: BodyProps<OutputOf<"HtmlRender">>) {
 /** A workbook as a `sheet` call left it: the top left of the sheet it named, the call's note, and
  * a button that shows that version in the Artifacts panel. */
 export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
-  const showPanel = useShowPanel()
   const [item] = outputMedia({ Sheet: value })
   return (
     <>
@@ -93,16 +112,30 @@ export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
           <span className="min-w-0 truncate" title={value.path}>
             {value.preview ? `${item.title} · ${previewRange(value.preview)}` : item.title}
           </span>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            className="pointer-coarse:min-h-11"
-            onClick={() => showPanel(ARTIFACTS_PANEL, { media: value.media.sha256, artifact: undefined })}
-          >
-            <PanelRightIcon aria-hidden />
-            {OPEN_IN_ARTIFACTS}
-          </Button>
+          <OpenInArtifacts media={value.media.sha256} />
+        </figcaption>
+      </figure>
+      {value.text && <Text text={value.text} />}
+    </>
+  )
+}
+
+/** A drawing as a `drawing` call read or left it: a picture of that version, framed on the area the
+ * call asked to show, its note, and a button that shows that version in the Artifacts panel. The
+ * card's header counts the elements the call touched. */
+export function DrawingBody({ value }: BodyProps<OutputOf<"Drawing">>) {
+  const item = drawingMedia(value)
+  return (
+    <>
+      <figure className="flex flex-col gap-1">
+        <Suspense fallback={null}>
+          <DrawingThumbnail item={item} hash={value.media.sha256} />
+        </Suspense>
+        <figcaption className="tool-caption flex flex-wrap items-center gap-2">
+          <span className="min-w-0 truncate" title={value.path}>
+            {item.title}
+          </span>
+          <OpenInArtifacts media={value.media.sha256} />
         </figcaption>
       </figure>
       {value.text && <Text text={value.text} />}

@@ -1,0 +1,19 @@
+export const LOADING_DRAWING = "Loading drawing…"
+export const EMPTY_DRAWING = "This drawing is empty."
+export const STORED_VERSION = "a stored version"
+export const RETRY = "Retry"
+
+/** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
+export function readOnlyText(reasons: readonly string[]): string {
+  return `Read-only: ${reasons.join("; ")}`
+}
+
+/** Why a viewer shows a drawing's file as text, from the reason `openDrawing` refused it for. */
+export function shownAsText(reason: string): string {
+  return `Shown as text because ${reason}.`
+}
+
+/** Why a card or an attachment has no picture of a drawing, from the reason it was refused for. */
+export function notDrawn(reason: string): string {
+  return `Not drawn because ${reason}.`
+}

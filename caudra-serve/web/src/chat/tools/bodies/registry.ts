@@ -8,7 +8,7 @@ import { EditBody } from "#web/chat/tools/bodies/edit"
 import type { BodyProps } from "#web/chat/tools/bodies/kit"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { McpBody } from "#web/chat/tools/bodies/mcp"
-import { HtmlBody, ImageBody, SavedImageBody, SheetBody } from "#web/chat/tools/bodies/media"
+import { DrawingBody, HtmlBody, ImageBody, SavedImageBody, SheetBody } from "#web/chat/tools/bodies/media"
 import { FallbackBody } from "#web/chat/tools/bodies/output"
 import { IndexBody, ReadCodeBody } from "#web/chat/tools/bodies/read"
 import { GraphBody, GrepBody } from "#web/chat/tools/bodies/search"
@@ -50,7 +50,7 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   SavedImage: { label: "Saved image", Body: SavedImageBody },
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
   Sheet: { label: "Spreadsheet", Body: SheetBody, place: ({ path }) => ({ file: path }) },
-  Drawing: { label: "Drawing", Body: PlainBody },
+  Drawing: { label: "Drawing", Body: DrawingBody, place: ({ path }) => ({ file: path }) },
   Tasks: { label: "Tasks", Body: TasksBody },
   Peers: { label: "Peers", Body: PeersBody },
   Mcp: { label: "MCP", Body: McpBody },

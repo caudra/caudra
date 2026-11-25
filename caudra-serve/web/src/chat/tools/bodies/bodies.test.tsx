@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { readdirSync, readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
@@ -34,6 +34,12 @@ import { liveTranscript } from "@/test/transcript"
 import { couldNotCopy } from "#web/lib/clipboard"
 import { ARTIFACTS_PANEL } from "@/media/artifacts"
 import { appRouter } from "#web/router"
+import { IMAGE_ELSEWHERE } from "@/drawing/scene"
+import { CARD_PIXELS } from "#web/media/drawing-render"
+import { notDrawn } from "#web/media/drawing-words"
+import { images } from "#web/media/image-store"
+import { shownDrawings } from "#web/test/excalidraw"
+import { fakeIntersections, FakeObserver, restoreIntersections } from "#web/test/intersection"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const fixtures = new URL("../../fixtures/structured/", import.meta.url)
@@ -314,6 +320,69 @@ describe("bodies", () => {
     expect(container.querySelector("figcaption span")?.textContent).toBe("budget.xlsx · Q1!A1:C3")
     await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
     expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Sheet.media.sha256 })
+  })
+
+  describe("a drawing call", () => {
+    const output: { Drawing: OutputOf<"Drawing"> } = JSON.parse(readFileSync(new URL("Drawing.json", fixtures), "utf8")).output
+    const box = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
+    const settleRounds = 50
+    const spies: { mockRestore: () => void }[] = []
+
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore()
+      restoreIntersections()
+      shownDrawings.pictures.length = 0
+      images.clear()
+    })
+
+    /** The call's card once it comes near the visible timeline, the stored version it names holding `file`. */
+    async function shown(file: object) {
+      const fetch = spyOn(globalThis, "fetch").mockImplementation((async () => Response.json(file)) as unknown as typeof globalThis.fetch)
+      spies.push(fetch)
+      fakeIntersections()
+      const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+      await router.load()
+      const container = mount(
+        <RouterContextProvider router={router}>
+          <OutputBody output={output} scope="drawing" />
+        </RouterContextProvider>
+      )
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]') !== null)
+      expect(fetch).not.toHaveBeenCalled()
+      FakeObserver.reportWithin(container, true)
+      return { container, router, fetch }
+    }
+
+    async function settled(check: () => boolean) {
+      for (let round = 0; !check(); round++) {
+        if (round > settleRounds) throw new Error("timed out")
+        await act(async () => {
+          await new Promise((resolve) => setImmediate(resolve))
+        })
+      }
+    }
+
+    test("shows a picture of the version it read or left, framed where it asked, and opens that version in Artifacts", async () => {
+      const { container, router, fetch } = await shown({ type: "excalidraw", version: 2, elements: [box] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
+      const { x, y, width, height } = output.Drawing.camera!
+      const [{ config }] = shownDrawings.pictures
+
+      expect(String(fetch.mock.calls[0]?.[0])).toBe(`/api/n/self/media/${output.Drawing.media.sha256}`)
+      expect(config).toMatchObject({ x, y, width, height, padding: 0 })
+      expect(width * height * config.scale(width, height) ** 2).toBeCloseTo(CARD_PIXELS)
+      expect(container.querySelector("figcaption span")?.textContent).toBe("flow.excalidraw")
+      await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
+      expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Drawing.media.sha256 })
+    })
+
+    test("says why in place of a picture of a version that does not draw", async () => {
+      const elsewhere = { photo: { id: "photo", dataURL: "https://example.com/photo.png" } }
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, type: "image", fileId: "photo" }], files: elsewhere })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(IMAGE_ELSEWHERE))
+
+      expect(shownDrawings.pictures).toEqual([])
+    })
   })
 
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {

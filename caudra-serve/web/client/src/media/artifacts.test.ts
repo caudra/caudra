@@ -24,6 +24,8 @@ const [FIRST, SECOND, THIRD, FOURTH] = ["a", "b", "c", "d"].map((digit) => digit
 const TABLE_PATH = "/project/chart.csv"
 const BOOK_PATH = "/project/budget.xlsx"
 const OTHER_BOOK_PATH = "/project/forecast.xlsx"
+const FLOW_PATH = "/project/flow.excalidraw"
+const MAP_PATH = "/project/map.excalidraw"
 const OPEN: AutoOpen = { enabled: true, phone: false, panel: "chat", busy: false, dismissed: false }
 
 function tool(key: string, output: ToolOutput): ChatItem {
@@ -40,6 +42,10 @@ function image(key: string, sha256: string): ChatItem {
 
 function sheet(key: string, sha256: string, path = BOOK_PATH): ChatItem {
   return tool(key, { Sheet: { action: "set", path, media: { sha256, bytes: 1 }, sheets: ["Q1"], text: "" } })
+}
+
+function drawing(key: string, sha256: string, path = FLOW_PATH, action: "add" | "read" = "add"): ChatItem {
+  return tool(key, { Drawing: { action, path, media: { sha256, bytes: 1 }, text: "" } })
 }
 
 function turn(id: string, items: string[]): Turn {
@@ -76,6 +82,15 @@ describe("sessionArtifacts", () => {
       [`sheet:${OTHER_BOOK_PATH}`, "sheet", "forecast.xlsx", [SECOND]]
     ])
     expect(selectArtifact(artifacts, { media: FIRST })).toMatchObject({ artifact: { id: `sheet:${BOOK_PATH}` }, version: 0, pinned: true })
+  })
+
+  test("the versions drawing calls read or stored of one drawing are versions of it", () => {
+    const artifacts = sessionArtifacts([drawing("1", FIRST), drawing("2", SECOND, MAP_PATH), drawing("3", THIRD), drawing("4", THIRD, FLOW_PATH, "read")])
+    expect(artifacts.map(({ id, kind, title, versions }) => [id, kind, title, versions.map((version) => version.hash)])).toEqual([
+      [`drawing:${FLOW_PATH}`, "drawing", "flow.excalidraw", [FIRST, THIRD]],
+      [`drawing:${MAP_PATH}`, "drawing", "map.excalidraw", [SECOND]]
+    ])
+    expect(selectArtifact(artifacts, { media: FIRST })).toMatchObject({ artifact: { id: `drawing:${FLOW_PATH}` }, version: 0, pinned: true })
   })
 
   test("a project file is one artifact without a hash", () => {
@@ -154,6 +169,7 @@ test.each<[MediaItem, string | undefined, string]>([
   [{ kind: "image", title: "chart.png", source: { type: "media", sha256: FIRST, bytes: 1 } }, "image/png", "chart.png"],
   [{ kind: "svg", title: "", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "artifact.svg"],
   [{ kind: "sheet", title: "budget", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "budget.xlsx"],
+  [{ kind: "drawing", title: "flow.excalidraw", source: { type: "media", sha256: FIRST, bytes: 1 } }, "text/plain", "flow.excalidraw"],
   [{ kind: "audio", title: "Attached audio", source: { type: "media", sha256: FIRST, bytes: 1 } }, "audio/wav", "Attached audio.wav"],
   [{ kind: "video", title: "demo.webm", source: { type: "media", sha256: FIRST, bytes: 1 } }, "video/webm", "demo.webm"],
   [{ kind: "video", title: "Clip", source: { type: "media", sha256: FIRST, bytes: 1 } }, "application/octet-stream", "Clip"]

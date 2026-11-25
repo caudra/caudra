@@ -3,7 +3,9 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { setTheme } from "#web/components/theme"
 import { appRouter } from "#web/router"
+import { shownDrawings, STAND_IN_PNG } from "#web/test/excalidraw"
 import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
@@ -13,6 +15,7 @@ import { SESSION_FIELD } from "@/media/source"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST } from "./artifacts-panel"
+import { images } from "./image-store"
 
 const SESSION = "session-1"
 const TURN = "turn:1"
@@ -30,6 +33,7 @@ const BOOK: SheetMedia = {
 }
 const PROJECT: Project = { id: "p1", root: ROOT, name: "project", sessions: [], worktrees: [{ id: WORKTREE, root: ROOT, branch: "main", main: true, sessions: [] }] }
 const FILE_ROUTE = `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`
+const DRAWING = "flow.excalidraw"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -43,6 +47,9 @@ afterEach(() => {
   globalThis.fetch = realFetch
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  shownDrawings.pictures.length = 0
+  images.clear()
+  setTheme("system")
 })
 
 function tool(key: string, output: unknown): ChatItem {
@@ -161,6 +168,20 @@ test("a workbook attaches the cells its call left, as text", async () => {
   await click(ATTACH_TO_CHAT)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
+})
+
+test("a drawing attaches a picture of the version shown in its own colours, as a PNG", async () => {
+  setTheme("dark")
+  const drawn = tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
+  const { store } = await mount("", [drawn])
+  expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
+  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "box", type: "rectangle" }] })) as unknown as typeof fetch
+  await click(ATTACH_TO_CHAT)
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  await settled(() => attachments().length > 0)
+
+  expect(attachments()).toMatchObject([{ kind: "image", name: `${DRAWING}.png`, mimeType: "image/png", data: btoa(String.fromCharCode(...STAND_IN_PNG)) }])
+  expect(shownDrawings.pictures.map(({ config }) => config.theme)).toContain("light")
 })
 
 test.each<[string, string, string]>([

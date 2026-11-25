@@ -3,7 +3,7 @@ import { z } from "zod"
 
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
-import { documentSchema, mediaHashSchema, storedMediaSchema, type SheetPreview, type StoredMedia } from "./schema"
+import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type SheetPreview, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { baseName, resolvePath } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
@@ -51,7 +51,10 @@ export type FileMedia = {
 /** An `.xlsx` workbook: a worktree file, or a version a `sheet` call stored, which also names the
  * workbook's absolute `path` and the top left of the sheet the call worked on. */
 export type SheetMedia = { kind: "sheet"; title: string; source: MediaSource; path?: string; preview?: SheetPreview }
-export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia | SheetMedia
+/** An `.excalidraw` drawing: a worktree file, or a version a `drawing` call stored, which also names
+ * the drawing's absolute `path` and the area a `cameraUpdate` asked to show. */
+export type DrawingMedia = { kind: "drawing"; title: string; source: MediaSource; path?: string; camera?: DrawingCamera }
+export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia | SheetMedia | DrawingMedia
 export type PreviewKind = MediaItem["kind"]
 const EXTENSIONS: Record<string, PreviewKind> = {
   csv: "csv",
@@ -81,7 +84,8 @@ const EXTENSIONS: Record<string, PreviewKind> = {
   avif: "image",
   bmp: "image",
   pdf: "pdf",
-  xlsx: "sheet"
+  xlsx: "sheet",
+  excalidraw: "drawing"
 }
 const CONTENT_TYPES: Record<string, PreviewKind> = {
   "text/csv": "csv",
@@ -91,7 +95,8 @@ const CONTENT_TYPES: Record<string, PreviewKind> = {
   "text/x-markdown": "markdown",
   "application/pdf": "pdf",
   "text/html": "html",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "sheet"
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "sheet",
+  "application/vnd.excalidraw+json": "drawing"
 }
 /** Where a note on a file points, as the notes file records it. */
 export type AnchorType = "image" | "pdf" | "audio" | "video" | "sheet"
@@ -118,7 +123,8 @@ export const MEDIA_CAPABILITIES: Readonly<Record<PreviewKind, MediaCapabilities>
   markdown: { label: "Markdown", annotate: null, edit: false, attach: "text", save: false },
   audio: { label: "Audio", annotate: "audio", edit: false, attach: null, save: true },
   video: { label: "Video", annotate: "video", edit: false, attach: null, save: true },
-  sheet: { label: "Spreadsheet", annotate: null, edit: false, attach: "text", save: false }
+  sheet: { label: "Spreadsheet", annotate: null, edit: false, attach: "text", save: false },
+  drawing: { label: "Drawing", annotate: null, edit: false, attach: "image", save: true }
 }
 export const HTML_TITLE = "HTML preview"
 const NO_MEDIA: readonly MediaItem[] = []
@@ -215,6 +221,7 @@ export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
     const { path, media, preview } = output.Sheet
     return [{ kind: "sheet", title: baseName(path), source: { type: "media", ...media }, path, preview }]
   }
+  if ("Drawing" in output) return [drawingMedia(output.Drawing)]
   const children =
     "Code" in output
       ? output.Code.calls?.map((call) => call.hosted?.output)
@@ -225,6 +232,11 @@ export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
     const parsed = toolOutputSchema.safeParse(value)
     return parsed.success ? outputMedia(parsed.data, depth + 1) : []
   })
+}
+
+/** The version a `drawing` call read or wrote, as a version of the drawing at its path. */
+export function drawingMedia({ path, media, camera }: DrawingOutput): DrawingMedia {
+  return { kind: "drawing", title: baseName(path), source: { type: "media", ...media }, path, camera }
 }
 
 export function documentMedia(value: unknown): PdfMedia[] {

@@ -44,9 +44,19 @@ test("a sheet call shows the workbook version it left, named for its file, with 
   ])
 })
 
+test("a drawing call shows the drawing version it read or left, named for its file, framed where it asked", () => {
+  const path = "/project/flows/flow.excalidraw"
+  const camera = { x: -40, y: 0, width: 800, height: 600 }
+  expect(outputMedia({ Drawing: { action: "add", path, media: MEDIA, added: ["a"], camera, text: "" } })).toEqual([
+    { kind: "drawing", title: "flow.excalidraw", source: { type: "media", ...MEDIA }, path, camera }
+  ])
+})
+
 test.each([
   [{ filename: "books/Budget.XLSX" }, "sheet"],
   [{ contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }, "sheet"],
+  [{ filename: "flows/Flow.Excalidraw" }, "drawing"],
+  [{ contentType: "application/vnd.excalidraw+json" }, "drawing"],
   [{ filename: "books/budget.ods" }, null]
 ] as const)("%o previews as %p", (hint, kind) => {
   expect(previewKind(hint)).toBe(kind)

@@ -91,3 +91,4 @@ export type SheetPreview = z.infer<typeof sheetPreviewSchema>
 export type SheetCell = z.infer<typeof sheetCellSchema>
 export type SheetOutput = z.infer<typeof sheetOutputSchema>
 export type DrawingOutput = z.infer<typeof drawingOutputSchema>
+export type DrawingCamera = NonNullable<DrawingOutput["camera"]>

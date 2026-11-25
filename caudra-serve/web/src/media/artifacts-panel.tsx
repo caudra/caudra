@@ -21,6 +21,7 @@ import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } 
 import { mediaError, mediaRequest } from "./client"
 import { Download } from "./download"
 import { boundedBlob } from "./resource"
+import { itemPicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 
 const Preview = lazy(() => import("./preview"))
 
@@ -33,6 +34,9 @@ const SAVE_BYTES = 8 * 1024 * 1024
 const TOO_LARGE_TO_SAVE = "This file is over the 8 MiB a project copy can hold."
 const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
 const NO_TRANSCRIPTS: never[] = []
+/** How an attached drawing is pictured: in its own colours, whatever the page's theme. */
+const ATTACHED_PICTURE: PictureOptions = { theme: "light", pixels: VIEW_PIXELS }
+const PICTURE_EXTENSION = ".png"
 
 type Saving = { item: MediaItem; blob: Blob }
 type StrayMedia = { item?: MediaItem; error?: string }
@@ -166,8 +170,11 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       return
     }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
-    const blob = await read(limit + 1, TOO_LARGE_TO_ATTACH)
-    const name = artifactFileName(item, blob.type)
+    const blob =
+      item.kind === "drawing"
+        ? await itemPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, ATTACHED_PICTURE)
+        : await read(limit + 1, TOO_LARGE_TO_ATTACH)
+    const name = item.kind === "drawing" ? `${artifactFileName(item)}${PICTURE_EXTENSION}` : artifactFileName(item, blob.type)
     let attachment: Attachment
     if (capabilities.attach === "image") {
       const refusal = imageRefusal(blob)

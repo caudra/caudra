@@ -23,7 +23,7 @@ export const NOT_REACHED = "The image shows once the server proves it is the one
 export const LOADING = "Loading the image…"
 const NOT_LOADED = "The image did not load. Tap to try again."
 const NO_SERVER = createStore<MediaAccess | null>(() => null)
-const DOCUMENT_LABELS = { audio: "Audio", video: "Video", csv: "CSV", tsv: "TSV", markdown: "Markdown", html: "HTML", svg: "SVG", pdf: "PDF", sheet: "Spreadsheet" }
+const DOCUMENT_LABELS = { audio: "Audio", video: "Video", csv: "CSV", tsv: "TSV", markdown: "Markdown", html: "HTML", svg: "SVG", pdf: "PDF", sheet: "Spreadsheet", drawing: "Drawing" }
 
 /** The session the chat shows: the node and instance its media is read
  * from, and the root session the server finds a stored image's reference in. */

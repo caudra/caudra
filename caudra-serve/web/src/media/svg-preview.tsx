@@ -1,14 +1,12 @@
 import { useEffect, useRef, useState } from "react"
-import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
+import { RotateCwIcon } from "lucide-react"
 
 import { mediaError, mediaRequest, svgDataUrl, svgFrameTicket } from "./client"
 import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "@/media/model"
-
-const MAX_ZOOM = 8
-const ZOOM_STEP = 1.25
+import { ZoomControls } from "./zoom-controls"
 
 export default function SvgPreview({ item }: { item: FileMedia }) {
   const worktree = useMediaWorktree()
@@ -44,26 +42,7 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label="SVG preview">
       <div className="media-toolbar">
-        <button
-          className="media-action"
-          aria-label="Zoom out"
-          disabled={zoom <= 1}
-          onClick={() => setZoom((value) => Math.max(1, value / ZOOM_STEP))}
-        >
-          <MinusIcon className="size-4" />
-        </button>
-        <span className="text-xs tabular-nums">{Math.round(zoom * 100)}%</span>
-        <button
-          className="media-action"
-          aria-label="Zoom in"
-          disabled={zoom >= MAX_ZOOM}
-          onClick={() => setZoom((value) => Math.min(MAX_ZOOM, value * ZOOM_STEP))}
-        >
-          <PlusIcon className="size-4" />
-        </button>
-        <button className="media-action" onClick={() => setZoom(1)}>
-          Fit
-        </button>
+        <ZoomControls zoom={zoom} setZoom={setZoom} />
         <button
           className="media-action"
           aria-label="Reload preview"
