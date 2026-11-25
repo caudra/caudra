@@ -11,13 +11,13 @@ import { randomId } from "@/lib/random-id"
 import { ARTIFACTS_PANEL, artifactFileName, selectArtifact, sessionArtifacts, type Artifact } from "@/media/artifacts"
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
-import { previewText } from "@/media/sheet"
+import { liveSheet, previewText } from "@/media/sheet"
 import { sourceUrl } from "@/media/source"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
 import { useAddToChat } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
-import { MediaProvider, useMediaTarget, useMediaWorktree } from "./context"
+import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { mediaError, mediaRequest } from "./client"
 import { Download } from "./download"
 import { boundedBlob } from "./resource"
@@ -41,6 +41,9 @@ type StrayMedia = { item?: MediaItem; error?: string }
 export default function ArtifactsPanel() {
   const { search, sessionId, setPanel } = usePanel()
   const { node, instance } = useMediaTarget(sessionId)
+  const worktree = useMediaWorktree(sessionId)
+  // Renders again once the session's worktree is known, so its workbooks open live.
+  useMediaWorktreeKey(sessionId)
   const online = useApp((state) => state.connection === "online")
   const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
@@ -54,6 +57,8 @@ export default function ArtifactsPanel() {
   const item = shown?.source?.type === "media"
     ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node, instance: shown.source.instance ?? instance } }
     : shown
+  const onDisk = item?.kind === "sheet" ? liveSheet(item, worktree()) : null
+  const live = selection?.pinned === false ? onDisk : null
   const show = (artifact: Artifact) => {
     setListing(false)
     setPanel(ARTIFACTS_PANEL, { artifact: artifact.id, media: undefined })
@@ -65,25 +70,27 @@ export default function ArtifactsPanel() {
           {listing ? <ArrowLeftIcon className="size-4" /> : <LayersIcon className="size-4" />}
           {`${ARTIFACTS} (${artifacts.length})`}
         </button>
-        {!listing && selection && selection.artifact.versions.length > 1 && (
+        {!listing && selection && (
           <>
-            <select
-              aria-label="Version"
-              className="h-8 rounded-md border bg-background px-2 text-xs"
-              value={selection.version}
-              onChange={(event) => {
-                const chosen = Number(event.target.value)
-                const latest = chosen === selection.artifact.versions.length - 1
-                setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
-              }}
-            >
-              {selection.artifact.versions.map((entry, index) => (
-                <option key={entry.origin} value={index}>
-                  {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
-                </option>
-              ))}
-            </select>
-            {selection.pinned && selection.version < selection.artifact.versions.length - 1 && (
+            {selection.artifact.versions.length > 1 && (
+              <select
+                aria-label="Version"
+                className="h-8 rounded-md border bg-background px-2 text-xs"
+                value={selection.version}
+                onChange={(event) => {
+                  const chosen = Number(event.target.value)
+                  const latest = chosen === selection.artifact.versions.length - 1
+                  setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
+                }}
+              >
+                {selection.artifact.versions.map((entry, index) => (
+                  <option key={entry.origin} value={index}>
+                    {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
+                  </option>
+                ))}
+              </select>
+            )}
+            {selection.pinned && (selection.version < selection.artifact.versions.length - 1 || onDisk !== null) && (
               <button className="media-action" onClick={() => show(selection.artifact)}>{SHOW_LATEST}</button>
             )}
           </>
@@ -94,7 +101,7 @@ export default function ArtifactsPanel() {
         <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
       ) : item ? (
         <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
-          <Preview key={version ? `${selection?.artifact.id}:${version.origin}` : search.media} item={item} />
+          <Preview key={live ? selection?.artifact.id : version ? `${selection?.artifact.id}:${version.origin}` : search.media} item={item} live={live} />
         </Suspense>
       ) : (
         <p className="media-placeholder" role="status">

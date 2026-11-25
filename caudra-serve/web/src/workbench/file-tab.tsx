@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useState } from "react"
 
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
 import { intelRuntime } from "#web/intel/runtime"
@@ -11,6 +11,7 @@ import type { HostedWorkbench } from "./editors"
 import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { errorMessage } from "@/lib/error-message"
+import { fileSheet } from "@/media/sheet"
 import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
@@ -18,6 +19,7 @@ import { useFileChanges } from "./use-file-changes"
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("#web/media/preview"))
+const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
 const BinaryFile = lazy(() => import("./binary-file"))
 const ImageNotes = lazy(() => import("./image-notes"))
 const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
@@ -30,7 +32,7 @@ export default function FileTab(props: FileTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <FileEditor {...props} hosted={hosted} />}</HostedTab>
 }
 
-function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: FileTabProps & { hosted: HostedWorkbench }) {
+function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, worktree } }: FileTabProps & { hosted: HostedWorkbench }) {
   const { path } = tab
   const intel = useApp(state => state.intel[worktreeKey(tab)])
   const preferences = useApp(state => state.intelPreferences)
@@ -44,6 +46,8 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
   const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
+  const keepEdited = useCallback(() => keep(id), [keep, id])
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
@@ -100,7 +104,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {media && !sourceOpen ? shown && (media.kind === "image"
+      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} /> : shown && (media.kind === "image"
         ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}

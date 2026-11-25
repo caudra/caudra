@@ -28,10 +28,11 @@ export function isConflict(error: unknown): boolean {
  * on anything but `media` are unreadable here.
  *
  * `save` writes a sidecar over the notes as some earlier `notes` read them, or makes the notes file
- * when they found none, and throws what the write threw. `change` writes what its edit makes of the
- * notes, once every change before it is done, over the notes as the last of them left them. It
- * answers whether the file took them, and a refusal over notes that changed on disk reads them
- * again. `settled` answers the notes once every change so far is written. */
+ * when they found none, once every change before it is done, and throws what the write threw.
+ * `change` writes what its edit makes of the notes, once every change before it is done, over the
+ * notes as the last of them left them. It answers whether the file took them, and a refusal over
+ * notes that changed on disk reads them again. `settled` answers the notes once every change so far
+ * is written. */
 export function useSidecar(
   client: HostedWorkbench["client"],
   { batch, includeIgnored }: Pick<Workbench, "batch" | "includeIgnored">,
@@ -67,10 +68,18 @@ export function useSidecar(
     }
   }, [client, notesPath, includeIgnored, media, changed, reloads])
 
-  const save = async (base: Notes, next: Sidecar) => {
-    const text = serializeSidecar(next)
-    const written = base.kind === "read" ? await client.write(notesPath, text, base.hash, includeIgnored) : await client.createFile(notesPath, text)
-    setNotes({ kind: "read", hash: written.hash, sidecar: next, readOnly: false })
+  const save = (base: Notes, next: Sidecar) => {
+    const turn = writes.current.then(async () => {
+      const text = serializeSidecar(next)
+      const written = base.kind === "read" ? await client.write(notesPath, text, base.hash, includeIgnored) : await client.createFile(notesPath, text)
+      latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
+      setNotes(latest.current)
+    })
+    writes.current = turn.then(
+      () => true,
+      () => false
+    )
+    return turn
   }
 
   const change = (edit: (sidecar: Sidecar) => Sidecar) => {

@@ -1,6 +1,10 @@
+import { z } from "zod"
+
 import { Refused, type Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import type { MediaSource, SheetMedia } from "./model"
+import { resolvePath, within } from "@/lib/paths"
+import { treeSchema } from "@/workbench/schema"
+import type { FileSource, MediaSource, SheetMedia } from "./model"
 import type { SheetPreview } from "./schema"
 import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
 
@@ -8,8 +12,21 @@ import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
 export const SHEET_HASH_HEADER = "x-caudra-sheet-hash"
 /** The workbook's features the engine leaves out, such as `charts, pivot tables`, empty for none. */
 export const SHEET_DROPPED_HEADER = "x-caudra-sheet-dropped"
+/** The query field naming the version a save replaces. Without it, a save makes a new file. */
+export const EXPECTED_HASH_FIELD = "expected_hash"
+/** A save refused because the file is no longer the version it replaces, or because the file holds
+ * features the save would drop. */
+export const SAVE_CONFLICTS: ReadonlySet<number> = new Set([412, 409])
+const PATH_FIELD = "path"
 const SHEET_ROUTE = "/sheet"
+const TREE_ROUTE = "/tree"
 const READ_ROUTE = /\/read$/
+const ENGINE_TYPE = "application/octet-stream"
+const PUT = "PUT"
+const COPY = "copy"
+const FOLDER_SEPARATOR = "/"
+const EXTENSION_SEPARATOR = "."
+const savedSchema = z.object({ hash: z.string() })
 const NOT_FOUND = 404
 const NO_REVISION_SHEET = "A workbook in a revision does not open in the viewer."
 const LETTERS = 26
@@ -27,23 +44,92 @@ export interface SheetTarget {
   session?: string
 }
 
-/** A workbook in the web engine's encoding, and the features the engine left out of it. */
+/** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, and the
+ * features the engine left out of it. */
 export interface Workbook {
   bytes: Uint8Array
+  hash: string
   dropped: string
 }
 
+/** A workbook file a view shows as it is on disk, which the view may save over. */
+export interface LiveSheet {
+  /** The worktree file the view loads and saves. */
+  file: FileSource
+  /** Its absolute path, which the agent's calls name. */
+  path: string
+  /** The hash of the file as the page last saw it, which changes whenever the file does; null
+   * while the page has not seen it. */
+  hash: string | null
+}
+
 /** Where the web engine reads the workbook `source` names: a stored version, or a worktree file. */
-export function sheetUrl(source: MediaSource, { tree, node, instance, session }: SheetTarget): string {
+export function sheetUrl(source: MediaSource, target: SheetTarget): string {
   if (source.type === "revision") throw new Error(NO_REVISION_SHEET)
-  const url = sourceUrl(source, tree, node, instance)
+  if (source.type === "file") return fileRoute(source, target, SHEET_ROUTE)
+  const { tree, node, instance, session } = target
+  return rerouted(sourceUrl(source, tree, node, instance), (path) => `${path}${SHEET_ROUTE}`, session ? { [SESSION_FIELD]: session } : {})
+}
+
+/** The `route` of the worktree that holds `file`, with `fields` set beside the file's own query. */
+function fileRoute(file: FileSource, { tree, node, instance }: SheetTarget, route: string, fields: Record<string, string> = {}): string {
+  return rerouted(sourceUrl(file, tree, node, instance), (path) => path.replace(READ_ROUTE, route), fields)
+}
+
+/** `url` with its path changed by `route` and `fields` set in its query. */
+function rerouted(url: string, route: (path: string) => string, fields: Record<string, string>): string {
   const split = url.indexOf("?")
-  const path = split < 0 ? url : url.slice(0, split)
   const query = new URLSearchParams(split < 0 ? "" : url.slice(split + 1))
-  if (source.type === "media" && session) query.set(SESSION_FIELD, session)
-  const route = source.type === "media" ? `${path}${SHEET_ROUTE}` : path.replace(READ_ROUTE, SHEET_ROUTE)
+  for (const [name, value] of Object.entries(fields)) query.set(name, value)
   const search = query.toString()
-  return search ? `${route}?${search}` : route
+  const path = route(split < 0 ? url : url.slice(0, split))
+  return search ? `${path}?${search}` : path
+}
+
+/** The file a stored version of a workbook was written to, as it is now, when it lies in `tree`. */
+export function liveSheet({ source, path }: SheetMedia, tree: MediaWorktree | null): LiveSheet | null {
+  if (source.type !== "media" || path === undefined || !tree?.root || path === tree.root || !within(tree.root, path)) return null
+  const file: FileSource = { type: "file", path: path.slice(tree.root.length).replace(/^\/+/, ""), worktreeId: tree.id, node: tree.node, instance: tree.instance }
+  return { file, path, hash: source.sha256 }
+}
+
+/** The worktree file `item` shows, in the worktree at `root`, as the page last read it: the version
+ * whose hash is `hash`. Null when `item` shows no worktree file. */
+export function fileSheet({ source }: SheetMedia, root: string, hash: string): LiveSheet | null {
+  if (source.type !== "file") return null
+  const path = resolvePath(source.path, root)
+  return path === null ? null : { file: source, path, hash }
+}
+
+/** Saves `bytes`, a workbook in the engine's encoding, as `file`: over the version whose hash is
+ * `base`, or, with null, as a new file, never replacing one. Answers the hash of the file it wrote. */
+export async function saveWorkbook(file: FileSource, target: SheetTarget, bytes: Uint8Array<ArrayBuffer>, base: string | null, send: Send): Promise<string> {
+  const url = fileRoute(file, target, SHEET_ROUTE, base === null ? {} : { [EXPECTED_HASH_FIELD]: base })
+  const response = await send(url, { method: PUT, headers: { "Content-Type": ENGINE_TYPE }, body: bytes })
+  return savedSchema.parse(await response.json()).hash
+}
+
+/** Whether a save failed because of what the file holds now, so a later save would fail too. */
+export function saveConflict(error: unknown): boolean {
+  return error instanceof Refused && SAVE_CONFLICTS.has(error.status)
+}
+
+/** A path beside `file` that its folder lacks, for a copy of it: `budget (copy).xlsx`, else
+ * `budget (copy 2).xlsx`, and on. */
+export async function freeCopyPath(file: FileSource, target: SheetTarget, send: Send): Promise<string> {
+  const folder = file.path.slice(0, Math.max(0, file.path.lastIndexOf(FOLDER_SEPARATOR)))
+  const listing = treeSchema.parse(await (await send(fileRoute(file, target, TREE_ROUTE, { [PATH_FIELD]: folder }))).json())
+  return copyPath(file.path, new Set(listing.entries.map((entry) => entry.path)))
+}
+
+/** The first of `budget (copy).xlsx`, `budget (copy 2).xlsx`, … beside `path` that `taken` lacks. */
+export function copyPath(path: string, taken: ReadonlySet<string>): string {
+  const dot = path.lastIndexOf(EXTENSION_SEPARATOR)
+  const split = dot > path.lastIndexOf(FOLDER_SEPARATOR) + 1 ? dot : path.length
+  for (let count = 1; ; count++) {
+    const candidate = `${path.slice(0, split)} (${count === 1 ? COPY : `${COPY} ${count}`})${path.slice(split)}`
+    if (!taken.has(candidate)) return candidate
+  }
 }
 
 /** The workbook `item` shows. A stored version no saved session names yet, as while the snippet
@@ -68,7 +154,8 @@ async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, se
 }
 
 async function workbookOf(response: Response): Promise<Workbook> {
-  return { bytes: new Uint8Array(await response.arrayBuffer()), dropped: response.headers.get(SHEET_DROPPED_HEADER) ?? "" }
+  const { headers } = response
+  return { bytes: new Uint8Array(await response.arrayBuffer()), hash: headers.get(SHEET_HASH_HEADER) ?? "", dropped: headers.get(SHEET_DROPPED_HEADER) ?? "" }
 }
 
 /** The letters of the 1-based `column`: `A`, `Z`, `AA`. */

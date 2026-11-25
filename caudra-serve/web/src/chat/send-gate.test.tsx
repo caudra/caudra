@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { ChatPane } from "#web/chat/chat-pane"
 import { notSentText } from "@/chat/machine/prompts"
 import { StoreContext } from "@/store"
+import { EVERY_SESSION, type GateScope } from "@/store/send-gate"
 import { notices, opened, SESSION, until } from "#web/test/owner-agent"
 
 const PROMPT = "session/prompt"
@@ -21,9 +22,12 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-test("a prompt whose edits did not save says why in the chat, with the prompt back in the box and nothing sent", async () => {
+test.each<[string, GateScope]>([
+  ["its session", SESSION],
+  ["every session", EVERY_SESSION],
+])("a prompt whose edits for %s did not save says why in the chat, with the prompt back in the box and nothing sent", async (_, scope) => {
   const [store, agent] = await opened()
-  store.getState().flushBeforeSend(SESSION, SHEET, () => Promise.reject(new Error(UNSAVED)))
+  store.getState().flushBeforeSend(scope, SHEET, () => Promise.reject(new Error(UNSAVED)))
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)

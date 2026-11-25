@@ -9,6 +9,8 @@ import { NO_USAGE } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
 import { previewText } from "@/media/sheet"
 import type { SheetMedia } from "@/media/model"
+import { SESSION_FIELD } from "@/media/source"
+import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST } from "./artifacts-panel"
 
@@ -17,13 +19,17 @@ const TURN = "turn:1"
 const REPORT = "Build report"
 const [FIRST, SECOND, THIRD] = ["a", "b", "c"].map((digit) => digit.repeat(64))
 const SETTLE_TIMEOUT_MS = 2000
+const ROOT = "/project"
+const WORKTREE = "w1"
 const BOOK: SheetMedia = {
   kind: "sheet",
   title: "budget.xlsx",
   source: { type: "media", sha256: FIRST, bytes: 1 },
-  path: "/project/budget.xlsx",
+  path: `${ROOT}/budget.xlsx`,
   preview: { sheet: "Q1", range: "A1:B1", rows: [["Item", "Cost"]] }
 }
+const PROJECT: Project = { id: "p1", root: ROOT, name: "project", sessions: [], worktrees: [{ id: WORKTREE, root: ROOT, branch: "main", main: true, sessions: [] }] }
+const FILE_ROUTE = `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -49,22 +55,12 @@ const ITEMS = [
   tool("3", { HtmlRender: { title: REPORT, media: { sha256: THIRD, bytes: 1 }, bytes: 1 } })
 ]
 
-async function mount(search: string, items = ITEMS) {
-  globalThis.fetch = (() => new Promise(() => undefined)) as unknown as typeof fetch
-  const store: AppStore = createAppStore({
-    fetch: () => new Promise(() => undefined),
-    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
-    openSocket: () => new Promise(() => undefined),
-    route: { read: () => null, write: () => undefined },
-    schedule: (flush) => queueMicrotask(flush),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined
-  })
+/** Makes `items` the session's one finished turn. */
+function showItems(store: AppStore, items: ChatItem[]) {
   store.setState({
-    connection: "online",
     sessions: {
       [SESSION]: {
-        ...emptySession(SESSION, "/project"),
+        ...emptySession(SESSION, ROOT),
         entities: Object.fromEntries(items.map((item) => [item.key, item])),
         turns: {
           order: [TURN],
@@ -76,6 +72,28 @@ async function mount(search: string, items = ITEMS) {
       }
     }
   })
+}
+
+function sheetCall(key: string, sha256: string): ChatItem {
+  return tool(key, { Sheet: { action: "set", path: BOOK.path, media: { sha256, bytes: 1 }, sheets: ["Q1"], preview: BOOK.preview, text: "" } })
+}
+
+async function mount(search: string, items = ITEMS, requests: string[] = []) {
+  globalThis.fetch = ((input: string) => {
+    requests.push(input)
+    return new Promise(() => undefined)
+  }) as unknown as typeof fetch
+  const store: AppStore = createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined
+  })
+  store.setState({ connection: "online", projectTree: [PROJECT] })
+  showItems(store, items)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=preview${search}`] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
@@ -138,9 +156,41 @@ test("the list names each artifact once and opens the one picked", async () => {
 })
 
 test("a workbook attaches the cells its call left, as text", async () => {
-  const { store } = await mount("", [tool("1", { Sheet: { action: "set", path: BOOK.path, media: { sha256: FIRST, bytes: 1 }, sheets: ["Q1"], preview: BOOK.preview, text: "" } })])
+  const { store } = await mount("", [sheetCall("1", FIRST)])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeUndefined()
   await click(ATTACH_TO_CHAT)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
+})
+
+test.each<[string, string, string]>([
+  ["latest version opens its file in the session's worktree", "", FILE_ROUTE],
+  ["pinned version opens the version its call stored", `&media=${FIRST}`, `/api/n/self/media/${FIRST}/sheet?${SESSION_FIELD}=${SESSION}`]
+])("a workbook's %s", async (_name, search, workbook) => {
+  const requests: string[] = []
+  await mount(search, [sheetCall("1", FIRST), sheetCall("2", SECOND)], requests)
+  const sheets = () => requests.filter((request) => request.includes("/sheet"))
+  await settled(() => sheets().length > 0)
+
+  expect(sheets()).toEqual([workbook])
+})
+
+test("a chat card's workbook offers Show latest at its only version, which opens the file on disk", async () => {
+  const requests: string[] = []
+  const { router } = await mount(`&media=${FIRST}`, [sheetCall("1", FIRST)], requests)
+  await click(SHOW_LATEST)
+  await settled(() => requests.includes(FILE_ROUTE))
+
+  expect(router.state.location.search).not.toHaveProperty("media")
+})
+
+test("the next version of the workbook the panel follows goes to the view already open", async () => {
+  const { store } = await mount("", [sheetCall("1", FIRST)])
+  const viewer = () => document.querySelector('[data-testid="sheet-viewer"]')
+  await settled(() => viewer() !== null)
+  const opened = viewer()
+
+  await act(async () => showItems(store, [sheetCall("1", FIRST), sheetCall("2", SECOND)]))
+
+  expect(viewer() === opened).toBe(true)
 })

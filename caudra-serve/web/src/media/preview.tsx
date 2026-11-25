@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react"
 
 import type { MediaItem } from "@/media/model"
+import type { LiveSheet } from "@/media/sheet"
 
 const ImageViewer = lazy(() => import("./image-viewer"))
 const PdfViewer = lazy(() => import("./pdf-viewer"))
@@ -11,15 +12,17 @@ const MarkdownPreview = lazy(() => import("./markdown-preview"))
 const PlaybackPreview = lazy(() => import("./playback-preview"))
 const SheetViewer = lazy(() => import("./sheet-viewer"))
 
-/** `item` in the viewer for its kind. `changed` hears when a worktree file whose source names a
- * version has left it. */
+/** `item` in the viewer of its kind. A workbook that is `live` shows its file, which the person
+ * may edit. `changed` hears when a worktree file whose source names a version has left it. */
 export default function Preview({
   item,
   contents,
+  live,
   changed
 }: {
   item: MediaItem
   contents?: string
+  live?: LiveSheet | null
   changed?: () => void
 }) {
   return (
@@ -37,7 +40,7 @@ export default function Preview({
       ) : item.kind === "markdown" ? (
         <MarkdownPreview item={item} contents={contents} />
       ) : item.kind === "sheet" ? (
-        <SheetViewer item={item} />
+        <SheetViewer item={item} live={live} />
       ) : (
         <PlaybackPreview item={item} changed={changed} />
       )}

@@ -19,8 +19,14 @@ use crate::test_server::Reply;
 use crate::workbench::sheets::{LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER};
 
 const BOOK: &str = "budget.xlsx";
+const COPY_BOOK: &str = "budget (copy).xlsx";
+const NESTED_COPY_BOOK: &str = "copies/budget.xlsx";
+const OUTSIDE_BOOK: &str = "../outside.xlsx";
 const OPENDOCUMENT_BOOK: &str = "budget.ods";
 const MISSING_BOOK: &str = "missing.xlsx";
+const FOLDER_BOOK: &str = "folder.xlsx";
+const PATH_FIELD: &str = "path";
+const EXPECTED_HASH_FIELD: &str = "expected_hash";
 const SHEET: &str = "sheet";
 const STALE_HASH: &str = "stale";
 const TICKET_FIELD: &str = "&ticket=";
@@ -101,19 +107,30 @@ fn a_workbook_the_engine_cannot_load_is_refused(path: &str, status: StatusCode) 
     assert_eq!(reply.status, status, "{}", reply.body);
 }
 
-fn save_query(path: &str, expected_hash: &str) -> String {
+fn sheet_query(pairs: &[(&str, &str)]) -> String {
     let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair("path", path)
-        .append_pair("expected_hash", expected_hash)
+        .extend_pairs(pairs)
         .finish();
     format!("{SHEET}?{query}")
 }
 
-fn save(fixture: &Fixture, path: &str, expected_hash: &str, body: Vec<u8>) -> Reply {
-    let url = fixture.url(&save_query(path, expected_hash));
+fn save_query(path: &str, expected_hash: &str) -> String {
+    sheet_query(&[(PATH_FIELD, path), (EXPECTED_HASH_FIELD, expected_hash)])
+}
+
+fn put(fixture: &Fixture, query: &str, body: Vec<u8>) -> Reply {
+    let url = fixture.url(query);
     fixture.server.send(Method::PUT, &url, |request| {
         request.bearer_auth(&fixture.token).body(body)
     })
+}
+
+fn save(fixture: &Fixture, path: &str, expected_hash: &str, body: Vec<u8>) -> Reply {
+    put(fixture, &save_query(path, expected_hash), body)
+}
+
+fn copy(fixture: &Fixture, path: &str, body: Vec<u8>) -> Reply {
+    put(fixture, &sheet_query(&[(PATH_FIELD, path)]), body)
 }
 
 /// `book` in the engine's encoding, with the cost raised to [`RAISED_COST`].
@@ -191,7 +208,7 @@ fn a_refused_save_leaves_the_file_as_it_was(
 }
 
 #[test]
-fn a_save_never_makes_a_file() {
+fn a_save_over_a_missing_file_makes_none() {
     let fixture = Fixture::new();
     let xlsx = workbook();
 
@@ -204,6 +221,48 @@ fn a_save_never_makes_a_file() {
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     assert!(!fixture.root.path().join(MISSING_BOOK).exists());
+}
+
+#[test_case(COPY_BOOK ; "beside_the_original")]
+#[test_case(NESTED_COPY_BOOK ; "in_a_folder_it_makes")]
+fn a_copy_makes_a_new_workbook_from_the_engine_encoding(path: &str) {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+    fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
+
+    let reply = copy(&fixture, path, raised(Book::load(&xlsx).unwrap()));
+
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let copied = hash(&fs::read(fixture.root.path().join(path)).unwrap());
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap(),
+        json!({"hash": copied})
+    );
+    assert_eq!(reply.headers[SHEET_HASH_HEADER], copied.as_str());
+    let book = Book::load(&fs::read(fixture.root.path().join(path)).unwrap()).unwrap();
+    assert_eq!(book.shown(0, COST.0, COST.1), RAISED_COST);
+    assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
+}
+
+#[test_case(BOOK, StatusCode::CONFLICT ; "over_a_file")]
+#[test_case(FOLDER_BOOK, StatusCode::CONFLICT ; "over_a_folder")]
+#[test_case(OPENDOCUMENT_BOOK, StatusCode::UNPROCESSABLE_ENTITY ; "as_an_opendocument_spreadsheet")]
+#[test_case(OUTSIDE_BOOK, StatusCode::FORBIDDEN ; "outside_the_worktree")]
+fn a_refused_copy_writes_nothing(path: &str, status: StatusCode) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let xlsx = workbook();
+    fs::write(root.join(BOOK), &xlsx).unwrap();
+    fs::create_dir(root.join(FOLDER_BOOK)).unwrap();
+
+    let reply = copy(&fixture, path, raised(Book::load(&xlsx).unwrap()));
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    assert_eq!(fs::read(root.join(BOOK)).unwrap(), xlsx);
+    assert!(root.join(FOLDER_BOOK).is_dir());
+    if ![BOOK, FOLDER_BOOK].contains(&path) {
+        assert!(!root.join(path).exists());
+    }
 }
 
 /// The engine's bound caps a save's body, not the workbench's smaller limit, and the server
@@ -223,13 +282,22 @@ fn a_body_is_bounded_by_the_engine_encoding(size: usize, status: StatusCode) {
 
 /// Only a signed-in page changes a file: the ticket a frame holds opens the file to read it,
 /// never to save it.
-#[test_case(false, StatusCode::UNAUTHORIZED ; "without_a_credential")]
-#[test_case(true, StatusCode::NOT_FOUND ; "with_a_frame_ticket")]
-fn a_save_without_access_to_change_the_worktree_is_refused(frame: bool, status: StatusCode) {
+#[test_case(false, false, StatusCode::UNAUTHORIZED ; "without_a_credential")]
+#[test_case(true, false, StatusCode::NOT_FOUND ; "with_a_frame_ticket")]
+#[test_case(false, true, StatusCode::UNAUTHORIZED ; "a_copy_without_a_credential")]
+#[test_case(true, true, StatusCode::NOT_FOUND ; "a_copy_with_a_frame_ticket")]
+fn a_save_without_access_to_change_the_worktree_is_refused(
+    frame: bool,
+    create: bool,
+    status: StatusCode,
+) {
     let fixture = Fixture::new();
     let xlsx = workbook();
     fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
-    let query = save_query(BOOK, &hash(&xlsx));
+    let query = match create {
+        true => sheet_query(&[(PATH_FIELD, COPY_BOOK)]),
+        false => save_query(BOOK, &hash(&xlsx)),
+    };
     let url = match frame {
         true => {
             let download = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": BOOK}));
@@ -245,4 +313,5 @@ fn a_save_without_access_to_change_the_worktree_is_refused(frame: bool, status: 
 
     assert_eq!(reply.status, status, "{}", reply.body);
     assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
+    assert!(!fixture.root.path().join(COPY_BOOK).exists());
 }
