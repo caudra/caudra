@@ -400,27 +400,15 @@ pub(super) fn encode(due: &Due, title: &SessionName) -> Result<Vec<u8>, serde_js
             url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
             expires: due.expires,
         })?;
-        if encoded.len() <= LIVE_BUDGET_BYTES || !todos.as_mut().is_some_and(drop_peripheral) {
+        if encoded.len() <= LIVE_BUDGET_BYTES
+            || todos
+                .as_mut()
+                .and_then(TodoSummary::drop_farthest)
+                .is_none()
+        {
             return Ok(encoded);
         }
     }
-}
-
-/// Leaves out the listed item farthest from the focus, false when none is
-/// left.
-fn drop_peripheral(todos: &mut TodoSummary) -> bool {
-    if todos.items.is_empty() {
-        return false;
-    }
-    let last = todos.first.saturating_add(todos.items.len() - 1);
-    let focus = todos.focus.unwrap_or(todos.first);
-    if last.abs_diff(focus) >= focus.abs_diff(todos.first) {
-        todos.items.pop();
-    } else {
-        todos.items.remove(0);
-        todos.first = todos.first.saturating_add(1);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -443,7 +431,7 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
-    use super::{LIVE_BUDGET_BYTES, Live, drop_peripheral, encode, topic};
+    use super::{LIVE_BUDGET_BYTES, Live, encode, topic};
     use crate::devices::DeviceId;
     use crate::events::{HeldBy, SessionStatus, StatusFeed};
     use crate::node::SELF_NODE;
@@ -461,7 +449,7 @@ mod tests {
     const REV: u64 = 1_795_000_000_123;
     const EXPIRES: i64 = 1_795_000_900;
     const WIDE_CHAR: char = '\u{1F600}';
-    const LONG_LIST: usize = 30;
+    const LONG_LIST: usize = MAX_LIVE_TODOS * 2;
     const LONG_TITLE_CHARS: usize = 5000;
     const SUBAGENTS: usize = 2;
     const SHELLS: usize = 1;
@@ -709,7 +697,7 @@ mod tests {
     fn shrinking_a_peer_window_never_overflows(first: usize) {
         let mut summary = list(&[TodoState::Pending; MAX_LIVE_TODOS], TITLE);
         summary.first = first;
-        assert!(drop_peripheral(&mut summary));
+        assert!(summary.drop_farthest().is_some());
         assert_eq!(summary.items.len(), MAX_LIVE_TODOS - 1);
     }
 
@@ -723,7 +711,6 @@ mod tests {
         let wide: String = iter::repeat_n(WIDE_CHAR, MAX_TODO_CHARS * 2).collect();
         let title: String = iter::repeat_n(WIDE_CHAR, LONG_TITLE_CHARS).collect();
         let todos = list(&states, &wide);
-        assert_eq!(todos.items.len(), MAX_LIVE_TODOS);
 
         let encoded = encode(
             &due(Phase::Running, PaneState::Working, Some(todos.clone())),
@@ -737,7 +724,7 @@ mod tests {
         let listed = told["items"].as_array().unwrap().len();
         assert!(encoded.len() <= LIVE_BUDGET_BYTES, "{}", encoded.len());
         assert!(encoded.len() < MAX_PAYLOAD_BYTES);
-        assert!(listed > 0 && listed < MAX_LIVE_TODOS, "{listed}");
+        assert!(listed > 0 && listed < todos.items.len(), "{listed}");
         assert!((first..first + listed).contains(&focus));
         assert_eq!(told["total"], todos.total);
         assert_eq!(told["done"], todos.done);

@@ -66,7 +66,7 @@ export interface LiveTodo {
   status: TodoStatus
 }
 
-/** At most 12 consecutive items of a session's todo list around its focus,
+/** At most 48 consecutive items of a session's todo list around its focus,
  * and counts of the whole list. */
 export interface TodoSummary {
   items: LiveTodo[]
