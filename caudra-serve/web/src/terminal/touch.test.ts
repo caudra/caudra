@@ -205,7 +205,7 @@ test("a second finger turns a scroll into a pinch, and the last finger left does
   expect(lines(effects.slice(2))).toBe(0)
 })
 
-const hold = (now = LONG_PRESS_MS): TouchInput => ({ kind: "hold", now })
+const hold = (now = LONG_PRESS_MS, presses = false): TouchInput => ({ kind: "hold", now, presses })
 const selects = (effects: Effect[]) => effects.flatMap((effect) => (effect.select ? [effect.select] : []))
 const extensions = (effects: Effect[]) => effects.flatMap((effect) => (effect.extend ? [effect.extend] : []))
 
@@ -241,6 +241,49 @@ test("a second finger turns a selection into a pinch", () => {
   expect(gesture.kind).toBe("pinching")
   expect(extensions(effects)).toEqual([])
   expect(effects.at(-1)!.resize).toBe(2 * FONT)
+})
+
+const press = (now = LONG_PRESS_MS) => hold(now, true)
+const buttons = (effects: Effect[]) => effects.flatMap((effect) => (effect.button ? [effect.button] : []))
+
+test("a finger held still in a program that takes the mouse presses its button, drags it, and lets it go where it lifts", () => {
+  const { gesture, effects } = run(down([START]), press(), move([at(3 * CELL)], 600), move([at(5 * CELL, 40)], 700), up([], 800))
+
+  expect(buttons(effects)).toEqual([
+    { action: "press", at: START },
+    { action: "drag", at: at(3 * CELL) },
+    { action: "drag", at: at(5 * CELL, 40) },
+    { action: "release", at: at(5 * CELL, 40) },
+  ])
+  expect(selects(effects)).toEqual([])
+  expect(lines(effects)).toBe(0)
+  expect(effects.slice(2).every((effect) => effect.claimed)).toBe(true)
+  expect(effects.some((effect) => effect.tapped)).toBe(false)
+  expect(gesture).toEqual(IDLE)
+})
+
+test("a press lets the button go where it went down when the finger lifts unmoved", () => {
+  expect(buttons(run(down([START]), press(), up([], RESTED_MS)).effects)).toEqual([
+    { action: "press", at: START },
+    { action: "release", at: START },
+  ])
+})
+
+test("a second finger lets the program's button go and pinches", () => {
+  const { gesture, effects } = run(down([START]), press(), move([at(2 * CELL)], 500), down(apart(100), 600), move(apart(200), 610), up([], 700))
+
+  expect(gesture).toEqual(IDLE)
+  expect(buttons(effects).map((button) => button.action)).toEqual(["press", "drag", "release"])
+  expect(effects[3]!.button).toEqual({ action: "release", at: at(2 * CELL) })
+  expect(effects[4]!.resize).toBe(2 * FONT)
+})
+
+test.each([
+  ["comes early", [down([START], 100), press(100 + LONG_PRESS_MS - 1)]],
+  ["follows a drag", [down([START]), move([at(-2 * CELL)], 10), press()]],
+  ["follows a lift", [down([START]), up([], 10), press()]],
+])("a hold that %s presses no button", (_, inputs) => {
+  expect(buttons(run(...inputs).effects)).toEqual([])
 })
 
 test.each<[Parameters<typeof scrollsBack>[0], Parameters<typeof scrollsBack>[1], boolean]>([

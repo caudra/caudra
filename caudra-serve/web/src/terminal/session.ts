@@ -16,7 +16,7 @@ import { attachOsc, capabilityAnswers, clipboardAnswer, PromptMarks, type OscTer
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
 import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
-import { attachTouch, REDUCED_MOTION, reportsWheel, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
+import { attachTouch, REDUCED_MOTION, reportsWheel, SCREEN, scrollsBack, turnWheel, type ButtonAction, type Point, type TouchButton, type TouchSelection } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000
@@ -79,10 +79,14 @@ const OFF_LATCH = "off"
 /** Held for the next key only. */
 const ONCE_LATCH = "once"
 const LOCKED_LATCH = "locked"
-/** xterm's `CoreMouseButton.WHEEL`, and its `CoreMouseAction`s for the wheel's sideways turns. */
+/** xterm's `CoreMouseButton.LEFT` and `WHEEL`, and its `CoreMouseAction`s for the wheel's sideways turns and the
+ * button's press, drag and release. */
+const LEFT_BUTTON = 0
 const WHEEL_BUTTON = 4
 const WHEEL_LEFT = 2
 const WHEEL_RIGHT = 3
+const BUTTON_ACTIONS: Record<ButtonAction, number> = { press: 1, drag: 32, release: 0 }
+const NO_MOUSE = "none"
 
 type LatchState = typeof OFF_LATCH | typeof ONCE_LATCH | typeof LOCKED_LATCH
 
@@ -125,8 +129,8 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   altHeld?: (held: boolean, locked: boolean) => void
   /** Only the app, which holds Fn from its volume up key, says it. */
   fnHeld?: (held: boolean, locked: boolean) => void
-  /** A long press selected a word, where `touchSelects`. */
-  selectionStarted?: () => void
+  /** A long press selected a word, or pressed the mouse button of a program that takes the mouse, where `touchSelects`. */
+  longPressed?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
   /** The clipboard's text for a program that asked to read `targets`, or `null` to refuse, which
    * leaves it unanswered unless `advertisesClipboard`. Only the app reads it for programs. */
@@ -479,7 +483,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
       selectSpan(anchor)
       for (const watcher of selectionWatchers) watcher()
-      host.selectionStarted?.()
+      host.longPressed?.()
     },
     extend: dragSelection,
     clear: () => {
@@ -487,26 +491,38 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       xterm.clearSelection()
     },
   }
+  /** Has xterm's encoder tell the program of `button`'s `action` at the cell and pixel under `at`, as the mouse would. */
+  const reportMouse = (button: number, action: number, at: Point) => {
+    const screen = screenGeometry()
+    if (screen === null) return
+    const { col, row } = cellAt(at, screen)
+    const pixel = (offset: number, extent: number) => Math.floor(Math.min(Math.max(offset, 0), extent - 1))
+    const x = pixel(at.x - screen.left, screen.cols * screen.cellWidth)
+    const y = pixel(at.y - screen.top, screen.rows * screen.cellHeight)
+    coreMouseService(xterm).triggerMouseEvent({ col, row, x, y, button, action, ctrl: false, alt: false, shift: false })
+  }
   // xterm's own wheel reports ignore `deltaX`, so the sideways turn goes to its encoder directly.
   const scrollSideways = (columns: number, at: Point) => {
     const turns = Math.abs(columns)
     if (reportsWheel(xterm.modes.mouseTrackingMode)) {
-      const screen = screenGeometry()
-      if (screen === null) return
-      const { col, row } = cellAt(at, screen)
-      const pixel = (offset: number, extent: number) => Math.floor(Math.min(Math.max(offset, 0), extent - 1))
-      const x = pixel(at.x - screen.left, screen.cols * screen.cellWidth)
-      const y = pixel(at.y - screen.top, screen.rows * screen.cellHeight)
       const action = columns > 0 ? WHEEL_RIGHT : WHEEL_LEFT
-      const mouse = coreMouseService(xterm)
-      for (let turned = 0; turned < turns; turned++) {
-        mouse.triggerMouseEvent({ col, row, x, y, button: WHEEL_BUTTON, action, ctrl: false, alt: false, shift: false })
-      }
+      for (let turned = 0; turned < turns; turned++) reportMouse(WHEEL_BUTTON, action, at)
     } else if (xterm.buffer.active.type === ALTERNATE_BUFFER) {
       const modes = { applicationCursor: xterm.modes.applicationCursorKeysMode, control: false, alt: false }
       const arrow = extraKeyBytes(columns > 0 ? "ArrowRight" : "ArrowLeft", modes)
       for (let turned = 0; turned < turns; turned++) xterm.input(arrow, true)
     }
+  }
+  // The encoder sends only what the program's mouse mode asks for: X10 only the press, VT200 no drag.
+  const touchButton: TouchButton = {
+    taken: () => xterm.modes.mouseTrackingMode !== NO_MOUSE,
+    report: (action, at) => {
+      if (action === "press") {
+        touchSelection.clear()
+        host.longPressed?.()
+      }
+      reportMouse(LEFT_BUTTON, BUTTON_ACTIONS[action], at)
+    },
   }
   const touches = attachTouch(element, {
     cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
@@ -517,7 +533,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     },
     resize: setFontSize,
     resized: host.fontSizeSettled,
-    ...(options.touchSelects ? { selection: touchSelection } : {}),
+    ...(options.touchSelects ? { selection: touchSelection, button: touchButton } : {}),
     ...(options.touchScrollsSideways ? { scrollSideways } : {}),
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)

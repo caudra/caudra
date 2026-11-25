@@ -51,6 +51,11 @@ const BAR_PASTED = "pasted from the bar"
 /** Longer than the page's long press, which selects the word under the finger. */
 const HELD_MS = 700
 const SELECTION_BAR = "Selection"
+const DRAG_READ = "drag read"
+/** What a program that asked for SGR drag reports reads, up to the release's final `m` and without the escapes:
+ * the left button pressed on the first cell, dragged two rows down, and released. */
+const DRAG_REPORTS = "[<0;1;1M[<32;1;3M[<0;1;3"
+const DRAG_COMMAND = `clear; printf '\\033[?1002h\\033[?1006h'; echo ${TRACKING_COMMAND}; read -rs -d m m; printf '\\033[?1002l\\033[?1006l'; printf 'drag'' read %s\\n' "\${m//$'\\e'/}"`
 
 async function e2eRuntime() {
   return JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -400,6 +405,35 @@ test("over plain HTTP, the bar copies a word and its Paste opens a field the bro
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
   await page.keyboard.press("Enter")
   await expect(page).toHaveTitle(new RegExp(WORD))
+
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
+  expect(errors).toEqual([])
+})
+
+test("a long press and drag in a program that takes the mouse press, drag and release its button, with no bar", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await signIn(page)
+  await openNewTab(page, "new-terminal")
+  const screen = (await page.getByTestId("terminal-screen").locator(".xterm-screen").boundingBox())!
+  await page.touchscreen.tap(screen.x + screen.width / 2, screen.y + screen.height / 2)
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+  const rows = page.locator(".xterm-rows > div")
+
+  await run(page, DRAG_COMMAND)
+  await expect(rows.filter({ hasText: new RegExp(`^${TRACKING}$`) })).toHaveCount(1)
+  const rowHeight = (await rows.first().boundingBox())!.height
+  const cell = (row: number) => [screen.x + FIRST_CELL.x, screen.y + FIRST_CELL.y + row * rowHeight] as const
+  const touch = await finger(page)
+  await touch.hold(cell(0))
+  await page.waitForTimeout(HELD_MS)
+  await touch.move(cell(2))
+  await touch.lift()
+  await touch.detach()
+  await expect(rows.filter({ hasText: `${DRAG_READ} ${DRAG_REPORTS}` })).toHaveCount(1)
+  await expect(selectionBar(page, COPY)).toHaveCount(0)
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)

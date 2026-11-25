@@ -211,7 +211,7 @@ export default function TerminalDom({
       controlHeld: hold("Control"),
       altHeld: hold("Alt"),
       fnHeld: hold("Fn"),
-      selectionStarted: () => void callbacks.current.onHaptic(),
+      longPressed: () => void callbacks.current.onHaptic(),
       title: (title) => void callbacks.current.onTitle?.(title),
       cwd: (path) => void callbacks.current.onCwd?.(path),
       notify: (notification) => void callbacks.current.onNotify?.(notification),

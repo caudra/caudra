@@ -567,6 +567,75 @@ test("a long press tells of its selection again after a clear, on the word it se
   expect(told).toHaveBeenCalled()
 })
 
+const X10_REPORTS = "\x1b[?9h"
+const DRAG_REPORTS = "\x1b[?1002h"
+const ANY_REPORTS = "\x1b[?1003h"
+/** The third cell of the first row, and the sixth of the second. */
+const PRESSED_AT: Point = { x: 2 * CELL_WIDTH + 1, y: CELL_HEIGHT / 2 }
+const DRAGGED_TO: Point = { x: 5 * CELL_WIDTH + 1, y: 1.5 * CELL_HEIGHT }
+const SGR_PRESS = "\x1b[<0;3;1M"
+const SGR_DRAG = "\x1b[<32;6;2M"
+const SGR_RELEASE = "\x1b[<0;6;2m"
+const X10_PRESS = "\x1b[M #!"
+const X10_DRAG = "\x1b[M@&\""
+const X10_RELEASE = "\x1b[M#&\""
+
+/** A finger held on `PRESSED_AT` past a long press, dragged to `DRAGGED_TO` and on within its cell, then lifted. */
+function pressAndDrag(session: TerminalSession) {
+  const element = session.xterm.element!.parentElement!
+  const touches = (point: Point) => [new Touch({ identifier: 0, target: element, clientX: point.x, clientY: point.y })]
+  jest.useFakeTimers()
+  try {
+    element.dispatchEvent(new TouchEvent("touchstart", { touches: touches(PRESSED_AT), cancelable: true }))
+    jest.advanceTimersByTime(LONG_PRESS_MS)
+    element.dispatchEvent(new TouchEvent("touchmove", { touches: touches(DRAGGED_TO), cancelable: true }))
+    element.dispatchEvent(new TouchEvent("touchmove", { touches: touches({ x: DRAGGED_TO.x + 1, y: DRAGGED_TO.y }), cancelable: true }))
+    element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+  } finally {
+    jest.useRealTimers()
+  }
+}
+
+test.each<[string, string, [string, boolean][]]>([
+  ["SGR drag reports", DRAG_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_DRAG, false], [SGR_RELEASE, false]]],
+  ["SGR any-motion reports", ANY_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_DRAG, false], [SGR_RELEASE, false]]],
+  ["default encoded drag reports", DRAG_REPORTS, [[X10_PRESS, true], [X10_DRAG, true], [X10_RELEASE, true]]],
+  ["press and release reports, without the drag", WHEEL_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_RELEASE, false]]],
+  ["X10 reports, only the press", X10_REPORTS, [[X10_PRESS, true]]],
+])("a long press and drag in a program that takes the mouse sends %s, and selects nothing", async (_, modes, sent) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const longPressed = mock()
+  const session = open({ input, longPressed }, { touchSelects: true })
+  measure(session)
+  await draw(session, `${WORD}\r\n${WORD}${modes}`)
+  session.xterm.select(0, 0, WORD.length)
+  pressAndDrag(session)
+  expect(input.mock.calls).toEqual(sent)
+  expect(longPressed).toHaveBeenCalledTimes(1)
+  expect(session.xterm.getSelection()).toBe("")
+})
+
+test("a long press without mouse reports selects the word, and tells the program nothing", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const longPressed = mock()
+  const session = open({ input, longPressed }, { touchSelects: true })
+  measure(session)
+  await draw(session, WORD)
+  pressAndDrag(session)
+  expect(input).not.toHaveBeenCalled()
+  expect(longPressed).toHaveBeenCalledTimes(1)
+  expect(session.xterm.getSelection()).toStartWith(WORD)
+})
+
+test("on the web, a long press sends a program that takes the mouse nothing", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  measure(session)
+  await draw(session, DRAG_REPORTS + SGR_REPORTS)
+  pressAndDrag(session)
+  expect(input).not.toHaveBeenCalled()
+})
+
 const FOCUS_REPORTS = "\x1b[?1004h"
 const FOCUS_OUT = "\x1b[O"
 
