@@ -307,7 +307,7 @@ export default function PlaybackNotes({
                     <AtSignIcon className="size-4" />
                     {ATTACH_TO_CHAT}
                   </button>
-                  <p aria-live="polite" className="basis-full text-center text-xs text-muted-foreground">
+                  <p aria-live="polite" className="order-last basis-full text-center text-xs text-muted-foreground">
                     {markingPhrase(marking)}
                   </p>
                 </>
