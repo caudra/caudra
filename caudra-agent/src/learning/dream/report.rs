@@ -189,8 +189,8 @@ pub struct PlannedOp {
     pub changes: Vec<NoteChange>,
     pub edits: Vec<LearningEdit>,
     pub evidence: Vec<String>,
-    /// It changes a note a person wrote or brought in, so it waits for the
-    /// user to accept it rather than applying.
+    /// It changes a note edited outside Caudra or brought back by a revert,
+    /// so it waits for the user to accept it rather than applying.
     pub proposal: bool,
 }
 
@@ -254,12 +254,7 @@ pub fn validate(
                     shown
                         .get(&planned.place.address(&change.name))
                         .is_some_and(|note| {
-                            matches!(
-                                note.origin,
-                                EntryOrigin::External
-                                    | EntryOrigin::Import
-                                    | EntryOrigin::Revert(_)
-                            )
+                            matches!(note.origin, EntryOrigin::External | EntryOrigin::Revert(_))
                         })
                 });
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));

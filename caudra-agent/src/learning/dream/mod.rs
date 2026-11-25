@@ -950,12 +950,29 @@ mod tests {
         assert!(!accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
     }
 
+    #[test_case(EntryOrigin::External => (0, 1) ; "edited_outside_caudra")]
+    #[test_case(EntryOrigin::Revert(1) => (0, 1) ; "brought_back_by_a_revert")]
+    #[test_case(EntryOrigin::Import => (1, 0) ; "imported")]
+    fn which_changes_wait_to_be_accepted(origin: EntryOrigin) -> (usize, usize) {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(STALE, STALE_BODY.trim_end(), &origin)
+            .unwrap();
+
+        let (_, counts) = fixture.dream(vec![
+            json!({"op": "revise", "name": STALE, "content": REVISED_BODY, "evidence": fixture.cited}),
+        ]);
+
+        (counts.applied, counts.awaiting)
+    }
+
     #[test]
     fn a_proposal_whose_note_moved_or_was_rejected_never_applies() {
         let fixture = Fixture::new();
         fixture
             .memory
-            .write(STALE, STALE_BODY.trim_end(), &EntryOrigin::Import)
+            .write(STALE, STALE_BODY.trim_end(), &EntryOrigin::External)
             .unwrap();
         let (run, _) = fixture.dream(vec![
             json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),

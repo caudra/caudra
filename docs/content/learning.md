@@ -120,7 +120,7 @@ The dreamer runs on the **Dream** model job. It reports at most 12 operations, a
 
 `retire` and `confirm` cite history references from this project. `revise` cites them too, unless a check of what the note names failed. `merge` joins only notes the worklist found as one group of possible duplicates, and none that `memory_duplicates` judged distinct. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, even in its file on disk, or you forgot it, Caudra leaves the operation out and counts it as conflicted. An operation that fails is counted as failed, and the others still apply. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items.
 
-A `revise`, `merge` or `retire` that changes a note you wrote or edited outside Caudra, imported, or brought back by undoing a dream is only proposed. `/learn` shows it as `proposed` until you accept or reject it.
+A `revise`, `merge` or `retire` that changes a note you wrote or edited outside Caudra, or one brought back by undoing a dream, is only proposed. `/learn` shows it as `proposed` until you accept or reject it. Notes Caudra [imported](/docs/memory/) when it first opened the journal change at once like any other, and `/learn` reverts those changes the same way.
 
 Notes a dream writes or retires are journaled with the origin `dream:<run>`. A retired note is a delete in the journal, so `zoom` still reaches its earlier versions.
 
