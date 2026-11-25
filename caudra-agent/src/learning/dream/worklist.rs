@@ -198,7 +198,10 @@ pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
     if let Some(since) = inputs.last_dream_ms {
         for (index, note) in inputs.notes.iter().enumerate() {
             if note.entry.meta.created_ms > since
-                && !matches!(note.entry.meta.origin, EntryOrigin::Dream(_))
+                && !matches!(
+                    note.entry.meta.origin,
+                    EntryOrigin::Dream(_) | EntryOrigin::Revert(_)
+                )
             {
                 let beside = nearest_older(inputs.notes, &words, index, since);
                 add(Source::New, note, String::new(), beside);

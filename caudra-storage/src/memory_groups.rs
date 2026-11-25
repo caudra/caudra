@@ -125,6 +125,25 @@ pub struct NoteChange {
     pub body: BodyChange,
     /// The note's cue words after, `None` to leave them.
     pub cues: Option<Vec<String>>,
+    /// When the note was last found still true, `None` to leave it.
+    pub verified: Option<Verified>,
+}
+
+/// A note's last verification moving from `from` to `to`, provided it is
+/// still `from`. `None` is never verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+/// A group, the scope it changes, and the exact text of each file it writes
+/// before, which recovery writes back; a note `images` leaves out gets its
+/// journal body.
+pub struct ScopedGroup<'a> {
+    pub scope: &'a str,
+    pub group: &'a ChangeGroup,
+    pub images: &'a HashMap<String, Option<String>>,
 }
 
 /// What the learning ledger records with a group, in the same transaction.
@@ -181,12 +200,12 @@ pub struct Pending {
 impl MemoryJournal {
     /// Applies `group` to `scope` when every note still holds what it
     /// expects: runs `effect`, which rewrites the files, records each body
-    /// change and the cues, and the ledger, all in one transaction. `None`
-    /// when a note moved, another group is rewriting one of its notes, or
-    /// recovery took its pending rows, and nothing changed. A failed effect
-    /// leaves pending rows that [`Self::recover`] takes at once. `images`
-    /// holds the exact text of each file before, which recovery writes back;
-    /// a note it leaves out gets its journal body.
+    /// change, the cues and the verification, and the ledger, all in one
+    /// transaction. `None` when a note moved, another group is rewriting one
+    /// of its notes, or recovery took its pending rows, and nothing changed.
+    /// A failed effect leaves pending rows that [`Self::recover`] takes at
+    /// once. `images` holds the exact text of each file before, which
+    /// recovery writes back; a note it leaves out gets its journal body.
     pub fn apply_group(
         &self,
         scope: &str,
@@ -194,35 +213,62 @@ impl MemoryJournal {
         images: &HashMap<String, Option<String>>,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
-        let changes: Vec<JournalChange> = group
-            .written()
-            .map(|(name, body)| journal_change(name, body, group))
-            .collect();
-        changes.iter().try_for_each(JournalChange::validate)?;
-        let owner = OwnerId::generate().to_string();
-        if !self.stage(scope, group, images, &owner)? {
-            return Ok(None);
-        }
-        self.commit_staged(scope, group, &changes, &owner, effect)
+        self.apply_groups(
+            &[ScopedGroup {
+                scope,
+                group,
+                images,
+            }],
+            effect,
+        )
     }
 
-    /// The second step of [`Self::apply_group`], once `owner` staged `group`.
+    /// [`Self::apply_group`] for groups in several scopes, which apply
+    /// together or not at all.
+    pub fn apply_groups(
+        &self,
+        groups: &[ScopedGroup<'_>],
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
+        let changes: Vec<Vec<JournalChange>> = groups
+            .iter()
+            .map(|part| {
+                part.group
+                    .written()
+                    .map(|(name, body)| journal_change(name, body, part.group))
+                    .collect()
+            })
+            .collect();
+        changes
+            .iter()
+            .flatten()
+            .try_for_each(JournalChange::validate)?;
+        let owner = OwnerId::generate().to_string();
+        if !self.stage(groups, &owner)? {
+            return Ok(None);
+        }
+        self.commit_staged(groups, &changes, &owner, effect)
+    }
+
+    /// The second step of [`Self::apply_groups`], once `owner` staged
+    /// `groups`.
     fn commit_staged(
         &self,
-        scope: &str,
-        group: &ChangeGroup,
-        changes: &[JournalChange],
+        groups: &[ScopedGroup<'_>],
+        changes: &[Vec<JournalChange>],
         owner: &str,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
         let transaction = self.begin_write(GROUP_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, scope, group)?
-            || !owns(&transaction, scope, group, owner)?
-        {
-            clear_pending(&transaction, owner)?;
-            transaction.commit()?;
-            return Ok(None);
+        for part in groups {
+            if !holds(&transaction, part.scope, &part.group.changes)?
+                || !ledger_holds(&transaction, part.scope, part.group)?
+                || !owns(&transaction, part.scope, part.group, owner)?
+            {
+                clear_pending(&transaction, owner)?;
+                transaction.commit()?;
+                return Ok(None);
+            }
         }
         if let Err(error) = effect() {
             drop(transaction);
@@ -233,59 +279,66 @@ impl MemoryJournal {
             )?;
             return Err(error.into());
         }
-        let origin = group.origin.storage_name();
         let mut seqs = Vec::new();
-        for change in changes {
-            seqs.extend(record(&transaction, scope, change, &origin)?);
-        }
-        for change in &group.changes {
-            if let Some(cues) = &change.cues {
-                set_cues(&transaction, scope, &change.name, cues)?;
+        for (part, changes) in groups.iter().zip(changes) {
+            let origin = part.group.origin.storage_name();
+            for change in changes {
+                seqs.extend(record(&transaction, part.scope, change, &origin)?);
             }
+            for change in &part.group.changes {
+                if let Some(cues) = &change.cues {
+                    set_cues(&transaction, part.scope, &change.name, cues)?;
+                }
+                if let Some(verified) = change.verified {
+                    transaction.execute(
+                        "INSERT INTO memory_access (scope, name, last_verified_ms) \
+                         VALUES (?1, ?2, ?3) ON CONFLICT(scope, name) \
+                         DO UPDATE SET last_verified_ms = excluded.last_verified_ms",
+                        params![part.scope, change.name, verified.to],
+                    )?;
+                }
+            }
+            write_ledger(&transaction, &part.group.ledger)?;
         }
-        write_ledger(&transaction, &group.ledger)?;
         clear_pending(&transaction, owner)?;
         transaction.commit()?;
         Ok(Some(seqs))
     }
 
-    /// Commits the before and after of each note `group` writes as pending,
+    /// Commits the before and after of each note `groups` write as pending,
     /// owned by `owner`. False, and nothing staged, when a note moved or
     /// another group has one of them pending.
-    fn stage(
-        &self,
-        scope: &str,
-        group: &ChangeGroup,
-        images: &HashMap<String, Option<String>>,
-        owner: &str,
-    ) -> Result<bool, MemoryJournalError> {
+    fn stage(&self, groups: &[ScopedGroup<'_>], owner: &str) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(PENDING_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, scope, group)?
-        {
-            return Ok(false);
-        }
-        for (name, after) in group.written() {
-            let image = images.get(name);
-            let staged = transaction.execute(
-                &format!(
-                    "INSERT INTO memory_pending \
-                     (scope, name, before, before_hash, after, owner, until_ms) \
-                     VALUES (?1, ?2, CASE WHEN ?6 THEN ?7 ELSE ({LATEST_BODY}) END, \
-                     ({LATEST_HASH}), ?3, ?4, ?5) ON CONFLICT(scope, name) DO NOTHING"
-                ),
-                params![
-                    scope,
-                    name,
-                    after,
-                    owner,
-                    group.now_ms + PENDING_LEASE_MS,
-                    image.is_some(),
-                    image.cloned().flatten(),
-                ],
-            )?;
-            if staged == 0 {
+        for part in groups {
+            let (scope, group) = (part.scope, part.group);
+            if !holds(&transaction, scope, &group.changes)?
+                || !ledger_holds(&transaction, scope, group)?
+            {
                 return Ok(false);
+            }
+            for (name, after) in group.written() {
+                let image = part.images.get(name);
+                let staged = transaction.execute(
+                    &format!(
+                        "INSERT INTO memory_pending \
+                         (scope, name, before, before_hash, after, owner, until_ms) \
+                         VALUES (?1, ?2, CASE WHEN ?6 THEN ?7 ELSE ({LATEST_BODY}) END, \
+                         ({LATEST_HASH}), ?3, ?4, ?5) ON CONFLICT(scope, name) DO NOTHING"
+                    ),
+                    params![
+                        scope,
+                        name,
+                        after,
+                        owner,
+                        group.now_ms + PENDING_LEASE_MS,
+                        image.is_some(),
+                        image.cloned().flatten(),
+                    ],
+                )?;
+                if staged == 0 {
+                    return Ok(false);
+                }
             }
         }
         transaction.commit()?;
@@ -552,6 +605,19 @@ fn holds(
         if !held {
             return Ok(false);
         }
+        if let Some(verified) = change.verified {
+            let last: Option<i64> = transaction
+                .query_row(
+                    "SELECT last_verified_ms FROM memory_access WHERE scope = ?1 AND name = ?2",
+                    params![scope, change.name],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if last != verified.from {
+                return Ok(false);
+            }
+        }
         if let Some(expected) = &change.expected.cues {
             let cues: Option<String> = transaction
                 .query_row(
@@ -808,6 +874,7 @@ mod tests {
             },
             body,
             cues: None,
+            verified: None,
         }
     }
 
@@ -898,28 +965,26 @@ mod tests {
             .written()
             .map(|(name, body)| journal_change(name, body, &group))
             .collect();
-        assert!(
-            journal
-                .stage(SCOPE, &group, &HashMap::new(), OWNER)
-                .unwrap()
-        );
+        let images = HashMap::new();
+        let parts = [ScopedGroup {
+            scope: SCOPE,
+            group: &group,
+            images: &images,
+        }];
+        assert!(journal.stage(&parts, OWNER).unwrap());
 
         let early = other
             .recover(SCOPE, NOW_MS, |_| panic!("{LIVE_GROUP}"))
             .unwrap();
         assert_eq!(early, 0, "{LIVE_GROUP}");
-        assert!(
-            !other
-                .stage(SCOPE, &group, &HashMap::new(), OTHER_OWNER)
-                .unwrap()
-        );
+        assert!(!other.stage(&parts, OTHER_OWNER).unwrap());
         let lapsed = other
             .recover(SCOPE, NOW_MS + PENDING_LEASE_MS, |_| Ok(()))
             .unwrap();
 
         assert_eq!(lapsed, 2);
         let committed = journal
-            .commit_staged(SCOPE, &group, &changes, OWNER, || panic!("{TAKEN_OVER}"))
+            .commit_staged(&parts, &[changes], OWNER, || panic!("{TAKEN_OVER}"))
             .unwrap();
         assert_eq!(committed, None, "{TAKEN_OVER}");
         assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
@@ -982,6 +1047,7 @@ mod tests {
                 },
                 body: BodyChange::Write(MERGED_BODY.to_owned()),
                 cues: None,
+                verified: None,
             }],
             ..merge()
         };

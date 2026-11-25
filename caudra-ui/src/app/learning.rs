@@ -47,7 +47,8 @@ const NOT_OPEN: &str = "That proposal was already settled";
 const SETTLE_FAILED: &str = "Could not reject the proposal: ";
 const OPERATION: &str = " operation";
 const OPERATIONS: &str = " operations";
-const RUN_LEFT_ALONE: &str = "; changed since the run and left alone: ";
+const RUN_LEFT_ALONE: &str =
+    "Nothing reverted: a note the run changed was changed since, so the whole run was left alone";
 const REMOTE_NOTES: &str = "This session's notes live on another machine";
 const PAUSED: &str = "Learning paused for this project";
 const RESUMED: &str = "Learning resumed for this project";
@@ -319,15 +320,13 @@ impl App {
                 });
             }
             LearnAction::RevertOp { run_id, op } => {
-                let origin = EntryOrigin::Session(self.state.session.id.to_string());
                 self.ask_learning(move |place, store| {
-                    LearnReply::Changed(revert_op(place, &store, run_id, op, &origin))
+                    LearnReply::Changed(revert_op(place, &store, run_id, op))
                 });
             }
             LearnAction::RevertRun(run_id) => {
-                let origin = EntryOrigin::Session(self.state.session.id.to_string());
                 self.ask_learning(move |place, store| {
-                    LearnReply::Changed(revert_run(place, &store, run_id, &origin))
+                    LearnReply::Changed(revert_run(place, &store, run_id))
                 });
             }
             LearnAction::AcceptOp { run_id, op } => {
@@ -419,16 +418,10 @@ fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session:
     }
 }
 
-/// Undoes dream operation `op` whole, as `origin`'s change.
-fn revert_op(
-    place: &LearnPlace,
-    store: &LearningStore,
-    run_id: i64,
-    op: i64,
-    origin: &EntryOrigin,
-) -> String {
+/// Undoes dream operation `op` whole.
+fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
     let label = format!("{OP_LABEL}{}", op + 1);
-    match place.local_notes(|| dream::revert_op(store, run_id, op, &|at| place.store(at), origin)) {
+    match place.local_notes(|| dream::revert_op(store, run_id, op, &|at| place.store(at))) {
         Ok(Reverted::Reverted) => format!("{REVERTED}{label}"),
         Ok(Reverted::Changed) => format!("{label}{LEFT_ALONE}"),
         Err(error) => error,
@@ -446,21 +439,14 @@ fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
     }
 }
 
-/// Undoes every operation of dream run `run_id` that still holds what it wrote.
-fn revert_run(
-    place: &LearnPlace,
-    store: &LearningStore,
-    run_id: i64,
-    origin: &EntryOrigin,
-) -> String {
-    match place.local_notes(|| dream::revert_run(store, run_id, &|at| place.store(at), origin)) {
-        Ok((reverted, changed)) => {
+/// Undoes every operation of dream run `run_id` together, or none when a
+/// note one changed was changed since.
+fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
+    match place.local_notes(|| dream::revert_run(store, run_id, &|at| place.store(at))) {
+        Ok((_, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
+        Ok((reverted, _)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
-            let report = format!("{REVERTED}{reverted}{unit}");
-            match changed {
-                0 => report,
-                _ => format!("{report}{RUN_LEFT_ALONE}{changed}"),
-            }
+            format!("{REVERTED}{reverted}{unit}")
         }
         Err(error) => error,
     }
@@ -661,6 +647,7 @@ mod tests {
                 },
                 body: BodyChange::Write(LEARNED_NOTE.to_owned()),
                 cues: None,
+                verified: None,
             }],
             origin: EntryOrigin::Dream(run),
             provenance: Provenance::default(),

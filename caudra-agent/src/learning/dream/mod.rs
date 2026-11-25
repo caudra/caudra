@@ -14,15 +14,17 @@ use std::sync::Arc;
 
 use caudra_config::{LearningTarget, MemoryConfig};
 use caudra_storage::StateDir;
-use caudra_storage::learning::{LearningStore, Proposal, StoredEdit};
+use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
 use caudra_storage::memory_collections::Collection;
-use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
+use caudra_storage::memory_groups::{
+    BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, Verified,
+};
 use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
 use caudra_storage::sessions::SessionError;
 use thiserror::Error;
 use tracing::warn;
 
-use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp};
+use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
 use super::apply::{GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, Source, journal_body, now_ms};
@@ -258,11 +260,13 @@ fn apply_op(
     index: usize,
     dreamer: &Dreamer<'_>,
 ) -> Result<bool, MemoryError> {
-    if op.kind == OpKind::Confirm {
-        return confirm(store, &op.changes);
-    }
+    let now = now_ms();
+    let (changes, edits) = match op.kind {
+        OpKind::Confirm => verify(store, op, now)?,
+        _ => (op.changes.clone(), op.edits.clone()),
+    };
     let group = ChangeGroup {
-        changes: op.changes.clone(),
+        changes,
         origin: EntryOrigin::Dream(dreamer.run_id),
         provenance: Provenance {
             model: (!dreamer.model.is_empty()).then(|| dreamer.model.to_owned()),
@@ -272,9 +276,9 @@ fn apply_op(
             run_id: dreamer.run_id,
             owner: dreamer.owner.to_owned(),
             op: op_index(index),
-            edits: op.edits.clone(),
+            edits,
         },
-        now_ms: now_ms(),
+        now_ms: now,
     };
     Ok(match op.proposal {
         true => store.journal().propose(store.scope(), &group)?,
@@ -282,22 +286,44 @@ fn apply_op(
     })
 }
 
-fn op_index(index: usize) -> i64 {
-    i64::try_from(index).unwrap_or(i64::MAX)
+/// The changes and edits that mark each note of a confirm as found still
+/// true at `now`, from when it last was.
+fn verify(
+    store: &MemoryStore,
+    op: &PlannedOp,
+    now: i64,
+) -> Result<(Vec<NoteChange>, Vec<LearningEdit>), MemoryError> {
+    let accesses = store.accesses()?;
+    let evidence = serde_json::to_string(&op.evidence).unwrap_or_default();
+    Ok(op
+        .changes
+        .iter()
+        .map(|change| {
+            let from = accesses
+                .get(&change.name)
+                .and_then(|access| access.last_verified_ms);
+            let verified = Verified {
+                from,
+                to: Some(now),
+            };
+            let edit = LearningEdit {
+                target: VERIFIED_TARGET.to_owned(),
+                path: op.place.address(&change.name),
+                before: from.map(|ms| ms.to_string()),
+                after: Some(now.to_string()),
+                evidence: evidence.clone(),
+            };
+            let change = NoteChange {
+                verified: Some(verified),
+                ..change.clone()
+            };
+            (change, edit)
+        })
+        .unzip())
 }
 
-/// Confirms every note that still holds the body the dream read.
-fn confirm(store: &MemoryStore, changes: &[NoteChange]) -> Result<bool, MemoryError> {
-    let mut confirmed = true;
-    for change in changes {
-        let live = store.journal().live(store.scope(), &change.name)?;
-        let holds = match change.expected.body {
-            Holds::Body(hash) => live.is_some_and(|entry| body_hash(&entry.body) == hash),
-            Holds::Any | Holds::Absent | Holds::RemovedBy(_) => false,
-        };
-        confirmed &= holds && store.confirm(&change.name)?;
-    }
-    Ok(confirmed)
+fn op_index(index: usize) -> i64 {
+    i64::try_from(index).unwrap_or(i64::MAX)
 }
 
 /// Undoes operation `op` of run `run_id` as one group, provided every note it
@@ -308,57 +334,79 @@ pub fn revert_op(
     run_id: i64,
     op: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
-    origin: &EntryOrigin,
 ) -> Result<Reverted, DreamError> {
-    let edits: Vec<StoredEdit> = learning
-        .edits(run_id)?
-        .into_iter()
-        .filter(|edit| edit.op == Some(op) && edit.standing())
-        .collect();
-    let Some(place) = one_place(&edits, run_id, op)? else {
-        return Ok(Reverted::Changed);
-    };
-    let at_ms = now_ms();
-    let group = ChangeGroup {
-        changes: edits.iter().map(undo).collect(),
-        origin: origin.clone(),
-        provenance: Provenance::default(),
-        ledger: Ledger::Reverted {
-            edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
-            at_ms,
-        },
-        now_ms: at_ms,
-    };
-    Ok(match store_for(&place)?.apply_group(&group)? {
-        Some(_) => Reverted::Reverted,
-        None => Reverted::Changed,
+    Ok(match revert(learning, run_id, Some(op), store_for)? {
+        (_, true) => Reverted::Reverted,
+        (_, false) => Reverted::Changed,
     })
 }
 
-/// Undoes every operation of run `run_id` not yet undone, newest first.
-/// Returns how many reverted and how many were left alone.
+/// Undoes every operation of run `run_id` not yet undone, all together or,
+/// when any note one changed moved since, none. Returns how many operations
+/// were reverted and how many were left as they are.
 pub fn revert_run(
     learning: &LearningStore,
     run_id: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
-    origin: &EntryOrigin,
 ) -> Result<(usize, usize), DreamError> {
-    let mut ops: Vec<i64> = learning
+    Ok(match revert(learning, run_id, None, store_for)? {
+        (ops, true) => (ops, 0),
+        (ops, false) => (0, ops),
+    })
+}
+
+/// Undoes the standing edits of operation `op` of run `run_id`, or of every
+/// operation, as one step across the places they changed, journaled as the
+/// run's undoing. Returns how many operations that covers and whether they
+/// were undone.
+fn revert(
+    learning: &LearningStore,
+    run_id: i64,
+    op: Option<i64>,
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<(usize, bool), DreamError> {
+    let edits: Vec<StoredEdit> = learning
         .edits(run_id)?
         .into_iter()
-        .filter(StoredEdit::standing)
-        .filter_map(|edit| edit.op)
+        .filter(|edit| {
+            edit.standing() && edit.op.is_some() && op.is_none_or(|op| edit.op == Some(op))
+        })
         .collect();
-    ops.sort_unstable();
-    ops.dedup();
-    let (mut reverted, mut changed) = (0, 0);
-    for op in ops.into_iter().rev() {
-        match revert_op(learning, run_id, op, store_for, origin)? {
-            Reverted::Reverted => reverted += 1,
-            Reverted::Changed => changed += 1,
-        }
+    let ops = edits
+        .iter()
+        .filter_map(|edit| edit.op)
+        .collect::<BTreeSet<_>>()
+        .len();
+    if edits.is_empty() {
+        return Ok((ops, false));
     }
-    Ok((reverted, changed))
+    let mut places: HashMap<Place, Vec<&StoredEdit>> = HashMap::new();
+    for edit in &edits {
+        places
+            .entry(Place::locate(&edit.edit.path).0)
+            .or_default()
+            .push(edit);
+    }
+    let at_ms = now_ms();
+    let mut parts = Vec::new();
+    for (place, edits) in &places {
+        let group = ChangeGroup {
+            changes: edits.iter().map(|edit| undo(edit)).collect(),
+            origin: EntryOrigin::Revert(run_id),
+            provenance: Provenance::default(),
+            ledger: Ledger::Reverted {
+                edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
+                at_ms,
+            },
+            now_ms: at_ms,
+        };
+        parts.push((store_for(place)?, group));
+    }
+    let parts: Vec<(&MemoryStore, &ChangeGroup)> = parts
+        .iter()
+        .map(|(store, group)| (store.as_ref(), group))
+        .collect();
+    Ok((ops, MemoryStore::apply_together(&parts)?.is_some()))
 }
 
 /// Applies the open proposal of operation `op` of run `run_id`, provided every
@@ -432,6 +480,7 @@ fn redo(stored: &StoredEdit) -> NoteChange {
             .clone()
             .map_or(BodyChange::Remove, BodyChange::Write),
         cues: None,
+        verified: None,
     }
 }
 
@@ -453,6 +502,23 @@ fn undo(stored: &StoredEdit) -> NoteChange {
             },
             body: BodyChange::Keep,
             cues: Some(cues(&edit.before)),
+            verified: None,
+        };
+    }
+    if edit.target == VERIFIED_TARGET {
+        let at = |ms: &Option<String>| ms.as_deref().and_then(|ms| ms.parse().ok());
+        return NoteChange {
+            name,
+            expected: Expected {
+                body: Holds::Any,
+                cues: None,
+            },
+            body: BodyChange::Keep,
+            cues: None,
+            verified: Some(Verified {
+                from: at(&edit.after),
+                to: at(&edit.before),
+            }),
         };
     }
     debug_assert_eq!(edit.target, LearningTarget::Memory.as_str());
@@ -472,6 +538,7 @@ fn undo(stored: &StoredEdit) -> NoteChange {
             .clone()
             .map_or(BodyChange::Remove, BodyChange::Write),
         cues: None,
+        verified: None,
     }
 }
 
@@ -687,13 +754,7 @@ mod tests {
         let edits = fixture.learning.edits(run).unwrap();
         assert!(edits.iter().all(|edit| edit.op == Some(0)), "{edits:?}");
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            &fixture.store_for(),
-            &EntryOrigin::External,
-        );
+        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
 
         assert_eq!(reverted.unwrap(), Reverted::Reverted);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
@@ -719,17 +780,74 @@ mod tests {
         assert_eq!(counts.applied, 3);
         assert_eq!(fixture.memory.cues().unwrap()[DUPLICATE], [CUE]);
 
-        let reverted = revert_run(
-            &fixture.learning,
-            run,
-            &fixture.store_for(),
-            &EntryOrigin::External,
-        );
+        let reverted = revert_run(&fixture.learning, run, &fixture.store_for());
 
         assert_eq!(reverted.unwrap(), (3, 0));
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
+        let restored = fixture
+            .memory
+            .journal()
+            .live(fixture.memory.scope(), KEPT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.meta.origin, EntryOrigin::Revert(run));
+    }
+
+    #[test]
+    fn a_later_edit_to_one_note_leaves_the_whole_run_alone() {
+        let fixture = Fixture::new();
+        let (run, _) = fixture.dream(vec![
+            json!({"op": "revise", "name": KEPT, "content": REVISED_BODY, "evidence": fixture.cited}),
+            json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
+        ]);
+        fixture
+            .memory
+            .write(KEPT, KEPT_BODY, &session_origin())
+            .unwrap();
+
+        let reverted = revert_run(&fixture.learning, run, &fixture.store_for());
+
+        assert_eq!(reverted.unwrap(), (0, 2));
+        assert_eq!(fixture.body(STALE), None);
+        assert!(
+            fixture
+                .learning
+                .edits(run)
+                .unwrap()
+                .iter()
+                .all(StoredEdit::standing)
+        );
+    }
+
+    #[test]
+    fn a_confirm_is_recorded_and_reverts() {
+        let fixture = Fixture::new();
+        let verified = |fixture: &Fixture| {
+            fixture
+                .memory
+                .accesses()
+                .unwrap()
+                .get(KEPT)
+                .and_then(|access| access.last_verified_ms)
+        };
+
+        let (run, counts) = fixture.dream(vec![
+            json!({"op": "confirm", "name": KEPT, "evidence": fixture.cited}),
+        ]);
+
+        assert_eq!(counts.applied, 1);
+        assert!(verified(&fixture).is_some());
+        assert_eq!(
+            fixture.learning.edits(run).unwrap()[0].edit.target,
+            VERIFIED_TARGET
+        );
+        assert_eq!(
+            revert_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap(),
+            Reverted::Reverted
+        );
+        assert_eq!(verified(&fixture), None);
     }
 
     #[test]
@@ -749,13 +867,7 @@ mod tests {
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY.trim_end()));
         assert_eq!(fixture.body(DUPLICATE), None);
         assert_eq!(
-            revert_run(
-                &fixture.learning,
-                run,
-                &fixture.store_for(),
-                &EntryOrigin::External
-            )
-            .unwrap(),
+            revert_run(&fixture.learning, run, &fixture.store_for(),).unwrap(),
             (1, 0)
         );
         assert!(accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
@@ -900,13 +1012,7 @@ mod tests {
             .write(KEPT, REVISED_BODY, &EntryOrigin::External)
             .unwrap();
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            &fixture.store_for(),
-            &EntryOrigin::External,
-        );
+        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
 
         assert_eq!(reverted.unwrap(), Reverted::Changed);
         assert_eq!(fixture.body(DUPLICATE), None);
@@ -939,13 +1045,7 @@ mod tests {
         assert!(fixture.learning.edits(run).unwrap().is_empty());
         assert_eq!(fixture.learning.transcript(run).unwrap(), None);
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            &fixture.store_for(),
-            &EntryOrigin::External,
-        );
+        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
 
         assert_eq!(reverted.unwrap(), Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
@@ -964,13 +1064,7 @@ mod tests {
             .unwrap();
         fixture.memory.delete(STALE, &session_origin()).unwrap();
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            &fixture.store_for(),
-            &EntryOrigin::External,
-        );
+        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
 
         assert_eq!(reverted.unwrap(), Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
@@ -1029,6 +1123,7 @@ mod tests {
                 },
                 body,
                 cues: None,
+                verified: None,
             }],
             origin: EntryOrigin::Dream(1),
             provenance: Provenance::default(),

@@ -1980,6 +1980,7 @@ fn give_cues(store: &MemoryStore, candidates: &[Value]) {
             },
             body: BodyChange::Keep,
             cues: Some(note.cues),
+            verified: None,
         })
         .collect();
     if changes.is_empty() {

@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
-use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Holds, NoteChange};
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Holds, NoteChange, ScopedGroup};
 use caudra_storage::memory_journal::{
     Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
     MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
@@ -543,48 +543,93 @@ impl MemoryStore {
     /// failed write left half done are put back, byte for byte, before the
     /// error returns.
     pub fn apply_group(&self, group: &ChangeGroup) -> Result<Option<Vec<u64>>, MemoryError> {
-        for change in &group.changes {
-            let name = note_name(&change.name)?;
-            if name != change.name {
-                return Err(MemoryError::InvalidName {
-                    name: change.name.clone(),
-                    reason: NAME_NOT_CANONICAL,
-                });
+        Self::apply_together(&[(self, group)])
+    }
+
+    /// [`Self::apply_group`] for groups in several stores of one state
+    /// directory, which apply together or not at all.
+    pub fn apply_together(
+        parts: &[(&MemoryStore, &ChangeGroup)],
+    ) -> Result<Option<Vec<u64>>, MemoryError> {
+        let Some((first, _)) = parts.first() else {
+            return Ok(Some(Vec::new()));
+        };
+        for (store, group) in parts {
+            for change in &group.changes {
+                let name = note_name(&change.name)?;
+                if name != change.name {
+                    return Err(MemoryError::InvalidName {
+                        name: change.name.clone(),
+                        reason: NAME_NOT_CANONICAL,
+                    });
+                }
+                store.source.admits(&name)?;
             }
-            self.source.admits(&name)?;
+            store.ensure_available()?;
+            store.reconcile()?;
         }
-        self.ensure_available()?;
-        self.reconcile()?;
-        let written: Vec<&NoteChange> = group
-            .changes
+        let written: Vec<Vec<&NoteChange>> = parts
             .iter()
-            .filter(|change| change.body != BodyChange::Keep)
+            .map(|(_, group)| {
+                group
+                    .changes
+                    .iter()
+                    .filter(|change| change.body != BodyChange::Keep)
+                    .collect()
+            })
             .collect();
-        let images = written
+        let images = parts
             .iter()
-            .map(|change| Ok((change.name.clone(), self.source.image(&change.name)?)))
-            .collect::<io::Result<HashMap<_, _>>>()?;
+            .zip(&written)
+            .map(|((store, _), written)| {
+                written
+                    .iter()
+                    .map(|change| Ok((change.name.clone(), store.source.image(&change.name)?)))
+                    .collect::<io::Result<HashMap<_, _>>>()
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let scoped: Vec<ScopedGroup<'_>> = parts
+            .iter()
+            .zip(&images)
+            .map(|((store, group), images)| ScopedGroup {
+                scope: &store.scope,
+                group,
+                images,
+            })
+            .collect();
         let moved = Cell::new(false);
-        let applied = self.journal().apply_group(&self.scope, group, &images, || {
-            for change in &written {
-                if !self.holds_on_disk(change, &images[&change.name])? {
-                    moved.set(true);
-                    return Err(io::Error::other(NOTE_MOVED));
+        let applied = first.journal().apply_groups(&scoped, || {
+            for ((store, _), (written, images)) in parts.iter().zip(written.iter().zip(&images)) {
+                for change in written {
+                    if !store.holds_on_disk(change, &images[&change.name])? {
+                        moved.set(true);
+                        return Err(io::Error::other(NOTE_MOVED));
+                    }
                 }
             }
-            written.iter().try_for_each(|change| match &change.body {
-                BodyChange::Write(body) => self.source.replace(&change.name, body),
-                _ => self.source.unlink(&change.name),
-            })
+            for ((store, _), written) in parts.iter().zip(&written) {
+                written.iter().try_for_each(|change| match &change.body {
+                    BodyChange::Write(body) => store.source.replace(&change.name, body),
+                    _ => store.source.unlink(&change.name),
+                })?;
+            }
+            Ok(())
         });
-        if moved.get() {
-            let untouched: HashSet<&str> = images.keys().map(String::as_str).collect();
-            self.recover_except(&untouched)?;
-            info!(scope = %self.scope, "memory group left alone: a note changed on disk as it applied");
-            return Ok(None);
+        for ((store, _), images) in parts.iter().zip(&images) {
+            match moved.get() {
+                true => {
+                    let untouched: HashSet<&str> = images.keys().map(String::as_str).collect();
+                    store.recover_except(&untouched)?;
+                }
+                false if applied.is_err() => {
+                    store.recover()?;
+                }
+                false => {}
+            }
         }
-        if applied.is_err() {
-            self.recover()?;
+        if moved.get() {
+            info!(scope = %first.scope, "memory group left alone: a note changed on disk as it applied");
+            return Ok(None);
         }
         Ok(applied?)
     }
@@ -1489,6 +1534,7 @@ mod tests {
                 },
                 body: BodyChange::Write(GROUP_BODY.to_owned()),
                 cues: None,
+                verified: None,
             }],
             origin: EntryOrigin::Dream(1),
             provenance: Provenance::default(),

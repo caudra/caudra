@@ -7,7 +7,7 @@ use std::mem;
 use std::ops::Range;
 
 use caudra_agent::learning::apply::{Dropped, RunCounts};
-use caudra_agent::learning::dream::report::CUES_TARGET;
+use caudra_agent::learning::dream::report::{CUES_TARGET, VERIFIED_TARGET};
 use caudra_agent::learning::pump::{CONFLICT, FAILED, LEARNED, PARTIAL};
 use caudra_agent::learning::targets::bullets;
 use caudra_config::LearningTarget;
@@ -73,6 +73,7 @@ pub(crate) const OP_LABEL: &str = "op ";
 pub(crate) const NEW_NOTE: &str = "+ new note";
 pub(crate) const REWROTE_NOTE: &str = "~ note rewritten";
 pub(crate) const REMOVED_NOTE: &str = "- note removed";
+pub(crate) const VERIFIED_NOTE: &str = "= note found still true";
 const DROPPED_SECTION: &str = "Dropped";
 const PROPOSED: &str = "proposed";
 const APPLIED: &str = "applied";
@@ -811,6 +812,12 @@ fn diff_lines(edit: &StoredEdit, selected: bool, theme: &Theme) -> Vec<Line<'sta
             ));
         }
         return lines;
+    }
+    if edit.edit.target == VERIFIED_TARGET {
+        return vec![Line::styled(
+            format!("{DETAIL_INDENT}{VERIFIED_NOTE}"),
+            theme.tool_dim,
+        )];
     }
     let items = |text: &str| match edit.edit.target == CUES_TARGET {
         true => serde_json::from_str::<Vec<String>>(text).unwrap_or_default(),

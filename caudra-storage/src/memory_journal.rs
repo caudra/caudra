@@ -117,6 +117,7 @@ const EXTERNAL_ORIGIN: &str = "external";
 const IMPORT_ORIGIN: &str = "import";
 const LEARNER_ORIGIN_PREFIX: &str = "learner:";
 const DREAM_ORIGIN_PREFIX: &str = "dream:";
+const REVERT_ORIGIN_PREFIX: &str = "revert:";
 const FRONTMATTER_FENCE: &str = "---";
 const HEADING_MARKER: char = '#';
 const KIND_FIELD: &str = "entry kind";
@@ -204,7 +205,8 @@ impl EntryKind {
 }
 
 /// Who made a change: a session, an edit to the file made outside Caudra, an
-/// import, or a continual-learning or dreaming run, by its id.
+/// import, a continual-learning or dreaming run, or the undoing of a run's
+/// changes, by the run's id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntryOrigin {
     Session(String),
@@ -212,6 +214,7 @@ pub enum EntryOrigin {
     Import,
     Learner(i64),
     Dream(i64),
+    Revert(i64),
 }
 
 impl EntryOrigin {
@@ -222,6 +225,7 @@ impl EntryOrigin {
             Self::Import => IMPORT_ORIGIN.to_owned(),
             Self::Learner(run) => format!("{LEARNER_ORIGIN_PREFIX}{run}"),
             Self::Dream(run) => format!("{DREAM_ORIGIN_PREFIX}{run}"),
+            Self::Revert(run) => format!("{REVERT_ORIGIN_PREFIX}{run}"),
         }
     }
 
@@ -231,6 +235,9 @@ impl EntryOrigin {
         }
         if let Some(run) = value.strip_prefix(DREAM_ORIGIN_PREFIX) {
             return run.parse().ok().map(Self::Dream);
+        }
+        if let Some(run) = value.strip_prefix(REVERT_ORIGIN_PREFIX) {
+            return run.parse().ok().map(Self::Revert);
         }
         match value {
             EXTERNAL_ORIGIN => Some(Self::External),

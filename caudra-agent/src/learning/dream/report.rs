@@ -26,6 +26,9 @@ pub const MAX_CUES: usize = 8;
 pub const MAX_CUE_BYTES: usize = 40;
 /// What a learned edit that changes a note's cue words is filed under.
 pub const CUES_TARGET: &str = "cues";
+/// The target of a ledger edit that marks a note found still true, its
+/// before and after the times, in milliseconds, it last was.
+pub const VERIFIED_TARGET: &str = "verified";
 pub const NOT_SHOWN: &str = "names a note the dream was not shown";
 pub const TOUCHED: &str = "names a note an earlier operation changed";
 pub const OVER_CAP: &str = "over the operation cap";
@@ -231,7 +234,12 @@ pub fn validate(
                     shown
                         .get(&planned.place.address(&change.name))
                         .is_some_and(|note| {
-                            matches!(note.origin, EntryOrigin::External | EntryOrigin::Import)
+                            matches!(
+                                note.origin,
+                                EntryOrigin::External
+                                    | EntryOrigin::Import
+                                    | EntryOrigin::Revert(_)
+                            )
                         })
                 });
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
@@ -332,6 +340,7 @@ fn check(
                 },
                 body: BodyChange::Write(content.clone()),
                 cues: None,
+                verified: None,
             }];
             let mut edits = vec![LearningEdit {
                 target: LearningTarget::Memory.as_str().to_owned(),
@@ -392,6 +401,7 @@ fn check(
                     },
                     body: BodyChange::Keep,
                     cues: None,
+                    verified: None,
                 }],
                 edits: Vec::new(),
                 evidence: cited,
@@ -412,6 +422,7 @@ fn check(
                     },
                     body: BodyChange::Keep,
                     cues: Some(cues.clone()),
+                    verified: None,
                 }],
                 edits: vec![LearningEdit {
                     target: CUES_TARGET.to_owned(),
@@ -483,6 +494,7 @@ fn rewrite(note: &ShownNote, content: String) -> NoteChange {
         },
         body: BodyChange::Write(content),
         cues: None,
+        verified: None,
     }
 }
 

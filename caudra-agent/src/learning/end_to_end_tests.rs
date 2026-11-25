@@ -833,20 +833,12 @@ fn a_dream_repairs_a_seeded_store_and_reverts() {
 
     let store_for = |_: &Place| Ok(Arc::clone(&fixture.memory));
     let retire_op = 2;
-    let reverted = dream::revert_op(
-        &store,
-        dream.id,
-        retire_op,
-        &store_for,
-        &EntryOrigin::External,
-    )
-    .unwrap();
+    let reverted = dream::revert_op(&store, dream.id, retire_op, &store_for).unwrap();
     assert_eq!(reverted, Reverted::Reverted);
     assert_eq!(fixture.body(WIP_NOTE), Some(before(WIP_NOTE)));
     assert_eq!(fixture.body(CAP_TWIN), None);
 
-    let (reverted, changed) =
-        dream::revert_run(&store, dream.id, &store_for, &EntryOrigin::External).unwrap();
+    let (reverted, changed) = dream::revert_run(&store, dream.id, &store_for).unwrap();
     assert_eq!((reverted, changed), (DREAM_OPS - 1, 0));
     for (name, body) in planted {
         assert_eq!(fixture.body(name), Some(body), "{name}");

@@ -50,6 +50,7 @@ const EXTERNAL_EDIT: &str = "an edit made outside Caudra";
 const IMPORT: &str = "the import";
 const LEARNER: &str = "continual learning run";
 const DREAM: &str = "dreaming run";
+const REVERT: &str = "the undo of run";
 const MODEL_JOIN: &str = " using ";
 const EVIDENCE: &str = "Evidence: ";
 const EVIDENCE_JOIN: &str = ", ";
@@ -325,6 +326,7 @@ pub(super) fn authorship(meta: &EntryMeta, session_id: &str) -> String {
         EntryOrigin::Import => IMPORT.to_owned(),
         EntryOrigin::Learner(run) => format!("{LEARNER} {run}"),
         EntryOrigin::Dream(run) => format!("{DREAM} {run}"),
+        EntryOrigin::Revert(run) => format!("{REVERT} {run}"),
     };
     let when = local_time(meta.created_ms, MINUTE_FORMAT).unwrap_or_default();
     let mut text = format!("{kind} {}{SEPARATOR}{made} {when} by {author}", meta.name);
