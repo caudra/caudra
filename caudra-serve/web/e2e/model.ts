@@ -172,6 +172,19 @@ export const SHEET_AGAIN_RENT = 1450
 export const SHEET_AGAIN_REPLY = "The rent is raised again, beside your edit."
 /** A `code` call that sets `cells` of the budget workbook. */
 const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
+export const DRAWING_PROMPT = "Draw the review flow, then mark its check."
+export const DRAWING_REPLY = "The review flow is drawn, with its check marked."
+export const DRAWING_FILE = "flow.excalidraw"
+const DRAWING_FLOW = [
+  { type: "rectangle", id: "start", x: 0, y: 0, width: 160, height: 80, label: { text: "Start" } },
+  { type: "diamond", id: "check", x: 280, y: 0, width: 160, height: 80, label: { text: "Valid?" } },
+  { type: "arrow", x: 160, y: 40, start: { id: "start" }, end: { id: "check" } },
+]
+/** A note under the check, and the area around the whole flow the call asks to show. */
+const DRAWING_MARK = [
+  { type: "text", id: "mark", x: 300, y: 100, text: "Checked" },
+  { type: "cameraUpdate", x: -100, y: -180, width: 640, height: 480 },
+]
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -483,6 +496,11 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: SHEET_AGAIN_PROMPT, turns: [
     { text: SHEET_AGAIN_WAIT, hold: true, tool: setBudget({ "Q1!B2": SHEET_AGAIN_RENT }) },
     { text: SHEET_AGAIN_REPLY },
+  ] },
+  { prompt: DRAWING_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await drawing.create(${JSON.stringify(DRAWING_FILE)}, { elements: ${JSON.stringify(DRAWING_FLOW)} })` } } },
+    { tool: { name: "code", arguments: { code: `return await drawing.add(${JSON.stringify(DRAWING_FILE)}, ${JSON.stringify(DRAWING_MARK)})` } } },
+    { text: DRAWING_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,
