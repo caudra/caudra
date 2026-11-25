@@ -11,6 +11,7 @@ import { randomId } from "@/lib/random-id"
 import { ARTIFACTS_PANEL, artifactFileName, selectArtifact, sessionArtifacts, type Artifact } from "@/media/artifacts"
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
+import { previewText } from "@/media/sheet"
 import { sourceUrl } from "@/media/source"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
 import { useAddToChat } from "#web/workbench/open"
@@ -139,6 +140,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
   const openFile = useApp((state) => state.openFile)
   const [saving, setSaving] = useState<Saving | null>(null)
   const [busy, setBusy] = useState(false)
+  const shownCells = item.kind === "sheet" ? previewText(item) : undefined
   if (!source || source.type === "base64") return null
   const read = async (limit: number, tooLarge: string) => {
     const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node, instance)), limit)
@@ -152,6 +154,10 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       .finally(() => setBusy(false))
   }
   const attach = async () => {
+    if (shownCells) {
+      addToChat({ ...textAttachment(shownCells), name: artifactFileName(item) })
+      return
+    }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
     const blob = await read(limit + 1, TOO_LARGE_TO_ATTACH)
     const name = artifactFileName(item, blob.type)
@@ -178,7 +184,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
           {SAVE_TO_PROJECT}
         </button>
       )}
-      {capabilities.attach && sessionId && (
+      {capabilities.attach && sessionId && shownCells !== null && (
         <button className="media-action" disabled={busy} onClick={run(attach)}>
           <AtSignIcon className="size-4" />
           {ATTACH_TO_CHAT}

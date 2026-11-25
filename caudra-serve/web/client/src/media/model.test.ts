@@ -7,6 +7,7 @@ import {
   markdownImagePath,
   mediaKey,
   outputMedia,
+  previewKind,
   previewLink,
   promptMedia,
   worktreeImageUrl
@@ -33,6 +34,22 @@ test("stored image, saved image, and HTML select their content hashes", () => {
   expect(
     outputMedia({ HtmlRender: { title: null, media: MEDIA, bytes: MEDIA.bytes } })[0]
   ).toMatchObject({ kind: "html", source: { sha256: HASH } })
+})
+
+test("a sheet call shows the workbook version it left, named for its file, with its cells", () => {
+  const path = "/project/books/budget.xlsx"
+  const preview = { sheet: "Q1", range: "A1:B1", rows: [["Item", "Cost"]] }
+  expect(outputMedia({ Sheet: { action: "set", path, media: MEDIA, sheets: ["Q1"], preview, text: "" } })).toEqual([
+    { kind: "sheet", title: "budget.xlsx", source: { type: "media", ...MEDIA }, path, preview }
+  ])
+})
+
+test.each([
+  [{ filename: "books/Budget.XLSX" }, "sheet"],
+  [{ contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }, "sheet"],
+  [{ filename: "books/budget.ods" }, null]
+] as const)("%o previews as %p", (hint, kind) => {
+  expect(previewKind(hint)).toBe(kind)
 })
 
 test("inline images remain available and unknown document bytes are explicit", () => {

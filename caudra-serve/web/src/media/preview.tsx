@@ -9,6 +9,7 @@ const TablePreview = lazy(() => import("./table-preview"))
 const SvgPreview = lazy(() => import("./svg-preview"))
 const MarkdownPreview = lazy(() => import("./markdown-preview"))
 const PlaybackPreview = lazy(() => import("./playback-preview"))
+const SheetViewer = lazy(() => import("./sheet-viewer"))
 
 export default function Preview({ item, contents }: { item: MediaItem; contents?: string }) {
   return (
@@ -25,6 +26,8 @@ export default function Preview({ item, contents }: { item: MediaItem; contents?
         <SvgPreview item={item} />
       ) : item.kind === "markdown" ? (
         <MarkdownPreview item={item} contents={contents} />
+      ) : item.kind === "sheet" ? (
+        <SheetViewer item={item} />
       ) : (
         <PlaybackPreview item={item} />
       )}
