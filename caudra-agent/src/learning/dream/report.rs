@@ -8,10 +8,12 @@ use std::sync::LazyLock;
 use caudra_config::LearningTarget;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
+use caudra_storage::memory_index::IndexRow;
 use caudra_storage::memory_journal::EntryOrigin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::index::is_index;
 use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
     BAD_NAME, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES, NO_EVIDENCE, SECRET, TOO_LONG,
@@ -56,7 +58,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "properties": {
                         "op": {
                             "type": "string",
-                            "enum": ["revise", "merge", "retire", "confirm", "keywords"],
+                            "enum": ["revise", "merge", "retire", "confirm", "keywords", "index"],
                         },
                         "name": {"type": "string"},
                         "from": strings,
@@ -65,6 +67,18 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                         "cues": strings,
                         "evidence": strings,
                         "reason": {"type": "string"},
+                        "rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "topic": {"type": "string"},
+                                    "cue": {"type": "string"},
+                                    "notes": strings,
+                                },
+                                "required": ["topic", "cue", "notes"],
+                            },
+                        },
                     },
                     "required": ["op"],
                 },
@@ -185,11 +199,14 @@ pub struct DreamPlan {
     pub ops: Vec<PlannedOp>,
     pub dropped: Vec<Dropped>,
     pub proposed: usize,
+    /// The rows that replace the project's index, when the run wrote one.
+    pub index: Option<Vec<IndexRow>>,
 }
 
 /// Checks each operation against `shown`, the notes the run was given by
 /// address, and `exists`, every live address in the places it dreams over.
-/// An operation that fails a check is dropped whole and the rest stand.
+/// An operation that fails a check is dropped whole and the rest stand. The
+/// `index` operation is counted and left to [`super::index::validate`].
 pub fn validate(
     report: &DreamReport,
     shown: &HashMap<String, ShownNote>,
@@ -205,6 +222,9 @@ pub fn validate(
     let mut touched: HashSet<String> = HashSet::new();
     for raw in &report.ops {
         plan.proposed += 1;
+        if is_index(raw) {
+            continue;
+        }
         let op = match serde_json::from_value::<Op>(raw.clone()) {
             Ok(op) => op,
             Err(_) => {

@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
+use crate::memory_index;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 
@@ -140,7 +141,7 @@ const META_COLUMNS: &str = "seq, kind, name, heading, octet_length(body), origin
 const BODY_COLUMN: usize = 10;
 /// Holds for the row that is its name's live note: the newest entry of that
 /// name, a note, and not forgotten.
-const LIVE: &str = "kind = 'note' AND forgotten = 0 AND seq = (SELECT max(newer.seq) \
+pub(crate) const LIVE: &str = "kind = 'note' AND forgotten = 0 AND seq = (SELECT max(newer.seq) \
     FROM memory_entries newer WHERE newer.scope = memory_entries.scope \
     AND newer.name = memory_entries.name)";
 const NEXT_SEQ: &str = "SELECT coalesce(max(seq) + 1, 0) FROM memory_entries WHERE scope = ?1";
@@ -817,6 +818,7 @@ impl MemoryJournal {
                 params![scope, name],
             )?;
         }
+        transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
         transaction.commit()?;
         Ok(ForgetReport { entries, nodes })
     }
@@ -830,6 +832,7 @@ impl MemoryJournal {
         transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_dream_days WHERE scope = ?1", [scope])?;
+        transaction.execute("DELETE FROM memory_index WHERE scope = ?1", [scope])?;
         for table in NOTE_SIDE_TABLES {
             transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
         }

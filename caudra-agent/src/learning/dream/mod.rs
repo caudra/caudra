@@ -4,6 +4,7 @@
 //! run's, and reverts whole.
 
 pub mod anchors;
+pub mod index;
 pub mod prompt;
 pub mod report;
 pub mod worklist;
@@ -247,6 +248,22 @@ pub fn apply(
             Ok(false) => counts.conflicted += 1,
             Err(error) => {
                 warn!(run, op = index, kind = ?op.kind, %error, "dream operation failed to apply");
+                counts.failed += 1;
+            }
+        }
+    }
+    if let Some(rows) = &plan.index {
+        let Some(store) = stores.get(&Place::Project) else {
+            counts.conflicted += 1;
+            return counts;
+        };
+        match store
+            .journal()
+            .replace_index(store.scope(), rows, Some(run))
+        {
+            Ok(_) => counts.applied += 1,
+            Err(error) => {
+                warn!(run, %error, "dream index failed to apply");
                 counts.failed += 1;
             }
         }
@@ -554,6 +571,7 @@ mod tests {
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::{DREAM, FinishedRun};
     use caudra_storage::local_documents::LocalDocumentStore;
+    use caudra_storage::memory_index::IndexRow;
     use caudra_workspace::ProjectKey;
     use serde_json::json;
     use tempfile::TempDir;
@@ -591,6 +609,8 @@ mod tests {
     const DOCUMENT_PROJECT: &str = "remote-project";
     const NOW_MS: i64 = 1_800_000_000_000;
     const CRASHED: &str = "the process stopped mid-change";
+    const INDEX_TOPIC: &str = "build";
+    const INDEX_CUE: &str = "compile before a commit";
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -767,6 +787,36 @@ mod tests {
                 .iter()
                 .all(|edit| edit.reverted_ms.is_some())
         );
+    }
+
+    #[test]
+    fn an_index_holds_over_the_dreams_own_changes_and_goes_stale_once_they_revert() {
+        let fixture = Fixture::new();
+        let run = fixture.begin();
+        let shown = fixture.shown();
+        let mut plan = fixture.plan(fixture.merge(), &shown, &[]);
+        plan.index = Some(vec![IndexRow {
+            topic: INDEX_TOPIC.to_owned(),
+            cue: INDEX_CUE.to_owned(),
+            names: vec![KEPT.to_owned()],
+        }]);
+        let stores = HashMap::from([(Place::Project, fixture.memory.clone())]);
+        let dreamer = Dreamer {
+            run_id: run,
+            owner: OWNER,
+            model: MODEL,
+        };
+        let current = || -> Vec<bool> {
+            let index = fixture.memory.journal().index(fixture.memory.scope());
+            index.unwrap().iter().map(|stored| stored.current).collect()
+        };
+
+        let counts = apply(&plan, &stores, &dreamer);
+
+        assert_eq!(counts.applied, 2);
+        assert_eq!(current(), [true]);
+        revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
+        assert_eq!(current(), [false]);
     }
 
     #[test]

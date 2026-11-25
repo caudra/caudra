@@ -161,6 +161,14 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 64.
+#[cfg(test)]
+macro_rules! index_downgrade {
+    () => {
+        "DROP TABLE memory_index;"
+    };
+}
+
 /// Undoes schema 63.
 #[cfg(test)]
 macro_rules! dream_downgrade {
@@ -218,6 +226,7 @@ macro_rules! workflows_downgrade {
 }
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    index_downgrade!(),
     dream_downgrade!(),
     provenance_downgrade!(),
     learning_outcomes_downgrade!(),
@@ -305,6 +314,7 @@ macro_rules! tool_call_record_downgrade {
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            index_downgrade!(),
             dream_downgrade!(),
             provenance_downgrade!(),
             learning_outcomes_downgrade!(),
@@ -374,7 +384,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 63;
+const SCHEMA_VERSION: i64 = 64;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1292,6 +1302,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 63,
         sql: crate::memory_groups::DREAM_SCHEMA,
     },
+    Migration {
+        from: 63,
+        to: 64,
+        sql: crate::memory_index::TABLE,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1660,7 +1675,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1693,7 +1708,8 @@ fn full_schema() -> String {
         MESSAGING_SCHEMA.concat(),
         crate::worktree_origins::TABLE,
         crate::learning::RUN_OUTCOME_COLUMNS,
-        crate::memory_groups::DREAM_SCHEMA
+        crate::memory_groups::DREAM_SCHEMA,
+        crate::memory_index::TABLE
     )
 }
 
@@ -8806,6 +8822,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!(),
@@ -8814,20 +8831,28 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const LEARNING_OUTCOMES_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!()
     );
     const LEARNING_OUTCOMES_PREVIOUS_SCHEMA: i64 = 60;
-    const PROVENANCE_DOWNGRADE: &str = concat!(dream_downgrade!(), provenance_downgrade!());
+    const PROVENANCE_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
+        dream_downgrade!(),
+        provenance_downgrade!()
+    );
     const PROVENANCE_PREVIOUS_SCHEMA: i64 = 61;
-    const DREAM_DOWNGRADE: &str = dream_downgrade!();
+    const DREAM_DOWNGRADE: &str = concat!(index_downgrade!(), dream_downgrade!());
+    const INDEX_DOWNGRADE: &str = index_downgrade!();
+    const INDEX_PREVIOUS_SCHEMA: i64 = 63;
     const DREAM_PREVIOUS_SCHEMA: i64 = 62;
     const OLD_EDIT_KEPT: &str = "an edit stored before schema 63 must load with no operation";
     const OLD_ENTRY_KEPT: &str =
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 61 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!(),
@@ -8843,6 +8868,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!(),
@@ -8854,6 +8880,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!(),
@@ -8866,6 +8893,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        index_downgrade!(),
         dream_downgrade!(),
         provenance_downgrade!(),
         learning_outcomes_downgrade!(),
@@ -16670,6 +16698,28 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn index_migration_adds_an_empty_index() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(INDEX_DOWNGRADE).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", INDEX_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn dream_migration_keeps_old_edits() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -16877,6 +16927,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                index_downgrade!(),
                 dream_downgrade!(),
                 provenance_downgrade!(),
                 learning_outcomes_downgrade!(),
@@ -17907,6 +17958,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::memory_index::TABLE, "")
                     .replace(crate::memory_groups::DREAM_SCHEMA, "")
                     .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
                     .replace(crate::worktree_origins::TABLE, "")
@@ -18039,6 +18091,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::memory_index::TABLE, "")
                     .replace(crate::memory_groups::DREAM_SCHEMA, "")
                     .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
                     .replace(crate::worktree_origins::TABLE, "")

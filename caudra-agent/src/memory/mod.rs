@@ -5,6 +5,7 @@
 pub mod baseline;
 pub mod compactor;
 pub mod global;
+pub mod index;
 pub mod relevance;
 pub mod search;
 pub mod snapshot;

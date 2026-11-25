@@ -27,6 +27,7 @@ use crate::decisions::{DecisionFeature, Decisions};
 use crate::history::HistoryStore;
 use crate::learning::apply::{Contradiction, Dropped, RunCounts};
 use crate::learning::dream::anchors::Anchors;
+use crate::learning::dream::index::IndexGround;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
 use crate::learning::dream::{
@@ -60,6 +61,8 @@ struct Ground {
     contradicted: HashMap<String, String>,
     held: HashSet<String>,
     last_dream: Option<LearningRun>,
+    /// The project's index, when its view folds.
+    index: Option<IndexGround>,
 }
 
 impl Shared {
@@ -113,6 +116,16 @@ impl Shared {
             smol::unblock(move || {
                 let reach = dream::reach(memory, &state, &config, no_global_memory, &cwd, now);
                 let notes = worklist::notes(&reach.places)?;
+                let index = reach
+                    .places
+                    .iter()
+                    .find(|(place, _)| *place == Place::Project)
+                    .and_then(|(_, store)| {
+                        IndexGround::new(store, &notes)
+                            .inspect_err(|error| warn!(scope = store.scope(), %error, "memory index unreadable"))
+                            .ok()
+                            .flatten()
+                    });
                 let mut held = HashSet::new();
                 for (place, store) in &reach.places {
                     let claimed = store
@@ -127,6 +140,7 @@ impl Shared {
                     contradicted: contradicted_notes(&contradicted),
                     held,
                     last_dream,
+                    index,
                 })
             })
             .await?
@@ -178,7 +192,8 @@ impl Shared {
             self.relate(decisions, &mut picked, &ground).await;
             self.file_decision_spend(decisions).await;
         }
-        if picked.is_empty() {
+        let index_due = ground.index.as_ref().is_some_and(IndexGround::due);
+        if picked.is_empty() && !index_due {
             debug!(%project, notes = ground.notes.len(), "dream worklist empty");
             return Ok(());
         }
@@ -213,7 +228,7 @@ impl Shared {
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
         let claimed = claim(&ground.reach.places, &picked, begun.id, now).await;
         let finished = match claimed {
-            Ok(shown) if !shown.is_empty() => {
+            Ok(shown) if !shown.is_empty() || index_due => {
                 self.dream_run(begun.id, &picked, shown, &ground).await
             }
             Ok(_) => idle_dream(),
@@ -265,7 +280,10 @@ impl Shared {
         shown: HashMap<String, ShownNote>,
         ground: &Ground,
     ) -> FinishedRun {
-        let prompt = dream::prompt::prompt(picked, &shown, &dream::prompt::nonce());
+        let mut prompt = dream::prompt::prompt(picked, &shown, &dream::prompt::nonce());
+        if let Some(index) = &ground.index {
+            prompt.push_str(&index.section());
+        }
         self.announce(
             run_id,
             LearnerStep::Started {
@@ -314,10 +332,13 @@ impl Shared {
             Err(error) => return failed_dream(error.to_string(), model, tokens, transcript),
         };
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
-        let plan = report::validate(&report, &shown, &exists, &evidence);
+        let mut plan = report::validate(&report, &shown, &exists, &evidence);
+        let (index, index_dropped) = dream::index::validate(&report, ground.index.as_ref());
+        plan.index = index;
         let stores: HashMap<Place, Arc<MemoryStore>> =
             ground.reach.places.iter().cloned().collect();
         let mut dropped = plan.dropped.clone();
+        dropped.extend(index_dropped);
         dropped.extend(report.unresolved.iter().map(|unresolved| Dropped {
             target: UNRESOLVED.to_owned(),
             item: unresolved.name.clone(),
