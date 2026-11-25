@@ -416,7 +416,7 @@ pub fn save(
 #[cfg(unix)]
 mod anchored {
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, Metadata, Permissions};
+    use std::fs::{File, Metadata, Permissions, TryLockError};
     use std::io::{Error, ErrorKind, Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf, absolute};
@@ -433,6 +433,11 @@ mod anchored {
     const TEMP_RANDOM_BYTES: usize = 16;
     const TEMP_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
     const TEMP_EXHAUSTED: &str = "could not create a unique workbench temporary file";
+    /// How many files a save locks in turn while renames keep moving another
+    /// file into the place of the one it locked.
+    const LOCK_ATTEMPTS: usize = 16;
+    /// What `flock` answers on a file system that takes no locks.
+    const NO_LOCKS: [Errno; 3] = [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP];
     const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
@@ -522,6 +527,34 @@ mod anchored {
             Ok(file)
         }
 
+        /// The file `name` names, locked so that no other save replaces it
+        /// between this save's last check and its rename. Once locked, `name`
+        /// must still name it, or the file now there is locked instead.
+        /// `None` when no regular file is there to lock, which the save's own
+        /// check then judges, or the file system takes no locks.
+        /// [`ErrorKind::WouldBlock`] while another save holds it, since a
+        /// holder may never let go and its rename makes this save stale anyway.
+        fn lock(&self, name: &OsStr) -> Result<Option<File>, Error> {
+            for _ in 0..LOCK_ATTEMPTS {
+                let Ok(file) = self.read(name) else {
+                    return Ok(None);
+                };
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => break,
+                    Err(TryLockError::Error(error)) if takes_no_locks(&error) => return Ok(None),
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+                let named = self.read(name).and_then(|named| named.metadata());
+                if named
+                    .is_ok_and(|named| file.metadata().is_ok_and(|file| same_file(&file, &named)))
+                {
+                    return Ok(Some(file));
+                }
+            }
+            Err(ErrorKind::WouldBlock.into())
+        }
+
         fn temporary(&self) -> Result<(File, Temporary<'_>), Error> {
             for _ in 0..TEMP_ATTEMPTS {
                 let mut random = [0; TEMP_RANDOM_BYTES];
@@ -583,6 +616,12 @@ mod anchored {
             {
                 return Err(SaveError::Stale(path.to_path_buf()));
             }
+            let _locked =
+                self.lock(filename(path).map_err(io)?)
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::WouldBlock => SaveError::Stale(path.to_path_buf()),
+                        _ => io(error),
+                    })?;
             validate()?;
             self.validate().map_err(io)?;
             renameat(
@@ -744,6 +783,11 @@ mod anchored {
         left.dev() == right.dev() && left.ino() == right.ino()
     }
 
+    fn takes_no_locks(error: &Error) -> bool {
+        error.kind() == ErrorKind::Unsupported
+            || Errno::from_io_error(error).is_some_and(|errno| NO_LOCKS.contains(&errno))
+    }
+
     fn same_revision(left: &Metadata, right: &Metadata) -> bool {
         same_file(left, right)
             && left.len() == right.len()
@@ -755,9 +799,9 @@ mod anchored {
 
     #[cfg(test)]
     mod tests {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         use std::ffi::OsStr;
-        use std::fs;
+        use std::fs::{self, File, TryLockError};
         use std::os::unix::fs::symlink;
 
         use tempfile::TempDir;
@@ -824,6 +868,52 @@ mod anchored {
             assert_eq!(fs::read_to_string(outside.join(FILE)).unwrap(), SENTINEL);
             assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+
+        /// The last check and the rename run with the file locked, so another
+        /// save cannot land its rename in between.
+        #[test]
+        fn only_the_last_check_runs_with_the_file_locked() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(FILE);
+            fs::write(&path, ORIGINAL).unwrap();
+            let parent = Parent::open(&root).unwrap();
+            let locked = RefCell::new(Vec::new());
+
+            parent
+                .write(&path, EDITED.as_bytes(), None, || {
+                    let probe = File::open(&path).unwrap().try_lock();
+                    locked
+                        .borrow_mut()
+                        .push(matches!(probe, Err(TryLockError::WouldBlock)));
+                    Ok::<(), SaveError>(())
+                })
+                .unwrap();
+
+            assert_eq!(locked.into_inner(), [false, true]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), EDITED);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+
+        /// A file another save holds is about to be replaced, so this save is
+        /// refused as stale rather than waiting on a holder that may never
+        /// let go.
+        #[test]
+        fn a_save_refuses_a_file_another_save_holds() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(FILE);
+            fs::write(&path, ORIGINAL).unwrap();
+            let held = File::open(&path).unwrap();
+            held.lock().unwrap();
+            let parent = Parent::open(&root).unwrap();
+
+            let result = parent.write(&path, EDITED.as_bytes(), None, || Ok(()));
+
+            assert!(matches!(result, Err(SaveError::Stale(_))), "{result:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         }
     }
 }
