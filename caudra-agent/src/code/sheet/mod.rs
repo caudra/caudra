@@ -48,6 +48,8 @@ pub const MAX_CELLS: usize = 200_000;
 pub const MAX_GRID_BYTES: usize = 1024 * 1024;
 /// The most cells one call may change.
 pub const MAX_EDIT_CELLS: usize = 20_000;
+/// The longest number format Excel takes.
+pub const MAX_NUMBER_FORMAT_CHARS: usize = 255;
 /// The most cells one read returns.
 pub const MAX_READ_CELLS: usize = 5_000;
 /// The most text the cells of one read may hold, values and formulas together: no more than a
@@ -75,6 +77,8 @@ pub enum SheetError {
     TooManyCells,
     #[error("one call may change at most {MAX_EDIT_CELLS} cells")]
     TooManyEdits,
+    #[error("a number format holds at most {MAX_NUMBER_FORMAT_CHARS} characters, as in Excel")]
+    NumberFormatTooLong,
     #[error(
         "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
     )]

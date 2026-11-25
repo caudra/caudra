@@ -8,6 +8,8 @@ const SHEET_SEPARATOR: char = '!';
 const RANGE_SEPARATOR: char = ':';
 const QUOTE: char = '\'';
 const MAX_ROW: i32 = 1_048_576;
+/// The longest sheet name Excel takes.
+pub const MAX_SHEET_NAME_CHARS: usize = 31;
 const NOT_A_CELL: &str = "expected a column and a row, such as B3";
 const UNCLOSED_QUOTE: &str = "a quoted sheet name needs its closing quote";
 const EMPTY: &str = "it is empty";
@@ -96,6 +98,15 @@ impl Address {
                 None => (Some(trimmed.to_owned()), None),
             },
         };
+        if sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.chars().count() > MAX_SHEET_NAME_CHARS)
+        {
+            return Err(SheetError::Address {
+                text: text.to_owned(),
+                reason: long_sheet_name().into(),
+            });
+        }
         let rect = cells
             .map(|cells| parse_rect(cells).ok_or_else(|| invalid(NOT_A_CELL)))
             .transpose()?;
@@ -104,6 +115,11 @@ impl Address {
         }
         Ok(Self { sheet, rect })
     }
+}
+
+/// Why a sheet name past [`MAX_SHEET_NAME_CHARS`] is refused.
+fn long_sheet_name() -> String {
+    format!("a sheet name holds at most {MAX_SHEET_NAME_CHARS} characters, as in Excel")
 }
 
 /// The name up to its closing quote, with doubled quotes undone, and what follows it.
@@ -208,6 +224,7 @@ mod tests {
     #[test_case("'Q1!A1", UNCLOSED_QUOTE ; "unclosed")]
     #[test_case("Q1!C9:A1", REVERSED ; "reversed")]
     #[test_case("Q1!A0", NOT_A_CELL ; "row_zero")]
+    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_SHEET_NAME_CHARS + 1)), &long_sheet_name() ; "a_sheet_name_longer_than_excel_takes")]
     fn a_bad_address_says_why(text: &str, reason: &str) {
         let Err(SheetError::Address { reason: given, .. }) = Address::parse(text) else {
             panic!("{text} parsed");

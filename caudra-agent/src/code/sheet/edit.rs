@@ -144,6 +144,7 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
             "name at least one of number, bold, italic, color, fill or align".to_owned(),
         ));
     }
+    format.check()?;
     let address = Address::parse(range)?;
     let rect = address.rect.ok_or_else(|| SheetError::Address {
         text: range.to_owned(),
@@ -267,8 +268,13 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::code::sheet::MAX_NUMBER_FORMAT_CHARS;
     use crate::code::sheet::book::tests::{LONG_TEXT_BYTES, book, repeating};
     use crate::code::sheet::diff::diff;
+
+    /// A range of [`MAX_EDIT_CELLS`] cells.
+    const EDIT_LIMIT_RANGE: &str = "A1:T1000";
+    const LONG_COLOR: &str = "#FF0000FF0000";
 
     fn written(at: &str, text: &str) -> Book {
         let mut book = book(&[]);
@@ -351,6 +357,27 @@ mod tests {
     fn an_empty_format_is_refused() {
         assert!(matches!(
             format("A1", &Format::default()),
+            Err(SheetError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_number_format_past_excels_length_is_refused_before_a_range_repeats_it() {
+        let number = Format {
+            number: Some("0".repeat(MAX_NUMBER_FORMAT_CHARS + 1)),
+            ..Format::default()
+        };
+        assert_eq!(
+            format(EDIT_LIMIT_RANGE, &number).unwrap_err(),
+            SheetError::NumberFormatTooLong
+        );
+    }
+
+    #[test_case(Format { color: Some(LONG_COLOR.to_owned()), ..Format::default() } ; "color")]
+    #[test_case(Format { fill: Some(LONG_COLOR.to_owned()), ..Format::default() } ; "fill")]
+    fn a_color_apply_refuses_is_refused_before_a_range_repeats_it(colored: Format) {
+        assert!(matches!(
+            format(EDIT_LIMIT_RANGE, &colored),
             Err(SheetError::Invalid(_))
         ));
     }

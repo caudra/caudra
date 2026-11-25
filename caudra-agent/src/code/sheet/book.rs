@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use super::address::{Rect, qualified};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess};
-use super::{MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, SheetError, archive};
+use super::{
+    MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NUMBER_FORMAT_CHARS, SheetError, archive,
+};
 
 const BOOK_NAME: &str = "workbook";
 pub(super) const ENGINE_BYTES: &str = "the workbook's engine encoding";
@@ -74,6 +76,22 @@ pub struct Format {
 impl Format {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Refuses a number format past Excel's length and a color [`Format::apply`] refuses, before
+    /// a range repeats them.
+    pub fn check(&self) -> Result<(), SheetError> {
+        if self
+            .number
+            .as_ref()
+            .is_some_and(|number| number.chars().count() > MAX_NUMBER_FORMAT_CHARS)
+        {
+            return Err(SheetError::NumberFormatTooLong);
+        }
+        for color in [&self.color, &self.fill].into_iter().flatten() {
+            rgb(color)?;
+        }
+        Ok(())
     }
 
     fn apply(&self, style: &mut Style) -> Result<(), SheetError> {
