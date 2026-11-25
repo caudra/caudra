@@ -17,7 +17,7 @@ use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, Me
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
     Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange, MAX_ENTRY_BODY_BYTES,
-    MemoryJournal, MemoryJournalError, StoredNode, body_hash,
+    MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
 };
 use caudra_storage::projects::project_subdir;
 use caudra_storage::{StateDir, StorageError};
@@ -313,6 +313,7 @@ impl MemoryStore {
                     name,
                     body,
                     created_ms,
+                    provenance: Provenance::default(),
                 },
                 None => JournalChange::Delete { name, created_ms },
             })
@@ -343,6 +344,7 @@ impl MemoryStore {
             name: name.clone(),
             body: journal_body(content).to_owned(),
             created_ms: now_ms(),
+            provenance: Provenance::default(),
         };
         Ok(self.journal().append(&self.scope, change, origin, || {
             self.source.write(&name, content)
@@ -383,6 +385,7 @@ impl MemoryStore {
             name: name.clone(),
             body: journal_body(&content).to_owned(),
             created_ms: now_ms(),
+            provenance: Provenance::default(),
         };
         Ok(self
             .journal()

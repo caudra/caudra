@@ -19,46 +19,36 @@ use sha2::{Digest, Sha256};
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 
-pub const MAX_ENTRY_BODY_BYTES: usize = 1024 * 1024;
-pub const MAX_NODE_TEXT_BYTES: usize = 4 * 1024;
-pub const MAX_HEADING_BYTES: usize = 120;
-const NOTE_KIND: &str = "note";
-const DELETE_KIND: &str = "delete";
-const SESSION_ORIGIN_PREFIX: &str = "session:";
-const EXTERNAL_ORIGIN: &str = "external";
-const IMPORT_ORIGIN: &str = "import";
-const LEARNER_ORIGIN_PREFIX: &str = "learner:";
-const FRONTMATTER_FENCE: &str = "---";
-const HEADING_MARKER: char = '#';
-const KIND_FIELD: &str = "entry kind";
-const ORIGIN_FIELD: &str = "entry origin";
-const SEQ_FIELD: &str = "sequence number";
-const COUNT_FIELD: &str = "note count";
-const INDEX_FIELD: &str = "node index";
-const BODY_BYTES_FIELD: &str = "body size";
-/// Every [`EntryMeta`] column, in the order [`entry_meta`] reads them. The
-/// body is the table's last column and `octet_length` takes its size from the
-/// record header, so listing entries never loads a body.
-const META_COLUMNS: &str =
-    "seq, kind, name, heading, octet_length(body), origin, created_ms, forgotten";
-/// Holds for the row that is its name's live note: the newest entry of that
-/// name, a note, and not forgotten.
-const LIVE: &str = "kind = 'note' AND forgotten = 0 AND seq = (SELECT max(newer.seq) \
-    FROM memory_entries newer WHERE newer.scope = memory_entries.scope \
-    AND newer.name = memory_entries.name)";
-const NEXT_SEQ: &str = "SELECT coalesce(max(seq) + 1, 0) FROM memory_entries WHERE scope = ?1";
-const APPEND_OPERATION: &str = "memory journal append";
-const RECONCILE_OPERATION: &str = "memory journal reconcile";
-const FORGET_OPERATION: &str = "memory journal forget";
-const PURGE_OPERATION: &str = "memory journal purge";
-const CLAIM_OPERATION: &str = "memory node claim";
-const STORE_NODE_OPERATION: &str = "memory node store";
-const RELEASE_OPERATION: &str = "memory node release";
-const TRANSFER_OPERATION: &str = "memory journal transfer";
+/// The journal's table. The body comes last so every other column of a row
+/// sits ahead of its overflow pages.
+macro_rules! entries_table {
+    () => {
+        r#"
+CREATE TABLE memory_entries (
+    scope      TEXT NOT NULL,
+    seq        INTEGER NOT NULL CHECK(seq >= 0),
+    kind       TEXT NOT NULL CHECK(kind IN ('note', 'delete')),
+    name       TEXT NOT NULL,
+    heading    TEXT NOT NULL,
+    hash       BLOB CHECK(hash IS NULL OR length(hash) = 32),
+    origin     TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    forgotten  INTEGER NOT NULL DEFAULT 0 CHECK(forgotten IN (0, 1)),
+    model      TEXT,
+    evidence   TEXT CHECK(evidence IS NULL OR json_valid(evidence)),
+    body       TEXT NOT NULL,
+    UNIQUE(scope, seq)
+) STRICT;
+CREATE INDEX memory_entries_name ON memory_entries(scope, name, seq);
+"#
+    };
+}
 
-/// The body comes last so every other column of a row sits ahead of its
-/// overflow pages.
-pub(crate) const TABLES: &str = r#"
+/// [`entries_table`] as schema 23 made it, before the writer's model and
+/// evidence.
+macro_rules! entries_table_v23 {
+    () => {
+        r#"
 CREATE TABLE memory_entries (
     scope      TEXT NOT NULL,
     seq        INTEGER NOT NULL CHECK(seq >= 0),
@@ -73,7 +63,15 @@ CREATE TABLE memory_entries (
     UNIQUE(scope, seq)
 ) STRICT;
 CREATE INDEX memory_entries_name ON memory_entries(scope, name, seq);
+"#
+    };
+}
+#[cfg(test)]
+pub(crate) use entries_table_v23;
 
+macro_rules! nodes_table {
+    () => {
+        r#"
 CREATE TABLE memory_nodes (
     scope            TEXT NOT NULL,
     level            INTEGER NOT NULL CHECK(level >= 0),
@@ -85,7 +83,91 @@ CREATE TABLE memory_nodes (
     lease_expires_ms INTEGER,
     PRIMARY KEY(scope, level, idx)
 ) STRICT, WITHOUT ROWID;
-"#;
+"#
+    };
+}
+
+/// How often each note was recalled and read, and when it was last read and
+/// last confirmed still true. Kept apart from the journal, so a count or a
+/// confirmation never adds an entry.
+macro_rules! access_table {
+    () => {
+        r#"
+CREATE TABLE memory_access (
+    scope            TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    recalled         INTEGER NOT NULL DEFAULT 0 CHECK(recalled >= 0),
+    read             INTEGER NOT NULL DEFAULT 0 CHECK(read >= 0),
+    last_read_ms     INTEGER,
+    last_verified_ms INTEGER,
+    PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+"#
+    };
+}
+
+pub const MAX_ENTRY_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_NODE_TEXT_BYTES: usize = 4 * 1024;
+pub const MAX_HEADING_BYTES: usize = 120;
+const NOTE_KIND: &str = "note";
+const DELETE_KIND: &str = "delete";
+const SESSION_ORIGIN_PREFIX: &str = "session:";
+const EXTERNAL_ORIGIN: &str = "external";
+const IMPORT_ORIGIN: &str = "import";
+const LEARNER_ORIGIN_PREFIX: &str = "learner:";
+const DREAM_ORIGIN_PREFIX: &str = "dream:";
+const FRONTMATTER_FENCE: &str = "---";
+const HEADING_MARKER: char = '#';
+const KIND_FIELD: &str = "entry kind";
+const ORIGIN_FIELD: &str = "entry origin";
+const SEQ_FIELD: &str = "sequence number";
+const COUNT_FIELD: &str = "note count";
+const INDEX_FIELD: &str = "node index";
+const BODY_BYTES_FIELD: &str = "body size";
+const EVIDENCE_FIELD: &str = "note evidence";
+const COUNT_FIELD_RECALLED: &str = "recall count";
+const COUNT_FIELD_READ: &str = "read count";
+/// Every [`EntryMeta`] column, in the order [`entry_meta`] reads them. The
+/// body is the table's last column and `octet_length` takes its size from the
+/// record header, so listing entries never loads a body.
+const META_COLUMNS: &str = "seq, kind, name, heading, octet_length(body), origin, created_ms, \
+    forgotten, model, evidence";
+/// The column [`entry`] reads the body from, right after [`META_COLUMNS`].
+const BODY_COLUMN: usize = 10;
+/// Holds for the row that is its name's live note: the newest entry of that
+/// name, a note, and not forgotten.
+const LIVE: &str = "kind = 'note' AND forgotten = 0 AND seq = (SELECT max(newer.seq) \
+    FROM memory_entries newer WHERE newer.scope = memory_entries.scope \
+    AND newer.name = memory_entries.name)";
+const NEXT_SEQ: &str = "SELECT coalesce(max(seq) + 1, 0) FROM memory_entries WHERE scope = ?1";
+const APPEND_OPERATION: &str = "memory journal append";
+const RECONCILE_OPERATION: &str = "memory journal reconcile";
+const FORGET_OPERATION: &str = "memory journal forget";
+const PURGE_OPERATION: &str = "memory journal purge";
+const CLAIM_OPERATION: &str = "memory node claim";
+const STORE_NODE_OPERATION: &str = "memory node store";
+const RELEASE_OPERATION: &str = "memory node release";
+const TRANSFER_OPERATION: &str = "memory journal transfer";
+const ACCESS_OPERATION: &str = "memory access count";
+const CONFIRM_OPERATION: &str = "memory note confirm";
+
+/// The journal as a fresh database creates it.
+pub(crate) const TABLES: &str = concat!(entries_table!(), nodes_table!(), access_table!());
+
+/// The journal as schema 23 added it.
+pub(crate) const TABLES_V23: &str = concat!(entries_table_v23!(), nodes_table!());
+
+/// Schema 62: each entry keeps the model that wrote it and the history it
+/// cites, ahead of the body, and the access counts get a table of their own.
+pub(crate) const PROVENANCE_MIGRATION: &str = concat!(
+    "DROP INDEX memory_entries_name;\nALTER TABLE memory_entries RENAME TO memory_entries_v61;\n",
+    entries_table!(),
+    "INSERT INTO memory_entries \
+     (scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body) \
+     SELECT scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body \
+     FROM memory_entries_v61;\nDROP TABLE memory_entries_v61;\n",
+    access_table!()
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
@@ -111,13 +193,14 @@ impl EntryKind {
 }
 
 /// Who made a change: a session, an edit to the file made outside Caudra, an
-/// import, or a continual-learning run, by its id.
+/// import, or a continual-learning or dreaming run, by its id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntryOrigin {
     Session(String),
     External,
     Import,
     Learner(i64),
+    Dream(i64),
 }
 
 impl EntryOrigin {
@@ -127,21 +210,46 @@ impl EntryOrigin {
             Self::External => EXTERNAL_ORIGIN.to_owned(),
             Self::Import => IMPORT_ORIGIN.to_owned(),
             Self::Learner(run) => format!("{LEARNER_ORIGIN_PREFIX}{run}"),
+            Self::Dream(run) => format!("{DREAM_ORIGIN_PREFIX}{run}"),
         }
     }
 
     fn from_storage_name(value: &str) -> Option<Self> {
+        if let Some(run) = value.strip_prefix(LEARNER_ORIGIN_PREFIX) {
+            return run.parse().ok().map(Self::Learner);
+        }
+        if let Some(run) = value.strip_prefix(DREAM_ORIGIN_PREFIX) {
+            return run.parse().ok().map(Self::Dream);
+        }
         match value {
             EXTERNAL_ORIGIN => Some(Self::External),
             IMPORT_ORIGIN => Some(Self::Import),
-            _ => match value.strip_prefix(LEARNER_ORIGIN_PREFIX) {
-                Some(run) => run.parse().ok().map(Self::Learner),
-                None => value
-                    .strip_prefix(SESSION_ORIGIN_PREFIX)
-                    .map(|id| Self::Session(id.to_owned())),
-            },
+            _ => value
+                .strip_prefix(SESSION_ORIGIN_PREFIX)
+                .map(|id| Self::Session(id.to_owned())),
         }
     }
+}
+
+/// What a version of a note rests on: the model that wrote it and the
+/// history references it cites. Empty for an edit made outside Caudra and
+/// for an import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub model: Option<String>,
+    pub evidence: Vec<String>,
+}
+
+/// How a note has been used since it got its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Access {
+    /// Recall reminders that named it.
+    pub recalled: u64,
+    /// Sessions that read it whole.
+    pub read: u64,
+    pub last_read_ms: Option<i64>,
+    /// When it was last confirmed still true, apart from any change to it.
+    pub last_verified_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +262,7 @@ pub struct EntryMeta {
     pub origin: EntryOrigin,
     pub created_ms: i64,
     pub forgotten: bool,
+    pub provenance: Provenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +289,7 @@ pub enum JournalChange {
         name: String,
         body: String,
         created_ms: i64,
+        provenance: Provenance,
     },
     Delete {
         name: String,
@@ -421,8 +531,9 @@ impl MemoryJournal {
     /// Moves a note from scope `from` to scope `to`: runs `effect`, which
     /// writes the file in `to` and removes it from `from`, while holding the
     /// write lock, then records `note` in `to` and its delete in `from` in the
-    /// same transaction. Returns both numbers, or `None` when `from` holds no
-    /// live note of that name. Refused when `to` already holds one.
+    /// same transaction, and moves the note's access counts along. Returns
+    /// both numbers, or `None` when `from` holds no live note of that name.
+    /// Refused when `to` already holds one.
     pub fn transfer(
         &self,
         from: &str,
@@ -452,6 +563,14 @@ impl MemoryJournal {
             });
         }
         effect()?;
+        transaction.execute(
+            "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
+            params![to, name],
+        )?;
+        transaction.execute(
+            "UPDATE memory_access SET scope = ?2 WHERE scope = ?1 AND name = ?3",
+            params![from, to, name],
+        )?;
         let origin = origin.storage_name();
         let delete = JournalChange::Delete {
             name: name.clone(),
@@ -593,8 +712,12 @@ impl MemoryJournal {
             params![scope, name],
         )?;
         let entries = transaction.execute(
-            "UPDATE memory_entries SET body = '', heading = '', hash = NULL, forgotten = 1 \
-             WHERE scope = ?1 AND name = ?2 AND forgotten = 0",
+            "UPDATE memory_entries SET body = '', heading = '', hash = NULL, forgotten = 1, \
+             model = NULL, evidence = NULL WHERE scope = ?1 AND name = ?2 AND forgotten = 0",
+            params![scope, name],
+        )?;
+        transaction.execute(
+            "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
             params![scope, name],
         )?;
         transaction.commit()?;
@@ -609,8 +732,88 @@ impl MemoryJournal {
             transaction.execute("DELETE FROM memory_entries WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
+        transaction.execute("DELETE FROM memory_access WHERE scope = ?1", [scope])?;
         transaction.commit()?;
         Ok(entries as u64)
+    }
+
+    /// Counts one recall of each live note among `names`.
+    pub fn count_recalls(&self, scope: &str, names: &[&str]) -> Result<(), MemoryJournalError> {
+        self.write_one(
+            ACCESS_OPERATION,
+            &format!(
+                "INSERT INTO memory_access (scope, name, recalled) \
+                 SELECT ?1, value, 1 FROM json_each(?2) WHERE EXISTS \
+                 (SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = value AND {LIVE}) \
+                 ON CONFLICT(scope, name) DO UPDATE SET recalled = recalled + 1"
+            ),
+            params![scope, Value::from(names.to_vec()).to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Counts one read of the live note `name` at `now_ms`. False when no
+    /// live note has that name.
+    pub fn count_read(
+        &self,
+        scope: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<bool, MemoryJournalError> {
+        let counted = self.write_one(
+            ACCESS_OPERATION,
+            &format!(
+                "INSERT INTO memory_access (scope, name, read, last_read_ms) \
+                 SELECT ?1, ?2, 1, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}) \
+                 ON CONFLICT(scope, name) DO UPDATE SET read = read + 1, \
+                 last_read_ms = excluded.last_read_ms"
+            ),
+            params![scope, name, now_ms],
+        )?;
+        Ok(counted > 0)
+    }
+
+    /// Records that the live note `name` still held at `now_ms`, without an
+    /// entry, so the tree and the view stay as they are. False when no live
+    /// note has that name.
+    pub fn confirm(
+        &self,
+        scope: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<bool, MemoryJournalError> {
+        let confirmed = self.write_one(
+            CONFIRM_OPERATION,
+            &format!(
+                "INSERT INTO memory_access (scope, name, last_verified_ms) \
+                 SELECT ?1, ?2, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}) \
+                 ON CONFLICT(scope, name) DO UPDATE SET last_verified_ms = excluded.last_verified_ms"
+            ),
+            params![scope, name, now_ms],
+        )?;
+        Ok(confirmed > 0)
+    }
+
+    /// The access counts of every note that has any, by name.
+    pub fn accesses(&self, scope: &str) -> Result<HashMap<String, Access>, MemoryJournalError> {
+        self.query_rows(
+            "SELECT name, recalled, read, last_read_ms, last_verified_ms FROM memory_access \
+             WHERE scope = ?1",
+            [scope],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    Access {
+                        recalled: row_u64(row, 1, COUNT_FIELD_RECALLED)?,
+                        read: row_u64(row, 2, COUNT_FIELD_READ)?,
+                        last_read_ms: row.get(3)?,
+                        last_verified_ms: row.get(4)?,
+                    },
+                ))
+            },
+        )
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -684,22 +887,33 @@ fn record(
             |row| row.get(0),
         )
         .optional()?;
-    let (kind, body, hash) = match change {
-        JournalChange::Note { body, .. } => {
+    let (kind, body, hash, provenance) = match change {
+        JournalChange::Note {
+            body, provenance, ..
+        } => {
             let hash = body_hash(body);
             if live == Some(hash) {
                 return Ok(None);
             }
-            (EntryKind::Note, body.as_str(), Some(hash))
+            (EntryKind::Note, body.as_str(), Some(hash), Some(provenance))
         }
         JournalChange::Delete { .. } if live.is_none() => return Ok(None),
-        JournalChange::Delete { .. } => (EntryKind::Delete, "", None),
+        JournalChange::Delete { name, .. } => {
+            transaction.execute(
+                "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
+                params![scope, name],
+            )?;
+            (EntryKind::Delete, "", None, None)
+        }
     };
+    let evidence = provenance
+        .filter(|provenance| !provenance.evidence.is_empty())
+        .map(|provenance| Value::from(provenance.evidence.clone()).to_string());
     let seq = transaction.query_row_and_then(
         &format!(
             "INSERT INTO memory_entries \
-             (scope, seq, kind, name, heading, hash, origin, created_ms, body) \
-             VALUES (?1, ({NEXT_SEQ}), ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING seq"
+             (scope, seq, kind, name, heading, hash, origin, created_ms, model, evidence, body) \
+             VALUES (?1, ({NEXT_SEQ}), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING seq"
         ),
         params![
             scope,
@@ -709,6 +923,8 @@ fn record(
             hash,
             origin,
             change.created_ms(),
+            provenance.and_then(|provenance| provenance.model.as_deref()),
+            evidence,
             body
         ],
         |row| row_u64(row, 0, SEQ_FIELD),
@@ -737,6 +953,18 @@ fn entry_meta(row: &Row<'_>) -> Result<EntryMeta, MemoryJournalError> {
         })?,
         created_ms: row.get(6)?,
         forgotten: row.get(7)?,
+        provenance: Provenance {
+            model: row.get(8)?,
+            evidence: match row.get::<_, Option<String>>(9)? {
+                Some(evidence) => {
+                    serde_json::from_str(&evidence).map_err(|_| MemoryJournalError::Invalid {
+                        field: EVIDENCE_FIELD,
+                        value: evidence,
+                    })?
+                }
+                None => Vec::new(),
+            },
+        },
     })
 }
 
@@ -744,7 +972,7 @@ fn entry_meta(row: &Row<'_>) -> Result<EntryMeta, MemoryJournalError> {
 fn entry(row: &Row<'_>) -> Result<Entry, MemoryJournalError> {
     Ok(Entry {
         meta: entry_meta(row)?,
-        body: row.get(8)?,
+        body: row.get(BODY_COLUMN)?,
     })
 }
 
@@ -780,9 +1008,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        APPEND_OPERATION, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
-        MAX_ENTRY_BODY_BYTES, MAX_HEADING_BYTES, MAX_NODE_TEXT_BYTES, MemoryJournal,
-        MemoryJournalError, StoredNode, body_hash, heading,
+        APPEND_OPERATION, Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport,
+        JournalChange, MAX_ENTRY_BODY_BYTES, MAX_HEADING_BYTES, MAX_NODE_TEXT_BYTES, MemoryJournal,
+        MemoryJournalError, Provenance, StoredNode, body_hash, heading,
     };
     use crate::StateDir;
 
@@ -807,6 +1035,11 @@ mod tests {
     const LEASE_MS: i64 = 500;
     const EXPIRY_MS: i64 = NOW_MS + LEASE_MS;
     const MISSING_SEQ: u64 = 99;
+    const AUTHOR_MODEL: &str = "anthropic/claude-test";
+    const EVIDENCE_REF: &str = "session/item";
+    const FORGOTTEN_PROVENANCE: &str = "forget must purge who wrote the note and what it cites";
+    const COUNTED_MISSING: &str = "a name without a live note must get no counts";
+    const CONFIRM_APPENDED: &str = "a confirmation must never append an entry";
     const WRITERS: u64 = 4;
     const NOTES_PER_WRITER: u64 = 8;
     static RELEASE_HOLDER: Mutex<Option<Sender<()>>> = Mutex::new(None);
@@ -827,6 +1060,14 @@ mod tests {
             name: name.to_owned(),
             body: body.to_owned(),
             created_ms: CREATED_MS,
+            provenance: Provenance::default(),
+        }
+    }
+
+    fn provenance() -> Provenance {
+        Provenance {
+            model: Some(AUTHOR_MODEL.to_owned()),
+            evidence: vec![EVIDENCE_REF.to_owned()],
         }
     }
 
@@ -1047,6 +1288,7 @@ mod tests {
                     origin: EntryOrigin::External,
                     created_ms: CREATED_MS,
                     forgotten: false,
+                    provenance: Provenance::default(),
                 },
                 EntryMeta {
                     seq: 2,
@@ -1057,6 +1299,7 @@ mod tests {
                     origin: origin(),
                     created_ms: CREATED_MS,
                     forgotten: false,
+                    provenance: Provenance::default(),
                 },
             ]
         );
@@ -1072,10 +1315,116 @@ mod tests {
         assert_eq!(journal.entry(OTHER_SCOPE, 0).unwrap(), None);
     }
 
+    #[test]
+    fn a_note_keeps_its_model_and_evidence_and_forget_blanks_them() {
+        let (_root, _state, journal) = fixture();
+        let written = JournalChange::Note {
+            name: NAME.to_owned(),
+            body: BODY.to_owned(),
+            created_ms: CREATED_MS,
+            provenance: provenance(),
+        };
+
+        append(&journal, SCOPE, written);
+
+        assert_eq!(
+            journal.entries(SCOPE, 0).unwrap()[0].provenance,
+            provenance()
+        );
+        assert_eq!(
+            journal.live(SCOPE, NAME).unwrap().unwrap().meta.provenance,
+            provenance()
+        );
+        journal.forget(SCOPE, NAME, || Ok(())).unwrap();
+        assert_eq!(
+            journal.entries(SCOPE, 0).unwrap()[0].provenance,
+            Provenance::default(),
+            "{FORGOTTEN_PROVENANCE}"
+        );
+    }
+
+    #[test]
+    fn recalls_and_reads_count_only_live_notes() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        append(&journal, SCOPE, note(OTHER_NAME, OTHER_BODY));
+
+        journal
+            .count_recalls(SCOPE, &[NAME, OTHER_NAME, MISSING_NAME])
+            .unwrap();
+        journal.count_recalls(SCOPE, &[NAME]).unwrap();
+        assert!(journal.count_read(SCOPE, NAME, NOW_MS).unwrap());
+        assert!(!journal.count_read(SCOPE, MISSING_NAME, NOW_MS).unwrap());
+
+        let accesses = journal.accesses(SCOPE).unwrap();
+        assert_eq!(
+            accesses[NAME],
+            Access {
+                recalled: 2,
+                read: 1,
+                last_read_ms: Some(NOW_MS),
+                last_verified_ms: None,
+            }
+        );
+        assert_eq!(accesses[OTHER_NAME].recalled, 1);
+        assert!(!accesses.contains_key(MISSING_NAME), "{COUNTED_MISSING}");
+        assert!(journal.accesses(OTHER_SCOPE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirm_keeps_the_journal_as_it_is() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+
+        assert!(journal.confirm(SCOPE, NAME, NOW_MS).unwrap());
+        assert!(!journal.confirm(SCOPE, MISSING_NAME, NOW_MS).unwrap());
+
+        assert_eq!(journal.len(SCOPE).unwrap(), 1, "{CONFIRM_APPENDED}");
+        assert_eq!(
+            journal.accesses(SCOPE).unwrap()[NAME].last_verified_ms,
+            Some(NOW_MS)
+        );
+    }
+
+    #[test]
+    fn a_transfer_moves_the_access_counts_and_a_delete_drops_them() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        journal.count_recalls(SCOPE, &[NAME]).unwrap();
+
+        journal
+            .transfer(SCOPE, OTHER_SCOPE, note(NAME, BODY), &origin(), || Ok(()))
+            .unwrap();
+
+        assert!(journal.accesses(SCOPE).unwrap().is_empty());
+        assert_eq!(journal.accesses(OTHER_SCOPE).unwrap()[NAME].recalled, 1);
+        append(&journal, OTHER_SCOPE, delete(NAME));
+        assert!(journal.accesses(OTHER_SCOPE).unwrap().is_empty());
+    }
+
+    #[test_case(true ; "forget")]
+    #[test_case(false ; "purge")]
+    fn forget_and_purge_drop_the_access_counts(forget: bool) {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        append(&journal, OTHER_SCOPE, note(NAME, BODY));
+        journal.count_recalls(SCOPE, &[NAME]).unwrap();
+        journal.count_recalls(OTHER_SCOPE, &[NAME]).unwrap();
+
+        match forget {
+            true => drop(journal.forget(SCOPE, NAME, || Ok(())).unwrap()),
+            false => drop(journal.purge(SCOPE).unwrap()),
+        }
+
+        assert!(journal.accesses(SCOPE).unwrap().is_empty());
+        assert_eq!(journal.accesses(OTHER_SCOPE).unwrap()[NAME].recalled, 1);
+    }
+
     #[test_case(EntryOrigin::Session(SESSION.to_owned()); "session")]
     #[test_case(EntryOrigin::External; "external")]
     #[test_case(EntryOrigin::Import; "import")]
     #[test_case(EntryOrigin::Learner(42); "learner")]
+    #[test_case(EntryOrigin::Dream(43); "dream")]
     fn origin_survives_storage(origin: EntryOrigin) {
         let (_root, _state, journal) = fixture();
         journal

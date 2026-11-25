@@ -49,6 +49,7 @@ const ANOTHER_SESSION: &str = "another session";
 const EXTERNAL_EDIT: &str = "an edit made outside Caudra";
 const IMPORT: &str = "the import";
 const LEARNER: &str = "continual learning run";
+const DREAM: &str = "dreaming run";
 
 /// What the pane is drawn against.
 pub(super) struct Scene<'a> {
@@ -319,6 +320,7 @@ pub(super) fn authorship(meta: &EntryMeta, session_id: &str) -> String {
         EntryOrigin::External => EXTERNAL_EDIT.to_owned(),
         EntryOrigin::Import => IMPORT.to_owned(),
         EntryOrigin::Learner(run) => format!("{LEARNER} {run}"),
+        EntryOrigin::Dream(run) => format!("{DREAM} {run}"),
     };
     let when = local_time(meta.created_ms, MINUTE_FORMAT).unwrap_or_default();
     format!("{kind} {}{SEPARATOR}{made} {when} by {author}", meta.name)

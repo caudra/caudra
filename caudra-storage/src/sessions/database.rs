@@ -161,6 +161,22 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 62.
+#[cfg(test)]
+macro_rules! provenance_downgrade {
+    () => {
+        concat!(
+            "DROP TABLE memory_access;\nDROP INDEX memory_entries_name;\n",
+            "ALTER TABLE memory_entries RENAME TO memory_entries_v62;\n",
+            crate::memory_journal::entries_table_v23!(),
+            "INSERT INTO memory_entries \
+             (scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body) \
+             SELECT scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body \
+             FROM memory_entries_v62;\nDROP TABLE memory_entries_v62;\n"
+        )
+    };
+}
+
 /// Undoes schema 61.
 #[cfg(test)]
 macro_rules! learning_outcomes_downgrade {
@@ -189,8 +205,11 @@ macro_rules! workflows_downgrade {
     };
 }
 #[cfg(test)]
-pub(crate) const WORKFLOWS_DOWNGRADE: &str =
-    concat!(learning_outcomes_downgrade!(), workflows_downgrade!());
+pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    provenance_downgrade!(),
+    learning_outcomes_downgrade!(),
+    workflows_downgrade!()
+);
 
 /// Undoes schema 59.
 #[cfg(test)]
@@ -267,12 +286,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 61 to 52, for the tests here and in the modules below that
+/// Undoes schemas 62 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            provenance_downgrade!(),
             learning_outcomes_downgrade!(),
             workflows_downgrade!(),
             worktree_origins_downgrade!(),
@@ -340,7 +360,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 61;
+const SCHEMA_VERSION: i64 = 62;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1056,7 +1076,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 22,
         to: 23,
-        sql: crate::memory_journal::TABLES,
+        sql: crate::memory_journal::TABLES_V23,
     },
     Migration {
         from: 23,
@@ -1247,6 +1267,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 60,
         to: 61,
         sql: crate::learning::RUN_OUTCOME_COLUMNS,
+    },
+    Migration {
+        from: 61,
+        to: 62,
+        sql: crate::memory_journal::PROVENANCE_MIGRATION,
     },
 ];
 
@@ -8761,15 +8786,22 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        provenance_downgrade!(),
         learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const LEARNING_OUTCOMES_DOWNGRADE: &str = learning_outcomes_downgrade!();
+    const LEARNING_OUTCOMES_DOWNGRADE: &str =
+        concat!(provenance_downgrade!(), learning_outcomes_downgrade!());
     const LEARNING_OUTCOMES_PREVIOUS_SCHEMA: i64 = 60;
+    const PROVENANCE_DOWNGRADE: &str = provenance_downgrade!();
+    const PROVENANCE_PREVIOUS_SCHEMA: i64 = 61;
+    const OLD_ENTRY_KEPT: &str =
+        "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 61 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        provenance_downgrade!(),
         learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -8783,6 +8815,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        provenance_downgrade!(),
         learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -8792,6 +8825,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        provenance_downgrade!(),
         learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -8802,6 +8836,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        provenance_downgrade!(),
         learning_outcomes_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -16604,6 +16639,54 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn provenance_migration_keeps_old_entries() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(PROVENANCE_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO memory_entries \
+                 (scope, seq, kind, name, heading, origin, created_ms, body) \
+                 VALUES ('p', 0, 'note', 'a.md', 'A', 'external', 1, 'body')",
+                [],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", PROVENANCE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let row: (String, Option<String>, Option<String>, String) = migrated
+            .connection
+            .query_row(
+                "SELECT name, model, evidence, body FROM memory_entries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("a.md".to_owned(), None, None, "body".to_owned()),
+            "{OLD_ENTRY_KEPT}"
+        );
+    }
+
+    #[test]
     fn learning_outcomes_migration_keeps_old_runs() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -16725,6 +16808,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                provenance_downgrade!(),
                 learning_outcomes_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),

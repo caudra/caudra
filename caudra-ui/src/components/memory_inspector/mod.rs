@@ -1740,7 +1740,7 @@ pub(super) mod tests {
     use caudra_agent::memory::store::{MemoryState, leaf_kind};
     use caudra_agent::memory::tree::{Leaf, Tree};
     use caudra_storage::memory_collections::Collection;
-    use caudra_storage::memory_journal::StoredNode;
+    use caudra_storage::memory_journal::{Provenance, StoredNode};
     use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1804,6 +1804,7 @@ pub(super) mod tests {
                     origin: EntryOrigin::Session(SESSION.to_owned()),
                     created_ms: START_MS + HOUR_MS * i64::try_from(seq).unwrap(),
                     forgotten: false,
+                    provenance: Provenance::default(),
                 })
                 .collect();
             Self {
