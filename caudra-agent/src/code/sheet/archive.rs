@@ -79,8 +79,9 @@ const SET: &[&str] = &["1", "true"];
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
 /// each once, in the order first met. A formula of a worksheet or a defined name past Excel's
-/// limits refuses the workbook.
-pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
+/// limits refuses the workbook. Runs in the engine's process only: another asks
+/// [`Engine::inspect`](super::engine::Engine::inspect).
+pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(SheetError::TooLarge {
             what: "the workbook".into(),

@@ -17,7 +17,7 @@ use super::super::files::{STALE, hash};
 use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
 use crate::test_server::Reply;
-use crate::workbench::sheets::{LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER};
+use crate::workbench::sheets::{LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, TAKEN};
 
 const BOOK: &str = "budget.xlsx";
 const COPY_BOOK: &str = "budget (copy).xlsx";
@@ -255,6 +255,34 @@ fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
     let refusal = SheetError::FormulaTooDeep(TOTAL_IN_ENGINE.to_owned()).to_string();
     assert!(reply.body.contains(&refusal), "{}", reply.body);
     assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+/// A save checks the file before the engine reads the body, so a body it cannot read never hides
+/// a missing file, a stale hash or a file in the way of a copy.
+#[test_case(MISSING_BOOK, Some(STALE_HASH), StatusCode::NOT_FOUND, None ; "a_missing_file")]
+#[test_case(BOOK, Some(STALE_HASH), StatusCode::PRECONDITION_FAILED, Some(STALE) ; "a_stale_hash")]
+#[test_case(BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_file_in_the_way_of_a_copy")]
+fn a_save_checks_the_file_before_the_engine_reads_the_body(
+    path: &str,
+    expected_hash: Option<&str>,
+    status: StatusCode,
+    message: Option<&str>,
+) {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+    fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
+    let unreadable = vec![NOT_ENGINE];
+
+    let reply = match expected_hash {
+        Some(expected_hash) => save(&fixture, path, expected_hash, unreadable),
+        None => copy(&fixture, path, unreadable),
+    };
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    if let Some(message) = message {
+        assert!(reply.body.contains(message), "{}", reply.body);
+    }
+    assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
 }
 
 #[test]

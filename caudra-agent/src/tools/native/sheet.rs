@@ -26,7 +26,7 @@ use crate::code::sheet::edit;
 use crate::code::sheet::engine::{Act, CallJob, Edited, Engine, MAX_NOTED_CELLS, Outcome};
 use crate::code::sheet::{
     MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
-    XLSX_EXTENSION, archive, read_workbook, require_xlsx, within_bound,
+    XLSX_EXTENSION, read_workbook, require_xlsx, within_bound,
 };
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -187,7 +187,7 @@ struct Target {
     source: PathBuf,
     /// The file asked for, when the call writes a copy of it because a save would drop
     /// `dropped` from it.
-    copy_of: Option<(PathBuf, Vec<&'static str>)>,
+    copy_of: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Target {
@@ -376,7 +376,7 @@ fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
         (action, true) if !action.writes() => return Ok(in_place()),
         _ => {}
     }
-    let dropped = archive::inspect(&read_workbook(path)?)?;
+    let dropped = Engine::current().inspect(&read_workbook(path)?)?;
     if dropped.is_empty() {
         return Ok(in_place());
     }

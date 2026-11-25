@@ -9,7 +9,8 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::sheet::engine::Engine;
-use caudra_agent::code::sheet::{SheetError, archive, require_xlsx};
+use caudra_agent::code::sheet::{SheetError, require_xlsx};
+use caudra_files::fs::confined::{Root, Target};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
@@ -30,6 +31,7 @@ const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
     "The save would drop features the viewer cannot keep, so it wrote nothing:";
+pub(super) const TAKEN: &str = "A file is already at this path, so the save wrote nothing";
 
 /// A workbook in the engine's encoding. Never cached: a file changes in place, and the encoding
 /// of a stored version changes with the engine.
@@ -54,7 +56,7 @@ impl IntoResponse for Converted {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct SaveQuery {
     path: String,
     /// The hash of the `.xlsx` file the viewer loaded, which the save replaces. Without one, the
@@ -113,6 +115,8 @@ pub(super) async fn sheet(
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
 /// over the file whose hash is `expected_hash`, unless the file has features the engine drops,
 /// or, without one, as a new file and the folders above it, never replacing an entry there.
+/// It checks the file first, runs the engine's jobs with no claim on the worktree, and writes
+/// only while the file still holds the bytes it read.
 pub(super) async fn save(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -123,27 +127,35 @@ pub(super) async fn save(
         return Err(ApiError::bad(EMPTY_PATH));
     }
     require_xlsx(query.path.as_ref()).map_err(refused)?;
-    let xlsx = spawn_blocking(move || Engine::current().save(&body))
-        .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
-        .map_err(refused)?;
+    let checked = query.clone();
+    let original = run(
+        Arc::clone(&state),
+        id.clone(),
+        Access::Read,
+        move |root, _| replaced(root, &checked),
+    )
+    .await?;
+    let (xlsx, original) = spawn_blocking(move || {
+        let engine = Engine::current();
+        if let Some(original) = &original {
+            let dropped = engine.inspect(original).map_err(refused)?;
+            if !dropped.is_empty() {
+                let features = dropped.join(DROPPED_SEPARATOR);
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("{LOSSY} {features}"),
+                ));
+            }
+        }
+        let xlsx = engine.save(&body).map_err(refused)?;
+        Ok((xlsx, original))
+    })
+    .await
+    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
     run(state, id, Access::Write, move |root, _| {
-        let status = match &query.expected_hash {
-            Some(expected) => {
-                require_file(root, &query.path, query.include_ignored)?;
-                let original = root.read(&query.path)?;
-                if hash(&original) != *expected {
-                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
-                }
-                let dropped = archive::inspect(&original).map_err(refused)?;
-                if !dropped.is_empty() {
-                    let features = dropped.join(DROPPED_SEPARATOR);
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        format!("{LOSSY} {features}"),
-                    ));
-                }
-                root.replace_bytes(&query.path, &xlsx, &original)?;
+        let status = match &original {
+            Some(original) => {
+                root.replace_bytes(&query.path, &xlsx, original)?;
                 StatusCode::OK
             }
             None => {
@@ -159,4 +171,21 @@ pub(super) async fn save(
         ))
     })
     .await
+}
+
+/// The file a save replaces once it holds the version the viewer loaded, or none for a save that
+/// makes a new file where no file is. Blocks.
+fn replaced(root: &Root, query: &SaveQuery) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(expected) = &query.expected_hash else {
+        return match root.upload_target(&query.path) {
+            Target::Exists => Err(ApiError::new(StatusCode::CONFLICT, TAKEN)),
+            Target::Free | Target::Blocked(_) => Ok(None),
+        };
+    };
+    require_file(root, &query.path, query.include_ignored)?;
+    let original = root.read(&query.path)?;
+    if hash(&original) != *expected {
+        return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+    }
+    Ok(Some(original))
 }

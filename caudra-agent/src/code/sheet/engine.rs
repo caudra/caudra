@@ -57,6 +57,8 @@ enum Job {
     /// Converts an `.xlsx` workbook to the engine's encoding for a web viewer. Takes the
     /// workbook.
     Open,
+    /// Names the features of an `.xlsx` workbook a save would drop. Takes the workbook.
+    Inspect,
     /// Saves a web viewer's workbook in the engine's encoding as `.xlsx`. Takes the encoding.
     Save,
     /// Runs an agent's `sheet` call. Takes the workbook, then the version the call started from
@@ -71,6 +73,8 @@ enum Job {
 enum Answer {
     /// The features the encoding leaves out. Gives the encoding.
     Opened(Vec<String>),
+    /// The features a save would drop.
+    Inspected(Vec<String>),
     /// Gives the `.xlsx` file.
     Saved,
     /// Gives the `.xlsx` file the call saved, when it saved one.
@@ -103,6 +107,14 @@ impl Engine {
     pub fn open(&self, xlsx: &[u8]) -> Result<Opened, SheetError> {
         match self.run(Job::Open, &[xlsx])? {
             (Answer::Opened(dropped), Some(encoded)) => Ok(Opened { encoded, dropped }),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The features of `xlsx` a save would drop, once its archive passed the bounds.
+    pub fn inspect(&self, xlsx: &[u8]) -> Result<Vec<String>, SheetError> {
+        match self.run(Job::Inspect, &[xlsx])? {
+            (Answer::Inspected(dropped), None) => Ok(dropped),
             _ => Err(mismatched()),
         }
     }
@@ -181,6 +193,13 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
             }
             let dropped = book.dropped().iter().map(ToString::to_string).collect();
             Ok((Answer::Opened(dropped), Some(encoded)))
+        }
+        (Job::Inspect, [xlsx]) => {
+            let dropped = archive::inspect(xlsx)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            Ok((Answer::Inspected(dropped), None))
         }
         (Job::Save, [encoded]) => {
             let xlsx = reopenable(Book::from_bytes(encoded)?.save()?)?;

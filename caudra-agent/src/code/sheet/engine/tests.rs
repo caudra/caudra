@@ -24,6 +24,8 @@ const CRASH: &str = "crash";
 const CRASHED: i32 = 3;
 const SHEET: &str = "Q1";
 const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
+const CHART_PART: &str = "xl/charts/chart1.xml";
+const CHARTS: &str = "charts";
 const PATH: &str = "budget.xlsx";
 const HEADING: &str = "# Sheet changed";
 const OTHER_BUILD: &str = "caudra/0.0.1 (linux; x86_64; 0000000)";
@@ -174,6 +176,8 @@ fn every_job_runs_in_the_engine_process() {
     assert_eq!(Book::load(&xlsx).unwrap().shown(0, 2, 1), "42");
     let told = engine.changed(&created, &xlsx, HEADING, PATH).unwrap();
     assert!(told.is_some_and(|told| told.contains("A2")));
+    let charted = archive::tests::archive(&[(CHART_PART, b"<x/>")]);
+    assert_eq!(engine.inspect(&charted).unwrap(), [CHARTS]);
 }
 
 #[test_case(&format!("={}1", "-".repeat(MAX_FORMULA_CHARS - 2)) ; "a_chain_of_signs")]
