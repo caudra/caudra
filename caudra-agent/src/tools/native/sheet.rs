@@ -551,8 +551,10 @@ impl Session {
         Ok(media)
     }
 
+    /// The stored version `version` names, read under a workbook file's bound, since a handle can
+    /// name any media the store holds.
     fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
-        fs::read(self.store.path(version))
+        read_workbook(&self.store.path(version))
             .ok()
             .filter(|bytes| MediaHash::of(bytes) == *version)
     }
@@ -1651,6 +1653,16 @@ mod tests {
         assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
         assert_eq!(project.session.store.usage(), stored);
         assert_eq!(project.session.versions.all(), seen);
+    }
+
+    /// A handle may name any version the store holds, a video say: one past a workbook's bound
+    /// reads as none, as a version the store lost does.
+    #[test]
+    fn a_stored_version_past_the_workbook_bound_reads_as_none() {
+        let project = Project::new();
+        let large = vec![0; usize::try_from(MAX_FILE_BYTES).unwrap() + 1];
+        let stored = project.session.put(&large).unwrap();
+        assert_eq!(project.session.stored(&stored.sha256), None);
     }
 
     fn unreadable_change() -> String {
