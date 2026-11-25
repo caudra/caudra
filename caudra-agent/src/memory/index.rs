@@ -11,11 +11,16 @@ use caudra_storage::memory_index::{IndexRow, StoredRow};
 
 use super::search::{name_words, significant_words, stems};
 use super::tree::{Part, Tree};
+use crate::decisions::RERANK_BUDGET_CANDIDATES;
 
-/// Most rows the index holds.
-pub const MAX_ROWS: usize = 40;
+/// Most rows the index holds: what one engine budget judges, so recall can
+/// offer the engine every row without waiting longer.
+pub const MAX_ROWS: usize = RERANK_BUDGET_CANDIDATES;
 /// Most bytes the index takes in the view.
 pub const MAX_BYTES: usize = 4 * 1024;
+/// The index takes at most one part in this many of a view's budget, so a
+/// small view keeps room for its lines.
+const BUDGET_SHARE: usize = 2;
 /// Most notes one row names.
 pub const MAX_ROW_NOTES: usize = 4;
 pub const MAX_TOPIC_BYTES: usize = 60;
@@ -52,9 +57,10 @@ pub fn folds(tree: &Tree, parts: &[Part], budget: usize) -> bool {
     parts.iter().any(|part| part.level > 0) || tree.size(parts) > budget
 }
 
-/// The current rows of an index, as the view shows them, within
-/// [`MAX_ROWS`] and [`MAX_BYTES`].
-pub fn shown(rows: &[StoredRow]) -> Vec<String> {
+/// The current rows of an index, as a view of `budget` bytes shows them,
+/// within [`MAX_ROWS`] and [`MAX_BYTES`] or the index's share of `budget`.
+pub fn shown(rows: &[StoredRow], budget: usize) -> Vec<String> {
+    let cap = MAX_BYTES.min(budget / BUDGET_SHARE);
     let mut used = 0;
     rows.iter()
         .filter(|stored| stored.current)
@@ -62,7 +68,7 @@ pub fn shown(rows: &[StoredRow]) -> Vec<String> {
         .take(MAX_ROWS)
         .take_while(|text| {
             used += row_size(text);
-            used <= MAX_BYTES
+            used <= cap
         })
         .collect()
 }
@@ -111,6 +117,9 @@ pub fn names(rows: &[IndexRow], chosen: &[usize]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
+    use super::super::tree::VIEW;
     use super::*;
 
     const TOPIC: &str = "release";
@@ -165,21 +174,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_current_rows_show_within_the_caps() {
+    #[test_case(VIEW, MAX_BYTES ; "the_full_view")]
+    #[test_case(MAX_BYTES, MAX_BYTES / BUDGET_SHARE ; "a_small_view")]
+    fn only_current_rows_show_within_the_caps(budget: usize, cap: usize) {
         let cue = "x".repeat(MAX_CUE_BYTES);
         let rows: Vec<StoredRow> = (0..MAX_ROWS * 2)
             .map(|index| stored(index % 2 == 0, &cue))
             .collect();
 
-        let shown = shown(&rows);
+        let shown = shown(&rows, budget);
 
-        let size: usize = shown.iter().map(|text| row_size(text)).sum();
-        assert!(size <= MAX_BYTES);
-        assert!(shown.len() < MAX_ROWS);
-        assert_eq!(
-            shown.len(),
-            MAX_BYTES / row_size(&row_text(&stored(true, &cue).row))
-        );
+        let fit = cap / row_size(&row_text(&stored(true, &cue).row));
+        assert_eq!(shown.len(), fit.min(MAX_ROWS));
     }
 }

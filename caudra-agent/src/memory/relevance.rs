@@ -619,7 +619,7 @@ async fn topic_notes(
     rows: &NoteSink,
 ) -> Vec<String> {
     let feature = DecisionFeature::MemoryIndex;
-    let ranked = index::by_words(topics, words, RERANK_BUDGET_CANDIDATES);
+    let ranked = index::by_words(topics, words, index::MAX_ROWS);
     let mut chosen = index::lexical(&ranked);
     if judge.enabled(&feature) {
         let pending = rows.begin(&judge.decisions, feature.clone());

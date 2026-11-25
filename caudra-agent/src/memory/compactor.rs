@@ -790,13 +790,13 @@ impl Shared {
             .await
     }
 
-    async fn store_line(
-        &self,
-        job: &Job,
-        line: String,
-    ) -> Result<bool, MemoryError> {
+    async fn store_line(&self, job: &Job, line: String) -> Result<bool, MemoryError> {
         let (level, index, owner) = (job.part.level, job.part.index, self.owner.clone());
-        let (model, now_ms, through) = (job.summarizer.model.spec(), self.timer.now_ms(), job.through);
+        let (model, now_ms, through) = (
+            job.summarizer.model.spec(),
+            self.timer.now_ms(),
+            job.through,
+        );
         self.journal(move |journal, scope| {
             journal.store_node(scope, level, index, &owner, &line, &model, now_ms, through)
         })
@@ -895,7 +895,12 @@ fn through_of(nodes: &[StoredNode], part: &Part) -> Option<u64> {
 /// first `known` entries: each replaced, deleted or retired by an entry at
 /// or past `known`, once, at most [`MAX_LATER`]. `None` when the material
 /// already knew of every change, as a line built from fresh material does.
-fn later(part: &Part, entries: &[EntryMeta], statuses: &[EntryStatus], known: u64) -> Option<String> {
+fn later(
+    part: &Part,
+    entries: &[EntryMeta],
+    statuses: &[EntryStatus],
+    known: u64,
+) -> Option<String> {
     let start = usize::try_from(part.start()).ok()?;
     let end = usize::try_from(part.end()).ok()?.min(entries.len());
     let mut named: Vec<&str> = Vec::new();

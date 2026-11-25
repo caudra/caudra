@@ -47,7 +47,7 @@ use crate::types::AgentEvent;
 
 /// Dreams one project may run a day, however far behind its worklist is.
 pub const MAX_DREAMS_PER_DAY: usize = 24;
-/// How far back a project that never dreamed looks for contradicted notes.
+/// How far back a dream looks for the learner runs that contradicted notes.
 const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Notes read since the last dream that the still-true check asks about.
 const MAX_STILL_TRUE: usize = 6;
@@ -641,7 +641,8 @@ fn catches_up(outcome: &str, reread: usize, left: bool) -> bool {
 /// dream started within a day of `now`, so an index a dream leaves as it was
 /// waits a day rather than starting one dream after another.
 fn index_alone_due(index: Option<&IndexGround>, last_dream_ms: Option<i64>, now: i64) -> bool {
-    index.is_some_and(IndexGround::due) && last_dream_ms.is_none_or(|since| now - since >= millis(DAY))
+    index.is_some_and(IndexGround::due)
+        && last_dream_ms.is_none_or(|since| now - since >= millis(DAY))
 }
 
 /// The live notes learner runs found contradicted, by address, with why,
@@ -652,7 +653,10 @@ fn contradicted_notes(runs: &[(i64, String)], notes: &[Note]) -> HashMap<String,
     let notes: HashMap<String, &Note> = notes.iter().map(|note| (note.address(), note)).collect();
     runs.iter()
         .filter_map(|(started_ms, run)| {
-            Some((*started_ms, serde_json::from_str::<Vec<Contradiction>>(run).ok()?))
+            Some((
+                *started_ms,
+                serde_json::from_str::<Vec<Contradiction>>(run).ok()?,
+            ))
         })
         .flat_map(|(started_ms, found)| found.into_iter().map(move |found| (started_ms, found)))
         .filter(|(started_ms, found)| {
@@ -667,7 +671,11 @@ fn contradicted_notes(runs: &[(i64, String)], notes: &[Note]) -> HashMap<String,
 
 /// The index a dream may rewrite, from the project among `places`, `None`
 /// when it is unreadable or the view at `room` does not fold.
-fn index_ground(places: &[(Place, Arc<MemoryStore>)], notes: &[Note], room: usize) -> Option<IndexGround> {
+fn index_ground(
+    places: &[(Place, Arc<MemoryStore>)],
+    notes: &[Note],
+    room: usize,
+) -> Option<IndexGround> {
     let (_, store) = places.iter().find(|(place, _)| *place == Place::Project)?;
     IndexGround::new(store, notes, room)
         .inspect_err(|error| warn!(scope = store.scope(), %error, "memory index unreadable"))
@@ -690,7 +698,9 @@ async fn enter(ground: &Ground, picked: &[Candidate], run_id: i64) -> Result<(),
         .iter()
         .filter(|(place, _)| {
             (*place == Place::Project && ground.index.is_some())
-                || addresses.iter().any(|address| place.name_in(address).is_some())
+                || addresses
+                    .iter()
+                    .any(|address| place.name_in(address).is_some())
         })
         .map(|(_, store)| Arc::clone(store))
         .collect();

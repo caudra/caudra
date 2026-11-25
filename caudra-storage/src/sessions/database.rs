@@ -236,7 +236,7 @@ macro_rules! workflows_downgrade {
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
     watermarks_downgrade!(),
-        index_downgrade!(),
+    index_downgrade!(),
     dream_downgrade!(),
     provenance_downgrade!(),
     learning_outcomes_downgrade!(),
@@ -16752,7 +16752,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 )
                 .unwrap();
         }
-        assert!(journal.claim(SCOPE, 0, 0, OWNER, BUILT_MS, BUILT_MS).unwrap());
+        assert!(
+            journal
+                .claim(SCOPE, 0, 0, OWNER, BUILT_MS, BUILT_MS)
+                .unwrap()
+        );
         assert!(
             journal
                 .store_node(SCOPE, 0, 0, OWNER, OWNER, OWNER, BUILT_MS, 0)
@@ -16760,7 +16764,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
         drop(journal);
         let database = SessionDatabase::open_state(&state).unwrap();
-        database.connection.execute_batch(WATERMARKS_DOWNGRADE).unwrap();
+        database
+            .connection
+            .execute_batch(WATERMARKS_DOWNGRADE)
+            .unwrap();
         database
             .connection
             .pragma_update(None, "user_version", WATERMARKS_PREVIOUS_SCHEMA)
@@ -16776,10 +16783,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let nodes = MemoryJournal::open(&state)
-            .unwrap()
-            .nodes(SCOPE)
-            .unwrap();
+        let nodes = MemoryJournal::open(&state).unwrap().nodes(SCOPE).unwrap();
         assert_eq!(nodes[0].through, Some(2), "{BACKFILLED_THROUGH}");
     }
 

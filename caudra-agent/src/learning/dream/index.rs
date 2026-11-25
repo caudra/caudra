@@ -86,7 +86,11 @@ struct RawRow {
 impl IndexGround {
     /// `None` when the project's view, at `room` bytes, still keeps a line
     /// per entry. `notes` may hold other places' notes, which never enter.
-    pub fn new(store: &MemoryStore, notes: &[Note], room: usize) -> Result<Option<Self>, MemoryError> {
+    pub fn new(
+        store: &MemoryStore,
+        notes: &[Note],
+        room: usize,
+    ) -> Result<Option<Self>, MemoryError> {
         let tree = store.load()?.tree;
         if !folds(&tree, &tree.fold(room), room) {
             return Ok(None);
@@ -157,9 +161,8 @@ impl IndexGround {
         }
         section.push_str("\n### Notes a row may name\n\n");
         let mut ready: Vec<_> = self.ready().collect();
-        ready.sort_by(|(a, a_note), (b, b_note)| {
-            b_note.readers.cmp(&a_note.readers).then(a.cmp(b))
-        });
+        ready
+            .sort_by(|(a, a_note), (b, b_note)| b_note.readers.cmp(&a_note.readers).then(a.cmp(b)));
         for (name, note) in ready.into_iter().take(MAX_LISTED) {
             let _ = writeln!(
                 section,
@@ -388,17 +391,14 @@ mod tests {
     #[test]
     fn the_section_fences_what_notes_and_rows_say() {
         let mut ground = ground(Vec::new());
-        ground.notes.insert(
-            INJECTED.to_owned(),
-            note(INJECTED_HEADING, MIN_READERS),
-        );
+        ground
+            .notes
+            .insert(INJECTED.to_owned(), note(INJECTED_HEADING, MIN_READERS));
 
         let section = ground.section(NONCE);
 
         let close = format!("</{FENCE}-{NONCE}>");
-        let open = section
-            .find(&format!("<{FENCE}-{NONCE}>\n"))
-            .unwrap();
+        let open = section.find(&format!("<{FENCE}-{NONCE}>\n")).unwrap();
         let injected = section.find(INJECTED_HEADING).unwrap();
         assert!(open < injected);
         assert!(!section[open..injected].contains(&close));

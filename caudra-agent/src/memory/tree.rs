@@ -23,6 +23,8 @@ pub const NODE: usize = 512;
 /// Most bytes the view's lines hold.
 pub const VIEW: usize = 32 * 1024;
 pub const VIEW_DOC: &str = include_str!("../prompts/memory_view.md");
+/// What follows [`VIEW_DOC`] when the view opens with index rows.
+pub const INDEX_DOC: &str = include_str!("../prompts/memory_index_view.md");
 /// What an empty view explains instead, so a project's first sessions learn
 /// what a note is for before any note shows them.
 pub const EMPTY_DOC: &str = include_str!("../prompts/memory_empty.md");
@@ -523,8 +525,12 @@ impl Block {
 
     pub fn render(&self) -> String {
         let doc = self.doc();
-        let mut out = String::with_capacity(doc.len() + OPEN.len() + self.size() + CLOSE.len());
+        let index_doc = if self.index.is_empty() { "" } else { INDEX_DOC };
+        let mut out = String::with_capacity(
+            doc.len() + index_doc.len() + OPEN.len() + self.size() + CLOSE.len(),
+        );
         out.push_str(doc);
+        out.push_str(index_doc);
         out.push_str(OPEN);
         self.write_rows(&mut out);
         out.push_str(CLOSE);
@@ -548,9 +554,12 @@ impl Block {
     /// Reads a rendered block back out of a system prompt.
     pub fn parse(system: &str) -> Option<Self> {
         let rendered = &system[Self::range(system)?];
-        let rows = DOCS
+        let after_doc = DOCS
             .into_iter()
-            .find_map(|doc| rendered.strip_prefix(doc))?
+            .find_map(|doc| rendered.strip_prefix(doc))?;
+        let rows = after_doc
+            .strip_prefix(INDEX_DOC)
+            .unwrap_or(after_doc)
             .strip_prefix(OPEN)?
             .strip_suffix(CLOSE)?;
         let mut block = Self::default();
@@ -957,11 +966,13 @@ mod tests {
     #[test_case(Block::default(), EMPTY_DOC ; "empty_view_explains_notes")]
     #[test_case(Block { lines: vec![Line::new(Part::leaf(0), NAME)], ..Block::default() }, VIEW_DOC ; "view_with_lines_explains_the_tree")]
     #[test_case(Block { hidden: 3, ..Block::default() }, VIEW_DOC ; "view_hiding_entries_explains_the_tree")]
+    #[test_case(Block { index: vec![INDEX_ROW.to_owned()], hidden: 3, ..Block::default() }, VIEW_DOC ; "view_with_an_index_explains_its_rows")]
     fn block_opens_with_the_doc_for_its_lines(block: Block, doc: &str) {
         let rendered = block.render();
         let system = format!("instructions\n\n{rendered}\nreminders");
 
         assert!(rendered.starts_with(doc));
+        assert_eq!(rendered.contains(INDEX_DOC), !block.index.is_empty());
         assert_eq!(Block::parse(&system), Some(block));
         assert_eq!(
             Block::range(&system).map(|range| &system[range]),

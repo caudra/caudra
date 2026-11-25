@@ -1710,7 +1710,16 @@ mod tests {
         );
         assert!(
             journal
-                .store_node(SCOPE, 0, 0, OTHER_OWNER, SUMMARY, MODEL, renewed_expiry, THROUGH)
+                .store_node(
+                    SCOPE,
+                    0,
+                    0,
+                    OTHER_OWNER,
+                    SUMMARY,
+                    MODEL,
+                    renewed_expiry,
+                    THROUGH
+                )
                 .unwrap()
         );
         assert!(

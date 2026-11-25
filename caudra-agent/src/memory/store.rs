@@ -746,7 +746,7 @@ impl MemoryStore {
         if !index::folds(&tree, &parts, budget) {
             return Ok(tree.block(&parts, budget));
         }
-        let rows = index::shown(&self.journal().index(&self.scope)?);
+        let rows = index::shown(&self.journal().index(&self.scope)?, budget);
         if rows.is_empty() {
             return Ok(tree.block(&parts, budget));
         }
