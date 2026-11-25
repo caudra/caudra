@@ -8,6 +8,7 @@ pub mod args;
 pub mod board;
 pub mod decide;
 pub mod declarations;
+pub mod drawing;
 pub mod gateway;
 pub mod history;
 pub mod hosted;

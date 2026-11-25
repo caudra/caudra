@@ -1168,6 +1168,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-bash",
+ "unicode-normalization",
  "url",
  "workcell-js-runtime",
  "workcell-tool-contract",

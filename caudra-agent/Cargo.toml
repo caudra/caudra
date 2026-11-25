@@ -35,7 +35,7 @@ caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
 grep-regex = { workspace = true }
-regex = { workspace = true, features = ["unicode-gencat", "unicode-bool"] }
+regex = { workspace = true, features = ["unicode-gencat", "unicode-bool", "unicode-script"] }
 globset = { workspace = true }
 grep-searcher = { workspace = true }
 similar = { workspace = true }
@@ -68,6 +68,7 @@ image = { workspace = true, features = ["jpeg", "gif", "webp"] }
 url = { workspace = true }
 getrandom = { workspace = true }
 fastrand = { workspace = true }
+unicode-normalization = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 tree-sitter = { workspace = true }
