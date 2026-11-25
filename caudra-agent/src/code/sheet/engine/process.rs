@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{self, Command, ExitCode, ExitStatus};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_terminal_host::bounded_process::{self, Fed, ProcessError};
 #[cfg(unix)]
@@ -42,7 +42,8 @@ const MAX_ENGINES: usize = 2;
 const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// How long past its time limit an engine whose asking process is gone ends itself.
 const ORPHAN_GRACE: Duration = Duration::from_secs(5);
-/// The CPU seconds past the time limit after which the kernel ends an engine.
+/// The CPU seconds past the time limit after which the kernel kills an engine: a backstop for an
+/// engine whose asking process is gone, since that process kills it at the time limit first.
 #[cfg(unix)]
 const CPU_GRACE_SECONDS: u64 = 2;
 const ORPHANED_EXIT: i32 = 124;
@@ -57,6 +58,7 @@ const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0
 const KEPT_VARIABLES: &[&str] = &["SystemRoot"];
 /// What Rust's allocator writes to standard error before it aborts on a failed allocation, as
 /// one past the memory cap fails.
+#[cfg(unix)]
 const ALLOCATION_FAILED: &[u8] = b"memory allocation of ";
 const JOB_THREAD: &str = "sheet-engine";
 const CALL_INPUT: &str = "the call's input";
@@ -81,27 +83,48 @@ struct RequestHead {
 
 type Response = Result<(Answer, Option<Vec<u8>>), SheetError>;
 
-static RUNNING: Mutex<usize> = Mutex::new(0);
-static ENDED: Condvar = Condvar::new();
+static SLOTS: Slots = Slots::new();
 
-/// A place among the [`MAX_ENGINES`] that run at once, given back when dropped.
-struct Slot;
+/// The [`MAX_ENGINES`] places for engines that run at once.
+struct Slots {
+    running: Mutex<usize>,
+    ended: Condvar,
+}
 
-impl Slot {
-    fn take() -> Self {
-        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= MAX_ENGINES {
-            running = ENDED.wait(running).unwrap_or_else(PoisonError::into_inner);
+/// A place among [`Slots`], given back when dropped.
+struct Slot<'a>(&'a Slots);
+
+impl Slots {
+    const fn new() -> Self {
+        Self {
+            running: Mutex::new(0),
+            ended: Condvar::new(),
+        }
+    }
+
+    /// A place once one is free, refused as [`SheetError::Busy`] when none is within `wait`.
+    fn take(&self, wait: Duration) -> Result<Slot<'_>, SheetError> {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut running, _) = self
+            .ended
+            .wait_timeout_while(running, wait, |running| *running >= MAX_ENGINES)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *running >= MAX_ENGINES {
+            return Err(SheetError::Busy);
         }
         *running += 1;
-        Self
+        Ok(Slot(self))
     }
 }
 
-impl Drop for Slot {
+impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        ENDED.notify_one();
+        *self
+            .0
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.ended.notify_one();
     }
 }
 
@@ -138,9 +161,10 @@ pub(super) fn main() -> ExitCode {
 }
 
 fn respond() -> Response {
+    let watched = confine(&LIMITS, None)?;
     let request = frame::read(&mut io::stdin().lock()).map_err(refusal)?;
     let RequestHead { limits, job } = serde_json::from_slice(&request.head).map_err(failed)?;
-    confine(&limits)?;
+    confine(&limits, Some(watched))?;
     let workbooks = request.workbooks;
     thread::Builder::new()
         .name(JOB_THREAD.to_owned())
@@ -154,10 +178,12 @@ fn respond() -> Response {
         .map_err(|_| SheetError::EngineFailed(PANICKED.to_owned()))?
 }
 
-/// Holds this process to `limits`: its memory on Linux, its CPU time on Unix, and its time
-/// everywhere, so an engine whose asking process is gone never outlives its deadline by much.
-/// An engine stopped at its memory cap aborts, and writes no core file where it ran.
-fn confine(limits: &Limits) -> Result<(), SheetError> {
+/// Holds this process to `limits` from now on: its memory on Linux, its CPU time on Unix, and
+/// its time everywhere, so an engine whose asking process is gone never outlives its deadline by
+/// much. Never raises a limit, and ends the process at its deadline unless `watched`, the
+/// deadline already set, comes first. Gives the deadline that holds. An engine stopped at its
+/// memory cap aborts, and writes no core file where it ran.
+fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, SheetError> {
     #[cfg(target_os = "linux")]
     cap(Resource::Data, limits.memory)?;
     #[cfg(unix)]
@@ -168,30 +194,34 @@ fn confine(limits: &Limits) -> Result<(), SheetError> {
         )?;
         cap(Resource::Core, 0)?;
     }
-    let deadline = limits.time.saturating_add(ORPHAN_GRACE);
+    let deadline = Instant::now() + limits.time.saturating_add(ORPHAN_GRACE);
+    if let Some(watched) = watched.filter(|watched| *watched <= deadline) {
+        return Ok(watched);
+    }
     thread::Builder::new()
         .spawn(move || {
-            thread::sleep(deadline);
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
             process::exit(ORPHANED_EXIT);
         })
-        .map(drop)
-        .map_err(failed)
+        .map_err(failed)?;
+    Ok(deadline)
 }
 
 /// Lowers the limit on `resource` to `limit`, or keeps a lower one already set.
 #[cfg(unix)]
 fn cap(resource: Resource, limit: u64) -> Result<(), SheetError> {
-    let held = getrlimit(resource)
-        .maximum
-        .map_or(limit, |maximum| maximum.min(limit));
-    setrlimit(
-        resource,
-        Rlimit {
-            current: Some(held),
-            maximum: Some(held),
-        },
-    )
-    .map_err(|error| failed(io::Error::from(error)))
+    setrlimit(resource, lowered(getrlimit(resource), limit))
+        .map_err(|error| failed(io::Error::from(error)))
+}
+
+/// `held` with its soft and its hard limit each lowered to `limit`, and neither raised.
+#[cfg(unix)]
+fn lowered(held: Rlimit, limit: u64) -> Rlimit {
+    let lower = |value: Option<u64>| Some(value.map_or(limit, |value| value.min(limit)));
+    Rlimit {
+        current: lower(held.current),
+        maximum: lower(held.maximum),
+    }
 }
 
 /// The head of a request to run `job` held to `limits`, refused past [`MAX_HEAD_BYTES`].
@@ -219,7 +249,7 @@ pub(super) fn run(
     workbooks: &[&[u8]],
 ) -> Response {
     let head = request(limits, job)?;
-    let _slot = Slot::take();
+    let _slot = SLOTS.take(limits.time)?;
     let fed = bounded_process::run_fed(
         &mut command,
         limits.time,
@@ -259,20 +289,27 @@ pub(super) fn run(
 
 /// Why an engine stopped without a readable answer.
 fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits) -> SheetError {
-    if stderr
-        .windows(ALLOCATION_FAILED.len())
-        .any(|window| window == ALLOCATION_FAILED)
-    {
+    if out_of_memory(status, stderr) {
         return SheetError::MemoryLimit(limits.memory / MEBIBYTE);
-    }
-    #[cfg(unix)]
-    if status.signal() == Some(Signal::XCPU.as_raw()) {
-        return SheetError::TimeLimit(limits.time.as_secs());
     }
     match error {
         FrameError::Stamp(_) => SheetError::Restart,
         error => SheetError::EngineFailed(format!("{error}, and it exited with {status}")),
     }
+}
+
+/// Whether an engine aborted on an allocation that failed, as one past the memory cap does.
+#[cfg(unix)]
+fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
+    status.signal() == Some(Signal::ABORT.as_raw())
+        && stderr
+            .windows(ALLOCATION_FAILED.len())
+            .any(|window| window == ALLOCATION_FAILED)
+}
+
+#[cfg(not(unix))]
+fn out_of_memory(_: ExitStatus, _: &[u8]) -> bool {
+    false
 }
 
 fn refusal(error: FrameError) -> SheetError {
@@ -318,5 +355,69 @@ fn executable() -> Result<PathBuf, SheetError> {
     match path.is_absolute() {
         true => Ok(path),
         false => Err(SheetError::EngineFailed(NOT_ABSOLUTE.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_waits_for_a_free_engine_no_longer_than_it_may() {
+        let slots = Slots::new();
+        let taken: Vec<Slot> = (0..MAX_ENGINES)
+            .map(|_| slots.take(Duration::ZERO).unwrap())
+            .collect();
+        assert_eq!(slots.take(Duration::ZERO).err(), Some(SheetError::Busy));
+        drop(taken);
+        slots.take(Duration::ZERO).unwrap();
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use test_case::test_case;
+
+        use super::*;
+
+        const LIMIT: u64 = 30;
+        const LOWER: u64 = 10;
+        const HIGHER: u64 = 60;
+        /// Where a wait status holds an exit code.
+        const EXIT_CODE_SHIFT: i32 = 8;
+
+        #[test_case(None, None, Some(LIMIT), Some(LIMIT) ; "unlimited")]
+        #[test_case(Some(LOWER), None, Some(LOWER), Some(LIMIT) ; "a_lower_soft_limit")]
+        #[test_case(Some(LOWER), Some(LOWER), Some(LOWER), Some(LOWER) ; "lower_limits")]
+        #[test_case(Some(LIMIT), Some(HIGHER), Some(LIMIT), Some(LIMIT) ; "a_higher_hard_limit")]
+        #[test_case(Some(HIGHER), Some(HIGHER), Some(LIMIT), Some(LIMIT) ; "higher_limits")]
+        fn a_limit_only_ever_comes_down(
+            current: Option<u64>,
+            maximum: Option<u64>,
+            lowered_current: Option<u64>,
+            lowered_maximum: Option<u64>,
+        ) {
+            assert_eq!(
+                lowered(Rlimit { current, maximum }, LIMIT),
+                Rlimit {
+                    current: lowered_current,
+                    maximum: lowered_maximum,
+                }
+            );
+        }
+
+        #[test_case(Signal::ABORT.as_raw(), ALLOCATION_FAILED, true ; "an_abort_on_a_failed_allocation")]
+        #[test_case(Signal::ABORT.as_raw(), b"thread panicked", false ; "another_abort")]
+        #[test_case(Signal::KILL.as_raw(), ALLOCATION_FAILED, false ; "killed")]
+        #[test_case(1 << EXIT_CODE_SHIFT, ALLOCATION_FAILED, false ; "an_exit")]
+        fn only_an_abort_on_a_failed_allocation_is_past_the_memory_cap(
+            status: i32,
+            stderr: &[u8],
+            expected: bool,
+        ) {
+            assert_eq!(
+                out_of_memory(ExitStatus::from_raw(status), stderr),
+                expected
+            );
+        }
     }
 }

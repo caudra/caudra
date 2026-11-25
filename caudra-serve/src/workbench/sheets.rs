@@ -75,7 +75,8 @@ pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
 }
 
 /// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
-/// or an engine that failed or belongs to another build.
+/// an engine that failed, or engines a later try may find: free ones, or ones of this build
+/// after a restart.
 pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
     match error {
         SheetError::TooLarge { .. }
@@ -87,7 +88,7 @@ pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
         | SheetError::TimeLimit(_)
         | SheetError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
         SheetError::Io(_) | SheetError::EngineFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        SheetError::Restart => StatusCode::SERVICE_UNAVAILABLE,
+        SheetError::Busy | SheetError::Restart => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }

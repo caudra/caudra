@@ -113,6 +113,10 @@ pub enum SheetError {
     #[error("the spreadsheet engine stopped without an answer: {0}")]
     EngineFailed(String),
     #[error(
+        "the spreadsheet engine stayed busy with other workbooks. Nothing was changed; try again shortly"
+    )]
+    Busy,
+    #[error(
         "the Caudra binary on disk is a different version from the one running. Restart Caudra to compute workbooks"
     )]
     Restart,

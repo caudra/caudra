@@ -1,4 +1,6 @@
 use std::env;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::process::{Command, ExitCode, Stdio, exit};
 use std::time::Duration;
@@ -44,6 +46,12 @@ pub(crate) const SMALL: Limits = Limits {
 const REPEATED: usize = 30_000;
 /// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
 const DOUBLINGS: usize = 15;
+/// More than a pipe holds unless its reader enlarged it.
+#[cfg(target_os = "linux")]
+const PAST_A_PIPE: usize = 4 * 1024 * 1024;
+/// The line of `/proc/<pid>/limits` that names a process's memory cap.
+#[cfg(target_os = "linux")]
+const DATA_LIMIT: &str = "Max data size";
 
 /// The command that runs [`the_engine_process`] in this test binary as the engine.
 pub(super) fn entry_command() -> Command {
@@ -231,6 +239,39 @@ fn what_the_engine_prints_stays_before_its_answer() {
     );
     assert!(matches!(answer_of(&output), Ok(Answer::Opened(_))));
     Engine::Entry(LIMITS).open(&dated).unwrap();
+}
+
+/// The engine sits in the middle of reading a request larger than a pipe holds once the write of
+/// its first part returns.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request() {
+    let mut framed = Vec::new();
+    frame::write(&mut framed, &vec![b' '; 2 * PAST_A_PIPE], &[]).unwrap();
+    let mut child = entry_command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&framed[..PAST_A_PIPE])
+        .unwrap();
+    let limits = fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let data = limits
+        .lines()
+        .find(|line| line.starts_with(DATA_LIMIT))
+        .unwrap();
+    let memory = LIMITS.memory.to_string();
+    assert!(
+        data.split_whitespace().any(|value| value == memory),
+        "{data}"
+    );
 }
 
 #[test]
