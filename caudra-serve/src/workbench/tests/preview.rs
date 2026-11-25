@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
@@ -34,6 +35,7 @@ const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
 const INCLUDED: &str = "true";
 const PDF: &str = "manual.pdf";
 const NEXT_PDF: &str = "manual.next";
+#[cfg(unix)]
 const LINKED_PDF: &str = "linked.pdf";
 const OUTSIDE_PDF: &str = "../outside.pdf";
 const PDF_HEADER: &[u8] = b"%PDF-1.7\n";
@@ -219,11 +221,12 @@ fn an_ignored_file_streams_only_while_ignored_files_show() {
 }
 
 #[test_case(OUTSIDE_PDF ; "a_parent_path")]
-#[test_case(LINKED_PDF ; "a_link_out_of_the_worktree")]
+#[cfg_attr(unix, test_case(LINKED_PDF ; "a_link_out_of_the_worktree"))]
 fn a_file_out_of_the_worktree_is_forbidden(path: &str) {
     let fixture = Fixture::new();
     let outside = TempDir::new().unwrap();
     write_pdf(&outside.path().join(PDF), SMALL_BYTES);
+    #[cfg(unix)]
     symlink(
         outside.path().join(PDF),
         fixture.root.path().join(LINKED_PDF),
