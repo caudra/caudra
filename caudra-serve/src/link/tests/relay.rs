@@ -75,6 +75,15 @@ impl Process {
 
     /// [`Self::link`] for a process whose hello tells `policy`.
     pub(super) async fn link_under(hub: &Arc<LinkHub>, policy: Policy) -> Self {
+        Self::paired(hub, policy, None).await
+    }
+
+    /// [`Self::link`] for a process too old to offer `feature`.
+    pub(super) async fn link_older(hub: &Arc<LinkHub>, feature: &str) -> Self {
+        Self::paired(hub, Policy::default(), Some(feature)).await
+    }
+
+    async fn paired(hub: &Arc<LinkHub>, policy: Policy, lacking: Option<&str>) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = NodeIdentity::load_or_create(&root).unwrap();
@@ -95,6 +104,7 @@ impl Process {
             hub_session,
             Some(state),
             policy,
+            lacking,
         )
         .await
     }
@@ -113,7 +123,7 @@ impl Process {
             hub.accept(hub_frames),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, None, policy).await
+        Self::started(hub, &identity, node_session, hub_session, None, policy, None).await
     }
 
     /// Links a process that shares the hub's state `state`, and so its key, as a TUI on
@@ -131,7 +141,7 @@ impl Process {
             hub.accept_local(verified_local(hub_frames)),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, None, policy).await
+        Self::started(hub, &identity, node_session, hub_session, None, policy, None).await
     }
 
     async fn started(
@@ -141,15 +151,20 @@ impl Process {
         hub_session: Session,
         state: Option<TempDir>,
         policy: Policy,
+        lacking: Option<&str>,
     ) -> Self {
         tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
+        let mut hello = Hello {
+            policy,
+            ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
+        };
+        if let Some(feature) = lacking {
+            hello.features.remove(feature);
+        }
         let options = LinkOptions {
             addresses: Vec::new(),
-            hello: Hello {
-                policy,
-                ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
-            },
+            hello,
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };

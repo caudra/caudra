@@ -2300,6 +2300,8 @@ mod mail;
 #[cfg(unix)]
 mod mail_link;
 #[cfg(unix)]
+mod memory;
+#[cfg(unix)]
 mod moves;
 mod native;
 mod quic;
