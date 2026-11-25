@@ -6,7 +6,6 @@ import { useStore } from "zustand"
 import { useLastScreen } from "~/navigation/remember-screen"
 import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { ConnectionNote } from "~/servers/connection-note"
-import { RouteLabel } from "~/servers/route-label"
 import { ServerSwitcher } from "~/servers/server-switcher"
 import { useServers } from "~/servers/provider"
 import { serverName } from "~/servers/server-name"
@@ -40,9 +39,6 @@ export default function Home() {
           </View>,
         }}
       />
-      <View className="flex-row justify-end px-4 pt-2">
-        <RouteLabel connection={active} />
-      </View>
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
       <SessionList connection={active} />
       {choosingTerminal && <NewTerminalSheet onClose={() => setChoosingTerminal(false)} />}

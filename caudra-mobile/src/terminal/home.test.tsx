@@ -43,9 +43,8 @@ jest.mock("expo-router", () => ({
   useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
 }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID } }) }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID, reconnect: async () => undefined } }) }))
 jest.mock("~/navigation/remember-screen", () => ({ useLastScreen: () => undefined }))
-jest.mock("~/servers/route-label", () => ({ RouteLabel: () => null }))
 jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
 afterEach(() => { jest.clearAllMocks() })
 

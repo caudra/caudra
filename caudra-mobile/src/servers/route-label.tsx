@@ -1,21 +1,27 @@
-import { useState } from "react"
+import { useState, type ReactElement } from "react"
 import { Pressable, Text, View } from "react-native"
 import { useStore } from "zustand"
+import { createStore } from "zustand/vanilla"
 
 import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { Button } from "~/ui/button"
+import type { HeaderSubtitle } from "~/ui/header-title-button"
 import { icons } from "~/ui/icons"
 import type { ServerConnection } from "~/servers/connection"
 import { socketTransports } from "~/servers/quic"
 import type { SocketTransport } from "~/servers/quic-sockets"
 import { directVia, PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketHost, socketTransport, type Route } from "~/servers/route"
 
-const TITLE = "Connection"
+export const CONNECTION = "Connection"
 const ROUTE = "Route"
 const VIA = "Via"
 const ADDRESS = "Address"
 const PROTOCOL = "Protocol"
 export const RECONNECT = "Reconnect"
+const NO_ROUTE = createStore<Route | null>(() => null)
+const NO_HOST = createStore<string | null>(() => null)
+
+export type RoutedConnection = Pick<ServerConnection, "route" | "nearbyHost" | "reconnect">
 
 function Detail({ name, value }: { name: string; value: string }) {
   return (
@@ -32,7 +38,7 @@ function RouteSheet({ route, transport, reconnect, onClose }: { route: Route; tr
   const via = directVia(transport)
   const reach = via !== null && route.reach === "relay-only" ? "closest" : route.reach
   return (
-    <BottomSheet testID="route-sheet" visible onClose={onClose} header={<SheetTitle>{TITLE}</SheetTitle>}>
+    <BottomSheet testID="route-sheet" visible onClose={onClose} header={<SheetTitle>{CONNECTION}</SheetTitle>}>
       <Detail name={ROUTE} value={routeLabel(route, transport)} />
       {via && <Detail name={VIA} value={via} />}
       <Detail name={ADDRESS} value={route.url} />
@@ -46,21 +52,44 @@ function RouteSheet({ route, transport, reconnect, onClose }: { route: Route; tr
   )
 }
 
-/** How the phone reaches `connection`'s server, such as LAN, Tailscale · QUIC, Relay · QUIC or Direct · QUIC, which opens the details when tapped. */
-export function RouteLabel({ connection }: { connection: Pick<ServerConnection, "route" | "nearbyHost" | "reconnect"> }) {
-  const route = useStore(connection.route)
-  const nearbyHost = useStore(connection.nearbyHost)
+export interface RouteSheetHandle {
+  /** How the phone reaches the server, such as LAN, Tailscale · QUIC, Relay · QUIC or Direct · QUIC, null before it picked an address. */
+  title: string | null
+  open: () => void
+  /** The details sheet while open, for the caller to render. */
+  sheet: ReactElement | null
+}
+
+/** The route to `connection`'s server and its details sheet. */
+export function useRouteSheet(connection: RoutedConnection | null): RouteSheetHandle {
+  const route = useStore(connection?.route ?? NO_ROUTE)
+  const nearbyHost = useStore(connection?.nearbyHost ?? NO_HOST)
   const heard = useStore(socketTransports, (transports) => (route === null ? undefined : transports[socketHost(route.url, nearbyHost)]))
-  const [open, setOpen] = useState(false)
-  if (route === null) return null
+  const [shown, setShown] = useState(false)
+  if (route === null || connection === null) return { title: null, open: () => undefined, sheet: null }
   const transport = socketTransport(route.url, nearbyHost, heard)
-  const title = routeTitle(route, transport)
+  return {
+    title: routeTitle(route, transport),
+    open: () => setShown(true),
+    sheet: shown ? <RouteSheet route={route} transport={transport} reconnect={connection.reconnect} onClose={() => setShown(false)} /> : null,
+  }
+}
+
+/** The route as a header's subtitle, which opens the details, none before the app picked an address. */
+export function routeSubtitle({ title, open }: RouteSheetHandle): HeaderSubtitle | undefined {
+  return title === null ? undefined : { text: title, label: CONNECTION, testID: "route-subtitle", onPress: open }
+}
+
+/** The route to `connection`'s server as a chip, which opens the details when tapped. */
+export function RouteLabel({ connection }: { connection: RoutedConnection }) {
+  const { title, open, sheet } = useRouteSheet(connection)
+  if (title === null) return null
   return (
     <>
-      <Pressable testID="route-label" accessibilityRole="button" accessibilityLabel={`${TITLE}: ${title}`} onPress={() => setOpen(true)} className="min-h-8 justify-center rounded-md border border-border px-2">
+      <Pressable testID="route-label" accessibilityRole="button" accessibilityLabel={`${CONNECTION}: ${title}`} onPress={open} className="min-h-8 justify-center rounded-md border border-border px-2">
         <Text className="text-xs text-muted-foreground">{title}</Text>
       </Pressable>
-      {open && <RouteSheet route={route} transport={transport} reconnect={connection.reconnect} onClose={() => setOpen(false)} />}
+      {sheet}
     </>
   )
 }
