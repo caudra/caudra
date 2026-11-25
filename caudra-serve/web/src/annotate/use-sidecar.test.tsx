@@ -1,0 +1,95 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, type Sidecar } from "@/annotate/sidecar"
+import { WorkbenchError } from "@/workbench/client"
+import type { HostedWorkbench } from "#web/workbench/editors"
+import type { Workbench } from "#web/workbench/use-workbench"
+import { useSidecar } from "./use-sidecar"
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const PATH = "shots/photo.png"
+const READ_HASH = "a".repeat(64)
+const SAVED_HASH = "b".repeat(64)
+const CHANGED_HASH = "c".repeat(64)
+const STALE = 412
+const NOTE_TEXT = "button misaligned"
+const EDITED_TEXT = "button sits 4 px low"
+const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false } as unknown as Workbench
+const READ: Sidecar = { format: SIDECAR_FORMAT, version: SIDECAR_VERSION, source: { name: "photo.png", sha256: READ_HASH, media: "image", width: 640, height: 480 }, notes: [] }
+const SAVED: Sidecar = { ...READ, notes: [{ id: "n1", text: NOTE_TEXT, created: "2026-11-24T10:00:00.000Z", target: { type: "image", box: { x: 10, y: 20, width: 300, height: 80 } }, marks: [] }] }
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+/** The notes file holds `READ`, and each write answers the next of `answers`: a hash it took, or an
+ * error it threw. */
+async function probe(answers: (string | Error)[]) {
+  const client = {
+    read: mock(async () => ({ status: 200, hash: READ_HASH, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes: new TextEncoder().encode(JSON.stringify(READ)).buffer })),
+    write: mock(async (_path: string, _contents: string, _hash: string, _ignored: boolean) => {
+      const answer = answers[client.write.mock.calls.length - 1]!
+      if (answer instanceof Error) throw answer
+      return { hash: answer }
+    }),
+    createFile: mock(async (_path: string, _contents: string) => ({ hash: SAVED_HASH })),
+  }
+  const hook: { current?: ReturnType<typeof useSidecar> } = {}
+  function Probe() {
+    hook.current = useSidecar(client as unknown as HostedWorkbench["client"], WORKBENCH, PATH, "image")
+    return null
+  }
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(<Probe />))
+  return { client, sidecar: () => hook.current! }
+}
+
+const edited = (kept: Sidecar): Sidecar => ({ ...kept, notes: kept.notes.map((note) => ({ ...note, text: EDITED_TEXT })) })
+const writtenHashes = (client: Awaited<ReturnType<typeof probe>>["client"]) => client.write.mock.calls.map(([, , hash]) => hash)
+
+test("a change made while a save is in flight edits the saved notes over the hash the save left", async () => {
+  const { client, sidecar } = await probe([SAVED_HASH, CHANGED_HASH])
+  const { notes, save, change } = sidecar()
+
+  let took: boolean | undefined
+  await act(async () => {
+    const saved = save(notes, SAVED)
+    const changed = change(edited)
+    await saved
+    took = await changed
+  })
+
+  expect(took).toBe(true)
+  expect(writtenHashes(client)).toEqual([READ_HASH, SAVED_HASH])
+  expect(parseSidecar(client.write.mock.calls[1]![1])?.sidecar).toEqual(edited(SAVED))
+  expect(sidecar().notes).toEqual({ kind: "read", hash: CHANGED_HASH, sidecar: edited(SAVED), readOnly: false })
+})
+
+test("a refused save throws and the changes after it still write", async () => {
+  const refusal = new WorkbenchError(STALE, "stale")
+  const { client, sidecar } = await probe([refusal, CHANGED_HASH])
+  const { notes, save, change } = sidecar()
+
+  let thrown: unknown
+  let took: boolean | undefined
+  await act(async () => {
+    const saved = save(notes, SAVED).catch((error: unknown) => (thrown = error))
+    took = await change(edited)
+    await saved
+  })
+
+  expect(thrown).toBe(refusal)
+  expect(took).toBe(true)
+  expect(writtenHashes(client)).toEqual([READ_HASH, READ_HASH])
+  expect(sidecar().notes).toEqual({ kind: "read", hash: CHANGED_HASH, sidecar: edited(READ), readOnly: false })
+})
