@@ -152,8 +152,13 @@ struct PartScan<'a> {
 }
 
 /// Refuses the first formula of the XML part named `part` past either limit, read as IronCalc
-/// reads it before it parses any: a cell's, a conditional format's or a defined name's.
-pub fn check_part(part: &str, markup: &[u8]) -> Result<(), SheetError> {
+/// reads it before it parses any: a cell's, a conditional format's or a defined name's. Hands
+/// `seen` every element the part opens, for what else its caller looks for in the same pass.
+pub fn check_part(
+    part: &str,
+    markup: &[u8],
+    mut seen: impl FnMut(&BytesStart),
+) -> Result<(), SheetError> {
     let mut scan = PartScan {
         part,
         depth: 0,
@@ -169,8 +174,14 @@ pub fn check_part(part: &str, markup: &[u8]) -> Result<(), SheetError> {
             .map_err(|error| scan.unreadable(error))?
         {
             Event::Eof => return Ok(()),
-            Event::Start(element) => scan.open(&element)?,
-            Event::Empty(element) => scan.threshold(&element)?,
+            Event::Start(element) => {
+                seen(&element);
+                scan.open(&element)?;
+            }
+            Event::Empty(element) => {
+                seen(&element);
+                scan.threshold(&element)?;
+            }
             Event::End(element) => scan.close(&element),
             Event::Text(text) => scan.text(&text.xml_content(XmlVersion::Implicit1_0))?,
             Event::CData(data) => scan.text(&data.xml_content(XmlVersion::Implicit1_0))?,
@@ -374,7 +385,7 @@ mod tests {
         markup: &str,
         expected: Result<(), SheetError>,
     ) {
-        assert_eq!(check_part(part, markup.as_bytes()), expected);
+        assert_eq!(check_part(part, markup.as_bytes(), |_| {}), expected);
     }
 
     #[test_case("=1+1", Ok(()) ; "a_formula_within_the_limits")]
