@@ -23,7 +23,7 @@ use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
     EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
-    live_note, record,
+    live_note, record_deliberate,
 };
 
 const PENDING_OPERATION: &str = "memory group pending";
@@ -299,9 +299,13 @@ impl MemoryJournal {
         }
         let mut seqs = Vec::new();
         for (part, changes) in groups.iter().zip(changes) {
-            let origin = part.group.origin.storage_name();
             for change in changes {
-                seqs.extend(record(&transaction, part.scope, change, &origin)?);
+                seqs.extend(record_deliberate(
+                    &transaction,
+                    part.scope,
+                    change,
+                    &part.group.origin,
+                )?);
             }
             for change in &part.group.changes {
                 if let Some(cues) = &change.cues {

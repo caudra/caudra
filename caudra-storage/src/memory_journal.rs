@@ -17,9 +17,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
-use crate::memory_index;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
+use crate::{memory_index, memory_sync};
 
 /// The journal's table. The body comes last so every other column of a row
 /// sits ahead of its overflow pages.
@@ -119,6 +119,7 @@ const IMPORT_ORIGIN: &str = "import";
 const LEARNER_ORIGIN_PREFIX: &str = "learner:";
 const DREAM_ORIGIN_PREFIX: &str = "dream:";
 const REVERT_ORIGIN_PREFIX: &str = "revert:";
+const SYNCED_ORIGIN: &str = "synced";
 const FRONTMATTER_FENCE: &str = "---";
 const HEADING_MARKER: char = '#';
 const KIND_FIELD: &str = "entry kind";
@@ -161,8 +162,9 @@ const CONFIRM_OPERATION: &str = "memory note confirm";
 /// anew.
 const CARRIED_TABLES: [&str; 3] = ["memory_access", "memory_cues", "memory_reads"];
 /// Every row a note has outside its entries, which Forget and purge drop.
-const NOTE_SIDE_TABLES: [&str; 7] = [
+const NOTE_SIDE_TABLES: [&str; 8] = [
     "memory_access",
+    "memory_sync_deleted",
     "memory_cues",
     "memory_reads",
     "memory_stable",
@@ -244,8 +246,8 @@ impl EntryKind {
 }
 
 /// Who made a change: a session, an edit to the file made outside Caudra, an
-/// import, a continual-learning or dreaming run, or the undoing of a run's
-/// changes, by the run's id.
+/// import, a continual-learning or dreaming run, the undoing of a run's
+/// changes, by the run's id, or another machine, through the hub sync.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntryOrigin {
     Session(String),
@@ -254,6 +256,7 @@ pub enum EntryOrigin {
     Learner(i64),
     Dream(i64),
     Revert(i64),
+    Synced,
 }
 
 impl EntryOrigin {
@@ -265,6 +268,7 @@ impl EntryOrigin {
             Self::Learner(run) => format!("{LEARNER_ORIGIN_PREFIX}{run}"),
             Self::Dream(run) => format!("{DREAM_ORIGIN_PREFIX}{run}"),
             Self::Revert(run) => format!("{REVERT_ORIGIN_PREFIX}{run}"),
+            Self::Synced => SYNCED_ORIGIN.to_owned(),
         }
     }
 
@@ -281,6 +285,7 @@ impl EntryOrigin {
         match value {
             EXTERNAL_ORIGIN => Some(Self::External),
             IMPORT_ORIGIN => Some(Self::Import),
+            SYNCED_ORIGIN => Some(Self::Synced),
             _ => value
                 .strip_prefix(SESSION_ORIGIN_PREFIX)
                 .map(|id| Self::Session(id.to_owned())),
@@ -585,7 +590,7 @@ impl MemoryJournal {
         change.validate()?;
         let transaction = self.begin_write(APPEND_OPERATION)?;
         effect()?;
-        let seq = record(&transaction, scope, &change, &origin.storage_name())?;
+        let seq = record_deliberate(&transaction, scope, &change, origin)?;
         transaction.commit()?;
         Ok(seq)
     }
@@ -625,13 +630,12 @@ impl MemoryJournal {
             });
         }
         effect()?;
-        let origin = origin.storage_name();
         let delete = JournalChange::Delete {
             name: name.clone(),
             created_ms: *created_ms,
         };
-        let written = record(&transaction, to, &note, &origin)?;
-        let deleted = record(&transaction, from, &delete, &origin)?;
+        let written = record(&transaction, to, &note, &origin.storage_name())?;
+        let deleted = record_deliberate(&transaction, from, &delete, origin)?;
         for table in CARRIED_TABLES {
             transaction.execute(
                 &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
@@ -843,6 +847,7 @@ impl MemoryJournal {
             )?;
         }
         transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
+        memory_sync::mark_forgotten(&transaction, scope, name)?;
         transaction.commit()?;
         Ok(ForgetReport { entries, nodes })
     }
@@ -1023,6 +1028,25 @@ fn holds_live(
         .is_some())
 }
 
+/// [`record`] for a change someone chose to make, never one found on disk: a
+/// delete is marked as meant, unless the hub sync made it, so the sync sends
+/// it on rather than restoring the note.
+pub(crate) fn record_deliberate(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    change: &JournalChange,
+    origin: &EntryOrigin,
+) -> Result<Option<u64>, MemoryJournalError> {
+    let seq = record(transaction, scope, change, &origin.storage_name())?;
+    if seq.is_some()
+        && matches!(change, JournalChange::Delete { .. })
+        && *origin != EntryOrigin::Synced
+    {
+        memory_sync::mark_deleted(transaction, scope, change.name())?;
+    }
+    Ok(seq)
+}
+
 /// Appends `change` unless it changes nothing, and returns its number. Drops
 /// the note's pending row, so recovery never undoes what this records.
 pub(crate) fn record(
@@ -1058,6 +1082,7 @@ pub(crate) fn record(
                     )?;
                 }
             }
+            memory_sync::unmark_deleted(transaction, scope, change.name())?;
             (EntryKind::Note, body.as_str(), Some(hash), Some(provenance))
         }
         JournalChange::Delete { .. } if live.is_none() => return Ok(None),

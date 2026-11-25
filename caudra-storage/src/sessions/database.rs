@@ -161,6 +161,18 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 66.
+#[cfg(test)]
+macro_rules! memory_sync_downgrade {
+    () => {
+        "DROP TABLE memory_sync_members; DROP TABLE memory_sync_heads; \
+         DROP TABLE memory_sync_notes; DROP TABLE memory_sync_forgets; \
+         DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
+         DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
+         DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten;"
+    };
+}
+
 /// Undoes schema 65.
 #[cfg(test)]
 macro_rules! watermarks_downgrade {
@@ -235,6 +247,7 @@ macro_rules! workflows_downgrade {
 }
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    memory_sync_downgrade!(),
     watermarks_downgrade!(),
     index_downgrade!(),
     dream_downgrade!(),
@@ -324,7 +337,8 @@ macro_rules! tool_call_record_downgrade {
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
-            watermarks_downgrade!(),
+            memory_sync_downgrade!(),
+        watermarks_downgrade!(),
             index_downgrade!(),
             dream_downgrade!(),
             provenance_downgrade!(),
@@ -395,7 +409,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 65;
+const SCHEMA_VERSION: i64 = 66;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1323,6 +1337,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 65,
         sql: crate::memory_journal::WATERMARKS_MIGRATION,
     },
+    Migration {
+        from: 65,
+        to: 66,
+        sql: crate::memory_sync::TABLES,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1691,7 +1710,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1726,7 +1745,8 @@ fn full_schema() -> String {
         crate::learning::RUN_OUTCOME_COLUMNS,
         crate::memory_groups::DREAM_SCHEMA,
         crate::memory_index::TABLE,
-        crate::memory_journal::WATERMARKS
+        crate::memory_journal::WATERMARKS,
+        crate::memory_sync::TABLES
     )
 }
 
@@ -8840,6 +8860,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8850,6 +8871,7 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const LEARNING_OUTCOMES_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8858,6 +8880,7 @@ mod tests {
     );
     const LEARNING_OUTCOMES_PREVIOUS_SCHEMA: i64 = 60;
     const PROVENANCE_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8865,14 +8888,21 @@ mod tests {
     );
     const PROVENANCE_PREVIOUS_SCHEMA: i64 = 61;
     const DREAM_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!()
     );
-    const INDEX_DOWNGRADE: &str = concat!(watermarks_downgrade!(), index_downgrade!());
+    const INDEX_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
+        watermarks_downgrade!(),
+        index_downgrade!()
+    );
     const INDEX_PREVIOUS_SCHEMA: i64 = 63;
-    const WATERMARKS_DOWNGRADE: &str = watermarks_downgrade!();
+    const WATERMARKS_DOWNGRADE: &str = concat!(memory_sync_downgrade!(), watermarks_downgrade!());
     const WATERMARKS_PREVIOUS_SCHEMA: i64 = 64;
+    const MEMORY_SYNC_DOWNGRADE: &str = memory_sync_downgrade!();
+    const MEMORY_SYNC_PREVIOUS_SCHEMA: i64 = 65;
     const BACKFILLED_THROUGH: &str =
         "a line built before schema 65 must know the entries written by then";
     const DREAM_PREVIOUS_SCHEMA: i64 = 62;
@@ -8881,6 +8911,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 61 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8898,6 +8929,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8911,6 +8943,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -8925,6 +8958,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        memory_sync_downgrade!(),
         watermarks_downgrade!(),
         index_downgrade!(),
         dream_downgrade!(),
@@ -16788,6 +16822,31 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn memory_sync_migration_adds_empty_tables() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(MEMORY_SYNC_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MEMORY_SYNC_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn index_migration_adds_an_empty_index() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17017,6 +17076,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                memory_sync_downgrade!(),
                 watermarks_downgrade!(),
                 index_downgrade!(),
                 dream_downgrade!(),
@@ -18049,6 +18109,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::memory_sync::TABLES, "")
                     .replace(crate::memory_journal::WATERMARKS, "")
                     .replace(crate::memory_index::TABLE, "")
                     .replace(crate::memory_groups::DREAM_SCHEMA, "")
@@ -18183,6 +18244,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::memory_sync::TABLES, "")
                     .replace(crate::memory_journal::WATERMARKS, "")
                     .replace(crate::memory_index::TABLE, "")
                     .replace(crate::memory_groups::DREAM_SCHEMA, "")
