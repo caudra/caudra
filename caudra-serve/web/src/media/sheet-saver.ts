@@ -130,8 +130,9 @@ export class SheetSaver {
 
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
    * edits it holds are saved first, once the save on its way ends, unless the file refused them.
-   * Answers the edits the file did not take, or null once it holds them all. */
-  async release(engine: SheetEngine): Promise<Unsaved | null> {
+   * Answers null when it leaves no save to wait for, or else a promise of the edits the file did
+   * not take, or of null once it holds them all. */
+  release(engine: SheetEngine): Promise<Unsaved | null> | null {
     if (engine !== this.engine) return null
     this.poll()
     clearInterval(this.poller)

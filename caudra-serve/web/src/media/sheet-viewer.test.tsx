@@ -25,7 +25,7 @@ import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, type Live
 import { DATA_NOTE } from "@/sheet/ask"
 import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
+import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/store/send-gate"
 import { WorkbenchError } from "@/workbench/client"
 import type { NotesHost } from "./sheet-notes"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
@@ -79,6 +79,8 @@ const PROMPT = "p"
 const CALL = "code"
 const ROOT = "/project"
 const BOOK = "budget.xlsx"
+/** Why a prompt that waited for edits to the workbook is refused once another program changed it. */
+const CHANGED_REASON = `${BOOK} changed on disk since it was opened`
 const FIRST_COPY = "budget (copy).xlsx"
 const SECOND_COPY = "budget (copy 2).xlsx"
 const WORKTREE = "w1"
@@ -191,6 +193,7 @@ class Disk {
   readonly hashes = new Map<string, string>()
   dropped = ""
   private versions = 1
+  private held: Promise<void> | null = null
 
   constructor() {
     const fetch = spyOn(globalThis, "fetch").mockImplementation(((input: string, init?: RequestInit) => this.serve(input, init)) as unknown as typeof globalThis.fetch)
@@ -202,6 +205,13 @@ class Disk {
     const hash = this.hashes.get(String(bytes)) ?? `h${++this.versions}`
     this.files.set(path, { bytes, hash })
     return hash
+  }
+
+  /** Holds each save from here on until the function this answers runs. */
+  holdSaves(): () => void {
+    let answer = () => {}
+    this.held = new Promise((resolve) => (answer = resolve))
+    return answer
   }
 
   hash(path = BOOK): string {
@@ -234,6 +244,7 @@ class Disk {
     }
     const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
     this.saves.push({ path, base, bytes })
+    if (this.held) await this.held
     if (base === null) return file ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
     if (file?.hash !== base) return new Response(STALE, { status: 412 })
     return Response.json({ hash: this.write(path, bytes) })
@@ -639,7 +650,7 @@ test("while the view takes edits, a prompt to any session first saves them, even
   show(disk.write(BOOK, OUTSIDE_EDIT))
   let refusal: unknown = null
   await act(() => flush().catch((error: unknown) => void (refusal = error)))
-  expect(refusal).toEqual(new Error(`${BOOK} changed on disk since it was opened`))
+  expect(refusal).toEqual(new Error(CHANGED_REASON))
 })
 
 test("a read-only view holds no prompt", async () => {
@@ -739,14 +750,16 @@ test("a save in one view of a file reloads the page's other views of it", async 
   expect(shownEngine.models.map((model) => [...model.toBytes()])).toEqual([[...LOADED, 7], LOADED, [...LOADED, 7]])
 })
 
+/** Whether the page asks before it is left. */
+function leave(): boolean {
+  const event = new Event("beforeunload", { cancelable: true })
+  window.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
 test("leaving the page while edits wait asks first, even for one the view has not seen yet, and saves them", async () => {
   const disk = new Disk()
   await opened(disk)
-  const leave = () => {
-    const event = new Event("beforeunload", { cancelable: true })
-    window.dispatchEvent(event)
-    return event.defaultPrevented
-  }
   expect(leave()).toBe(false)
 
   shownModel()!.edit(7)
@@ -756,14 +769,41 @@ test("leaving the page while edits wait asks first, even for one the view has no
   expect(leave()).toBe(false)
 })
 
-test("a view that goes saves the edits it holds", async () => {
-  const disk = new Disk()
+/** Opens the workbook with the page's real send gate, and edits it without letting the view see
+ * the edit. */
+async function editedWithGate(disk: Disk) {
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
   await opened(disk)
   shownModel()!.edit(7)
+  return gate
+}
+
+test("a view that goes saves the edits it holds, and until the file has them, a prompt to any session waits and leaving the page asks first", async () => {
+  const disk = new Disk()
+  const answer = disk.holdSaves()
+  const gate = await editedWithGate(disk)
 
   act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+  expect([passed, leave()]).toEqual([false, true])
+
+  answer()
+  await settle()
+  expect([passed, gate.holds(SESSION), leave()]).toEqual([true, false, false])
+})
+
+test("a prompt sent while a going view's save is on its way is refused when the file refuses the save", async () => {
+  const disk = new Disk()
+  const gate = await editedWithGate(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+
+  act(() => mounted.pop()!.unmount())
+  await expect(gate.pass(SESSION)).rejects.toEqual(new Error(CHANGED_REASON))
+  expect([gate.holds(SESSION), leave()]).toEqual([false, false])
 })
 
 /** Closes the view of the workbook, checks the page says its edits are not saved, and opens the
