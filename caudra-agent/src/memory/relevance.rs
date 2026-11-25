@@ -9,13 +9,15 @@ use std::sync::Arc;
 
 use caudra_providers::{Message, Role};
 use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_index::IndexRow;
 use caudra_storage::memory_journal::{Entry, heading};
 use serde_json::{Value, json};
 use tracing::warn;
 
 use super::global::GlobalStore;
+use super::index::{self, MAX_RECALL_ROWS};
 use super::search::{
-    Candidate, Document, Hit, MAX_HITS, name_words, related_tagged, significant_words,
+    self, Candidate, Document, Hit, MAX_HITS, name_words, related_tagged, significant_words,
 };
 use super::store::{MemoryStore, document, journal_body, note_name};
 use crate::CancelToken;
@@ -98,6 +100,13 @@ const KEYWORD_MATCH_MANY: &str = "keyword matches";
 const NOTE_ONE: &str = "note";
 const NOTE_MANY: &str = "notes";
 const NAMED: &str = "named";
+const PICKED: &str = "picked";
+const TOPIC_ONE: &str = "topic";
+const TOPIC_MANY: &str = "topics";
+const KEPT_SHARED_WORDS: &str = "took the topics sharing a word";
+const TOPIC_KEY: &str = "topic";
+const CUE_KEY: &str = "cue";
+const NOTES_KEY: &str = "notes";
 /// Most of the notes that scored best without being named a row reports.
 const MAX_NEAR_MISSES: usize = 2;
 const BELOW_THE_BAR: &str = "below";
@@ -114,6 +123,11 @@ const RECALL: Relevance = Relevance {
     statement: "The project note holds knowledge the agent needs to act on the user's `request`, read together with what the session is working on in `focus`, when given.",
     relevant: "The note records a fact, decision, gotcha or command the request or the work in focus depends on.",
     unrelated: "The note is about something else, or only shares words with the request.",
+};
+const INDEX: Relevance = Relevance {
+    statement: "The row of the project's topic index points to notes the agent needs to act on the user's `request`, read together with what the session is working on in `focus`, when given.",
+    relevant: "The row's topic and cue describe the task the request asks for, or knowledge it depends on.",
+    unrelated: "The row is about another task, or only shares words with the request.",
 };
 const DUPLICATE: Relevance = Relevance {
     statement: "The existing project note covers the same topic as `new_note`, so keeping both would keep a near-duplicate.",
@@ -144,13 +158,12 @@ impl Judge {
         feature: DecisionFeature,
         relevance: &Relevance,
         query: &Value,
-        notes: &[Candidate],
+        candidates: &[Value],
         kept: &str,
     ) -> Result<(Reranked, NoteOutcome, f64), Option<NoteDraft>> {
         let threshold = feature
             .rerank_threshold(&self.decisions.config().thresholds)
             .ok_or(None)?;
-        let candidates: Vec<Value> = notes.iter().map(candidate).collect();
         let (reranked, outcome) = self
             .decisions
             .rerank(
@@ -158,7 +171,7 @@ impl Judge {
                     feature: feature.clone(),
                     relevance,
                     query,
-                    candidates: &candidates,
+                    candidates,
                 },
                 &self.context,
                 self.permissions.as_deref(),
@@ -356,6 +369,7 @@ pub struct Recall {
     known: Known,
     query: RecallQuery,
     rows: NoteSink,
+    indexed: bool,
 }
 
 /// Where a pooled note lives: `None` for the project.
@@ -467,7 +481,14 @@ impl Recall {
             known,
             query,
             rows,
+            indexed: false,
         }
+    }
+
+    /// Also weighs the notes of the project's topic index rows that fit the
+    /// query, when `indexed`.
+    pub fn indexed(self, indexed: bool) -> Self {
+        Self { indexed, ..self }
     }
 
     /// The reminder naming what the engine judged the query needs; its row
@@ -482,10 +503,19 @@ impl Recall {
             known,
             query,
             rows,
+            indexed,
         } = self;
         let words = query.words();
+        let (topics, store) = match indexed {
+            true => smol::unblock(move || (current_topics(&store), store)).await,
+            false => (Vec::new(), store),
+        };
+        let named = match topics.is_empty() {
+            true => Vec::new(),
+            false => topic_notes(&judge, &query, &words, &topics, &rows).await,
+        };
         let (Pool { notes, places }, store, collections) = smol::unblock(move || {
-            let pool = recall_pool(&store, &collections, &words, &known);
+            let pool = recall_pool(&store, &collections, &words, &named, &known);
             (pool, store, collections)
         })
         .await;
@@ -533,6 +563,92 @@ impl Recall {
     }
 }
 
+/// The current rows of the project's topic index, none when it is unreadable.
+fn current_topics(store: &MemoryStore) -> Vec<IndexRow> {
+    store
+        .journal()
+        .index(store.scope())
+        .inspect_err(|error| warn!(scope = store.scope(), %error, "memory index unreadable"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|stored| stored.current)
+        .map(|stored| stored.row)
+        .collect()
+}
+
+/// The notes the rows of `topics` that fit `query` name, best row first: the
+/// rows the engine judged relevant, or without its answer the rows sharing
+/// the most of `words`.
+async fn topic_notes(
+    judge: &Judge,
+    query: &RecallQuery,
+    words: &BTreeSet<String>,
+    topics: &[IndexRow],
+    rows: &NoteSink,
+) -> Vec<String> {
+    let feature = DecisionFeature::MemoryIndex;
+    let ranked = index::by_words(topics, words, RERANK_BUDGET_CANDIDATES);
+    let mut chosen = index::lexical(&ranked);
+    if judge.enabled(&feature) {
+        let pending = rows.begin(&judge.decisions, feature.clone());
+        let offered: Vec<Value> = ranked
+            .iter()
+            .map(|(position, _)| topic_candidate(&topics[*position]))
+            .collect();
+        match judge
+            .rerank(
+                feature.clone(),
+                &INDEX,
+                &query.state(),
+                &offered,
+                KEPT_SHARED_WORDS,
+            )
+            .await
+        {
+            Ok((reranked, outcome, floor)) => {
+                let scores = reranked.scores();
+                let picked: Vec<usize> = reranked
+                    .order()
+                    .into_iter()
+                    .take_while(|offer| scores[*offer] >= floor)
+                    .take(MAX_RECALL_ROWS)
+                    .collect();
+                if !picked.is_empty() {
+                    let acted =
+                        format!("{PICKED} {}", counted(picked.len(), TOPIC_ONE, TOPIC_MANY));
+                    let details = picked
+                        .iter()
+                        .map(|offer| {
+                            let topic = &topics[ranked[*offer].0].topic;
+                            score_line(scores[*offer], &bounded(topic, NAME_BYTES), PICKED)
+                        })
+                        .collect();
+                    pending.emit(NoteDraft::new(
+                        &judge.decisions,
+                        feature,
+                        outcome,
+                        &acted,
+                        details,
+                    ));
+                }
+                if outcome == NoteOutcome::Acted {
+                    chosen = picked.iter().map(|offer| ranked[*offer].0).collect();
+                }
+            }
+            Err(note) => pending.settle(note),
+        }
+    }
+    index::names(topics, &chosen)
+}
+
+fn topic_candidate(row: &IndexRow) -> Value {
+    json!({
+        TOPIC_KEY: bounded(&row.topic, NAME_BYTES),
+        CUE_KEY: bounded(&row.cue, HEADING_BYTES),
+        NOTES_KEY: row.names.iter().map(|name| bounded(name, NAME_BYTES)).collect::<Vec<_>>(),
+    })
+}
+
 /// Counts one recall of each note a reminder named, in the store it lives in.
 fn count_recalls(store: &MemoryStore, collections: &[GlobalStore], named: &[(Place, String)]) {
     let sources = iter::once((None, store)).chain(
@@ -566,8 +682,15 @@ pub async fn rank_search(
 ) -> (Option<SearchRanking>, Option<NoteDraft>) {
     let feature = DecisionFeature::MemorySearch;
     let state = json!({QUERY_KEY: redacted_excerpt(query, QUERY_BYTES)});
+    let candidates: Vec<Value> = pool.iter().map(candidate).collect();
     let (reranked, outcome, floor) = match judge
-        .rerank(feature.clone(), &SEARCH, &state, pool, KEPT_KEYWORD_ORDER)
+        .rerank(
+            feature.clone(),
+            &SEARCH,
+            &state,
+            &candidates,
+            KEPT_KEYWORD_ORDER,
+        )
         .await
     {
         Ok(scored) => scored,
@@ -665,18 +788,19 @@ pub async fn duplicate_advice(
 /// Each note's cue words, by name.
 type Cues = HashMap<String, Vec<String>>;
 
-/// The notes of the project and of `collections` sharing the most of a
-/// query's `words`, under one limit, leaving out those the conversation
-/// already has. A name the project holds hides a collection's note of that
+/// The project's notes `named` by its topic index, then the notes of the
+/// project and of `collections` sharing the most of a query's `words`, under
+/// one limit, leaving out those the conversation already has. A name the project holds hides a collection's note of that
 /// name, and an earlier collection's hides a later one's. Only `collections`
 /// are read, so a collection the project cannot see never reaches the pool.
 fn recall_pool(
     store: &MemoryStore,
     collections: &[GlobalStore],
     words: &BTreeSet<String>,
+    named: &[String],
     known: &Known,
 ) -> Pool {
-    if words.is_empty() {
+    if words.is_empty() && named.is_empty() {
         return Pool::default();
     }
     let sources = iter::once((None, store)).chain(
@@ -697,7 +821,7 @@ fn recall_pool(
         })
         .collect();
     let mut names: HashSet<&str> = HashSet::new();
-    let documents = current
+    let documents: Vec<(&Place, Document<'_>)> = current
         .iter()
         .flat_map(|(place, entries, cues)| {
             entries
@@ -705,9 +829,31 @@ fn recall_pool(
                 .map(move |entry| (place, document(entry, cues)))
         })
         .filter(|(_, document)| names.insert(document.name))
-        .filter(|(place, document)| !known.holds(place, document));
-    let (places, notes) = related_tagged(words, documents, RECALL_CANDIDATES)
+        .filter(|(place, document)| !known.holds(place, document))
+        .collect();
+    let indexed: Vec<(&Place, Candidate)> = named
+        .iter()
+        .filter_map(|name| {
+            documents
+                .iter()
+                .find(|(place, document)| place.is_none() && document.name == name)
+        })
+        .take(RECALL_CANDIDATES)
+        .map(|(place, document)| (*place, search::candidate(document)))
+        .collect();
+    let cued = related_tagged(
+        words,
+        documents
+            .iter()
+            .filter(|(place, document)| {
+                place.is_some() || !named.iter().any(|name| name == document.name)
+            })
+            .cloned(),
+        RECALL_CANDIDATES - indexed.len(),
+    );
+    let (places, notes) = indexed
         .into_iter()
+        .chain(cued)
         .map(|(place, note)| (place.clone(), note))
         .unzip();
     Pool { notes, places }
@@ -717,7 +863,7 @@ fn recall_pool(
 /// notes yet.
 #[cfg(test)]
 pub(crate) fn fresh_recall_pool(store: &MemoryStore, query: &RecallQuery) -> Vec<Candidate> {
-    recall_pool(store, &[], &query.words(), &Known::default()).notes
+    recall_pool(store, &[], &query.words(), &[], &Known::default()).notes
 }
 
 /// The other notes sharing the most words with the note `name` now holds.
@@ -741,8 +887,10 @@ async fn advise(
     limit: usize,
     kept: &str,
 ) -> Result<Advice, Option<NoteDraft>> {
-    let (reranked, outcome, threshold) =
-        judge.rerank(feature, relevance, state, notes, kept).await?;
+    let candidates: Vec<Value> = notes.iter().map(candidate).collect();
+    let (reranked, outcome, threshold) = judge
+        .rerank(feature, relevance, state, &candidates, kept)
+        .await?;
     let scores = reranked.scores();
     let advised = reranked
         .order()
@@ -1754,6 +1902,61 @@ pub(crate) mod tests {
         });
     }
 
+    const SHIP_REQUEST: &str = "Ship the new build to production";
+    const DEPLOY: &str = "deploy.md";
+    const DEPLOY_NOTE: &str = "# Rollout\nRun the canary first.";
+    const SHARING_CUE: &str = "ship a build to production";
+    const UNSHARED_CUE: &str = "roll out carefully";
+    const PICKED_ONE: &str = "picked 1 topic";
+
+    /// Recalls [`SHIP_REQUEST`] over [`DEPLOY`], which shares no word with
+    /// it, behind an index row with `cue`.
+    #[test_case(false, FeatureMode::Off, SHARING_CUE, false; "without_the_index_nothing_matches")]
+    #[test_case(true, FeatureMode::Off, SHARING_CUE, true; "a_row_sharing_a_word_brings_its_note")]
+    #[test_case(true, FeatureMode::Off, UNSHARED_CUE, false; "a_row_sharing_no_word_waits_for_the_engine")]
+    #[test_case(true, FeatureMode::Enforce, UNSHARED_CUE, true; "a_row_the_engine_picks_brings_its_note")]
+    fn the_index_adds_the_notes_of_fitting_rows_to_the_pool(
+        indexed: bool,
+        mode: FeatureMode,
+        cue: &str,
+        recalled: bool,
+    ) {
+        smol::block_on(async {
+            let state = tempdir();
+            let store = note_store(state.path(), &[(DEPLOY, DEPLOY_NOTE)]);
+            let row = IndexRow {
+                topic: TOPIC_ONE.to_owned(),
+                cue: cue.to_owned(),
+                names: vec![DEPLOY.to_owned()],
+            };
+            store.journal().replace_index(SCOPE, &[row], None).unwrap();
+            let judge = note_judge(
+                state.path(),
+                |features| {
+                    features.memory_recall = FeatureMode::Advise;
+                    features.memory_index = mode.clone();
+                },
+                NoteEngine::scoring(&[(DEPLOY, RELEVANT)]),
+            );
+            let (sink, events) = row_sink();
+
+            let reminder = Recall::new(judge, store, Vec::new(), &[], query(SHIP_REQUEST), sink)
+                .indexed(indexed)
+                .run()
+                .await
+                .map(|recalled| recalled.reminder);
+
+            assert_eq!(
+                reminder.is_some_and(|reminder| reminder.contains(DEPLOY)),
+                recalled
+            );
+            let picked = placed(&events).iter().any(|note| {
+                note.feature == DecisionFeature::MemoryIndex && note.summary == PICKED_ONE
+            });
+            assert_eq!(picked, mode == FeatureMode::Enforce);
+        });
+    }
+
     #[test]
     fn a_project_note_hides_a_collection_note_of_the_same_name() {
         let state = tempdir();
@@ -1770,6 +1973,7 @@ pub(crate) mod tests {
             &store,
             &collections,
             &query(REQUEST).words(),
+            &[],
             &Known::default(),
         );
 

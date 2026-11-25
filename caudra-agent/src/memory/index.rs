@@ -5,8 +5,11 @@
 //! A project whose view still keeps a line per entry gets no index: it would
 //! repeat what the view already says.
 
+use std::collections::BTreeSet;
+
 use caudra_storage::memory_index::{IndexRow, StoredRow};
 
+use super::search::{name_words, significant_words, stems};
 use super::tree::{Part, Tree};
 
 /// Most rows the index holds.
@@ -22,6 +25,8 @@ pub const MIN_READERS: u64 = 2;
 /// What starts an index row in the view, where a summary line starts with its
 /// address.
 pub const ROW_PREFIX: &str = "index|";
+/// Most rows whose notes join one recall's pool.
+pub const MAX_RECALL_ROWS: usize = 3;
 const TOPIC_SEPARATOR: &str = ": ";
 const NOTES_SEPARATOR: &str = " -> ";
 const NAME_SEPARATOR: &str = ", ";
@@ -62,6 +67,48 @@ pub fn shown(rows: &[StoredRow]) -> Vec<String> {
         .collect()
 }
 
+/// The rows of `rows` a recall offers the engine, at most `limit`: those
+/// sharing the most of `words` in their topic, cue or note names first, then
+/// the rest in order, each with how many words it shares.
+pub fn by_words(rows: &[IndexRow], words: &BTreeSet<String>, limit: usize) -> Vec<(usize, usize)> {
+    let words = stems(words);
+    let mut shared: Vec<(usize, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(position, row)| {
+            let mut held = significant_words(&row.topic);
+            held.extend(significant_words(&row.cue));
+            held.extend(row.names.iter().flat_map(|name| name_words(name)));
+            (position, stems(&held).intersection(&words).count())
+        })
+        .collect();
+    shared.sort_by(|(a, a_shared), (b, b_shared)| b_shared.cmp(a_shared).then(a.cmp(b)));
+    shared.truncate(limit);
+    shared
+}
+
+/// The rows of `ranked` that share a word, at most [`MAX_RECALL_ROWS`]: what
+/// a recall takes from the index without the engine.
+pub fn lexical(ranked: &[(usize, usize)]) -> Vec<usize> {
+    ranked
+        .iter()
+        .filter(|(_, shared)| *shared > 0)
+        .map(|(position, _)| *position)
+        .take(MAX_RECALL_ROWS)
+        .collect()
+}
+
+/// The notes `chosen` rows of `rows` name, each once, in row order.
+pub fn names(rows: &[IndexRow], chosen: &[usize]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in chosen.iter().flat_map(|position| &rows[*position].names) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +127,34 @@ mod tests {
             },
             current,
         }
+    }
+
+    fn row(topic: &str, cue: &str, names: &[&str]) -> IndexRow {
+        IndexRow {
+            topic: topic.to_owned(),
+            cue: cue.to_owned(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn rows_sharing_more_words_come_first_and_only_sharing_rows_pass_alone() {
+        let rows = [
+            row(
+                "storage",
+                "add a column to the session table",
+                &["schema.md"],
+            ),
+            row(TOPIC, CUE, &[RELEASE, CRATES]),
+            row("publishing", "publish the crates", &[CRATES]),
+        ];
+        let words = significant_words("publish a release of the crates");
+
+        let ranked = by_words(&rows, &words, rows.len());
+
+        assert_eq!(ranked, [(1, 3), (2, 2), (0, 0)]);
+        assert_eq!(lexical(&ranked), [1, 2]);
+        assert_eq!(names(&rows, &lexical(&ranked)), [RELEASE, CRATES]);
     }
 
     #[test]

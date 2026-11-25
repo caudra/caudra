@@ -343,6 +343,8 @@ features! {
         "Before a dream, judge whether the oldest notes that look like a status, a commit, a version or a plan really go stale on their own. `enforce` keeps the notes judged stable off the dream's worklist. `advise` only logs the judgement. Sends each note's name and a redacted excerpt.";
     memory_still_true: [Advise, Enforce] = Advise,
         "Before a dream, judge whether a later history item confirms or contradicts a note read since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item.";
+    memory_index: [Enforce] = Enforce,
+        "When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

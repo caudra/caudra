@@ -121,11 +121,12 @@ pub enum DecisionFeature {
     LearningSalience,
     MemoryVolatility,
     MemoryStillTrue,
+    MemoryIndex,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -147,6 +148,7 @@ impl DecisionFeature {
         Self::LearningSalience,
         Self::MemoryVolatility,
         Self::MemoryStillTrue,
+        Self::MemoryIndex,
         Self::Code,
     ];
 
@@ -176,6 +178,7 @@ impl DecisionFeature {
             Self::LearningSalience => "learning_salience",
             Self::MemoryVolatility => "memory_volatility",
             Self::MemoryStillTrue => "memory_still_true",
+            Self::MemoryIndex => "memory_index",
         }
     }
 
@@ -206,6 +209,7 @@ impl DecisionFeature {
             Self::LearningSalience => Some("learning_salience"),
             Self::MemoryVolatility => Some("memory_volatility"),
             Self::MemoryStillTrue => Some("memory_still_true"),
+            Self::MemoryIndex => Some("memory_index"),
         }
     }
 
@@ -252,6 +256,7 @@ impl DecisionFeature {
             Self::LearningSalience => &features.learning_salience,
             Self::MemoryVolatility => &features.memory_volatility,
             Self::MemoryStillTrue => &features.memory_still_true,
+            Self::MemoryIndex => &features.memory_index,
         }
     }
 
@@ -277,6 +282,7 @@ impl DecisionFeature {
             | Self::SubagentRouting
             | Self::QuestionToolNudge
             | Self::MemoryRecall
+            | Self::MemoryIndex
             | Self::MemoryNudge
             | Self::LearningSalience
             | Self::MemoryVolatility
@@ -301,6 +307,7 @@ impl DecisionFeature {
             Self::MemorySearch
             | Self::HistorySearch
             | Self::CompactionRetention
+            | Self::MemoryIndex
             | Self::SourceCodeContext => Some(thresholds.relevance_floor),
             Self::MemoryRecall => Some(thresholds.recall_confidence),
             Self::MemoryDuplicates | Self::OutputPointers => Some(thresholds.routing_confidence),

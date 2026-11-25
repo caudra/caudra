@@ -1268,6 +1268,15 @@ version = 8
 # Type: string.
 # memory_still_true = "advise"
 
+# When `[memory] index` is on, judge which rows of the project's topic index
+# fit a new user message before recall, and add the notes of the rows judged
+# relevant to the notes recall weighs. When the feature is off or the engine
+# fails, the rows that share words with the request add theirs. Sends a
+# redacted excerpt of the request and each row's topic, cue and note names.
+# Modes: off, shadow, enforce.
+# Type: string.
+# memory_index = "enforce"
+
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
 # goal prescreening skips at or below its own, and enforcing rerank features
@@ -1524,6 +1533,14 @@ version = 8
 # engine reads only project notes.
 # Type: bool.
 # global_decisions = false
+
+# Keeps a topic index at the head of the memory view once a project's notes no
+# longer fit a line each. Dreams write its rows, each naming a kind of task and
+# up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for
+# candidates. A row whose note changed stays out until the next dream rewrites
+# the index.
+# Type: bool.
+# index = false
 
 # [[memory.collections]]
 # One rule per element. A project sees every collection whose rule matches its

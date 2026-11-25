@@ -157,6 +157,7 @@ impl DecisionFeature {
             Self::LearningSalience => deciding("screening history", "nothing screened out"),
             Self::MemoryVolatility => deciding("checking whether a note dates", "lasting"),
             Self::MemoryStillTrue => deciding("checking a note against later work", "no bearing"),
+            Self::MemoryIndex => deciding("reading the topic index", "no topic"),
             Self::Code | Self::PermissionAdvice => DECIDING,
         }
     }

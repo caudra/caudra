@@ -37,6 +37,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// A current note as search reads it.
+#[derive(Clone)]
 pub struct Document<'a> {
     pub seq: u64,
     pub name: &'a str,
@@ -173,19 +174,21 @@ pub fn related_tagged<'a, T>(
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, tag, document)| {
-            let candidate = Candidate {
-                hit: Hit {
-                    seq: document.seq,
-                    name: document.name.to_owned(),
-                    heading: document.heading.to_owned(),
-                    line: None,
-                },
-                excerpt: excerpt(document.body),
-            };
-            (tag, candidate)
-        })
+        .map(|(_, tag, document)| (tag, candidate(&document)))
         .collect()
+}
+
+/// `document` as the decision engine is offered it, with no matching line.
+pub fn candidate(document: &Document<'_>) -> Candidate {
+    Candidate {
+        hit: Hit {
+            seq: document.seq,
+            name: document.name.to_owned(),
+            heading: document.heading.to_owned(),
+            line: None,
+        },
+        excerpt: excerpt(document.body),
+    }
 }
 
 /// `words` cut to their stems, so "ports" meets "port" and "resizing" meets

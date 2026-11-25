@@ -3894,14 +3894,17 @@ impl<'h> Agent<'h> {
             _ => self.decision_rows(),
         };
         self.requests_since_recall = 0;
-        Some(Recall::new(
-            judge,
-            store,
-            self.recall_collections.clone(),
-            self.history.as_slice(),
-            query,
-            rows.caused(trigger.cause()),
-        ))
+        Some(
+            Recall::new(
+                judge,
+                store,
+                self.recall_collections.clone(),
+                self.history.as_slice(),
+                query,
+                rows.caused(trigger.cause()),
+            )
+            .indexed(self.config.memory.index),
+        )
     }
 
     /// The project's memory and this session, when this agent may be nudged
