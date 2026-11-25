@@ -46,7 +46,7 @@ use crate::memory::tree::VIEW;
 use crate::types::AgentEvent;
 
 /// Dreams one project may run a day, however far behind its worklist is.
-pub const MAX_DREAMS_PER_DAY: usize = 24;
+pub const MAX_DREAMS_PER_DAY: usize = 128;
 /// How far back a dream looks for the learner runs that contradicted notes.
 const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Notes read since the last dream that the still-true check asks about.
