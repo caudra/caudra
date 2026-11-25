@@ -5,13 +5,12 @@
 //! every truecolor terminal draws. Sextants are sharper but need a font that
 //! has them, so only a setting asks for them.
 
-use std::env;
 use std::io;
 use std::time::Duration;
 
 use caudra_config::InlineImages;
 use caudra_terminal_host::terminal_detect::{
-    inside_herdr, inside_tmux, tmux_passes_kitty_graphics,
+    inside_herdr, inside_tmux, inside_web_terminal, tmux_passes_kitty_graphics,
 };
 use crossterm::event::TerminalGraphics;
 
@@ -21,9 +20,6 @@ use crate::tty_query;
 #[cfg(unix)]
 const KITTY_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
 const CELL_SIZE_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
-/// Set to `1` by `caudra serve` on every terminal it runs.
-const WEB_TERMINAL_ENV: &str = "CAUDRA_WEB_TERMINAL";
-const WEB_TERMINAL_ON: &str = "1";
 /// XTWINOPS: report the cell size, then the text area, in pixels.
 const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t\x1b[14t";
 const CELL_SIZE_REPORT: &str = "6";
@@ -54,7 +50,7 @@ impl Surroundings {
             herdr: inside_herdr(),
             tmux,
             tmux_passes_kitty: tmux && tmux_passes_kitty_graphics(),
-            web_terminal: env::var(WEB_TERMINAL_ENV).is_ok_and(|value| value == WEB_TERMINAL_ON),
+            web_terminal: inside_web_terminal(),
         }
     }
 }
