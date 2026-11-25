@@ -191,7 +191,7 @@ export default function SheetViewer({
   }, [model, saver])
 
   useEffect(() => {
-    saver.editable = editable
+    saver.setEditable(editable)
   }, [saver, editable])
 
   const reloadSoon = useCallback(() => {

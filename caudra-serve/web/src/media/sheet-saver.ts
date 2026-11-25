@@ -29,8 +29,7 @@ const SAVING: SaveState = { status: "saving" }
  * time, each with every edit made before it began. Once the file refuses a save for what it holds
  * now, edits wait in the view until a save the person asks for. */
 export class SheetSaver {
-  /** Whether the engine's edits are the person's. While the view is read-only, they are dropped. */
-  editable = false
+  private editable = false
   private engine: SheetEngine | null = null
   private write: WriteSheet | null = null
   private generation = 0
@@ -84,6 +83,13 @@ export class SheetSaver {
 
   know(hash: string) {
     this.seen.add(hash)
+  }
+
+  /** Takes the engine's edits as the person's from now on, or drops them while the view is
+   * read-only. The edits made before the switch are taken or dropped as they were then. */
+  setEditable(editable: boolean) {
+    this.poll()
+    this.editable = editable
   }
 
   /** Whether the view holds nothing the file lacks, with no save on its way, so a reload loses

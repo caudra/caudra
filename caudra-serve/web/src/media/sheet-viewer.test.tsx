@@ -649,6 +649,17 @@ test("an agent turn that writes the workbook makes the view read-only with Stop,
   expect(disk.reads).toHaveLength(3)
 })
 
+test("an edit made just before an agent turn makes the view read-only is saved", async () => {
+  const disk = new Disk()
+  await opened(disk)
+
+  shownModel()!.edit(7)
+  runningTurn()
+  await elapse(SAVE_DELAY_MS)
+  expect(canEdit()).toBe(false)
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
 test.each<[string, (disk: Disk) => void, string]>([
   ["a workbook with features a save would drop", (disk) => void (disk.dropped = DROPPED), `${SHOWN_WITHOUT} ${DROPPED}. ${WOULD_LOSE}`],
   ["a workbook on a phone", onAPhone, ON_A_PHONE],

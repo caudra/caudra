@@ -46,7 +46,7 @@ beforeEach(() => {
   engine = new Engine()
   saver = new SheetSaver()
   saver.adopt(engine, LOADED, write)
-  saver.editable = true
+  saver.setEditable(true)
 })
 
 afterEach(() => {
@@ -148,7 +148,7 @@ test("a save that failed for another reason is tried again a second after the ne
 })
 
 test("what the engine queues while the view is read-only is never saved", async () => {
-  saver.editable = false
+  saver.setEditable(false)
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
@@ -156,6 +156,19 @@ test("what the engine queues while the view is read-only is never saved", async 
   expect(calls).toHaveLength(0)
   expect(saver.state()).toEqual({ status: "saved" })
   expect(saver.clean()).toBe(true)
+})
+
+test.each<[string, boolean, number[][]]>([
+  ["an edit made just before the view turns read-only is saved", true, [[1]]],
+  ["what the engine queued while the view was read-only stays dropped once it takes edits again", false, []],
+])("%s", async (_name, editable, saved) => {
+  saver.setEditable(editable)
+  engine.edit(1)
+  saver.setEditable(!editable)
+  jest.advanceTimersByTime(EDIT_POLL_MS + SAVE_DELAY_MS)
+  await settle()
+
+  expect(calls.map(({ bytes }) => bytes)).toEqual(saved)
 })
 
 test("a view that goes saves the edits it holds before its engine is freed", async () => {
