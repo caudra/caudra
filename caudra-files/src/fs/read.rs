@@ -424,6 +424,7 @@ mod anchored {
 
     use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
     use rustix::io::Errno;
+    use tracing::debug;
 
     use super::{SaveError, TEMP_PREFIX};
 
@@ -436,8 +437,6 @@ mod anchored {
     /// How many files a save locks in turn while renames keep moving another
     /// file into the place of the one it locked.
     const LOCK_ATTEMPTS: usize = 16;
-    /// What `flock` answers on a file system that takes no locks.
-    const NO_LOCKS: [Errno; 3] = [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP];
     const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
@@ -531,7 +530,7 @@ mod anchored {
         /// between this save's last check and its rename. Once locked, `name`
         /// must still name it, or the file now there is locked instead.
         /// `None` when no regular file is there to lock, which the save's own
-        /// check then judges, or the file system takes no locks.
+        /// check then judges, or the file system refuses the lock.
         /// [`ErrorKind::WouldBlock`] while another save holds it, since a
         /// holder may never let go and its rename makes this save stale anyway.
         fn lock(&self, name: &OsStr) -> Result<Option<File>, Error> {
@@ -541,9 +540,11 @@ mod anchored {
                 };
                 match file.try_lock() {
                     Ok(()) => {}
-                    Err(TryLockError::WouldBlock) => break,
-                    Err(TryLockError::Error(error)) if takes_no_locks(&error) => return Ok(None),
-                    Err(TryLockError::Error(error)) => return Err(error),
+                    Err(error) if saves_unlocked(&error) => {
+                        debug!(?name, %error, "saving without the lock the file system refused");
+                        return Ok(None);
+                    }
+                    Err(_) => break,
                 }
                 let named = self.read(name).and_then(|named| named.metadata());
                 if named
@@ -783,9 +784,12 @@ mod anchored {
         left.dev() == right.dev() && left.ino() == right.ino()
     }
 
-    fn takes_no_locks(error: &Error) -> bool {
-        error.kind() == ErrorKind::Unsupported
-            || Errno::from_io_error(error).is_some_and(|errno| NO_LOCKS.contains(&errno))
+    /// Whether a save goes on without a lock once `try_lock` failed with `error`: unless another
+    /// save holds the file. A file system may take no locks or refuse this one, as NFS answers
+    /// `EBADF` for an exclusive lock on a file open only for reading, and the lock only narrows
+    /// the race between a save's last check and its rename.
+    fn saves_unlocked(error: &TryLockError) -> bool {
+        !matches!(error, TryLockError::WouldBlock)
     }
 
     fn same_revision(left: &Metadata, right: &Metadata) -> bool {
@@ -802,12 +806,13 @@ mod anchored {
         use std::cell::{Cell, RefCell};
         use std::ffi::OsStr;
         use std::fs::{self, File, TryLockError};
+        use std::io::ErrorKind;
         use std::os::unix::fs::symlink;
 
         use tempfile::TempDir;
         use test_case::test_case;
 
-        use super::{Errno, Parent, SaveError};
+        use super::{Errno, Parent, SaveError, saves_unlocked};
 
         const FILE: &str = "policy.lua";
         const ORIGINAL: &str = "original policy\n";
@@ -914,6 +919,14 @@ mod anchored {
             assert!(matches!(result, Err(SaveError::Stale(_))), "{result:?}");
             assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+
+        #[test_case(TryLockError::WouldBlock, false ; "another_save_holds_the_file")]
+        #[test_case(TryLockError::Error(Errno::BADF.into()), true ; "nfs_refuses_a_descriptor_open_for_reading")]
+        #[test_case(TryLockError::Error(Errno::NOLCK.into()), true ; "no_lock_service")]
+        #[test_case(TryLockError::Error(ErrorKind::Unsupported.into()), true ; "no_locks_on_this_platform")]
+        fn only_a_lock_another_save_holds_stops_a_save(error: TryLockError, unlocked: bool) {
+            assert_eq!(saves_unlocked(&error), unlocked);
         }
     }
 }
