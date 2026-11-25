@@ -64,7 +64,9 @@ async function playedVersion(audio: Locator) {
   return new URL((await audio.getAttribute("src"))!, "http://localhost").searchParams.get("v")
 }
 
-/** The earliest twentieth of `audio` that nothing it buffered reaches. */
+/** The latest twentieth of `audio` that nothing it buffered reaches. The player reads ahead on the
+ * request it has open, so a seek just past what it buffered waits for that read instead of asking
+ * for a range of its own. */
 async function unbuffered(audio: Locator): Promise<number> {
   return audio.evaluate((element: HTMLAudioElement, margin) => {
     const { buffered, duration } = element
@@ -72,7 +74,7 @@ async function unbuffered(audio: Locator): Promise<number> {
       Array.from({ length: buffered.length }, (_, index) => index).some(
         (index) => buffered.start(index) - margin <= time && time <= buffered.end(index) + margin
       )
-    return Array.from({ length: 19 }, (_, index) => ((index + 1) * duration) / 20).find((time) => !reached(time)) ?? Number.NaN
+    return Array.from({ length: 19 }, (_, index) => ((index + 1) * duration) / 20).findLast((time) => !reached(time)) ?? Number.NaN
   }, BUFFER_MARGIN_SECONDS)
 }
 
@@ -119,8 +121,8 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
   await next.click()
   await expect(changed).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-changed.png`), animations: "disabled" })
-  await page.unroute(PREVIEW)
   for (const route of heldPdf) await route.continue()
+  await page.unroute(PREVIEW)
   await expect(text).toContainText(REWRITTEN_PAGE)
   await expect(changed).toHaveCount(0)
 
@@ -141,18 +143,23 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
 
   const heldWav = await holdProbes(page)
   await writeFile(join(root, WAV), largeWav(REWRITTEN_BYTES))
+  await expect.poll(() => heldWav.length, "the watch reads the changed file again").toBeGreaterThan(0)
+  const watched = heldWav.length
   const later = await unbuffered(audio)
   await audio.evaluate((element: HTMLAudioElement, time) => { element.currentTime = time }, later)
   await expect(changed).toBeVisible()
-  await page.unroute(PREVIEW)
+  // The watch's probe stays held until Reload's read supersedes it, or the tab would take the new
+  // version on its own and the Reload button with it.
   await changed.getByRole("button", { name: "Reload", exact: true }).click()
+  await expect.poll(() => heldWav.length, "Reload reads the file again").toBeGreaterThan(watched)
+  for (const route of heldWav) await route.continue()
+  await page.unroute(PREVIEW)
   await expect(changed).toHaveCount(0)
   await expect(audio).toHaveAttribute("src", VERSIONED_PLAY)
   expect(await playedVersion(audio)).not.toBe(first)
   await audio.evaluate((element: HTMLAudioElement) => element.play())
   await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.duration)).toBeCloseTo(seconds(REWRITTEN_BYTES), 0)
   await audio.evaluate((element: HTMLAudioElement) => element.pause())
-  for (const route of heldWav) await route.continue()
 
   await writeFile(
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-results.json`),
