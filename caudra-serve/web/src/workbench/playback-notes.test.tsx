@@ -12,6 +12,7 @@ import type { FileMedia } from "@/media/model"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { WorkbenchError } from "@/workbench/client"
 import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
+import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
 import { ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
@@ -196,6 +197,23 @@ test("a note on audio records the audio's length and the hash of the version the
   expect(played()).toBe(STREAMED)
   const source: SidecarSource = { name: "talk.wav", sha256: HASHES[STREAMED]!, media: "audio", duration: DURATION }
   expect(written(client)).toMatchObject({ source, notes: [{ id: "n1", target: { type: "audio", start: 1, end: 1 }, marks: [] }] })
+})
+
+test("a note the notes file refuses because it changed since it was read says so and keeps the marked stretch", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()), {
+    prepare: ({ write }) =>
+      write.mockImplementation(async () => {
+        throw new WorkbenchError(CHANGED, "changed")
+      })
+  })
+  const shown = toastsFromNow()
+  await press(player()!, "i", 1)
+  await press(player()!, "n", 9)
+  await until(() => shown().length > 0)
+
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_NOT_SAVED }])
+  expect(client.probe).toHaveBeenCalledTimes(1)
+  expect(document.body.textContent).toContain(markingPhrase({ start: 1 })!)
 })
 
 test("keys typed into a note's text, or pressed outside the tab, set nothing and add no note", async () => {
