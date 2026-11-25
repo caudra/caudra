@@ -73,6 +73,7 @@ use crate::remote_media;
 use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
+use crate::workbench::sheets::{SHEET_DROPPED_HEADER, SHEET_HASH_HEADER};
 use crate::workbench::{BINARY_HEADER, HASH_HEADER, STREAM_TICKET_PATH};
 use crate::{Ingress, Peer, console};
 
@@ -117,7 +118,7 @@ pub(crate) const FRAME_SANDBOX: &str =
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
-const NODE_REPLY_HEADERS: [HeaderName; 19] = [
+const NODE_REPLY_HEADERS: [HeaderName; 21] = [
     ACCEPT_RANGES,
     ALLOW,
     CACHE_CONTROL,
@@ -137,6 +138,8 @@ const NODE_REPLY_HEADERS: [HeaderName; 19] = [
     SEC_WEBSOCKET_PROTOCOL,
     BINARY_HEADER,
     HASH_HEADER,
+    SHEET_HASH_HEADER,
+    SHEET_DROPPED_HEADER,
 ];
 /// What a node's reply keeps beside [`NODE_REPLY_HEADERS`] when it opens a
 /// socket.

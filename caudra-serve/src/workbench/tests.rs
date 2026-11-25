@@ -72,6 +72,7 @@ mod conflict;
 mod hunk;
 mod intel;
 mod overview;
+mod sheets;
 mod upload;
 mod write_bytes;
 
@@ -388,6 +389,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 #[test_case("tree"; "tree")]
 #[test_case("read?path=hello.txt"; "read")]
+#[test_case("sheet?path=hello.txt"; "sheet")]
 #[test_case("quick-open?q=hello"; "quick_open")]
 #[test_case("git/status"; "status")]
 #[test_case("git/graph"; "graph")]
