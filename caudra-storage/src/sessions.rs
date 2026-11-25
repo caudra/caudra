@@ -689,13 +689,13 @@ pub struct StoredSheetVersions {
     /// a revert moves it, from one that stands where they were taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<ItemId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub versions: BTreeMap<String, MediaHash>,
 }
 
 impl StoredSheetVersions {
     pub fn is_empty(&self) -> bool {
-        self.versions.is_empty()
+        self.head.is_none() && self.versions.is_empty()
     }
 }
 
