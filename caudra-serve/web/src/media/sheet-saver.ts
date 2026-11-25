@@ -44,7 +44,8 @@ export class SheetSaver {
   private readonly landing = new Set<string>()
   private edited = false
   private failure: unknown = null
-  private flight: Promise<void> | null = null
+  /** The save on its way, which answers the hash of the file version it wrote. */
+  private flight: Promise<string> | null = null
   private queued: Promise<void> | null = null
   private last: Promise<void> | null = null
   private delay: ReturnType<typeof setTimeout> | undefined
@@ -130,6 +131,7 @@ export class SheetSaver {
 
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
    * edits it holds are saved first, once the save on its way ends, unless the file refused them.
+   * What it saves is settled as it lets go, so an engine the view shows next changes none of it.
    * Answers null when it leaves no save to wait for, or else a promise of the edits the file did
    * not take, or of null once it holds them all. */
   release(engine: SheetEngine): Promise<Unsaved | null> | null {
@@ -139,21 +141,26 @@ export class SheetSaver {
     clearTimeout(this.delay)
     this.poller = undefined
     this.engine = null
-    const write = this.write
-    if (write === null || (!this.edited && this.flight === null)) return null
+    const { write, edited, failure, flight, base } = this
+    if (write === null || (!edited && flight === null)) return null
     const bytes = new Uint8Array(engine.toBytes())
-    this.last = this.settled().then(async () => {
-      if (!this.edited) return
-      if (saveConflict(this.failure)) throw this.failure
-      await write(bytes, this.base)
-    })
+    const saved = flight ?? (failure === null ? Promise.resolve(base) : Promise.reject(failure))
+    this.last = saved.then(
+      async (hash) => {
+        if (edited) await write(bytes, hash)
+      },
+      async (error: unknown) => {
+        if (saveConflict(error)) throw error
+        await write(bytes, base)
+      }
+    )
     return this.last.then(
       () => null,
       (error: unknown) => ({ bytes, error })
     )
   }
 
-  private settled(): Promise<void> {
+  private settled(): Promise<unknown> {
     return (this.flight ?? Promise.resolve()).catch(() => {})
   }
 
@@ -168,9 +175,11 @@ export class SheetSaver {
       .then(
         (hash) => {
           this.landing.delete(hash)
-          if (generation !== this.generation) return
-          this.base = hash
-          this.failure = null
+          if (generation === this.generation) {
+            this.base = hash
+            this.failure = null
+          }
+          return hash
         },
         (error: unknown) => {
           if (generation === this.generation) {
@@ -185,7 +194,7 @@ export class SheetSaver {
         this.publish()
       })
     this.publish()
-    return this.flight
+    return this.flight.then(() => {})
   }
 
   private publish() {

@@ -207,7 +207,8 @@ class Disk {
     return hash
   }
 
-  /** Holds each save from here on until the function this answers runs. */
+  /** Holds each save from here on until the function this answers runs, then takes or refuses it
+   * for what the file holds by then. */
   holdSaves(): () => void {
     let answer = () => {}
     this.held = new Promise((resolve) => (answer = resolve))
@@ -245,8 +246,9 @@ class Disk {
     const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
     this.saves.push({ path, base, bytes })
     if (this.held) await this.held
-    if (base === null) return file ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
-    if (file?.hash !== base) return new Response(STALE, { status: 412 })
+    const saved = this.files.get(path)
+    if (base === null) return saved ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
+    if (saved?.hash !== base) return new Response(STALE, { status: 412 })
     return Response.json({ hash: this.write(path, bytes) })
   }
 }
@@ -258,13 +260,13 @@ function mount(item: SheetMedia = ITEM) {
 }
 
 /** Shows the worktree's workbook as the Files tab does, telling `onEdit` of edits, with the notes
- * `notes` keeps, and answers how to tell the view the file changed to the version `hash`, or to
- * hide it. */
+ * `notes` keeps, and answers how to tell the view the file changed to the version `hash`, to hide
+ * it, or to show it from the source `file`. */
 function mountLive(hash: string, onEdit?: () => void, notes?: NotesHost) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const show = (version: string, shown = true) => {
-    const live: LiveSheet = { file: FILE, path: `${ROOT}/${BOOK}`, hash: version }
+  const show = (version: string, shown = true, file = FILE) => {
+    const live: LiveSheet = { file, path: `${ROOT}/${BOOK}`, hash: version }
     act(() => root.render(inApp(<SheetViewer item={FILE_ITEM} live={live} shown={shown} onEdit={onEdit} notes={notes} />)))
   }
   show(hash)
@@ -804,6 +806,46 @@ test("a prompt sent while a going view's save is on its way is refused when the 
   act(() => mounted.pop()!.unmount())
   await expect(gate.pass(SESSION)).rejects.toEqual(new Error(CHANGED_REASON))
   expect([gate.holds(SESSION), leave()]).toEqual([false, false])
+})
+
+/** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
+ * from another source, as Show ignored files does, until the engine shows what it loaded. Answers
+ * how to let the held save answer. */
+async function reopenedDuringSave(disk: Disk) {
+  const show = await opened(disk)
+  const answer = disk.holdSaves()
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  await edit(8)
+  const edited = shownModel()
+  show(disk.hash(), true, { ...FILE, includeIgnored: true })
+  await settled(() => shownModel() !== edited)
+  return answer
+}
+
+test("a view shown from another source while its save is on its way saves the edits made since over the version that save wrote", async () => {
+  const disk = new Disk()
+  const answer = await reopenedDuringSave(disk)
+
+  answer()
+  await settle()
+  expect(disk.saves).toEqual([
+    { path: BOOK, base: "h1", bytes: [...LOADED, 7] },
+    { path: BOOK, base: "h2", bytes: [...LOADED, 7, 8] },
+  ])
+})
+
+test("a view shown from another source while its save is on its way keeps every edit in the page when the file refuses that save", async () => {
+  const disk = new Disk()
+  const answer = await reopenedDuringSave(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+  const shown = toastsFromNow()
+
+  answer()
+  await settle()
+  expect(disk.saves).toHaveLength(1)
+  expect(keptEdits.all().map(({ bytes }) => [...bytes])).toEqual([[...LOADED, 7, 8]])
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(BOOK) }])
 })
 
 /** Closes the view of the workbook, checks the page says its edits are not saved, and opens the
