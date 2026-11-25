@@ -1453,10 +1453,11 @@ version = 8
 # max_permission_mode = "auto"
 
 # What a hub reaches besides sessions: `workbench` for files, changes, and
-# search, `terminal`, `browser`, and `mail` for experimental agent messaging.
-# Services left out are refused.
+# search, `terminal`, `browser`, `mail` for experimental agent messaging, and
+# `memory` to sync the global memory collections this machine accepts from the
+# hub. Services left out are refused.
 # Type: string[].
-# services = ["workbench", "terminal", "browser", "mail"]
+# services = ["workbench", "terminal", "browser", "mail", "memory"]
 
 # Links `caudra node` and the TUI to a `caudra serve` of the same state on this
 # machine, through that server's socket.

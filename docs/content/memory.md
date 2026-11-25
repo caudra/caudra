@@ -194,6 +194,30 @@ Only you move a note between the project and a collection, or between two collec
 
 When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. It judges a global note only while `global_decisions` is on. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
 
+### Sync through a hub
+
+A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). A collection syncs to a node only once both sides agree. On the hub, share it with the node. On the node, accept it.
+
+```bash
+caudra memory collections share work <node>    # on the hub
+caudra memory collections accept work          # on the node
+caudra memory collections                      # on either, lists what is shared, accepted, or offered
+```
+
+`unshare` on the hub and `leave` on the node stop the sync, and the node keeps its copy. `accept` takes the collection from the one hub that offers it, and `--hub <hub>` names a hub by id or label when several do. In the TUI, `/memory accept <collection>` and `/memory leave <collection>` do the same on a node. The node keeps what it accepted in its state directory.
+
+The node also needs `memory` in [`[link] services`](/docs/configuration/#link), which the default list holds, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing. A machine with `[memory] global_dir` set neither syncs nor shares, because a file sync tool keeps that folder in step already.
+
+The files are the truth. Each machine keeps its own journal and summary tree, and only note files travel, matched by name. The hub numbers every change to a collection, and each edit names the version it started from. When two machines edit the same version, the first edit to reach the hub wins the note, and the other becomes a sibling note named `<name>.conflict-<node>-<time>.md`, which every machine gets. The [inspector](#the-inspector) shows a note the sync wrote as written on another machine.
+
+A node that cannot reach the hub queues its changes in its state directory and sends them once it links again. On each link it first applies the notes the hub forgot, then the deletes, then the notes that changed, and only then sends its queue. A change made through Caudra syncs right away. An edit made in another program syncs within 30 seconds.
+
+Only a delete made through Caudra, by the `memory` tool, the inspector, a dream, or a revert, travels to the other machines. A note file that goes missing in another way comes back from the hub. While the folder of a collection is missing, for example while its drive is unmounted, the node deletes nothing and sends nothing for it.
+
+[Forget](#forget) on any machine forgets the note on every machine, journal entries included. The hub keeps the Forget until every member applied it or was revoked. A queued edit of a forgotten note is dropped, so the note never comes back. A node that the hub revokes gets no more changes, and the hub refuses its writes. The node keeps its copy.
+
+Browsers and phones read the hub's collections through its [API](/docs/serve/#api) and keep no copy. Project memory, journals, summary trees, transcripts, and access counts never sync. Only the hub [dreams](/docs/learning/#dreams) over a synced collection.
+
 ## Reminders to save notes
 
 Models seldom write the first notes in a project on their own. While a project has few notes, the main session gets a one-time `# Save what you learned` reminder right after one of these events:

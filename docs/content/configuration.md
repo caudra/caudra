@@ -959,7 +959,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs |
 | `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
 | `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
-| `services` | string[] | `["workbench", "terminal", "browser", "mail"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, and `mail` for experimental agent messaging. Services left out are refused |
+| `services` | string[] | `["workbench", "terminal", "browser", "mail", "memory"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` to sync the global memory collections this machine accepts from the hub. Services left out are refused |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
 | `mail_hub` | string | the local server when `auto_local` is on, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one |
 
