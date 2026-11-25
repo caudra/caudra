@@ -29,6 +29,7 @@ const BOOK: SheetMedia = {
   preview: { sheet: "Q1", range: "A1:B1", rows: [["Item", "Cost"]] }
 }
 const PROJECT: Project = { id: "p1", root: ROOT, name: "project", sessions: [], worktrees: [{ id: WORKTREE, root: ROOT, branch: "main", main: true, sessions: [] }] }
+const FILE_ROUTE = `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -163,7 +164,7 @@ test("a workbook attaches the cells its call left, as text", async () => {
 })
 
 test.each<[string, string, string]>([
-  ["latest version opens its file in the session's worktree", "", `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`],
+  ["latest version opens its file in the session's worktree", "", FILE_ROUTE],
   ["pinned version opens the version its call stored", `&media=${FIRST}`, `/api/n/self/media/${FIRST}/sheet?${SESSION_FIELD}=${SESSION}`]
 ])("a workbook's %s", async (_name, search, workbook) => {
   const requests: string[] = []
@@ -172,6 +173,15 @@ test.each<[string, string, string]>([
   await settled(() => sheets().length > 0)
 
   expect(sheets()).toEqual([workbook])
+})
+
+test("a chat card's workbook offers Show latest at its only version, which opens the file on disk", async () => {
+  const requests: string[] = []
+  const { router } = await mount(`&media=${FIRST}`, [sheetCall("1", FIRST)], requests)
+  await click(SHOW_LATEST)
+  await settled(() => requests.includes(FILE_ROUTE))
+
+  expect(router.state.location.search).not.toHaveProperty("media")
 })
 
 test("the next version of the workbook the panel follows goes to the view already open", async () => {

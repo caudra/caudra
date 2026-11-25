@@ -57,7 +57,8 @@ export default function ArtifactsPanel() {
   const item = shown?.source?.type === "media"
     ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node, instance: shown.source.instance ?? instance } }
     : shown
-  const live = selection?.pinned === false && item?.kind === "sheet" ? liveSheet(item, worktree()) : null
+  const onDisk = item?.kind === "sheet" ? liveSheet(item, worktree()) : null
+  const live = selection?.pinned === false ? onDisk : null
   const show = (artifact: Artifact) => {
     setListing(false)
     setPanel(ARTIFACTS_PANEL, { artifact: artifact.id, media: undefined })
@@ -69,25 +70,27 @@ export default function ArtifactsPanel() {
           {listing ? <ArrowLeftIcon className="size-4" /> : <LayersIcon className="size-4" />}
           {`${ARTIFACTS} (${artifacts.length})`}
         </button>
-        {!listing && selection && selection.artifact.versions.length > 1 && (
+        {!listing && selection && (
           <>
-            <select
-              aria-label="Version"
-              className="h-8 rounded-md border bg-background px-2 text-xs"
-              value={selection.version}
-              onChange={(event) => {
-                const chosen = Number(event.target.value)
-                const latest = chosen === selection.artifact.versions.length - 1
-                setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
-              }}
-            >
-              {selection.artifact.versions.map((entry, index) => (
-                <option key={entry.origin} value={index}>
-                  {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
-                </option>
-              ))}
-            </select>
-            {selection.pinned && selection.version < selection.artifact.versions.length - 1 && (
+            {selection.artifact.versions.length > 1 && (
+              <select
+                aria-label="Version"
+                className="h-8 rounded-md border bg-background px-2 text-xs"
+                value={selection.version}
+                onChange={(event) => {
+                  const chosen = Number(event.target.value)
+                  const latest = chosen === selection.artifact.versions.length - 1
+                  setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
+                }}
+              >
+                {selection.artifact.versions.map((entry, index) => (
+                  <option key={entry.origin} value={index}>
+                    {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
+                  </option>
+                ))}
+              </select>
+            )}
+            {selection.pinned && (selection.version < selection.artifact.versions.length - 1 || onDisk !== null) && (
               <button className="media-action" onClick={() => show(selection.artifact)}>{SHOW_LATEST}</button>
             )}
           </>
