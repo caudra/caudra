@@ -181,6 +181,17 @@ function blobBase64(blob: Blob) {
   })
 }
 
+/** What `canvas` shows, as a PNG, or a JPEG when the PNG is over `maxBytes`. */
+export async function canvasPicture(canvas: HTMLCanvasElement, maxBytes: number) {
+  for (const [type, quality] of [[PNG], [JPEG, JPEG_QUALITY]] as const) {
+    const blob = await canvasBlob(canvas, type, quality)
+    if (!blob) throw new Error(MARKS_FAILED)
+    if (blob.size <= maxBytes)
+      return { mimeType: type, data: await blobBase64(blob), size: blob.size, width: canvas.width, height: canvas.height }
+  }
+  throw new Error(MARKED_IMAGE_TOO_LARGE)
+}
+
 /** `original` with `list` drawn in, as a PNG, or a JPEG when the PNG is over `maxBytes`. */
 async function renderMarked(original: Picture, list: Mark[], maxBytes: number) {
   const bitmap = await Promise.resolve()
@@ -196,13 +207,7 @@ async function renderMarked(original: Picture, list: Mark[], maxBytes: number) {
   bitmap?.close()
   if (!bitmap || !context) throw new Error(MARKS_FAILED)
   drawMarks(context, list, canvas)
-  for (const [type, quality] of [[PNG], [JPEG, JPEG_QUALITY]] as const) {
-    const blob = await canvasBlob(canvas, type, quality)
-    if (!blob) throw new Error(MARKS_FAILED)
-    if (blob.size <= maxBytes)
-      return { mimeType: type, data: await blobBase64(blob), size: blob.size, width: canvas.width, height: canvas.height }
-  }
-  throw new Error(MARKED_IMAGE_TOO_LARGE)
+  return canvasPicture(canvas, maxBytes)
 }
 
 /** `image` with `list` drawn on its original. With no marks it is the original again. */

@@ -72,13 +72,20 @@ const EXTENSIONS: Partial<Record<PreviewKind, string>> = {
   markdown: "md",
   sheet: "xlsx"
 }
-const IMAGE_EXTENSIONS: Record<string, string> = {
+/** The extensions of the types the media store serves images, audio and video as. */
+const SERVED_EXTENSIONS: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/gif": "gif",
   "image/webp": "webp",
   "image/avif": "avif",
-  "image/bmp": "bmp"
+  "image/bmp": "bmp",
+  "audio/wav": "wav",
+  "audio/ogg": "ogg",
+  "audio/flac": "flac",
+  "audio/mpeg": "mp3",
+  "video/mp4": "mp4",
+  "video/webm": "webm"
 }
 const UNSAFE_NAME = /[\\/:*?"<>|\u0000-\u001f]+/g
 const FALLBACK_NAME = "artifact"
@@ -149,10 +156,10 @@ export function autoOpens({ enabled, phone, panel, busy, dismissed }: AutoOpen):
   return panel === CLOSED_PANEL || (panel === ARTIFACTS_PANEL && !busy)
 }
 
-/** A file name for a copy of `item`, from its title and, for an image, the type it was served as. */
+/** A file name for a copy of `item`, from its title and, for an image, audio or video, the type it
+ * was served as. */
 export function artifactFileName(item: MediaItem, contentType?: string | null): string {
-  const extension =
-    item.kind === "image" ? IMAGE_EXTENSIONS[contentType?.split(";")[0].trim().toLowerCase() ?? ""] : EXTENSIONS[item.kind]
+  const extension = EXTENSIONS[item.kind] ?? SERVED_EXTENSIONS[contentType?.split(";")[0].trim().toLowerCase() ?? ""]
   const base = item.title.split("/").at(-1)?.replace(UNSAFE_NAME, " ").trim() || FALLBACK_NAME
   return !extension || base.toLowerCase().endsWith(`.${extension}`) ? base : `${base}.${extension}`
 }

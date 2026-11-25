@@ -45,6 +45,7 @@ const MAX_COLUMN = 16_384
 const MAX_ROW = 1_048_576
 const LETTERS = 26
 const FIRST_LETTER = "A".charCodeAt(0)
+const MILLISECONDS_PER_SECOND = 1000
 const TENTHS_PER_SECOND = 10
 const SECONDS_PER_MINUTE = 60
 const MINUTES_PER_HOUR = 60
@@ -135,17 +136,15 @@ export type NoteTarget = (
   Loose
 export type Note = { id: string; text?: string; created: string; target: NoteTarget; marks: Mark[] } & Loose
 export type ImageSource = Named & { media: "image"; width: number; height: number }
+export type PdfSource = Named & { media: "pdf"; pages: number }
+export type AudioSource = Named & { media: "audio"; duration?: number }
+export type VideoSource = Named & { media: "video"; duration?: number; width: number; height: number }
 export type SheetSource = Named & { media: "sheet" }
 /** The file the notes are on, as it was when they were last edited. A duration the file did not
  * report is left out. */
-export type SidecarSource = (
-  | ImageSource
-  | (Named & { media: "pdf"; pages: number })
-  | (Named & { media: "audio"; duration?: number })
-  | (Named & { media: "video"; duration?: number; width: number; height: number })
-  | SheetSource
-) &
-  Loose
+export type SidecarSource = (ImageSource | PdfSource | AudioSource | VideoSource | SheetSource) & Loose
+/** A stretch of audio or video, in seconds from its start. */
+export type Stretch = { start: number; end: number }
 export type Sidecar = { format: typeof SIDECAR_FORMAT; version: number; source: SidecarSource; notes: Note[] } & Loose
 /** A sidecar a newer Caudra wrote is shown but never written. */
 export type SidecarRead = { sidecar: Sidecar; readOnly: boolean }
@@ -208,9 +207,21 @@ export function serializeSidecar(sidecar: Sidecar): string {
   return `${JSON.stringify(sidecar, null, 2)}\n`
 }
 
-/** Every mark of `sidecar`, for the editor, each knowing its note. */
-export function sidecarMarks(sidecar: Sidecar | null): Mark[] {
-  return sidecar?.notes.flatMap((note) => note.marks.map((mark): Tagged => ({ ...mark, [NOTE]: note.id }))) ?? []
+/** Every mark of `sidecar`, for the editor, each knowing its note. With `page`, only those of the
+ * notes on that page of a PDF. */
+export function sidecarMarks(sidecar: Sidecar | null, page?: number): Mark[] {
+  const notes = sidecar?.notes.filter((note) => page === undefined || onPage(note.target, page)) ?? []
+  return notes.flatMap((note) => note.marks.map((mark): Tagged => ({ ...mark, [NOTE]: note.id })))
+}
+
+/** Whether `target` points at `page` of a PDF. */
+export function onPage(target: NoteTarget, page: number): boolean {
+  return target.type === "pdf" && target.page === page
+}
+
+/** How many more marks the notes on a file may carry beside those of `notes`. */
+export function marksLeft(notes: readonly Note[]): number {
+  return MAX_MARKS - notes.reduce((count, note) => count + note.marks.length, 0)
 }
 
 function around(marks: Mark[]): Box {
@@ -226,8 +237,11 @@ function around(marks: Mark[]): Box {
 }
 
 /** `sidecar`, or a new one for `source`, holding `list` as the editor hands it back. New notes are
- * stamped `created`. */
-export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource, created: string): Sidecar {
+ * stamped `created`. On a PDF the editor holds the marks of one `page`: the notes on other pages
+ * pass through, and new notes point at it. */
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource, created: string): Sidecar
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: PdfSource, created: string, page: number): Sidecar
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource | PdfSource, created: string, page?: number): Sidecar {
   const notes = sidecar?.notes ?? []
   const known = new Set(notes.map((note) => note.id))
   const grouped = new Map<string, Mark[]>()
@@ -238,13 +252,14 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSo
   }
   const kept = notes.flatMap((note): Note[] => {
     const marks = grouped.get(note.id)
-    if (!note.marks.length) return [note]
+    if (!note.marks.length || (page !== undefined && !onPage(note.target, page))) return [note]
     return marks ? [{ ...note, target: { ...note.target, box: around(marks) }, marks }] : []
   })
   let next = firstFreeNumber(kept)
-  const added = fresh.map(
-    (mark): Note => ({ id: `${NOTE_ID_PREFIX}${next++}`, created, target: { type: "image", box: around([mark]) }, marks: [mark] })
-  )
+  const added = fresh.map((mark): Note => {
+    const box = around([mark])
+    return { id: `${NOTE_ID_PREFIX}${next++}`, created, target: page === undefined ? { type: "image", box } : { type: "pdf", page, box }, marks: [mark] }
+  })
   return {
     ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
     source: { ...sidecar?.source, ...source },
@@ -266,6 +281,29 @@ export function withSheetNote(sidecar: Sidecar | null, range: string, source: Sh
 /** The number after the highest that numbers a note of `notes`. */
 function firstFreeNumber(notes: readonly Note[]): number {
   return Math.max(0, ...notes.map((note) => Number(NUMBERED_ID.exec(note.id)?.[1] ?? 0))) + 1
+}
+
+/** `seconds` to the millisecond, within the times a note may point at. */
+function noteTime(seconds: number): number {
+  return Math.min(MAX_SECONDS, Math.max(0, Math.round(seconds * MILLISECONDS_PER_SECOND) / MILLISECONDS_PER_SECOND))
+}
+
+/** `sidecar`, or a new one for `source`, with a new note on `stretch`, numbered after the others
+ * and stamped `created`. Times keep to the millisecond, and a duration that is no time a note may
+ * point at, such as the infinite one of a recording still being written, is left out. A note on
+ * video carries `marks` drawn on the frame at its start, and points at the area they cover. */
+export function withTimedNote(sidecar: Sidecar | null, source: AudioSource | VideoSource, stretch: Stretch, created: string, marks: Mark[] = []): Sidecar {
+  const notes = sidecar?.notes ?? []
+  const [start, end] = [noteTime(stretch.start), noteTime(stretch.end)]
+  const kept = carriesMarks(source.media) ? marks : []
+  const target: NoteTarget =
+    source.media === "audio" ? { type: "audio", start, end } : { type: "video", start, end, ...(kept.length > 0 && { box: around(kept) }) }
+  const duration = source.duration !== undefined && source.duration > 0 && source.duration <= MAX_SECONDS ? source.duration : undefined
+  return {
+    ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
+    source: { ...sidecar?.source, ...source, duration },
+    notes: [...notes, { id: `${NOTE_ID_PREFIX}${firstFreeNumber(notes)}`, created, target, marks: kept }]
+  }
 }
 
 /** `sidecar` with the note `id` holding `text`. */

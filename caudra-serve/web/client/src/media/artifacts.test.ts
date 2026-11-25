@@ -153,7 +153,10 @@ test.each<[MediaItem, string | undefined, string]>([
   [{ kind: "image", title: "Chart", source: { type: "media", sha256: FIRST, bytes: 1 } }, "image/jpeg", "Chart.jpg"],
   [{ kind: "image", title: "chart.png", source: { type: "media", sha256: FIRST, bytes: 1 } }, "image/png", "chart.png"],
   [{ kind: "svg", title: "", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "artifact.svg"],
-  [{ kind: "sheet", title: "budget", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "budget.xlsx"]
+  [{ kind: "sheet", title: "budget", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "budget.xlsx"],
+  [{ kind: "audio", title: "Attached audio", source: { type: "media", sha256: FIRST, bytes: 1 } }, "audio/wav", "Attached audio.wav"],
+  [{ kind: "video", title: "demo.webm", source: { type: "media", sha256: FIRST, bytes: 1 } }, "video/webm", "demo.webm"],
+  [{ kind: "video", title: "Clip", source: { type: "media", sha256: FIRST, bytes: 1 } }, "application/octet-stream", "Clip"]
 ])("a copy of %o served as %p is named %p", (item, contentType, name) => {
   expect(artifactFileName(item, contentType)).toBe(name)
 })

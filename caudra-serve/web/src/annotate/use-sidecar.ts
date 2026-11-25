@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
-import { parseSidecar, serializeSidecar, sidecarPath, type Media, type Sidecar, type SidecarRead } from "@/annotate/sidecar"
+import { MAX_MARKS } from "@/annotate/marks"
+import { MARKS_FULL, NOTES_FULL } from "@/annotate/playback"
+import { marksLeft, parseSidecar, serializeSidecar, sidecarPath, type Media, type Sidecar, type SidecarRead } from "@/annotate/sidecar"
 import { errorMessage } from "@/lib/error-message"
 import { WorkbenchError } from "@/workbench/client"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import type { Workbench } from "#web/workbench/use-workbench"
 
 export const NOTES_NOT_SAVED = "The notes changed on disk, so Caudra did not save this change. Check them, then try again."
+export const UNREADABLE_CHANGE = "This change would leave the notes file unreadable, so Caudra did not save it."
 /** The refusals of a write over notes that changed, or of a first save where notes appeared. */
 const CONFLICTS: ReadonlySet<number> = new Set([409, 412])
 const NOT_FOUND = 404
@@ -22,6 +25,14 @@ export type Notes =
 /** Whether `error` refused a write because the notes changed on disk, or appeared, since they were read. */
 export function isConflict(error: unknown): boolean {
   return error instanceof WorkbenchError && CONFLICTS.has(error.status)
+}
+
+/** The text of the notes file that holds `sidecar`. Throws why there is none when Caudra would not
+ * read that file back, so a write of it never leaves the notes unreadable. */
+function sidecarText(sidecar: Sidecar): string {
+  const text = serializeSidecar(sidecar)
+  if (parseSidecar(text)) return text
+  throw new Error(sidecar.notes.length > MAX_MARKS ? NOTES_FULL : marksLeft(sidecar.notes) < 0 ? MARKS_FULL : UNREADABLE_CHANGE)
 }
 
 /** The notes kept beside the file at `path`, read again whenever the watch says they changed. Notes
@@ -70,7 +81,7 @@ export function useSidecar(
 
   const save = (base: Notes, next: Sidecar) => {
     const turn = writes.current.then(async () => {
-      const text = serializeSidecar(next)
+      const text = sidecarText(next)
       const written = base.kind === "read" ? await client.write(notesPath, text, base.hash, includeIgnored) : await client.createFile(notesPath, text)
       latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
       setNotes(latest.current)
@@ -88,7 +99,7 @@ export function useSidecar(
       if (base.kind !== "read") return false
       const next = edit(base.sidecar)
       try {
-        const written = await client.write(notesPath, serializeSidecar(next), base.hash, includeIgnored)
+        const written = await client.write(notesPath, sidecarText(next), base.hash, includeIgnored)
         latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
         setNotes(latest.current)
         return true

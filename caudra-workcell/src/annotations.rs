@@ -6,13 +6,14 @@
 //! keep the two in step.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use caudra_agent::agent::tool_dispatch::unasked_read_target;
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::tools::{FILE_READ_TOOL_NAME, ToolContext};
-use caudra_files::fs::confined::open_no_follow;
+use caudra_files::fs::confined::{MAX_FILE_BYTES, open_no_follow};
 use caudra_files::fs::digest::sha256;
 use caudra_storage::paths::canonicalize_clean;
 use serde_json::{Map, Value, json};
@@ -164,7 +165,7 @@ pub(crate) enum Original {
 }
 
 /// Whether `path` names a sidecar.
-pub(crate) fn is_sidecar(path: &str) -> bool {
+fn is_sidecar(path: &str) -> bool {
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -178,11 +179,45 @@ pub(crate) fn describe_sidecar(text: &str, original: Original) -> Option<String>
     Some(sidecar(&value)?.describe(original))
 }
 
+/// The notes in the file a read returned from `path`, as [`describe_sidecar`]
+/// words them, when `path` names a sidecar. They come from the whole sidecar,
+/// whatever part of it the read showed, read up to the workbench's file bound
+/// without following a link.
+pub(crate) async fn sidecar_notes(ctx: &ToolContext, path: &str) -> Option<String> {
+    if !is_sidecar(path) {
+        return None;
+    }
+    let whole = PathBuf::from(path);
+    let text = smol::unblock(move || whole_text(&whole)).await?;
+    let original = original_state(ctx, path, &text).await;
+    describe_sidecar(&text, original)
+}
+
+/// The notes in a sidecar that a read on another host showed whole as `text`,
+/// worded without checking the file they are on, which only that host reaches.
+pub(crate) fn shown_sidecar_notes(path: &str, text: &str) -> Option<String> {
+    is_sidecar(path)
+        .then(|| describe_sidecar(text, Original::Unchecked))
+        .flatten()
+}
+
+/// The text of the file at the absolute `path`, opened without following a
+/// link or waiting on a FIFO, or `None` past [`MAX_FILE_BYTES`].
+fn whole_text(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    open_no_follow(path)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_FILE_BYTES).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// How the file the sidecar at `path` holding `text` is on compares with the
 /// one its notes were made on. Caudra hashes that file only when this agent
 /// could read it now without anyone being asked, so the answer never tells
 /// more about a file than reading it would.
-pub(crate) async fn original_state(ctx: &ToolContext, path: &str, text: &str) -> Original {
+async fn original_state(ctx: &ToolContext, path: &str, text: &str) -> Original {
     let Some(original) = path
         .strip_suffix(SIDECAR_SUFFIX)
         .filter(|_| is_sidecar(path))
@@ -784,7 +819,7 @@ fn one_line(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -797,7 +832,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Original, describe_sidecar, is_range, is_sidecar, one_line, original_sha256};
+    use super::{
+        MAX_FILE_BYTES, Original, describe_sidecar, is_range, is_sidecar, one_line,
+        original_sha256, whole_text,
+    };
 
     const PHOTO: &str = "photo.png";
     const PHOTO_CONTENT: &str = "a photo";
@@ -893,6 +931,27 @@ mod tests {
         let path = canonicalize_clean(directory.path()).join(PHOTO);
         place(&path);
         original_sha256(&path, &CancelToken::none())
+    }
+
+    fn past_the_bound(path: &Path) {
+        File::create(path)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+    }
+
+    /// A sidecar is read whole only within the workbench's file bound, and
+    /// never through a link swapped in for it after the read.
+    #[test_case(written => Some(PHOTO_CONTENT.to_owned()) ; "a_file")]
+    #[test_case(past_the_bound => None ; "a_file_past_the_bound")]
+    #[cfg_attr(unix, test_case(linked => None ; "a_link_in_place_of_the_file"))]
+    fn a_sidecar_is_read_whole_within_the_bound_and_never_through_a_link(
+        place: fn(&Path),
+    ) -> Option<String> {
+        let directory = TempDir::new().unwrap();
+        let path = canonicalize_clean(directory.path()).join(PHOTO);
+        place(&path);
+        whole_text(&path)
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { darkThemeVariables } from "@ironcalc/workbook"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { goNoteLabel, noteLabel, NO_NOTES } from "#web/annotate/notes-list"
 import { UNTITLED_SESSION } from "#web/chat/chat-pane"
@@ -13,7 +13,9 @@ import { appRouter } from "#web/router"
 import { shownEngine, STAND_IN_SHEETS, type StandInModel } from "#web/test/ironcalc"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { ATTACH_TO_CHAT, notesName } from "#web/workbench/image-notes"
-import { parseSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
+import { MAX_MARKS } from "@/annotate/marks"
+import { NOTES_FULL } from "@/annotate/playback"
+import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, serializeSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
@@ -26,7 +28,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
 import { WorkbenchError } from "@/workbench/client"
 import type { NotesHost } from "./sheet-notes"
-import { EDIT_POLL_MS, SAVE_DELAY_MS } from "./sheet-saver"
+import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
   ADD_NOTE,
@@ -34,11 +36,17 @@ import {
   ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   CHANGES,
+  DISCARD,
+  DISCARD_TITLE,
+  KEPT_CHANGED,
+  KEPT_COPY_DESCRIPTION,
+  KEPT_HINT,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
   NOT_SAVED,
   NOTES_STALE,
   ON_A_PHONE,
+  OPEN,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
@@ -57,6 +65,7 @@ import {
   UNSAVED,
   WOULD_LOSE,
   cellsName,
+  editsKept,
 } from "./sheet-words"
 
 const HASH = "a".repeat(64)
@@ -94,6 +103,7 @@ const STARTED_BYTES = [9]
 const TURN_END = 1_764_000_000_000
 const NOTES_PATH = sidecarPath(BOOK)
 const NOTE_TEXT = "Check the rent against the lease"
+const NOTE_CREATED = "2026-11-24T10:00:00.000Z"
 const MISSING = 404
 const RAISED_RENT = cellChange("B2", "content", "1300", 1300, { input: "1200", shown: "1,200" })
 const FOOD = cellChange("A3", "content", "Food", "Food")
@@ -124,6 +134,7 @@ beforeEach(async () => {
   })
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
   await router.load()
+  for (const entry of keptEdits.all()) keptEdits.drop(entry)
 })
 
 afterEach(async () => {
@@ -253,6 +264,7 @@ const status = () => document.querySelector('[data-testid="sheet-viewer"] [role=
 const engine = () => document.querySelector('[data-testid="engine"]')
 const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
+const kept = () => document.querySelector('[data-testid="sheet-kept"]')
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
 
@@ -341,9 +353,10 @@ function onAPhone() {
   spies.push(media)
 }
 
-/** The notes file beside the workbook, absent until a view writes it, and the notes it holds. */
-function notesFile() {
-  const kept: { text: string | null; writes: number } = { text: null, writes: 0 }
+/** The notes file beside the workbook, holding `text`, or absent until a view writes it, and the
+ * notes it holds. */
+function notesFile(text: string | null = null) {
+  const kept = { text, writes: 0 }
   const keep = async (_path: string, text: string) => {
     kept.text = text
     return { hash: `notes-${++kept.writes}` }
@@ -519,6 +532,24 @@ test("the change the view's own save made leaves the view as it is, and another 
   expect(shownEngine.freed).toBe(1)
 })
 
+test.each<[string, number[], number[], string | undefined]>([
+  ["reloads it", [], LOADED, undefined],
+  ["leaves the edits that wait, whose save then stops at a conflict", [8], [...LOADED, 7, 8], CHANGED_ON_DISK],
+])("a file back at a version the view saved over %s", async (_name, waiting, shown, refusal) => {
+  const disk = new Disk()
+  disk.hashes.set(String(LOADED), disk.hash())
+  const show = await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  show(disk.hash())
+  await edit(...waiting)
+  show(disk.write(BOOK, LOADED))
+  await elapse(SAVE_DELAY_MS)
+
+  expect([...shownModel()!.toBytes()]).toEqual(shown)
+  expect(conflict()?.querySelector("p")?.textContent).toBe(refusal)
+})
+
 test("a change on disk leaves the edits that wait for their save, which then stops at a conflict that holds every later edit", async () => {
   const disk = new Disk()
   const show = await opened(disk)
@@ -585,7 +616,7 @@ test("Save as copy offers a name its folder lacks, writes the edits there as a n
   expect(conflict()).toBeNull()
 })
 
-test("while edits wait or save, a prompt to any session waits for their save, and is refused when the file refuses it", async () => {
+test("while the view takes edits, a prompt to any session first saves them, even one the view has not seen yet, and is refused when the file refuses them", async () => {
   const held = new Map<string, { scope: GateScope; flush: Flush }>()
   store.setState({
     flushBeforeSend: (scope, key, flush) => {
@@ -593,24 +624,37 @@ test("while edits wait or save, a prompt to any session waits for their save, an
       return () => held.delete(key)
     },
   })
+  const flush = () => [...held.values()][0].flush()
   const disk = new Disk()
   const show = await opened(disk)
-  expect(held.size).toBe(0)
+  expect([...held.values()].map(({ scope }) => scope)).toEqual([EVERY_SESSION])
+  await act(flush)
+  expect(disk.saves).toEqual([])
 
-  await edit(7)
-  const [first] = [...held.values()]
-  expect(first.scope).toBe(EVERY_SESSION)
-  await act(() => first.flush())
+  shownModel()!.edit(7)
+  await act(flush)
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
-  await settle()
-  expect(held.size).toBe(0)
 
   await edit(8)
   show(disk.write(BOOK, OUTSIDE_EDIT))
-  const [second] = [...held.values()]
   let refusal: unknown = null
-  await act(() => second.flush().catch((error: unknown) => void (refusal = error)))
+  await act(() => flush().catch((error: unknown) => void (refusal = error)))
   expect(refusal).toEqual(new Error(`${BOOK} changed on disk since it was opened`))
+})
+
+test("a read-only view holds no prompt", async () => {
+  const held: string[] = []
+  store.setState({
+    flushBeforeSend: (_scope, key) => {
+      held.push(key)
+      return () => {}
+    },
+  })
+  serve(workbook()).release()
+  mount()
+  await settled(() => engine() !== null)
+
+  expect(held).toEqual([])
 })
 
 test("an agent turn that writes the workbook makes the view read-only with Stop, reloads it at each change, and lets it go at its end", async () => {
@@ -634,6 +678,17 @@ test("an agent turn that writes the workbook makes the view read-only with Stop,
   await elapse(RELOAD_DELAY_MS)
   expect([status(), canEdit()]).toEqual([SAVED, true])
   expect(disk.reads).toHaveLength(3)
+})
+
+test("an edit made just before an agent turn makes the view read-only is saved", async () => {
+  const disk = new Disk()
+  await opened(disk)
+
+  shownModel()!.edit(7)
+  runningTurn()
+  await elapse(SAVE_DELAY_MS)
+  expect(canEdit()).toBe(false)
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
 })
 
 test.each<[string, (disk: Disk) => void, string]>([
@@ -684,7 +739,7 @@ test("a save in one view of a file reloads the page's other views of it", async 
   expect(shownEngine.models.map((model) => [...model.toBytes()])).toEqual([[...LOADED, 7], LOADED, [...LOADED, 7]])
 })
 
-test("leaving the page while edits wait asks first, and saves them", async () => {
+test("leaving the page while edits wait asks first, even for one the view has not seen yet, and saves them", async () => {
   const disk = new Disk()
   await opened(disk)
   const leave = () => {
@@ -694,7 +749,7 @@ test("leaving the page while edits wait asks first, and saves them", async () =>
   }
   expect(leave()).toBe(false)
 
-  await edit(7)
+  shownModel()!.edit(7)
   expect(leave()).toBe(true)
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
@@ -709,6 +764,60 @@ test("a view that goes saves the edits it holds", async () => {
   act(() => mounted.pop()!.unmount())
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+/** Closes the view of the workbook, checks the page says its edits are not saved, and opens the
+ * workbook again. */
+async function reopened(disk: Disk) {
+  const shown = toastsFromNow()
+  act(() => mounted.pop()!.unmount())
+  await settle()
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(BOOK), description: KEPT_HINT, action: { label: OPEN } }])
+  mountLive(disk.hash())
+  await settled(() => kept() !== null)
+}
+
+test.each<[string, (disk: Disk) => Promise<unknown>]>([
+  ["the file refused before the view went", conflicted],
+  [
+    "the file refuses as the view goes",
+    async (disk) => {
+      await opened(disk)
+      shownModel()!.edit(7)
+      disk.write(BOOK, OUTSIDE_EDIT)
+    },
+  ],
+])("edits %s stay in the page, and the file's next view saves them as a copy and leaves the file as it is", async (_name, arrange) => {
+  const disk = new Disk()
+  await arrange(disk)
+  await reopened(disk)
+  expect(kept()?.querySelector("p")?.textContent).toBe(KEPT_CHANGED)
+
+  await act(async () => button(SAVE_AS_COPY, kept()!).click())
+  await settled(() => dialog()?.querySelector("input") != null)
+  expect(dialog()?.textContent).toContain(KEPT_COPY_DESCRIPTION)
+  await confirm(SAVE_COPY)
+
+  expect(disk.saves).toEqual([
+    { path: BOOK, base: "h1", bytes: [...LOADED, 7] },
+    { path: FIRST_COPY, base: null, bytes: [...LOADED, 7] },
+  ])
+  expect(disk.files.get(BOOK)?.bytes).toEqual(OUTSIDE_EDIT)
+  expect(kept()).toBeNull()
+})
+
+test("Discard asks first, then drops the edits a closed view kept and writes nothing", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  await reopened(disk)
+
+  await act(async () => button(DISCARD, kept()!).click())
+  expect(dialog()?.textContent).toContain(DISCARD_TITLE)
+  await confirm(DISCARD)
+
+  expect(kept()).toBeNull()
+  expect(disk.saves).toHaveLength(1)
+  expect(disk.files.get(BOOK)?.bytes).toEqual(OUTSIDE_EDIT)
 })
 
 test("the latest turn that wrote the workbook lists its changes beside the grid, under its session and when it ran, and a row selects its cell without drawing the grid anew", async () => {
@@ -834,12 +943,12 @@ test("Ask about selection saves the view's edits before it attaches the cells", 
 test("Ask about selection attaches nothing while the file refuses the view's edits, and says why", async () => {
   const disk = new Disk()
   await conflicted(disk)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await act(async () => button(ASK_ABOUT_SELECTION).click())
   await settle()
 
   expect(attached()).toEqual([])
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${BOOK} changed on disk since it was opened` }])
+  expect(shown()).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${BOOK} changed on disk since it was opened` }])
 })
 
 test("Add note keeps a note on the selected cells beside the workbook, which a later view reads back and selects", async () => {
@@ -863,6 +972,26 @@ test("Add note keeps a note on the selected cells beside the workbook, which a l
   await settled(() => noteField(1)?.value === NOTE_TEXT)
   await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${goNoteLabel(SELECT, 1)}"]`)!.click())
   expect(shownModel()!.view).toMatchObject({ sheet: 1, row: 4, column: 3, range: [4, 3, 6, 5] })
+})
+
+test("Add note on a workbook whose notes file holds the most notes it takes says so, and writes nothing", async () => {
+  const full: Sidecar = {
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: { name: BOOK, sha256: HASH, media: "sheet" },
+    notes: Array.from({ length: MAX_MARKS }, (_, index) => ({ id: `n${index + 1}`, created: NOTE_CREATED, target: { type: "sheet", range: PICKED_RANGE }, marks: [] })),
+  }
+  const notes = notesFile(serializeSidecar(full))
+  const disk = new Disk()
+  disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
+  await opened(disk, undefined, notes.host)
+  await settled(() => noteField(MAX_MARKS) !== null)
+  const shown = toastsFromNow()
+  await act(async () => button(ADD_NOTE).click())
+  await settle()
+
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_FULL }])
+  expect(notes.sidecar()).toEqual(full)
 })
 
 test("once the workbook changes after its notes, they say so in a quiet line, and Attach to chat tells the model", async () => {

@@ -15,12 +15,15 @@ import {
   sidecarMarks,
   sidecarPath,
   withNoteText,
-  withoutNote,
   withSheetNote,
+  withTimedNote,
+  withoutNote,
+  type AudioSource,
   type ImageSource,
   type Original,
   type SheetSource,
-  type Sidecar
+  type Sidecar,
+  type VideoSource
 } from "./sidecar"
 
 interface Case {
@@ -42,6 +45,8 @@ const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, wi
 const ARROW: Mark = { kind: "arrow", color: "blue", size: "small", from: { x: 0, y: 0 }, to: { x: 50, y: 60 } }
 const MARKER: Mark = { kind: "marker", color: "green", size: "large", at: { x: 5, y: 6 }, n: 1 }
 const TEXT_ONLY = { id: "agent-1", text: "check the logo", created: CREATED, target: { type: "image" as const, box: { x: 1, y: 2, width: 3, height: 4 } }, marks: [] }
+const AUDIO: AudioSource = { name: "talk.wav", sha256: "a".repeat(64), media: "audio", duration: 754.2 }
+const VIDEO: VideoSource = { name: "demo.webm", sha256: "a".repeat(64), media: "video", duration: 63.5, width: 1920, height: 1080 }
 
 function sidecar(extra: object = {}): Sidecar {
   return {
@@ -162,6 +167,46 @@ test("a removed note takes its marks with it", () => {
   const removed = withoutNote(sidecar(), "n1")
   expect(removed.notes.map((note) => note.id)).toEqual(["n2"])
   expect(removed.notes.flatMap((note) => note.marks)).toEqual([ARROW])
+})
+
+test("a first note on audio starts a sidecar, with its times to the millisecond", () => {
+  const added = withTimedNote(null, AUDIO, { start: 42.12345, end: 45.5 }, CREATED)
+  expect(added).toEqual({
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: AUDIO,
+    notes: [{ id: "n1", created: CREATED, target: { type: "audio", start: 42.123, end: 45.5 }, marks: [] }]
+  })
+  expect(parseSidecar(serializeSidecar(added))?.sidecar).toEqual(added)
+})
+
+test("a note on video carries the marks drawn on its frame and points at the area they cover", () => {
+  const first = withTimedNote(null, VIDEO, { start: 12.5, end: 15 }, CREATED)
+  const { notes } = withTimedNote(first, VIDEO, { start: 20, end: 20 }, LATER, [BOX, ARROW])
+  expect(notes).toEqual([
+    { id: "n1", created: CREATED, target: { type: "video", start: 12.5, end: 15 }, marks: [] },
+    { id: "n2", created: LATER, target: { type: "video", start: 20, end: 20, box: { x: 10, y: 20, width: 40, height: 40 } }, marks: [BOX, ARROW] }
+  ])
+})
+
+test("a note on audio carries no marks", () => {
+  expect(withTimedNote(null, AUDIO, { start: 1, end: 2 }, CREATED, [BOX]).notes[0]?.marks).toEqual([])
+})
+
+test("a new note on audio is numbered after the others, and records the audio as it is now", () => {
+  const kept = { ...withTimedNote(null, AUDIO, { start: 1, end: 2 }, CREATED), app: { theme: "dark" } }
+  const changed: AudioSource = { ...AUDIO, sha256: "b".repeat(64), duration: 800 }
+  const added = withTimedNote(kept, changed, { start: 3, end: 4 }, LATER)
+  expect(added.notes.map((note) => note.id)).toEqual(["n1", "n2"])
+  expect(added.source).toEqual(changed)
+  expect(added.app).toEqual({ theme: "dark" })
+})
+
+test.each([Number.POSITIVE_INFINITY, Number.NaN, 2_000_000])("a duration of %p is left out of what the notes file records", (duration) => {
+  const kept = withTimedNote(null, AUDIO, { start: 1, end: 2 }, CREATED)
+  const written = JSON.parse(serializeSidecar(withTimedNote(kept, { ...AUDIO, duration }, { start: 3, end: 4 }, LATER)))
+  expect(written.source).toEqual({ name: AUDIO.name, sha256: AUDIO.sha256, media: "audio" })
+  expect(parseSidecar(JSON.stringify(written))).not.toBeNull()
 })
 
 test("the tags that tie marks to notes never reach the file", () => {

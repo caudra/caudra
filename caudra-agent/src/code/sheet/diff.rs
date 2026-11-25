@@ -16,8 +16,11 @@ use super::{SheetAction, SheetCell};
 
 /// Cells the rendered diff lists one by one before it summarizes the rest.
 const MAX_CELL_LINES: usize = 40;
-/// The rendered diff's size, beyond which it summarizes.
+/// The size of the lines a rendered diff lists one by one, beyond which it summarizes.
 const MAX_RENDERED_BYTES: usize = 2048;
+/// The size of a rendered diff as a whole, heading and summaries included, beyond which it
+/// leaves lines out.
+pub const MAX_REMINDER_BYTES: usize = 4096;
 /// The largest table a row alignment builds; past it, rows pair by position.
 const MAX_ALIGN_CELLS: usize = 1_000_000;
 /// How much of a cell's text a line quotes.
@@ -50,6 +53,14 @@ impl Computed {
             Self::Bool(value) => serde_json::Value::Bool(*value),
         }
     }
+
+    /// The bytes of text the value holds.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Text(text) | Self::Error(text) => text.len(),
+            Self::Empty | Self::Number(_) | Self::Bool(_) => 0,
+        }
+    }
 }
 
 /// One cell: what was typed into it, what it computes to, how its format shows that, and its
@@ -60,6 +71,13 @@ pub struct CellState {
     pub value: Computed,
     pub shown: String,
     pub style: String,
+}
+
+impl CellState {
+    /// The bytes of text the cell's state holds.
+    pub fn text_len(&self) -> usize {
+        self.input.len() + self.value.text_len() + self.shown.len() + self.style.len()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -176,24 +194,26 @@ impl BookDiff {
     }
 
     /// The diff for the model under `heading`, at most about 40 cells and 2 KB, with the rest
-    /// summarized per sheet and a `sheet.read` of the first range it left out.
+    /// summarized per sheet and a `sheet.read` of the first range it left out. The whole text
+    /// stays within [`MAX_REMINDER_BYTES`]: past that, it ends with a line counting the lines it
+    /// left out.
     pub fn render(&self, heading: &str, path: &str) -> String {
         let mut text = format!("{heading}\n{DATA_NOTE}\n");
+        let mut budget = Budget::after(&text);
         for name in &self.added {
-            let _ = writeln!(text, "Sheet {} added", quote(name));
+            budget.summary(&mut text, format!("Sheet {} added", quote(name)));
         }
         for name in &self.removed {
-            let _ = writeln!(text, "Sheet {} removed", quote(name));
+            budget.summary(&mut text, format!("Sheet {} removed", quote(name)));
         }
-        let mut budget = Budget::default();
         let mut values = Vec::new();
         let mut omitted: Vec<(String, usize, Rect)> = Vec::new();
         for sheet in &self.sheets {
             for run in &sheet.inserted {
-                budget.push(&mut text, rows_line(&sheet.name, run, "inserted", "down"));
+                budget.listed(&mut text, rows_line(&sheet.name, run, "inserted", "down"));
             }
             for run in &sheet.deleted {
-                budget.push(&mut text, rows_line(&sheet.name, run, "deleted", "up"));
+                budget.listed(&mut text, rows_line(&sheet.name, run, "deleted", "up"));
             }
             let mut left_out = Omitted::default();
             let mut formatted = Omitted::default();
@@ -209,7 +229,7 @@ impl BookDiff {
                 }
             }
             if let Some(rect) = formatted.rect {
-                budget.force(
+                budget.summary(
                     &mut text,
                     format!(
                         "Formatting changed in {} {}: {}",
@@ -234,7 +254,7 @@ impl BookDiff {
             }
         }
         if !shown_values.is_empty() {
-            budget.force(
+            budget.summary(
                 &mut text,
                 format!(
                     "Values that changed as a result: {}",
@@ -248,34 +268,55 @@ impl BookDiff {
             }
         }
         for (sheet, count, rect) in &omitted {
-            let _ = writeln!(
-                text,
-                "{count} more {} changed in {}",
-                cells_word(*count),
-                qualified(sheet, rect)
+            budget.summary(
+                &mut text,
+                format!(
+                    "{count} more {} changed in {}",
+                    cells_word(*count),
+                    qualified(sheet, rect)
+                ),
             );
         }
         if let Some((sheet, _, rect)) = omitted.first() {
-            let _ = writeln!(
-                text,
-                "Read them with sheet.{}({}, {}).",
-                SheetAction::Read.name(),
-                quote_unbounded(path),
-                quote_unbounded(&qualified(sheet, rect))
+            budget.summary(
+                &mut text,
+                format!(
+                    "Read them with sheet.{}({}, {}).",
+                    SheetAction::Read.name(),
+                    quote_unbounded(path),
+                    quote_unbounded(&qualified(sheet, rect))
+                ),
             );
+        }
+        if budget.left_out > 0 {
+            text.push_str(&left_out_line(budget.left_out));
         }
         text.trim_end().to_owned()
     }
 }
 
-/// How many cell lines and bytes the rendered diff has left.
-#[derive(Default)]
+/// What the rendered diff has left: cell lines and their bytes, and room for any line, less what
+/// the closing line that counts the lines left out takes.
 struct Budget {
     lines: usize,
     bytes: usize,
+    room: usize,
+    left_out: usize,
 }
 
 impl Budget {
+    /// The budget of a rendered diff that starts with `text`.
+    fn after(text: &str) -> Self {
+        let closing = left_out_line(usize::MAX).len();
+        Self {
+            lines: 0,
+            bytes: 0,
+            room: MAX_REMINDER_BYTES.saturating_sub(text.len() + closing),
+            left_out: 0,
+        }
+    }
+
+    /// Takes `bytes` of the cell lines' budget.
     fn take(&mut self, bytes: usize) -> bool {
         if self.lines >= MAX_CELL_LINES || self.bytes + bytes > MAX_RENDERED_BYTES {
             return false;
@@ -285,21 +326,43 @@ impl Budget {
         true
     }
 
+    /// A cell line, shown while both budgets have room for it.
     fn push(&mut self, text: &mut String, line: String) -> bool {
-        let taken = self.take(line.len() + 1);
+        let taken = line.len() < self.room && self.take(line.len() + 1);
         if taken {
-            text.push_str(&line);
-            text.push('\n');
+            self.write(text, &line);
         }
         taken
     }
 
-    /// A summary line, which shows whatever the budget says.
-    fn force(&mut self, text: &mut String, line: String) {
-        self.bytes += line.len() + 1;
-        text.push_str(&line);
+    /// A cell line that no summary counts, so the closing line counts it when it is left out.
+    fn listed(&mut self, text: &mut String, line: String) {
+        if !self.push(text, line) {
+            self.left_out += 1;
+        }
+    }
+
+    /// A summary line, shown while there is room for it, and counted as left out past that.
+    fn summary(&mut self, text: &mut String, line: String) {
+        match line.len() < self.room {
+            true => self.write(text, &line),
+            false => self.left_out += 1,
+        }
+    }
+
+    fn write(&mut self, text: &mut String, line: &str) {
+        self.room -= line.len() + 1;
+        text.push_str(line);
         text.push('\n');
     }
+}
+
+fn left_out_line(count: usize) -> String {
+    let lines = match count {
+        1 => "line",
+        _ => "lines",
+    };
+    format!("{count} more {lines} of this diff left out.")
 }
 
 #[derive(Default)]
@@ -748,6 +811,8 @@ mod tests {
 
     const PATH: &str = "reports/budget.xlsx";
     const HEADING: &str = "# Sheet changed: reports/budget.xlsx";
+    const MANY_SHEETS: usize = 1_000;
+    const SHEET_PREFIX: &str = "Region";
 
     /// Rows of typed cells from column A.
     fn sheet(rows: &[&[&str]]) -> Snapshot {
@@ -764,7 +829,7 @@ mod tests {
                     })
             })
             .collect();
-        book(&cells).snapshot()
+        book(&cells).snapshot().unwrap()
     }
 
     fn render(before: &[&[&str]], after: &[&[&str]]) -> String {
@@ -844,18 +909,18 @@ mod tests {
     #[test]
     fn an_edit_put_back_shows_nothing() {
         let mut book = book(&[(1, 1, "1200")]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         book.set(0, 1, 1, &CellInput::Number(1350.0)).unwrap();
         book.set(0, 1, 1, &CellInput::Typed("1200".to_owned()))
             .unwrap();
         book.evaluate().unwrap();
-        assert!(diff(&before, &book.snapshot()).is_empty());
+        assert!(diff(&before, &book.snapshot().unwrap()).is_empty());
     }
 
     #[test]
     fn formatting_alone_reads_as_one_line() {
         let mut book = book(&[(1, 1, "1"), (2, 1, "2")]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         let bold = Format {
             bold: Some(true),
             ..Format::default()
@@ -863,7 +928,7 @@ mod tests {
         for row in 1..=2 {
             book.format(0, row, 1, &bold).unwrap();
         }
-        let changes = diff(&before, &book.snapshot());
+        let changes = diff(&before, &book.snapshot().unwrap());
         assert_eq!(
             changes.render(HEADING, PATH),
             body(&["Formatting changed in 2 cells: Q1!A1:A2"])
@@ -872,7 +937,7 @@ mod tests {
 
     #[test]
     fn a_large_diff_is_summarized_with_a_pointer_to_read() {
-        let before = book(&[]).snapshot();
+        let before = book(&[]).snapshot().unwrap();
         let cells: Vec<(i32, i32, String)> = (1..=100)
             .flat_map(|row| (1..=3).map(move |column| (row, column, format!("{row}"))))
             .collect();
@@ -880,14 +945,61 @@ mod tests {
             .iter()
             .map(|(row, column, input)| (*row, *column, input.as_str()))
             .collect();
-        let text = diff(&before, &book(&borrowed).snapshot()).render(HEADING, PATH);
-        assert!(text.len() < MAX_RENDERED_BYTES * 2, "{text}");
+        let text = diff(&before, &book(&borrowed).snapshot().unwrap()).render(HEADING, PATH);
+        assert!(text.len() <= MAX_REMINDER_BYTES, "{text}");
         assert!(text.contains("more cells changed in Q1!"), "{text}");
         assert!(
             text.ends_with(&format!(
                 "Read them with sheet.read(\"{PATH}\", \"Q1!A14:C100\")."
             )),
             "{text}"
+        );
+    }
+
+    fn many_sheets() -> impl Iterator<Item = String> {
+        (0..MANY_SHEETS).map(|index| format!("{SHEET_PREFIX}{index}"))
+    }
+
+    fn added_sheets() -> BookDiff {
+        BookDiff {
+            added: many_sheets().collect(),
+            ..BookDiff::default()
+        }
+    }
+
+    fn formatted_sheets() -> BookDiff {
+        let formatted = CellChange {
+            row: 1,
+            column: 1,
+            kind: ChangeKind::Format,
+            before: None,
+            after: None,
+            label: None,
+        };
+        BookDiff {
+            sheets: many_sheets()
+                .map(|name| SheetDiff {
+                    name,
+                    cells: vec![formatted.clone()],
+                    ..SheetDiff::default()
+                })
+                .collect(),
+            ..BookDiff::default()
+        }
+    }
+
+    #[test_case(added_sheets() ; "added_sheets")]
+    #[test_case(formatted_sheets() ; "sheets_with_formatting_changes")]
+    fn a_diff_of_many_sheets_counts_the_lines_it_leaves_out(changes: BookDiff) {
+        let text = changes.render(HEADING, PATH);
+        assert!(text.len() <= MAX_REMINDER_BYTES, "{}", text.len());
+        let shown = text
+            .lines()
+            .filter(|line| line.contains(SHEET_PREFIX))
+            .count();
+        assert_eq!(
+            text.lines().last(),
+            Some(left_out_line(MANY_SHEETS - shown).as_str())
         );
     }
 
@@ -900,10 +1012,10 @@ mod tests {
     #[test]
     fn a_new_sheet_is_named() {
         let mut book = book(&[]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         let _ = book;
         book = Book::create(&["Q1".to_owned(), "Q2".to_owned()]).unwrap();
-        assert_eq!(diff(&before, &book.snapshot()).added, ["Q2"]);
+        assert_eq!(diff(&before, &book.snapshot().unwrap()).added, ["Q2"]);
     }
 
     use crate::code::sheet::Book;

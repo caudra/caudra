@@ -19,6 +19,13 @@ export const COPY_DESCRIPTION = "Your edits go to a new file beside this one. Th
 export const RELOAD = "Reload"
 export const RELOAD_TITLE = "Reload from disk?"
 export const RELOAD_DESCRIPTION = "Your unsaved edits will be replaced by the file on disk."
+export const KEPT_HINT = "Open the file to save them as a copy or discard them. Reloading the page loses them."
+export const KEPT_CHANGED = "The file changed on disk, so your edits in a closed view of it are not saved."
+export const KEPT_NOT_SAVED = "Your edits in a closed view of this file are not saved"
+export const KEPT_COPY_DESCRIPTION = "The edits from the closed view go to a new file beside this one. This file stays as it is."
+export const DISCARD = "Discard"
+export const DISCARD_TITLE = "Discard the edits from the closed view?"
+export const DISCARD_DESCRIPTION = "Caudra drops them and leaves the file as it is."
 export const RETRY = "Retry"
 export const OPEN = "Open"
 export const ASK_ABOUT_SELECTION = "Ask about selection"
@@ -62,4 +69,9 @@ export function formatLine(count: number, range: string): string {
 /** The name of the cells `range` of the workbook `name` attached to the chat. */
 export function cellsName(name: string, range: string): string {
   return `${name} ${range}`
+}
+
+/** What the page says when a view of the workbook `name` closes with edits the file did not take. */
+export function editsKept(name: string): string {
+  return `Your edits to ${name} are not saved`
 }

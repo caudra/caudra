@@ -9,11 +9,14 @@ pub mod edit;
 pub mod grid;
 pub mod output;
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 use caudra_files::fs::confined;
 use thiserror::Error;
+
+use crate::code::gateway::MAX_RESULT_BYTES;
 
 pub use book::Book;
 pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
@@ -40,6 +43,12 @@ pub const MAX_GRID_BYTES: usize = 1024 * 1024;
 pub const MAX_EDIT_CELLS: usize = 20_000;
 /// The most cells one read returns.
 pub const MAX_READ_CELLS: usize = 5_000;
+/// The most text the cells of one read may hold, values and formulas together: no more than a
+/// snippet can receive.
+pub const MAX_READ_BYTES: usize = MAX_RESULT_BYTES;
+/// The most text a workbook's cells may hold together, as typed, computed and shown, for a call
+/// to compare one version of them with another.
+pub const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SheetError {
@@ -61,6 +70,14 @@ pub enum SheetError {
         "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
     )]
     TooManyReadCells { range: String, cells: u64 },
+    #[error(
+        "the cells of {0} hold more than {MAX_READ_BYTES} bytes of text, more than a snippet can receive. Read a smaller range"
+    )]
+    TooMuchReadText(String),
+    #[error(
+        "the workbook's cells hold more than {MAX_CELL_TEXT_BYTES} bytes of text, more than sheet can compare"
+    )]
+    TooMuchCellText,
     #[error("not a readable .xlsx workbook: {0}")]
     Archive(String),
     #[error("{0}")]
@@ -107,20 +124,26 @@ impl From<io::Error> for SheetError {
 /// link or waiting for a FIFO's writer, and read no further than one byte past
 /// [`MAX_FILE_BYTES`], so a file that grows while it is read is refused too.
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
-    let shown = || path.display().to_string();
-    let file = confined::open_no_follow(path).map_err(|error| match error {
-        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-            SheetError::Missing(shown())
-        }
-        confined::Error::Io(error) => SheetError::Io(error.to_string()),
-        _ => SheetError::NotAFile(shown()),
-    })?;
+    let file = open_workbook(path)?;
     let size = file.metadata()?.len();
     within_bound(size)?;
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     within_bound(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+/// The workbook file at the absolute canonical `path`, opened without following a link or
+/// waiting for a FIFO's writer.
+pub fn open_workbook(path: &Path) -> Result<File, SheetError> {
+    let shown = || path.display().to_string();
+    confined::open_no_follow(path).map_err(|error| match error {
+        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            SheetError::Missing(shown())
+        }
+        confined::Error::Io(error) => SheetError::Io(error.to_string()),
+        _ => SheetError::NotAFile(shown()),
+    })
 }
 
 /// Refuses a path that names no `.xlsx` workbook, telling an OpenDocument spreadsheet apart.

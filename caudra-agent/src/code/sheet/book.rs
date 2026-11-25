@@ -2,6 +2,7 @@
 //! saved back to `.xlsx` bytes.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 
 use ironcalc::base::Model;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 
 use super::address::Rect;
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
-use super::{MAX_CELLS, MAX_ENGINE_BYTES, SheetError, archive};
+use super::{MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, SheetError, archive};
 
 const BOOK_NAME: &str = "workbook";
 const ENGINE_BYTES: &str = "the workbook's engine encoding";
@@ -317,7 +318,9 @@ impl Book {
         })
     }
 
-    pub fn snapshot(&self) -> Snapshot {
+    /// The state of every cell, refused once their text passes [`MAX_CELL_TEXT_BYTES`] together,
+    /// so cells that each repeat one long text cannot multiply it without bound.
+    pub fn snapshot(&self) -> Result<Snapshot, SheetError> {
         let mut sheets: Vec<SheetSnapshot> = self
             .sheet_names()
             .into_iter()
@@ -326,10 +329,15 @@ impl Book {
                 rows: BTreeMap::new(),
             })
             .collect();
+        let mut text = 0;
         for cell in self.model.get_all_cells() {
             let Some(state) = self.state(cell.index, cell.row, cell.column) else {
                 continue;
             };
+            text += state.text_len();
+            if text > MAX_CELL_TEXT_BYTES {
+                return Err(SheetError::TooMuchCellText);
+            }
             if let Some(sheet) = sheets.get_mut(cell.index as usize) {
                 sheet
                     .rows
@@ -338,12 +346,18 @@ impl Book {
                     .insert(cell.column, state);
             }
         }
-        Snapshot { sheets }
+        Ok(Snapshot { sheets })
     }
 }
 
+/// A key that tells `style` apart from other styles in a few bytes, however long its number
+/// format or font name, so many cells sharing one style keep the snapshot small.
 fn style_key(style: &Style) -> String {
-    serde_json::to_string(style).unwrap_or_default()
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(style)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 #[cfg(test)]
@@ -353,6 +367,11 @@ pub(super) mod tests {
     use super::*;
 
     const SHEET: &str = "Q1";
+    pub const LONG_TEXT_BYTES: usize = 1024 * 1024;
+    const LONG_TEXT: &str = "x";
+    const REPEAT_LONG_TEXT: &str = "=A1";
+    const LONG_FORMAT_BYTES: usize = 4096;
+    const LONG_FORMAT_DIGIT: &str = "0";
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
         let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
@@ -362,6 +381,40 @@ pub(super) mod tests {
         }
         book.evaluate().unwrap();
         book
+    }
+
+    /// A long text in A1, and below each other in column B, `copies` formulas that compute it,
+    /// so the cells hold the text many times though the file holds it once.
+    pub fn repeating(copies: usize) -> Book {
+        let text = LONG_TEXT.repeat(LONG_TEXT_BYTES);
+        let rows = 1..=i32::try_from(copies).unwrap();
+        let cells: Vec<(i32, i32, &str)> = [(1, 1, text.as_str())]
+            .into_iter()
+            .chain(rows.map(|row| (row, 2, REPEAT_LONG_TEXT)))
+            .collect();
+        book(&cells)
+    }
+
+    #[test]
+    fn a_snapshot_refuses_cells_whose_text_passes_the_bound_together() {
+        let copies = MAX_CELL_TEXT_BYTES / (2 * LONG_TEXT_BYTES) + 1;
+        assert_eq!(
+            repeating(copies).snapshot(),
+            Err(SheetError::TooMuchCellText)
+        );
+    }
+
+    #[test]
+    fn a_long_number_format_keys_a_cell_style_in_a_few_bytes() {
+        let mut book = book(&[(1, 1, "1")]);
+        let format = Format {
+            number: Some(LONG_FORMAT_DIGIT.repeat(LONG_FORMAT_BYTES)),
+            ..Format::default()
+        };
+        book.format(0, 1, 1, &format).unwrap();
+        let style = book.state(0, 1, 1).unwrap().style;
+        assert!(!style.is_empty());
+        assert!(style.len() < LONG_FORMAT_BYTES, "{style}");
     }
 
     #[test_case("1200", Computed::Number(1200.0) ; "number")]
@@ -401,7 +454,7 @@ pub(super) mod tests {
         .unwrap();
         let loaded = Book::load(&book.save().unwrap()).unwrap();
         assert_eq!(loaded.sheet_names(), [SHEET]);
-        assert_eq!(loaded.snapshot(), book.snapshot());
+        assert_eq!(loaded.snapshot().unwrap(), book.snapshot().unwrap());
         assert_eq!(loaded.state(0, 1, 2).unwrap().shown, "4.00");
         assert!(loaded.dropped().is_empty());
     }
@@ -410,7 +463,7 @@ pub(super) mod tests {
     fn engine_bytes_load_back() {
         let book = book(&[(1, 1, "2"), (2, 1, "=A1*3")]);
         let loaded = Book::from_bytes(&book.to_bytes()).unwrap();
-        assert_eq!(loaded.snapshot(), book.snapshot());
+        assert_eq!(loaded.snapshot().unwrap(), book.snapshot().unwrap());
     }
 
     #[test]

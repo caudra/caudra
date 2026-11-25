@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { CHANGED_ON_DISK } from "../client/src/workbench/model"
 import { startSession } from "./actions"
 import { previewWav } from "./model"
+import { pdfFile } from "./pdf"
 
 const exec = promisify(execFile)
 const MIB = 1024 * 1024
@@ -33,34 +34,9 @@ const PDF_WORKER_REFUSAL = "ResponseException"
 
 type Range = { url: string; start: number; bytes: number }
 
-/** A PDF of `pages` past `bytes`. An unreferenced stream follows each page's contents, so the
- * pages after the first, and the cross-reference table, lie a share of `bytes` apart, and a viewer
- * reads each in a range of its own. */
-function largePdf(pages: string[], bytes: number): Buffer {
-  const font = 3 + pages.length * 2
-  const filler = " ".repeat(Math.ceil(bytes / pages.length))
-  const offsets: number[] = []
-  let pdf = "%PDF-1.4\n"
-  const add = (id: number, body: string) => {
-    offsets[id] = pdf.length
-    pdf += `${id} 0 obj\n${body}\nendobj\n`
-  }
-  const stream = (data: string) => `<< /Length ${data.length} >>\nstream\n${data}\nendstream`
-  add(1, "<< /Type /Catalog /Pages 2 0 R >>")
-  add(2, `<< /Type /Pages /Kids [${pages.map((_, index) => `${3 + index * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`)
-  add(font, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-  for (const index of pages.keys())
-    add(3 + index * 2, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${4 + index * 2} 0 R >>`)
-  for (const [index, title] of pages.entries()) {
-    add(4 + index * 2, stream(`BT /F1 26 Tf 50 720 Td (${title}) Tj ET`))
-    add(font + 1 + index, stream(filler))
-  }
-  const xref = pdf.length
-  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n${offsets
-    .slice(1)
-    .map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`)
-    .join("")}trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
-  return Buffer.from(pdf)
+/** A PDF past `bytes` whose pages hold `headings`, each page read in a range of its own. */
+function largePdf(headings: string[], bytes: number): Buffer {
+  return pdfFile(headings.map((heading) => ({ lines: [heading] })), { bytes })
 }
 
 /** A take in `previewWav`'s format, `bytes` long. */
@@ -88,7 +64,9 @@ async function playedVersion(audio: Locator) {
   return new URL((await audio.getAttribute("src"))!, "http://localhost").searchParams.get("v")
 }
 
-/** The earliest twentieth of `audio` that nothing it buffered reaches. */
+/** The latest twentieth of `audio` that nothing it buffered reaches. The player reads ahead on the
+ * request it has open, so a seek just past what it buffered waits for that read instead of asking
+ * for a range of its own. */
 async function unbuffered(audio: Locator): Promise<number> {
   return audio.evaluate((element: HTMLAudioElement, margin) => {
     const { buffered, duration } = element
@@ -96,7 +74,7 @@ async function unbuffered(audio: Locator): Promise<number> {
       Array.from({ length: buffered.length }, (_, index) => index).some(
         (index) => buffered.start(index) - margin <= time && time <= buffered.end(index) + margin
       )
-    return Array.from({ length: 19 }, (_, index) => ((index + 1) * duration) / 20).find((time) => !reached(time)) ?? Number.NaN
+    return Array.from({ length: 19 }, (_, index) => ((index + 1) * duration) / 20).findLast((time) => !reached(time)) ?? Number.NaN
   }, BUFFER_MARGIN_SECONDS)
 }
 
@@ -143,8 +121,8 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
   await next.click()
   await expect(changed).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-changed.png`), animations: "disabled" })
-  await page.unroute(PREVIEW)
   for (const route of heldPdf) await route.continue()
+  await page.unroute(PREVIEW)
   await expect(text).toContainText(REWRITTEN_PAGE)
   await expect(changed).toHaveCount(0)
 
@@ -165,18 +143,23 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
 
   const heldWav = await holdProbes(page)
   await writeFile(join(root, WAV), largeWav(REWRITTEN_BYTES))
+  await expect.poll(() => heldWav.length, "the watch reads the changed file again").toBeGreaterThan(0)
+  const watched = heldWav.length
   const later = await unbuffered(audio)
   await audio.evaluate((element: HTMLAudioElement, time) => { element.currentTime = time }, later)
   await expect(changed).toBeVisible()
-  await page.unroute(PREVIEW)
+  // The watch's probe stays held until Reload's read supersedes it, or the tab would take the new
+  // version on its own and the Reload button with it.
   await changed.getByRole("button", { name: "Reload", exact: true }).click()
+  await expect.poll(() => heldWav.length, "Reload reads the file again").toBeGreaterThan(watched)
+  for (const route of heldWav) await route.continue()
+  await page.unroute(PREVIEW)
   await expect(changed).toHaveCount(0)
   await expect(audio).toHaveAttribute("src", VERSIONED_PLAY)
   expect(await playedVersion(audio)).not.toBe(first)
   await audio.evaluate((element: HTMLAudioElement) => element.play())
   await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.duration)).toBeCloseTo(seconds(REWRITTEN_BYTES), 0)
   await audio.evaluate((element: HTMLAudioElement) => element.pause())
-  for (const route of heldWav) await route.continue()
 
   await writeFile(
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-results.json`),

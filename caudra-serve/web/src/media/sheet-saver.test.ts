@@ -46,7 +46,7 @@ beforeEach(() => {
   engine = new Engine()
   saver = new SheetSaver()
   saver.adopt(engine, LOADED, write)
-  saver.editable = true
+  saver.setEditable(true)
 })
 
 afterEach(() => {
@@ -83,6 +83,18 @@ test("edits save a second after the last of them, over the version the view load
   expect(saver.state()).toEqual({ status: "saved" })
   expect(saver.version).toBe(FIRST_SAVE)
   expect(saver.knows(FIRST_SAVE)).toBe(true)
+})
+
+test("the view knows the version its edits build on, and one its save wrote until it takes the answer, never an earlier one", async () => {
+  edit(1)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  saver.know(FIRST_SAVE)
+  expect([saver.knows(LOADED), saver.knows(FIRST_SAVE)]).toEqual([true, true])
+
+  calls[0].answer(FIRST_SAVE)
+  await settle()
+  expect([saver.knows(LOADED), saver.knows(FIRST_SAVE)]).toEqual([false, true])
 })
 
 test("one save runs at a time, and the edits made during it go in one save after it", async () => {
@@ -148,7 +160,7 @@ test("a save that failed for another reason is tried again a second after the ne
 })
 
 test("what the engine queues while the view is read-only is never saved", async () => {
-  saver.editable = false
+  saver.setEditable(false)
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
@@ -158,37 +170,77 @@ test("what the engine queues while the view is read-only is never saved", async 
   expect(saver.clean()).toBe(true)
 })
 
-test("a view that goes saves the edits it holds before its engine is freed", async () => {
+test.each<[string, boolean, number[][]]>([
+  ["an edit made just before the view turns read-only is saved", true, [[1]]],
+  ["what the engine queued while the view was read-only stays dropped once it takes edits again", false, []],
+])("%s", async (_name, editable, saved) => {
+  saver.setEditable(editable)
   engine.edit(1)
-  saver.release(engine)
-  engine.edit(2)
+  saver.setEditable(!editable)
+  jest.advanceTimersByTime(EDIT_POLL_MS + SAVE_DELAY_MS)
   await settle()
 
-  expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([[[1], LOADED]])
+  expect(calls.map(({ bytes }) => bytes)).toEqual(saved)
 })
 
-test("a view that goes after the file refused its edits saves nothing more", async () => {
+test("a view that goes saves the edits it holds before its engine is freed, and answers none once the file holds them", async () => {
+  engine.edit(1)
+  const released = saver.release(engine)
+  engine.edit(2)
+  await settle()
+  expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([[[1], LOADED]])
+
+  calls[0].answer(FIRST_SAVE)
+  expect(await released).toBeNull()
+})
+
+test.each([
+  ["before the view goes", true],
+  ["as the view goes", false],
+])("a view whose save the file refuses %s saves nothing more, and answers its edits with the refusal", async (_when, refusedFirst) => {
+  const refusal = new Refused(STALE, PRECONDITION_FAILED)
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
-  calls[0].refuse(new Refused(STALE, PRECONDITION_FAILED))
+  if (refusedFirst) calls[0].refuse(refusal)
   await settle()
+  const released = saver.release(engine)
+  calls[0].refuse(refusal)
 
-  saver.release(engine)
-  await settle()
+  expect(await released).toEqual({ bytes: new Uint8Array([1]), error: refusal })
   expect(calls).toHaveLength(1)
 })
 
-test("a reload drops the edits the earlier engine held, and the answer of its save", async () => {
+test("a view that goes while its save fails for another reason saves every edit once more, and answers them when that save fails too", async () => {
+  const failure = new Error(OFFLINE)
+  edit(1)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  engine.edit(2)
+  const released = saver.release(engine)
+  calls[0].refuse(failure)
+  await settle()
+  expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([
+    [[1], LOADED],
+    [[1, 2], LOADED],
+  ])
+
+  calls[1].refuse(failure)
+  expect(await released).toEqual({ bytes: new Uint8Array([1, 2]), error: failure })
+})
+
+test("a reload drops the edits the earlier engine held, and the answer of its save, whose version is then news to the view", async () => {
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
   const reloaded = new Engine()
   saver.adopt(reloaded, RELOADED, write)
+  saver.know(FIRST_SAVE)
   calls[0].answer(FIRST_SAVE)
   await settle()
 
   expect(saver.version).toBe(RELOADED)
   expect(saver.state()).toEqual({ status: "saved" })
+  expect(saver.knows(FIRST_SAVE)).toBe(false)
   saver.release(reloaded)
 })

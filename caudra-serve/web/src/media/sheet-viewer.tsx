@@ -32,12 +32,19 @@ import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
-import { SheetSaver, type SaveState, type WriteSheet } from "./sheet-saver"
+import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
   ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   COPY_DESCRIPTION,
+  DISCARD,
+  DISCARD_DESCRIPTION,
+  DISCARD_TITLE,
+  KEPT_CHANGED,
+  KEPT_COPY_DESCRIPTION,
+  KEPT_HINT,
+  KEPT_NOT_SAVED,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
   NOT_SAVED,
@@ -62,6 +69,7 @@ import {
   UNSAVED,
   WOULD_LOSE,
   cellsName,
+  editsKept,
 } from "./sheet-words"
 
 /** How long a view waits after its file changes before it reloads, so a burst of writes reloads it
@@ -140,6 +148,7 @@ export default function SheetViewer({
   const [saver] = useState(() => new SheetSaver())
   const save = useSyncExternalStore(saver.subscribe, saver.state)
   const file = live === null ? null : pageKey(live)
+  const kept = useSyncExternalStore(keptEdits.subscribe, keptEdits.all).find((entry) => entry.file === file)
   const [attempt, setAttempt] = useState(0)
   const [reloads, setReloads] = useState(0)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -182,16 +191,34 @@ export default function SheetViewer({
     last.current = workbook
   }, [workbook])
 
+  /** Opens the file at `path` in the worktree that holds the view's file, while the page knows it. */
+  const openerOf = (path: string) => {
+    const worktreeId = live?.file.worktreeId
+    if (live === null || worktreeId === undefined) return undefined
+    return () => openFile(worktreeRef({ node: nodeOf(live.file), instance: live.file.instance, worktree: worktreeId }), path)
+  }
+
+  /** Keeps the edits the file did not take as the view went, for the file's next view to offer, and
+   * says so. */
+  const keep = (unsaved: Unsaved) => {
+    if (live === null) return
+    keptEdits.keep({ ...unsaved, file: pageKey(live) })
+    const open = openerOf(live.file.path)
+    toast.error(editsKept(item.title), { description: KEPT_HINT, action: open && { label: OPEN, onClick: open } })
+  }
+
   useEffect(() => {
     if (model === null) return
     return () => {
-      saver.release(model)
+      void saver.release(model).then((unsaved) => {
+        if (unsaved) keep(unsaved)
+      })
       model.free()
     }
   }, [model, saver])
 
   useEffect(() => {
-    saver.editable = editable
+    saver.setEditable(editable)
   }, [saver, editable])
 
   const reloadSoon = useCallback(() => {
@@ -209,9 +236,7 @@ export default function SheetViewer({
 
   const heard = useCallback(
     (hash: string) => {
-      if (saver.knows(hash)) return
-      saver.know(hash)
-      reloadSoon()
+      if (!saver.knows(hash)) reloadSoon()
     },
     [saver, reloadSoon]
   )
@@ -238,28 +263,32 @@ export default function SheetViewer({
   }, [locked, reloadSoon])
 
   const holding = save.status !== "saved"
+  /** Whether the view may hold edits the file lacks, counting those made since the saver last
+   * asked the engine for them. */
+  const guarded = editing || holding
   useEffect(() => {
-    if (!holding) return
+    if (!guarded) return
     return flushBeforeSend(EVERY_SESSION, gateKey, () =>
       saver.save().catch((error: unknown) => {
         throw new Error(unsavedReason(item.title, error))
       })
     )
-  }, [holding, flushBeforeSend, gateKey, saver, item.title])
+  }, [guarded, flushBeforeSend, gateKey, saver, item.title])
 
   useEffect(() => {
     if (holding) onEdit?.()
   }, [holding, onEdit])
 
   useEffect(() => {
-    if (!holding) return
+    if (!guarded) return
     const warn = (event: BeforeUnloadEvent) => {
+      if (saver.clean()) return
       void saver.save().catch(() => {})
       event.preventDefault()
     }
     window.addEventListener("beforeunload", warn)
     return () => window.removeEventListener("beforeunload", warn)
-  }, [holding, saver])
+  }, [guarded, saver])
 
   useEffect(() => {
     if (root === null) return
@@ -316,24 +345,25 @@ export default function SheetViewer({
     })
   }
 
-  const saveCopy = () => {
-    if (live === null || model === null) return
+  /** Asks where beside the file a copy of the workbook `bytes` gives goes, under `description`,
+   * writes it there as a new file, then runs `done`. */
+  const saveCopy = (bytes: () => Uint8Array<ArrayBuffer>, description: string, done: () => void) => {
+    if (live === null) return
     const where = target()
     void freeCopyPath(live.file, where, mediaRequest)
       .catch(() => copyPath(live.file.path, NO_PATHS))
       .then((suggested) =>
         setAction({
           title: SAVE_AS_COPY,
-          description: COPY_DESCRIPTION,
+          description,
           action: SAVE_COPY,
           initial: suggested,
           run: async (value) => {
             const path = value.trim()
-            await saveWorkbook({ ...live.file, path }, where, new Uint8Array(model.toBytes()), null, mediaRequest)
-            const { worktreeId } = live.file
-            const open = worktreeId === undefined ? undefined : () => openFile(worktreeRef({ node: nodeOf(live.file), instance: live.file.instance, worktree: worktreeId }), path)
+            await saveWorkbook({ ...live.file, path }, where, bytes(), null, mediaRequest)
+            const open = openerOf(path)
             toast.success(`Saved ${path}`, open && { action: { label: OPEN, onClick: open } })
-            reloadNow()
+            done()
           },
         })
       )
@@ -386,20 +416,24 @@ export default function SheetViewer({
         )}
       </div>
       {save.status === "conflict" && (
-        <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-conflict">
-          <p>{conflictText(save.error)}</p>
-          <div className="flex flex-wrap">
-            <button className="media-action" onClick={saveCopy}>
-              {SAVE_AS_COPY}
-            </button>
-            <button
-              className="media-action"
-              onClick={() => setAction({ title: RELOAD_TITLE, description: RELOAD_DESCRIPTION, action: RELOAD, destructive: true, run: async () => reloadNow() })}
-            >
-              {RELOAD}
-            </button>
-          </div>
-        </div>
+        <HeldEdits
+          testId="sheet-conflict"
+          reason={conflictText(save.error)}
+          copy={() => {
+            if (model !== null) saveCopy(() => new Uint8Array(model.toBytes()), COPY_DESCRIPTION, reloadNow)
+          }}
+          drop={{ title: RELOAD_TITLE, description: RELOAD_DESCRIPTION, action: RELOAD, destructive: true, run: async () => reloadNow() }}
+          confirm={setAction}
+        />
+      )}
+      {kept && (
+        <HeldEdits
+          testId="sheet-kept"
+          reason={keptText(kept.error)}
+          copy={() => saveCopy(() => kept.bytes, KEPT_COPY_DESCRIPTION, () => keptEdits.drop(kept))}
+          drop={{ title: DISCARD_TITLE, description: DISCARD_DESCRIPTION, action: DISCARD, destructive: true, run: async () => keptEdits.drop(kept) }}
+          confirm={setAction}
+        />
       )}
       <div className="flex min-h-0 flex-1 flex-col @2xl:flex-row">
         {workbook ? (
@@ -430,6 +464,24 @@ export default function SheetViewer({
       </div>
       {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
     </section>
+  )
+}
+
+/** Edits the file lacks and why, with Save as copy, and `drop`, which lets them go once the person
+ * confirms it. */
+function HeldEdits({ testId, reason, copy, drop, confirm }: { testId: string; reason: string; copy: () => void; drop: ActionDialog; confirm: (dialog: ActionDialog) => void }) {
+  return (
+    <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid={testId}>
+      <p>{reason}</p>
+      <div className="flex flex-wrap">
+        <button className="media-action" onClick={copy}>
+          {SAVE_AS_COPY}
+        </button>
+        <button className="media-action" onClick={() => confirm(drop)}>
+          {drop.action}
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -478,6 +530,11 @@ function changedOnDisk(error: unknown): boolean {
 
 function conflictText(error: unknown): string {
   return changedOnDisk(error) ? CHANGED_ON_DISK : mediaError(error)
+}
+
+/** Why the file lacks the edits a closed view of it kept. */
+function keptText(error: unknown): string {
+  return changedOnDisk(error) ? KEPT_CHANGED : `${KEPT_NOT_SAVED}: ${mediaError(error)}`
 }
 
 /** Why a prompt waits in vain for the edits to the workbook `title`, as the chat says it. */

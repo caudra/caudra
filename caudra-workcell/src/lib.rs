@@ -19,7 +19,6 @@ mod transfer_inventory;
 mod transfer_session;
 mod websearch;
 
-use annotations::Original;
 pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
 use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};
@@ -2635,7 +2634,17 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             limit_clamped_to,
         },
     };
-    file_read_result(output, Original::Unchecked)
+    let notes = match &output {
+        FileReadOutput::File {
+            path,
+            text,
+            line_start: 1,
+            truncated: false,
+            ..
+        } => annotations::shown_sidecar_notes(path, text),
+        _ => None,
+    };
+    file_read_result(output, notes)
 }
 
 fn remote_index_result(output: WorkcellIndexOutput, model_output: &str) -> ToolExecResult {
@@ -3091,7 +3100,7 @@ impl WorkcellInvocation {
                     })
                     .await
                 {
-                    Ok(Ok(output)) => file_read_result(output, Original::Unchecked),
+                    Ok(Ok(output)) => file_read_result(output, None),
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
                 }
@@ -3105,14 +3114,14 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(output)) => {
-                        let original = match &output {
-                            FileReadOutput::File { path, text, .. } => {
+                        let notes = match &output {
+                            FileReadOutput::File { path, .. } => {
                                 ctx.file_tracker.record_read(Path::new(path));
-                                annotations::original_state(ctx, path, text).await
+                                annotations::sidecar_notes(ctx, path).await
                             }
-                            FileReadOutput::Directory { .. } => Original::Unchecked,
+                            FileReadOutput::Directory { .. } => None,
                         };
-                        file_read_result(output, original)
+                        file_read_result(output, notes)
                     }
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
@@ -4096,24 +4105,16 @@ fn text_result(
 /// which is the form the tool documents and the form a batched read has always
 /// returned. Serializing the record instead sent the text twice, once escaped
 /// into a JSON string, and dropped the line numbers on the way. A sidecar's
-/// notes follow in words, saying how its `original` file compares.
-fn file_read_result(output: FileReadOutput, original: Original) -> ToolExecResult {
+/// `notes` follow in words.
+fn file_read_result(output: FileReadOutput, notes: Option<String>) -> ToolExecResult {
     let state = serde_json::to_value(&output).expect("file read output serializes");
     let model_suffix = match &output {
         FileReadOutput::File {
-            path,
-            text,
-            limit_clamped_to,
-            ..
-        } => [
-            limit_clamped_to.map(limit_clamped_notice),
-            annotations::is_sidecar(path)
-                .then(|| annotations::describe_sidecar(text, original))
-                .flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(|notice, notes| format!("{notice}\n\n{notes}")),
+            limit_clamped_to, ..
+        } => [limit_clamped_to.map(limit_clamped_notice), notes]
+            .into_iter()
+            .flatten()
+            .reduce(|notice, notes| format!("{notice}\n\n{notes}")),
         FileReadOutput::Directory { .. } => None,
     };
     let tool_output = match output {
@@ -5163,6 +5164,7 @@ impl ShellProgressSink for NativeProgressSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotations::Original;
     use async_trait::async_trait;
     use caudra_agent::AnswerBroker;
     use caudra_agent::agent::mention_preamble;
@@ -5800,7 +5802,7 @@ mod tests {
             limit_clamped_to: None,
         };
         let model_output = output.model_text().into_owned();
-        let embedded = file_read_result(output.clone(), Original::Unchecked);
+        let embedded = file_read_result(output.clone(), None);
         let remote = remote_result(
             ToolKind::FileRead,
             &Input::FileRead(FileReadInput {
@@ -9962,7 +9964,7 @@ mod tests {
                 truncated: false,
                 limit_clamped_to: None,
             },
-            Original::Unchecked,
+            None,
         )
         .output
         .expect("read output");
@@ -11854,6 +11856,9 @@ mod tests {
     /// `PHOTO` padded with zeros to `LARGE_PHOTO_BYTES`.
     const LARGE_PHOTO_SHA256: &str =
         "532dd9112117176100852bdf8a4a491f7a15ae7bc1f8955311126a225bc531b9";
+    /// Repeated into a note longer than a read shows of one line.
+    const LONG_NOTE_WORD: &str = "misaligned ";
+    const LONG_NOTE_WORDS: usize = 180;
 
     /// The file a sidecar's notes are on.
     enum Photo {
@@ -11897,6 +11902,91 @@ mod tests {
         photo_rule: Option<Effect>,
         expected: Original,
     ) {
+        let sidecar = photo_sidecar(recorded).to_string();
+        let notes = read_sidecar(&sidecar, photo, photo_rule, json!({}));
+        assert!(notes.contains(SIDECAR_NOTE), "{notes}");
+        assert_eq!(
+            Some(notes),
+            annotations::describe_sidecar(&sidecar, expected)
+        );
+    }
+
+    fn its_first_line() -> (String, Value) {
+        let sidecar = serde_json::to_string_pretty(&photo_sidecar(PHOTO_SHA256)).unwrap();
+        (sidecar, json!({"limit": 1}))
+    }
+
+    fn a_line_cut_short() -> (String, Value) {
+        let mut sidecar = photo_sidecar(PHOTO_SHA256);
+        sidecar["notes"][0]["text"] = json!(LONG_NOTE_WORD.repeat(LONG_NOTE_WORDS));
+        (sidecar.to_string(), json!({}))
+    }
+
+    /// The notes come from the whole sidecar, so a read that shows only part
+    /// of it still words them all.
+    #[test_case(its_first_line ; "its_first_line")]
+    #[test_case(a_line_cut_short ; "a_line_cut_short")]
+    fn a_read_of_part_of_a_sidecar_words_all_its_notes(shown: fn() -> (String, Value)) {
+        let (sidecar, page) = shown();
+        let notes = read_sidecar(&sidecar, Photo::Holding(PHOTO), None, page);
+        assert_eq!(
+            Some(notes),
+            annotations::describe_sidecar(&sidecar, Original::Matches)
+        );
+    }
+
+    /// A read on another host reaches neither the rest of the sidecar nor the
+    /// file its notes are on, so only a read that showed it whole words them,
+    /// unchecked.
+    #[test_case(1, false, Some(Original::Unchecked) ; "the_whole_sidecar")]
+    #[test_case(1, true, None ; "its_first_lines")]
+    #[test_case(2, false, None ; "its_last_lines")]
+    fn a_remote_read_words_only_the_notes_of_a_sidecar_it_showed_whole(
+        line_start: usize,
+        truncated: bool,
+        expected: Option<Original>,
+    ) {
+        let sidecar = photo_sidecar(PHOTO_SHA256).to_string();
+        let output = FileReadOutput::File {
+            path: format!("/project/{SIDECAR_FILE}"),
+            relative_path: SIDECAR_FILE.into(),
+            text: sidecar.clone(),
+            numbered_text: String::new(),
+            line_start,
+            line_end: line_start,
+            total_lines: line_start + usize::from(truncated),
+            truncated,
+            limit_clamped_to: None,
+        };
+
+        let read = remote_file_read_result(output, &sidecar);
+
+        assert_eq!(
+            read.model_suffix,
+            expected.and_then(|original| annotations::describe_sidecar(&sidecar, original))
+        );
+    }
+
+    /// A sidecar on `PHOTO_FILE` whose notes were made on the file hashing to
+    /// `recorded`.
+    fn photo_sidecar(recorded: &str) -> Value {
+        json!({
+            "format": "caudra-annotations", "version": 1,
+            "source": { "name": PHOTO_FILE, "sha256": recorded, "media": "image", "width": 1920, "height": 1080 },
+            "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
+                "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
+                "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
+        })
+    }
+
+    /// What the model reads after the read `page` of `sidecar`, beside `photo`,
+    /// with `photo_rule` on reading the photo.
+    fn read_sidecar(
+        sidecar: &str,
+        photo: Photo,
+        photo_rule: Option<Effect>,
+        mut page: Value,
+    ) -> String {
         let root = TempDir::new().expect("tempdir");
         let project = root.path().canonicalize().unwrap();
         let (_host, registry) = host_and_registry(&project);
@@ -11917,34 +12007,22 @@ mod tests {
             project.clone(),
             Arc::default(),
         ));
-        let sidecar = json!({
-            "format": "caudra-annotations", "version": 1,
-            "source": { "name": PHOTO_FILE, "sha256": recorded, "media": "image", "width": 1920, "height": 1080 },
-            "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
-                "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
-                "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
-        })
-        .to_string();
-        fs::write(project.join(SIDECAR_FILE), &sidecar).unwrap();
+        fs::write(project.join(SIDECAR_FILE), sidecar).unwrap();
         photo.write(&project.join(PHOTO_FILE));
+        page["filePath"] = json!(SIDECAR_FILE);
 
         let done = smol::block_on(tool_dispatch::run(
             &registry,
             None,
             "read-sidecar".into(),
             FILE_READ_TOOL_NAME,
-            &json!({"filePath": SIDECAR_FILE}),
+            &page,
             &ctx,
             Emit::Silent,
         ));
 
         assert!(!done.is_error);
-        let notes = done.model_suffix.unwrap_or_default();
-        assert!(notes.contains(SIDECAR_NOTE), "{notes}");
-        assert_eq!(
-            Some(notes),
-            annotations::describe_sidecar(&sidecar, expected)
-        );
+        done.model_suffix.unwrap_or_default()
     }
 
     #[test]

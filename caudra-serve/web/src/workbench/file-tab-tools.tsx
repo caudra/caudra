@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react"
 import { worktreeKey, type TabId, type WorktreeRef } from "@/center/model"
 import { Button } from "#web/components/ui/button"
-import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
+import { fileMedia, MEDIA_CAPABILITIES, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
@@ -34,6 +34,11 @@ export function documentMedia(path: string, document: Document | null, client: P
 /** Whether `media` is a text format whose source the editor also opens. */
 export function hasTextPreview(media: MediaItem | null): media is MediaItem {
   return media !== null && TEXT_PREVIEWS.has(media.kind)
+}
+
+/** Whether `media` is of one of `kinds` and its tab keeps notes on it. */
+export function takesNotes<Kind extends PreviewKind>(media: MediaItem, ...kinds: Kind[]): media is MediaItem & { kind: Kind } {
+  return kinds.some(kind => media.kind === kind) && MEDIA_CAPABILITIES[media.kind].annotate !== null
 }
 
 /** Saves the file a tab shows, and keeps the tab open. */
