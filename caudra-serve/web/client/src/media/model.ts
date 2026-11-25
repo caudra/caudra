@@ -5,7 +5,7 @@ import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type SheetPreview, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
-import { baseName } from "@/lib/paths"
+import { baseName, resolvePath } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 import type { DiffTarget } from "@/workbench/schema"
 
@@ -291,23 +291,11 @@ export function previewLink(pathname: string, hash: string): string {
  * against `cwd`. URLs, and paths that climb above the filesystem root, name none. */
 export function markdownImagePath(src: string, cwd: string | null): string | null {
   if (!src || URL_SCHEME.test(src) || src.startsWith("//")) return null
-  let path: string
   try {
-    path = decodeURIComponent(src.split(/[?#]/)[0])
+    return resolvePath(decodeURIComponent(src.split(/[?#]/)[0]), cwd)
   } catch {
     return null
   }
-  if (!path.startsWith("/")) {
-    if (!cwd) return null
-    path = `${cwd}/${path}`
-  }
-  const parts: string[] = []
-  for (const part of path.split("/")) {
-    if (part === "..") {
-      if (parts.pop() === undefined) return null
-    } else if (part && part !== ".") parts.push(part)
-  }
-  return parts.length > 0 ? `/${parts.join("/")}` : null
 }
 
 export function revisionUrl({

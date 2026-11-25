@@ -1,16 +1,38 @@
 import { describe, expect, test } from "bun:test"
 
 import { Refused, type Send } from "@/lib/api"
-import type { MediaSource, SheetMedia } from "./model"
-import { columnName, loadWorkbook, previewAxes, previewRange, previewText, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, sheetUrl, type SheetTarget } from "./sheet"
+import type { FileSource, MediaSource, SheetMedia } from "./model"
+import {
+  columnName,
+  copyPath,
+  EXPECTED_HASH_FIELD,
+  freeCopyPath,
+  liveSheet,
+  loadWorkbook,
+  previewAxes,
+  previewRange,
+  previewText,
+  SAVE_CONFLICTS,
+  saveConflict,
+  saveWorkbook,
+  SHEET_DROPPED_HEADER,
+  SHEET_HASH_HEADER,
+  sheetUrl,
+  type SheetTarget
+} from "./sheet"
 
 const HASH = "a".repeat(64)
 const OTHER_HASH = "b".repeat(64)
 const PATH = "/project/books/budget.xlsx"
+const RELATIVE_PATH = "books/budget.xlsx"
+const FIRST_COPY = "books/budget (copy).xlsx"
+const SECOND_COPY = "books/budget (copy 2).xlsx"
 const SESSION = "session-1"
 const INSTANCE = "second"
 const TREE = { id: "tree 1", root: "/project" }
 const TARGET: SheetTarget = { tree: TREE, session: SESSION }
+const FILE: FileSource = { type: "file", path: RELATIVE_PATH, worktreeId: TREE.id }
+const FILE_SHEET = `/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx`
 const BYTES = [1, 2, 3]
 const DROPPED = "charts, pivot tables"
 const NOT_FOUND = "No such media"
@@ -22,16 +44,19 @@ function workbook(hash: string): Response {
   return new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: hash, [SHEET_DROPPED_HEADER]: DROPPED } })
 }
 
-/** A server that answers each request with the next of `answers`, and the paths it was asked for. */
-function server(...answers: (Response | Error)[]): { send: Send; paths: string[] } {
+/** A server that answers each request with the next of `answers`, and the paths it was asked for
+ * with what each request sent. */
+function server(...answers: (Response | Error)[]): { send: Send; paths: string[]; sent: (RequestInit | undefined)[] } {
   const paths: string[] = []
-  const send: Send = async (path) => {
+  const sent: (RequestInit | undefined)[] = []
+  const send: Send = async (path, init) => {
     paths.push(path)
+    sent.push(init)
     const answer = answers.shift()!
     if (answer instanceof Error) throw answer
     return answer
   }
-  return { send, paths }
+  return { send, paths, sent }
 }
 
 describe("sheetUrl", () => {
@@ -50,11 +75,12 @@ describe("sheetUrl", () => {
 })
 
 describe("loadWorkbook", () => {
-  test("a stored version loads with what the engine left out", async () => {
+  test("a stored version loads with its file's hash and what the engine left out", async () => {
     const { send, paths } = server(workbook(HASH))
     const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
 
     expect([...loaded.bytes]).toEqual(BYTES)
+    expect(loaded.hash).toBe(HASH)
     expect(loaded.dropped).toBe(DROPPED)
     expect(paths).toEqual([sheetUrl(STORED.source, TARGET)])
   })
@@ -78,6 +104,74 @@ describe("loadWorkbook", () => {
 
     await expect(loadWorkbook(STORED, TARGET, send, new AbortController().signal)).rejects.toThrow(DENIED)
     expect(paths).toHaveLength(1)
+  })
+})
+
+describe("liveSheet", () => {
+  test("a stored version shows its file as it is now when the file lies in the worktree", () => {
+    expect(liveSheet(STORED, TREE)).toEqual({ file: FILE, path: PATH, hash: HASH })
+  })
+
+  test.each<[string, SheetMedia, typeof TREE | null]>([
+    ["lies outside the worktree", { ...STORED, path: "/elsewhere/budget.xlsx" }, TREE],
+    ["shares only the worktree's name", { ...STORED, path: "/project-old/budget.xlsx" }, TREE],
+    ["names no path", { ...STORED, path: undefined }, TREE],
+    ["has no worktree", STORED, null],
+    ["is a file already", { ...STORED, source: FILE }, TREE],
+  ])("a workbook that %s has no live file", (_name, item, tree) => {
+    expect(liveSheet(item, tree)).toBeNull()
+  })
+})
+
+describe("saveWorkbook", () => {
+  const saved = (hash: string, status: number) => Response.json({ hash }, { status, headers: { [SHEET_HASH_HEADER]: hash } })
+
+  test("a save replaces the version it names, and answers the hash of what it wrote", async () => {
+    const { send, paths, sent } = server(saved(OTHER_HASH, 200))
+    const bytes = new Uint8Array(BYTES)
+
+    expect(await saveWorkbook(FILE, TARGET, bytes, HASH, send)).toBe(OTHER_HASH)
+    expect(paths).toEqual([`${FILE_SHEET}&${EXPECTED_HASH_FIELD}=${HASH}`])
+    expect(sent[0]).toMatchObject({ method: "PUT", body: bytes })
+  })
+
+  test("a save that names no version makes a new file", async () => {
+    const { send, paths } = server(saved(HASH, 201))
+
+    expect(await saveWorkbook({ ...FILE, path: FIRST_COPY }, TARGET, new Uint8Array(BYTES), null, send)).toBe(HASH)
+    expect(paths).toEqual(["/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget+%28copy%29.xlsx"])
+  })
+
+  test.each([...SAVE_CONFLICTS].map((status) => [status]))("a save refused with %p conflicts with the file", (status) => {
+    expect(saveConflict(new Refused(DENIED, status))).toBe(true)
+  })
+
+  test.each<[string, Error]>([
+    ["a server error", new Refused(DENIED, 500)],
+    ["a missing file", new Refused(NOT_FOUND, 404)],
+    ["a lost connection", new Error(DENIED)],
+  ])("%s is no conflict", (_name, error) => {
+    expect(saveConflict(error)).toBe(false)
+  })
+})
+
+describe("a copy's name", () => {
+  test.each<[string, string[], string]>([
+    [RELATIVE_PATH, [], FIRST_COPY],
+    [RELATIVE_PATH, [RELATIVE_PATH, FIRST_COPY], SECOND_COPY],
+    ["budget.xlsx", ["budget (copy).xlsx", "budget (copy 2).xlsx"], "budget (copy 3).xlsx"],
+    ["v1.2/budget", [], "v1.2/budget (copy)"],
+    ["books/.xlsx", [], "books/.xlsx (copy)"],
+  ])("a copy of %p beside %p is %p", (path, taken, copy) => {
+    expect(copyPath(path, new Set(taken))).toBe(copy)
+  })
+
+  test("a copy takes a name its folder lacks", async () => {
+    const listing = { entries: [RELATIVE_PATH, FIRST_COPY].map((path) => ({ path, kind: "file", symlink: false, bytes: 1 })), truncated: false }
+    const { send, paths } = server(Response.json(listing))
+
+    expect(await freeCopyPath(FILE, TARGET, send)).toBe(SECOND_COPY)
+    expect(paths).toEqual(["/api/n/self/worktrees/tree%201/tree?path=books"])
   })
 })
 
