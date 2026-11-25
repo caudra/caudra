@@ -325,7 +325,7 @@ macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
             watermarks_downgrade!(),
-        index_downgrade!(),
+            index_downgrade!(),
             dream_downgrade!(),
             provenance_downgrade!(),
             learning_outcomes_downgrade!(),
