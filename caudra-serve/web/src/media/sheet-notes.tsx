@@ -1,6 +1,7 @@
 import { AtSignIcon, StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { noteRefusal } from "@/annotate/playback"
 import { describeSidecar, targetPhrase, withNoteText, withoutNote, withSheetNote, type Note } from "@/annotate/sidecar"
 import { textAttachment } from "@/composer/draft"
 import { errorMessage } from "@/lib/error-message"
@@ -49,7 +50,10 @@ export function SheetNotes({ host, path, hash, selected, go }: { host: NotesHost
     const range = selected()
     const base = await settled()
     if (range === null || hash === null || (base.kind !== "none" && base.kind !== "read")) return
-    const next = withSheetNote(base.kind === "read" ? base.sidecar : null, range, { name, sha256: hash, media: "sheet" }, new Date().toISOString())
+    const kept = base.kind === "read" ? base.sidecar : null
+    const refusal = noteRefusal(kept, [])
+    if (refusal) throw new Error(refusal)
+    const next = withSheetNote(kept, range, { name, sha256: hash, media: "sheet" }, new Date().toISOString())
     await save(base, next).catch((error: unknown) => toast.error(isConflict(error) ? NOTES_NOT_SAVED : errorMessage(error)))
   }
 

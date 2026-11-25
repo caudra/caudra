@@ -32,6 +32,7 @@ import {
   type Point,
   type Size
 } from "@/annotate/marks"
+import { MARKS_FULL } from "@/annotate/playback"
 import { drawMarks, drawSelection, drawSelectionBox, measureWith, pictureBlob, type Picture } from "./render"
 import { ActionButton, SIZES, TOOL_ACTIONS, Toolbar, type EditorTool } from "./toolbar"
 import {
@@ -105,6 +106,9 @@ export type EditorProps = {
   title: string
   image: Picture
   initial: Mark[]
+  /** The most marks the list may hold, fewer than an image takes while the file's other notes carry
+   * some of those its notes take in all. */
+  limit?: number
   confirmLabel: string
   onConfirm: (list: Mark[]) => void
   onCancel: () => void
@@ -149,7 +153,8 @@ export default function AnnotateEditor(props: EditorProps) {
   )
 }
 
-function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref }: EditorProps & { ref: Ref<EditorHandle> }) {
+function Editor({ title, image, initial, limit = MAX_MARKS, confirmLabel, onConfirm, onCancel, ref }: EditorProps & { ref: Ref<EditorHandle> }) {
+  const fullMessage = limit < MAX_MARKS ? MARKS_FULL : TOO_MANY_MARKS
   const [tool, setTool] = useState<EditorTool>("arrow")
   const [style, setStyle] = useState<MarkStyle>({ color: "red", size: "medium" })
   const [fill, setFill] = useState(false)
@@ -334,7 +339,7 @@ function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref 
     if (!typing) return list
     const text = typing.text.trim()
     if (typing.index === null)
-      return text && list.length < MAX_MARKS ? [...list, { kind: "text", ...style, at: typing.at, text } satisfies Mark] : list
+      return text && list.length < limit ? [...list, { kind: "text", ...style, at: typing.at, text } satisfies Mark] : list
     const label = list[typing.index]
     if (!text) return removeMarks(list, [typing.index])
     return label.kind === "text" && label.text !== text ? list.with(typing.index, { ...label, text }) : list
@@ -358,7 +363,7 @@ function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref 
       ? { left: placement.left + at.x * shownScale, top: placement.top + at.y * shownScale }
       : { left: 0, top: 0 }
   const add = (mark: Mark) => {
-    if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
+    if (list.length >= limit) toast.error(fullMessage)
     else change([...list, mark])
   }
   const stepBack = () => {
@@ -382,7 +387,7 @@ function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref 
   }
   const duplicate = () => {
     if (!bitmap || !selected.length) return
-    if (list.length + selected.length > MAX_MARKS) return toast.error(TOO_MANY_MARKS)
+    if (list.length + selected.length > limit) return toast.error(fullMessage)
     const copied = duplicateMarks(list, selected, DUPLICATE_OFFSET_PX * scale(), bitmap)
     change(copied.list)
     setSelected(copied.indices)
@@ -600,7 +605,7 @@ function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref 
                 const erased = marksAlong(list, point, point, reach(touch), bitmap, measureWith(drawing))
                 setGesture({ kind: "erase", id, from: point, last: point, erased })
               } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
-              else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
+              else if (list.length >= limit) toast.error(fullMessage)
               else {
                 event.currentTarget.setPointerCapture(id)
                 setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point, fill) })

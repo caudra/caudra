@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { act, type MouseEvent as ReactMouseEvent } from "react"
 import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 import { tabId } from "@/center/model"
 import { cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount, REPO, TIME } from "../testing"
 import type { Capabilities, ChangeRequestDetail, Check } from "@/integrations/schema"
@@ -18,11 +19,11 @@ const CHECK: Check = { name: "Run tests", status: "completed", conclusion: "acti
 const FAILURE = "The head changed"
 const REVERT_NUMBER = 99
 type Mutation = { path: string; method: string; body: Record<string, unknown>; query: URLSearchParams }
-let toastStart = 0
+let shown = toastsFromNow()
 
-beforeEach(() => { toastStart = toast.getHistory().length; localStorage.removeItem(methodStorageKey(TAB)) })
+beforeEach(() => { shown = toastsFromNow(); localStorage.removeItem(methodStorageKey(TAB)) })
 afterEach(() => { cleanup(); toast.dismiss(); localStorage.removeItem(methodStorageKey(TAB)) })
-const hasToast = (title: string) => toast.getHistory().slice(toastStart).some(item => "title" in item && item.title === title)
+const hasToast = (title: string) => shown().some(item => "title" in item && item.title === title)
 const exact = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === text)!
 const labelled = (text: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${text}"]`)!
 const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes(text))!
@@ -148,7 +149,7 @@ test("revert is confirmed and the success action opens the returned request", as
   expect(writes).toHaveLength(0)
   await click(dialogButton(REVERT))
   expect(writes[0]?.path).toEndWith("/revert")
-  const notice = toast.getHistory().slice(toastStart).find(item => "title" in item && item.title === `Revert ${NOUN} opened`)!
+  const notice = shown().find(item => "title" in item && item.title === `Revert ${NOUN} opened`)!
   const action = "action" in notice ? notice.action : null
   expect(action && typeof action === "object" && "onClick" in action).toBe(true)
   if (action && typeof action === "object" && "onClick" in action) await act(async () => { action.onClick(new MouseEvent("click") as unknown as ReactMouseEvent<HTMLButtonElement>) })

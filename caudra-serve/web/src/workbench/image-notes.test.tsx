@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import type { Mark } from "@/annotate/marks"
 import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Original, type Sidecar } from "@/annotate/sidecar"
@@ -172,11 +173,11 @@ test("the first notes on an image create its notes file", async () => {
 test("notes that changed on disk while edited are not overwritten, and the editor stays open", async () => {
   const { client } = await mount(JSON.stringify(sidecar()))
   client.write.mockImplementation(async () => { throw new WorkbenchError(STALE, "stale") })
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await click(ANNOTATE)
   await click(SAVE_NOTES)
 
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_CHANGED }])
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_CHANGED }])
   expect(document.querySelector(".annotate-dialog")).not.toBeNull()
 })
 
@@ -266,11 +267,11 @@ test("a text refused because the notes changed on disk stays in its field, and t
   const { client } = await mount(JSON.stringify(sidecar()))
   client.write.mockImplementation(async () => { throw new WorkbenchError(STALE, "stale") })
   const reads = notesReads(client)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await type(1, EDITED_TEXT)
   await leave(1)
 
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_NOT_SAVED }])
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_NOT_SAVED }])
   expect(field(1).value).toBe(EDITED_TEXT)
   expect(notesReads(client)).toBe(reads + 1)
 })

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import { changedSince, mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
 import { useMediaTarget, useMediaWorktree } from "./context"
@@ -95,8 +95,24 @@ export function playbackSession(
 }
 
 /** Plays `item`. A worktree file whose source names a version plays at that version alone, and
- * `changed` hears when the file has left it. */
-export default function PlaybackPreview({ item, changed }: { item: FileMedia; changed?: () => void }) {
+ * `changed` hears when the file has left it. `preload` says how much the player loads before it
+ * plays, `onPlayer` hears of the player element as it comes and goes, `actions` sit beside
+ * Download, and `overlay` lies over a video's picture. */
+export default function PlaybackPreview({
+  item,
+  changed,
+  preload = "none",
+  onPlayer,
+  actions,
+  overlay
+}: {
+  item: FileMedia
+  changed?: () => void
+  preload?: "none" | "metadata"
+  onPlayer?: (player: HTMLMediaElement | null) => void
+  actions?: ReactNode
+  overlay?: ReactNode
+}) {
   const player = useRef<HTMLMediaElement | null>(null)
   const session = useRef<ReturnType<typeof playbackSession> | null>(null)
   const worktree = useMediaWorktree()
@@ -107,9 +123,12 @@ export default function PlaybackPreview({ item, changed }: { item: FileMedia; ch
   source.current = item.source
   const heard = useRef(changed)
   heard.current = changed
-  const attachPlayer = (node: HTMLMediaElement | null) => {
+  const announce = useRef(onPlayer)
+  announce.current = onPlayer
+  const attachPlayer = useCallback((node: HTMLMediaElement | null) => {
     player.current = node
-  }
+    announce.current?.(node)
+  }, [])
   useEffect(() => {
     const element = player.current
     if (!element) return
@@ -154,19 +173,22 @@ export default function PlaybackPreview({ item, changed }: { item: FileMedia; ch
         <audio
           ref={attachPlayer}
           controls
-          preload="none"
+          preload={preload}
           className="w-full max-w-lg"
           aria-label={item.title}
         />
       ) : (
-        <video
-          ref={attachPlayer}
-          controls
-          playsInline
-          preload="none"
-          className="max-h-80 w-full bg-muted"
-          aria-label={item.title}
-        />
+        <div className="relative w-full">
+          <video
+            ref={attachPlayer}
+            controls
+            playsInline
+            preload={preload}
+            className="block max-h-80 w-full bg-muted"
+            aria-label={item.title}
+          />
+          {overlay}
+        </div>
       )}
       {error && (
         <>
@@ -178,7 +200,10 @@ export default function PlaybackPreview({ item, changed }: { item: FileMedia; ch
           </button>
         </>
       )}
-      <Download source={item.source} title={item.title} />
+      <div className="flex flex-wrap items-center justify-center gap-1">
+        {actions}
+        <Download source={item.source} title={item.title} />
+      </div>
     </section>
   )
 }

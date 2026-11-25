@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { readdirSync, readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import type { ChangeView } from "@/acp/changes"
 import { toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
@@ -542,10 +542,10 @@ describe("bodies", () => {
       await act(async () => row.querySelector<HTMLButtonElement>(`[aria-label="${COPY_VALUE}"]`)!.click())
       await act(async () => row.querySelector<HTMLButtonElement>(`[aria-label="${COPY_PATH}"]`)!.click())
       expect(copied).toEqual([JSON.stringify(value, null, 2), JSON.stringify(value.a[0], null, 2), "a[0]"])
-      const before = toast.getHistory().length
+      const shown = toastsFromNow()
       document.execCommand = () => false
       await act(async () => button(container, "Copy").click())
-      expect(toast.getHistory().slice(before).some((entry) => "title" in entry && entry.title === couldNotCopy("Value"))).toBe(true)
+      expect(shown().some((entry) => "title" in entry && entry.title === couldNotCopy("Value"))).toBe(true)
     } finally {
       document.execCommand = command
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)

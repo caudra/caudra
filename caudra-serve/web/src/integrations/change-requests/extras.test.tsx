@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 import { tabId } from "@/center/model"
 import HtmlMarkdown, { TOGGLE_TASK } from "#web/chat/html-markdown"
 import { CANCELLED_LABEL, DOING_LABEL } from "#web/chat/task-states"
@@ -25,9 +26,9 @@ const NEW_BODY = "A new description"
 const FAILURE = "The service refused this change"
 type Mutation = { path: string; method: string; body: Record<string, unknown> }
 const timers: (() => void)[] = []
-let toastStart = 0
+let shown = toastsFromNow()
 
-beforeEach(() => { toastStart = toast.getHistory().length })
+beforeEach(() => { shown = toastsFromNow() })
 afterEach(() => { cleanup(); toast.dismiss(); for (const restore of timers.splice(0)) restore() })
 
 async function setup(options: { capabilities?: Partial<Capabilities>; detail?: Partial<ChangeRequestDetail>; truncated?: boolean; write?: (mutation: Mutation) => Promise<Response> | Response } = {}) {
@@ -83,7 +84,7 @@ function clock(delay: number) {
   return () => act(async () => { callbacks.splice(0).forEach(callback => callback()) })
 }
 const failed = () => Response.json({ error: FAILURE, reason: "failed", retry_at: null }, { status: 502 })
-const hasToast = (text: string) => toast.getHistory().slice(toastStart).some(item => "title" in item && item.title === text)
+const hasToast = (text: string) => shown().some(item => "title" in item && item.title === text)
 
 test("extras require descriptor capabilities and keep existing reactions disabled without permission", async () => {
   await setup({ capabilities: Object.fromEntries(Object.keys(CAPS).map(key => [key, key === "viewed_files" ? "none" : false])) })
@@ -176,12 +177,12 @@ test("reviewers toggle add and withdraw", async () => {
 test("labels toggle without success toasts", async () => {
   const { writes } = await setup()
   await click(labelled("Change labels"))
-  const before = toast.getHistory().length
+  const toggleToasts = toastsFromNow()
   await click(option(LABEL.name))
   expect(writes.at(-1)?.body).toEqual({ add: [LABEL.name], remove: [] })
   await click(option(LABEL.name))
   expect(writes.at(-1)?.body).toEqual({ add: [], remove: [LABEL.name] })
-  expect(toast.getHistory()).toHaveLength(before)
+  expect(toggleToasts()).toEqual([])
 })
 
 test("applied labels missing from the repository page stay first and can be removed", async () => {

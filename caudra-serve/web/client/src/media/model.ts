@@ -112,12 +112,12 @@ export const MEDIA_CAPABILITIES: Readonly<Record<PreviewKind, MediaCapabilities>
   image: { label: "Image", annotate: "image", edit: false, attach: "image", save: true },
   svg: { label: "SVG", annotate: null, edit: false, attach: "text", save: true },
   html: { label: "Page", annotate: null, edit: false, attach: "text", save: true },
-  pdf: { label: "PDF", annotate: null, edit: false, attach: null, save: false },
+  pdf: { label: "PDF", annotate: "pdf", edit: false, attach: null, save: true },
   csv: { label: "CSV", annotate: null, edit: false, attach: "text", save: false },
   tsv: { label: "TSV", annotate: null, edit: false, attach: "text", save: false },
   markdown: { label: "Markdown", annotate: null, edit: false, attach: "text", save: false },
-  audio: { label: "Audio", annotate: null, edit: false, attach: null, save: false },
-  video: { label: "Video", annotate: null, edit: false, attach: null, save: false },
+  audio: { label: "Audio", annotate: "audio", edit: false, attach: null, save: true },
+  video: { label: "Video", annotate: "video", edit: false, attach: null, save: true },
   sheet: { label: "Spreadsheet", annotate: null, edit: false, attach: "text", save: false }
 }
 export const HTML_TITLE = "HTML preview"
