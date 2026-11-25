@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { CHANGED_ON_DISK } from "../client/src/workbench/model"
 import { startSession } from "./actions"
 import { previewWav } from "./model"
+import { pdfFile } from "./pdf"
 
 const exec = promisify(execFile)
 const MIB = 1024 * 1024
@@ -33,34 +34,9 @@ const PDF_WORKER_REFUSAL = "ResponseException"
 
 type Range = { url: string; start: number; bytes: number }
 
-/** A PDF of `pages` past `bytes`. An unreferenced stream follows each page's contents, so the
- * pages after the first, and the cross-reference table, lie a share of `bytes` apart, and a viewer
- * reads each in a range of its own. */
-function largePdf(pages: string[], bytes: number): Buffer {
-  const font = 3 + pages.length * 2
-  const filler = " ".repeat(Math.ceil(bytes / pages.length))
-  const offsets: number[] = []
-  let pdf = "%PDF-1.4\n"
-  const add = (id: number, body: string) => {
-    offsets[id] = pdf.length
-    pdf += `${id} 0 obj\n${body}\nendobj\n`
-  }
-  const stream = (data: string) => `<< /Length ${data.length} >>\nstream\n${data}\nendstream`
-  add(1, "<< /Type /Catalog /Pages 2 0 R >>")
-  add(2, `<< /Type /Pages /Kids [${pages.map((_, index) => `${3 + index * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`)
-  add(font, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-  for (const index of pages.keys())
-    add(3 + index * 2, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${4 + index * 2} 0 R >>`)
-  for (const [index, title] of pages.entries()) {
-    add(4 + index * 2, stream(`BT /F1 26 Tf 50 720 Td (${title}) Tj ET`))
-    add(font + 1 + index, stream(filler))
-  }
-  const xref = pdf.length
-  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n${offsets
-    .slice(1)
-    .map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`)
-    .join("")}trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
-  return Buffer.from(pdf)
+/** A PDF past `bytes` whose pages hold `headings`, each page read in a range of its own. */
+function largePdf(headings: string[], bytes: number): Buffer {
+  return pdfFile(headings.map((heading) => ({ lines: [heading] })), { bytes })
 }
 
 /** A take in `previewWav`'s format, `bytes` long. */

@@ -3,7 +3,7 @@ import { expect, type Page } from "@playwright/test"
 import { UNSCRIPTED_REPLY } from "./model"
 
 export type Point = { x: number; y: number }
-export type Block = { type: string; text?: string; data?: string; mimeType?: string; resource?: { uri: string; text?: string } }
+export type Block = { type: string; text?: string; data?: string; mimeType?: string; resource?: { uri: string; text?: string; blob?: string; mimeType?: string } }
 
 /** Every prompt the page sends, as the blocks it sends. */
 export function recordPrompts(page: Page) {

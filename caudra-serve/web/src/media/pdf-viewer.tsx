@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -19,6 +19,9 @@ import {
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
+import type { Mark } from "@/annotate/marks"
+import { editScale, shownMarks, type PageView } from "@/annotate/pdf"
+import { drawMarks } from "#web/annotate/render"
 import { useNear } from "#web/chat/near"
 import { fromBase64 } from "@/lib/base64"
 import { DEVICE_TOKEN } from "@/store/shell"
@@ -47,12 +50,30 @@ const RANGE_CHUNK_BYTES = 64 * 1024
 const FILE_RANGE_CHUNK_BYTES = 256 * 1024
 const FILE_CHANGED = "This PDF changed on disk. Open it again to see the new version."
 
+/** Marks over the page shown, in its own units, and the indexes of those drawn faintly. */
+export type PageMarks = { list: Mark[]; faded?: number[] }
+/** A page drawn whole at the scale the annotation editor uses, and the view it was drawn at. */
+export type DrawnPage = { canvas: HTMLCanvasElement; view: PageView }
+/** A loaded PDF as the viewer's owner reaches it: how many pages it has, and any of them drawn. */
+export type LoadedPdf = { pages: number; draw: (page: number) => Promise<DrawnPage> }
+
+async function drawPage(pdf: PDFDocumentProxy, number: number): Promise<DrawnPage> {
+  const page = await pdf.getPage(number)
+  const view = page.getViewport({ scale: editScale(page.getViewport({ scale: 1 })) })
+  const canvas = document.createElement("canvas")
+  canvas.width = Math.floor(view.width)
+  canvas.height = Math.floor(view.height)
+  await page.render({ canvas, viewport: view }).promise
+  return { canvas, view }
+}
+
 function PdfPage({
   document,
   page,
   width,
   changed,
-  text = false
+  text = false,
+  marks
 }: {
   document: PDFDocumentProxy
   page: number
@@ -60,11 +81,15 @@ function PdfPage({
   /** Hears when the page's bytes were refused because the file changed. */
   changed: () => void
   text?: boolean
+  marks?: PageMarks
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
+  const overlay = useRef<HTMLCanvasElement>(null)
   const layer = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<string | null>(null)
   const [ratio, setRatio] = useState(1.414)
+  /** The page at the editor's scale, which marks are sized against wherever they show. */
+  const [view, setView] = useState<PageView | null>(null)
   useEffect(() => {
     let active = true
     let render: RenderTask | undefined
@@ -84,6 +109,7 @@ function PdfPage({
         setRatio(original.height / original.width)
         canvas.current.width = Math.floor(viewport.width * resolution)
         canvas.current.height = Math.floor(viewport.height * resolution)
+        setView(pdfPage.getViewport({ scale: editScale(original) }))
         render = pdfPage.render({
           canvas: canvas.current,
           viewport,
@@ -117,6 +143,15 @@ function PdfPage({
       layer.current?.replaceChildren()
     }
   }, [document, page, width, text])
+  useEffect(() => {
+    const target = overlay.current
+    const context = target?.getContext("2d")
+    if (!target || !context || !canvas.current || !view || !marks) return
+    target.width = canvas.current.width
+    target.height = canvas.current.height
+    context.setTransform(target.width / view.width, 0, 0, target.height / view.height, 0, 0)
+    drawMarks(context, shownMarks(view, marks.list), view, marks.faded)
+  }, [view, marks])
   return (
     <div
       className="pdf-page"
@@ -124,6 +159,7 @@ function PdfPage({
       data-testid={text ? "pdf-page" : undefined}
     >
       <canvas ref={canvas} aria-label={`Page ${page}`} />
+      {marks && <canvas ref={overlay} className="pdf-marks" data-testid="pdf-marks" aria-hidden />}
       {text && <div ref={layer} className="textLayer" />}
       {error && (
         <p className="media-placeholder" role="status">
@@ -169,21 +205,36 @@ function PdfThumbnail({
 
 /** Shows `item`, or the PDF whose bytes `data` holds in base64. A worktree file is read in
  * ranges of one version: the one its source names, after which `changed` hears when the file
- * has left it, or else the one a probe finds, read again once the file has left it. */
+ * has left it, or else the one a probe finds, read again once the file has left it. An owner
+ * that keeps the page shown passes it as `page` and hears each move through `onPage`, draws
+ * `marks` over it, adds `actions` to the toolbar, and reaches the PDF through `onLoad`. */
 export default function PdfViewer({
   item,
   data,
-  changed
+  changed,
+  page: ownerPage,
+  onPage,
+  marks,
+  actions,
+  onLoad
 }: {
   item: PdfMedia
   data?: string
   changed?: () => void
+  page?: number
+  onPage?: (page: number) => void
+  marks?: PageMarks
+  actions?: ReactNode
+  /** Hears the PDF once it loads, and null once it goes. */
+  onLoad?: (pdf: LoadedPdf | null) => void
 }) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [downloading, setDownloading] = useState(false)
   const [reloads, setReloads] = useState(0)
-  const [page, setPage] = useState(1)
+  const [ownPage, setOwnPage] = useState(1)
+  const page = ownerPage ?? ownPage
+  const setPage = onPage ?? setOwnPage
   const [zoom, setZoom] = useState(1)
   const [thumbnails, setThumbnails] = useState(false)
   const [width, setWidth] = useState(600)
@@ -247,12 +298,15 @@ export default function PdfViewer({
         void task.destroy()
       }
       const pdf = await task.promise
-      if (!controller.signal.aborted) setDocument(pdf)
+      if (controller.signal.aborted) return
+      setDocument(pdf)
+      onLoad?.({ pages: pdf.numPages, draw: (number) => drawPage(pdf, number) })
     })().catch((error) => {
       if (!controller.signal.aborted) failed(error)
     })
     return () => {
       controller.abort()
+      onLoad?.(null)
       void loading?.destroy()
     }
   }, [url, version, data, sourceError, reloads])
@@ -390,6 +444,7 @@ export default function PdfViewer({
         >
           <DownloadIcon className="size-4" />
         </button>
+        {actions}
       </div>
       <div className="media-toolbar">
         <input
@@ -450,6 +505,7 @@ export default function PdfViewer({
               width={Math.min(width, 1000) * zoom}
               changed={stale}
               text
+              marks={marks}
             />
           )}
         </div>

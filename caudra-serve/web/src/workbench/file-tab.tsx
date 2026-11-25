@@ -8,7 +8,7 @@ import { dispatchKey, keyContext } from "#web/lib/keybindings"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
-import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
+import { documentMedia, hasTextPreview, takesNotes, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { errorMessage } from "@/lib/error-message"
 import { fileSheet } from "@/media/sheet"
@@ -22,6 +22,7 @@ const Preview = lazy(() => import("#web/media/preview"))
 const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
 const BinaryFile = lazy(() => import("./binary-file"))
 const ImageNotes = lazy(() => import("./image-notes"))
+const PdfNotes = lazy(() => import("./pdf-notes"))
 const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
@@ -89,6 +90,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     },
   }
   const streamed = document?.snapshot?.kind === "stream"
+  const changedOnDisk = () => workbench.update(path, current => ({ ...current, issue: "external" }))
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
       <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>
@@ -106,17 +108,22 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} /> : shown && (media.kind === "image"
         ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
+        : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {shown && <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={() => workbench.update(path, current => ({ ...current, issue: "external" }))} />}
+      {shown && (takesNotes(media, "pdf")
+        ? <PdfNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
+        : <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={changedOnDisk} />)}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
-      </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
+      </> : media && (!sourceOpen || !textPreview) ? shown && (takesNotes(media, "pdf")
+        ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}

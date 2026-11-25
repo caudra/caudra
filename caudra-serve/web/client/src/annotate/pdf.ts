@@ -6,11 +6,20 @@ import { spanned, type Mark, type Point, type Size } from "./marks"
 export const PAGE_EDGE = 1600
 /** Notes keep positions on a page to a hundredth of a user unit. */
 const PRECISION = 100
+/** What the button that turns to a note's page says. */
+export const SHOW_NOTE = "Show"
+export const PDF_CHANGED = "The PDF changed after these notes were made. Check that they still line up."
+export const UNREADABLE_PDF_NOTES = "Caudra cannot read the notes file beside this PDF, so it leaves it unchanged."
 
 /** What pdf.js's `PageViewport` holds of a page drawn at some scale and turn: the page's view box,
  * its crop box clipped to its media box as [left, bottom, right, top] in user units with y growing
  * up, and the transform from user space to the drawing's pixels as [a, b, c, d, e, f]. */
 export type PageView = Size & { viewBox: readonly number[]; transform: readonly number[] }
+
+/** What page `page` of the PDF `name` is called in the chat and over the editor. */
+export function pageName(name: string, page: number): string {
+  return `${name}, page ${page}`
+}
 
 /** The scale that draws a page, `size` at scale 1, with its long side `PAGE_EDGE` pixels. */
 export function editScale({ width, height }: Size): number {
