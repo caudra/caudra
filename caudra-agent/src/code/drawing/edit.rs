@@ -1067,6 +1067,30 @@ mod tests {
         assert!(element(&scene, "a").bound_elements().is_empty());
     }
 
+    #[test_case("ab", json!(2), json!(1); "an_arrow_label_stays_on_its_path")]
+    #[test_case("ab", Value::Null, json!(0.5); "an_arrow_label_without_one_goes_to_the_middle")]
+    #[test_case("a", json!(0.2), Value::Null; "a_shape_label_has_none")]
+    fn label_positions_are_kept_as_restore_keeps_them(
+        container: &str,
+        given: Value,
+        expected: Value,
+    ) {
+        let mut scene = drawing(json!([
+            { "type": "rectangle", "id": "a", "x": 0, "y": 0, "width": 100, "height": 60, "label": { "text": "A" } },
+            { "type": "arrow", "id": "ab", "x": 100, "y": 30, "points": [[0, 0], [200, 0]], "label": { "text": "calls" } },
+        ]));
+        scene
+            .update(
+                container,
+                &props(json!({ "label": { "labelPosition": given } })),
+            )
+            .expect("the label is updated");
+        let label = element(&scene, container)
+            .bound_text_id()
+            .expect("the container has a label");
+        assert_eq!(element(&scene, &label).get(LABEL_POSITION), Some(&expected));
+    }
+
     #[test]
     fn read_only_drawings_refuse_every_write() {
         let text = json!({ "type": "excalidraw", "version": 2, "elements": [{ "id": "s", "type": "spline" }] }).to_string();
