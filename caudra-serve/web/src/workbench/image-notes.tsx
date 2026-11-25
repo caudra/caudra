@@ -13,9 +13,9 @@ import {
   targetPhrase,
   withNoteText,
   withoutNote,
+  type ImageSource,
   type Sidecar,
-  type SidecarRead,
-  type SidecarSource
+  type SidecarRead
 } from "@/annotate/sidecar"
 import { MAX_ATTACHMENT_BYTES, WITH_MARKS, imageRefusal, textAttachment, type ImageAttachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
@@ -53,7 +53,7 @@ type Notes =
   | { kind: "failed"; error: string }
   | ({ kind: "read"; hash: string } & SidecarRead)
 /** The editor open over `picture`, started from the notes as they were then. */
-type Editing = { picture: Picture; source: SidecarSource; base: Notes; initial: Mark[] }
+type Editing = { picture: Picture; source: ImageSource; base: Notes; initial: Mark[] }
 
 export function notesName(name: string): string {
   return `Notes on ${name}`
@@ -75,7 +75,7 @@ function useNotes(client: HostedWorkbench["client"], workbench: Workbench, path:
       (read) => {
         if (!live || read.status === 304) return
         const parsed = read.binary ? null : parseSidecar(new TextDecoder().decode(read.bytes))
-        setNotes(parsed ? { kind: "read", hash: read.hash, ...parsed } : { kind: "unreadable" })
+        setNotes(parsed?.sidecar.source.media === "image" ? { kind: "read", hash: read.hash, ...parsed } : { kind: "unreadable" })
       },
       (error: unknown) => {
         if (!live) return
@@ -120,7 +120,7 @@ export default function ImageNotes({
   const stale = sidecar !== null && sidecar.source.sha256 !== hash
   const editable = notes.kind === "none" || (notes.kind === "read" && !notes.readOnly)
   const overlay = useMemo(() => {
-    if (notes.kind !== "read") return undefined
+    if (notes.kind !== "read" || notes.sidecar.source.media !== "image") return undefined
     const owners = notes.sidecar.notes.flatMap((note) => note.marks.map(() => note.id))
     const faded = active === null ? undefined : owners.flatMap((owner, index) => (owner === active ? [] : [index]))
     return { list: sidecarMarks(notes.sidecar), size: notes.sidecar.source, faded }
@@ -148,7 +148,7 @@ export default function ImageNotes({
     const bitmap = await createImageBitmap(pictureBlob(picture)).catch(() => {
       throw new Error(IMAGE_UNREADABLE)
     })
-    const source: SidecarSource = { name, sha256, media: "image", width: bitmap.width, height: bitmap.height }
+    const source: ImageSource = { name, sha256, media: "image", width: bitmap.width, height: bitmap.height }
     bitmap.close()
     setEditing({ picture, source, base: notes, initial: sidecarMarks(sidecar) })
   }
