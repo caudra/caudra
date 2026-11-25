@@ -157,6 +157,10 @@ export const SHEET_BOOK = "budget.xlsx"
 export const SHEET_RENT = 1200
 export const SHEET_RAISED_RENT = 1300
 const SHEET_GRID = `Item,Cost\nRent,${SHEET_RENT}\nTotal,=SUM(B2:B2)`
+export const SHEET_AGENT_PROMPT = "Raise the rent once more in the open budget."
+export const SHEET_AGENT_RENT = 1400
+export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits to be stopped."
+const SHEET_AGENT_REPLY = "The turn finished without a stop."
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -454,6 +458,11 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },
     { tool: { name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, { "Q1!B2": ${SHEET_RAISED_RENT} })` } } },
     { text: SHEET_REPLY },
+  ] },
+  { prompt: SHEET_AGENT_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, { "Q1!B2": ${SHEET_AGENT_RENT} })` } } },
+    { text: SHEET_AGENT_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: SHEET_AGENT_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,
