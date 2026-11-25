@@ -2,20 +2,30 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, sheets, changed, refused?, more?, copied_from?, text }`:
+//! `{ action, path, media: { sha256, bytes }, sheets, changed, refused?, more?, copied_from?, preview?, text }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
 //! Each of `changed` and `refused` is a list of [`SheetCell`]:
-//! `{ sheet, cell, kind, input, value, error? }`.
+//! `{ sheet, cell, kind, input, value, error? }`. `preview` is a [`SheetPreview`],
+//! `{ sheet, range, rows }`: the top-left block of the sheet the call named, or of the first
+//! sheet, as its cells show, which a card draws without loading the workbook. A sheet with no
+//! cells has none.
 
 use caudra_storage::media::StoredMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::address::cell_a1;
+use super::Book;
+use super::address::{Rect, cell_a1};
 use super::diff::{CellChange, CellState, ChangeKind, Computed};
 
 /// The most changed cells one output lists; `more` counts the rest.
 pub const MAX_LISTED_CELLS: usize = 500;
+/// The most rows and columns a [`SheetPreview`] holds.
+pub const PREVIEW_ROWS: i32 = 20;
+pub const PREVIEW_COLUMNS: i32 = 8;
+/// The most characters of one cell a [`SheetPreview`] keeps.
+pub const PREVIEW_CELL_CHARS: usize = 120;
+const ELLIPSIS: char = '…';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -133,8 +143,56 @@ pub struct SheetOutput {
     /// features the file has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<SheetPreview>,
     /// What the model read.
     pub text: String,
+}
+
+/// The top-left block of one sheet's cells as the sheet shows them, at most [`PREVIEW_ROWS`] by
+/// [`PREVIEW_COLUMNS`], each cut to [`PREVIEW_CELL_CHARS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetPreview {
+    pub sheet: String,
+    /// The block's cells within the sheet, such as `A1:H20`.
+    pub range: String,
+    /// The block's rows, each with one formatted value per column, empty for an empty cell.
+    pub rows: Vec<Vec<String>>,
+}
+
+impl SheetPreview {
+    /// The block of `sheet` from the top-left cell it uses, or `None` for a sheet with no cells.
+    pub fn of(book: &Book, sheet: u32) -> Option<Self> {
+        let used = book.used(sheet)?;
+        let block = Rect {
+            bottom: used.bottom.min(used.top + PREVIEW_ROWS - 1),
+            right: used.right.min(used.left + PREVIEW_COLUMNS - 1),
+            ..used
+        };
+        let rows = (block.top..=block.bottom)
+            .map(|row| {
+                (block.left..=block.right)
+                    .map(|column| cut(book.shown(sheet, row, column)))
+                    .collect()
+            })
+            .collect();
+        Some(Self {
+            sheet: book.sheet_name(sheet),
+            range: block.a1(),
+            rows,
+        })
+    }
+}
+
+fn cut(text: String) -> String {
+    match text.chars().nth(PREVIEW_CELL_CHARS) {
+        None => text,
+        Some(_) => text
+            .chars()
+            .take(PREVIEW_CELL_CHARS - 1)
+            .chain([ELLIPSIS])
+            .collect(),
+    }
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -166,10 +224,19 @@ mod tests {
             "media": {"sha256": HASH, "bytes": 5},
             "sheets": ["Q1"],
             "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=1/0", "value": null, "error": "#DIV/0!"}],
+            "preview": {"sheet": "Q1", "range": "C2", "rows": [["#DIV/0!"]]},
             "text": "Set 1 cell",
         });
         let output: SheetOutput = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(output.changed[0].error.as_deref(), Some("#DIV/0!"));
         assert_eq!(serde_json::to_value(&output).unwrap(), wire);
+    }
+
+    #[test_case(PREVIEW_CELL_CHARS, PREVIEW_CELL_CHARS, false ; "a_cell_that_fits")]
+    #[test_case(PREVIEW_CELL_CHARS + 1, PREVIEW_CELL_CHARS, true ; "a_longer_cell")]
+    fn a_preview_cuts_long_cells(length: usize, kept: usize, cut_off: bool) {
+        let shown = cut("é".repeat(length));
+        assert_eq!(shown.chars().count(), kept);
+        assert_eq!(shown.ends_with(ELLIPSIS), cut_off);
     }
 }

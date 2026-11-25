@@ -101,7 +101,8 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "sheets": ["Q1"],
             "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0}],
             "refused": [{"sheet": "Q1", "cell": "B3", "kind": "content", "input": "310", "value": 310.0}],
-            "text": "Changed 1 cells in budget.xlsx."
+            "preview": {"sheet": "Q1", "range": "A1:C3", "rows": [["Item", "Cost", "With tax"], ["Rent", "1200", "1440"], ["Food", "310", ""]]},
+            "text": "Changed 1 cell in budget.xlsx."
         }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),

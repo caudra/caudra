@@ -18,14 +18,14 @@ use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
-use crate::code::sheet::address::sheet_prefix;
+use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
 use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
 use crate::code::sheet::edit::{self, Planned, Refused};
 use crate::code::sheet::output::MAX_LISTED_CELLS;
 use crate::code::sheet::{
-    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetVersions, archive,
-    read_workbook, within_bound,
+    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
+    archive, read_workbook, within_bound,
 };
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -144,6 +144,17 @@ impl Request {
             Self::Format { .. } => SheetAction::Format,
             Self::Read { .. } => SheetAction::Read,
         }
+    }
+
+    /// The sheet the call's cells or range name, when they name one.
+    fn sheet(&self) -> Option<String> {
+        let address = match self {
+            Self::Write { at, .. } => at,
+            Self::Format { range, .. } | Self::Read { range: Some(range) } => range,
+            Self::Set { cells } => cells.keys().next()?,
+            Self::Create { .. } | Self::Open | Self::Read { range: None } => return None,
+        };
+        Address::parse(address).ok()?.sheet
     }
 
     /// The cells an edit changes; `None` for a call that edits nothing.
@@ -734,6 +745,9 @@ impl Session {
                 NOTE_FIELD: text,
             }),
         };
+        let shown_sheet = book
+            .sheet(call.request.sheet().as_deref())
+            .unwrap_or_default();
         let output = SheetOutput {
             action: call.action(),
             path: target.path.display().to_string(),
@@ -746,6 +760,7 @@ impl Session {
                 .copy_of
                 .as_ref()
                 .map(|(original, _)| original.display().to_string()),
+            preview: SheetPreview::of(book, shown_sheet),
             text,
         };
         (output, value)
@@ -847,6 +862,7 @@ mod tests {
     use zip::{ZipArchive, ZipWriter};
 
     use super::*;
+    use crate::code::sheet::output::{PREVIEW_COLUMNS, PREVIEW_ROWS};
 
     const BOOK: &str = "budget.xlsx";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
@@ -1137,6 +1153,66 @@ mod tests {
         assert_eq!(output.changed.len(), 1, "{}", output.text);
         let saved = Book::load(&fs::read(project.path(book)).unwrap()).unwrap();
         assert_eq!(saved.shown(0, 1, 1), "7");
+    }
+
+    #[test]
+    fn a_preview_shows_the_sheet_the_call_named_from_its_top_left_cell() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1", "Q2"]}))
+            .unwrap();
+        let grid = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(C3:C4)";
+        let (output, _) = project
+            .call(json!({"action": "write", "book": BOOK, "at": "Q2!B2", "grid": grid}))
+            .unwrap();
+        let rows = [
+            ["Item", "Cost"],
+            ["Rent", "1200"],
+            ["Food", "300"],
+            ["Total", "1500"],
+        ];
+        assert_eq!(
+            output.preview,
+            Some(SheetPreview {
+                sheet: "Q2".to_owned(),
+                range: "B2:C5".to_owned(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.map(str::to_owned).to_vec())
+                    .collect(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_preview_holds_at_most_its_block() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+            .unwrap();
+        let row = vec!["1"; PREVIEW_COLUMNS as usize + 2].join(",");
+        let grid = vec![row; PREVIEW_ROWS as usize + 5].join("\n");
+        let (output, _) = project
+            .call(json!({"action": "write", "book": BOOK, "at": "Q1!A1", "grid": grid}))
+            .unwrap();
+        let preview = output.preview.unwrap();
+        assert_eq!(preview.range, "A1:H20");
+        assert_eq!(preview.rows.len(), PREVIEW_ROWS as usize);
+        assert!(
+            preview
+                .rows
+                .iter()
+                .all(|row| row.len() == PREVIEW_COLUMNS as usize)
+        );
+    }
+
+    #[test]
+    fn an_empty_sheet_has_no_preview() {
+        let project = Project::new();
+        let (output, _) = project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+            .unwrap();
+        assert_eq!(output.preview, None);
     }
 
     #[test]

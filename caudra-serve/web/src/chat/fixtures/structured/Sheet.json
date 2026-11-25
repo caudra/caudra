@@ -28,7 +28,28 @@
           "value": 310.0
         }
       ],
-      "text": "Changed 1 cells in budget.xlsx."
+      "preview": {
+        "sheet": "Q1",
+        "range": "A1:C3",
+        "rows": [
+          [
+            "Item",
+            "Cost",
+            "With tax"
+          ],
+          [
+            "Rent",
+            "1200",
+            "1440"
+          ],
+          [
+            "Food",
+            "310",
+            ""
+          ]
+        ]
+      },
+      "text": "Changed 1 cell in budget.xlsx."
     }
   }
 }

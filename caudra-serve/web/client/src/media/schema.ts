@@ -31,11 +31,14 @@ const sheetCellSchema = z.strictObject({
   sheet: z.string(), cell: z.string(), kind: z.enum(["content", "value", "format"]), input: z.string(),
   value: z.union([z.number(), z.string(), z.boolean()]).nullable(), error: z.string().optional(),
 })
+/** The top left of one sheet as its cells show, in a range such as `A1:H20`. */
+const sheetPreviewSchema = z.strictObject({ sheet: z.string(), range: z.string(), rows: z.array(z.array(z.string())) })
 /** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read. */
 export const sheetOutputSchema = z.strictObject({
   action: z.enum(["create", "open", "write", "set", "format", "read"]), path: z.string(), media: storedMediaSchema,
   sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(), more: count.optional(),
-  refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(), text: z.string(),
+  refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(), preview: sheetPreviewSchema.optional(),
+  text: z.string(),
 })
 export const documentSchema = z.strictObject({
   url: z.string(),

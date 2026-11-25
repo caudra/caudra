@@ -18,7 +18,7 @@ use caudra_files::fs::confined;
 use thiserror::Error;
 
 pub use book::Book;
-pub use output::{SheetAction, SheetCell, SheetOutput};
+pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
 pub use versions::SheetVersions;
 
 const WORKBOOK: &str = "the workbook";
