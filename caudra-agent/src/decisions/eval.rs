@@ -11,11 +11,12 @@
 //! Set `CAUDRA_DECISION_EVAL_ONLY=code_suggestions,skill` to run named suites only.
 //! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt::Debug;
 use std::future::Future;
 use std::iter;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,7 +47,7 @@ use super::output_pointers::{
 use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
-    NoteAnchor, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
+    NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
     learning_salience, memory_nudge, memory_scope, permission, question_tool_nudge, questions,
     rerank_source_code_context, shell_effect,
 };
@@ -59,13 +60,16 @@ use crate::agent::{
 };
 use crate::code::{MODULE_DOCS, pstack};
 use crate::history::{self, PoolJudgement};
+use crate::learning::dream::index::{IndexGround, IndexNote, validate as index_validate};
+use crate::learning::dream::prompt as dream_prompt;
+use crate::learning::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_OUTPUT_SCHEMA};
 use crate::memory::index::MAX_RECALL_ROWS;
 use crate::memory::relevance::tests::note_store;
 use crate::memory::relevance::{self, Advice, Judge, MAX_RECALLED, RecallFocus, RecallQuery};
 use crate::memory::search::{Candidate, Hit};
 use crate::memory::store::MemoryStore;
 use crate::permissions::{PermissionResource, decision_state};
-use crate::types::{TodoItem, TodoPriority, TodoStatus};
+use crate::types::{AgentEvent, TodoItem, TodoPriority, TodoStatus};
 use crate::{CancelToken, EventSender, SubagentTaskMode};
 
 /// Comma-separated suite names. Unset runs every suite and its diagnostic sweeps.
@@ -145,12 +149,16 @@ const QUESTION_FIELD: &str = "question";
 const TOPIC_FIELD: &str = "topic";
 const CUE_FIELD: &str = "cue";
 const NOTES_FIELD: &str = "notes";
-const TREE_OWNER: &str = "eval";
-const TREE_MODEL: &str = "fixture";
-const TREE_LEASE_MS: i64 = 60_000;
-const SUMMARY_SEPARATOR: &str = "; ";
-/// Bytes of a note's first sentence a leaf line of the bench's tree keeps.
-const LEAF_BYTES: usize = 120;
+const ENGINE_FAILED: &str = "the engine failed, so the run measured a fallback";
+const DREAM_MODEL_ENV: &str = "CAUDRA_INDEX_DREAM_MODEL";
+const DREAM_MODEL_MISSING: &str =
+    "set CAUDRA_INDEX_DREAM_MODEL to a signed-in model spec such as provider/model";
+const DREAM_CLI: &str = "caudra";
+const DREAM_RESULT_FIELD: &str = "result";
+const DREAM_REPLAY_NOTE: &str = "\n\nThis is a replay: no note is on your worklist and history \
+holds nothing, so use no tools. Write the index from the notes listed, and answer with only the \
+JSON object you would pass to `structured_output`, whose schema is:\n\n";
+const DREAM_UNREADABLE: &str = "the dream wrote no readable index";
 const VIEW_QA: Relevance = Relevance {
     statement: "Zooming into the line of the project's memory view, or reading a note it names, answers the agent's `question`.",
     relevant: "The line's topic, cue, notes or summary cover what the question asks.",
@@ -649,7 +657,13 @@ fn decision_eval() {
                 run_ranked,
                 "memory_recall",
                 include_str!("eval/memory_recall.json"),
-                |case| memory_recall_case(judge, case),
+                |case| memory_recall_case(judge, case, false),
+            ),
+            suite!(
+                run_ranked,
+                "memory_recall_indexed",
+                include_str!("eval/memory_recall.json"),
+                |case| memory_recall_case(judge, case, true),
             ),
             suite!(
                 run_memory_index,
@@ -732,6 +746,11 @@ fn decision_eval() {
 }
 
 fn service(url: &str, state_dir: StateDir) -> Decisions {
+    service_with(url, state_dir, FeatureMode::Enforce)
+}
+
+/// The evaluation service with `memory_index` in `index_mode`.
+fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Decisions {
     let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::TypeSafe, |value| {
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
@@ -770,7 +789,7 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
     features.memory_search = FeatureMode::Enforce;
     features.history_search = FeatureMode::Enforce;
     features.memory_recall = FeatureMode::Advise;
-    features.memory_index = FeatureMode::Enforce;
+    features.memory_index = index_mode;
     features.memory_duplicates = FeatureMode::Advise;
     features.memory_volatility = FeatureMode::Advise;
     features.memory_still_true = FeatureMode::Advise;
@@ -1786,9 +1805,10 @@ async fn memory_search_case(judge: &Judge, case: RankCase) -> Ranking {
 }
 
 /// A recall end to end: the case's notes are the store, the word pool picks
-/// what the engine judges, and notes the pool missed rank last.
-async fn memory_recall_case(judge: &Judge, case: RankCase) -> Ranking {
-    let recalled = recall(judge, &case).await;
+/// what the engine judges, and notes the pool missed rank last. `indexed`
+/// recalls as with `[memory] index` on, reading the store's index first.
+async fn memory_recall_case(judge: &Judge, case: RankCase, indexed: bool) -> Ranking {
+    let recalled = recall(judge, &case, indexed).await;
     let mut order: Vec<usize> = match &recalled.advice {
         Some(advice) => advice
             .order()
@@ -1819,7 +1839,7 @@ struct Recalled {
     latency_ms: u64,
 }
 
-async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
+async fn recall(judge: &Judge, case: &RankCase, indexed: bool) -> Recalled {
     let notes = memory_notes(&case.candidates).expect(RANK_FIXTURE_INVALID);
     let state = tempfile::tempdir().unwrap();
     let written: Vec<(&str, &str)> = notes
@@ -1838,7 +1858,14 @@ async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
         },
     );
     let started = Instant::now();
-    let pool = relevance::fresh_recall_pool(&store, &query);
+    let pool = match indexed {
+        true => {
+            let (events, _received) = flume::unbounded();
+            let sink = NoteSink::new(EventSender::new(events, 0), NoteAnchor::History(0));
+            relevance::gathered_pool(judge, Arc::clone(&store), &query, &sink, true).await
+        }
+        false => relevance::fresh_recall_pool(&store, &query),
+    };
     let pooled = pool
         .iter()
         .map(|pooled| {
@@ -1868,7 +1895,7 @@ async fn report_recall_sweep(judge: &Judge, fixture: &str) {
     let mut unrelated_best = 0.0_f64;
     let mut runs = Vec::new();
     for case in &fixture.cases {
-        let recalled = recall(judge, case).await;
+        let recalled = recall(judge, case, false).await;
         relevant_total += case.relevant.len();
         pooled_relevant += recalled
             .pooled
@@ -1937,18 +1964,74 @@ fn ratio(part: usize, whole: usize) -> f64 {
     }
 }
 
-/// A project's notes, its topic index and requests labelled with the notes
-/// and rows they need: what the index's row ranking is scored on, and what
-/// each memory arm is compared over at one view budget.
+/// A project's notes, the sessions that read them, the topic index a dream
+/// wrote over them, and held-out requests labelled with the notes they need.
+/// The row ranking is scored on the rows naming a needed note, and each
+/// [`Arm`] on the notes recall then names.
 #[derive(Deserialize)]
 struct IndexFixture {
     k: usize,
-    budget: usize,
     baseline: RankTally,
     baseline_note: Option<String>,
     notes: Vec<FixtureNote>,
+    history: Vec<PastSession>,
+    /// How the dream that wrote `rows` ran.
+    rows_source: String,
     rows: Vec<FixtureRow>,
     cases: Vec<IndexCase>,
+}
+
+/// A session of the bench's project before its requests: what it asked and
+/// the notes it read, which give each note the readers a dream weighs.
+#[derive(Deserialize)]
+struct PastSession {
+    query: String,
+    read: Vec<String>,
+}
+
+impl IndexFixture {
+    /// What a dream over the bench's project is shown: no rows yet, and each
+    /// note with how many sessions of `history` read it.
+    fn ground(&self) -> IndexGround {
+        let notes = self
+            .notes
+            .iter()
+            .zip(0_u64..)
+            .map(|(note, seq)| {
+                let readers = self
+                    .history
+                    .iter()
+                    .filter(|session| session.read.contains(&note.name))
+                    .count() as u64;
+                let ready = IndexNote {
+                    heading: note.heading.clone(),
+                    readers,
+                    seq,
+                };
+                (note.name.clone(), ready)
+            })
+            .collect();
+        IndexGround {
+            rows: Vec::new(),
+            notes,
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.notes.iter().position(|note| note.name == name)
+    }
+
+    /// The rows that fit `case`: those naming a note it needs.
+    fn fitting_rows(&self, case: &IndexCase) -> BTreeSet<usize> {
+        (0..self.rows.len())
+            .filter(|row| {
+                self.rows[*row]
+                    .notes
+                    .iter()
+                    .any(|name| case.notes.contains(name))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1976,32 +2059,32 @@ impl FixtureRow {
 struct IndexCase {
     query: String,
     notes: BTreeSet<String>,
-    rows: BTreeSet<usize>,
 }
 
-/// What a memory arm shows the agent at the bench's budget, and how its
-/// recall pools.
+/// How an arm's recall pools the notes the engine then judges.
 #[derive(Clone, Copy, PartialEq)]
 enum Arm {
-    /// Searchable notes with a line each, the oldest hidden past the budget.
+    /// By the words the notes share with the request, as with the index off.
     Plain,
-    /// The summary tree folded into the budget.
-    Tree,
-    /// The topic index first, the tree in the room it leaves, and recall
-    /// reading the index.
-    Indexed,
+    /// The notes of the rows sharing the most words first, as with the index
+    /// on and the `memory_index` feature off.
+    WordRows,
+    /// The notes of the rows the engine picks first.
+    EngineRows,
 }
 
 const ARMS: [(Arm, &str); 3] = [
     (Arm::Plain, "plain notes"),
-    (Arm::Tree, "tree only"),
-    (Arm::Indexed, "index and tree"),
+    (Arm::WordRows, "rows by words"),
+    (Arm::EngineRows, "rows by engine"),
 ];
 
-/// Scores the engine's pick of index rows against the labels, gated on the
-/// stored baseline, then reports each [`Arm`] over the same notes and budget.
+/// Scores the engine's pick of index rows against the rows naming a needed
+/// note, gated on the stored baseline, then scores the notes each [`Arm`]'s
+/// recall names, which never gates.
 async fn run_memory_index(feature: &str, fixture: &str, judge: &Judge) -> bool {
     let bench: IndexFixture = serde_json::from_str(fixture).expect(INDEX_FIXTURE_INVALID);
+    println!("{feature} rows: {}", bench.rows_source);
     let topics: Vec<IndexRow> = bench.rows.iter().map(FixtureRow::row).collect();
     let candidates: Vec<Value> = bench.rows.iter().map(FixtureRow::candidate).collect();
     let ranked = checked(RankFixture {
@@ -2014,7 +2097,7 @@ async fn run_memory_index(feature: &str, fixture: &str, judge: &Judge) -> bool {
             .map(|case| RankCase {
                 query: case.query.clone(),
                 candidates: candidates.clone(),
-                relevant: case.rows.clone(),
+                relevant: bench.fitting_rows(case),
                 focus: CaseFocus::default(),
             })
             .collect(),
@@ -2024,9 +2107,22 @@ async fn run_memory_index(feature: &str, fixture: &str, judge: &Judge) -> bool {
         memory_index_case(judge, &topics, case)
     })
     .await;
+    let mut tallies = Vec::new();
     for (arm, label) in ARMS {
-        report_arm(&bench, &topics, arm, label).await;
+        tallies.push(report_arm(&bench, &topics, arm, label).await);
     }
+    let beats = |arm: &RankTally, control: &RankTally| {
+        recorded(arm.ndcg_at_k) > recorded(control.ndcg_at_k)
+            && arm.false_advice_rate <= control.false_advice_rate
+    };
+    let [plain, words, engine] = tallies.as_slice() else {
+        unreachable!("{INDEX_FIXTURE_INVALID}");
+    };
+    println!(
+        "{feature} rows by engine beat plain notes: {}, rows by words: {}",
+        beats(engine, plain),
+        beats(engine, words)
+    );
     passed
 }
 
@@ -2034,32 +2130,33 @@ async fn memory_index_case(judge: &Judge, topics: &[IndexRow], case: RankCase) -
     let query = RecallQuery::new(&case.query, RecallFocus::default());
     let offered: Vec<&IndexRow> = topics.iter().collect();
     let started = Instant::now();
-    let picked = relevance::pick_topics(judge, &query, &offered).await;
-    let latency_ms = latency_since(started);
-    match picked {
-        Ok(picked) => Ranking {
-            order: picked.reranked.order(),
-            advised: picked.picked,
-            latency_ms,
-        },
-        Err(_) => Ranking {
-            order: (0..topics.len()).collect(),
-            advised: Vec::new(),
-            latency_ms,
-        },
+    let picked = relevance::pick_topics(judge, &query, &offered)
+        .await
+        .map_err(|_| ENGINE_FAILED)
+        .unwrap();
+    Ranking {
+        order: picked.reranked.order(),
+        advised: picked.picked,
+        latency_ms: latency_since(started),
     }
 }
 
-/// Prints what `arm` costs and reaches over the bench: the view's bytes, the
-/// share of labelled notes its recall pools and its view names, the share of
-/// named notes no label asks for, and the recall's latency. Each arm asks a
-/// service of its own, so no arm answers from another's cache. Never gates.
-async fn report_arm(bench: &IndexFixture, topics: &[IndexRow], arm: Arm, label: &str) {
+/// Scores the notes `arm`'s recall names over the bench: every note, the
+/// engine's order of the pool first, against the notes each request needs.
+/// Prints the share of needed notes the pool held. Each arm asks a service
+/// of its own, so no arm answers from another's cache. Panics when the engine
+/// fails, so a failure never reads as an arm's choice.
+async fn report_arm(bench: &IndexFixture, topics: &[IndexRow], arm: Arm, label: &str) -> RankTally {
     let state = tempfile::tempdir().unwrap();
+    let rows_mode = match arm {
+        Arm::WordRows => FeatureMode::Off,
+        Arm::Plain | Arm::EngineRows => FeatureMode::Enforce,
+    };
     let judge = &Judge {
-        decisions: service(
+        decisions: service_with(
             &env::var(URL_ENV).expect(URL_MISSING),
             StateDir::from_path(state.path().into()),
+            rows_mode,
         ),
         context: DecisionContext::default(),
         permissions: None,
@@ -2071,105 +2168,142 @@ async fn report_arm(bench: &IndexFixture, topics: &[IndexRow], arm: Arm, label: 
         .map(|note| (note.name.as_str(), note.body.as_str()))
         .collect();
     let store = note_store(state.path(), &written);
-    build_tree(&store, &bench.notes, arm != Arm::Plain);
-    if arm == Arm::Indexed {
+    if arm != Arm::Plain {
         let read = store.live_seqs().unwrap();
-        store
+        let replaced = store
             .journal()
             .replace_index(store.scope(), topics, &read, None)
+            .unwrap()
             .expect(INDEX_FIXTURE_INVALID);
+        assert_eq!(replaced.stored, topics.len(), "{INDEX_FIXTURE_INVALID}");
     }
-    let view = match arm {
-        Arm::Indexed => store.view_indexed(bench.budget),
-        Arm::Plain | Arm::Tree => store.view_within(bench.budget),
-    }
-    .expect(INDEX_FIXTURE_INVALID)
-    .render();
-    let (events, _received) = flume::unbounded();
-    let rows = NoteSink::new(EventSender::new(events, 0), NoteAnchor::History(0));
-    let (mut labelled, mut pooled, mut shown, mut named, mut unasked) = (0, 0, 0, 0, 0);
-    let mut latencies = Vec::new();
+    let (events, received) = flume::unbounded();
+    let sink = NoteSink::new(EventSender::new(events, 0), NoteAnchor::History(0));
+    let mut meter = RankMeter::default();
+    let (mut labelled, mut pooled) = (0, 0);
     for case in &bench.cases {
         let query = RecallQuery::new(&case.query, RecallFocus::default());
         let started = Instant::now();
-        let pool = relevance::gathered_pool(
-            judge,
-            Arc::clone(&store),
-            &query,
-            &rows,
-            arm == Arm::Indexed,
-        )
-        .await;
+        let pool =
+            relevance::gathered_pool(judge, Arc::clone(&store), &query, &sink, arm != Arm::Plain)
+                .await;
         let advice = match pool.is_empty() {
             true => None,
-            false => relevance::recall_advice(judge, &query, &pool).await.ok(),
+            false => Some(
+                relevance::recall_advice(judge, &query, &pool)
+                    .await
+                    .map_err(|_| ENGINE_FAILED)
+                    .unwrap(),
+            ),
         };
-        latencies.push(latency_since(started));
-        labelled += case.notes.len();
-        pooled += pool
+        let latency_ms = latency_since(started);
+        assert!(
+            !received.drain().any(|envelope| matches!(
+                envelope.event,
+                AgentEvent::Decision(note) if note.outcome == NoteOutcome::FellBack
+            )),
+            "{ENGINE_FAILED}"
+        );
+        let pooled_at: Vec<usize> = pool
             .iter()
-            .filter(|note| case.notes.contains(&note.hit.name))
-            .count();
-        shown += case
+            .map(|note| bench.position(&note.hit.name).expect(POOL_OUTSIDE_FIXTURE))
+            .collect();
+        let relevant: BTreeSet<usize> = case
             .notes
             .iter()
-            .filter(|name| view.contains(name.as_str()))
+            .map(|name| bench.position(name).expect(INDEX_FIXTURE_INVALID))
+            .collect();
+        let mut order: Vec<usize> = match &advice {
+            Some(advice) => advice
+                .order()
+                .into_iter()
+                .map(|index| pooled_at[index])
+                .collect(),
+            None => pooled_at.clone(),
+        };
+        order.extend((0..bench.notes.len()).filter(|index| !pooled_at.contains(index)));
+        let advised = advice.map_or_else(Vec::new, |advice| {
+            advice
+                .advised
+                .iter()
+                .map(|index| pooled_at[*index])
+                .collect()
+        });
+        labelled += relevant.len();
+        pooled += pooled_at
+            .iter()
+            .filter(|index| relevant.contains(index))
             .count();
-        for index in advice.iter().flat_map(|advice| &advice.advised) {
-            named += 1;
-            unasked += usize::from(!case.notes.contains(&pool[*index].hit.name));
-        }
+        meter.add(
+            &Ranking {
+                order,
+                advised,
+                latency_ms,
+            },
+            &relevant,
+            bench.k,
+        );
     }
-    latencies.sort_unstable();
+    let tally = meter.tally(true);
     println!(
-        "memory_index {label}: view {} bytes, candidate coverage {:.3} ({pooled}/{labelled}), names in view {:.3} ({shown}/{labelled}), false advice {:.3} ({unasked}/{named}), p50 {} ms, p95 {} ms",
-        view.len(),
+        "memory_index {label}: pool coverage {:.3} ({pooled}/{labelled}), {}",
         ratio(pooled, labelled),
-        ratio(shown, labelled),
-        ratio(unasked, named),
-        percentile(&latencies, P50),
-        percentile(&latencies, P95),
+        tally.summary()
     );
+    tally
 }
 
-/// Builds every leaf of `notes` as its name and first sentence, and, when
-/// `summaries`, every node above as the headings it covers, standing in for
-/// the summaries a model writes so each arm reads the same text.
-fn build_tree(store: &MemoryStore, notes: &[FixtureNote], summaries: bool) {
-    let journal = store.journal();
-    let top = match summaries {
-        true => notes.len().ilog2(),
-        false => 0,
-    };
-    for level in 0..=top {
-        let span = 1_usize << level;
-        for (index, covered) in (0_u64..).zip(notes.chunks_exact(span)) {
-            let text = match level {
-                0 => {
-                    let note = &covered[0];
-                    let sentence = note.body.lines().nth(1).unwrap_or_default();
-                    format!(
-                        "{}: {}",
-                        note.name,
-                        &sentence[..sentence.floor_char_boundary(LEAF_BYTES)]
-                    )
-                }
-                _ => covered
-                    .iter()
-                    .map(|note| note.heading.as_str())
-                    .collect::<Vec<_>>()
-                    .join(SUMMARY_SEPARATOR),
-            };
-            let scope = store.scope();
-            let claimed = journal
-                .claim(scope, level, index, TREE_OWNER, 0, TREE_LEASE_MS)
-                .expect(INDEX_FIXTURE_INVALID);
-            let built = journal
-                .store_node(scope, level, index, TREE_OWNER, &text, TREE_MODEL, 0, notes.len() as u64)
-                .expect(INDEX_FIXTURE_INVALID);
-            assert!(claimed && built, "{INDEX_FIXTURE_INVALID}");
-        }
-    }
+/// Runs one index-only dream over the bench's notes and history on a real
+/// model, through the dream's prompt and validation, and prints the rows
+/// that pass in the fixture's shape, to check in as `rows`. The model answers
+/// in a headless `caudra` run, the one on `PATH`, signed in as for a session.
+///
+/// ```text
+/// CAUDRA_INDEX_DREAM_MODEL=anthropic/claude-sonnet-5-5 cargo nextest run -p caudra-agent \
+///     --run-ignored only -E 'test(index_dream_writes_the_bench_rows)' --no-capture
+/// ```
+#[test]
+#[ignore = "needs CAUDRA_INDEX_DREAM_MODEL"]
+fn index_dream_writes_the_bench_rows() {
+    let model = env::var(DREAM_MODEL_ENV).expect(DREAM_MODEL_MISSING);
+    let bench: IndexFixture = serde_json::from_str(include_str!("eval/memory_index.json")).unwrap();
+    let ground = bench.ground();
+    let nonce = dream_prompt::nonce();
+    let prompt = format!(
+        "{}{}{DREAM_REPLAY_NOTE}{}",
+        dream_prompt::prompt(&[], &HashMap::new(), &nonce),
+        ground.section(&nonce),
+        *DREAM_OUTPUT_SCHEMA
+    );
+    let ran = Command::new(DREAM_CLI)
+        .args([
+            "--print",
+            "--ephemeral",
+            "--output-format",
+            "json",
+            "--model",
+            &model,
+        ])
+        .args(["--prompt", &prompt])
+        .output()
+        .expect(DREAM_UNREADABLE);
+    let answer: Value = serde_json::from_slice(&ran.stdout).expect(DREAM_UNREADABLE);
+    let text = answer[DREAM_RESULT_FIELD].as_str().expect(DREAM_UNREADABLE);
+    println!("{text}");
+    let json =
+        &text[text.find('{').expect(DREAM_UNREADABLE)..=text.rfind('}').expect(DREAM_UNREADABLE)];
+    let report: DreamReport = serde_json::from_str(json).expect(DREAM_UNREADABLE);
+
+    let (index, dropped) = index_validate(&report, Some(&ground));
+
+    let rows: Vec<Value> = index
+        .expect(DREAM_UNREADABLE)
+        .rows
+        .iter()
+        .map(|row| json!({TOPIC_FIELD: row.topic, CUE_FIELD: row.cue, NOTES_FIELD: row.names}))
+        .collect();
+    println!("dropped: {dropped:?}");
+    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
 }
 
 /// View lines shared by every case, each labelled with the lines worth
@@ -2691,17 +2825,12 @@ fn index_fixtures_name_only_what_they_hold() {
     let names: BTreeSet<&str> = bench.notes.iter().map(|note| note.name.as_str()).collect();
     let named = bench.rows.iter().flat_map(|row| &row.notes);
     let labelled = bench.cases.iter().flat_map(|case| &case.notes);
+    let read = bench.history.iter().flat_map(|session| &session.read);
     assert!(
         named
             .chain(labelled)
+            .chain(read)
             .all(|name| names.contains(name.as_str()))
-    );
-    assert!(
-        bench
-            .cases
-            .iter()
-            .flat_map(|case| &case.rows)
-            .all(|row| *row < bench.rows.len())
     );
     let qa: ViewQaFixture = serde_json::from_str(include_str!("eval/memory_view_qa.json")).unwrap();
     assert!(
@@ -2712,45 +2841,29 @@ fn index_fixtures_name_only_what_they_hold() {
     );
 }
 
-/// Each arm of the index bench shows a different view at the same budget:
-/// the tree folds where plain notes hide the oldest, and only the indexed
-/// view opens with rows.
+/// The bench's rows are what a dream over its history may write: each passes
+/// the dream's validation, so names only notes enough sessions read, and no
+/// request the bench asks is one the history already asked.
 #[test]
-fn the_index_bench_arms_differ_only_in_their_view() {
+fn the_index_bench_rows_pass_the_dreams_validation() {
     let bench: IndexFixture = serde_json::from_str(include_str!("eval/memory_index.json")).unwrap();
-    let topics: Vec<IndexRow> = bench.rows.iter().map(FixtureRow::row).collect();
-    let written: Vec<(&str, &str)> = bench
-        .notes
-        .iter()
-        .map(|note| (note.name.as_str(), note.body.as_str()))
-        .collect();
-    let view = |arm: Arm| {
-        let state = tempfile::tempdir().unwrap();
-        let store = note_store(state.path(), &written);
-        build_tree(&store, &bench.notes, arm != Arm::Plain);
-        let read = store.live_seqs().unwrap();
-        store
-            .journal()
-            .replace_index(store.scope(), &topics, &read, None)
-            .unwrap();
-        match arm {
-            Arm::Indexed => store.view_indexed(bench.budget),
-            Arm::Plain | Arm::Tree => store.view_within(bench.budget),
-        }
-        .unwrap()
+    let report = DreamReport {
+        ops: vec![
+            json!({"op": "index", "rows": bench.rows.iter().map(FixtureRow::candidate).collect::<Vec<_>>()}),
+        ],
+        ..DreamReport::default()
     };
 
-    let (plain, tree, indexed) = (view(Arm::Plain), view(Arm::Tree), view(Arm::Indexed));
+    let (index, dropped) = index_validate(&report, Some(&bench.ground()));
 
-    assert!(plain.hidden > 0);
-    assert_eq!(tree.hidden, 0);
-    assert!(plain.index.is_empty() && tree.index.is_empty());
-    assert_eq!(indexed.index.len(), topics.len());
-    assert!(
-        [&plain, &tree, &indexed]
+    assert_eq!(dropped, Vec::new());
+    assert_eq!(index.map(|index| index.rows.len()), Some(bench.rows.len()));
+    assert!(bench.cases.iter().all(|case| {
+        bench
+            .history
             .iter()
-            .all(|view| view.size() <= bench.budget)
-    );
+            .all(|session| session.query != case.query)
+    }));
 }
 
 /// A note whose text shares no word with a request reaches the recall pool
