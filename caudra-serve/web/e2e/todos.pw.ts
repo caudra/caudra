@@ -3,7 +3,21 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
+import {
+  TODO_ITEMS,
+  TODOS_CHILD_ITEMS,
+  TODOS_CHILD_LABEL,
+  TODOS_LONG_FOCUS,
+  TODOS_LONG_PROMPT,
+  TODOS_LONG_REPLY,
+  TODOS_LONG_STEPS,
+  TODOS_NEXT_PROMPT,
+  TODOS_NEXT_REPLY,
+  TODOS_PARENT_PROMPT,
+  TODOS_PARENT_REPLY,
+  TODOS_PROMPT,
+  TODOS_REPLY,
+} from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
 import { HIDE_TODOS, TODOS } from "../client/src/chat/todos/model"
 import { startSession } from "./actions"
@@ -126,6 +140,44 @@ test("a session's card counts the steps its status tells while its transcript is
   await page.reload()
   await row.hover()
   await expect(page.getByTestId("rail-card").getByTestId("card-plan-progress")).toHaveText(CARD_PROGRESS, { timeout: 15_000 })
+})
+
+/** A sidebar a little wider than its narrowest, which a drag further left would fold into its rail. */
+const NARROW_SIDEBAR_PX = 190
+
+async function dragSidebarTo(page: Page, x: number) {
+  const handle = (await page.getByRole("separator", { name: "Resize sidebar", exact: true }).boundingBox())!
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x, handle.y + handle.height / 2, { steps: 8 })
+  await page.mouse.up()
+}
+
+test("a working session's plan line shows as many steps as the sidebar's width holds, and stacks the rest", async ({ page }, info) => {
+  test.skip(info.project.use.isMobile === true, "the sidebar is dragged wider only on a desktop")
+  test.setTimeout(120_000)
+  const runtime = await openSession(page)
+  const written = new URL(page.url()).pathname.split("/").pop()!
+  await send(page, TODOS_LONG_PROMPT)
+  const row = page.locator(`[data-testid="session-row"][data-session-id="${written}"]`)
+  await expect(row.getByTestId("session-plan")).toHaveText(`${TODOS_LONG_FOCUS}/${TODOS_LONG_STEPS}`, { timeout: 15_000 })
+  const dots = row.getByTestId("plan-dot")
+  const stacks = row.getByTestId("plan-stack")
+
+  await dragSidebarTo(page, NARROW_SIDEBAR_PX)
+  await expect(stacks).toHaveCount(2)
+  const narrow = await dots.count()
+  expect(narrow).toBeLessThan(TODOS_LONG_STEPS)
+  await expect(dots.and(page.locator('[data-status="in_progress"]'))).toBeVisible()
+  await shoot(page, info, SHOTS, "03-plan-narrow", row)
+
+  await dragSidebarTo(page, page.viewportSize()!.width)
+  await expect(dots).toHaveCount(TODOS_LONG_STEPS)
+  await expect(stacks).toHaveCount(0)
+  await shoot(page, info, SHOTS, "04-plan-wide", row)
+
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(page.getByText(TODOS_LONG_REPLY, { exact: true }).first()).toBeVisible({ timeout: 15_000 })
 })
 
 test("a child's conversation shows its own list, named for its task", async ({ page }, info) => {
