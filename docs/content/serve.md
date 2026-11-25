@@ -693,7 +693,7 @@ On a video, **Mark frame** pauses the player and opens the [image editor](#image
 
 The list below the player shows each note's stretch, and for a video note with marks, the area they cover. **Play** on a note plays its stretch and pauses at its end. On a note at one moment, it moves the player to that moment. Editing note text, the note icon in **Files**, and read-only notes from a newer Caudra work as for [image notes](#image-notes).
 
-The notes file records the hash of the version the tab plays, including a file past 8 MiB that the tab streams. When the file changed after the notes were made, the tab says so and still shows the notes.
+The notes file records the hash of the version the tab plays, including a file past 8 MiB that the tab streams. When the file changed after the notes were made, the tab says so and still shows the notes. Adding a note then records the new version for every note, so check the other notes first.
 
 **Attach to chat** adds the notes in words. For the first four video notes with marks, it also adds a picture of the frame where each note starts, with its marks drawn on it. It needs an open session. Caudra leaves the pictures out when the video changed after the notes were made, and skips a frame the browser cannot read. It never attaches the audio or video file.
 
