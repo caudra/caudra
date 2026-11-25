@@ -866,7 +866,7 @@ When a node's link ends, its sessions stay in the sidebar as offline, since they
 
 ### Node scopes
 
-Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants all seven scopes. A node paired by an earlier version keeps its other scopes and gains `mail` and `mail:wake` when it lacks them. It gains `memory` only when it holds every other scope, so a node whose grants you narrowed stays narrowed. The server's own sessions and the processes that share its state directory always have all of them.
+Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants all seven scopes. The server upgrades a `serve/nodes.json` that an earlier version wrote. A node listed in a version 1 file keeps its scopes and gains `mail` and `mail:wake`, which it used without a scope then. A node listed in a version 1 or 2 file gains `memory` only when it holds every other scope, so a node whose grants you narrowed stays narrowed. The server's own sessions and the processes that share its state directory always have all of them.
 
 | Scope | What the server may do on the node |
 |---|---|
@@ -1079,7 +1079,7 @@ A TUI host exposes only its open, non-private tabs through both ACP and HTTP. St
 | `GET /api/memory/collections` | Lists every global memory collection on the server with the nodes it is shared with, as `[{"name": "work", "members": ["<node>"]}]`. Answers `503 Service Unavailable` when the server shares no memory, as with `[memory] global_dir` set |
 | `GET /api/memory/collections/<collection>` | Lists the collection's notes as `{"name": "work", "members": [...], "notes": [{"name": "deploy.md", "bytes": 120}]}`, with `notes` `null` while its folder is missing. An unknown collection gets `404 Not Found` |
 | `GET /api/memory/collections/<collection>/notes/<name>` | Returns the note's text as the server's file holds it, as `{"name": "deploy.md", "body": "…"}`, or `404 Not Found` |
-| `PUT /api/memory/collections/<collection>/members/<node>` | Shares the collection with a paired node, which syncs it once it accepts it, and answers `204 No Content`. A node that is not paired, or was revoked, gets `404 Not Found` |
+| `PUT /api/memory/collections/<collection>/members/<node>` | Shares the collection with a paired node, which syncs it once it accepts it, and answers `204 No Content`. A node that is not paired, or was revoked, gets `404 Not Found`, and a collection this server accepted from another hub gets `409 Conflict` |
 | `DELETE /api/memory/collections/<collection>/members/<node>` | Stops sharing the collection with the node and answers `204 No Content`. The node keeps its copy |
 | `GET /api/n/self/browser/<id>/status` | Returns the [built-in browser](#built-in-browser-experimental) of the project with that `id`: the executable or why none was found, whether it runs, its tabs, and the download progress |
 | `POST /api/n/self/browser/install` | Downloads Chrome for Testing from `{"flavor": "headlessShell", "consent": true}` or `"full"`, which has DevTools, and answers `202 Accepted`. Only a signed-in browser may send it. The secret gets `403 Forbidden`, a body without consent `400 Bad Request`, and a second download while one runs `409 Conflict` |
