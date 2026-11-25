@@ -173,9 +173,19 @@ impl Request {
 struct Target {
     /// What the call changes or reads: the file asked for, or its copy.
     path: PathBuf,
+    /// What the call loads: `path`, or the file asked for when the call writes its copy for the
+    /// first time.
+    source: PathBuf,
     /// The file asked for, when the call writes a copy of it because a save would drop
     /// `dropped` from it.
     copy_of: Option<(PathBuf, Vec<&'static str>)>,
+}
+
+impl Target {
+    /// Whether the call loads the file it writes, rather than a copy's original.
+    fn in_place(&self) -> bool {
+        self.source == self.path
+    }
 }
 
 struct SheetCall {
@@ -264,27 +274,33 @@ impl SheetCall {
         self.request.action()
     }
 
-    fn target(&self, ctx: &ToolContext) -> Result<&Target, ToolError> {
+    /// The call's target, settled off the executor the first time it is asked for, since that
+    /// resolves the path and may read the whole workbook.
+    async fn target(&self, ctx: &ToolContext) -> Result<&Target, ToolError> {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
-        let cwd = ctx.permissions.project_cwd();
-        let target = locate(&self.raw_path, &cwd, self.action()).map_err(tool_error)?;
+        let (raw, cwd, action) = (
+            self.raw_path.clone(),
+            ctx.permissions.project_cwd(),
+            self.action(),
+        );
+        let target = smol::unblock(move || locate(&raw, &cwd, action))
+            .await
+            .map_err(tool_error)?;
         Ok(self.target.get_or_init(|| target))
     }
 
-    fn targets(&self, ctx: &ToolContext, writes: bool) -> Vec<PathBuf> {
-        let Ok(target) = self.target(ctx) else {
+    /// The files the call writes, or with `writes` unset, those it only reads, once settled.
+    fn targets(&self, writes: bool) -> Vec<PathBuf> {
+        let Some(target) = self.target.get() else {
             return Vec::new();
         };
         match (writes, self.action().writes()) {
-            (true, true) => vec![target.path.clone()],
-            (false, false) => vec![target.path.clone()],
-            (false, true) => target
-                .copy_of
-                .iter()
-                .filter(|_| !target.path.exists())
-                .map(|(original, _)| original.clone())
+            (true, true) | (false, false) => vec![target.path.clone()],
+            (false, true) => (!target.in_place())
+                .then(|| target.source.clone())
+                .into_iter()
                 .collect(),
             (true, false) => Vec::new(),
         }
@@ -341,6 +357,7 @@ fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
     let shown = path.display().to_string();
     let in_place = || Target {
         path: path.to_path_buf(),
+        source: path.to_path_buf(),
         copy_of: None,
     };
     match (action, path.exists()) {
@@ -354,8 +371,13 @@ fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
     if dropped.is_empty() {
         return Ok(in_place());
     }
+    let copy = canonical(&copy_path(path))?;
     Ok(Target {
-        path: canonical(&copy_path(path))?,
+        source: match copy.exists() {
+            true => copy.clone(),
+            false => path.to_path_buf(),
+        },
+        path: copy,
         copy_of: Some((path.to_path_buf(), dropped)),
     })
 }
@@ -377,12 +399,12 @@ impl ToolInvocation for SheetCall {
         )))
     }
 
-    fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        self.targets(ctx, true)
+    fn mutation_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
+        self.targets(true)
     }
 
-    fn read_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        self.targets(ctx, false)
+    fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
+        self.targets(false)
     }
 
     fn plan_mode_access(&self) -> PlanModeAccess {
@@ -408,8 +430,10 @@ impl ToolInvocation for SheetCall {
         })))
     }
 
-    /// A read asks to read the file. An edit asks as a file write does, through the scopes, so
-    /// the rules that hold a file tool's writes hold it too.
+    /// A read asks to read the file. An edit of the file it loads asks as a file write does,
+    /// through the scopes, so the rules that hold a file tool's writes hold it too. The first
+    /// edit of a copy asks to read the original as well as to write the copy, so a copy never
+    /// carries out what the rules keep the agent from reading.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -418,32 +442,48 @@ impl ToolInvocation for SheetCall {
             if !available(ctx) {
                 return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
             }
-            let target = self.target(ctx)?;
-            if self.action().writes() {
-                return Ok(None);
-            }
-            let cwd = ctx.permissions.project_cwd();
-            Ok(Some(
-                PermissionIntent::new(
-                    PermissionScopes::single(target.path.display().to_string()),
-                    vec![filesystem_permission_resource(
-                        PermissionResourceKind::File,
-                        &target.path,
-                        PermissionResourceAccess::Read,
-                        &cwd,
-                    )],
+            let target = self.target(ctx).await?;
+            let (accesses, risk) = match (self.action().writes(), target.in_place()) {
+                (true, true) => return Ok(None),
+                (false, _) => (
+                    vec![(&target.path, PermissionResourceAccess::Read)],
                     PermissionRisk::Low,
-                )
-                .with_authority(PermissionAuthorityProfile::Filesystem {
-                    input_pointers: Vec::new(),
-                }),
+                ),
+                (true, false) => (
+                    vec![
+                        (&target.source, PermissionResourceAccess::Read),
+                        (&target.path, PermissionResourceAccess::Write),
+                    ],
+                    PermissionRisk::High,
+                ),
+            };
+            let scopes = PermissionScopes {
+                scopes: accesses
+                    .iter()
+                    .map(|(path, _)| path.display().to_string())
+                    .collect(),
+                ..PermissionScopes::default()
+            };
+            let cwd = ctx.permissions.project_cwd();
+            let resources = accesses
+                .into_iter()
+                .map(|(path, access)| {
+                    filesystem_permission_resource(PermissionResourceKind::File, path, access, &cwd)
+                })
+                .collect();
+            Ok(Some(
+                PermissionIntent::new(scopes, resources, risk).with_authority(
+                    PermissionAuthorityProfile::Filesystem {
+                        input_pointers: Vec::new(),
+                    },
+                ),
             ))
         })
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let target = match self.target(ctx) {
+            let target = match self.target(ctx).await {
                 Ok(target) => target.clone(),
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
@@ -521,11 +561,7 @@ impl Session {
             );
             return Ok(self.finish(call, target, &book, media, Applied::default(), text));
         }
-        let source = match (&target.copy_of, target.path.exists()) {
-            (Some((original, _)), false) => original.clone(),
-            _ => target.path.clone(),
-        };
-        let current = read_workbook(&source)?;
+        let current = read_workbook(&target.source)?;
         let current_version = MediaHash::of(&current);
         let mut book = Book::load(&current)?;
         let Some(edits) = call.request.edits()? else {
@@ -552,7 +588,7 @@ impl Session {
             .versions
             .seen(&target.path)
             .or_else(|| call.handle_version.clone())
-            .filter(|_| source == target.path);
+            .filter(|_| target.in_place());
         let theirs = match seen {
             Some(seen) if seen != current_version => {
                 let base = self.stored(&seen).ok_or(SheetError::UnknownBase)?;
@@ -574,14 +610,14 @@ impl Session {
         };
         let ours = changes(&before, &book.snapshot());
         let before_media = self.put(&current)?;
-        let bytes = match ours.is_empty() && source == target.path {
+        let bytes = match ours.is_empty() && target.in_place() {
             true => current,
             false => {
                 let bytes = book.save()?;
                 self.replace(
                     &target.path,
                     &bytes,
-                    (source == target.path).then_some(current.as_slice()),
+                    target.in_place().then_some(current.as_slice()),
                 )?;
                 bytes
             }
@@ -890,11 +926,16 @@ mod tests {
     use zip::{ZipArchive, ZipWriter};
 
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
+    use crate::code::hosted::HostedCall;
     use crate::code::sheet::output::{CellBefore, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::tools::test_support::stub_ctx_in;
+    use crate::types::ToolDoneEvent;
 
     const BOOK: &str = "budget.xlsx";
+    const COPY: &str = "budget.edited.xlsx";
     const STATE: &str = "state";
+    const CALL_ID: &str = "sheet-call";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
     #[cfg(unix)]
     const MOVED_BOOK: &str = "moved.xlsx";
@@ -935,6 +976,21 @@ mod tests {
 
         fn changed(&self) -> Vec<String> {
             smol::block_on(changed_since_seen(&self.ctx, self.session.store.clone()))
+        }
+
+        /// Runs `input` as dispatch runs a snippet's module call, permissions and all.
+        fn dispatched(&self, input: Value) -> ToolDoneEvent {
+            let mut ctx = self.ctx.clone();
+            ctx.hosted = Some(HostedCall::new(NAME, input[ACTION_FIELD].to_string()));
+            smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL_ID.to_owned(),
+                NAME,
+                &input,
+                &ctx,
+                Emit::Silent,
+            ))
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -1095,12 +1151,40 @@ mod tests {
             .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
             .unwrap();
         assert_eq!(fs::read(project.path(BOOK)).unwrap(), lossy);
-        let copy = project.path("budget.edited.xlsx");
+        let copy = project.path(COPY);
         assert_eq!(output.path, copy.display().to_string());
-        assert_eq!(value[PATH_FIELD], "budget.edited.xlsx");
+        assert_eq!(value[PATH_FIELD], COPY);
         assert!(output.text.contains("charts, macros"), "{}", output.text);
         let book = Book::load(&fs::read(copy).unwrap()).unwrap();
         assert_eq!(book.state(0, 4, 2).unwrap().shown, "1510");
+    }
+
+    fn rule(effect: Effect, scope: &str) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: Some(scope.to_owned()),
+            effect,
+        }
+    }
+
+    #[test_case(vec![rule(Effect::Allow, COPY)], true ; "an_original_the_rules_let_it_read")]
+    #[test_case(vec![rule(Effect::Allow, COPY), rule(Effect::Deny, BOOK)], false ; "an_original_the_rules_deny")]
+    fn the_first_edit_of_a_copy_asks_to_read_the_original_too(
+        rules: Vec<PermissionRule>,
+        written: bool,
+    ) {
+        let project = Project::under(rules);
+        project.created();
+        let lossy = with_parts(
+            &fs::read(project.path(BOOK)).unwrap(),
+            &["xl/charts/chart1.xml"],
+        );
+        fs::write(project.path(BOOK), &lossy).unwrap();
+        let done =
+            project.dispatched(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}));
+        assert_eq!(done.is_error, !written, "{:?}", done.output);
+        assert_eq!(project.path(COPY).exists(), written);
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), lossy);
     }
 
     #[test]
@@ -1223,11 +1307,7 @@ mod tests {
     #[test_case(Effect::Ask ; "one_the_rules_ask_about")]
     #[test_case(Effect::Deny ; "one_the_rules_deny")]
     fn a_turn_start_skips_a_workbook_the_agent_may_not_read_unasked(effect: Effect) {
-        let project = Project::under(vec![PermissionRule {
-            tool: ToolKey::native(NAME),
-            scope: Some(BOOK.to_owned()),
-            effect,
-        }]);
+        let project = Project::under(vec![rule(effect, BOOK)]);
         project.created();
         let seen = project.session.versions.all();
         project.edit_elsewhere(json!({"Q1!B2": 1350}));
