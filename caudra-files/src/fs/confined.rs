@@ -313,11 +313,29 @@ impl Root {
     }
 
     pub fn write(&self, relative: &str, contents: &str, expected: &str) -> Result<(), Error> {
+        self.replace_bytes(relative, contents.as_bytes(), expected.as_bytes())
+    }
+
+    /// Writes `contents` over the file at `relative` only while it holds
+    /// exactly `expected`, checked again right before the file is atomically
+    /// replaced, so another write landing in between is refused as
+    /// [`SaveError::Stale`] instead of lost. `contents` and the file are
+    /// bounded by [`MAX_FILE_BYTES`], the most [`Root::read`] returns, so any
+    /// file a caller could read can be compared whole.
+    pub fn replace_bytes(
+        &self,
+        relative: &str,
+        contents: &[u8],
+        expected: &[u8],
+    ) -> Result<(), Error> {
         let path = self.resolve(relative, true)?;
-        if relative.is_empty() || contents.len() as u64 > MAX_FILE_BYTES {
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        if contents.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::TooLarge);
         }
-        read::save_snapshot(&path, contents, expected, None)?;
+        read::replace_snapshot(&path, contents, expected, MAX_FILE_BYTES, None)?;
         Ok(())
     }
 
@@ -785,11 +803,14 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, TEMPORARY_PREFIX, Target,
-        WalkedKind,
+        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError, TEMPORARY_PREFIX,
+        Target, WalkedKind,
     };
 
     const FILE: &str = "new.txt";
+    const MISSING: &str = "missing.png";
+    const PICTURE: &[u8] = b"\x89PNG\0\xff";
+    const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
     const CONTENTS: &str = "fresh\n";
     const ORIGINAL: &str = "original\n";
@@ -1031,6 +1052,49 @@ mod tests {
         let error = root.upload(FILE, Failing(false), false).unwrap_err();
         assert_eq!(error.to_string(), BROKEN_PIPE);
         assert!(names(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn replace_bytes_writes_over_the_file_it_expects() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(&path, ORIGINAL).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+
+        root.replace_bytes(FILE, PICTURE, ORIGINAL.as_bytes())
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), PICTURE);
+        assert_eq!(names(directory.path()), [FILE]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            EXECUTABLE
+        );
+    }
+
+    #[test_case(FILE, PICTURE, EARLIER => matches Err(Error::Save(SaveError::Stale(_))); "stale")]
+    #[test_case(MISSING, PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Save(SaveError::Stale(_))); "missing")]
+    #[test_case(FILE, &vec![0; MAX_FILE_BYTES as usize + 1], ORIGINAL.as_bytes() => matches Err(Error::TooLarge); "too_large")]
+    #[test_case("", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "empty")]
+    #[test_case("../new.txt", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "parent")]
+    fn replace_bytes_refuses_and_leaves_the_file(
+        relative: &str,
+        contents: &[u8],
+        expected: &[u8],
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        fs::write(directory.path().join(FILE), ORIGINAL).unwrap();
+        let result = root.replace_bytes(relative, contents, expected);
+        assert_eq!(
+            fs::read_to_string(directory.path().join(FILE)).unwrap(),
+            ORIGINAL
+        );
+        assert_eq!(names(directory.path()), [FILE]);
+        result
     }
 
     #[test_case(FILE => Target::Free; "free")]

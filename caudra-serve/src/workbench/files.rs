@@ -474,21 +474,20 @@ pub(super) async fn write_bytes(
         if query.path.is_empty() {
             return Err(ApiError::bad(EMPTY_PATH));
         }
-        let replace = match &query.expected_hash {
+        let status = match &query.expected_hash {
             Some(expected) => {
                 require_file(root, &query.path, query.include_ignored)?;
-                if hash(&root.read(&query.path)?) != *expected {
+                let original = root.read(&query.path)?;
+                if hash(&original) != *expected {
                     return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
                 }
-                true
+                root.replace_bytes(&query.path, &body, &original)?;
+                StatusCode::OK
             }
-            None => false,
-        };
-        root.upload(&query.path, body.as_ref(), replace)?;
-        let status = if replace {
-            StatusCode::OK
-        } else {
-            StatusCode::CREATED
+            None => {
+                root.upload(&query.path, body.as_ref(), false)?;
+                StatusCode::CREATED
+            }
         };
         Ok((status, Json(HashReply { hash: hash(&body) })))
     })

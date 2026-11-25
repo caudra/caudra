@@ -7,7 +7,7 @@ use test_case::test_case;
 use url::form_urlencoded;
 
 use super::super::files::hash;
-use super::{BINARY, FILE, Fixture, NESTED_DIR, NESTED_NEW_FILE, ORIGINAL};
+use super::{AFTER_NUL, BINARY, FILE, Fixture, NESTED_DIR, NESTED_NEW_FILE, ORIGINAL};
 use crate::test_server::Reply;
 
 const WRITE_BYTES: &str = "write-bytes";
@@ -41,17 +41,15 @@ fn bytes_without_a_hash_make_a_new_file_and_its_folders() {
     );
 }
 
-#[test]
-fn bytes_with_the_current_hash_replace_the_file() {
+#[test_case(ORIGINAL.as_bytes(), BINARY; "text")]
+#[test_case(BINARY, AFTER_NUL; "binary")]
+fn bytes_with_the_current_hash_replace_the_file(before: &[u8], after: &[u8]) {
     let fixture = Fixture::new();
-    let reply = write_bytes(
-        &fixture,
-        FILE,
-        Some(&hash(ORIGINAL.as_bytes())),
-        BINARY.to_vec(),
-    );
+    let path = fixture.root.path().join(FILE);
+    fs::write(&path, before).unwrap();
+    let reply = write_bytes(&fixture, FILE, Some(&hash(before)), after.to_vec());
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    assert_eq!(fs::read(fixture.root.path().join(FILE)).unwrap(), BINARY);
+    assert_eq!(fs::read(&path).unwrap(), after);
 }
 
 #[test_case(FILE, None, StatusCode::CONFLICT; "existing_file_without_a_hash")]

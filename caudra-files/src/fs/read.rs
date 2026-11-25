@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::Error as IoError;
 #[cfg(not(unix))]
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::path::absolute;
 use std::path::{Component, Path, PathBuf};
@@ -188,7 +188,7 @@ pub fn load_local_source(
     }
     #[cfg(unix)]
     {
-        let source = Source::open(path).map_err(io)?;
+        let source = Source::open(path, MAX_EDITABLE_BYTES).map_err(io)?;
         if source.metadata.len() > MAX_EDITABLE_BYTES
             || source.bytes.len() as u64 > MAX_EDITABLE_BYTES
         {
@@ -237,7 +237,8 @@ pub fn save_local_source(
 ) -> Result<Option<SystemTime>, SaveError> {
     #[cfg(unix)]
     {
-        source.save(path, contents)
+        fits(path, contents.as_bytes(), MAX_EDITABLE_BYTES)?;
+        source.save(path, contents.as_bytes())
     }
     #[cfg(not(unix))]
     {
@@ -246,12 +247,36 @@ pub fn save_local_source(
     }
 }
 
+/// [`replace_snapshot`] for text, within the editable limit.
 pub fn save_snapshot(
     path: &Path,
     contents: &str,
     expected: &str,
     source: Option<&mut Source>,
 ) -> Result<Option<SystemTime>, SaveError> {
+    replace_snapshot(
+        path,
+        contents.as_bytes(),
+        expected.as_bytes(),
+        MAX_EDITABLE_BYTES,
+        source,
+    )
+}
+
+/// Writes `contents` over `path` only while the file holds exactly
+/// `expected`. On Unix the file and the folders above it are checked again
+/// right before the atomic rename, so a write landing in between is refused
+/// as stale instead of lost. Neither `contents` nor `expected` may pass
+/// `limit`, so the file is compared whole without reading past it.
+pub fn replace_snapshot(
+    path: &Path,
+    contents: &[u8],
+    expected: &[u8],
+    limit: u64,
+    source: Option<&mut Source>,
+) -> Result<Option<SystemTime>, SaveError> {
+    fits(path, contents, limit)?;
+    fits(path, expected, limit)?;
     let stale = || SaveError::Stale(path.to_path_buf());
     #[cfg(unix)]
     {
@@ -260,11 +285,11 @@ pub fn save_snapshot(
         let source = match source {
             Some(source) => source,
             None => {
-                opened = Source::open(&absolute).map_err(|_| stale())?;
+                opened = Source::open(&absolute, limit).map_err(|_| stale())?;
                 &mut opened
             }
         };
-        if source.bytes != expected.as_bytes() {
+        if source.bytes != expected {
             return Err(stale());
         }
         source.save(&absolute, contents)
@@ -273,11 +298,25 @@ pub fn save_snapshot(
     {
         let _ = source;
         let modified = modified(path).ok_or_else(stale)?;
-        if fs::read(path).map_err(|_| stale())? != expected.as_bytes() {
+        let mut current = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut current))
+            .map_err(|_| stale())?;
+        if current != expected {
             return Err(stale());
         }
         save(path, contents, Some(modified))
     }
+}
+
+fn fits(path: &Path, bytes: &[u8], limit: u64) -> Result<(), SaveError> {
+    if bytes.len() as u64 > limit {
+        return Err(SaveError::Io {
+            path: path.to_path_buf(),
+            source: IoError::other(ReadOnly::TooLarge.reason()),
+        });
+    }
+    Ok(())
 }
 
 fn rejected(read_only: ReadOnly, modified: Option<SystemTime>) -> Loaded {
@@ -338,12 +377,12 @@ pub fn encode(lines: &[String], line_ending: LineEnding, trailing_newline: bool)
 /// cannot lose the other writer's work without being asked.
 pub fn save(
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
     expected: Option<SystemTime>,
 ) -> Result<Option<SystemTime>, SaveError> {
     #[cfg(unix)]
     {
-        anchored::save(path, contents, expected)
+        anchored::save(path, contents.as_ref(), expected)
     }
     #[cfg(not(unix))]
     {
@@ -362,7 +401,7 @@ pub fn save(
             .prefix(TEMP_PREFIX)
             .tempfile_in(directory)
             .map_err(io)?;
-        file.write_all(contents.as_bytes()).map_err(io)?;
+        file.write_all(contents.as_ref()).map_err(io)?;
         if let Ok(metadata) = fs::metadata(path) {
             file.as_file()
                 .set_permissions(metadata.permissions())
@@ -386,7 +425,7 @@ mod anchored {
     use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
     use rustix::io::Errno;
 
-    use super::{MAX_EDITABLE_BYTES, ReadOnly, SaveError, TEMP_PREFIX};
+    use super::{SaveError, TEMP_PREFIX};
 
     const ROOT: &str = "/";
     const CHANGED: &str = "local source path or contents changed";
@@ -520,7 +559,7 @@ mod anchored {
         fn write(
             &self,
             path: &Path,
-            contents: &str,
+            contents: &[u8],
             permissions: Option<Permissions>,
             validate: impl Fn() -> Result<(), SaveError>,
         ) -> Result<(File, Metadata), SaveError> {
@@ -531,7 +570,7 @@ mod anchored {
             validate()?;
             self.validate().map_err(io)?;
             let (mut file, mut temporary) = self.temporary().map_err(io)?;
-            file.write_all(contents.as_bytes()).map_err(io)?;
+            file.write_all(contents).map_err(io)?;
             if let Some(permissions) = permissions {
                 file.set_permissions(permissions).map_err(io)?;
             }
@@ -572,14 +611,14 @@ mod anchored {
     }
 
     impl Source {
-        pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        /// Reads at most `limit + 1` bytes, so a caller can tell a file past
+        /// its limit from one that fits.
+        pub(super) fn open(path: &Path, limit: u64) -> Result<Self, Error> {
             let parent = Parent::open(path.parent().ok_or_else(changed)?)?;
             let mut file = parent.read(filename(path)?)?;
             let metadata = file.metadata()?;
             let mut bytes = Vec::new();
-            (&mut file)
-                .take(MAX_EDITABLE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
+            (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
             if !same_revision(&metadata, &file.metadata()?) {
                 return Err(changed());
             }
@@ -605,7 +644,7 @@ mod anchored {
             }
             let mut bytes = Vec::new();
             (&mut current)
-                .take(MAX_EDITABLE_BYTES + 1)
+                .take(self.bytes.len() as u64 + 1)
                 .read_to_end(&mut bytes)?;
             if bytes != self.bytes || !same_revision(&self.metadata, &current.metadata()?) {
                 return Err(changed());
@@ -621,14 +660,8 @@ mod anchored {
         pub(super) fn save(
             &mut self,
             path: &Path,
-            contents: &str,
+            contents: &[u8],
         ) -> Result<Option<SystemTime>, SaveError> {
-            if contents.len() as u64 > MAX_EDITABLE_BYTES {
-                return Err(SaveError::Io {
-                    path: path.to_path_buf(),
-                    source: Error::other(ReadOnly::TooLarge.reason()),
-                });
-            }
             let (file, metadata) =
                 self.parent
                     .write(path, contents, Some(self.metadata.permissions()), || {
@@ -637,14 +670,14 @@ mod anchored {
                     })?;
             self.file = file;
             self.metadata = metadata;
-            self.bytes = contents.as_bytes().to_vec();
+            self.bytes = contents.to_vec();
             Ok(self.metadata.modified().ok())
         }
     }
 
     pub(super) fn save(
         path: &Path,
-        contents: &str,
+        contents: &[u8],
         expected: Option<SystemTime>,
     ) -> Result<Option<SystemTime>, SaveError> {
         let io = |source| SaveError::Io {
@@ -777,7 +810,7 @@ mod anchored {
             fs::write(outside.join(FILE), SENTINEL).unwrap();
             let parent = Parent::open(&path).unwrap();
             let staged = Cell::new(false);
-            let result = parent.write(&path.join(FILE), EDITED, None, || {
+            let result = parent.write(&path.join(FILE), EDITED.as_bytes(), None, || {
                 if staged.replace(true) {
                     fs::rename(&path, &moved).unwrap();
                     if link {
@@ -797,9 +830,11 @@ mod anchored {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::Source;
     use super::{
         LineEnding, LocalSourceError, MAX_EDITABLE_BYTES, ReadOnly, SaveError, encode, load,
-        load_local_source, save,
+        load_local_source, replace_snapshot, save,
     };
     use std::fs;
     #[cfg(unix)]
@@ -819,6 +854,14 @@ mod tests {
     #[cfg(unix)]
     const SOURCE_CONTENT: &str = "local policy = {}\n";
     const SOURCE_REFUSED: &str = "an unverified local source must not become an editable document";
+    const PICTURE: &str = "picture.png";
+    #[cfg(unix)]
+    const STAGED_EXTENSION: &str = "staged";
+    const BYTES_LIMIT: u64 = 8;
+    const BEFORE: &[u8] = b"\x89PNG\0one";
+    const OTHER: &[u8] = b"\x89PNG\0two";
+    const AFTER: &[u8] = b"\xff\0after";
+    const PAST_LIMIT: &[u8] = b"\x89PNG\0one, and more";
 
     #[cfg(unix)]
     #[test_case(b"\0not text", ReadOnly::Binary ; "binary")]
@@ -1012,5 +1055,80 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755, "a script must stay executable");
+    }
+
+    fn names(directory: &Path) -> Vec<String> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replacing_bytes_writes_them_over_the_file_they_expect() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, BEFORE).unwrap();
+
+        replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, None).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), AFTER, "{ATOMIC}");
+        assert_eq!(names(tmp.path()), [PICTURE], "{ATOMIC}");
+    }
+
+    #[test_case(BEFORE, OTHER, AFTER => matches SaveError::Stale(_) ; "stale")]
+    #[test_case(PAST_LIMIT, &PAST_LIMIT[..BYTES_LIMIT as usize], AFTER => matches SaveError::Stale(_) ; "file_past_the_limit")]
+    #[test_case(BEFORE, BEFORE, PAST_LIMIT => matches SaveError::Io { source, .. } if source.to_string() == ReadOnly::TooLarge.reason() ; "contents_past_the_limit")]
+    fn bytes_never_replace_a_file_that_does_not_hold_what_was_expected(
+        on_disk: &[u8],
+        expected: &[u8],
+        contents: &[u8],
+    ) -> SaveError {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, on_disk).unwrap();
+
+        let error = replace_snapshot(&path, contents, expected, BYTES_LIMIT, None).unwrap_err();
+
+        assert_eq!(fs::read(&path).unwrap(), on_disk, "{STALE}");
+        assert_eq!(names(tmp.path()), [PICTURE], "{STALE}");
+        error
+    }
+
+    #[cfg(unix)]
+    fn replace_with_other(path: &Path) {
+        let staged = path.with_extension(STAGED_EXTENSION);
+        fs::write(&staged, OTHER).unwrap();
+        fs::rename(staged, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn rewrite_with_other(path: &Path) {
+        fs::write(path, OTHER).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn remove(path: &Path) {
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test_case(replace_with_other, Some(OTHER) ; "replaced")]
+    #[test_case(rewrite_with_other, Some(OTHER) ; "rewritten_in_place")]
+    #[test_case(remove, None ; "removed")]
+    fn a_file_changed_between_open_and_save_is_never_overwritten(
+        change: fn(&Path),
+        left: Option<&[u8]>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, BEFORE).unwrap();
+        let mut source = Source::open(&path, BYTES_LIMIT).unwrap();
+
+        change(&path);
+        let result = replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, Some(&mut source));
+
+        assert!(matches!(result, Err(SaveError::Stale(_))), "{STALE}");
+        assert_eq!(fs::read(&path).ok().as_deref(), left, "{STALE}");
     }
 }
