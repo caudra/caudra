@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { FONT_SIZE_KEY } from "../client/src/store/terminals"
-import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
+import { COPY, PASTE, PASTE_FIELD, SELECT_ALL, TOUCH_PASTE_HINT, pasteKeys } from "../src/terminal/clipboard"
 import { DEFAULT_FONT_SIZE } from "../client/src/terminal/font-size"
 import { finger, pinch } from "./finger"
 import { expectTabCount, openNewTab } from "./tabs"
@@ -45,11 +45,22 @@ const PHONE_GPU = "Adreno (TM) 740"
 /** The full-size canvas xterm's WebGL renderer keeps over the screen for links. */
 const LINK_LAYER = "xterm-link-layer"
 const ASK_SCHEME = String.raw`printf '\033[?996n'; read -rs -d n r; printf '%q\n' "$r"`
+const WORD = "word42"
+const SHOWN = "word shown"
+const BAR_PASTED = "pasted from the bar"
+/** Longer than the page's long press, which selects the word under the finger. */
+const HELD_MS = 700
+const SELECTION_BAR = "Selection"
 
-async function signIn(page: Page) {
-  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+async function e2eRuntime() {
+  return JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+}
+
+/** Signs in on the page served from `origin`, the test's own by default. */
+async function signIn(page: Page, origin = "") {
+  const runtime = await e2eRuntime()
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.goto(`${origin}/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, runtime.project)
 }
 
@@ -273,9 +284,9 @@ test("a finger scrolls the scrollback or turns a program's wheel, and a pinch si
   expect(errors).toEqual([])
 })
 
-test("what the page draws over a WebGL screen takes the finger, not xterm's layers", async ({ page }, info) => {
-  test.skip(info.project.name !== "phone", "the phone covers touch")
-  // Headless Chromium draws WebGL with SwiftShader, which the page leaves to the DOM renderer, so it reads a phone's GPU.
+/** Has the page draw its terminals with WebGL, as on a phone. Headless Chromium draws WebGL with SwiftShader, which
+ * the page leaves to the DOM renderer, so it reads a phone's GPU. */
+async function drawWithWebGl(page: Page) {
   await page.addInitScript((gpu) => {
     const RENDERER = 0x1f01
     const UNMASKED_RENDERER = 0x9246
@@ -290,6 +301,11 @@ test("what the page draws over a WebGL screen takes the finger, not xterm's laye
       return getContext.call(this, kind, attributes && { ...attributes, failIfMajorPerformanceCaveat: false })
     } as typeof getContext
   }, PHONE_GPU)
+}
+
+test("what the page draws over a WebGL screen takes the finger, not xterm's layers", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  await drawWithWebGl(page)
   await signIn(page)
   await openNewTab(page, "new-terminal")
   await expect(page.locator(`canvas.${LINK_LAYER}`)).toHaveCount(1)
@@ -306,4 +322,86 @@ test("what the page draws over a WebGL screen takes the finger, not xterm's laye
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
+})
+
+/** Opens a terminal that shows `WORD` on its first row, and gives a long press on it. */
+async function showWord(page: Page) {
+  await openNewTab(page, "new-terminal")
+  const screen = (await page.getByTestId("terminal-screen").locator(".xterm-screen").boundingBox())!
+  await page.touchscreen.tap(screen.x + screen.width / 2, screen.y + screen.height / 2)
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+  await run(page, `clear; printf '${WORD}\\n'; ${titleCommand(SHOWN)}`)
+  await expect(page).toHaveTitle(new RegExp(SHOWN))
+  const touch = await finger(page)
+  return async () => {
+    await touch.hold([screen.x + FIRST_CELL.x, screen.y + FIRST_CELL.y])
+    await page.waitForTimeout(HELD_MS)
+    await touch.lift()
+  }
+}
+
+function selectionBar(page: Page, label: string) {
+  return page.getByRole("group", { name: SELECTION_BAR }).getByRole("button", { name: label, exact: true })
+}
+
+test("a long press on a WebGL screen selects a word, whose bar copies it and pastes", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await drawWithWebGl(page)
+  await signIn(page)
+  const longPress = await showWord(page)
+  await expect(page.locator(`canvas.${LINK_LAYER}`)).toHaveCount(1)
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+
+  await longPress()
+  await expect(page.getByRole("menu")).toHaveCount(0)
+  await selectionBar(page, COPY).tap()
+  await expect.poll(clipboard).toBe(WORD)
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: `Copied ${WORD.length} characters` })).toBeVisible()
+  await expect(selectionBar(page, COPY)).toHaveCount(0)
+
+  // The page reads the clipboard after the tap, so the pasted command ends its own line rather than wait for Enter.
+  await run(page, "bind 'set enable-bracketed-paste off'")
+  await page.evaluate((text) => navigator.clipboard.writeText(`${text}\n`), titleCommand(BAR_PASTED))
+  await longPress()
+  await selectionBar(page, PASTE).tap()
+  await expect(page).toHaveTitle(new RegExp(BAR_PASTED))
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
+  expect(errors).toEqual([])
+})
+
+test("over plain HTTP, the bar copies a word and its Paste opens a field the browser pastes into", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  const runtime = await e2eRuntime()
+  test.skip(!runtime.insecureOrigin, "This machine has no IPv4 address other than loopback to serve the page on.")
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await signIn(page, runtime.insecureOrigin)
+  expect(await page.evaluate(() => [isSecureContext, typeof navigator.clipboard])).toEqual([false, "undefined"])
+  const longPress = await showWord(page)
+
+  await longPress()
+  await selectionBar(page, COPY).tap()
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: `Copied ${WORD.length} characters` })).toBeVisible()
+
+  await page.keyboard.type(titleCommand(""))
+  await longPress()
+  await selectionBar(page, PASTE).tap()
+  const field = page.getByRole("textbox", { name: PASTE_FIELD })
+  await expect(field).toHaveAttribute("placeholder", TOUCH_PASTE_HINT)
+  await field.focus()
+  await page.keyboard.press("ControlOrMeta+V")
+  await expect(field).toHaveCount(0)
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveTitle(new RegExp(WORD))
+
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
+  expect(errors).toEqual([])
 })

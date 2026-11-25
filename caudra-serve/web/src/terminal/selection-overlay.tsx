@@ -52,7 +52,7 @@ export function pointerless(event: MouseEvent): boolean {
  * The selection's actions, above or below it. A button acts as the finger that pressed it lifts, on the text selected
  * as it went down, even when the selection or the bar went away in between, and it keeps its touch from the screen.
  */
-export function SelectionBar({ top, actions, selected, onAct }: { top: number; actions: SelectionAction[]; selected: () => string; onAct: () => void }) {
+export function SelectionBar({ top, actions, selected, onAct }: { top: number; actions: SelectionAction[]; selected: () => string; onAct?: () => void }) {
   const press = (event: PointerEvent, act: SelectionAction["act"]) => {
     event.preventDefault()
     event.stopPropagation()
@@ -63,7 +63,7 @@ export function SelectionBar({ top, actions, selected, onAct }: { top: number; a
       if (end.pointerId !== pointer) return
       for (const type of ENDS) window.removeEventListener(type, ended, true)
       if (end.type !== LIFTED) return
-      onAct()
+      onAct?.()
       act(text)
     }
     for (const type of ENDS) window.addEventListener(type, ended, true)
@@ -78,7 +78,7 @@ export function SelectionBar({ top, actions, selected, onAct }: { top: number; a
           onPointerDown={(event) => press(event, act)}
           onClick={(event) => {
             if (!pointerless(event)) return
-            onAct()
+            onAct?.()
             act(selected())
           }}
         >
@@ -96,7 +96,7 @@ export interface SelectionOverlayProps {
   onOpenUrl: (url: string) => void
   onOpenFile: (file: FileRef) => void
   /** Each of the bar's actions, as it acts. */
-  onAct: () => void
+  onAct?: () => void
 }
 
 /**
