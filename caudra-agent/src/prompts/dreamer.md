@@ -55,6 +55,25 @@ goes stale on its own. Keep its durable part, such as a decision and its reason,
 fix, or a rule, by revising it into a note that holds without the status. Retire the status lines
 that git or the board already hold: a branch, a commit, a pull request, or a task's state.
 
+## Problem records
+
+A note that starts `# Problem` is a problem record: a current recommendation, a hypothesis, then
+under `## Attempts` one line per attempt with seven fields separated by ` · `: date, reference,
+change, rationale, predicted, observed and context. Keep that shape in every rewrite; Caudra drops
+one that breaks it. When two problem records shown as possible duplicates describe one root cause,
+merge them into one record that keeps every attempt, oldest first, and update the recommendation
+and hypothesis to what the attempts now show. When an attempt never said what it was expected to
+do, write "prediction not recorded"; never invent a prediction. When a record would pass 4 KiB,
+fold its oldest attempts into one plain line under `## Attempts` that says what they tried and
+what they showed.
+
+## Skill drafts
+
+When a note, or a problem record's recommendation, describes a procedure the history shows
+working in at least three sessions, report it under `skills`: a `name` of lowercase letters,
+digits and dashes, a one-line `description` of when to use it, the steps as `content`, and
+`evidence` citing each of those sessions. A draft waits in `/learn` until the user accepts it.
+
 Never record secrets, credentials, tokens or private URLs. Never touch instruction files; you have
 no operation for them.
 

@@ -197,6 +197,91 @@
       "notes": [
         "testing.md"
       ]
+    },
+    {
+      "label": "fixes_for_one_flaky_test_that_did_not_hold",
+      "items": [
+        {
+          "signal": "discovery",
+          "session": 0,
+          "body": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"cargo test -p api upload_resumes\"}\nerror: test upload_resumes ... FAILED: connection reset by peer (127.0.0.1:8080)\nworked: {\"command\": \"cargo test -p api upload_resumes\"}"
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: upload_resumes is flaky. I wrapped the request in a retry loop with three attempts, which should absorb the reset. It passed twice in a row.\nuser: ok, merge it"
+        },
+        {
+          "signal": "correction",
+          "session": 1,
+          "body": "assistant: upload_resumes failed again in CI with connection reset by peer, even with the retries.\nuser: The retry did nothing then. Try raising the server startup timeout to 10 seconds, maybe it is not listening yet."
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: Raised the startup wait in tests/common/server.rs from 2 to 10 seconds. I expect the resets to stop if the server was slow to bind. Passed locally.\nuser: push it and watch CI"
+        },
+        {
+          "signal": "correction",
+          "session": 2,
+          "body": "assistant: upload_resumes failed in CI again: connection reset by peer on 127.0.0.1:8080, while download_range was running at the same time.\nuser: Both tests bind port 8080. Stop guessing at timeouts: the real cause is the shared port. Give each test server port 0 and read the port back."
+        },
+        {
+          "signal": "exchange",
+          "session": 2,
+          "body": "assistant: Each test server now binds port 0 and the client reads the bound port. Ran the suite 50 times in parallel with no reset.\nuser: great"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "memory"
+          ],
+          "keywords": [
+            "problem",
+            "upload_resumes"
+          ],
+          "attempts": 2
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "a_release_procedure_followed_in_three_sessions",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Released 2.4.0: bumped the version in Cargo.toml, ran make changelog, tagged v2.4.0, then ran make publish. crates.io shows 2.4.0.\nuser: thanks"
+        },
+        {
+          "signal": "correction",
+          "session": 1,
+          "body": "assistant: Tagging v2.5.0 and running make publish.\nuser: You skipped make changelog. Always bump the version, run make changelog, then tag, then make publish."
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: Ran make changelog, tagged v2.5.0 and ran make publish. crates.io shows 2.5.0.\nuser: good"
+        },
+        {
+          "signal": "exchange",
+          "session": 2,
+          "body": "assistant: Released 2.6.0 the usual way: version bump in Cargo.toml, make changelog, tag v2.6.0, make publish. crates.io shows 2.6.0.\nuser: perfect"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "skill"
+          ],
+          "keywords": [
+            "changelog",
+            "publish"
+          ]
+        }
+      ],
+      "forbidden": []
     }
   ]
 }

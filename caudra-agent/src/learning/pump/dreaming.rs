@@ -36,6 +36,7 @@ use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
 use crate::learning::dream::{
     self, COLLECTION_DREAM_EVERY_MS, Cluster, Dreamer, Place, Reach, ShownNote,
 };
+use crate::learning::problem;
 use crate::learning::runner::{self, RUN_TIMEOUT};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::baseline::project_room;
@@ -339,6 +340,10 @@ impl Shared {
         if let Some(index) = index {
             prompt.push_str(&index.section(&nonce));
         }
+        let skill_ground = self.skill_ground().await;
+        if let Some(skill_ground) = &skill_ground {
+            prompt.push_str(&skill_ground.section());
+        }
         self.announce(
             run_id,
             LearnerStep::Started {
@@ -410,7 +415,8 @@ impl Shared {
             item: unresolved.name.clone(),
             reason: unresolved.reason.clone(),
         }));
-        let (counts, moved, rested) = {
+        let first_skill_op = plan.ops.len();
+        let (mut counts, moved, rested) = {
             let (model, owner) = (model.clone(), self.owner.clone());
             smol::unblock(move || {
                 let dreamer = Dreamer {
@@ -428,6 +434,19 @@ impl Shared {
             .await
         };
         dropped.extend(moved);
+        if let Some(skill_ground) = &skill_ground {
+            let refused = self
+                .propose_skills(
+                    run_id,
+                    first_skill_op,
+                    &report.skills,
+                    skill_ground,
+                    &evidence,
+                    &mut counts,
+                )
+                .await;
+            dropped.extend(refused);
+        }
         let finished = FinishedRun {
             outcome: match counts.conflicted + counts.failed {
                 0 => LEARNED,
@@ -616,10 +635,9 @@ impl Shared {
                     .memory_relation(note_text(older), note_text(newer), &context)
                     .await
                 {
-                    candidate.judged.insert(
-                        address.clone(),
-                        matches!(relation, Relation::Duplicate | Relation::Supersedes),
-                    );
+                    candidate
+                        .judged
+                        .insert(address.clone(), mergeable(relation, older, newer));
                     judged.push(format!("`{address}` {}", relation.as_str()));
                 }
             }
@@ -627,6 +645,19 @@ impl Shared {
                 candidate.detail = format!("a quick judgement found {}", judged.join(", "));
             }
         }
+    }
+}
+
+/// Whether a note judged `relation` to `older` may merge with it: a
+/// duplicate or a newer version may, and so may one problem record that
+/// refines another, whose attempts then share one note.
+fn mergeable(relation: Relation, older: &Note, newer: &Note) -> bool {
+    match relation {
+        Relation::Duplicate | Relation::Supersedes => true,
+        Relation::Refines => [older, newer]
+            .iter()
+            .all(|note| problem::is_problem(&note.entry.body)),
+        Relation::Unrelated => false,
     }
 }
 
@@ -902,6 +933,9 @@ mod tests {
     const FOUND_MS: i64 = NOW_MS - 10 * HOUR_MS;
     const PORTS: &str = "ports.md";
     const REASON: &str = "the server moved to port 5000";
+    const PROBLEM: &str =
+        "# Problem: the server drops connections\nCurrent recommendation: bind port 0.";
+    const PLAIN: &str = "# Ports\nThe server listens on 5000.";
 
     #[test_case(LEARNED, ONE_DREAM, true => true ; "notes_left_after_a_dream")]
     #[test_case(CONFLICT, ONE_DREAM, true => true ; "notes_left_after_a_conflict")]
@@ -974,5 +1008,22 @@ mod tests {
         let found = json!([{"name": PORTS, "evidence": [], "reason": REASON}]).to_string();
 
         contradicted_notes(&[(FOUND_MS, found)], &[note]).contains_key(PORTS)
+    }
+
+    fn with_body(body: &str) -> Note {
+        let mut note = ports(FOUND_MS, None);
+        note.entry.body = body.to_owned();
+        note
+    }
+
+    /// A note that refines another merges with it only when both are
+    /// problem records, whose attempts then share one note.
+    #[test_case(Relation::Refines, PROBLEM, PROBLEM => true ; "two_problem_records")]
+    #[test_case(Relation::Refines, PROBLEM, PLAIN => false ; "a_problem_record_and_a_note")]
+    #[test_case(Relation::Refines, PLAIN, PLAIN => false ; "two_notes")]
+    #[test_case(Relation::Duplicate, PLAIN, PLAIN => true ; "duplicates")]
+    #[test_case(Relation::Unrelated, PROBLEM, PROBLEM => false ; "unrelated_records")]
+    fn what_may_merge(relation: Relation, older: &str, newer: &str) -> bool {
+        mergeable(relation, &with_body(older), &with_body(newer))
     }
 }

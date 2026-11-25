@@ -17,6 +17,8 @@ use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
     BAD_NAME, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES, NO_EVIDENCE, SECRET, TOO_LONG,
 };
+use crate::learning::problem;
+use crate::learning::skills::{self, SkillItem};
 use crate::memory::store::note_name;
 use crate::permissions::review::redact_text;
 
@@ -90,6 +92,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "required": ["name", "reason"],
                 },
             },
+            "skills": skills::schema(),
             "summary": {"type": "string"},
         },
         "required": ["summary"],
@@ -103,6 +106,9 @@ pub struct DreamReport {
     pub ops: Vec<Value>,
     #[serde(default)]
     pub unresolved: Vec<Unresolved>,
+    /// Procedures to propose as skills.
+    #[serde(default)]
+    pub skills: Vec<SkillItem>,
     #[serde(default)]
     pub summary: String,
 }
@@ -161,11 +167,13 @@ impl Op {
 impl DreamReport {
     /// Every history reference the report cites, for [`Evidence`] to resolve.
     pub fn cited(&self) -> HashSet<String> {
+        let skills = self.skills.iter().flat_map(|skill| skill.evidence.clone());
         self.ops
             .iter()
             .filter_map(|op| op.get("evidence")?.as_array())
             .flatten()
             .filter_map(|reference| Some(reference.as_str()?.to_owned()))
+            .chain(skills)
             .collect()
     }
 }
@@ -255,7 +263,9 @@ pub fn validate(
                         .is_some_and(|note| {
                             matches!(
                                 note.origin,
-                                EntryOrigin::External | EntryOrigin::Revert(_) | EntryOrigin::Synced
+                                EntryOrigin::External
+                                    | EntryOrigin::Revert(_)
+                                    | EntryOrigin::Synced
                             )
                         })
                 });
@@ -477,7 +487,7 @@ fn checked_content(content: &str) -> Result<String, &'static str> {
         _ if content.is_empty() => Err(EMPTY),
         _ if content.len() > MAX_NOTE_BYTES => Err(TOO_LONG),
         _ if redact_text(content) != content => Err(SECRET),
-        _ => Ok(format!("{content}\n")),
+        _ => problem::check(content).map(|()| format!("{content}\n")),
     }
 }
 

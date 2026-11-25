@@ -7,8 +7,10 @@
 pub mod apply;
 pub mod digest;
 pub mod dream;
+pub mod problem;
 pub mod pump;
 pub mod runner;
+pub mod skills;
 pub mod targets;
 
 #[cfg(test)]

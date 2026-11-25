@@ -9,6 +9,7 @@ use std::ops::Range;
 use caudra_agent::learning::apply::{Dropped, RunCounts};
 use caudra_agent::learning::dream::report::{CUES_TARGET, VERIFIED_TARGET};
 use caudra_agent::learning::pump::{CONFLICT, FAILED, LEARNED, PARTIAL};
+use caudra_agent::learning::skills::SKILL_TARGET;
 use caudra_agent::learning::targets::bullets;
 use caudra_config::LearningTarget;
 use caudra_diff::{DiffLine, compute_hunks, span_text};
@@ -73,6 +74,9 @@ pub(crate) const OP_LABEL: &str = "op ";
 pub(crate) const NEW_NOTE: &str = "+ new note";
 pub(crate) const REWROTE_NOTE: &str = "~ note rewritten";
 pub(crate) const REMOVED_NOTE: &str = "- note removed";
+const NEW_SKILL: &str = "+ new skill";
+const PATCHED_SKILL: &str = "~ skill patched";
+const REMOVED_SKILL: &str = "- skill removed";
 pub(crate) const VERIFIED_NOTE: &str = "= note found still true";
 const DROPPED_SECTION: &str = "Dropped";
 const PROPOSED: &str = "proposed";
@@ -645,16 +649,19 @@ fn run_line(run: &LearnRun, selected: bool, theme: &Theme) -> Line<'static> {
     }
 }
 
-/// `project 1 · memory 2`, in the order targets are listed everywhere else.
+/// `project 1 · memory 2 · skill 1`, in the order targets are listed
+/// everywhere else, skill drafts last.
 fn edit_counts(edits: &[StoredEdit]) -> String {
     let counts: Vec<String> = LearningTarget::ALL
-        .into_iter()
+        .iter()
+        .map(|target| target.as_str())
+        .chain([SKILL_TARGET])
         .filter_map(|target| {
             let count = edits
                 .iter()
-                .filter(|edit| edit.edit.target == target.as_str())
+                .filter(|edit| edit.edit.target == target)
                 .count();
-            (count > 0).then(|| format!("{} {count}", target.as_str()))
+            (count > 0).then(|| format!("{target} {count}"))
         })
         .collect();
     match counts.is_empty() {
@@ -796,15 +803,22 @@ fn edit_line(edit: &StoredEdit, selected: bool, theme: &Theme) -> Line<'static> 
 }
 
 /// What a change did: the bullets an instruction block or the cue words a
-/// note lost and gained, or what became of a note, with the selected note's
-/// lines as a unified diff.
+/// note lost and gained, or what became of a note or a skill, with the
+/// selected one's lines as a unified diff.
 fn diff_lines(edit: &StoredEdit, selected: bool, theme: &Theme) -> Vec<Line<'static>> {
     let (before, after) = (edit.edit.before.as_deref(), edit.edit.after.as_deref());
-    if edit.edit.target == LearningTarget::Memory.as_str() {
+    let labels = match edit.edit.target.as_str() {
+        target if target == LearningTarget::Memory.as_str() => {
+            Some([NEW_NOTE, REWROTE_NOTE, REMOVED_NOTE])
+        }
+        SKILL_TARGET => Some([NEW_SKILL, PATCHED_SKILL, REMOVED_SKILL]),
+        _ => None,
+    };
+    if let Some([new, rewrote, removed]) = labels {
         let (text, style) = match (before, after) {
-            (None, _) => (NEW_NOTE, theme.diff_new),
-            (Some(_), Some(_)) => (REWROTE_NOTE, theme.tool_dim),
-            (Some(_), None) => (REMOVED_NOTE, theme.diff_old),
+            (None, _) => (new, theme.diff_new),
+            (Some(_), Some(_)) => (rewrote, theme.tool_dim),
+            (Some(_), None) => (removed, theme.diff_old),
         };
         let mut lines = vec![Line::styled(format!("{DETAIL_INDENT}{text}"), style)];
         if selected {
@@ -914,8 +928,8 @@ mod tests {
         RunCounts, StoredEdit, WIDTH_PERCENT, count_line, diff_lines, run_line, theme,
     };
     use super::{
-        CUES_TARGET, DREAM, NOT_A_DREAM, NOT_PROPOSED, Proposal, RUN_ALREADY_REVERTED,
-        STILL_PROPOSED, UNCHANGED,
+        CUES_TARGET, DREAM, NEW_SKILL, NOT_A_DREAM, NOT_PROPOSED, Proposal, RUN_ALREADY_REVERTED,
+        SKILL_TARGET, STILL_PROPOSED, UNCHANGED,
     };
     use crate::components::hint_hits;
 
@@ -1078,6 +1092,23 @@ mod tests {
         let changed = edit(0, LearningTarget::Memory, before.map(str::to_owned), GAINED);
         let shown = text(&diff_lines(&changed, false, &theme::current()));
         assert_eq!(shown, format!("{DETAIL_INDENT}{expected}"));
+    }
+
+    /// A skill draft reads as a new skill, shows its whole file once
+    /// selected, and counts beside the run's other changes.
+    #[test]
+    fn a_skill_draft_shows_its_file() {
+        let mut drafted = edit(0, LearningTarget::Memory, None, GAINED);
+        drafted.edit.target = SKILL_TARGET.to_owned();
+
+        let shown = text(&diff_lines(&drafted, true, &theme::current()));
+        let row = text(&[run_line(&run(vec![drafted]), false, &theme::current())]);
+
+        assert_eq!(
+            shown,
+            format!("{DETAIL_INDENT}{NEW_SKILL}\n{DETAIL_INDENT}{ADDED}{GAINED}")
+        );
+        assert!(row.ends_with(&format!("{SKILL_TARGET} 1")), "{row}");
     }
 
     #[test]

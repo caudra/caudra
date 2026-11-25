@@ -35,6 +35,36 @@ Reporting a target replaces its whole block with your bullets, so repeat every e
 keep, word for word, and leave out the ones that no longer hold. Report `null` for a target you
 leave alone. Merge overlapping bullets rather than adding near-duplicates.
 
+## Problem records
+
+When the same problem keeps coming back and fixes were tried that did not hold, keep it as one
+memory note in this shape, so the next session starts from what was tried:
+
+```text
+# Problem: <what goes wrong>
+Current recommendation: <what to do now>
+Hypothesis: <the cause you believe, and why>
+
+## Attempts
+- <date> · <reference> · <change> · <rationale> · <predicted> · <observed> · <context>
+```
+
+Write one line per attempt, oldest first, with all seven fields. When the history never said what
+an attempt was expected to do, write "prediction not recorded"; never invent a prediction. When a
+record for the problem exists, read it and add the new attempts to it. When the note nears its
+4 KiB cap, fold the oldest attempts into one plain line under `## Attempts` that says what they
+tried and what they showed. Caudra drops a note that starts `# Problem` without this shape.
+
+## Skill drafts
+
+A procedure is a sequence of steps that does a whole task, such as cutting a release or bringing
+up a dev database. When the history shows one working in at least three sessions, report it under
+`skills`: a `name` of lowercase letters, digits and dashes, a one-line `description` of when to
+use it, the steps a later session follows as `content`, and `evidence` citing each of those
+sessions. Caudra drops a draft that cites fewer than three sessions. A draft is only proposed: it
+waits in `/learn` until the user accepts it. When later history shows a flaw in a skill listed
+under Skills below, report the corrected skill under the same name, and it is proposed as a patch.
+
 ## How to work
 
 1. Call `help("history")` in `code`, then read the digest below. Each item starts with its

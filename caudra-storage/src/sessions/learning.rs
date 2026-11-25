@@ -29,6 +29,10 @@ const RUN_COLUMNS: &str = "id, started_ms, finished_ms, from_ms, through_ms, out
 const EDIT_COLUMNS: &str =
     "run_id, seq, target, path, before, after, evidence, reverted_ms, op, proposal";
 const REJECT_OPERATION: &str = "learning proposal reject";
+const PROPOSE_OPERATION: &str = "learning proposal record";
+const ACCEPT_OPERATION: &str = "learning proposal accept";
+/// The sequence number the next edit of run `?1` takes.
+const NEXT_SEQ: &str = "(SELECT coalesce(max(seq) + 1, 0) FROM learning_edits WHERE run_id = ?1)";
 /// A run that learns from history into instructions and notes.
 pub const LEARN: &str = "learn";
 /// A run that consolidates the notes memory already holds.
@@ -341,13 +345,14 @@ impl LearningStore {
                 finished.contradicted,
             ],
         )?;
-        for (seq, edit) in finished.edits.iter().enumerate() {
+        for edit in &finished.edits {
             transaction.execute(
-                "INSERT INTO learning_edits (run_id, seq, target, path, before, after, evidence) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                &format!(
+                    "INSERT INTO learning_edits (run_id, seq, target, path, before, after, evidence) \
+                     VALUES (?1, {NEXT_SEQ}, ?2, ?3, ?4, ?5, ?6)"
+                ),
                 params![
                     run_id,
-                    i64::try_from(seq).unwrap_or(i64::MAX),
                     edit.target,
                     edit.path,
                     edit.before,
@@ -524,6 +529,92 @@ impl LearningStore {
         Ok(rejected > 0)
     }
 
+    /// Records each `(op, edit)` as an open proposal of run `run_id`, which
+    /// changes nothing until it is accepted.
+    pub fn propose(
+        &self,
+        run_id: i64,
+        proposals: &[(i64, LearningEdit)],
+    ) -> Result<(), SessionError> {
+        let transaction = self.begin_write(PROPOSE_OPERATION)?;
+        for (op, edit) in proposals {
+            transaction.execute(
+                &format!(
+                    "INSERT INTO learning_edits \
+                     (run_id, seq, target, path, before, after, evidence, op, proposal) \
+                     VALUES (?1, {NEXT_SEQ}, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ),
+                params![
+                    run_id,
+                    edit.target,
+                    edit.path,
+                    edit.before,
+                    edit.after,
+                    edit.evidence,
+                    op,
+                    Proposal::Open.storage_name()
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Accepts the open proposal of operation `op` of run `run_id` once
+    /// `apply` carried out its edits, holding the write lock throughout so
+    /// nobody settles it meanwhile. False, and nothing recorded, when it was
+    /// no longer open or `apply` declined.
+    pub fn accept_with<E: From<SessionError>>(
+        &self,
+        run_id: i64,
+        op: i64,
+        apply: impl FnOnce(&[StoredEdit]) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let transaction = self.begin_write(ACCEPT_OPERATION)?;
+        let open = transaction
+            .prepare(&format!(
+                "SELECT {EDIT_COLUMNS} FROM learning_edits \
+                 WHERE run_id = ?1 AND op = ?2 AND proposal = ?3 ORDER BY seq"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![run_id, op, Proposal::Open.storage_name()], edit_row)?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(SessionError::from)?;
+        if open.is_empty() || !apply(&open)? {
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "UPDATE learning_edits SET proposal = ?3 WHERE run_id = ?1 AND op = ?2 AND proposal = ?4",
+                params![
+                    run_id,
+                    op,
+                    Proposal::Accepted.storage_name(),
+                    Proposal::Open.storage_name()
+                ],
+            )
+            .map_err(SessionError::from)?;
+        transaction.commit().map_err(SessionError::from)?;
+        Ok(true)
+    }
+
+    /// Every edit of `target` the project's runs made or proposed, oldest
+    /// first.
+    pub fn target_edits(
+        &self,
+        project: &str,
+        target: &str,
+    ) -> Result<Vec<StoredEdit>, SessionError> {
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT {EDIT_COLUMNS} FROM learning_edits JOIN learning_runs ON learning_runs.id = run_id \
+             WHERE project = ?1 AND target = ?2 ORDER BY run_id, seq"
+        ))?;
+        let rows = statement.query_map(params![project, target], edit_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn connection(&self) -> &Connection {
         self.database.connection()
     }
@@ -638,6 +729,7 @@ mod tests {
     const TRANSCRIPT: &str = r#"[{"role":"user","content":"learn"}]"#;
     const COUNTS: &str = r#"{"proposed":2,"applied":1}"#;
     const CONTRADICTED: &str = r#"[{"name":"build.md","evidence":[],"reason":"moved"}]"#;
+    const PROPOSED_TARGET: &str = "skill";
 
     fn store() -> (TempDir, LearningStore) {
         let temp = TempDir::new().unwrap();
@@ -815,6 +907,33 @@ mod tests {
                 .is_some()
         );
         assert_eq!(store.kind_since(PROJECT, LEARN, NOW_MS).unwrap(), 1);
+    }
+
+    #[test_case(true => (true, Some(Proposal::Accepted)) ; "once_applied")]
+    #[test_case(false => (false, Some(Proposal::Open)) ; "not_when_declined")]
+    fn a_proposal_is_accepted(applies: bool) -> (bool, Option<Proposal>) {
+        let (_temp, store) = store();
+        let begun = store
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN, None)
+            .unwrap()
+            .unwrap();
+        let proposed = LearningEdit {
+            target: PROPOSED_TARGET.to_owned(),
+            ..finished(None).edits.remove(0)
+        };
+        store.propose(begun.id, &[(0, proposed)]).unwrap();
+        store
+            .finish(PROJECT, OWNER, begun.id, NOW_MS, &finished(None))
+            .unwrap();
+
+        let accepted = store
+            .accept_with::<SessionError>(begun.id, 0, |_| Ok(applies))
+            .unwrap();
+
+        let proposals = store.target_edits(PROJECT, PROPOSED_TARGET).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(store.edits(begun.id).unwrap().len(), 2);
+        (accepted, proposals[0].proposal)
     }
 
     #[test_case(DONE, 1 ; "a_run_counts")]

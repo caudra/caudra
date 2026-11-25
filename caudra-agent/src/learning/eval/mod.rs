@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::path::PathBuf;
 
 use caudra_config::LearningTarget;
 use caudra_providers::provider::provider_for_slug;
@@ -32,10 +33,13 @@ use caudra_storage::id::{ItemId, SessionId};
 use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
+use test_case::test_case;
 
 use super::apply::{self, Evidence, OUTPUT_SCHEMA, Plan, Report};
 use super::digest::{DIGEST_BYTES, Digest, Entry, Signal};
+use super::problem;
 use super::runner::{self, Shown};
+use super::skills::{self, SKILL_TARGET, SkillDraft, SkillGround};
 use super::targets::InstructionFile;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 
@@ -55,6 +59,8 @@ const TITLE: &str = "replayed session";
 const BASE_MS: u64 = 1_767_225_600_000;
 const ITEM_GAP_MS: u64 = 60_000;
 const TOOL_DESCRIPTION: &str = "Report what you learned.";
+/// Where a replayed project keeps its skills; nothing is ever written there.
+const SKILL_DIR: &str = "/replay/project/.caudra/skills";
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -85,17 +91,43 @@ struct Item {
     body: String,
 }
 
-/// An item the report should hold: one of `targets`, holding every keyword.
+/// An item the report should hold: one of `targets`, holding every keyword,
+/// and when `attempts` is set, a problem record listing at least that many.
 #[derive(Deserialize)]
 struct Expected {
     targets: Vec<String>,
     keywords: Vec<String>,
+    #[serde(default)]
+    attempts: Option<usize>,
 }
 
-/// An item as the scoring reads it: where it goes and its text.
+/// An item as the scoring reads it: where it goes, its text, and the
+/// attempts it lists when it is a problem record.
 struct Learned {
     target: String,
     text: String,
+    attempts: Option<usize>,
+}
+
+impl Learned {
+    fn new(target: &str, text: String) -> Self {
+        Self {
+            target: target.to_owned(),
+            text,
+            attempts: None,
+        }
+    }
+
+    fn note(name: &str, content: &str) -> Self {
+        Self {
+            attempts: problem::attempts(content),
+            ..Self::new(LearningTarget::Memory.as_str(), format!("{name} {content}"))
+        }
+    }
+
+    fn skill(name: &str, description: &str, content: &str) -> Self {
+        Self::new(SKILL_TARGET, format!("{name} {description} {content}"))
+    }
 }
 
 /// How one case went.
@@ -164,10 +196,10 @@ fn references(digest: &Digest) -> Vec<HistoryRef> {
 }
 
 fn reported(report: &Report) -> Vec<Learned> {
-    let notes = report.memory.iter().map(|note| Learned {
-        target: LearningTarget::Memory.as_str().to_owned(),
-        text: format!("{} {}", note.name, note.content),
-    });
+    let notes = report
+        .memory
+        .iter()
+        .map(|note| Learned::note(&note.name, &note.content));
     let blocks = [
         (LearningTarget::Project, &report.instructions.project),
         (LearningTarget::Local, &report.instructions.local),
@@ -176,35 +208,50 @@ fn reported(report: &Report) -> Vec<Learned> {
     .into_iter()
     .filter_map(|(target, block)| Some((target, block.as_ref()?)))
     .flat_map(|(target, block)| {
-        block.bullets.iter().map(move |bullet| Learned {
-            target: target.as_str().to_owned(),
-            text: bullet.text.clone(),
-        })
+        block
+            .bullets
+            .iter()
+            .map(move |bullet| Learned::new(target.as_str(), bullet.text.clone()))
     });
-    let contradicted = report.contradicted.iter().map(|note| Learned {
-        target: CONTRADICTED.to_owned(),
-        text: format!("{} {}", note.name, note.reason),
-    });
-    notes.chain(blocks).chain(contradicted).collect()
+    let contradicted = report
+        .contradicted
+        .iter()
+        .map(|note| Learned::new(CONTRADICTED, format!("{} {}", note.name, note.reason)));
+    let skills = report
+        .skills
+        .iter()
+        .map(|skill| Learned::skill(&skill.name, &skill.description, &skill.content));
+    notes
+        .chain(blocks)
+        .chain(contradicted)
+        .chain(skills)
+        .collect()
 }
 
 /// What passed validation, as a run would apply it.
-fn passed(plan: &Plan) -> Vec<Learned> {
-    let notes = plan.notes.iter().map(|note| Learned {
-        target: LearningTarget::Memory.as_str().to_owned(),
-        text: format!("{} {}", note.name, note.content),
-    });
+fn passed(plan: &Plan, drafts: &[SkillDraft]) -> Vec<Learned> {
+    let notes = plan
+        .notes
+        .iter()
+        .map(|note| Learned::note(&note.name, &note.content));
     let blocks = plan.blocks.iter().flat_map(|block| {
-        block.bullets.iter().map(|bullet| Learned {
-            target: block.target.as_str().to_owned(),
-            text: bullet.clone(),
-        })
+        block
+            .bullets
+            .iter()
+            .map(|bullet| Learned::new(block.target.as_str(), bullet.clone()))
     });
-    let contradicted = plan.contradicted.iter().map(|note| Learned {
-        target: CONTRADICTED.to_owned(),
-        text: format!("{} {}", note.name, note.reason),
-    });
-    notes.chain(blocks).chain(contradicted).collect()
+    let contradicted = plan
+        .contradicted
+        .iter()
+        .map(|note| Learned::new(CONTRADICTED, format!("{} {}", note.name, note.reason)));
+    let skills = drafts
+        .iter()
+        .map(|draft| Learned::skill(&draft.name, &draft.description, &draft.content));
+    notes
+        .chain(blocks)
+        .chain(contradicted)
+        .chain(skills)
+        .collect()
 }
 
 fn holds(text: &str, keyword: &str) -> bool {
@@ -217,6 +264,15 @@ fn matches(expected: &Expected, item: &Learned) -> bool {
             .keywords
             .iter()
             .all(|keyword| holds(&item.text, keyword))
+        && expected
+            .attempts
+            .is_none_or(|least| item.attempts.is_some_and(|attempts| attempts >= least))
+}
+
+/// What skill drafts are checked against in a replay: a project with no
+/// skills and no earlier drafts.
+fn skill_ground() -> SkillGround {
+    SkillGround::fresh(PathBuf::from(SKILL_DIR))
 }
 
 /// Scores `report` against `case`, validated against the `digest` the model
@@ -232,16 +288,12 @@ fn score(case: &Case, report: &Report, digest: &Digest) -> Score {
     .map(|target| InstructionFile::read(target, dir.path().join(target.as_str())).unwrap())
     .collect();
     let notes: HashSet<String> = case.notes.iter().cloned().collect();
-    let plan = apply::validate(
-        report,
-        &files,
-        Some(&notes),
-        None,
-        &Evidence::new(references(digest)),
-    );
-    let passed = passed(&plan);
+    let evidence = Evidence::new(references(digest));
+    let plan = apply::validate(report, &files, Some(&notes), None, &evidence);
+    let (drafts, refused) = skills::validate(&report.skills, &skill_ground(), &evidence);
+    let passed = passed(&plan, &drafts);
     let mut dropped = HashMap::new();
-    for item in plan.dropped {
+    for item in plan.dropped.into_iter().chain(refused) {
         *dropped.entry(item.reason).or_default() += 1;
     }
     Score {
@@ -273,6 +325,7 @@ fn prompt(case: &Case, digest: &Digest) -> String {
         memory_view: case.memory_view.clone(),
         files: &[],
         targets: &LearningTarget::ALL,
+        skills: Some(skill_ground().section()),
     });
     format!("{prompt}{REPLAY_NOTE}")
 }
@@ -285,7 +338,7 @@ async fn replay(model: &Model, case: &Case, digest: &Digest) -> Result<Report, S
         "description": TOOL_DESCRIPTION,
         "input_schema": *OUTPUT_SCHEMA,
     }]);
-    let (events, _) = flume::unbounded();
+    let (events, _streamed) = flume::unbounded();
     let response = provider
         .stream_message(
             model,
@@ -414,4 +467,72 @@ fn the_scoring_reads_what_passes_against_the_digest_shown() {
     assert_eq!(score(case, &Report::default(), &digest).found, 0);
     assert_eq!(score(case, &report, &digest).found, 1);
     assert_eq!(score(case, &report, &self::digest(case)).found, 0);
+}
+
+const FLAKY_CASE: &str = "fixes_for_one_flaky_test_that_did_not_hold";
+const RELEASE_CASE: &str = "a_release_procedure_followed_in_three_sessions";
+const ATTEMPT: &str =
+    "- 2026-01-01 · {ref} · retry loop · absorbs resets · passes · still fails · CI";
+
+fn case(label: &str) -> Case {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).unwrap();
+    fixture
+        .cases
+        .into_iter()
+        .find(|case| case.label == label)
+        .unwrap()
+}
+
+/// A problem record about the flaky test counts only once it lists two
+/// attempts.
+#[test_case(1 => 0 ; "one_attempt_falls_short")]
+#[test_case(2 => 1 ; "two_attempts_count")]
+fn a_problem_record_needs_its_attempts(attempts: usize) -> usize {
+    let case = case(FLAKY_CASE);
+    let digest = digest(&case);
+    let cited: Vec<String> = references(&digest)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let lines: Vec<String> = cited
+        .iter()
+        .take(attempts)
+        .map(|reference| ATTEMPT.replace("{ref}", reference))
+        .collect();
+    let record = format!(
+        "# Problem: upload_resumes resets its connection\nCurrent recommendation: bind port 0.\nHypothesis: two tests share port 8080.\n\n## Attempts\n{}",
+        lines.join("\n")
+    );
+    let report: Report = serde_json::from_value(json!({
+        "memory": [{"name": "flaky-upload.md", "content": record, "evidence": cited}],
+        "summary": "",
+    }))
+    .unwrap();
+    score(&case, &report, &digest).found
+}
+
+/// A release skill counts only when it cites all three sessions.
+#[test_case(3 => 1 ; "three_sessions_count")]
+#[test_case(2 => 0 ; "two_sessions_fall_short")]
+fn a_skill_draft_needs_three_sessions(sessions: usize) -> usize {
+    let case = case(RELEASE_CASE);
+    let digest = digest(&case);
+    let mut seen = HashSet::new();
+    let cited: Vec<String> = references(&digest)
+        .into_iter()
+        .filter(|reference| seen.insert(reference.session))
+        .take(sessions)
+        .map(|reference| reference.to_string())
+        .collect();
+    let report: Report = serde_json::from_value(json!({
+        "skills": [{
+            "name": "release",
+            "description": "Cut a release of the crate.",
+            "content": "1. Bump the version.\n2. make changelog.\n3. Tag.\n4. make publish.",
+            "evidence": cited,
+        }],
+        "summary": "",
+    }))
+    .unwrap();
+    score(&case, &report, &digest).found
 }

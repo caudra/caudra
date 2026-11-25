@@ -19,7 +19,7 @@ use caudra_providers::{
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::learning::{DREAM, LearningRun, LearningStore};
+use caudra_storage::learning::{DREAM, LearningRun, LearningStore, Proposal};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
@@ -32,8 +32,10 @@ use super::apply::{Reverted, RunCounts};
 use super::digest::KINDS;
 use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
+use super::problem;
 use super::pump::{FAILED, LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
 use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
+use super::skills::{SKILL_SESSIONS, SKILL_TARGET};
 use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerStep};
 use crate::AgentMode;
@@ -53,6 +55,7 @@ use crate::memory::compactor::Ledger;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::permissions::{PermissionManager, PermissionMode};
 use crate::session::control::LearnerControl;
+use crate::tools::native::skill::{SKILL_FILE, project_skill_dir};
 use crate::tools::test_support::stub_ctx_with_permissions;
 use crate::tools::{MEMORY_TOOL_NAME, native};
 use crate::types::{AgentEvent, Envelope, EventSender};
@@ -84,6 +87,7 @@ const STARTED: &str = "started";
 const TOOL_STARTED: &str = "tool started";
 const INDEX_BUDGET: Duration = Duration::from_secs(5);
 const SEEDED_MESSAGES: usize = 4;
+const SEEDED_SESSIONS: usize = 2;
 const TURN: TokenUsage = TokenUsage {
     input: 100,
     output: 20,
@@ -248,10 +252,10 @@ fn run_isolated(test: &str, home: &Path) {
     assert!(command.status().unwrap().success());
 }
 
-/// Two saved sessions of `project`, an hour old, each with two typed messages about `QUERY`.
-fn seed_sessions(state: &StateDir, project: &str) -> Vec<SessionId> {
+/// `count` saved sessions of `project`, an hour old, each with two typed messages about `QUERY`.
+fn seed_sessions(state: &StateDir, project: &str, count: usize) -> Vec<SessionId> {
     let base = u64::try_from(now_ms()).unwrap() - HOUR_MS;
-    (0..2)
+    (0..count)
         .map(|session| {
             let items: Vec<(u64, String)> = (0..2)
                 .map(|message| {
@@ -330,6 +334,15 @@ struct Fixture {
 impl Fixture {
     /// The learner's model answers `script(cited)`, and `decisions` is the session's engine.
     fn new(script: fn(&[String]) -> Script, decisions: Option<Decisions>) -> Self {
+        Self::seeded(script, decisions, SEEDED_SESSIONS)
+    }
+
+    /// As [`Fixture::new`], with `sessions` seeded sessions.
+    fn seeded(
+        script: fn(&[String]) -> Script,
+        decisions: Option<Decisions>,
+        sessions: usize,
+    ) -> Self {
         install(Arc::new(HistoryRunner));
         let home = env::var_os("HOME").unwrap();
         let project_dir = TempDir::new_in(&home).unwrap();
@@ -338,7 +351,7 @@ impl Fixture {
         let project_text = project.display().to_string();
         fs::write(project.join(INSTRUCTION_FILE), HAND_WRITTEN).unwrap();
         let state = StateDir::resolve().unwrap();
-        let sessions = seed_sessions(&state, &project_text);
+        let sessions = seed_sessions(&state, &project_text, sessions);
         let cited = evidence(&state, &project);
         assert_eq!(cited.len(), sessions.len());
 
@@ -972,4 +985,118 @@ fn a_failed_dream_stops_the_catch_up() {
     let (dreams, quiet) = fixture.dreams_once_quiet();
     assert_eq!(dreams, [FAILED]);
     assert!(quiet, "a dream followed a failed one");
+}
+
+const PROBLEM_NOTE: &str = "flaky-upload.md";
+const PROBLEM_ATTEMPTS: usize = 2;
+const LEARNED_SKILL: &str = "release";
+const DREAMED_SKILL: &str = "dev-database";
+const SKILL_DESCRIPTION: &str = "Use when the task needs this project's routine.";
+const SKILL_STEPS: &str = "1. Run make prepare.\n2. Run make check.";
+const DRAFTED: &str = "drafted a skill";
+const GONE_NOTE: &str = "alder.md";
+const GONE_SOURCE: &str = "alder";
+
+/// A problem record of two failed fixes, each attempt citing a session of its own.
+fn problem_record(evidence: &[String]) -> String {
+    format!(
+        "# Problem: upload_resumes resets its connection\n\
+         Current recommendation: bind each test server to port 0.\n\
+         Hypothesis: two tests share port 8080.\n\n\
+         ## Attempts\n\
+         - 2026-11-01 · {} · retry loop · resets are transient · passes · still fails · CI\n\
+         - 2026-11-02 · {} · longer startup wait · server binds late · prediction not recorded · still fails · CI",
+        evidence[0], evidence[1]
+    )
+}
+
+fn skill(name: &str, evidence: &[String]) -> Value {
+    json!({"name": name, "description": SKILL_DESCRIPTION, "content": SKILL_STEPS, "evidence": evidence})
+}
+
+/// The learner records a problem and drafts a skill; the dream after it, over a note naming a
+/// file that is gone, drafts another.
+fn skill_script(evidence: &[String]) -> Script {
+    let mut responses = Vec::from(reported(json!({
+        "memory": [{"name": PROBLEM_NOTE, "content": problem_record(evidence), "evidence": evidence}],
+        "skills": [skill(LEARNED_SKILL, evidence)],
+        "summary": SUMMARY,
+    })));
+    responses.extend(reported(json!({
+        "skills": [skill(DREAMED_SKILL, evidence)],
+        "summary": DRAFTED,
+    })));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// History with repeated failed fixes yields one problem record listing both attempts. The skill
+/// drafts the learner and the dream report only wait in `/learn`: nothing reaches the skills
+/// directory until one is accepted, which writes exactly the draft, and the rejected one is
+/// never written.
+#[test]
+fn a_problem_record_lands_and_skill_drafts_wait_for_review() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_problem_record_lands_and_skill_drafts_wait_for_review",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::seeded(skill_script, None, SKILL_SESSIONS);
+    fs::create_dir(fixture.project.join(SOURCE_DIR)).unwrap();
+    let gone = format!("# {GONE_SOURCE}\nEdit `{SOURCE_DIR}/{GONE_SOURCE}.rs` first.");
+    fixture
+        .memory
+        .write(
+            GONE_NOTE,
+            &gone,
+            &EntryOrigin::Session(WRITER_SESSION.to_owned()),
+        )
+        .unwrap();
+
+    fixture.finish(RUNS_WITH_A_DREAM);
+
+    let store = LearningStore::open(&fixture.state).unwrap();
+    let project = fixture.learner.handle().project().to_owned();
+    let runs = store.runs(&project, RUNS_WITH_A_DREAM).unwrap();
+    for run in &runs {
+        assert_eq!(run.outcome, LEARNED, "{} {}", run.summary, run.counts);
+        let counts: RunCounts = serde_json::from_str(&run.counts).unwrap();
+        assert_eq!(counts.awaiting, 1, "{} {}", run.kind, run.counts);
+    }
+    let record = fixture.body(PROBLEM_NOTE).unwrap();
+    assert_eq!(problem::attempts(&record), Some(PROBLEM_ATTEMPTS));
+    let skills_dir = project_skill_dir(&fixture.project);
+    assert!(!skills_dir.exists());
+
+    let drafts = store.target_edits(&project, SKILL_TARGET).unwrap();
+    assert_eq!(drafts.len(), 2);
+    assert!(
+        drafts
+            .iter()
+            .all(|draft| draft.proposal == Some(Proposal::Open))
+    );
+    let draft = |name: &str| {
+        drafts
+            .iter()
+            .find(|draft| draft.edit.path.contains(name))
+            .unwrap()
+    };
+    let (learned, dreamed) = (draft(LEARNED_SKILL), draft(DREAMED_SKILL));
+    let store_for = |_: &Place| Ok(Arc::clone(&fixture.memory));
+    assert!(dream::accept_op(&store, learned.run_id, learned.op.unwrap(), &store_for).unwrap());
+    assert!(store.reject(dreamed.run_id, dreamed.op.unwrap()).unwrap());
+
+    let written = |name: &str| fs::read_to_string(skills_dir.join(name).join(SKILL_FILE)).ok();
+    assert_eq!(written(LEARNED_SKILL), learned.edit.after);
+    assert_eq!(written(DREAMED_SKILL), None);
+    assert!(!skills_dir.join(DREAMED_SKILL).exists());
+
+    let reverted =
+        dream::revert_op(&store, learned.run_id, learned.op.unwrap(), &store_for).unwrap();
+    assert_eq!(reverted, Reverted::Reverted);
+    assert_eq!(written(LEARNED_SKILL), None);
 }

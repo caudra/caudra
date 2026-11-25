@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use super::dream::Place;
+use super::problem;
+use super::skills::{self, SKILL_TARGET, SkillItem};
 use super::targets::{
     BLOCK_CLOSE, BLOCK_OPEN, InstructionFile, MAX_BULLET_BYTES, MAX_BULLETS, Written, bullets,
     ensure_ignored,
@@ -96,6 +98,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "required": ["name", "evidence", "reason"],
                 },
             },
+            "skills": skills::schema(),
             "summary": {"type": "string"},
             "reviewed_through": {"type": "string"},
         },
@@ -112,6 +115,9 @@ pub struct Report {
     /// Memory notes later history contradicts, for dreaming to settle.
     #[serde(default)]
     pub contradicted: Vec<Contradiction>,
+    /// Procedures to propose as skills.
+    #[serde(default)]
+    pub skills: Vec<SkillItem>,
     #[serde(default)]
     pub summary: String,
     /// The last digest item a learner stopped at its budget reviewed.
@@ -179,7 +185,13 @@ impl Report {
             .flat_map(|(_, block)| &block.bullets)
             .flat_map(|bullet| &bullet.evidence);
         let contradicted = self.contradicted.iter().flat_map(|note| &note.evidence);
-        notes.chain(bullets).chain(contradicted).cloned().collect()
+        let skills = self.skills.iter().flat_map(|skill| &skill.evidence);
+        notes
+            .chain(bullets)
+            .chain(contradicted)
+            .chain(skills)
+            .cloned()
+            .collect()
     }
 
     fn blocks(&self) -> impl Iterator<Item = (LearningTarget, &Block)> {
@@ -353,7 +365,7 @@ pub fn validate(
             _ if content.is_empty() => Some(EMPTY),
             _ if content.len() > MAX_NOTE_BYTES => Some(TOO_LONG),
             _ if redact_text(content) != content => Some(SECRET),
-            _ => None,
+            _ => problem::check(content).err(),
         });
         plan.proposed += 1;
         let (sessions, cited) = evidence.sessions(&note.evidence);
@@ -585,13 +597,17 @@ pub fn note_store(
 }
 
 /// Undoes one edit, provided what it wrote is still there: a block gets its
-/// old bullets back, a note its old body, and a note the run created goes.
+/// old bullets back, a note or an accepted skill draft its old text, and a
+/// note or skill the run created goes.
 /// A note's edit needs `memory` to be the store [`note_store`] names.
 pub fn revert(
     edit: &LearningEdit,
     memory: Option<&MemoryStore>,
     origin: &EntryOrigin,
 ) -> Result<Reverted, ApplyError> {
+    if edit.target == SKILL_TARGET {
+        return Ok(skills::revert(edit)?);
+    }
     let target = LearningTarget::ALL
         .into_iter()
         .find(|target| target.as_str() == edit.target)
@@ -678,6 +694,8 @@ mod tests {
     const GLOBAL_LOOKALIKE: &str = "global/work/testing.md";
     const PROJECT: &str = "/work/project";
     const MODEL: &str = "anthropic/claude-learner";
+    const PROBLEM: &str = "# Problem: the proxy test hangs\nCurrent recommendation: unset NO_PROXY.\nHypothesis: NO_PROXY is read once.\n\n## Attempts\n- 2026-11-01 · ses_a/main/itm_1 · set NO_PROXY · cached · passes · hangs · CI";
+    const BROKEN_PROBLEM: &str = "# Problem: the proxy test hangs\nNobody knows why.";
 
     fn reference(session: SessionId) -> HistoryRef {
         HistoryRef {
@@ -760,6 +778,27 @@ mod tests {
 
         assert!(plan.blocks[0].bullets.is_empty());
         assert_eq!(plan.dropped[0].reason, reason);
+    }
+
+    #[test_case(PROBLEM => Vec::<String>::new() ; "a_whole_record_is_kept")]
+    #[test_case(BROKEN_PROBLEM => vec![problem::MALFORMED_PROBLEM.to_owned()] ; "a_broken_record_is_dropped")]
+    fn a_problem_record_keeps_its_shape(content: &str) -> Vec<String> {
+        let (evidence, refs) = evidence();
+        let report = Report {
+            memory: vec![NoteItem {
+                content: content.to_owned(),
+                ..note(NOTE, refs)
+            }],
+            ..Report::default()
+        };
+
+        let plan = validate(&report, &[], Some(&HashSet::new()), None, &evidence);
+
+        assert_eq!(plan.notes.len(), usize::from(plan.dropped.is_empty()));
+        plan.dropped
+            .into_iter()
+            .map(|dropped| dropped.reason)
+            .collect()
     }
 
     #[test]

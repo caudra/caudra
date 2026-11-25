@@ -29,6 +29,7 @@ use tracing::warn;
 use self::index::PlannedIndex;
 use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
 use super::apply::{Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
+use super::skills::{self, SKILL_TARGET, SkillError};
 use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, Source, journal_body, now_ms};
 
@@ -40,6 +41,8 @@ pub enum DreamError {
     Memory(#[from] MemoryError),
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error(transparent)]
+    Skill(#[from] SkillError),
     #[error("dream run {run_id} operation {op} changed notes in more than one place")]
     MixedPlaces { run_id: i64, op: i64 },
 }
@@ -128,8 +131,9 @@ impl ShownNote {
 pub struct Cluster {
     /// The address of the note the others were found beside.
     pub head: String,
-    /// Whether a quick judgement found this note a duplicate of the head, or
-    /// superseding it; `None` when nothing judged it.
+    /// Whether a quick judgement found this note a duplicate of the head,
+    /// superseding it, or a problem record refining it; `None` when nothing
+    /// judged it.
     pub judged: Option<bool>,
 }
 
@@ -378,14 +382,25 @@ fn op_index(index: usize) -> i64 {
 }
 
 /// Undoes operation `op` of run `run_id` as one group, provided every note it
-/// changed still holds what the run left. `store_for` opens the memory a
-/// place names.
+/// changed, or the skill file an accepted draft wrote, still holds what the
+/// run left. `store_for` opens the memory a place names.
 pub fn revert_op(
     learning: &LearningStore,
     run_id: i64,
     op: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<Reverted, DreamError> {
+    let skill = learning
+        .edits(run_id)?
+        .into_iter()
+        .find(|edit| edit.op == Some(op) && edit.standing() && edit.edit.target == SKILL_TARGET);
+    if let Some(skill) = skill {
+        let reverted = skills::revert(&skill.edit).map_err(SkillError::from)?;
+        if reverted == Reverted::Reverted {
+            learning.mark_reverted(run_id, skill.seq, now_ms())?;
+        }
+        return Ok(reverted);
+    }
     Ok(match revert(learning, run_id, Some(op), store_for)? {
         (_, true) => Reverted::Reverted,
         (_, false) => Reverted::Changed,
@@ -427,7 +442,10 @@ fn revert(
         .edits(run_id)?
         .into_iter()
         .filter(|edit| {
-            edit.standing() && edit.op.is_some() && op.is_none_or(|op| edit.op == Some(op))
+            edit.standing()
+                && edit.op.is_some()
+                && edit.edit.target != SKILL_TARGET
+                && op.is_none_or(|op| edit.op == Some(op))
         })
         .collect();
     let ops = edits
@@ -468,7 +486,8 @@ fn revert(
 }
 
 /// Applies the open proposal of operation `op` of run `run_id`, provided every
-/// note it changes still holds what the dream read. False when one moved, or
+/// note it changes still holds what the dream read, or the skill file a draft
+/// writes still holds what the draft was made from. False when one moved, or
 /// the proposal is no longer open.
 pub fn accept_op(
     learning: &LearningStore,
@@ -481,6 +500,9 @@ pub fn accept_op(
         .into_iter()
         .filter(|edit| edit.op == Some(op) && edit.proposal == Some(Proposal::Open))
         .collect();
+    if edits.iter().any(|edit| edit.edit.target == SKILL_TARGET) {
+        return Ok(skills::accept(learning, run_id, op)?);
+    }
     let Some(place) = one_place(&edits, run_id, op)? else {
         return Ok(false);
     };
@@ -624,6 +646,7 @@ mod tests {
     };
     use super::*;
     use crate::learning::apply::Evidence;
+    use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::global::tests::rules;
 
@@ -654,6 +677,7 @@ mod tests {
     const CRASHED: &str = "the process stopped mid-change";
     const INDEX_TOPIC: &str = "build";
     const INDEX_CUE: &str = "compile before a commit";
+    const BROKEN_PROBLEM: &str = "# Problem: the build is slow\nNobody knows why.";
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -1098,6 +1122,22 @@ mod tests {
             plan.ops[0].evidence,
             [format!("{CLUSTER_PREFIX}{KEPT}, {DUPLICATE}")]
         );
+    }
+
+    #[test]
+    fn a_revise_that_breaks_a_problem_record_is_refused() {
+        let fixture = Fixture::new();
+        let shown = fixture.shown();
+
+        let plan = fixture.plan(
+            json!({"op": "revise", "name": KEPT, "content": BROKEN_PROBLEM,
+                "evidence": fixture.cited}),
+            &shown,
+            &[],
+        );
+
+        assert!(plan.ops.is_empty());
+        assert_eq!(plan.dropped[0].reason, problem::MALFORMED_PROBLEM);
     }
 
     #[test]

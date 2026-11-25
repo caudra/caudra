@@ -29,9 +29,10 @@ use smol::{Task, Timer};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::apply::{self, ApplyError, Evidence, Report, RunCounts};
+use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts};
 use super::digest::{self, Digest, Entry};
 use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
+use super::skills::{self, SkillDraft, SkillGround, SkillItem};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
@@ -512,11 +513,13 @@ impl Shared {
             }
             None => None,
         };
+        let ground = self.skill_ground().await;
         let prompt = runner::prompt(&Shown {
             digest,
             memory_view,
             files: &files,
             targets: &self.deps.targets,
+            skills: ground.as_ref().map(SkillGround::section),
         });
         self.announce(
             run_id,
@@ -589,31 +592,46 @@ impl Shared {
             .apply(run_id, &model, &report, files, memory, scope)
             .await
         {
-            Ok(applied) => FinishedRun {
-                outcome: match (applied.applied.conflicts.is_empty(), truncated) {
-                    (false, _) => CONFLICT,
-                    (true, true) => PARTIAL,
-                    (true, false) => LEARNED,
+            Ok(mut applied) => {
+                if let Some(ground) = &ground {
+                    let refused = self
+                        .propose_skills(
+                            run_id,
+                            0,
+                            &report.skills,
+                            ground,
+                            &applied.evidence,
+                            &mut applied.applied.counts,
+                        )
+                        .await;
+                    applied.dropped.extend(refused);
                 }
-                .to_owned(),
-                model,
-                tokens,
-                summary: report.summary.trim().to_owned(),
-                dropped: applied.dropped,
-                counts: RunCounts {
-                    skipped,
-                    ..applied.applied.counts
+                FinishedRun {
+                    outcome: match (applied.applied.conflicts.is_empty(), truncated) {
+                        (false, _) => CONFLICT,
+                        (true, true) => PARTIAL,
+                        (true, false) => LEARNED,
+                    }
+                    .to_owned(),
+                    model,
+                    tokens,
+                    summary: report.summary.trim().to_owned(),
+                    dropped: serde_json::to_string(&applied.dropped).unwrap_or_default(),
+                    counts: RunCounts {
+                        skipped,
+                        ..applied.applied.counts
+                    }
+                    .json(),
+                    contradicted: applied.contradicted,
+                    through_ms: applied
+                        .applied
+                        .conflicts
+                        .is_empty()
+                        .then_some(signed(through_ms)),
+                    edits: applied.applied.edits,
+                    transcript,
                 }
-                .json(),
-                contradicted: applied.contradicted,
-                through_ms: applied
-                    .applied
-                    .conflicts
-                    .is_empty()
-                    .then_some(signed(through_ms)),
-                edits: applied.applied.edits,
-                transcript,
-            },
+            }
             Err(error) => failed(error.to_string(), model, tokens, transcript),
         }
     }
@@ -657,7 +675,7 @@ impl Shared {
             .map(|file| LockKey::Local(file.path.clone()))
             .collect();
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
-        let dropped = serde_json::to_string(&plan.dropped).unwrap_or_default();
+        let dropped = plan.dropped.clone();
         let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
         let model = model.to_owned();
         let applied = smol::unblock(move || {
@@ -675,7 +693,84 @@ impl Shared {
             applied,
             dropped,
             contradicted,
+            evidence,
         })
+    }
+
+    /// What skill drafts are checked against, `None` when the store cannot
+    /// say, which leaves skills out of the run.
+    async fn skill_ground(&self) -> Option<SkillGround> {
+        let store = self.store().await.ok()?;
+        let (project, root) = (self.project.label.clone(), self.root.clone());
+        smol::unblock(move || SkillGround::read(&store, &project, &root))
+            .await
+            .inspect_err(|error| warn!(project = %self.project.label, %error, "skill drafts left out of this run"))
+            .ok()
+    }
+
+    /// Proposes as operations of run `run_id` from `first_op` the skills
+    /// `items` drafted that pass their checks and the `skill_candidate`
+    /// screen, for the user to accept in `/learn`. Counts them into `counts`
+    /// and returns the drafts it refused.
+    async fn propose_skills(
+        &self,
+        run_id: i64,
+        first_op: usize,
+        items: &[SkillItem],
+        ground: &SkillGround,
+        evidence: &Evidence,
+        counts: &mut RunCounts,
+    ) -> Vec<Dropped> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let (drafts, mut refused) = skills::validate(items, ground, evidence);
+        let (drafts, screened) = self.screen_skills(run_id, drafts).await;
+        counts.proposed += items.len();
+        refused.extend(screened);
+        if drafts.is_empty() {
+            return refused;
+        }
+        let proposals = drafts.len();
+        let stored = match self.store().await {
+            Ok(store) => smol::unblock(move || skills::propose(&store, run_id, first_op, &drafts))
+                .await
+                .map_err(LearnError::from),
+            Err(error) => Err(error),
+        };
+        match stored {
+            Ok(()) => counts.awaiting += proposals,
+            Err(error) => {
+                warn!(project = %self.project.label, run = run_id, %error, "skill drafts not recorded");
+                counts.failed += proposals;
+            }
+        }
+        refused
+    }
+
+    /// Runs the `skill_candidate` screen on `drafts` when it is on, and files
+    /// its spend.
+    async fn screen_skills(
+        &self,
+        run_id: i64,
+        drafts: Vec<SkillDraft>,
+    ) -> (Vec<SkillDraft>, Vec<Dropped>) {
+        let Some(decisions) = self
+            .host
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&DecisionFeature::SkillCandidate))
+        else {
+            return (drafts, Vec::new());
+        };
+        let decisions = decisions.apart();
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"learning_run": run_id}));
+        let screened = skills::screen(&decisions, &context, drafts).await;
+        self.file_decision_spend(&decisions).await;
+        screened
     }
 
     /// Extends the lease for the rest of the run. False when another process
@@ -829,12 +924,13 @@ async fn score(
     }
 }
 
-/// What applying a report changed, with what it refused and the notes it
-/// found contradicted, as the run row keeps them.
+/// What applying a report changed, with what it refused, the notes it found
+/// contradicted as the run row keeps them, and the evidence it resolved.
 struct Recorded {
     applied: apply::Applied,
-    dropped: String,
+    dropped: Vec<Dropped>,
     contradicted: String,
+    evidence: Evidence,
 }
 
 /// The collection a run writes global notes to: the project's write target,

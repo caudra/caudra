@@ -42,7 +42,7 @@ const REVERT_FAILED: &str = "Revert failed: ";
 pub(crate) const ACCEPTED: &str = "Applied ";
 const REJECTED: &str = "Rejected ";
 const MOVED_SINCE: &str =
-    " was not applied: a note changed since the dream read it, or it is no longer proposed";
+    " was not applied: a note or skill it touches changed since, or it is no longer proposed";
 const NOT_OPEN: &str = "That proposal was already settled";
 const SETTLE_FAILED: &str = "Could not reject the proposal: ";
 const OPERATION: &str = " operation";
@@ -428,8 +428,9 @@ fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
     }
 }
 
-/// Applies proposed dream operation `op` when its notes still hold what the
-/// dream read.
+/// Applies proposed operation `op` when its notes still hold what the dream
+/// read, or writes the skill draft it proposes when the file still holds what
+/// the draft was made from.
 fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
     let label = format!("{OP_LABEL}{}", op + 1);
     match place.local_notes(|| dream::accept_op(store, run_id, op, &|at| place.store(at))) {

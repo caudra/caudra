@@ -121,10 +121,12 @@ pub struct Shown<'a> {
     pub memory_view: Option<String>,
     pub files: &'a [InstructionFile],
     pub targets: &'a [LearningTarget],
+    /// Where skill drafts go and the skills earlier drafts wrote.
+    pub skills: Option<String>,
 }
 
 /// The task prompt: the instructions, the targets enabled here with each
-/// file's block, the memory view, and the digest.
+/// file's block, the memory view, the skills section, and the digest.
 pub fn prompt(shown: &Shown<'_>) -> String {
     let mut prompt = format!("{PROMPT}\n## Enabled targets\n\n");
     let enabled: Vec<&str> = shown.targets.iter().map(|target| target.as_str()).collect();
@@ -151,6 +153,9 @@ pub fn prompt(shown: &Shown<'_>) -> String {
     }
     if let Some(view) = &shown.memory_view {
         let _ = writeln!(prompt, "## Memory view\n\n{view}\n");
+    }
+    if let Some(skills) = &shown.skills {
+        let _ = writeln!(prompt, "{skills}");
     }
     let _ = write!(
         prompt,
