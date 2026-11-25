@@ -5,9 +5,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::describe::quoted;
 use super::element::{
     ARROW, DIAMOND, ELLIPSE, Element, Elements, End, FRAME, LINE, MAGIC_FRAME, ORBIT, RECTANGLE,
     STICKY_NOTE, TEXT, new_element, number, point_of,
@@ -54,6 +57,27 @@ const NUMBER_KEYS: [&str; 12] = [
 ];
 const ELBOW_ARROWS: &str = "elbow arrows cannot be added yet; add a straight or curved arrow";
 const ELEMENT_ID: &str = "elementId";
+
+/// An arrow end a call bound that was left unbound, because the arrow's line misses the element
+/// or stops short of it. It reads as `the end of "ab" to "b"`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unbound {
+    pub arrow: String,
+    pub end: End,
+    pub element: String,
+}
+
+impl fmt::Display for Unbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the {} of {} to {}",
+            end_key(self.end),
+            quoted(&self.arrow),
+            quoted(&self.element)
+        )
+    }
+}
 
 /// The skeleton with excalidraw-mcp's `startBinding` and `endBinding`, `{ elementId, fixedPoint }`,
 /// read as the `start` and `end` `{ id }` they stand for. Every other field of theirs goes into
@@ -106,12 +130,13 @@ pub fn unaliased<'s>(
     Ok(Cow::Owned(unaliased))
 }
 
-/// Adds the elements `skeletons` describe after those in `elements`.
+/// Adds the elements `skeletons` describe after those in `elements`, and returns the arrow ends it
+/// left unbound.
 pub fn expand(
     elements: &mut Elements,
     metrics: &Metrics,
     skeletons: &[&Map<String, Value>],
-) -> Result<(), DrawingError> {
+) -> Result<Vec<Unbound>, DrawingError> {
     validate(elements, skeletons)?;
     let scene_ids: HashSet<String> = elements
         .list()
@@ -161,7 +186,7 @@ pub fn expand(
             size_frame(elements, id, skeleton, &unbound)?;
         }
     }
-    Ok(())
+    Ok(unbound)
 }
 
 fn kind_of(skeleton: &Map<String, Value>) -> &str {
@@ -548,16 +573,16 @@ fn end_shape_position(arrow: &Element, end: End, kind: &str, width: f64, height:
 }
 
 /// Places the new arrows that are bound on what they are bound to, the way the editor would on
-/// its next change to them, and measures their labels along them. Returns, by element, the arrows
-/// that were unbound from it because their ends were beyond its reach.
+/// its next change to them, and measures their labels along them. Returns the ends it unbound
+/// because they were beyond the reach of what they were bound to.
 fn place_arrows(
     elements: &mut Elements,
     metrics: &Metrics,
     arrows: &[&str],
     label_points: &HashMap<String, Point>,
     unmeasured: &mut Vec<String>,
-) -> Result<HashMap<String, Vec<String>>, DrawingError> {
-    let mut unbound: HashMap<String, Vec<String>> = HashMap::new();
+) -> Result<Vec<Unbound>, DrawingError> {
+    let mut unbound = Vec::new();
     for &arrow_id in arrows {
         let Some(arrow) = elements.get(arrow_id).cloned() else {
             continue;
@@ -574,11 +599,12 @@ fn place_arrows(
                     End::End => last,
                 };
                 extended.push((index, linear::local_point(&arrow, point)));
-            } else if let Some(element_id) = binding::unbind(elements, arrow_id, end) {
-                unbound
-                    .entry(element_id)
-                    .or_default()
-                    .push(arrow_id.to_owned());
+            } else if let Some(element) = binding::unbind(elements, arrow_id, end) {
+                unbound.push(Unbound {
+                    arrow: arrow_id.to_owned(),
+                    end,
+                    element,
+                });
             }
         }
         if !extended.is_empty()
@@ -670,7 +696,7 @@ fn size_frame(
     elements: &mut Elements,
     frame_id: &str,
     skeleton: &Map<String, Value>,
-    unbound: &HashMap<String, Vec<String>>,
+    unbound: &[Unbound],
 ) -> Result<(), DrawingError> {
     let children = skeleton
         .get("children")
@@ -689,7 +715,12 @@ fn size_frame(
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        attached.extend(unbound.get(child_id).into_iter().flatten().cloned());
+        attached.extend(
+            unbound
+                .iter()
+                .filter(|end| end.element == child_id)
+                .map(|end| end.arrow.clone()),
+        );
         for id in attached {
             if let Some(element) = elements.get_mut(&id) {
                 element.set("frameId", Value::from(frame_id));

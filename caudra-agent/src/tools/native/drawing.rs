@@ -8,6 +8,7 @@
 //! and the agent's turn starts with what changed since in each drawing it saw.
 
 use std::borrow::Cow;
+use std::fmt::Display;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use crate::code::drawing::diff::diff;
 use crate::code::drawing::output::tally;
 use crate::code::drawing::{
     Camera, Change, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
-    MAX_FILE_BYTES, Scene, create, read_drawing, require_excalidraw, within_bound,
+    MAX_FILE_BYTES, Scene, Unbound, create, read_drawing, require_excalidraw, within_bound,
 };
 use crate::code::versions::SeenVersions;
 use crate::permissions::{
@@ -57,8 +58,10 @@ const PROPS_FIELD: &str = "props";
 const NO_STATE: &str = "the state directory is unavailable, so drawing cannot keep versions";
 const IGNORED_BECAUSE: &str =
     "a bound end meets its shape where the arrow points, as with start and end";
-/// The unused binding fields a note names before it counts the rest.
-const MAX_NOTED_IGNORED: usize = 5;
+const DID_NOT_BIND: &str = "Did not bind";
+const UNBOUND_BECAUSE: &str = "the arrow's line misses the shape or stops short of it. Delete the arrow and add it again with that end at the shape";
+/// The binding fields or arrow ends a note line names before it counts the rest.
+const MAX_NOTED: usize = 5;
 const REMINDER_OPEN: &str = "<system-reminder>\n";
 const REMINDER_CLOSE: &str = "\n</system-reminder>";
 pub(crate) const CHANGED_HEADING: &str = "# Drawing changed: ";
@@ -378,6 +381,7 @@ struct Edited<'a> {
     more: usize,
     camera: Option<&'a Camera>,
     ignored: &'a [String],
+    unbound: &'a [Unbound],
     note: &'a str,
 }
 
@@ -556,6 +560,7 @@ impl Session {
             more: output.more,
             camera: output.camera.as_ref(),
             ignored: &change.ignored,
+            unbound: &change.unbound,
             note: &output.text,
         });
         (output, value)
@@ -621,14 +626,32 @@ fn report(action: DrawingAction, shown: &str, change: &Change) -> String {
         _ => format!("Changed {shown}: {}.", touched.join(", ")),
     };
     if !change.ignored.is_empty() {
-        let mut named = change.ignored[..change.ignored.len().min(MAX_NOTED_IGNORED)].join(", ");
-        let more = change.ignored.len().saturating_sub(MAX_NOTED_IGNORED);
-        if more > 0 {
-            named.push_str(&format!(" and {more} more"));
-        }
-        note.push_str(&format!("\nIgnored {named}: {IGNORED_BECAUSE}."));
+        note.push_str(&format!(
+            "\nIgnored {}: {IGNORED_BECAUSE}.",
+            named(&change.ignored)
+        ));
+    }
+    if !change.unbound.is_empty() {
+        note.push_str(&format!(
+            "\n{DID_NOT_BIND} {}: {UNBOUND_BECAUSE}.",
+            named(&change.unbound)
+        ));
     }
     note
+}
+
+/// The first [`MAX_NOTED`] of `items`, then how many more there are.
+fn named(items: &[impl Display]) -> String {
+    let mut named = items
+        .iter()
+        .take(MAX_NOTED)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > MAX_NOTED {
+        named.push_str(&format!(" and {} more", items.len() - MAX_NOTED));
+    }
+    named
 }
 
 fn elements(count: usize) -> String {
@@ -810,6 +833,43 @@ mod tests {
             (&read["elements"][0]["start"], &read["elements"][0]["end"]),
             (&json!("a"), &json!("b"))
         );
+    }
+
+    #[test_case(json!([[0, 0], [200, 0]]), json!([]), None ; "pointing_at_its_shapes")]
+    #[test_case(json!([[0, 0], [100, 200]]), json!([{ "arrow": "ab", "end": "end", "element": "b" }]), Some(r#"the end of "ab" to "b""#) ; "missing_its_end_shape")]
+    fn an_arrow_end_its_line_misses_is_named_and_left_unbound(
+        points: Value,
+        unbound: Value,
+        missed: Option<&str>,
+    ) {
+        let project = Project::new();
+        project.created();
+        let arrow = json!({
+            "type": "arrow", "id": "ab", "x": 100, "y": 30, "points": points,
+            "start": { "id": "a" }, "end": { "id": "b" },
+        });
+        let (output, value) = project
+            .call(json!({"action": "add", "path": FLOW, "elements": [arrow]}))
+            .unwrap();
+        assert_eq!(value["unbound"], unbound);
+        assert_eq!(
+            output
+                .text
+                .lines()
+                .find(|line| line.starts_with(DID_NOT_BIND)),
+            missed
+                .map(|end| format!("{DID_NOT_BIND} {end}: {UNBOUND_BECAUSE}."))
+                .as_deref()
+        );
+        let file: Value = serde_json::from_slice(&fs::read(project.path(FLOW)).unwrap()).unwrap();
+        let saved = file["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|element| element["id"] == "ab")
+            .unwrap();
+        assert_eq!(saved["startBinding"]["elementId"], "a");
+        assert_eq!(saved["endBinding"].is_null(), missed.is_some());
     }
 
     #[test]

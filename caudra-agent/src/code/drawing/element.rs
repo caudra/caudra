@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
 
 use super::geometry::{Bounds, Point};
@@ -45,7 +46,8 @@ const DEFAULT_STROKE_STYLE: &str = "solid";
 const DEFAULT_ROUGHNESS: f64 = 1.0;
 const DEFAULT_OPACITY: f64 = 100.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum End {
     Start,
     End,

@@ -16,7 +16,7 @@ use super::element::{
 use super::index::sync_invalid_indices;
 use super::measure::{Metrics, metrics};
 use super::scene::Scene;
-use super::skeleton::{self, CONTAINERS, bounded_text, numbers, points_of};
+use super::skeleton::{self, CONTAINERS, Unbound, bounded_text, numbers, points_of};
 use super::text::{self, LABEL_POSITION, Placement};
 use super::{DrawingError, MAX_ELEMENTS, MAX_SKELETONS, linear};
 
@@ -125,6 +125,9 @@ pub struct Change {
     /// `elements[2].startBinding.fixedPoint`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// Arrow ends the change was asked to bind and left unbound.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unbound: Vec<Unbound>,
 }
 
 impl Change {
@@ -178,9 +181,13 @@ impl Scene {
         let adding: Vec<&Map<String, Value>> = adding.iter().map(Cow::as_ref).collect();
         let mut elements = self.elements.clone();
         remove(&mut elements, &doomed)?;
-        skeleton::expand(&mut elements, metrics, &adding)?;
+        let unbound = skeleton::expand(&mut elements, metrics, &adding)?;
         let change = self.commit(elements, camera)?;
-        Ok(Change { ignored, ..change })
+        Ok(Change {
+            ignored,
+            unbound,
+            ..change
+        })
     }
 
     /// Changes the element's fields to `props` the way the editor does: a moved shape takes its
@@ -905,6 +912,38 @@ mod tests {
                 .map(|binding| binding.element_id),
             Some("a".to_owned())
         );
+    }
+
+    #[test_case(json!({ "x": 100, "y": 30, "points": [[0, 0], [100, 200]] }), End::End, "b" ; "its_end_pointing_away")]
+    #[test_case(json!({ "x": 150, "y": 200, "points": [[0, 0], [150, -170]] }), End::Start, "a" ; "its_start_pointing_away")]
+    fn an_end_whose_line_misses_its_shape_is_left_unbound_and_listed(
+        placement: Value,
+        missed: End,
+        shape: &str,
+    ) {
+        let mut scene = drawing(json!([
+            { "type": "rectangle", "id": "a", "x": 0, "y": 0, "width": 100, "height": 60 },
+            { "type": "ellipse", "id": "b", "x": 300, "y": 0, "width": 100, "height": 60 },
+        ]));
+        let mut arrow =
+            json!({ "type": "arrow", "id": "ab", "start": { "id": "a" }, "end": { "id": "b" } });
+        arrow
+            .as_object_mut()
+            .expect("an arrow skeleton is an object")
+            .extend(props(placement));
+        let change = scene.add(&[arrow]).expect("the arrow is added");
+        assert_eq!(
+            change.unbound,
+            [Unbound {
+                arrow: "ab".to_owned(),
+                end: missed,
+                element: shape.to_owned(),
+            }]
+        );
+        let arrow = element(&scene, "ab");
+        assert_eq!(arrow.binding(missed), None);
+        assert!(arrow.binding(missed.other()).is_some());
+        assert!(element(&scene, shape).bound_elements().is_empty());
     }
 
     #[test]

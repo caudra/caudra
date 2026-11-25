@@ -28,6 +28,7 @@ pub use describe::{Description, Filter, Summary};
 pub use edit::{Camera, Change, create};
 pub use output::{DrawingAction, DrawingOutput};
 pub use scene::Scene;
+pub use skeleton::Unbound;
 
 pub const EXCALIDRAW_EXTENSION: &str = "excalidraw";
 /// The largest drawing file a call reads or writes: the workbench's file bound, so a drawing the
