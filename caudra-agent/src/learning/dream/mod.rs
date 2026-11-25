@@ -4,13 +4,16 @@
 //! run's, and reverts whole.
 
 pub mod anchors;
+pub mod prompt;
 pub mod report;
 pub mod worklist;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::LearningTarget;
+use caudra_config::{LearningTarget, MemoryConfig};
+use caudra_storage::StateDir;
 use caudra_storage::learning::{LearningStore, StoredEdit};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
@@ -20,6 +23,7 @@ use thiserror::Error;
 
 use self::report::{CUES_TARGET, DreamPlan, OpKind};
 use super::apply::{GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
+use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
 
 pub const MARKDOWN_SUFFIX: &str = ".md";
@@ -90,6 +94,32 @@ impl ShownNote {
             failed_check: false,
         }
     }
+}
+
+/// The places a dream rereads: the project's memory, and the collections the
+/// project sees when they live on this machine only. Collections kept in
+/// `[memory] global_dir` may be shared with other machines, so no dream
+/// rewrites them.
+pub fn places(
+    project: Arc<MemoryStore>,
+    state: &StateDir,
+    config: &MemoryConfig,
+    cwd: &Path,
+) -> Vec<(Place, Arc<MemoryStore>)> {
+    let mut places = vec![(Place::Project, project)];
+    if config.global_dir.is_none() {
+        places.extend(
+            global::visible(config, cwd)
+                .into_iter()
+                .filter_map(|collection| {
+                    let store = MemoryStore::global(state, &collection, None).ok()?;
+                    store
+                        .available()
+                        .then_some((Place::Collection(collection), store))
+                }),
+        );
+    }
+    places
 }
 
 /// Applies each planned operation as run `run`'s, written by `model`, in the

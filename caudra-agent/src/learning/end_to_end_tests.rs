@@ -19,7 +19,7 @@ use caudra_providers::{
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::learning::{LearningRun, LearningStore};
+use caudra_storage::learning::{DREAM, LearningRun, LearningStore};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
@@ -28,8 +28,9 @@ use flume::Receiver;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use super::apply::RunCounts;
+use super::apply::{Reverted, RunCounts};
 use super::digest::KINDS;
+use super::dream::{self, Place};
 use super::pump::{LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
 use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
 use super::targets::{BLOCK_OPEN, bullets};
@@ -54,6 +55,8 @@ use crate::session::control::LearnerControl;
 use crate::tools::test_support::stub_ctx_with_permissions;
 use crate::tools::{MEMORY_TOOL_NAME, native};
 use crate::types::{AgentEvent, Envelope, EventSender};
+use crate::worktree::git::Git;
+use crate::worktree::git::fixture::git;
 
 const ISOLATED_ENV: &str = "CAUDRA_LEARNING_E2E_CHILD";
 const TEST_PREFIX: &str = "learning::end_to_end_tests::";
@@ -651,4 +654,232 @@ fn a_run_with_nothing_salient_is_skipped() {
     );
     assert!(fixture.cursor() > 0);
     assert_eq!(fixture.cursor(), run.through_ms);
+}
+
+const CAP_NOTE: &str = "release-cap.md";
+const CAP_TWIN: &str = "release-notes-cap.md";
+const CAP_BODY: &str = "# Release notes word cap\nThe release notes file stays under 3,000 words; trim older bullets first.";
+const CAP_TWIN_BODY: &str = "# Release notes word cap\nThe release notes file is capped at 3,000 words; trim an equal number elsewhere.";
+const CAP_MERGED: &str = "# Release notes word cap\nThe release notes file stays under 3,000 words: trim older bullets, an equal number of words, before adding one.";
+const WRITER_NOTE: &str = "storage-writer.md";
+const WRITER_BODY: &str = "# Storage writer\nSession rows are written by `src/storage_writer.rs`.";
+const WRITER_REVISED: &str = "# Storage writer\nSession rows are written by `src/writer.rs`.";
+const RENAMED_TO: &str = "src/writer.rs";
+const WIP_NOTE: &str = "proxy-wip.md";
+const PORT_NOTE: &str = "dev-port.md";
+const PORT_BODY: &str = "# Dev server\nThe dev server listens on port 4000.";
+const PORT_REVISED: &str = "# Dev server\nThe dev server listens on port 5000.";
+const PORT_MOVED: &str = "the dev server moved to port 5000";
+const LEARNED_NOTHING: &str = "nothing new to keep";
+const DREAMED: &str = "merged the word cap notes and fixed three stale notes";
+const DREAM_OPS: usize = 4;
+const RUNS_WITH_A_DREAM: usize = 2;
+
+/// The learner finds the port note contradicted; the dreamer then merges the twin notes, fixes
+/// the renamed path, retires the note whose unpushed commit is on main, and revises the port.
+fn dream_script(evidence: &[String]) -> Script {
+    let mut responses = Vec::from(reported(json!({
+        "contradicted": [{"name": PORT_NOTE, "evidence": &evidence[..1], "reason": PORT_MOVED}],
+        "summary": LEARNED_NOTHING,
+    })));
+    responses.extend(reported(json!({
+        "ops": [
+            {"op": "merge", "from": [CAP_NOTE, CAP_TWIN], "into": CAP_NOTE, "content": CAP_MERGED},
+            {"op": "revise", "name": WRITER_NOTE, "content": WRITER_REVISED},
+            {"op": "retire", "name": WIP_NOTE},
+            {"op": "revise", "name": PORT_NOTE, "content": PORT_REVISED, "evidence": &evidence[..1]},
+        ],
+        "summary": DREAMED,
+    })));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// A learner run that changes nothing.
+fn quiet_script(_: &[String]) -> Script {
+    Script {
+        responses: Vec::from(reported(json!({"summary": LEARNED_NOTHING}))),
+        ..Script::default()
+    }
+}
+
+impl Fixture {
+    /// Forces a run and waits until `count` runs finished, the learner's and any dream after it.
+    fn finish(&self, count: usize) -> Vec<LedgerPurpose> {
+        assert!(self.learner.handle().run_now());
+        let mut usage = Vec::new();
+        let mut finished = 0;
+        while finished < count {
+            match self.events.recv_timeout(RUN_WAIT).unwrap().event {
+                AgentEvent::ModelUsage { purpose, .. } => usage.push(purpose),
+                AgentEvent::LearnerActivity(activity)
+                    if matches!(activity.step, LearnerStep::Finished { .. }) =>
+                {
+                    finished += 1;
+                }
+                _ => {}
+            }
+        }
+        usage
+    }
+
+    fn body(&self, name: &str) -> Option<String> {
+        self.memory
+            .journal()
+            .live(self.memory.scope(), name)
+            .unwrap()
+            .map(|entry| entry.body)
+    }
+}
+
+/// A git repository in the project where `RENAMED_FROM` became `RENAMED_TO`, and a commit on
+/// main a note still calls unpushed.
+fn plant_repository(project: &Path) -> String {
+    let src = project.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(project.join(RENAMED_TO), "").unwrap();
+    for args in [
+        &["init", "--quiet", "--initial-branch=main"][..],
+        &["config", "user.email", "caudra@example.com"],
+        &["config", "user.name", "Caudra"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "--quiet", "--message", "rename the writer"],
+    ] {
+        git(project, args);
+    }
+    Git::new(project).head().unwrap()
+}
+
+/// A seeded store dreams end to end: the planted duplicates merge, the renamed path and the
+/// contradicted fact are revised, the note whose commit is on main is retired, all journaled as
+/// the dream's with its spend under `learning` and no instruction file touched. Reverting one
+/// operation and then the rest puts every note back.
+#[test]
+fn a_dream_repairs_a_seeded_store_and_reverts() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_dream_repairs_a_seeded_store_and_reverts",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(dream_script, None);
+    let commit = plant_repository(&fixture.project);
+    let wip_body = format!("# Proxy fix\nCommit {commit} is not pushed yet.");
+    for (name, body) in [
+        (CAP_NOTE, CAP_BODY),
+        (CAP_TWIN, CAP_TWIN_BODY),
+        (WRITER_NOTE, WRITER_BODY),
+        (WIP_NOTE, wip_body.as_str()),
+        (PORT_NOTE, PORT_BODY),
+    ] {
+        fixture
+            .memory
+            .write(name, body, &EntryOrigin::External)
+            .unwrap();
+    }
+    let before = |name: &str| fixture.body(name).unwrap();
+    let planted: Vec<(&str, String)> = [CAP_NOTE, CAP_TWIN, WRITER_NOTE, WIP_NOTE, PORT_NOTE]
+        .into_iter()
+        .map(|name| (name, before(name)))
+        .collect();
+
+    let usage = fixture.finish(RUNS_WITH_A_DREAM);
+
+    let store = LearningStore::open(&fixture.state).unwrap();
+    let project = fixture.learner.handle().project().to_owned();
+    let dream = store.last_run(&project, DREAM).unwrap().unwrap();
+    assert_eq!(
+        dream.outcome, LEARNED,
+        "{} {}",
+        dream.summary, dream.dropped
+    );
+    assert_eq!(dream.summary, DREAMED);
+    let counts: RunCounts = serde_json::from_str(&dream.counts).unwrap();
+    assert_eq!((counts.proposed, counts.applied), (DREAM_OPS, DREAM_OPS));
+    assert_eq!(
+        fixture.body(CAP_NOTE).as_deref(),
+        Some(format!("{CAP_MERGED}\n").as_str())
+    );
+    assert_eq!(fixture.body(CAP_TWIN), None);
+    assert_eq!(
+        fixture.body(WRITER_NOTE).as_deref(),
+        Some(format!("{WRITER_REVISED}\n").as_str())
+    );
+    assert_eq!(fixture.body(WIP_NOTE), None);
+    assert_eq!(
+        fixture.body(PORT_NOTE).as_deref(),
+        Some(format!("{PORT_REVISED}\n").as_str())
+    );
+    let port = fixture
+        .memory
+        .journal()
+        .live(fixture.memory.scope(), PORT_NOTE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(port.meta.origin, EntryOrigin::Dream(dream.id));
+    let instructions = fs::read_to_string(fixture.project.join(INSTRUCTION_FILE)).unwrap();
+    assert_eq!(instructions, HAND_WRITTEN);
+    assert!(!usage.is_empty());
+    assert!(
+        usage
+            .iter()
+            .all(|purpose| *purpose == LedgerPurpose::Learning)
+    );
+
+    let store_for = |_: &Place| Ok(Arc::clone(&fixture.memory));
+    let retire_op = 2;
+    let reverted = dream::revert_op(
+        &store,
+        dream.id,
+        retire_op,
+        &store_for,
+        &EntryOrigin::External,
+    )
+    .unwrap();
+    assert_eq!(reverted, Reverted::Reverted);
+    assert_eq!(fixture.body(WIP_NOTE), Some(before(WIP_NOTE)));
+    assert_eq!(fixture.body(CAP_TWIN), None);
+
+    let (reverted, changed) =
+        dream::revert_run(&store, dream.id, &store_for, &EntryOrigin::External).unwrap();
+    assert_eq!((reverted, changed), (DREAM_OPS - 1, 0));
+    for (name, body) in planted {
+        assert_eq!(fixture.body(name), Some(body), "{name}");
+    }
+}
+
+/// With nothing on the worklist, a learner run that changed no note is followed by no dream:
+/// no run row and no model call beyond the learner's own.
+#[test]
+fn an_empty_worklist_makes_no_dream() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "an_empty_worklist_makes_no_dream",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(quiet_script, None);
+    fixture
+        .memory
+        .write(NOTE, NOTE_BODY, &EntryOrigin::External)
+        .unwrap();
+
+    let (run, _) = fixture.run();
+    let learner_requests = fixture.requests.lock().unwrap().len();
+    let settled = fixture.events.recv_timeout(INDEX_BUDGET);
+
+    assert_eq!(run.outcome, LEARNED, "{}", run.summary);
+    assert!(
+        settled.is_err_and(|error| error == flume::RecvTimeoutError::Timeout),
+        "a dream ran"
+    );
+    assert_eq!(fixture.requests.lock().unwrap().len(), learner_requests);
+    let store = LearningStore::open(&fixture.state).unwrap();
+    let project = fixture.learner.handle().project().to_owned();
+    assert_eq!(store.last_run(&project, DREAM).unwrap(), None);
 }

@@ -1,0 +1,601 @@
+//! When a dream runs, and the run itself. A project dreams at most once a
+//! day, after a learner run that changed memory or once the worklist has
+//! notes on it, and only when it does: an empty worklist makes no run and no
+//! model call.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::iter;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use caudra_config::decisions::FeatureMode;
+use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistoryScope, HistorySort};
+use caudra_storage::learning::{DREAM, FinishedRun, LearningRun};
+use futures_lite::future;
+use serde_json::json;
+use smol::Timer;
+use tracing::{debug, info};
+
+use super::{
+    BOOTSTRAP_WINDOW, CONFLICT, DAILY_CAP, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
+    MAX_RUNS_PER_DAY, MIN_INTERVAL, PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, millis,
+};
+use crate::decisions::memory_dream::{Bearing, NoteText};
+use crate::decisions::{DecisionFeature, Decisions};
+use crate::history::HistoryStore;
+use crate::learning::apply::{Contradiction, Dropped, RunCounts};
+use crate::learning::dream::anchors::Anchors;
+use crate::learning::dream::report::{self, DreamReport};
+use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
+use crate::learning::dream::{self, Place, ShownNote};
+use crate::learning::runner::{self, RUN_TIMEOUT};
+use crate::learning::{LearnedNotice, LearnerStep};
+use crate::memory::search::{name_words, significant_words};
+use crate::memory::store::{MemoryError, MemoryStore, now_ms};
+use crate::types::AgentEvent;
+
+/// Dreams one project may run a day.
+pub const MAX_DREAMS_PER_DAY: usize = 1;
+/// How far back a project that never dreamed looks for contradicted notes.
+const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Notes read since the last dream that the still-true check asks about.
+const MAX_STILL_TRUE: usize = 6;
+/// Volatile candidates the volatility check asks about, oldest first.
+const MAX_VOLATILITY: usize = 12;
+/// What a dream files a question it could not settle under.
+const UNRESOLVED: &str = "unresolved";
+const ALREADY_DREAMED: &str = "dreamed today already";
+const HISTORY_KINDS: [HistoryKind; 2] = [HistoryKind::User, HistoryKind::ToolResult];
+
+/// What a dream reads before it decides to run.
+struct Ground {
+    places: Vec<(Place, Arc<MemoryStore>)>,
+    notes: Vec<Note>,
+    contradicted: HashMap<String, String>,
+    held: HashSet<String>,
+    last_dream: Option<LearningRun>,
+}
+
+impl Shared {
+    /// Dreams when one is due and the worklist has notes on it. `learned`
+    /// says the learner run before it changed memory, which makes a dream
+    /// worth checking for at once.
+    pub(super) async fn dream(&self, learned: bool) -> Result<(), LearnError> {
+        let Some(memory) = self.memory() else {
+            return Ok(());
+        };
+        if !learned && !self.dream_check_due() {
+            return Ok(());
+        }
+        let project = self.project.label.clone();
+        let now = now_ms();
+        let store = self.store().await?;
+        let (state, runs_today, dreams_today, last_dream, contradicted) = {
+            let project = project.clone();
+            smol::unblock(move || {
+                let last = store.last_run(&project, DREAM)?;
+                let since = last
+                    .as_ref()
+                    .map_or(now - millis(FIRST_LOOKBACK), |run| run.started_ms);
+                Ok::<_, LearnError>((
+                    store.project(&project)?,
+                    store.runs_since(&project, now - millis(DAY))?,
+                    store.kind_since(&project, DREAM, now - millis(DAY))?,
+                    last,
+                    store.contradicted_since(&project, since)?,
+                ))
+            })
+            .await?
+        };
+        let waiting = match () {
+            _ if state.is_some_and(|state| state.paused) => Some(PAUSED),
+            _ if runs_today >= MAX_RUNS_PER_DAY => Some(DAILY_CAP),
+            _ if dreams_today >= MAX_DREAMS_PER_DAY => Some(ALREADY_DREAMED),
+            _ => None,
+        };
+        if let Some(reason) = waiting {
+            debug!(%project, reason, "dream waits");
+            return Ok(());
+        }
+        let ground = {
+            let (state, config, cwd) = (
+                self.deps.state.clone(),
+                self.host.config.memory.clone(),
+                self.deps.cwd.clone(),
+            );
+            smol::unblock(move || {
+                let places = dream::places(memory, &state, &config, &cwd);
+                let notes = worklist::notes(&places)?;
+                let mut held = HashSet::new();
+                for (place, store) in &places {
+                    let claimed = store
+                        .journal()
+                        .claimed(store.scope(), 0, now)
+                        .map_err(MemoryError::from)?;
+                    held.extend(claimed.iter().map(|name| place.address(name)));
+                }
+                Ok::<_, LearnError>(Ground {
+                    places,
+                    notes,
+                    contradicted: contradicted_notes(&contradicted),
+                    held,
+                    last_dream,
+                })
+            })
+            .await?
+        };
+        self.pick_and_dream(ground).await
+    }
+
+    /// Whether enough time passed since the worklist was last looked at
+    /// without a learner run to prompt it, and marks it looked at.
+    fn dream_check_due(&self) -> bool {
+        let mut checked = self
+            .dream_checked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let due = checked.is_none_or(|at| at.elapsed() >= MIN_INTERVAL);
+        if due {
+            *checked = Some(Instant::now());
+        }
+        due
+    }
+
+    async fn pick_and_dream(&self, mut ground: Ground) -> Result<(), LearnError> {
+        let project = self.project.label.clone();
+        let decisions = self.dream_decisions();
+        let since = ground.last_dream.as_ref().map(|run| run.started_ms);
+        if let Some(decisions) = &decisions {
+            self.still_true(decisions, &mut ground, since).await;
+        }
+        let root = self.root.clone();
+        let (candidates, ground) = smol::unblock(move || {
+            let anchors = Anchors::new(&root);
+            let candidates = worklist::candidates(&Inputs {
+                notes: &ground.notes,
+                contradicted: &ground.contradicted,
+                held: &ground.held,
+                last_dream_ms: since,
+                now_ms: now_ms(),
+                anchors: Some(&anchors),
+            });
+            (candidates, ground)
+        })
+        .await;
+        let candidates = match &decisions {
+            Some(decisions) => self.judge_volatile(decisions, candidates, &ground).await,
+            None => candidates,
+        };
+        let mut picked = worklist::pick(&candidates, &ground.held);
+        if let Some(decisions) = &decisions {
+            self.relate(decisions, &mut picked, &ground).await;
+            self.file_decision_spend(decisions).await;
+        }
+        if picked.is_empty() {
+            debug!(%project, notes = ground.notes.len(), "dream worklist empty");
+            return Ok(());
+        }
+        let store = self.store().await?;
+        let now = now_ms();
+        let begun = {
+            let (project, owner) = (project.clone(), self.owner.clone());
+            let first_from = now - millis(BOOTSTRAP_WINDOW);
+            smol::unblock(move || {
+                store.begin(&project, &owner, now, millis(LEASE), first_from, DREAM)
+            })
+            .await?
+        };
+        let Some(begun) = begun else {
+            debug!(%project, "another process is learning this project");
+            return Ok(());
+        };
+        let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
+        info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
+        let claimed = claim(&ground.places, &picked, begun.id, now).await;
+        let finished = match claimed {
+            Ok(shown) if !shown.is_empty() => {
+                self.dream_run(begun.id, &picked, shown, &ground).await
+            }
+            Ok(_) => idle_dream(),
+            Err(error) => failed_dream(error.to_string(), String::new(), 0, None),
+        };
+        let places = ground.places.clone();
+        let released = smol::unblock(move || {
+            places
+                .iter()
+                .try_for_each(|(_, store)| store.journal().release_claims(begun.id))
+        })
+        .await;
+        if let Err(error) = released {
+            debug!(%project, %error, "dream claims not released; they lapse with the lease");
+        }
+        let applied: usize = serde_json::from_str::<serde_json::Value>(&finished.counts)
+            .ok()
+            .and_then(|counts| counts.get("applied")?.as_u64())
+            .and_then(|applied| usize::try_from(applied).ok())
+            .unwrap_or_default();
+        let summary = finished.summary.clone();
+        let outcome = finished.outcome.clone();
+        let store = self.store().await?;
+        let (project_key, owner) = (project.clone(), self.owner.clone());
+        smol::unblock(move || store.finish(&project_key, &owner, begun.id, now_ms(), &finished))
+            .await?;
+        info!(%project, run = begun.id, outcome, applied, "dream finished");
+        self.announce(begun.id, LearnerStep::Finished { outcome });
+        if applied > 0 {
+            self.deps
+                .spend
+                .events
+                .try_send(AgentEvent::Learned(Box::new(LearnedNotice {
+                    run_id: begun.id,
+                    summary,
+                    notes: applied,
+                    project: 0,
+                    local: 0,
+                    global: 0,
+                })));
+        }
+        Ok(())
+    }
+
+    async fn dream_run(
+        &self,
+        run_id: i64,
+        picked: &[Candidate],
+        shown: HashMap<String, ShownNote>,
+        ground: &Ground,
+    ) -> FinishedRun {
+        let prompt = dream::prompt::prompt(picked, &shown);
+        self.announce(
+            run_id,
+            LearnerStep::Started {
+                prompt: prompt.clone(),
+            },
+        );
+        let ran = future::or(
+            async {
+                Some(
+                    runner::run::<DreamReport>(
+                        Arc::clone(&self.host),
+                        &runner::DREAM,
+                        run_id,
+                        prompt,
+                        &self.deps.spend,
+                    )
+                    .await,
+                )
+            },
+            async {
+                Timer::after(RUN_TIMEOUT + STOP_GRACE).await;
+                None
+            },
+        )
+        .await;
+        let Some(runner::Ran {
+            report,
+            model,
+            tokens,
+            transcript,
+            ..
+        }) = ran
+        else {
+            return failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None);
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => return failed_dream(error, model, tokens, transcript),
+        };
+        if !self.holds_lease().await {
+            return failed_dream(LEASE_LOST.to_owned(), model, tokens, transcript);
+        }
+        let scope = HistoryScope::Project(self.project.scope.clone());
+        let evidence = match self.evidence(report.cited(), &scope).await {
+            Ok(evidence) => evidence,
+            Err(error) => return failed_dream(error.to_string(), model, tokens, transcript),
+        };
+        let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
+        let plan = report::validate(&report, &shown, &exists, &evidence);
+        let stores: HashMap<Place, Arc<MemoryStore>> = ground.places.iter().cloned().collect();
+        let mut dropped = plan.dropped.clone();
+        dropped.extend(report.unresolved.iter().map(|unresolved| Dropped {
+            target: UNRESOLVED.to_owned(),
+            item: unresolved.name.clone(),
+            reason: unresolved.reason.clone(),
+        }));
+        let applied = {
+            let model = model.clone();
+            smol::unblock(move || dream::apply(&plan, &stores, run_id, &model)).await
+        };
+        match applied {
+            Ok(counts) => FinishedRun {
+                outcome: match counts.conflicted {
+                    0 => LEARNED,
+                    _ => CONFLICT,
+                }
+                .to_owned(),
+                model,
+                tokens,
+                summary: report.summary.trim().to_owned(),
+                dropped: serde_json::to_string(&dropped).unwrap_or_default(),
+                counts: counts.json(),
+                contradicted: "[]".to_owned(),
+                through_ms: None,
+                edits: Vec::new(),
+                transcript,
+            },
+            Err(error) => failed_dream(error.to_string(), model, tokens, transcript),
+        }
+    }
+
+    /// The decision service apart from the session's, when any dream
+    /// feature is on.
+    fn dream_decisions(&self) -> Option<Decisions> {
+        let decisions = self.host.permissions.decisions()?;
+        [
+            DecisionFeature::MemoryVolatility,
+            DecisionFeature::MemoryStillTrue,
+            DecisionFeature::MemoryDuplicates,
+        ]
+        .iter()
+        .any(|feature| decisions.enabled(feature))
+        .then(|| decisions.apart())
+    }
+
+    /// Asks whether the newest history about each note read since the last
+    /// dream contradicts it, and files the contradicted ones when enforced.
+    async fn still_true(&self, decisions: &Decisions, ground: &mut Ground, since: Option<i64>) {
+        let feature = DecisionFeature::MemoryStillTrue;
+        if !decisions.enabled(&feature) {
+            return;
+        }
+        let since = since.unwrap_or(now_ms() - millis(FIRST_LOOKBACK));
+        let mut read: Vec<&Note> = ground
+            .notes
+            .iter()
+            .filter(|note| note.access.last_read_ms.is_some_and(|read| read > since))
+            .filter(|note| !ground.contradicted.contains_key(&note.address()))
+            .collect();
+        read.sort_by_key(|note| Reverse(note.access.last_read_ms));
+        read.truncate(MAX_STILL_TRUE);
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"dream": self.project.label}));
+        let scope = HistoryScope::Project(self.project.scope.clone());
+        let history = HistoryStore::new(self.deps.state.clone());
+        let mut found = Vec::new();
+        for note in read {
+            let mut query = HistoryQuery::new(query_text(note), scope.clone());
+            query.kinds = Some(HISTORY_KINDS.to_vec());
+            query.since_ms = u64::try_from(note.entry.meta.created_ms).ok();
+            query.sort = HistorySort::Newest;
+            query.limit = 1;
+            let Ok(page) = history
+                .read(move |database| database.search_history(&query))
+                .await
+            else {
+                continue;
+            };
+            let Some(hit) = page.hits.into_iter().next() else {
+                continue;
+            };
+            let bearing = decisions
+                .memory_still_true(note_text(note), &hit.snippet.text, &context)
+                .await;
+            debug!(project = %self.project.label, note = %note.address(), reference = %hit.reference, ?bearing, "dream still-true check");
+            if bearing == Some(Bearing::Contradicts) {
+                found.push((note.address(), hit.reference.to_string()));
+            }
+        }
+        if *decisions.mode(&feature) == FeatureMode::Enforce {
+            ground
+                .contradicted
+                .extend(found.into_iter().map(|(address, reference)| {
+                    (address, format!("history item {reference} contradicts it"))
+                }));
+        }
+    }
+
+    /// Asks whether each of the oldest volatile candidates really goes stale
+    /// on its own, and drops those judged stable when enforced.
+    async fn judge_volatile(
+        &self,
+        decisions: &Decisions,
+        candidates: Vec<Candidate>,
+        ground: &Ground,
+    ) -> Vec<Candidate> {
+        let feature = DecisionFeature::MemoryVolatility;
+        if !decisions.enabled(&feature) {
+            return candidates;
+        }
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"dream": self.project.label}));
+        let stable_below = 1.0 - decisions.config().thresholds.routing_confidence;
+        let notes: HashMap<String, &Note> = ground
+            .notes
+            .iter()
+            .map(|note| (note.address(), note))
+            .collect();
+        let mut stable = HashSet::new();
+        let volatile = candidates
+            .iter()
+            .filter(|candidate| candidate.source == Source::Volatile)
+            .take(MAX_VOLATILITY);
+        for candidate in volatile {
+            let Some(note) = notes.get(&candidate.address) else {
+                continue;
+            };
+            let judged = decisions.memory_volatility(note_text(note), &context).await;
+            if judged.is_some_and(|volatility| volatility <= stable_below) {
+                stable.insert(candidate.address.clone());
+            }
+        }
+        info!(project = %self.project.label, judged_stable = stable.len(), "dream volatility check");
+        match *decisions.mode(&feature) {
+            FeatureMode::Enforce => candidates
+                .into_iter()
+                .filter(|candidate| !stable.contains(&candidate.address))
+                .collect(),
+            _ => candidates,
+        }
+    }
+
+    /// Notes for the dreamer how the engine relates each duplicate to the
+    /// notes beside it.
+    async fn relate(&self, decisions: &Decisions, picked: &mut [Candidate], ground: &Ground) {
+        if !decisions.enabled(&DecisionFeature::MemoryDuplicates) {
+            return;
+        }
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"dream": self.project.label}));
+        let notes: HashMap<String, &Note> = ground
+            .notes
+            .iter()
+            .map(|note| (note.address(), note))
+            .collect();
+        for candidate in picked
+            .iter_mut()
+            .filter(|candidate| candidate.source == Source::Duplicate)
+        {
+            let Some(older) = notes.get(&candidate.address) else {
+                continue;
+            };
+            let mut judged = Vec::new();
+            for address in &candidate.beside {
+                let Some(newer) = notes.get(address) else {
+                    continue;
+                };
+                if let Some(relation) = decisions
+                    .memory_relation(note_text(older), note_text(newer), &context)
+                    .await
+                {
+                    judged.push(format!("`{address}` {}", relation.as_str()));
+                }
+            }
+            if !judged.is_empty() {
+                candidate.detail = format!("a quick judgement found {}", judged.join(", "));
+            }
+        }
+    }
+}
+
+/// The notes learner runs found contradicted, by address, with why.
+fn contradicted_notes(runs: &[String]) -> HashMap<String, String> {
+    runs.iter()
+        .filter_map(|run| serde_json::from_str::<Vec<Contradiction>>(run).ok())
+        .flatten()
+        .map(|contradiction| (contradiction.name, contradiction.reason))
+        .collect()
+}
+
+fn note_text(note: &Note) -> NoteText<'_> {
+    NoteText {
+        name: &note.entry.meta.name,
+        text: &note.entry.body,
+    }
+}
+
+/// The words a history search for what bears on `note` looks for.
+fn query_text(note: &Note) -> String {
+    let mut words = name_words(&note.entry.meta.name);
+    words.extend(significant_words(&note.entry.meta.heading));
+    words.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// Claims every note `picked` names for run `run_id`, and returns the ones
+/// it got as the dream is shown them.
+async fn claim(
+    places: &[(Place, Arc<MemoryStore>)],
+    picked: &[Candidate],
+    run_id: i64,
+    now: i64,
+) -> Result<HashMap<String, ShownNote>, LearnError> {
+    let wanted: Vec<(String, bool)> = picked
+        .iter()
+        .flat_map(|candidate| {
+            let failed = candidate.source == Source::FailedCheck;
+            iter::once((candidate.address.clone(), failed)).chain(
+                candidate
+                    .beside
+                    .iter()
+                    .map(|address| (address.clone(), false)),
+            )
+        })
+        .collect();
+    let places = places.to_vec();
+    let until = now + millis(LEASE);
+    smol::unblock(move || {
+        let mut shown = HashMap::new();
+        for (place, store) in &places {
+            let names: Vec<String> = wanted
+                .iter()
+                .filter_map(|(address, _)| place.name_in(address).map(str::to_owned))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let claimed: HashSet<String> = store
+                .journal()
+                .claim_notes(store.scope(), &names, run_id, now, until)
+                .map_err(MemoryError::from)?
+                .into_iter()
+                .collect();
+            let cues = store.cues()?;
+            for entry in store.current()? {
+                if !claimed.contains(&entry.meta.name) {
+                    continue;
+                }
+                let address = place.address(&entry.meta.name);
+                let failed = wanted
+                    .iter()
+                    .any(|(wanted, failed)| *wanted == address && *failed);
+                let note_cues = cues.get(&entry.meta.name).cloned().unwrap_or_default();
+                let mut note =
+                    ShownNote::new(place.clone(), entry.meta.name, entry.body, note_cues);
+                note.failed_check = failed;
+                shown.insert(address, note);
+            }
+        }
+        Ok(shown)
+    })
+    .await
+}
+
+fn idle_dream() -> FinishedRun {
+    finished(SKIPPED, String::new(), String::new(), 0, None)
+}
+
+fn failed_dream(
+    summary: String,
+    model: String,
+    tokens: u64,
+    transcript: Option<String>,
+) -> FinishedRun {
+    finished(FAILED, summary, model, tokens, transcript)
+}
+
+fn finished(
+    outcome: &str,
+    summary: String,
+    model: String,
+    tokens: u64,
+    transcript: Option<String>,
+) -> FinishedRun {
+    FinishedRun {
+        outcome: outcome.to_owned(),
+        model,
+        tokens,
+        summary,
+        dropped: "[]".to_owned(),
+        counts: RunCounts::default().json(),
+        contradicted: "[]".to_owned(),
+        through_ms: None,
+        edits: Vec::new(),
+        transcript,
+    }
+}

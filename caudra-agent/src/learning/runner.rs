@@ -1,25 +1,27 @@
-//! One learner run: a headless, read-only child agent on the Learn job that
-//! reads the digest, corroborates it through `history` in `code`, and reports
-//! through `structured_output`. A run that reaches its budget is stopped and
+//! One learner or dreamer run: a headless, read-only child agent on its
+//! model job that reads what it is shown, corroborates it through `history`
+//! in `code`, and reports through `structured_output`. A run that reaches its budget is stopped and
 //! asked once more, with no tools left, for the report it can support so far.
 //! Its conversation never reaches the session:
 //! its history lives in memory only, its events reach the frontends only as
 //! [`LearnerActivity`] to watch live, and its transcript is kept with the run.
 
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use caudra_config::{CODE_TOOL_NAME, LearningTarget};
 use caudra_providers::ModelPurpose;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
 use tracing::warn;
 
 use super::apply::{OUTPUT_SCHEMA, Report};
 use super::digest::Digest;
+use super::dream::report::OUTPUT_SCHEMA as DREAM_SCHEMA;
 use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
 use crate::AgentMode;
@@ -39,7 +41,10 @@ pub const MAX_TOOL_CALLS: usize = 40;
 /// Tokens one run may spend, as [`RunBudget`] counts them, before it is
 /// stopped.
 pub const MAX_TOKENS: u64 = 300_000;
-const BUDGET: RunBudget = RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS);
+/// History reads one dream may make.
+pub const MAX_HISTORY_READS: usize = 12;
+/// `code` snippets one dream may run its reads in.
+const MAX_SNIPPETS: usize = 6;
 /// The final turn may call `structured_output` and retry it once.
 const REPORT_BUDGET: RunBudget = RunBudget::new(2, MAX_TOKENS / 4);
 /// How long a run may take, its final report turn included.
@@ -50,16 +55,45 @@ pub const TOO_MANY_CALLS: &str = "the learner made too many tool calls";
 pub const TOO_MANY_TOKENS: &str = "the learner spent too many tokens";
 pub const TOO_LONG: &str = "the learner ran out of time to read history";
 pub const NO_REPORT: &str = "the learner sent no report";
-const LABEL: &str = "learner";
-const CALL_PREFIX: &str = "learn:";
 const REPORT_CALL_SUFFIX: &str = ":report";
 pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
 Report now through `structured_output` only what the references you already read support, and \
 leave out anything you did not check. Set `reviewed_through` to the reference of the last digest \
 item you finished reviewing, in the digest's order. The next run starts after that item.";
+pub const DREAM_REPORT_NOW: &str = "Your budget for reading history is spent and your tools are \
+gone. Report now through `structured_output` only the operations the references you already read \
+support, and list the notes you could not settle under `unresolved`.";
 const PROMPT: &str = include_str!("../prompts/learner.md");
 const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";
+
+/// What kind of run a child agent makes, and what it may spend.
+pub struct Job {
+    label: &'static str,
+    call_prefix: &'static str,
+    purpose: ModelPurpose,
+    schema: &'static LazyLock<Value>,
+    budget: RunBudget,
+    report_now: &'static str,
+}
+
+pub const LEARN: Job = Job {
+    label: "learner",
+    call_prefix: "learn:",
+    purpose: ModelPurpose::Learn,
+    schema: &OUTPUT_SCHEMA,
+    budget: RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS),
+    report_now: REPORT_NOW,
+};
+
+pub const DREAM: Job = Job {
+    label: "dreamer",
+    call_prefix: "dream:",
+    purpose: ModelPurpose::Dream,
+    schema: &DREAM_SCHEMA,
+    budget: RunBudget::counting_host_calls(MAX_HISTORY_READS + MAX_SNIPPETS, MAX_TOKENS / 2),
+    report_now: DREAM_REPORT_NOW,
+};
 
 /// A session's task host narrowed to what a learner may do: `code` and
 /// `memory` only, no recall or memory nudges, no global notes it could copy
@@ -128,8 +162,8 @@ pub fn prompt(shown: &Shown<'_>) -> String {
 
 /// How a run went.
 #[derive(Debug)]
-pub struct Ran {
-    pub report: Result<Report, String>,
+pub struct Ran<R = Report> {
+    pub report: Result<R, String>,
     pub model: String,
     pub tokens: u64,
     /// The learner's conversation as JSON messages, when the child closed.
@@ -146,13 +180,19 @@ fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
     host
 }
 
-/// Runs the learner on `host` with `prompt`, stopping it at the first cap it
+/// Runs `job` on `host` with `prompt`, stopping it at the first cap it
 /// reaches and then asking it once, with no tools and [`REPORT_TIME`] left,
 /// for its report.
-pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend: &Spend) -> Ran {
-    let call_id = format!("{CALL_PREFIX}{run_id}");
-    let first = request(Some(prompt), TaskIdentity::Derive, call_id.clone());
-    let mut watched = Watched::new(spend, run_id, BUDGET);
+pub async fn run<R: DeserializeOwned>(
+    host: Arc<TaskHostContext>,
+    job: &Job,
+    run_id: i64,
+    prompt: String,
+    spend: &Spend,
+) -> Ran<R> {
+    let call_id = format!("{}{run_id}", job.call_prefix);
+    let first = request(job, Some(prompt), TaskIdentity::Derive, call_id.clone());
+    let mut watched = Watched::new(spend, run_id, job.budget.clone());
     let (outcome, stopped) = watched
         .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
         .await;
@@ -160,7 +200,8 @@ pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend:
     let (outcome, transcript) = match (stopped, outcome.success, &outcome.task_id) {
         (Some(_), false, Some(task_id)) => {
             let last_turn = request(
-                Some(REPORT_NOW.to_owned()),
+                job,
+                Some(job.report_now.to_owned()),
                 TaskIdentity::Continue(task_id.clone()),
                 format!("{call_id}{REPORT_CALL_SUFFIX}"),
             );
@@ -191,18 +232,18 @@ pub async fn run(host: Arc<TaskHostContext>, run_id: i64, prompt: String, spend:
     }
 }
 
-fn request(prompt: Option<String>, task: TaskIdentity, call_id: String) -> TaskRequest {
+fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: String) -> TaskRequest {
     TaskRequest {
         prompt,
-        label: LABEL.to_owned(),
+        label: job.label.to_owned(),
         task,
         mode: Some(SubagentTaskMode::Plan),
         profile: None,
         model: TaskModel {
-            job: Some(ModelPurpose::Learn),
+            job: Some(job.purpose),
             ..TaskModel::default()
         },
-        output_schema: Some(Value::clone(&OUTPUT_SCHEMA)),
+        output_schema: Some(Value::clone(job.schema)),
         call_id,
     }
 }

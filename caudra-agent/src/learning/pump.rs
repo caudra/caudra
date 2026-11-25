@@ -6,8 +6,9 @@
 //! The cursor moves only for a run that finished and applied all it could,
 //! so a failed or conflicting run leaves its history for the next one.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
@@ -39,6 +40,10 @@ use crate::memory::store::{MemoryStore, Source, now_ms};
 use crate::session::control::LearnerControl;
 use crate::tools::LockKey;
 use crate::types::AgentEvent;
+
+mod dreaming;
+
+pub use dreaming::MAX_DREAMS_PER_DAY;
 
 pub const MIN_USER_MESSAGES: usize = 10;
 pub const MIN_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -241,6 +246,9 @@ struct Shared {
     project: HistoryProject,
     root: PathBuf,
     owner: String,
+    /// When the dream worklist was last looked at without a learner run
+    /// prompting it.
+    dream_checked: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -250,6 +258,7 @@ impl Shared {
             project: HistoryProject::local(&deps.cwd),
             root: targets::project_root(&deps.cwd),
             owner: OwnerId::generate().to_string(),
+            dream_checked: Mutex::new(None),
             host,
             deps,
         }
@@ -282,13 +291,20 @@ impl Shared {
                 None => false,
             };
             armed = false;
-            if let Err(error) = self.attempt(forced).await {
-                warn!(project = %self.project.label, %error, "continual learning run failed");
+            let learned = self
+                .attempt(forced)
+                .await
+                .inspect_err(|error| warn!(project = %self.project.label, %error, "continual learning run failed"))
+                .unwrap_or(false);
+            if let Err(error) = self.dream(learned).await {
+                warn!(project = %self.project.label, %error, "dream failed");
             }
         }
     }
 
-    async fn attempt(&self, forced: bool) -> Result<(), LearnError> {
+    /// Runs the learner when it is due. True when the run changed a memory
+    /// note.
+    async fn attempt(&self, forced: bool) -> Result<bool, LearnError> {
         let project = self.project.label.clone();
         let now = now_ms();
         let store = self.store().await?;
@@ -297,7 +313,7 @@ impl Shared {
             let project = project.clone();
             smol::unblock(move || {
                 let state = store.project(&project)?;
-                let last = store.runs(&project, 1)?.into_iter().next();
+                let last = store.last_run(&project, LEARN)?;
                 let today = store.runs_since(&project, now - millis(DAY))?;
                 let empty = match memory {
                     Some(memory) => memory.live_count()? == 0,
@@ -316,7 +332,7 @@ impl Shared {
             empty_memory,
         ) {
             debug!(%project, reason, "continual learning waits");
-            return Ok(());
+            return Ok(false);
         }
         let scope = HistoryScope::Project(self.project.scope.clone());
         let history = HistoryStore::new(self.deps.state.clone());
@@ -347,7 +363,7 @@ impl Shared {
         let typed = digest::authored_messages(&items);
         if typed < min_user_messages(empty_memory, runs_today) && !forced {
             debug!(%project, typed, "continual learning waits for more messages");
-            return Ok(());
+            return Ok(false);
         }
         let store = self.store().await?;
         let begun = {
@@ -359,7 +375,7 @@ impl Shared {
         };
         let Some(begun) = begun else {
             debug!(%project, "another process is learning this project");
-            return Ok(());
+            return Ok(false);
         };
         let window_end = match items.len() >= TIMELINE_LIMIT {
             true => items.last().map_or(unsigned(until), |item| item.at_ms),
@@ -391,13 +407,14 @@ impl Shared {
             .await?;
         info!(project = %self.project.label, run = begun.id, outcome, "continual learning run finished");
         self.announce(begun.id, LearnerStep::Finished { outcome });
+        let learned = notice.notes > 0;
         if notice.changed() {
             self.deps
                 .spend
                 .events
                 .try_send(AgentEvent::Learned(Box::new(notice)));
         }
-        Ok(())
+        Ok(learned)
     }
 
     /// The project's memory, when the learner may write to it.
@@ -429,6 +446,14 @@ impl Shared {
             .permissions
             .decision_context(json!({"learning_run": run_id}));
         let screened = screen(&decisions, &context, entries, SCREEN_TIME).await;
+        self.file_decision_spend(&decisions).await;
+        if *decisions.mode(&feature) == FeatureMode::Advise {
+            info!(project = %self.project.label, run = run_id, would_skip = screened.routine, of = screened.entries.len(), would_skip_run = screened.routine == screened.entries.len(), "learning salience advice");
+        }
+        screened
+    }
+
+    async fn file_decision_spend(&self, decisions: &Decisions) {
         for ((provider, model), spent) in decisions.take_spend() {
             self.deps
                 .spend
@@ -443,10 +468,6 @@ impl Shared {
                 })
                 .await;
         }
-        if *decisions.mode(&feature) == FeatureMode::Advise {
-            info!(project = %self.project.label, run = run_id, would_skip = screened.routine, of = screened.entries.len(), would_skip_run = screened.routine == screened.entries.len(), "learning salience advice");
-        }
-        screened
     }
 
     /// Runs the learner on `digest` and applies what passes. `skipped` items
@@ -483,7 +504,16 @@ impl Shared {
         );
         let ran = future::or(
             async {
-                Some(runner::run(Arc::clone(&self.host), run_id, prompt, &self.deps.spend).await)
+                Some(
+                    runner::run::<Report>(
+                        Arc::clone(&self.host),
+                        &runner::LEARN,
+                        run_id,
+                        prompt,
+                        &self.deps.spend,
+                    )
+                    .await,
+                )
             },
             async {
                 Timer::after(RUN_TIMEOUT + STOP_GRACE).await;
@@ -575,7 +605,7 @@ impl Shared {
         memory: Option<Arc<MemoryStore>>,
         scope: &HistoryScope,
     ) -> Result<Recorded, LearnError> {
-        let evidence = self.evidence(report, scope).await?;
+        let evidence = self.evidence(report.cited(), scope).await?;
         let (notes, global_notes, global) = {
             let memory = memory.clone();
             let (targets, state) = (self.deps.targets.clone(), self.deps.state.clone());
@@ -645,11 +675,10 @@ impl Shared {
     /// The cited references that name a stored item of this project.
     async fn evidence(
         &self,
-        report: &Report,
+        cited: HashSet<String>,
         scope: &HistoryScope,
     ) -> Result<Evidence, LearnError> {
-        let cited: Vec<HistoryRef> = report
-            .cited()
+        let cited: Vec<HistoryRef> = cited
             .iter()
             .filter_map(|cited| cited.parse().ok())
             .collect();
