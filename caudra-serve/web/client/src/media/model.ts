@@ -84,6 +84,35 @@ const CONTENT_TYPES: Record<string, PreviewKind> = {
   "application/pdf": "pdf",
   "text/html": "html"
 }
+/** Where a note on a file points, as the notes file records it. */
+export type AnchorType = "image" | "pdf" | "audio" | "video" | "sheet"
+/** What the viewers and actions do with one kind of media. */
+export interface MediaCapabilities {
+  /** What a list names the kind. */
+  label: string
+  /** The anchor notes on it use, or null while it takes no notes. */
+  annotate: AnchorType | null
+  /** Whether a viewer edits it in place. */
+  edit: boolean
+  /** How Attach to chat sends it: as an image, as its text, or not at all. */
+  attach: "image" | "text" | null
+  /** Whether Save to project writes a stored copy into a worktree. */
+  save: boolean
+}
+export const MEDIA_CAPABILITIES: Readonly<Record<PreviewKind, MediaCapabilities>> = {
+  image: { label: "Image", annotate: "image", edit: false, attach: "image", save: true },
+  svg: { label: "SVG", annotate: null, edit: false, attach: "text", save: true },
+  html: { label: "Page", annotate: null, edit: false, attach: "text", save: true },
+  pdf: { label: "PDF", annotate: null, edit: false, attach: null, save: false },
+  csv: { label: "CSV", annotate: null, edit: false, attach: "text", save: false },
+  tsv: { label: "TSV", annotate: null, edit: false, attach: "text", save: false },
+  markdown: { label: "Markdown", annotate: null, edit: false, attach: "text", save: false },
+  audio: { label: "Audio", annotate: null, edit: false, attach: null, save: false },
+  video: { label: "Video", annotate: null, edit: false, attach: null, save: false }
+}
+export const HTML_TITLE = "HTML preview"
+const NO_MEDIA: readonly MediaItem[] = []
+const TOOL_MEDIA = new WeakMap<ChatItem, readonly MediaItem[]>()
 const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
 const mediaMetaSchema = z.object({
   caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
@@ -167,7 +196,7 @@ export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
     return [
       {
         kind: "html",
-        title: output.HtmlRender.title || "HTML preview",
+        title: output.HtmlRender.title || HTML_TITLE,
         source: { type: "media", ...output.HtmlRender.media }
       }
     ]
@@ -222,22 +251,24 @@ export function promptMedia(block: ContentBlock, meta?: unknown): MediaItem[] {
     : documents
 }
 
+/** The media one transcript item shows. Items never change in place, so each is read once. */
+export function itemMedia(item: ChatItem): readonly MediaItem[] {
+  if (item.type === "message") return item.media ?? NO_MEDIA
+  if (item.type !== "tool") return NO_MEDIA
+  const known = TOOL_MEDIA.get(item)
+  if (known) return known
+  const structured = item.call.structured
+  const media = [
+    ...(structured?.output && !("deferred" in structured.output) ? outputMedia(structured.output) : []),
+    ...documentMedia(structured?.documents)
+  ]
+  TOOL_MEDIA.set(item, media)
+  return media
+}
+
 export function sessionMedia(items: ChatItem[]): MediaItem[] {
   const unique = new Map<string, MediaItem>()
-  for (const item of items) {
-    const media =
-      item.type === "message"
-        ? (item.media ?? [])
-        : item.type === "tool"
-          ? [
-              ...(item.call.structured?.output && !("deferred" in item.call.structured.output)
-                ? outputMedia(item.call.structured.output)
-                : []),
-              ...documentMedia(item.call.structured?.documents)
-            ]
-          : []
-    for (const entry of media) unique.set(mediaKey(entry), entry)
-  }
+  for (const item of items) for (const entry of itemMedia(item)) unique.set(mediaKey(entry), entry)
   return [...unique.values()]
 }
 
