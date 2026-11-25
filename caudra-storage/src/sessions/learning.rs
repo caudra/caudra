@@ -404,7 +404,7 @@ impl LearningStore {
     /// Runs of the project that started at or after `since_ms`, leaving out
     /// skipped ones.
     pub fn runs_since(&self, project: &str, since_ms: i64) -> Result<usize, SessionError> {
-        count_runs(&self.connection(), project, None, since_ms)
+        count_runs(self.connection(), project, None, since_ms)
     }
 
     /// The project's newest run of `kind`.
@@ -430,7 +430,7 @@ impl LearningStore {
         kind: &str,
         since_ms: i64,
     ) -> Result<usize, SessionError> {
-        count_runs(&self.connection(), project, Some(kind), since_ms)
+        count_runs(self.connection(), project, Some(kind), since_ms)
     }
 
     /// The `contradicted` JSON of every learning run that started at or

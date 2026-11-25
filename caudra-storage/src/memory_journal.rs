@@ -893,13 +893,18 @@ fn holds_live(
         .is_some())
 }
 
-/// Appends `change` unless it changes nothing, and returns its number.
+/// Appends `change` unless it changes nothing, and returns its number. Drops
+/// the note's pending row, so recovery never undoes what this records.
 pub(crate) fn record(
     transaction: &Transaction<'_>,
     scope: &str,
     change: &JournalChange,
     origin: &str,
 ) -> Result<Option<u64>, MemoryJournalError> {
+    transaction.execute(
+        "DELETE FROM memory_pending WHERE scope = ?1 AND name = ?2",
+        params![scope, change.name()],
+    )?;
     let live: Option<[u8; 32]> = transaction
         .query_row(
             &format!("SELECT hash FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}"),

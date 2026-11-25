@@ -271,16 +271,19 @@ impl MemoryStore {
     /// collection's stays. Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
         let mut seen = lock(&self.seen);
-        if seen.is_empty() && self.journal().has_pending(&self.scope)? {
+        let mut pending = self.journal().pending(&self.scope)?;
+        if !pending.is_empty() {
             self.recover()?;
+            pending = self.journal().pending(&self.scope)?;
         }
-        let Some(listing) = self.source.list()? else {
+        let Some(mut listing) = self.source.list()? else {
             seen.clear();
             if self.absence == Absence::Purge {
                 self.purge()?;
             }
             return Ok(Vec::new());
         };
+        listing.retain(|stat| !pending.contains(&stat.name));
         if listing.len() == seen.len()
             && listing
                 .iter()
@@ -311,7 +314,7 @@ impl MemoryStore {
         let now = now_ms();
         found.extend(
             live.keys()
-                .filter(|name| !present.contains(name.as_str()))
+                .filter(|name| !present.contains(name.as_str()) && !pending.contains(*name))
                 .map(|name| (now, name.clone(), None)),
         );
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -373,7 +376,8 @@ impl MemoryStore {
     }
 
     /// Deletes the note's file and records that. `None` when the journal
-    /// held no live version of it.
+    /// held no live version of it. A note the journal holds whose file is
+    /// already gone, as a change cut short leaves it, is deleted all the same.
     pub fn delete(&self, name: &str, origin: &EntryOrigin) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
         self.ensure_available()?;
@@ -381,9 +385,12 @@ impl MemoryStore {
             name: name.clone(),
             created_ms: now_ms(),
         };
-        Ok(self
-            .journal()
-            .append(&self.scope, change, origin, || self.source.remove(&name))?)
+        let journal = self.journal();
+        let live = journal.live(&self.scope, &name)?.is_some();
+        Ok(journal.append(&self.scope, change, origin, || match live {
+            true => self.remove_if_present(&name),
+            false => self.source.remove(&name),
+        })?)
     }
 
     /// Moves the note into `target` as one journaled step: its file is written
@@ -495,16 +502,20 @@ impl MemoryStore {
         Ok(applied?)
     }
 
-    /// Puts back the files a group was rewriting when it stopped: a file
-    /// that holds what the group wrote gets what it held before, and any
-    /// other file is left as it is. Returns how many notes were pending.
+    /// Puts back the files a group was rewriting when it stopped, once its
+    /// lease on them lapsed: a file that holds what the group wrote gets what
+    /// it held before, and any other file, one that cannot be read included,
+    /// is left as it is. Returns how many notes were pending.
     pub fn recover(&self) -> Result<usize, MemoryError> {
-        let restored = self.journal().recover(&self.scope, |pending| {
+        let restored = self.journal().recover(&self.scope, now_ms(), |pending| {
             let on_disk = match self.source.read(&pending.name) {
                 Ok(content) => Some(journal_body(&content).to_owned()),
                 Err(MemoryError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(MemoryError::Documents(_)) => None,
-                Err(error) => return Err(io::Error::other(error)),
+                Err(error) => {
+                    warn!(scope = %self.scope, note = %pending.name, %error, "interrupted memory change left as it is");
+                    return Ok(());
+                }
             };
             if on_disk != pending.after {
                 return Ok(());

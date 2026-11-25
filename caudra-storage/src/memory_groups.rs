@@ -5,20 +5,25 @@
 //! nothing when one of them moved. Its files are rewritten in two steps: the
 //! notes' bodies before and after are committed as pending first, then the
 //! files are written and the journal records them in one transaction that
-//! clears the pending rows. A process that dies between the two leaves the
-//! rows, and [`MemoryJournal::recover`] puts back every file that holds what
-//! the group was writing. Forgetting a note drops its pending row, so recovery
-//! never brings a forgotten note back.
+//! clears the pending rows. Each pending row belongs to its group, which owns
+//! it for a short lease and applies only while it still does. A process that
+//! dies between the two leaves the rows, and once their lease lapses
+//! [`MemoryJournal::recover`] puts back every file that holds what the group
+//! was writing, provided the journal still holds what the group found.
+//! Recording, deleting or forgetting a note drops its pending row, so
+//! recovery never undoes a later change nor brings a deleted note back.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::slice;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
+use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
-    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
+    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, body_hash, record,
 };
 
 const PENDING_OPERATION: &str = "memory group pending";
@@ -29,6 +34,8 @@ const PROPOSE_OPERATION: &str = "memory group propose";
 const DREAM_DAY_OPERATION: &str = "memory dream day";
 const DREAMED_OPERATION: &str = "memory note dreamed";
 const CUES_FIELD: &str = "note cues";
+/// How long a group owns its pending rows before recovery may take them.
+pub const PENDING_LEASE_MS: i64 = 60_000;
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
 /// words, which dreaming run holds a note, and the operation each learned
@@ -39,7 +46,8 @@ CREATE TABLE memory_pending (
     name       TEXT NOT NULL,
     before     TEXT,
     after      TEXT,
-    created_ms INTEGER NOT NULL,
+    owner      TEXT NOT NULL,
+    until_ms   INTEGER NOT NULL,
     PRIMARY KEY(scope, name)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE memory_cues (
@@ -160,8 +168,9 @@ impl MemoryJournal {
     /// Applies `group` to `scope` when every note still holds what it
     /// expects: runs `effect`, which rewrites the files, records each body
     /// change and the cues, and the ledger, all in one transaction. `None`
-    /// when a note moved, and nothing changed. A failed effect leaves pending
-    /// rows for [`Self::recover`].
+    /// when a note moved, another group is rewriting one of its notes, or
+    /// recovery took its pending rows, and nothing changed. A failed effect
+    /// leaves pending rows that [`Self::recover`] takes at once.
     pub fn apply_group(
         &self,
         scope: &str,
@@ -173,34 +182,43 @@ impl MemoryJournal {
             .map(|(name, body)| journal_change(name, body, group))
             .collect();
         changes.iter().try_for_each(JournalChange::validate)?;
-        let transaction = self.begin_write(PENDING_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, scope, group)?
-        {
+        let owner = OwnerId::generate().to_string();
+        if !self.stage(scope, group, &owner)? {
             return Ok(None);
         }
-        for (name, after) in group.written() {
-            transaction.execute(
-                "INSERT OR REPLACE INTO memory_pending (scope, name, before, after, created_ms) \
-                 VALUES (?1, ?2, (SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
-                 FROM memory_entries WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1), \
-                 ?3, ?4)",
-                params![scope, name, after, group.now_ms],
-            )?;
-        }
-        transaction.commit()?;
+        self.commit_staged(scope, group, &changes, &owner, effect)
+    }
+
+    /// The second step of [`Self::apply_group`], once `owner` staged `group`.
+    fn commit_staged(
+        &self,
+        scope: &str,
+        group: &ChangeGroup,
+        changes: &[JournalChange],
+        owner: &str,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
         let transaction = self.begin_write(GROUP_OPERATION)?;
         if !holds(&transaction, scope, &group.changes)?
             || !ledger_holds(&transaction, scope, group)?
+            || !owns(&transaction, scope, group, owner)?
         {
-            clear_pending(&transaction, scope, group)?;
+            clear_pending(&transaction, owner)?;
             transaction.commit()?;
             return Ok(None);
         }
-        effect()?;
+        if let Err(error) = effect() {
+            drop(transaction);
+            self.write_one(
+                RECOVER_OPERATION,
+                "UPDATE memory_pending SET until_ms = 0 WHERE owner = ?1",
+                [owner],
+            )?;
+            return Err(error.into());
+        }
         let origin = group.origin.storage_name();
         let mut seqs = Vec::new();
-        for change in &changes {
+        for change in changes {
             seqs.extend(record(&transaction, scope, change, &origin)?);
         }
         for change in &group.changes {
@@ -209,22 +227,58 @@ impl MemoryJournal {
             }
         }
         write_ledger(&transaction, &group.ledger)?;
-        clear_pending(&transaction, scope, group)?;
+        clear_pending(&transaction, owner)?;
         transaction.commit()?;
         Ok(Some(seqs))
     }
 
-    /// Hands every pending note of `scope` to `restore` while holding the
-    /// write lock, then drops the rows. Returns how many there were.
+    /// Commits the before and after of each note `group` writes as pending,
+    /// owned by `owner`. False, and nothing staged, when a note moved or
+    /// another group has one of them pending.
+    fn stage(
+        &self,
+        scope: &str,
+        group: &ChangeGroup,
+        owner: &str,
+    ) -> Result<bool, MemoryJournalError> {
+        let transaction = self.begin_write(PENDING_OPERATION)?;
+        if !holds(&transaction, scope, &group.changes)?
+            || !ledger_holds(&transaction, scope, group)?
+        {
+            return Ok(false);
+        }
+        for (name, after) in group.written() {
+            let staged = transaction.execute(
+                "INSERT INTO memory_pending (scope, name, before, after, owner, until_ms) \
+                 VALUES (?1, ?2, (SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
+                 FROM memory_entries WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1), \
+                 ?3, ?4, ?5) ON CONFLICT(scope, name) DO NOTHING",
+                params![scope, name, after, owner, group.now_ms + PENDING_LEASE_MS],
+            )?;
+            if staged == 0 {
+                return Ok(false);
+            }
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Hands every pending note of `scope` whose owner's lease lapsed by
+    /// `now_ms` to `restore` while holding the write lock, then drops those
+    /// rows. A note whose journal moved past what its group found is never
+    /// handed over. Returns how many rows recovery took.
     pub fn recover(
         &self,
         scope: &str,
+        now_ms: i64,
         mut restore: impl FnMut(&Pending) -> io::Result<()>,
     ) -> Result<usize, MemoryJournalError> {
         let transaction = self.begin_write(RECOVER_OPERATION)?;
         let pending: Vec<Pending> = transaction
-            .prepare("SELECT name, before, after FROM memory_pending WHERE scope = ?1")?
-            .query_map([scope], |row| {
+            .prepare(
+                "SELECT name, before, after FROM memory_pending WHERE scope = ?1 AND until_ms <= ?2",
+            )?
+            .query_map(params![scope, now_ms], |row| {
                 Ok(Pending {
                     name: row.get(0)?,
                     before: row.get(1)?,
@@ -233,24 +287,38 @@ impl MemoryJournal {
             })?
             .collect::<Result<_, _>>()?;
         for note in &pending {
-            restore(note)?;
+            let found = Expected {
+                body: note
+                    .before
+                    .as_deref()
+                    .map_or(Holds::Absent, |before| Holds::Body(body_hash(before))),
+                cues: None,
+            };
+            let unmoved = NoteChange {
+                name: note.name.clone(),
+                expected: found,
+                body: BodyChange::Keep,
+                cues: None,
+            };
+            if holds(&transaction, scope, slice::from_ref(&unmoved))? {
+                restore(note)?;
+            }
         }
-        transaction.execute("DELETE FROM memory_pending WHERE scope = ?1", [scope])?;
+        transaction.execute(
+            "DELETE FROM memory_pending WHERE scope = ?1 AND until_ms <= ?2",
+            params![scope, now_ms],
+        )?;
         transaction.commit()?;
         Ok(pending.len())
     }
 
-    /// Whether `scope` has notes a group left pending.
-    pub fn has_pending(&self, scope: &str) -> Result<bool, MemoryJournalError> {
-        Ok(self
-            .connection()
-            .query_row(
-                "SELECT 1 FROM memory_pending WHERE scope = ?1 LIMIT 1",
-                [scope],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+    /// The notes of `scope` a group has pending, which reconcile leaves to
+    /// the group or to recovery.
+    pub fn pending(&self, scope: &str) -> Result<HashSet<String>, MemoryJournalError> {
+        self.connection()
+            .prepare("SELECT name FROM memory_pending WHERE scope = ?1")?
+            .query_and_then([scope], |row| Ok(row.get(0)?))?
+            .collect()
     }
 
     /// Every note's cue words, by name.
@@ -483,18 +551,32 @@ fn set_cues(
     Ok(())
 }
 
-fn clear_pending(
+fn clear_pending(transaction: &Transaction<'_>, owner: &str) -> Result<(), MemoryJournalError> {
+    transaction.execute("DELETE FROM memory_pending WHERE owner = ?1", [owner])?;
+    Ok(())
+}
+
+/// Whether `owner` still holds the pending row of every note `group` writes.
+fn owns(
     transaction: &Transaction<'_>,
     scope: &str,
     group: &ChangeGroup,
-) -> Result<(), MemoryJournalError> {
+    owner: &str,
+) -> Result<bool, MemoryJournalError> {
     for (name, _) in group.written() {
-        transaction.execute(
-            "DELETE FROM memory_pending WHERE scope = ?1 AND name = ?2",
-            params![scope, name],
-        )?;
+        let owned = transaction
+            .query_row(
+                "SELECT 1 FROM memory_pending WHERE scope = ?1 AND name = ?2 AND owner = ?3",
+                params![scope, name, owner],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !owned {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether run `run_id` is still running under `owner`'s live lease and
@@ -651,6 +733,10 @@ mod tests {
     const NOW_MS: i64 = 1_000;
     const LATER_MS: i64 = 2_000;
     const MOVED: &str = "a note that moved since the group was planned rejects the whole group";
+    const LIVE_GROUP: &str = "recovery never takes the rows of a group whose lease is live";
+    const TAKEN_OVER: &str = "a group whose rows recovery took applies nothing";
+    const OWNER: &str = "group-a";
+    const OTHER_OWNER: &str = "group-b";
 
     fn journal() -> (TempDir, MemoryJournal) {
         let root = tempdir().unwrap();
@@ -711,7 +797,7 @@ mod tests {
         assert_eq!(seqs.map(|seqs| seqs.len()), Some(2));
         assert_eq!(live(&journal, KEPT).as_deref(), Some(JOINED_BODY));
         assert_eq!(live(&journal, MERGED), None);
-        assert!(!journal.has_pending(SCOPE).unwrap());
+        assert!(journal.pending(SCOPE).unwrap().is_empty());
     }
 
     #[test]
@@ -739,7 +825,7 @@ mod tests {
         let mut pending = Vec::new();
         assert_eq!(
             journal
-                .recover(SCOPE, |note| {
+                .recover(SCOPE, NOW_MS, |note| {
                     pending.push(note.clone());
                     Ok(())
                 })
@@ -754,8 +840,59 @@ mod tests {
                 after: Some(JOINED_BODY.to_owned()),
             }
         );
-        assert!(!journal.has_pending(SCOPE).unwrap());
+        assert!(journal.pending(SCOPE).unwrap().is_empty());
         assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
+    }
+
+    #[test]
+    fn recovery_waits_for_a_live_group_and_the_group_yields_once_it_took_over() {
+        let (root, journal) = journal();
+        let other = MemoryJournal::open(&StateDir::from_path(root.path().into())).unwrap();
+        let group = merge();
+        let changes: Vec<JournalChange> = group
+            .written()
+            .map(|(name, body)| journal_change(name, body, &group))
+            .collect();
+        assert!(journal.stage(SCOPE, &group, OWNER).unwrap());
+
+        let early = other
+            .recover(SCOPE, NOW_MS, |_| panic!("{LIVE_GROUP}"))
+            .unwrap();
+        assert_eq!(early, 0, "{LIVE_GROUP}");
+        assert!(!other.stage(SCOPE, &group, OTHER_OWNER).unwrap());
+        let lapsed = other
+            .recover(SCOPE, NOW_MS + PENDING_LEASE_MS, |_| Ok(()))
+            .unwrap();
+
+        assert_eq!(lapsed, 2);
+        let committed = journal
+            .commit_staged(SCOPE, &group, &changes, OWNER, || panic!("{TAKEN_OVER}"))
+            .unwrap();
+        assert_eq!(committed, None, "{TAKEN_OVER}");
+        assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
+    }
+
+    #[test]
+    fn recording_a_note_drops_its_pending_row() {
+        let (_root, journal) = journal();
+        let _ = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+
+        journal
+            .append(
+                SCOPE,
+                JournalChange::Delete {
+                    name: MERGED.to_owned(),
+                    created_ms: LATER_MS,
+                },
+                &EntryOrigin::External,
+                || Ok(()),
+            )
+            .unwrap();
+
+        assert_eq!(
+            journal.pending(SCOPE).unwrap(),
+            HashSet::from([KEPT.to_owned()])
+        );
     }
 
     #[test]
@@ -767,7 +904,7 @@ mod tests {
 
         let mut names = Vec::new();
         journal
-            .recover(SCOPE, |note| {
+            .recover(SCOPE, NOW_MS, |note| {
                 names.push(note.name.clone());
                 Ok(())
             })

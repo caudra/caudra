@@ -519,6 +519,7 @@ mod tests {
     const SHARED_DIR: &str = "synced";
     const DOCUMENT_PROJECT: &str = "remote-project";
     const NOW_MS: i64 = 1_800_000_000_000;
+    const CRASHED: &str = "the process stopped mid-change";
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -966,6 +967,78 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(KEPT)).unwrap(), KEPT_BODY);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
+    }
+
+    /// A silent group changing `name`, as the dream was shown it, to `body`.
+    fn one_note(fixture: &Fixture, name: &str, body: BodyChange) -> ChangeGroup {
+        ChangeGroup {
+            changes: vec![NoteChange {
+                name: name.to_owned(),
+                expected: Expected {
+                    body: Holds::Body(fixture.shown()[name].hash),
+                    cues: None,
+                },
+                body,
+                cues: None,
+            }],
+            origin: EntryOrigin::Dream(1),
+            provenance: Provenance::default(),
+            ledger: Ledger::Silent,
+            now_ms: now_ms(),
+        }
+    }
+
+    fn another_process(fixture: &Fixture) -> MemoryStore {
+        MemoryStore::open(
+            &fixture.state,
+            fixture.memory.scope().to_owned(),
+            Source::Local(notes_dir(fixture)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_retire_cut_short_then_deleted_elsewhere_stays_deleted() {
+        let fixture = Fixture::new();
+        let dir = notes_dir(&fixture);
+        let retire = one_note(&fixture, STALE, BodyChange::Remove);
+        let crashed = fixture
+            .memory
+            .journal()
+            .apply_group(fixture.memory.scope(), &retire, || {
+                fs::remove_file(dir.join(STALE))?;
+                Err(io::Error::other(CRASHED))
+            });
+        assert!(crashed.is_err());
+
+        another_process(&fixture)
+            .delete(STALE, &session_origin())
+            .unwrap();
+        another_process(&fixture).reconcile().unwrap();
+
+        assert!(!dir.join(STALE).exists());
+        assert_eq!(fixture.body(STALE), None);
+    }
+
+    #[test]
+    fn a_store_that_already_looked_puts_back_another_process_s_cut_short_change() {
+        let fixture = Fixture::new();
+        fixture.memory.reconcile().unwrap();
+        let dir = notes_dir(&fixture);
+        let revise = one_note(&fixture, KEPT, BodyChange::Write(REVISED_BODY.to_owned()));
+        let elsewhere = another_process(&fixture);
+        let crashed = elsewhere
+            .journal()
+            .apply_group(elsewhere.scope(), &revise, || {
+                fs::write(dir.join(KEPT), REVISED_BODY)?;
+                Err(io::Error::other(CRASHED))
+            });
+        assert!(crashed.is_err());
+
+        fixture.memory.reconcile().unwrap();
+
+        assert_eq!(fs::read_to_string(dir.join(KEPT)).unwrap(), KEPT_BODY);
+        assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
     }
 
     #[derive(Clone, Copy)]
