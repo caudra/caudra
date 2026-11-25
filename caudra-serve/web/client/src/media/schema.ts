@@ -46,6 +46,15 @@ export const sheetOutputSchema = z.strictObject({
   more: count.optional(), refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(),
   preview: sheetPreviewSchema.optional(), text: z.string(),
 })
+/** What a `drawing` call did to an `.excalidraw` file: `media.sha256` is the version it left or read,
+ * `added`, `updated` and `removed` name elements by id, `more` counts ids beyond those, and `camera` is
+ * the view a `cameraUpdate` asked for, which the file never holds. */
+export const drawingOutputSchema = z.strictObject({
+  action: z.enum(["create", "read", "add", "update", "delete"]), path: z.string(), media: storedMediaSchema,
+  added: z.array(z.string()).optional(), updated: z.array(z.string()).optional(), removed: z.array(z.string()).optional(),
+  more: count.optional(), camera: z.strictObject({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).optional(),
+  text: z.string(),
+})
 export const documentSchema = z.strictObject({
   url: z.string(),
   filename: z.string().optional(),
@@ -81,3 +90,4 @@ export type HtmlRender = z.infer<typeof htmlRenderSchema>
 export type SheetPreview = z.infer<typeof sheetPreviewSchema>
 export type SheetCell = z.infer<typeof sheetCellSchema>
 export type SheetOutput = z.infer<typeof sheetOutputSchema>
+export type DrawingOutput = z.infer<typeof drawingOutputSchema>

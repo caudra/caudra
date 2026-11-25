@@ -50,6 +50,7 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   SavedImage: { label: "Saved image", Body: SavedImageBody },
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
   Sheet: { label: "Spreadsheet", Body: SheetBody, place: ({ path }) => ({ file: path }) },
+  Drawing: { label: "Drawing", Body: PlainBody },
   Tasks: { label: "Tasks", Body: TasksBody },
   Peers: { label: "Peers", Body: PeersBody },
   Mcp: { label: "MCP", Body: McpBody },

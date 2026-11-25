@@ -213,11 +213,11 @@ fn connects(arrow: &Element, elements: &Elements) -> String {
 }
 
 /// The string capped and quoted as JSON, so the text in it cannot pass for the line around it.
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     Value::String(capped(text)).to_string()
 }
 
-fn capped(text: &str) -> String {
+pub(super) fn capped(text: &str) -> String {
     match text.char_indices().nth(MAX_TEXT_CHARS) {
         Some((cut, _)) => format!("{}{ELLIPSIS}", &text[..cut]),
         None => text.to_owned(),

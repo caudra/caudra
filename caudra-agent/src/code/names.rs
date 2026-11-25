@@ -13,6 +13,7 @@ pub const DECISIONS_MODULE: &str = "decisions";
 pub const IMAGE_MODULE: &str = "image";
 pub const RENDER_MODULE: &str = "render";
 pub const SHEET_MODULE: &str = "sheet";
+pub const DRAWING_MODULE: &str = "drawing";
 pub const HOST_MODULE: &str = "host";
 pub const AUTOMATION_MODULE: &str = "automation";
 pub const BROWSER_MODULE: &str = "browser";

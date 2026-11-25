@@ -3,9 +3,10 @@
 //! element a change touches gets the next version, a new nonce and the time, as the editor gives
 //! them, so an editor holding the drawing open takes the change.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::binding::{self, ELBOW_ARROWS};
@@ -80,7 +81,7 @@ const PLACED_LABEL: &str = "a label is placed by its container; update the conta
 const NEW_LABEL_TEXT: &str = "a new label needs its text";
 
 /// A `cameraUpdate` entry: the part of the drawing to show, which is never written to it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     pub x: f64,
     pub y: f64,
@@ -120,6 +121,17 @@ pub struct Change {
     pub removed: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera: Option<Camera>,
+    /// Fields of `startBinding` and `endBinding` the change did not use, such as
+    /// `elements[2].startBinding.fixedPoint`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+}
+
+impl Change {
+    /// Whether the drawing holds what it held before.
+    pub fn left_unchanged(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
+    }
 }
 
 /// A new drawing of `elements`, as [`Scene::add`] takes them, with `app_state` over the editor's
@@ -135,9 +147,9 @@ pub fn create(
 
 impl Scene {
     /// Adds the elements `skeletons` describe, as `convertToExcalidrawElements` makes them; an
-    /// arrow's `start` and `end` may also name elements already in the drawing. A `cameraUpdate`
-    /// entry gives the view to show, and a `delete` entry's `ids` are deleted before anything is
-    /// added.
+    /// arrow's `start` and `end` may also name elements already in the drawing, and
+    /// excalidraw-mcp's `startBinding` and `endBinding` bind as they do. A `cameraUpdate` entry
+    /// gives the view to show, and a `delete` entry's `ids` are deleted before anything is added.
     pub fn add(&mut self, skeletons: &[Value]) -> Result<Change, DrawingError> {
         self.writable()?;
         if skeletons.len() > MAX_SKELETONS {
@@ -148,6 +160,7 @@ impl Scene {
         let metrics = metrics()?;
         let mut camera = None;
         let mut doomed = Vec::new();
+        let mut ignored = Vec::new();
         let mut adding = Vec::with_capacity(skeletons.len());
         for (index, skeleton) in skeletons.iter().enumerate() {
             let skeleton = skeleton.as_object().ok_or_else(|| {
@@ -159,13 +172,15 @@ impl Scene {
                 Some(RESTORE_CHECKPOINT) => {
                     return Err(DrawingError::Unsupported(NO_CHECKPOINTS.to_owned()));
                 }
-                _ => adding.push(skeleton),
+                _ => adding.push(skeleton::unaliased(index, skeleton, &mut ignored)?),
             }
         }
+        let adding: Vec<&Map<String, Value>> = adding.iter().map(Cow::as_ref).collect();
         let mut elements = self.elements.clone();
         remove(&mut elements, &doomed)?;
         skeleton::expand(&mut elements, metrics, &adding)?;
-        self.commit(elements, camera)
+        let change = self.commit(elements, camera)?;
+        Ok(Change { ignored, ..change })
     }
 
     /// Changes the element's fields to `props` the way the editor does: a moved shape takes its
@@ -893,6 +908,42 @@ mod tests {
     }
 
     #[test]
+    fn excalidraw_mcp_bindings_bind_as_start_and_end_do() {
+        let shapes = json!([
+            { "type": "rectangle", "id": "a", "x": 0, "y": 0, "width": 100, "height": 60 },
+            { "type": "ellipse", "id": "b", "x": 300, "y": 100, "width": 100, "height": 60 },
+        ]);
+        let arrow = |ends: Value| {
+            let mut skeleton = json!({ "type": "arrow", "id": "ab", "x": 100, "y": 30, "points": [[0, 0], [200, 100]] });
+            skeleton
+                .as_object_mut()
+                .expect("an arrow skeleton is an object")
+                .extend(props(ends));
+            skeleton
+        };
+        let mut given = drawing(shapes.clone());
+        given
+            .add(&[arrow(
+                json!({ "start": { "id": "a" }, "end": { "id": "b" } }),
+            )])
+            .expect("the arrow is added");
+        let mut aliased = drawing(shapes);
+        let change = aliased
+            .add(&[arrow(json!({
+                "startBinding": { "elementId": "a", "fixedPoint": [1, 0.5] },
+                "endBinding": { "elementId": "b" },
+            }))])
+            .expect("the arrow is added");
+        assert_eq!(change.ignored, ["elements[0].startBinding.fixedPoint"]);
+        let (given, aliased) = (element(&given, "ab"), element(&aliased, "ab"));
+        for end in End::BOTH {
+            assert!(aliased.binding(end).is_some());
+            assert_eq!(aliased.binding(end), given.binding(end));
+        }
+        assert_eq!(aliased.get(POINTS), given.get(POINTS));
+    }
+
+    #[test]
     fn added_elements_are_ordered_after_the_drawing() {
         let mut scene = drawing(
             json!([{ "type": "rectangle", "id": "a" }, { "type": "rectangle", "id": "b" }]),
@@ -967,6 +1018,10 @@ mod tests {
     #[test_case(json!([{ "type": "frame", "children": [] }]); "frame_with_no_box")]
     #[test_case(json!([{ "type": "cameraUpdate", "x": 0, "y": 0, "width": 0, "height": 10 }]); "flat_camera")]
     #[test_case(json!([{ "type": "delete" }]); "delete_without_ids")]
+    #[test_case(json!([{ "type": "rectangle", "id": "a" }, { "type": "arrow", "start": { "id": "a" }, "startBinding": { "elementId": "a" } }]); "an_end_and_its_alias")]
+    #[test_case(json!([{ "type": "rectangle", "endBinding": { "elementId": "a" } }]); "a_binding_on_a_shape")]
+    #[test_case(json!([{ "type": "arrow", "endBinding": { "fixedPoint": [0, 0] } }]); "a_binding_to_no_element")]
+    #[test_case(json!([{ "type": "arrow", "startBinding": "a" }]); "a_binding_that_is_no_object")]
     fn malformed_skeletons_are_refused(skeletons: Value) {
         let skeletons = skeletons.as_array().cloned().unwrap_or_default();
         assert!(matches!(

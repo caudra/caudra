@@ -11,13 +11,13 @@ mod index;
 mod linear;
 pub mod measure;
 mod outline;
+pub mod output;
 pub mod scene;
 mod skeleton;
 mod text;
 mod wrap;
 
-use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use caudra_files::fs::confined;
@@ -25,6 +25,7 @@ use thiserror::Error;
 
 pub use describe::{Description, Filter, Summary};
 pub use edit::{Camera, Change, create};
+pub use output::{DrawingAction, DrawingOutput};
 pub use scene::Scene;
 
 pub const EXCALIDRAW_EXTENSION: &str = "excalidraw";
@@ -66,6 +67,18 @@ pub enum DrawingError {
     Metrics(String),
     #[error("{0} is not an .excalidraw drawing")]
     NotExcalidraw(String),
+    #[error("{0} does not exist; create it with drawing.create")]
+    Missing(String),
+    #[error("{0} already exists; change it with drawing.add, drawing.update or drawing.delete")]
+    Exists(String),
+    #[error("{0} is not a regular file")]
+    NotAFile(String),
+    #[error(
+        "the file changed while this call ran, so the call wrote nothing. Read it again with drawing.read, then retry"
+    )]
+    Stale,
+    #[error("{0}")]
+    Path(String),
     #[error("{0}")]
     Io(String),
 }
@@ -76,10 +89,24 @@ impl From<io::Error> for DrawingError {
     }
 }
 
-/// The drawing file's text, once it is within [`MAX_FILE_BYTES`].
-pub fn read_drawing(path: &Path) -> Result<String, DrawingError> {
-    within_bound(fs::metadata(path)?.len())?;
-    Ok(fs::read_to_string(path)?)
+/// The bytes of the drawing at the absolute canonical `path`, opened once without following a
+/// link or waiting for a FIFO's writer, and read no further than one byte past
+/// [`MAX_FILE_BYTES`], so a file that grows while it is read is refused too.
+pub fn read_drawing(path: &Path) -> Result<Vec<u8>, DrawingError> {
+    let shown = || path.display().to_string();
+    let file = confined::open_no_follow(path).map_err(|error| match error {
+        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            DrawingError::Missing(shown())
+        }
+        confined::Error::Io(error) => DrawingError::Io(error.to_string()),
+        _ => DrawingError::NotAFile(shown()),
+    })?;
+    let size = file.metadata()?.len();
+    within_bound(size)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    within_bound(bytes.len() as u64)?;
+    Ok(bytes)
 }
 
 /// Refuses a path that names no `.excalidraw` file.

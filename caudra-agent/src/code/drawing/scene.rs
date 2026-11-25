@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::{Map, Value, json};
 
 use super::DrawingError;
+use super::describe::{capped, quoted};
 use super::element::{Element, Elements, End};
 
 const FILE_TYPE: &str = "excalidraw";
@@ -40,6 +41,7 @@ const APP_STATE_KEYS: [&str; 4] = [
     "gridModeEnabled",
 ];
 const SEPARATOR: &str = "; ";
+const NOT_TEXT: &str = "the file is not UTF-8 text";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
@@ -81,6 +83,12 @@ impl Scene {
             document,
             elements: Elements::default(),
         })
+    }
+
+    /// The drawing a file's bytes hold.
+    pub fn load(bytes: &[u8]) -> Result<Self, DrawingError> {
+        let text = str::from_utf8(bytes).map_err(|_| DrawingError::Invalid(NOT_TEXT.to_owned()))?;
+        Self::parse(text)
     }
 
     pub fn parse(text: &str) -> Result<Self, DrawingError> {
@@ -140,7 +148,7 @@ impl Scene {
                 "it is format version {}, and this build writes only version {FILE_VERSION}",
                 self.document
                     .get("version")
-                    .map_or_else(|| "none".to_owned(), Value::to_string)
+                    .map_or_else(|| "none".to_owned(), |version| capped(&version.to_string()))
             ));
         }
         let list = self.elements.list();
@@ -150,7 +158,7 @@ impl Scene {
             .filter(|kind| !KNOWN_TYPES.contains(kind))
             .collect();
         if !unknown.is_empty() {
-            let unknown: Vec<&str> = unknown.into_iter().collect();
+            let unknown: Vec<String> = unknown.into_iter().map(quoted).collect();
             reasons.push(format!(
                 "it holds element types this build does not know: {}",
                 unknown.join(", ")
@@ -206,7 +214,7 @@ mod tests {
 
     #[test_case(json!(2), RECTANGLE, None; "current")]
     #[test_case(json!(3), RECTANGLE, Some("format version 3"); "newer_version")]
-    #[test_case(json!(2), r#"{"id": "s", "type": "spline"}"#, Some("types this build does not know: spline"); "unknown_type")]
+    #[test_case(json!(2), r#"{"id": "s", "type": "spline"}"#, Some(r#"types this build does not know: "spline""#); "unknown_type")]
     #[test_case(
         json!(2),
         r#"{"id": "a", "type": "arrow", "startBinding": {"elementId": "r", "focus": 0, "gap": 1}}"#,

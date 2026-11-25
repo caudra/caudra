@@ -3,6 +3,7 @@
 //! `start` and `end` name or create and placed on them, and frames sized around their children.
 //! An arrow may also bind to an element already in the drawing, which stays where it is.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
@@ -52,6 +53,58 @@ const NUMBER_KEYS: [&str; 12] = [
     "labelPosition",
 ];
 const ELBOW_ARROWS: &str = "elbow arrows cannot be added yet; add a straight or curved arrow";
+const ELEMENT_ID: &str = "elementId";
+
+/// The skeleton with excalidraw-mcp's `startBinding` and `endBinding`, `{ elementId, fixedPoint }`,
+/// read as the `start` and `end` `{ id }` they stand for. Every other field of theirs goes into
+/// `ignored`, named by its path in the call's elements: a bound end meets its shape where the
+/// arrow points, as with `start` and `end`.
+pub fn unaliased<'s>(
+    index: usize,
+    skeleton: &'s Map<String, Value>,
+    ignored: &mut Vec<String>,
+) -> Result<Cow<'s, Map<String, Value>>, DrawingError> {
+    let kind = kind_of(skeleton);
+    let aliased: Vec<End> = End::BOTH
+        .into_iter()
+        .filter(|end| {
+            skeleton
+                .get(end.binding_key())
+                .is_some_and(|binding| !binding.is_null())
+        })
+        .collect();
+    if aliased.is_empty() || !CREATABLE.contains(&kind) {
+        return Ok(Cow::Borrowed(skeleton));
+    }
+    let at = |problem: String| DrawingError::Skeleton(format!("element {index}: {problem}"));
+    let mut unaliased = skeleton.clone();
+    for end in aliased {
+        let (alias, key) = (end.binding_key(), end_key(end));
+        if kind != ARROW {
+            return Err(at(format!("a {kind} takes no {alias}")));
+        }
+        if skeleton.get(key).is_some_and(|given| !given.is_null()) {
+            return Err(at(format!("give {key} or {alias}, not both")));
+        }
+        let binding = unaliased.remove(alias).unwrap_or_default();
+        let binding = binding
+            .as_object()
+            .ok_or_else(|| at(format!("{alias} must be an object")))?;
+        let id = binding
+            .get(ELEMENT_ID)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| at(format!("{alias} needs the {ELEMENT_ID} it binds to")))?;
+        ignored.extend(
+            binding
+                .keys()
+                .filter(|field| *field != ELEMENT_ID)
+                .map(|field| format!("elements[{index}].{alias}.{field}")),
+        );
+        unaliased.insert(key.to_owned(), json!({ "id": id }));
+    }
+    Ok(Cow::Owned(unaliased))
+}
 
 /// Adds the elements `skeletons` describe after those in `elements`.
 pub fn expand(

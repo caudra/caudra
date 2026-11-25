@@ -1,0 +1,27 @@
+{
+  "output": {
+    "Drawing": {
+      "action": "add",
+      "path": "/project/flow.excalidraw",
+      "media": {
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "bytes": 5
+      },
+      "added": [
+        "ab",
+        "ab-label"
+      ],
+      "updated": [
+        "a",
+        "b"
+      ],
+      "camera": {
+        "x": 0.0,
+        "y": 0.0,
+        "width": 800.0,
+        "height": 600.0
+      },
+      "text": "Changed flow.excalidraw: 2 added, 2 updated."
+    }
+  }
+}

@@ -1,19 +1,20 @@
 use caudra_agent::CancelToken;
 use caudra_agent::code::js::JsRunner;
-use caudra_agent::code::output::CodeOutcome;
+use caudra_agent::code::output::{CodeOutcome, CodeOutput};
 use caudra_agent::code::runner::{
     self as script_runner, ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation,
     ScriptRun, ScriptRunner, ScriptStatus,
 };
 use caudra_agent::tools::native::code::CodeTool;
-use caudra_agent::tools::native::{self as native_tools, sheet};
-use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
+use caudra_agent::tools::native::{self as native_tools, drawing, sheet};
+use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolContext, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
 use caudra_config::FeatureFlags;
 use caudra_storage::StateDir;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workcell::WorkcellHost;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -31,6 +32,15 @@ await sheet.write(book, "Q1!A1", "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:
 const read = await sheet.read(book, "Q1!B4");
 return read.values[0][0];"#;
 const SHEET_TOTAL: &str = "1500";
+const DRAWING_FILE: &str = "flow.excalidraw";
+const DRAWING_SNIPPET: &str = r#"await drawing.create("flow.excalidraw", { elements: [
+  { type: "rectangle", id: "a", x: 0, y: 0, width: 120, height: 60, label: { text: "Start" } },
+  { type: "rectangle", id: "b", x: 300, y: 0, width: 120, height: 60, label: { text: "End" } },
+] });
+await drawing.add("flow.excalidraw", [{ type: "arrow", id: "ab", x: 120, y: 30, points: [[0, 0], [180, 0]], start: { id: "a" }, end: { id: "b" } }]);
+const [arrow] = (await drawing.read("flow.excalidraw", { ids: ["ab"] })).elements;
+return arrow.start === "a" && arrow.end === "b";"#;
+const DRAWING_BOUND: &str = "true";
 const STATE_DIR: &str = "state";
 
 /// Plain computation runs through the `code` tool on the embedded JavaScript runtime, and
@@ -61,21 +71,19 @@ pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime(
     assert_eq!(output.stdout, EXPECTED_STDOUT);
 }
 
-/// A `sheet` snippet creates a workbook, writes a formula, and reads back the value IronCalc
-/// computed, through the `code` tool and the hosted `sheet` tool on the embedded runtime.
-#[cfg_attr(test, test)]
-pub fn production_host_computes_a_sheet_through_the_code_tool() {
-    let root = TempDir::new().expect("tempdir");
+/// Runs `snippet` through the `code` tool with Caudra's native tools registered and a state
+/// directory under `root`, as a hosted module such as `sheet` or `drawing` needs.
+fn run_with_native_tools(root: &Path, snippet: &str) -> (CodeOutput, ToolContext) {
     script_runner::install(Arc::new(JsRunner::default()));
     let registry = ToolRegistry::new();
     native_tools::register(&registry, FeatureFlags::default()).expect("native registration");
-    let mut ctx = cli_tool_ctx(root.path());
+    let mut ctx = cli_tool_ctx(root);
     ctx.registry = Arc::new(registry);
     ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
-        root.path().join(STATE_DIR),
+        root.join(STATE_DIR),
     ))));
     let invocation = CodeTool
-        .parse(&json!({"code": SHEET_SNIPPET}))
+        .parse(&json!({"code": snippet}))
         .expect("valid code input");
     let result = smol::block_on(invocation.execute(&ctx));
 
@@ -83,9 +91,29 @@ pub fn production_host_computes_a_sheet_through_the_code_tool() {
         panic!("a code card, got {:?}", result.output);
     };
     assert_eq!(output.outcome, CodeOutcome::Completed, "{output:?}");
+    (output, ctx)
+}
+
+/// A `sheet` snippet creates a workbook, writes a formula, and reads back the value IronCalc
+/// computed, through the `code` tool and the hosted `sheet` tool on the embedded runtime.
+#[cfg_attr(test, test)]
+pub fn production_host_computes_a_sheet_through_the_code_tool() {
+    let root = TempDir::new().expect("tempdir");
+    let (output, ctx) = run_with_native_tools(root.path(), SHEET_SNIPPET);
     assert_eq!(output.result.as_deref(), Some(SHEET_TOTAL), "{output:?}");
     assert!(root.path().join("budget.xlsx").exists());
     assert!(sheet::available(&ctx));
+}
+
+/// A `drawing` snippet creates a drawing, binds an arrow between its boxes, and reads the binding
+/// back, through the `code` tool and the hosted `drawing` tool on the embedded runtime.
+#[cfg_attr(test, test)]
+pub fn production_host_draws_through_the_code_tool() {
+    let root = TempDir::new().expect("tempdir");
+    let (output, ctx) = run_with_native_tools(root.path(), DRAWING_SNIPPET);
+    assert_eq!(output.result.as_deref(), Some(DRAWING_BOUND), "{output:?}");
+    assert!(root.path().join(DRAWING_FILE).exists());
+    assert!(drawing::available(&ctx));
 }
 
 struct Echo;

@@ -13,6 +13,7 @@ pub mod automation;
 pub mod batch;
 pub mod browser;
 pub mod code;
+pub mod drawing;
 pub mod html_render;
 pub mod image_generate;
 pub mod memory;
@@ -128,6 +129,11 @@ fn entries(
             secret::DESCRIPTION,
         ),
         entry(sheet::SheetTool, ToolEffect::Mutating, sheet::DESCRIPTION),
+        entry(
+            drawing::DrawingTool,
+            ToolEffect::Mutating,
+            drawing::DESCRIPTION,
+        ),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(
