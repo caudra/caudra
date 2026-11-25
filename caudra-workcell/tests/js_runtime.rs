@@ -5,6 +5,8 @@ use caudra_agent::code::runner::{
     self as script_runner, ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation,
     ScriptRun, ScriptRunner, ScriptStatus,
 };
+#[cfg(all(test, debug_assertions))]
+use caudra_agent::code::sheet::engine;
 use caudra_agent::tools::native::code::CodeTool;
 use caudra_agent::tools::native::{self as native_tools, sheet};
 use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
@@ -62,9 +64,13 @@ pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime(
 }
 
 /// A `sheet` snippet creates a workbook, writes a formula, and reads back the value IronCalc
-/// computed, through the `code` tool and the hosted `sheet` tool on the embedded runtime.
+/// computed, through the `code` tool and the hosted `sheet` tool on the embedded runtime. The
+/// smoke binary computes in its sheet engine's process, and this test binary, which is none,
+/// computes itself.
 #[cfg_attr(test, test)]
 pub fn production_host_computes_a_sheet_through_the_code_tool() {
+    #[cfg(all(test, debug_assertions))]
+    engine::run_in_process();
     let root = TempDir::new().expect("tempdir");
     script_runner::install(Arc::new(JsRunner::default()));
     let registry = ToolRegistry::new();

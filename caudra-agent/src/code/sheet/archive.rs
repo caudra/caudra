@@ -1,11 +1,11 @@
 //! What an `.xlsx` archive holds before IronCalc reads it: every part unpacked once under a byte
-//! bound, and the features IronCalc would drop on save.
+//! bound, the features IronCalc would drop on save, and formulas within Excel's limits.
 
 use std::io::{self, Cursor, Read};
 
 use zip::ZipArchive;
 
-use super::{MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError};
+use super::{MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError, formula};
 
 /// Parts whose feature IronCalc does not write back, by path prefix.
 const DROPPED_PARTS: &[(&str, &str)] = &[
@@ -29,15 +29,18 @@ const DROPPED_PARTS: &[(&str, &str)] = &[
     ("xl/connections.xml", "data connections"),
 ];
 const WORKSHEET_PREFIX: &str = "xl/worksheets/";
+/// The part that holds the workbook's defined names.
+const WORKBOOK_PART: &str = "xl/workbook.xml";
 /// Markup inside a worksheet whose feature IronCalc does not write back.
 const DROPPED_MARKUP: &[(&[u8], &str)] = &[(b"<dataValidations", "data validation")];
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
-/// each once, in the order first met.
+/// each once, in the order first met. A formula of a worksheet or a defined name past Excel's
+/// limits refuses the workbook.
 pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(SheetError::TooLarge {
-            what: "the workbook",
+            what: "the workbook".into(),
             size: bytes.len() as u64,
             limit: MAX_FILE_BYTES,
         });
@@ -59,11 +62,13 @@ pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
             .into_owned();
         let remaining = MAX_UNPACKED_BYTES - unpacked;
         let mut limited = (&mut part).take(remaining + 1);
-        let size = match name.starts_with(WORKSHEET_PREFIX) {
+        let worksheet = name.starts_with(WORKSHEET_PREFIX);
+        let size = match worksheet || name == WORKBOOK_PART {
             true => {
                 let mut markup = Vec::new();
                 limited.read_to_end(&mut markup)?;
-                for (marker, feature) in DROPPED_MARKUP {
+                formula::check_part(&name, &markup)?;
+                for (marker, feature) in DROPPED_MARKUP.iter().filter(|_| worksheet) {
                     if contains(&markup, marker) {
                         note(&mut dropped, feature);
                     }

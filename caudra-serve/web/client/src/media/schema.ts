@@ -43,7 +43,7 @@ const sheetPreviewSchema = z.strictObject({ sheet: z.string(), range: z.string()
 export const sheetOutputSchema = z.strictObject({
   action: z.enum(["create", "open", "write", "set", "format", "read"]), path: z.string(), media: storedMediaSchema,
   before_media: storedMediaSchema.optional(), sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(),
-  more: count.optional(), refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(),
+  more: count.optional(), refused: z.array(sheetCellSchema).optional(), more_refused: count.optional(), copied_from: z.string().optional(),
   preview: sheetPreviewSchema.optional(), text: z.string(),
 })
 export const documentSchema = z.strictObject({

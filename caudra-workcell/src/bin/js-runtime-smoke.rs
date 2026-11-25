@@ -1,8 +1,16 @@
+use std::process::ExitCode;
+
+use caudra_agent::code::sheet::engine;
+
 #[path = "../../tests/js_runtime.rs"]
 mod js_runtime;
 
-fn main() {
+fn main() -> ExitCode {
+    if let Some(code) = engine::run_if_asked() {
+        return code;
+    }
     js_runtime::production_host_computes_through_the_code_tool_with_the_embedded_runtime();
     js_runtime::production_host_runs_mcp_snippets_with_the_embedded_runtime();
     js_runtime::production_host_computes_a_sheet_through_the_code_tool();
+    ExitCode::SUCCESS
 }

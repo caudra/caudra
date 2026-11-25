@@ -7,17 +7,20 @@ use std::io::Cursor;
 
 use ironcalc::base::Model;
 use ironcalc::base::cell::CellValue;
-use ironcalc::base::types::{CellType, Color, HorizontalAlignment, Style};
+use ironcalc::base::cf_types::{CfRule, Cfvo};
+use ironcalc::base::types::{CellType, Color, HorizontalAlignment, Style, Workbook, Worksheet};
 use ironcalc::export::save_xlsx_to_writer;
 use ironcalc::import::load_from_xlsx_bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::address::Rect;
+use super::address::{Rect, qualified};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
+use super::formula::{self, Excess};
 use super::{MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, SheetError, archive};
 
 const BOOK_NAME: &str = "workbook";
-const ENGINE_BYTES: &str = "the workbook's engine encoding";
+pub(super) const ENGINE_BYTES: &str = "the workbook's engine encoding";
+const UNDECODABLE: &str = "not a workbook in the engine's encoding";
 const LOCALE: &str = "en";
 const TIMEZONE: &str = "UTC";
 const LANGUAGE: &str = "en";
@@ -25,7 +28,7 @@ const HEX_DIGITS: usize = 6;
 const COLOR_PREFIX: char = '#';
 
 /// What a call writes into one cell.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CellInput {
     /// Text as a user types it: `=` starts a formula, numbers and `TRUE` read as such, and a
     /// leading `'` keeps the rest as text.
@@ -48,7 +51,7 @@ impl CellInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Align {
     Left,
@@ -57,7 +60,7 @@ pub enum Align {
 }
 
 /// The formatting a call applies to a range; only what it sets changes.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Format {
     pub number: Option<String>,
@@ -145,17 +148,21 @@ impl Book {
     }
 
     /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
-    /// recalculated once it passed the bounds. Pairs with [`Book::to_bytes`].
+    /// recalculated once it passed the bounds and its formulas passed Excel's limits. Pairs with
+    /// [`Book::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > MAX_ENGINE_BYTES {
             return Err(SheetError::TooLarge {
-                what: ENGINE_BYTES,
+                what: ENGINE_BYTES.into(),
                 size,
                 limit: MAX_ENGINE_BYTES,
             });
         }
-        let model = Model::from_bytes(bytes, LANGUAGE).map_err(engine)?;
+        let workbook: Workbook =
+            bitcode::decode(bytes).map_err(|error| engine(format!("{UNDECODABLE}: {error}")))?;
+        check_formulas(&workbook)?;
+        let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, Vec::new());
         book.evaluate()?;
         Ok(book)
@@ -229,6 +236,11 @@ impl Book {
         column: i32,
         input: &CellInput,
     ) -> Result<(), SheetError> {
+        if let CellInput::Typed(text) = input {
+            formula::check_typed(text, || {
+                qualified(&self.sheet_name(sheet), &Rect::cell(row, column))
+            })?;
+        }
         match input {
             CellInput::Typed(text) => self.model.set_user_input(sheet, row, column, text.clone()),
             CellInput::Number(number) => self
@@ -358,6 +370,95 @@ fn style_key(style: &Style) -> String {
         .unwrap_or_default()
         .hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any:
+/// those its cells share, its defined names', and its conditional formats'.
+fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
+    for name in &workbook.defined_names {
+        formula::check(&name.formula)
+            .map_err(|excess| excess.at(format!("the defined name {}", name.name)))?;
+    }
+    for sheet in &workbook.worksheets {
+        for (index, shared) in sheet.shared_formulas.iter().enumerate() {
+            formula::check(shared).map_err(|excess| refused_cell(sheet, index, excess))?;
+        }
+        for format in &sheet.conditional_formatting {
+            for text in rule_formulas(&format.cf_rule) {
+                formula::check(text).map_err(|excess| {
+                    excess.at(format!("a conditional format of sheet {}", sheet.name))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal naming the first cell of `sheet` that uses its shared formula `index`.
+fn refused_cell(sheet: &Worksheet, index: usize, excess: Excess) -> SheetError {
+    let cell = sheet
+        .sheet_data
+        .cells()
+        .find(|(_, _, cell)| {
+            cell.get_formula()
+                .and_then(|formula| usize::try_from(formula).ok())
+                == Some(index)
+        })
+        .map(|(row, column, _)| Rect::cell(row, column));
+    excess.at(match cell {
+        Some(cell) => qualified(&sheet.name, &cell),
+        None => format!("a cell of sheet {}", sheet.name),
+    })
+}
+
+/// The formulas IronCalc parses for a conditional format's rule.
+fn rule_formulas(rule: &CfRule) -> Vec<&str> {
+    fn formula(value: &Cfvo) -> Option<&str> {
+        match value {
+            Cfvo::Formula(text) => Some(text),
+            Cfvo::Min | Cfvo::Max | Cfvo::Number(_) | Cfvo::Percent(_) | Cfvo::Percentile(_) => {
+                None
+            }
+        }
+    }
+    match rule {
+        CfRule::CellIs {
+            formula, formula2, ..
+        } => [Some(formula.as_str()), formula2.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        CfRule::Formula { formula, .. } => vec![formula],
+        CfRule::ColorScale { thresholds } => thresholds
+            .iter()
+            .filter_map(|threshold| formula(&threshold.cfvo))
+            .collect(),
+        CfRule::IconSet { thresholds, .. } => thresholds
+            .iter()
+            .filter_map(|threshold| formula(&threshold.cfvo))
+            .collect(),
+        CfRule::IconRating { thresholds, .. } => thresholds
+            .iter()
+            .filter_map(|(value, _)| formula(value))
+            .collect(),
+        CfRule::DataBar { min, max, .. } => [min, max]
+            .into_iter()
+            .flatten()
+            .filter_map(formula)
+            .collect(),
+        CfRule::Text { .. }
+        | CfRule::TimePeriod { .. }
+        | CfRule::DuplicateValues { .. }
+        | CfRule::UniqueValues { .. }
+        | CfRule::Blanks { .. }
+        | CfRule::NotBlanks { .. }
+        | CfRule::Errors { .. }
+        | CfRule::NoErrors { .. }
+        | CfRule::AboveAverage { .. }
+        | CfRule::BelowAverage { .. }
+        | CfRule::Top10 { .. }
+        | CfRule::Bottom10 { .. } => Vec::new(),
+    }
 }
 
 #[cfg(test)]

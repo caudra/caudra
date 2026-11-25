@@ -22,9 +22,8 @@ use tempfile::NamedTempFile;
 use crate::agent::tool_dispatch::unasked_read_target;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
-use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
-use crate::code::sheet::edit::{self, Planned, Refused};
-use crate::code::sheet::output::MAX_LISTED_CELLS;
+use crate::code::sheet::edit;
+use crate::code::sheet::engine::{Act, CallJob, Edited, Engine, MAX_NOTED_CELLS, Outcome};
 use crate::code::sheet::{
     MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
     XLSX_EXTENSION, archive, read_workbook, require_xlsx, within_bound,
@@ -60,7 +59,6 @@ const GRID_FIELD: &str = "grid";
 const CELLS_FIELD: &str = "cells";
 const RANGE_FIELD: &str = "range";
 const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
-const OTHER_SIDE: &str = "The file changed since the version you last saw";
 const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
 const DROPPED_SINCE: &str = ", which a save would drop. Nothing was written; open it again";
 const CHANGED_FIELD: &str = "changed";
@@ -74,6 +72,8 @@ pub(crate) const CHANGED_HEADING: &str = "# Sheet changed: ";
 const CHANGED_SINCE: &str = " (since your last sheet call)";
 const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw can no longer be compared with it. Read it again with sheet.read before you edit it.";
 const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
+const ERRORS_SEPARATOR: &str = ", ";
+const REFUSED_SEPARATOR: &str = "; ";
 /// The changed workbooks one turn start reports, each in a reminder of its own.
 const MAX_CHANGED_WORKBOOKS: usize = 5;
 
@@ -164,14 +164,16 @@ impl Request {
         Address::parse(address).ok()?.sheet
     }
 
-    /// The cells an edit changes; `None` for a call that edits nothing.
-    fn edits(&self) -> Result<Option<Vec<Planned>>, SheetError> {
-        match self {
-            Self::Write { at, grid } => edit::write(at, grid).map(Some),
-            Self::Set { cells } => edit::set(cells).map(Some),
-            Self::Format { range, format } => edit::format(range, format).map(Some),
-            Self::Create { .. } | Self::Open | Self::Read { .. } => Ok(None),
-        }
+    /// What the engine does for the call. An edit's cells are checked here, before the engine
+    /// starts, so a call past a bound fails at once naming the cell.
+    fn act(&self) -> Result<Act, SheetError> {
+        Ok(match self {
+            Self::Write { at, grid } => Act::Edit(edit::write(at, grid)?),
+            Self::Set { cells } => Act::Edit(edit::set(cells)?),
+            Self::Format { range, format } => Act::Edit(edit::format(range, format)?),
+            Self::Read { range } => Act::Read(range.clone()),
+            Self::Create { .. } | Self::Open => Act::Open,
+        })
     }
 }
 
@@ -501,6 +503,7 @@ impl ToolInvocation for SheetCall {
                 store,
                 versions: ctx.code.sheets().clone(),
                 cwd: ctx.permissions.project_cwd(),
+                engine: Engine::current(),
             };
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
@@ -527,6 +530,7 @@ struct Session {
     store: MediaStore,
     versions: SheetVersions,
     cwd: PathBuf,
+    engine: Engine,
 }
 
 impl Session {
@@ -561,80 +565,101 @@ impl Session {
             }
             write_new(&target.path, &bytes, None)?;
             let media = self.keep(&target.path, &bytes)?;
+            let sheets = book.sheet_names();
             let text = format!(
                 "Created {} with sheets {}.",
                 self.shown(&target.path),
-                book.sheet_names().join(", ")
+                sheets.join(", ")
             );
-            return Ok(self.finish(call, target, &book, media, Applied::default(), text));
-        }
-        let current = read_workbook(&target.source)?;
-        let current_version = MediaHash::of(&current);
-        let mut book = Book::load(&current)?;
-        let Some(edits) = call.request.edits()? else {
-            let media = self.keep(&target.path, &current)?;
-            let read = match &call.request {
-                Request::Read { range } => Some(edit::read(&book, range.as_deref())?),
-                _ => None,
-            };
-            let text = self.describe(target, &book, read.as_ref());
             let applied = Applied {
-                read,
+                sheets,
                 ..Applied::default()
             };
-            return Ok(self.finish(call, target, &book, media, applied, text));
-        };
-        if target.in_place() && !book.dropped().is_empty() {
-            return Err(SheetError::Invalid(format!(
-                "{} now has {}{DROPPED_SINCE}",
-                self.shown(&target.source),
-                book.dropped().join(", ")
-            )));
+            return Ok(self.finish(call, target, media, applied, text));
         }
+        let current = read_workbook(&target.source)?;
+        let act = call.request.act()?;
+        let base = match act {
+            Act::Edit(_) => self.base(call, target, &current)?,
+            Act::Open | Act::Read(_) => None,
+        };
+        let job = CallJob {
+            act,
+            sheet: call.request.sheet(),
+            path: call.raw_path.clone(),
+            in_place: target.in_place(),
+        };
+        let (called, saved) = self.engine.call(job, &current, base.as_deref())?;
+        let mut applied = Applied {
+            sheets: called.sheets,
+            preview: called.preview,
+            ..Applied::default()
+        };
+        let edited = match called.outcome {
+            Outcome::Opened(used) => {
+                let media = self.keep(&target.path, &current)?;
+                let text = self.describe(target, &applied.sheets, &used, &called.dropped);
+                return Ok(self.finish(call, target, media, applied, text));
+            }
+            Outcome::Read(read) => {
+                let media = self.keep(&target.path, &current)?;
+                let text = format!(
+                    "Read {} of {}.",
+                    read[RANGE_FIELD].as_str().unwrap_or_default(),
+                    self.shown(&target.path)
+                );
+                applied.read = Some(read);
+                return Ok(self.finish(call, target, media, applied, text));
+            }
+            Outcome::Lossy => {
+                return Err(SheetError::Invalid(format!(
+                    "{} now has {}{DROPPED_SINCE}",
+                    self.shown(&target.source),
+                    called.dropped.join(", ")
+                )));
+            }
+            Outcome::Moved(message) => {
+                self.keep(&target.path, &current)?;
+                return Err(SheetError::Invalid(message));
+            }
+            Outcome::Edited(edited) => edited,
+        };
+        applied.before_media = Some(self.put(&current)?);
+        let bytes = match saved {
+            Some(bytes) => {
+                self.replace(target, &bytes, &current)?;
+                bytes
+            }
+            None => current,
+        };
+        let media = self.keep(&target.path, &bytes)?;
+        let text = self.report(call, target, &edited);
+        applied.changed = edited.changed;
+        applied.more = edited.more;
+        applied.refused = edited.refused;
+        applied.more_refused = edited.more_refused;
+        Ok(self.finish(call, target, media, applied, text))
+    }
+
+    /// The stored version an edit merges with: the one this agent last saw of the file, when the
+    /// file holds another now.
+    fn base(
+        &self,
+        call: &SheetCall,
+        target: &Target,
+        current: &[u8],
+    ) -> Result<Option<Vec<u8>>, SheetError> {
         let seen = self
             .versions
             .seen(&target.path)
             .or_else(|| call.handle_version.clone())
             .filter(|_| target.in_place());
-        let theirs = match seen {
-            Some(seen) if seen != current_version => {
-                let base = self.stored(&seen).ok_or(SheetError::UnknownBase)?;
-                Some(diff(&Book::load(&base)?.snapshot()?, &book.snapshot()?))
+        match seen {
+            Some(seen) if seen != MediaHash::of(current) => {
+                self.stored(&seen).map(Some).ok_or(SheetError::UnknownBase)
             }
-            _ => None,
-        };
-        let before = book.snapshot()?;
-        let refused = match edit::apply(&mut book, &edits, theirs.as_ref()) {
-            Err(error @ SheetError::Moved(_)) => {
-                self.keep(&target.path, &current)?;
-                let mut message = error.to_string();
-                if let Some(theirs) = theirs {
-                    message = format!("{message}\n\n{}", theirs.render(OTHER_SIDE, &call.raw_path));
-                }
-                return Err(SheetError::Invalid(message));
-            }
-            refused => refused?,
-        };
-        let ours = changes(&before, &book.snapshot()?);
-        let before_media = self.put(&current)?;
-        let bytes = match ours.is_empty() && target.in_place() {
-            true => current,
-            false => {
-                let bytes = book.save()?;
-                self.replace(target, &bytes, &current)?;
-                bytes
-            }
-        };
-        let media = self.keep(&target.path, &bytes)?;
-        let applied = Applied {
-            ours,
-            refused,
-            theirs,
-            read: None,
-            before_media: Some(before_media),
-        };
-        let text = self.report(call, target, &book, &applied);
-        Ok(self.finish(call, target, &book, media, applied, text))
+            _ => Ok(None),
+        }
     }
 
     /// The reminder for the workbook at `path` when its file no longer holds `seen`, the version
@@ -645,17 +670,14 @@ impl Session {
             return None;
         }
         let shown = self.shown(path);
-        let changes = self.stored(seen).and_then(|base| {
-            Some(diff(
-                &Book::load(&base).ok()?.snapshot().ok()?,
-                &Book::load(&current).ok()?.snapshot().ok()?,
-            ))
-        });
-        self.keep(seen_as, &current).ok()?;
         let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
+        let changes = self
+            .stored(seen)
+            .and_then(|base| self.engine.changed(&base, &current, &heading, &shown).ok());
+        self.keep(seen_as, &current).ok()?;
         let body = match changes {
-            Some(changes) if changes.is_empty() => return None,
-            Some(changes) => changes.render(&heading, &shown),
+            Some(None) => return None,
+            Some(Some(changes)) => changes,
             None => format!("{heading}\n{UNREADABLE_CHANGE}"),
         };
         Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
@@ -676,27 +698,24 @@ impl Session {
             })
     }
 
-    fn describe(&self, target: &Target, book: &Book, read: Option<&Value>) -> String {
-        let shown = self.shown(&target.path);
-        if let Some(read) = read {
-            return format!(
-                "Read {} of {shown}.",
-                read[RANGE_FIELD].as_str().unwrap_or_default()
-            );
-        }
-        let sheets: Vec<String> = book
-            .sheet_names()
+    fn describe(
+        &self,
+        target: &Target,
+        sheets: &[String],
+        used: &[Option<String>],
+        dropped: &[String],
+    ) -> String {
+        let sheets: Vec<String> = sheets
             .iter()
-            .zip(0..)
-            .map(|(name, index)| {
-                let used = book
-                    .used(index)
-                    .map_or_else(|| EMPTY_SHEET.to_owned(), |rect| rect.a1());
-                format!("{name} ({used})")
-            })
+            .zip(used)
+            .map(|(name, used)| format!("{name} ({})", used.as_deref().unwrap_or(EMPTY_SHEET)))
             .collect();
-        let opened = format!("Opened {shown}: {}.", sheets.join(", "));
-        match book.dropped() {
+        let opened = format!(
+            "Opened {}: {}.",
+            self.shown(&target.path),
+            sheets.join(", ")
+        );
+        match dropped {
             [] => opened,
             dropped => format!(
                 "{opened} It has {}, which a save would drop, so edits go to a copy, {}.",
@@ -706,21 +725,15 @@ impl Session {
         }
     }
 
-    fn report(&self, call: &SheetCall, target: &Target, book: &Book, applied: &Applied) -> String {
-        let edited = applied
-            .ours
-            .sheets
-            .iter()
-            .flat_map(|sheet| &sheet.cells)
-            .filter(|cell| cell.kind != ChangeKind::Value)
-            .count();
+    fn report(&self, call: &SheetCall, target: &Target, edited: &Edited) -> String {
         let verb = match call.action() {
             SheetAction::Format => "Formatted",
             _ => "Changed",
         };
         let mut lines = vec![format!(
-            "{verb} {edited} {} in {}.",
-            cells_word(edited),
+            "{verb} {} {} in {}.",
+            edited.edited,
+            cells_word(edited.edited),
             self.shown(&target.path)
         )];
         if let Some((original, dropped)) = &target.copy_of {
@@ -730,28 +743,19 @@ impl Session {
                 dropped.join(", ")
             ));
         }
-        let errors: Vec<String> = applied
-            .ours
-            .cells()
-            .into_iter()
-            .filter_map(|cell| {
-                let error = cell.error?;
-                Some(format!(
-                    "{}!{} {error}",
-                    sheet_prefix(&cell.sheet),
-                    cell.cell
-                ))
-            })
-            .collect();
-        if !errors.is_empty() {
-            lines.push(format!("Errors: {}.", errors.join(", ")));
+        if !edited.errors.is_empty() {
+            lines.push(format!(
+                "Errors: {}.",
+                noted(&edited.errors, edited.more_errors, ERRORS_SEPARATOR)
+            ));
         }
-        if !applied.refused.is_empty() {
-            let refused: Vec<String> = applied
+        let refused = edited.refused.len() + edited.more_refused;
+        if refused > 0 {
+            let cells: Vec<String> = edited
                 .refused
                 .iter()
-                .map(|refused| {
-                    let cell = refused_cell(book, refused);
+                .take(MAX_NOTED_CELLS)
+                .map(|cell| {
                     format!(
                         "{}!{} now {}",
                         sheet_prefix(&cell.sheet),
@@ -761,15 +765,12 @@ impl Session {
                 })
                 .collect();
             lines.push(format!(
-                "Left {} {} as the other side changed them first: {}.",
-                refused.len(),
-                cells_word(refused.len()),
-                refused.join("; ")
+                "Left {refused} {} as the other side changed them first: {}.",
+                cells_word(refused),
+                noted(&cells, refused - cells.len(), REFUSED_SEPARATOR)
             ));
         }
-        if let Some(theirs) = &applied.theirs {
-            lines.push(theirs.render(OTHER_SIDE, &call.raw_path));
-        }
+        lines.extend(edited.theirs.clone());
         lines.join("\n")
     }
 
@@ -777,19 +778,10 @@ impl Session {
         &self,
         call: &SheetCall,
         target: &Target,
-        book: &Book,
         media: StoredMedia,
         applied: Applied,
         text: String,
     ) -> (SheetOutput, Value) {
-        let mut changed = applied.ours.cells();
-        let more = changed.len().saturating_sub(MAX_LISTED_CELLS);
-        changed.truncate(MAX_LISTED_CELLS);
-        let refused: Vec<SheetCell> = applied
-            .refused
-            .iter()
-            .map(|refused| refused_cell(book, refused))
-            .collect();
         let shown = self.shown(&target.path);
         let version = media.sha256.to_string();
         let value = match applied.read {
@@ -801,29 +793,27 @@ impl Session {
             None => json!({
                 PATH_FIELD: shown,
                 VERSION_FIELD: version,
-                SHEETS_FIELD: book.sheet_names(),
-                CHANGED_FIELD: changed.len() + more,
-                REFUSED_FIELD: refused,
+                SHEETS_FIELD: applied.sheets,
+                CHANGED_FIELD: applied.changed.len() + applied.more,
+                REFUSED_FIELD: applied.refused,
                 NOTE_FIELD: text,
             }),
         };
-        let shown_sheet = book
-            .sheet(call.request.sheet().as_deref())
-            .unwrap_or_default();
         let output = SheetOutput {
             action: call.action(),
             path: target.path.display().to_string(),
             media,
             before_media: applied.before_media,
-            sheets: book.sheet_names(),
-            changed,
-            more,
-            refused,
+            sheets: applied.sheets,
+            changed: applied.changed,
+            more: applied.more,
+            refused: applied.refused,
+            more_refused: applied.more_refused,
             copied_from: target
                 .copy_of
                 .as_ref()
                 .map(|(original, _)| original.display().to_string()),
-            preview: SheetPreview::of(book, shown_sheet),
+            preview: applied.preview,
             text,
         };
         (output, value)
@@ -837,27 +827,29 @@ fn cells_word(count: usize) -> &'static str {
     }
 }
 
-/// What a call did: the cells it changed, those it left to the other side, what the other side
-/// changed since the version it started from, what a read found, and the version an edit
-/// started from.
-#[derive(Default)]
-struct Applied {
-    ours: BookDiff,
-    refused: Vec<Refused>,
-    theirs: Option<BookDiff>,
-    read: Option<Value>,
-    before_media: Option<StoredMedia>,
+/// `items` joined by `separator`, then how many more there are.
+fn noted(items: &[String], more: usize, separator: &str) -> String {
+    let listed = items.join(separator);
+    match more {
+        0 => listed,
+        more => format!("{listed}{separator}and {more} more"),
+    }
 }
 
-fn refused_cell(book: &Book, refused: &Refused) -> SheetCell {
-    SheetCell::at(
-        &book.sheet_name(refused.sheet),
-        refused.row,
-        refused.column,
-        ChangeKind::Content,
-        book.state(refused.sheet, refused.row, refused.column)
-            .as_ref(),
-    )
+/// What a call's output holds besides its version and its text.
+#[derive(Default)]
+struct Applied {
+    sheets: Vec<String>,
+    preview: Option<SheetPreview>,
+    read: Option<Value>,
+    /// The cells an edit changed, the first of them, and how many more.
+    changed: Vec<SheetCell>,
+    more: usize,
+    /// The cells an edit left as the other side changed them first, and how many more.
+    refused: Vec<SheetCell>,
+    more_refused: usize,
+    /// The version an edit started from.
+    before_media: Option<StoredMedia>,
 }
 
 /// The cell diff of each workbook this agent has seen whose file changed since, for the reminder
@@ -883,6 +875,7 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
         store,
         versions,
         cwd: ctx.permissions.project_cwd(),
+        engine: Engine::current(),
     };
     smol::unblock(move || {
         let mut reminders = Vec::new();
@@ -954,10 +947,25 @@ mod tests {
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::hosted::HostedCall;
-    use crate::code::sheet::output::{CellBefore, PREVIEW_COLUMNS, PREVIEW_ROWS};
+    use crate::code::sheet::diff::ChangeKind;
+    use crate::code::sheet::engine::tests::{SHORT, SLOW, SMALL, SMALL_MEBIBYTES, doubling, slow};
+    use crate::code::sheet::engine::{Limits, OTHER_SIDE};
+    use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
+    use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::ToolDoneEvent;
 
+    const REFUSED_CELL: &str = "Q1!B3";
+    const UNLISTED: usize = 100;
+    /// More cells than a call's output lists.
+    const LONG_CELLS: usize = MAX_LISTED_CELLS + UNLISTED;
+    const LONG_TEXT_CHARS: usize = 10_000;
+    const THEIR_COLUMN: char = 'C';
+    const OUR_COLUMN: char = 'D';
+    const THEIR_TEXT: &str = "t";
+    const OUR_TEXT: &str = "o";
+    /// The most bytes a call's output and value hold together, however long the cells it lists.
+    const MAX_CALL_OUTPUT_BYTES: usize = 1024 * 1024;
     const BOOK: &str = "budget.xlsx";
     const COPY: &str = "budget.edited.xlsx";
     const STATE: &str = "state";
@@ -995,6 +1003,7 @@ mod tests {
                 store: MediaStore::new(&state),
                 versions: ctx.code.sheets().clone(),
                 cwd: root,
+                engine: Engine::current(),
             };
             Self {
                 _dir: dir,
@@ -1593,5 +1602,87 @@ mod tests {
                 .unwrap_err(),
             SheetError::UnknownBase
         );
+    }
+
+    #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": format!("={}", "(".repeat(MAX_FORMULA_NESTING + 1))}}), SheetError::FormulaTooDeep(REFUSED_CELL.to_owned()) ; "too_deep_in_a_set")]
+    #[test_case(json!({"action": "write", "book": BOOK, "at": "Q1!A3", "grid": format!("Food,={}", "1".repeat(MAX_FORMULA_CHARS + 1))}), SheetError::FormulaTooLong(REFUSED_CELL.to_owned()) ; "too_long_in_a_write")]
+    fn a_formula_past_excel_limits_is_refused_naming_its_cell(input: Value, expected: SheetError) {
+        let project = Project::new();
+        project.created();
+        let before = fs::read(project.path(BOOK)).unwrap();
+        assert_eq!(project.call(input).unwrap_err(), expected);
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+    }
+
+    #[cfg_attr(target_os = "linux", test_case(doubling(), SMALL, SheetError::MemoryLimit(SMALL_MEBIBYTES) ; "past_the_memory_cap"))]
+    #[test_case(json!({"Q1!B3": SLOW}), SHORT, SheetError::TimeLimit(SHORT.time.as_secs()) ; "past_the_time_limit")]
+    fn a_call_past_an_engine_limit_changes_nothing(
+        cells: Value,
+        limits: Limits,
+        expected: SheetError,
+    ) {
+        let mut project = Project::new();
+        project.created();
+        project.session.engine = Engine::Entry(limits);
+        let before = fs::read(project.path(BOOK)).unwrap();
+        let stored = project.session.store.usage();
+        let seen = project.session.versions.all();
+        assert_eq!(
+            project
+                .call(json!({"action": "set", "book": BOOK, "cells": cells}))
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+        assert_eq!(project.session.store.usage(), stored);
+        assert_eq!(project.session.versions.all(), seen);
+    }
+
+    #[test]
+    fn a_turn_start_says_when_a_change_cannot_be_computed() {
+        let mut project = Project::new();
+        project.created();
+        project.session.engine = Engine::Entry(SHORT);
+        let path = project.path(BOOK);
+        fs::write(&path, slow(&fs::read(&path).unwrap())).unwrap();
+        let (seen_as, seen) = project.session.versions.all().remove(0);
+        assert_eq!(
+            project.session.changed(&seen_as, &path, &seen),
+            Some(format!(
+                "{REMINDER_OPEN}{CHANGED_HEADING}{BOOK}{CHANGED_SINCE}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
+            ))
+        );
+    }
+
+    fn long_cells(column: char, text: &str) -> Map<String, Value> {
+        (1..=LONG_CELLS)
+            .map(|row| (format!("Q1!{column}{row}"), json!(text)))
+            .collect()
+    }
+
+    #[test]
+    fn a_call_changing_and_leaving_many_long_cells_stays_within_its_output_bound() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(Value::Object(long_cells(
+            THEIR_COLUMN,
+            &THEIR_TEXT.repeat(LONG_TEXT_CHARS),
+        )));
+        let ours = OUR_TEXT.repeat(LONG_TEXT_CHARS);
+        let mut cells = long_cells(THEIR_COLUMN, &ours);
+        cells.extend(long_cells(OUR_COLUMN, &ours));
+        let (output, value) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": cells}))
+            .unwrap();
+        assert_eq!(
+            (output.changed.len(), output.more),
+            (MAX_LISTED_CELLS, UNLISTED)
+        );
+        assert_eq!(
+            (output.refused.len(), output.more_refused),
+            (MAX_LISTED_CELLS, UNLISTED)
+        );
+        let size = serde_json::to_vec(&output).unwrap().len() + value.to_string().len();
+        assert!(size < MAX_CALL_OUTPUT_BYTES, "{size}");
     }
 }

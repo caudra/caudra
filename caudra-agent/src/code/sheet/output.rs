@@ -2,12 +2,13 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, refused?, more?, copied_from?, preview?, text }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
 //! `before_media` is the version an edit started from, also in the media store. Each of
-//! `changed` and `refused` is a list of [`SheetCell`]:
-//! `{ sheet, cell, kind, input, value, error?, before? }`. A changed cell's `before` is a
-//! [`CellBefore`], `{ input, shown }`, absent when the cell was empty. `preview` is a
+//! `changed` and `refused` is a list of at most [`MAX_LISTED_CELLS`] [`SheetCell`]s, and `more`
+//! and `more_refused` count the rest: `{ sheet, cell, kind, input, value, error?, before? }`,
+//! each text cut to [`MAX_CELL_CHARS`]. A changed cell's `before` is a [`CellBefore`],
+//! `{ input, shown }`, absent when the cell was empty. `preview` is a
 //! [`SheetPreview`], `{ sheet, range, rows }`: the top-left block of the sheet the call named,
 //! or of the first sheet, as its cells show, which a card draws without loading the workbook. A
 //! sheet with no cells has none.
@@ -27,6 +28,9 @@ pub const PREVIEW_ROWS: i32 = 20;
 pub const PREVIEW_COLUMNS: i32 = 8;
 /// The most characters of one cell a [`SheetPreview`] keeps.
 pub const PREVIEW_CELL_CHARS: usize = 120;
+/// The most characters of each text a [`SheetCell`] keeps: what is typed into the cell, the text
+/// it computes to, and what it held before.
+pub const MAX_CELL_CHARS: usize = 200;
 const ELLIPSIS: char = '…';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +108,8 @@ impl SheetCell {
     pub fn of(sheet: &str, change: &CellChange) -> Self {
         Self {
             before: change.before.as_ref().map(|state| CellBefore {
-                input: state.input.clone(),
-                shown: state.shown.clone(),
+                input: marked(&state.input),
+                shown: marked(&state.shown),
             }),
             ..Self::at(
                 sheet,
@@ -127,8 +131,9 @@ impl SheetCell {
         let (input, value, error) = match state {
             None => (String::new(), Value::Null, None),
             Some(state) => match &state.value {
-                Computed::Error(code) => (state.input.clone(), Value::Null, Some(code.clone())),
-                value => (state.input.clone(), value.json(), None),
+                Computed::Error(code) => (marked(&state.input), Value::Null, Some(code.clone())),
+                Computed::Text(text) => (marked(&state.input), Value::String(marked(text)), None),
+                value => (marked(&state.input), value.json(), None),
             },
         };
         Self {
@@ -162,9 +167,12 @@ pub struct SheetOutput {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more: usize,
     /// Cells the call left alone because the other side changed them since the version it
-    /// started from, with what they hold now.
+    /// started from, with what they hold now, at most [`MAX_LISTED_CELLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<SheetCell>,
+    /// Refused cells beyond those listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_refused: usize,
     /// The file the call was asked to change, when it wrote a copy because a save would drop
     /// features the file has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +226,19 @@ fn cut(text: String) -> String {
             .take(PREVIEW_CELL_CHARS - 1)
             .chain([ELLIPSIS])
             .collect(),
+    }
+}
+
+/// `text` cut to [`MAX_CELL_CHARS`], ending in a mark that says how long it was, so a cut text
+/// never reads as the cell's own.
+fn marked(text: &str) -> String {
+    match text.char_indices().nth(MAX_CELL_CHARS) {
+        None => text.to_owned(),
+        Some((end, _)) => format!(
+            "{}{ELLIPSIS} [cut from {} characters]",
+            &text[..end],
+            text.chars().count()
+        ),
     }
 }
 

@@ -2,28 +2,53 @@
 //! time while the cells the other side changed first are refused, and a range read back as
 //! computed values.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::address::{Address, Rect, qualified};
 use super::book::{Book, CellInput, Format};
 use super::diff::{BookDiff, Computed};
-use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, grid};
+use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, formula, grid};
 
 const FORMULA: char = '=';
 const NOT_A_CELL: &str = "name one cell, such as Q1!C2; use sheet.write for a block";
 const NO_RANGE: &str = "name the cells, such as Q1!B2:C9";
 
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Edit {
     Input(CellInput),
     Format(Format),
 }
 
 /// One cell a call changes. `sheet` is the name the call gave, or `None` for the first sheet.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Planned {
     pub sheet: Option<String>,
     pub row: i32,
     pub column: i32,
     pub edit: Edit,
+}
+
+impl Planned {
+    /// The cell as the call named it: `Q1!B3`, or `B3` on the first sheet.
+    fn at(&self) -> String {
+        let cell = Rect::cell(self.row, self.column);
+        match &self.sheet {
+            Some(sheet) => qualified(sheet, &cell),
+            None => cell.a1(),
+        }
+    }
+}
+
+/// Refuses the first formula among `edits` past Excel's limits, naming its cell, before any
+/// reaches the engine.
+fn checked(edits: Vec<Planned>) -> Result<Vec<Planned>, SheetError> {
+    for planned in &edits {
+        if let Edit::Input(CellInput::Typed(text)) = &planned.edit {
+            formula::check_typed(text, || planned.at())?;
+        }
+    }
+    Ok(edits)
 }
 
 /// A cell left alone because the other side changed it since the version the call started from.
@@ -46,7 +71,7 @@ pub fn write(at: &str, text: &str) -> Result<Vec<Planned>, SheetError> {
     let address = Address::parse(at)?;
     let origin = address.rect.ok_or_else(|| SheetError::Address {
         text: at.to_owned(),
-        reason: NOT_A_CELL,
+        reason: NOT_A_CELL.into(),
     })?;
     let rows = grid::parse(text)?;
     if rows.iter().map(Vec::len).sum::<usize>() > MAX_EDIT_CELLS {
@@ -67,7 +92,7 @@ pub fn write(at: &str, text: &str) -> Result<Vec<Planned>, SheetError> {
             });
         }
     }
-    Ok(edits)
+    checked(edits)
 }
 
 fn offset(index: usize) -> Result<i32, SheetError> {
@@ -80,7 +105,7 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
     if cells.len() > MAX_EDIT_CELLS {
         return Err(SheetError::TooManyEdits);
     }
-    cells
+    let edits = cells
         .iter()
         .map(|(at, value)| {
             let address = Address::parse(at)?;
@@ -89,7 +114,7 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 .filter(|rect| rect.cells() == 1)
                 .ok_or_else(|| SheetError::Address {
                     text: at.clone(),
-                    reason: NOT_A_CELL,
+                    reason: NOT_A_CELL.into(),
                 })?;
             let input = match value {
                 Value::String(text) => CellInput::Typed(text.clone()),
@@ -109,7 +134,8 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 edit: Edit::Input(input),
             })
         })
-        .collect()
+        .collect::<Result<_, SheetError>>()?;
+    checked(edits)
 }
 
 pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> {
@@ -121,7 +147,7 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
     let address = Address::parse(range)?;
     let rect = address.rect.ok_or_else(|| SheetError::Address {
         text: range.to_owned(),
-        reason: NO_RANGE,
+        reason: NO_RANGE.into(),
     })?;
     if rect.cells() > MAX_EDIT_CELLS as u64 {
         return Err(SheetError::TooManyEdits);

@@ -6,18 +6,23 @@ pub mod archive;
 pub mod book;
 pub mod diff;
 pub mod edit;
+pub mod engine;
+pub mod formula;
 pub mod grid;
 pub mod output;
 pub mod versions;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 use caudra_files::fs::confined;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::code::gateway::MAX_RESULT_BYTES;
+use formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
 pub use book::Book;
 pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
@@ -52,11 +57,13 @@ pub const MAX_READ_BYTES: usize = MAX_RESULT_BYTES;
 /// to compare one version of them with another.
 pub const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+/// Why a call or a conversion refused a workbook. It crosses from the sheet engine's process to
+/// the one that asked, so each variant keeps what it says.
+#[derive(Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SheetError {
     #[error("{what} is {size} bytes, over the {limit}-byte limit")]
     TooLarge {
-        what: &'static str,
+        what: Cow<'static, str>,
         size: u64,
         limit: u64,
     },
@@ -85,7 +92,30 @@ pub enum SheetError {
     #[error("{0}")]
     Engine(String),
     #[error("`{text}` is not a cell or range: {reason}")]
-    Address { text: String, reason: &'static str },
+    Address {
+        text: String,
+        reason: Cow<'static, str>,
+    },
+    #[error(
+        "the formula in {0} is longer than {MAX_FORMULA_CHARS} characters, Excel's limit for one formula"
+    )]
+    FormulaTooLong(String),
+    #[error(
+        "the formula in {0} nests parentheses and braces more than {MAX_FORMULA_NESTING} levels deep, Excel's limit for one formula"
+    )]
+    FormulaTooDeep(String),
+    #[error("computing the workbook took longer than the {0}-second limit. Nothing was changed")]
+    TimeLimit(u64),
+    #[error(
+        "computing the workbook needed more than the {0} MiB memory limit. Nothing was changed"
+    )]
+    MemoryLimit(u64),
+    #[error("the spreadsheet engine stopped without an answer: {0}")]
+    EngineFailed(String),
+    #[error(
+        "the Caudra binary on disk is a different version from the one running. Restart Caudra to compute workbooks"
+    )]
+    Restart,
     #[error("grid text: {0}")]
     Grid(String),
     #[error("the workbook has no sheet named {0:?}; it has {1}")]
@@ -166,7 +196,7 @@ pub fn require_xlsx(path: &Path) -> Result<(), SheetError> {
 pub fn within_bound(size: u64) -> Result<(), SheetError> {
     match size > MAX_FILE_BYTES {
         true => Err(SheetError::TooLarge {
-            what: WORKBOOK,
+            what: WORKBOOK.into(),
             size,
             limit: MAX_FILE_BYTES,
         }),

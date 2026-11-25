@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
 
-use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_agent::code::sheet::book::{Book, CellInput};
+use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
+use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
 use http::header::CACHE_CONTROL;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -44,6 +45,8 @@ const RAISED_COST: &str = "1500";
 const RAISED_TOTAL: &str = "3000";
 /// A byte that starts no workbook in the engine's encoding.
 const NOT_ENGINE: u8 = b'x';
+const TOTAL_IN_FILE: &str = "cell B3 of xl/worksheets/sheet1.xml";
+const TOTAL_IN_ENGINE: &str = "Q1!B3";
 
 /// A workbook whose first sheet holds [`CELLS`].
 fn workbook() -> Vec<u8> {
@@ -205,6 +208,54 @@ fn a_refused_save_leaves_the_file_as_it_was(
         assert!(reply.body.contains(CHARTS), "{}", reply.body);
     }
     assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+/// [`workbook`] with a total IronCalc writes back deeper than Excel lets a formula nest: it
+/// keeps `1^1^1` as `(1^1)^1`.
+fn too_deep() -> Book {
+    let mut book = Book::load(&workbook()).unwrap();
+    let chain = format!("={}1", "1^".repeat(MAX_FORMULA_NESTING + 2));
+    book.set(0, TOTAL.0, TOTAL.1, &CellInput::Typed(chain))
+        .unwrap();
+    book.evaluate().unwrap();
+    book
+}
+
+#[test]
+fn a_workbook_past_the_formula_limits_does_not_reach_the_engine() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(BOOK), too_deep().save().unwrap()).unwrap();
+
+    let reply = fixture.get(&format!("sheet?path={BOOK}"));
+
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    let refusal = SheetError::FormulaTooDeep(TOTAL_IN_FILE.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+}
+
+#[test]
+fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = workbook();
+    fs::write(&file, &xlsx).unwrap();
+
+    let reply = save(&fixture, BOOK, &hash(&xlsx), too_deep().to_bytes());
+
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    let refusal = SheetError::FormulaTooDeep(TOTAL_IN_ENGINE.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
 }
 
 #[test]

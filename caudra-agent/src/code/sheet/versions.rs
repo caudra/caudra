@@ -123,6 +123,7 @@ mod tests {
             changed: Vec::new(),
             more: 0,
             refused: Vec::new(),
+            more_refused: 0,
             copied_from: None,
             preview: None,
             text: String::new(),

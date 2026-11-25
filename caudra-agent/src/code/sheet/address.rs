@@ -69,9 +69,9 @@ pub struct Address {
 
 impl Address {
     pub fn parse(text: &str) -> Result<Self, SheetError> {
-        let invalid = |reason| SheetError::Address {
+        let invalid = |reason: &'static str| SheetError::Address {
             text: text.to_owned(),
-            reason,
+            reason: reason.into(),
         };
         let trimmed = text.trim();
         if trimmed.is_empty() {

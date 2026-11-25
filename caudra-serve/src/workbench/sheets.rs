@@ -1,6 +1,6 @@
 //! Workbooks as the web viewer's engine loads and saves them: a worktree's `.xlsx` file, or a
 //! version a `sheet` call stored, converted to and from IronCalc's own encoding off the async
-//! runtime under the `sheet` module's bounds.
+//! runtime by the `sheet` module's engine, under its bounds and limits.
 
 use std::sync::Arc;
 
@@ -8,7 +8,8 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use caudra_agent::code::sheet::{Book, SheetError, archive, require_xlsx, within_bound};
+use caudra_agent::code::sheet::engine::Engine;
+use caudra_agent::code::sheet::{SheetError, archive, require_xlsx};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
@@ -65,31 +66,28 @@ pub(super) struct SaveQuery {
 
 /// `xlsx` in the engine's encoding, once it passed the bounds. Blocks.
 pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
-    let book = Book::load(xlsx)?;
+    let opened = Engine::current().open(xlsx)?;
     Ok(Converted {
-        bytes: book.to_bytes(),
+        bytes: opened.encoded,
         hash: hash(xlsx),
-        dropped: book.dropped().join(DROPPED_SEPARATOR),
+        dropped: opened.dropped.join(DROPPED_SEPARATOR),
     })
 }
 
-/// The `.xlsx` file the engine's encoding `engine` saves to, once the workbook passed the bounds
-/// and the file is one they let open again. Blocks.
-fn saved(engine: &[u8]) -> Result<Vec<u8>, SheetError> {
-    let xlsx = Book::from_bytes(engine)?.save()?;
-    within_bound(xlsx.len() as u64)?;
-    archive::inspect(&xlsx)?;
-    Ok(xlsx)
-}
-
-/// How a workbook the engine refused answers: past a bound, or not a workbook it reads.
+/// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
+/// or an engine that failed or belongs to another build.
 pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
     match error {
         SheetError::TooLarge { .. }
         | SheetError::Unpacked
         | SheetError::TooManyParts
-        | SheetError::TooManyCells => StatusCode::PAYLOAD_TOO_LARGE,
-        SheetError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        | SheetError::TooManyCells
+        | SheetError::FormulaTooLong(_)
+        | SheetError::FormulaTooDeep(_)
+        | SheetError::TimeLimit(_)
+        | SheetError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        SheetError::Io(_) | SheetError::EngineFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        SheetError::Restart => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }
@@ -124,7 +122,7 @@ pub(super) async fn save(
         return Err(ApiError::bad(EMPTY_PATH));
     }
     require_xlsx(query.path.as_ref()).map_err(refused)?;
-    let xlsx = spawn_blocking(move || saved(&body))
+    let xlsx = spawn_blocking(move || Engine::current().save(&body))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .map_err(refused)?;
