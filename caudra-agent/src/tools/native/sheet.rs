@@ -477,11 +477,14 @@ impl Session {
         relative_path(&path.to_string_lossy(), &self.cwd)
     }
 
-    fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, SheetError> {
-        let media = self
-            .store
+    fn put(&self, bytes: &[u8]) -> Result<StoredMedia, SheetError> {
+        self.store
             .put(bytes)
-            .map_err(|error| SheetError::Io(error.to_string()))?;
+            .map_err(|error| SheetError::Io(error.to_string()))
+    }
+
+    fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, SheetError> {
+        let media = self.put(bytes)?;
         self.versions.see(path, media.sha256.clone());
         Ok(media)
     }
@@ -560,6 +563,7 @@ impl Session {
             refused => refused?,
         };
         let ours = changes(&before, &book.snapshot());
+        let before_media = self.put(&current)?;
         let bytes = match ours.is_empty() && source == target.path {
             true => current,
             false => {
@@ -578,6 +582,7 @@ impl Session {
             refused,
             theirs,
             read: None,
+            before_media: Some(before_media),
         };
         let text = self.report(call, target, &book, &applied);
         Ok(self.finish(call, target, &book, media, applied, text))
@@ -742,6 +747,7 @@ impl Session {
             action: call.action(),
             path: target.path.display().to_string(),
             media,
+            before_media: applied.before_media,
             sheets: book.sheet_names(),
             changed,
             more,
@@ -765,13 +771,15 @@ fn cells_word(count: usize) -> &'static str {
 }
 
 /// What a call did: the cells it changed, those it left to the other side, what the other side
-/// changed since the version it started from, and what a read found.
+/// changed since the version it started from, what a read found, and the version an edit
+/// started from.
 #[derive(Default)]
 struct Applied {
     ours: BookDiff,
     refused: Vec<Refused>,
     theirs: Option<BookDiff>,
     read: Option<Value>,
+    before_media: Option<StoredMedia>,
 }
 
 fn refused_cell(book: &Book, refused: &Refused) -> SheetCell {
@@ -852,7 +860,7 @@ mod tests {
     use zip::{ZipArchive, ZipWriter};
 
     use super::*;
-    use crate::code::sheet::output::{PREVIEW_COLUMNS, PREVIEW_ROWS};
+    use crate::code::sheet::output::{CellBefore, PREVIEW_COLUMNS, PREVIEW_ROWS};
 
     const BOOK: &str = "budget.xlsx";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
@@ -1038,6 +1046,72 @@ mod tests {
         assert!(output.text.contains("charts, macros"), "{}", output.text);
         let book = Book::load(&fs::read(copy).unwrap()).unwrap();
         assert_eq!(book.state(0, 4, 2).unwrap().shown, "1510");
+    }
+
+    #[test]
+    fn an_edit_keeps_the_version_it_started_from_and_what_its_cells_held() {
+        let project = Project::new();
+        let (created, _) = project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+            .unwrap();
+        assert_eq!(created.before_media, None);
+        let (written, _) = project
+            .call(json!({"action": "write", "book": BOOK, "at": "Q1!A1", "grid": BUDGET}))
+            .unwrap();
+        assert_eq!(written.before_media, Some(created.media));
+        assert!(written.changed.iter().all(|cell| cell.before.is_none()));
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let started = fs::read(project.path(BOOK)).unwrap();
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        let before = output.before_media.unwrap();
+        assert_eq!(before.sha256, MediaHash::of(&started));
+        assert_eq!(
+            fs::read(project.session.store.path(&before.sha256)).unwrap(),
+            started
+        );
+        let held = |input: &str, shown: &str| {
+            Some(CellBefore {
+                input: input.to_owned(),
+                shown: shown.to_owned(),
+            })
+        };
+        let befores: Vec<(&str, Option<CellBefore>)> = output
+            .changed
+            .iter()
+            .map(|cell| (cell.cell.as_str(), cell.before.clone()))
+            .collect();
+        assert_eq!(
+            befores,
+            [
+                ("B3", held("300", "300")),
+                ("B4", held("=SUM(B2:B3)", "1650"))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_edit_of_a_copy_started_from_the_original() {
+        let project = Project::new();
+        project.created();
+        let lossy = with_parts(
+            &fs::read(project.path(BOOK)).unwrap(),
+            &["xl/charts/chart1.xml"],
+        );
+        fs::write(project.path(BOOK), &lossy).unwrap();
+        let edit = |cost: u32| {
+            project
+                .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": cost}}))
+                .unwrap()
+                .0
+        };
+        let first = edit(310);
+        assert_eq!(
+            first.before_media.map(|media| media.sha256),
+            Some(MediaHash::of(&lossy))
+        );
+        assert_eq!(edit(320).before_media, Some(first.media));
     }
 
     #[test_case("budget.ods", SheetError::Ods ; "ods")]
