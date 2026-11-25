@@ -2,10 +2,11 @@ import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactN
 import { cn } from "cn"
 import {
   AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, MoreHorizontalIcon,
-  PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon,
+  PencilIcon, PlusIcon, RefreshCwIcon, StickyNoteIcon, Trash2Icon, UploadIcon,
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { isSidecar, originalPath } from "@/annotate/sidecar"
 import { worktreeKey } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
@@ -25,6 +26,7 @@ import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
+import { useNotesFilesShown } from "./files-view-setting"
 import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
@@ -44,6 +46,8 @@ const OWN_MENU = `${TREE_ROW}, [role="menu"]`
 const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
 const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
 const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
+export const HAS_NOTES = "Has notes"
+export const SHOW_NOTES_FILES = "Show notes files"
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -85,7 +89,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const key = keyOf(worktree)
     reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && within(from, tab.path), [])
   }
-  const rows = useMemo(() => projectTree(children, expanded, order ?? "name"), [children, expanded, order])
+  const [notesShown, setNotesShown] = useNotesFilesShown()
+  const rows = useMemo(() => projectTree(children, expanded, order ?? "name", notesShown), [children, expanded, order, notesShown])
   const keys = useMemo(() => rows.map(row => row.path), [rows])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const drafted = Object.values(workbench.documents).filter(document => dirty(document) || document.saving).map(document => document.path).join("\n")
@@ -152,9 +157,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     await settle(moved)
     undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
   } })
-  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn. */
+  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn.
+   * A file's notes go with it, so a notes file picked beside its file is left to it. */
   const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: () => settling(async () => {
-    for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
+    const picked = new Set(targets.map(target => target.path))
+    const deleted = targets.filter(target => !isSidecar(target.path) || !picked.has(originalPath(target.path)))
+    for (const { path } of deleted.toSorted((a, b) => b.depth - a.depth)) {
       await client.delete(path, includeIgnored)
       closeTabs(path)
     }
@@ -195,6 +203,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Item onSelect={() => { void refresh() }}><RefreshCwIcon />Refresh</Item>
         <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}><ChevronsDownUpIcon />Collapse all folders</Item>
         <Checkbox inset checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
+        <Checkbox inset checked={notesShown} onCheckedChange={checked => setNotesShown(checked === true)}>{SHOW_NOTES_FILES}</Checkbox>
       </>
     }
     const targets = targetsOf(row)
@@ -364,6 +373,7 @@ const FileRow = memo(function FileRow({ row, index, top, height, status, tabbabl
         {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
         <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
         <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
+        {row.annotated && <span role="img" aria-label={HAS_NOTES} title={HAS_NOTES} className="flex shrink-0 text-muted-foreground"><StickyNoteIcon className="size-3" /></span>}
         {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}
       </button>
       <span className={cn(ON_HOVER, "has-data-[state=open]:opacity-100")}>

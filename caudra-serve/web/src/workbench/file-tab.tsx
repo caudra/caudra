@@ -19,6 +19,7 @@ const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("#web/media/preview"))
 const BinaryFile = lazy(() => import("./binary-file"))
+const ImageNotes = lazy(() => import("./image-notes"))
 const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
@@ -98,7 +99,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {media && !sourceOpen ? shown && <Preview key={`${path}:${document.snapshot.hash}`} item={media} />
+      {media && !sourceOpen ? shown && (media.kind === "image"
+        ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
+        : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>

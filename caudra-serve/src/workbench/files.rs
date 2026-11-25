@@ -1,9 +1,10 @@
 use std::fs::File;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -40,6 +41,8 @@ const SANDBOX: &str = "sandbox; default-src 'none'";
 pub(super) const WEAK_PREFIX: &str = "W/";
 const ANY_TAG: &str = "*";
 const TAG_SEPARATOR: char = ',';
+/// Names the notes the web workbench keeps beside a file: `photo.png.caudra.json`.
+const SIDECAR_SUFFIX: &str = ".caudra.json";
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
@@ -74,6 +77,15 @@ pub(super) struct WriteRequest {
     path: String,
     contents: String,
     expected_hash: String,
+    #[serde(default)]
+    include_ignored: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BytesQuery {
+    path: String,
+    /// The hash of the file the bytes replace. Without one they make a new file.
+    expected_hash: Option<String>,
     #[serde(default)]
     include_ignored: bool,
 }
@@ -446,6 +458,42 @@ pub(super) async fn write(
     .await
 }
 
+/// Writes the request body to `path` as it is, the way [`write`] writes text: over the file whose
+/// hash is `expected_hash`, else, without one, as a new file that never replaces an entry there,
+/// with any missing folders made. Either way the file appears whole or not at all.
+pub(super) async fn write_bytes(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<BytesQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<HashReply>), ApiError> {
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return Err(confined::Error::TooLarge.into());
+    }
+    run(state, id, Access::Write, move |root, _| {
+        if query.path.is_empty() {
+            return Err(ApiError::bad(EMPTY_PATH));
+        }
+        let status = match &query.expected_hash {
+            Some(expected) => {
+                require_file(root, &query.path, query.include_ignored)?;
+                let original = root.read(&query.path)?;
+                if hash(&original) != *expected {
+                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+                }
+                root.replace_bytes(&query.path, &body, &original)?;
+                StatusCode::OK
+            }
+            None => {
+                root.upload(&query.path, body.as_ref(), false)?;
+                StatusCode::CREATED
+            }
+        };
+        Ok((status, Json(HashReply { hash: hash(&body) })))
+    })
+    .await
+}
+
 pub(super) async fn create(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -478,9 +526,28 @@ pub(super) async fn rename(
 ) -> Result<StatusCode, ApiError> {
     run(state, id, Access::Write, move |root, _| {
         root.rename(&request.from, &request.to)?;
+        follow_sidecar(
+            root.rename(&sidecar(&request.from), &sidecar(&request.to)),
+            &request.from,
+        );
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// The file beside `path` where the web workbench keeps its notes on it.
+fn sidecar(path: &str) -> String {
+    format!("{path}{SIDECAR_SUFFIX}")
+}
+
+/// Logs a sidecar that could not follow its file. The file itself already
+/// moved or went, so the request still succeeds.
+fn follow_sidecar(result: Result<(), confined::Error>, path: &str) {
+    match result {
+        Ok(()) => {}
+        Err(confined::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(path, %error, "the notes beside a file did not follow it"),
+    }
 }
 
 pub(super) async fn delete(
@@ -494,6 +561,7 @@ pub(super) async fn delete(
         }
         root.entry_path(&request.path, request.include_ignored)?;
         root.delete(&request.path)?;
+        follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
         Ok(StatusCode::NO_CONTENT)
     })
     .await

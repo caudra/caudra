@@ -1,0 +1,128 @@
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+
+import type { Mark } from "./marks"
+import {
+  SIDECAR_FORMAT,
+  SIDECAR_VERSION,
+  annotated,
+  describeSidecar,
+  isSidecar,
+  originalPath,
+  parseSidecar,
+  serializeSidecar,
+  sidecarMarks,
+  sidecarPath,
+  type Sidecar,
+  type SidecarSource
+} from "./sidecar"
+
+interface Case {
+  name: string
+  sidecar: unknown
+  description: string[] | null
+}
+
+const SHARED_CASES = new URL("../../../../../caudra-workcell/testdata/annotation-sidecars.json", import.meta.url)
+const CASES: Case[] = JSON.parse(readFileSync(SHARED_CASES, "utf8"))
+const CREATED = "2026-11-24T10:00:00.000Z"
+const LATER = "2026-11-25T08:30:00.000Z"
+const SOURCE: SidecarSource = { name: "photo.png", sha256: "a".repeat(64), media: "image", width: 640, height: 480 }
+const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 30, height: 40 }
+const ARROW: Mark = { kind: "arrow", color: "blue", size: "small", from: { x: 0, y: 0 }, to: { x: 50, y: 60 } }
+const MARKER: Mark = { kind: "marker", color: "green", size: "large", at: { x: 5, y: 6 }, n: 1 }
+const TEXT_ONLY = { id: "agent-1", text: "check the logo", created: CREATED, target: { type: "image" as const, box: { x: 1, y: 2, width: 3, height: 4 } }, marks: [] }
+
+function sidecar(extra: object = {}): Sidecar {
+  return {
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: SOURCE,
+    notes: [
+      { id: "n1", text: "too far left", created: CREATED, target: { type: "image", box: { x: 10, y: 20, width: 30, height: 40 } }, marks: [BOX], reviewer: "ada" },
+      { id: "n2", created: CREATED, target: { type: "image", box: { x: 50, y: 60, width: 0, height: 0 } }, marks: [ARROW] }
+    ],
+    ...extra
+  }
+}
+
+test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s reads the same in both describers", (_name, { sidecar, description }) => {
+  const read = parseSidecar(JSON.stringify(sidecar))
+  expect(read && describeSidecar(read.sidecar).split("\n")).toEqual(description)
+})
+
+test.each([
+  ["photo.png", "photo.png.caudra.json"],
+  ["shots/a b.webp", "shots/a b.webp.caudra.json"]
+])("%p keeps its notes in %p", (original, path) => {
+  expect(sidecarPath(original)).toBe(path)
+  expect(isSidecar(path)).toBe(true)
+  expect(originalPath(path)).toBe(original)
+})
+
+test.each(["photo.png", ".caudra.json", "photo.caudra.json.bak"])("%p is no sidecar", (path) => {
+  expect(isSidecar(path)).toBe(false)
+})
+
+test.each(["{", "null", "[]"])("%p is unreadable", (text) => {
+  expect(parseSidecar(text)).toBeNull()
+})
+
+test("a newer version opens read-only", () => {
+  expect(parseSidecar(serializeSidecar(sidecar({ version: SIDECAR_VERSION + 1 })))?.readOnly).toBe(true)
+  expect(parseSidecar(serializeSidecar(sidecar()))?.readOnly).toBe(false)
+})
+
+test("fields this version does not know survive a read, an edit and a write", () => {
+  const read = parseSidecar(serializeSidecar(sidecar({ app: { theme: "dark" } })))!
+  const edited = annotated(read.sidecar, sidecarMarks(read.sidecar), SOURCE, LATER)
+  const written = JSON.parse(serializeSidecar(edited))
+  expect(written.app).toEqual({ theme: "dark" })
+  expect(written.notes[0].reviewer).toBe("ada")
+})
+
+test("unchanged marks keep their notes as they were", () => {
+  const original = sidecar()
+  expect(annotated(original, sidecarMarks(original), SOURCE, LATER)).toEqual(original)
+})
+
+test("a moved mark keeps its note, whose area follows it", () => {
+  const original = sidecar()
+  const [box, arrow] = sidecarMarks(original)
+  const moved = { ...box, x: 100, y: 200 }
+  const notes = annotated(original, [moved, arrow], SOURCE, LATER).notes
+  expect(notes[0]).toMatchObject({ id: "n1", text: "too far left", created: CREATED, target: { box: { x: 100, y: 200, width: 30, height: 40 } } })
+  expect(notes[0].marks).toEqual([{ ...BOX, x: 100, y: 200 }])
+})
+
+test("a new mark becomes a note of its own, numbered after the others", () => {
+  const original = sidecar()
+  const notes = annotated(original, [...sidecarMarks(original), MARKER], SOURCE, LATER).notes
+  expect(notes.at(-1)).toEqual({ id: "n3", created: LATER, target: { type: "image", box: { x: 5, y: 6, width: 0, height: 0 } }, marks: [MARKER] })
+})
+
+test("a note goes once its marks are erased, and one without marks stays", () => {
+  const original = { ...sidecar(), notes: [...sidecar().notes, TEXT_ONLY] }
+  const [, arrow] = sidecarMarks(original)
+  expect(annotated(original, [arrow], SOURCE, LATER).notes.map((note) => note.id)).toEqual(["n2", "agent-1"])
+})
+
+test("a first edit starts a sidecar for the image", () => {
+  expect(annotated(null, [BOX], SOURCE, CREATED)).toEqual({
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: SOURCE,
+    notes: [{ id: "n1", created: CREATED, target: { type: "image", box: { x: 10, y: 20, width: 30, height: 40 } }, marks: [BOX] }]
+  })
+})
+
+test("an edit records the image as it is now", () => {
+  const changed = { ...SOURCE, sha256: "b".repeat(64), width: 800 }
+  expect(annotated(sidecar(), sidecarMarks(sidecar()), changed, LATER).source).toEqual(changed)
+})
+
+test("the tags that tie marks to notes never reach the file", () => {
+  const original = sidecar()
+  expect(JSON.parse(serializeSidecar(annotated(original, sidecarMarks(original), SOURCE, LATER)))).toEqual(JSON.parse(serializeSidecar(original)))
+  expect(Object.getOwnPropertySymbols(annotated(original, sidecarMarks(original), SOURCE, LATER).notes[0].marks[0])).toEqual([])
+})

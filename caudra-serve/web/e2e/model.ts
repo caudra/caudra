@@ -147,6 +147,10 @@ export const MEDIA_SIDE_ANSWER = "The side chart shows build throughput."
 const viewFixture = { tool: { name: "view_image", arguments: { path: MEDIA_FIXTURE } } }
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
 export const PREVIEWS_REPLY = "The shared preview files are ready."
+export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
+export const ARTIFACTS_REPLY = "The release dashboard has two versions."
+export const ARTIFACTS_TITLE = "Release dashboard"
+export const artifactPage = (version: number) => `<!doctype html><html><body><h1 id="version">Dashboard version ${version}</h1></body></html>`
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -434,6 +438,11 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(PREVIEW_HTML)}, { title: "Themed build report" })` } } },
     { text: PREVIEWS_REPLY },
+  ] },
+  { prompt: ARTIFACTS_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    ...[1, 2].map((version) => ({ tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })` } } })),
+    { text: ARTIFACTS_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,

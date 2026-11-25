@@ -1,0 +1,227 @@
+import { lazy, Suspense, useEffect, useMemo, useState } from "react"
+import { ArrowLeftIcon, AtSignIcon, FolderInputIcon, LayersIcon } from "lucide-react"
+import { toast } from "sonner"
+
+import { usePanel } from "#web/router"
+import { useApp } from "@/store"
+import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
+import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
+import { toBase64 } from "@/lib/base64"
+import { randomId } from "@/lib/random-id"
+import { ARTIFACTS_PANEL, artifactFileName, selectArtifact, sessionArtifacts, type Artifact } from "@/media/artifacts"
+import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
+import { mediaUrl } from "@/media/schema"
+import { sourceUrl } from "@/media/source"
+import { SaveToDialog } from "#web/workbench/save-as-dialog"
+import { useAddToChat } from "#web/workbench/open"
+import { worktreeRefOf } from "#web/workbench/use-worktree"
+import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
+import { MediaProvider, useMediaTarget, useMediaWorktree } from "./context"
+import { mediaError, mediaRequest } from "./client"
+import { Download } from "./download"
+import { boundedBlob } from "./resource"
+
+const Preview = lazy(() => import("./preview"))
+
+export const ARTIFACTS = "Artifacts"
+export const SAVE_TO_PROJECT = "Save to project"
+export const ATTACH_TO_CHAT = "Attach to chat"
+export const SHOW_LATEST = "Show latest"
+export const NO_ARTIFACTS = "Pages, images, and files from this conversation show here."
+const SAVE_BYTES = 8 * 1024 * 1024
+const TOO_LARGE_TO_SAVE = "This file is over the 8 MiB a project copy can hold."
+const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
+const NO_TRANSCRIPTS: never[] = []
+
+type Saving = { item: MediaItem; blob: Blob }
+type StrayMedia = { item?: MediaItem; error?: string }
+
+/** The session's artifacts, one at a time in a viewer, or all of them in a list. */
+export default function ArtifactsPanel() {
+  const { search, sessionId, setPanel } = usePanel()
+  const { node, instance } = useMediaTarget(sessionId)
+  const online = useApp((state) => state.connection === "online")
+  const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
+  const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
+  const artifacts = useMemo(() => sessionArtifacts(itemsOf({ entities, turns })), [entities, turns])
+  const selection = selectArtifact(artifacts, search)
+  const stray = useStrayMedia(selection === null ? search.media : undefined, node, instance)
+  const [listing, setListing] = useState(false)
+  if (!online) return <p className="media-placeholder">Sign in to view media.</p>
+  const version = selection?.artifact.versions[selection.version]
+  const shown = version?.item ?? stray.item
+  const item = shown?.source?.type === "media"
+    ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node, instance: shown.source.instance ?? instance } }
+    : shown
+  const show = (artifact: Artifact) => {
+    setListing(false)
+    setPanel(ARTIFACTS_PANEL, { artifact: artifact.id, media: undefined })
+  }
+  const body = (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel" {...{ [ARTIFACTS_PANEL_ATTRIBUTE]: "" }}>
+      <div className="media-toolbar shrink-0 border-b">
+        <button className="media-action" aria-expanded={listing} onClick={() => setListing(!listing)}>
+          {listing ? <ArrowLeftIcon className="size-4" /> : <LayersIcon className="size-4" />}
+          {`${ARTIFACTS} (${artifacts.length})`}
+        </button>
+        {!listing && selection && selection.artifact.versions.length > 1 && (
+          <>
+            <select
+              aria-label="Version"
+              className="h-8 rounded-md border bg-background px-2 text-xs"
+              value={selection.version}
+              onChange={(event) => {
+                const chosen = Number(event.target.value)
+                const latest = chosen === selection.artifact.versions.length - 1
+                setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
+              }}
+            >
+              {selection.artifact.versions.map((entry, index) => (
+                <option key={entry.origin} value={index}>
+                  {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
+                </option>
+              ))}
+            </select>
+            {selection.pinned && selection.version < selection.artifact.versions.length - 1 && (
+              <button className="media-action" onClick={() => show(selection.artifact)}>{SHOW_LATEST}</button>
+            )}
+          </>
+        )}
+        {!listing && item && <ArtifactActions item={item} />}
+      </div>
+      {listing ? (
+        <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
+      ) : item ? (
+        <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
+          <Preview key={version ? `${selection?.artifact.id}:${version.origin}` : search.media} item={item} />
+        </Suspense>
+      ) : (
+        <p className="media-placeholder" role="status">
+          {search.media ? (stray.error ?? "Loading preview…") : NO_ARTIFACTS}
+        </p>
+      )}
+    </div>
+  )
+  return sessionId ? <MediaProvider transcripts={NO_TRANSCRIPTS} sessionId={sessionId}>{body}</MediaProvider> : body
+}
+
+function ArtifactList({ artifacts, current, show }: { artifacts: Artifact[]; current: string | null; show: (artifact: Artifact) => void }) {
+  if (artifacts.length === 0) return <p className="media-placeholder">{NO_ARTIFACTS}</p>
+  return (
+    <ul aria-label={ARTIFACTS} className="min-h-0 flex-1 overflow-y-auto p-2">
+      {artifacts.map((artifact) => (
+        <li key={artifact.id}>
+          <button
+            className="flex w-full min-w-0 flex-col rounded-md px-3 py-2 text-left hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-[current=true]:bg-accent"
+            aria-current={artifact.id === current}
+            onClick={() => show(artifact)}
+          >
+            <span className="truncate text-sm">{artifact.title}</span>
+            <span className="text-xs text-muted-foreground">
+              {MEDIA_CAPABILITIES[artifact.kind].label}
+              {artifact.versions.length > 1 ? ` · ${artifact.versions.length} versions` : ""}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/** Download, Save to project, and Attach to chat, as far as the kind of `item` allows. */
+function ArtifactActions({ item }: { item: MediaItem }) {
+  const source = item.source
+  const capabilities = MEDIA_CAPABILITIES[item.kind]
+  const { sessionId } = usePanel()
+  const worktree = useMediaWorktree(sessionId)
+  const { node, instance } = useMediaTarget(sessionId)
+  const addToChat = useAddToChat()
+  const openFile = useApp((state) => state.openFile)
+  const [saving, setSaving] = useState<Saving | null>(null)
+  const [busy, setBusy] = useState(false)
+  if (!source || source.type === "base64") return null
+  const read = async (limit: number, tooLarge: string) => {
+    const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node, instance)), limit)
+    if (truncated) throw new Error(tooLarge)
+    return blob
+  }
+  const run = (action: () => Promise<unknown>) => () => {
+    setBusy(true)
+    action()
+      .catch((error: unknown) => toast.error(mediaError(error)))
+      .finally(() => setBusy(false))
+  }
+  const attach = async () => {
+    const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
+    const blob = await read(limit + 1, TOO_LARGE_TO_ATTACH)
+    const name = artifactFileName(item, blob.type)
+    let attachment: Attachment
+    if (capabilities.attach === "image") {
+      const refusal = imageRefusal(blob)
+      if (refusal) throw new Error(refusal)
+      attachment = { id: randomId(), kind: "image", name, size: blob.size, mimeType: blob.type, data: toBase64(new Uint8Array(await blob.arrayBuffer())) }
+    } else {
+      attachment = { ...textAttachment(await blob.text()), name }
+    }
+    addToChat(attachment)
+  }
+  return (
+    <div className="ml-auto flex flex-wrap items-center gap-1">
+      <Download source={source} title={artifactFileName(item)} />
+      {capabilities.save && source.type === "media" && (
+        <button
+          className="media-action"
+          disabled={busy}
+          onClick={run(async () => setSaving({ item, blob: await read(SAVE_BYTES + 1, TOO_LARGE_TO_SAVE) }))}
+        >
+          <FolderInputIcon className="size-4" />
+          {SAVE_TO_PROJECT}
+        </button>
+      )}
+      {capabilities.attach && sessionId && (
+        <button className="media-action" disabled={busy} onClick={run(attach)}>
+          <AtSignIcon className="size-4" />
+          {ATTACH_TO_CHAT}
+        </button>
+      )}
+      {saving && (
+        <SaveToDialog
+          title={SAVE_TO_PROJECT}
+          description={`Pick where a copy of ${saving.item.title} goes. Caudra makes any missing folders.`}
+          suggested={artifactFileName(saving.item, saving.blob.type)}
+          write={(client, path, hash) => client.writeBytes(path, saving.blob, hash, true)}
+          saved={(target, path) => {
+            setSaving(null)
+            toast.success(`Saved ${path}`, { action: { label: "Open", onClick: () => openFile(worktreeRefOf(target), path) } })
+          }}
+          close={() => setSaving(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+/** A stored media hash a link names that this session's artifacts do not hold, read from the
+ * media store. */
+function useStrayMedia(hash: string | undefined, node: MediaSource["node"], instance: string | undefined): StrayMedia {
+  const online = useApp((state) => state.connection === "online")
+  const [resolved, setResolved] = useState<({ hash: string } & StrayMedia) | null>(null)
+  useEffect(() => {
+    if (!hash || !online) return
+    const controller = new AbortController()
+    void mediaRequest(mediaUrl(hash, node, instance), { method: "HEAD", signal: controller.signal })
+      .then((response) => {
+        const source = { type: "media" as const, node, instance, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
+        const kind = previewKind({ contentType: response.headers.get("content-type")?.split(";")[0] })
+        if (!kind) throw new Error("This media format cannot be previewed.")
+        const title = `${kind.toUpperCase()} preview`
+        const item: MediaItem = kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
+        if (!controller.signal.aborted) setResolved({ hash, item })
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
+      })
+    return () => controller.abort()
+  }, [hash, online, node, instance])
+  return resolved !== null && resolved.hash === hash ? resolved : {}
+}

@@ -221,7 +221,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     await expect(frame.contentFrame().locator("#details")).not.toBeVisible()
     expect((await box.boundingBox())!.height).toBe(manualHeight)
   }
-  await inline.getByRole("button", { name: "Open in Preview" }).click()
+  await inline.getByRole("button", { name: "Open in Artifacts" }).click()
   await page.reload()
   await expect(
     page.getByTestId("media-panel").locator("iframe").contentFrame().locator("#theme")

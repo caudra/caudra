@@ -73,6 +73,7 @@ mod hunk;
 mod intel;
 mod overview;
 mod upload;
+mod write_bytes;
 
 const FILE: &str = "hello.txt";
 const CLONE: &str = "clone";
@@ -97,6 +98,10 @@ const BINARY: &[u8] = b"binary\0contents";
 const AFTER_NUL: &[u8] = b"binary\0contentz";
 const AFTER_NUL_DIFFERS_AT: u64 = 14;
 const IMAGE: &str = "image.png";
+const IMAGE_NOTES: &str = "image.png.caudra.json";
+const MOVED_IMAGE: &str = "shots/shot.png";
+const MOVED_NOTES: &str = "shots/shot.png.caudra.json";
+const NOTES: &str = "{\"notes\": []}";
 const GITATTRIBUTES: &str = ".gitattributes";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const OTHER_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDX";
@@ -552,6 +557,49 @@ fn in_root_links_read_and_write_targets_but_delete_only_the_link(directory: bool
         fs::read_to_string(fixture.root.path().join("src/file.txt")).unwrap(),
         CHANGED
     );
+}
+
+#[test_case(false; "into_a_free_place")]
+#[test_case(true; "beside_notes_already_there")]
+fn a_renamed_file_takes_its_notes_along_unless_notes_are_in_the_way(occupied: bool) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join(MOVED_IMAGE).parent().unwrap()).unwrap();
+    fs::write(root.join(IMAGE), ORIGINAL).unwrap();
+    fs::write(root.join(IMAGE_NOTES), NOTES).unwrap();
+    if occupied {
+        fs::write(root.join(MOVED_NOTES), CHANGED).unwrap();
+    }
+
+    let reply = fixture.post("rename", json!({"from": IMAGE, "to": MOVED_IMAGE}));
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(root.join(MOVED_IMAGE)).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(root.join(IMAGE_NOTES).exists(), occupied);
+    assert_eq!(
+        fs::read_to_string(root.join(MOVED_NOTES)).unwrap(),
+        if occupied { CHANGED } else { NOTES }
+    );
+}
+
+#[test_case(true; "with_notes")]
+#[test_case(false; "without_notes")]
+fn a_deleted_file_takes_its_notes_along(notes: bool) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(root.join(IMAGE), ORIGINAL).unwrap();
+    if notes {
+        fs::write(root.join(IMAGE_NOTES), NOTES).unwrap();
+    }
+
+    let reply = fixture.post("delete", json!({"path": IMAGE}));
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert!(!root.join(IMAGE).exists());
+    assert!(!root.join(IMAGE_NOTES).exists());
 }
 
 #[cfg(unix)]

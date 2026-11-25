@@ -6,10 +6,10 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE } from "@/lib/node"
-import { PLACE_SEPARATOR, worktreeName } from "@/projects/api"
+import { PLACE_SEPARATOR, worktreeName, type Worktree } from "@/projects/api"
 import { everyProject, hubName, nodeLabel, useApp } from "@/store"
 import { CAUDRA_TITLES } from "./caudra-panel"
-import { WorkbenchError } from "@/workbench/client"
+import { WorkbenchError, type FileRead } from "@/workbench/client"
 import { extensionFor } from "./language"
 import { browsable } from "@/workbench/model"
 import { errorMessage } from "@/lib/error-message"
@@ -24,11 +24,25 @@ const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-ba
 const WORKTREE_PLACE = "worktree"
 const NO_WORKTREES = "Add a project first, then save the file in it or one of its worktrees."
 const UNTITLED_STEM = "untitled"
+const EXISTS = 409
 
 type Saving = { id: TabId; close?: boolean }
 type Place = typeof WORKTREE_PLACE | CaudraKind
 type Untitled = Extract<CenterTab, { kind: "untitled" }>
+export type SaveClient = ReturnType<typeof useWorkbenchClient>
 
+/** What {@link SaveToDialog} saves, and where it says so. */
+export interface SaveTo {
+  title: string
+  description: string
+  suggested: string
+  /** Writes the file at `path`: a new one when `hash` is null, else over the file whose hash it is. */
+  write: (client: SaveClient, path: string, hash: string | null) => Promise<unknown>
+  /** Why the file read at a path cannot be replaced, if it cannot. */
+  refuse?: (read: FileRead) => string | null
+  saved: (target: Worktree, path: string) => void
+  close: () => void
+}
 
 function joined(...parts: string[]): string {
   return parts.map(part => part.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/")
@@ -46,9 +60,37 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   const setSavingAs = useApp(state => state.setSavingAs)
   const replaceTab = useApp(state => state.replaceCenterTab)
   const dropTab = useApp(state => state.dropCenterTab)
-  const setCaudraMounts = useApp(state => state.setCaudraMounts)
   const drafts = useApp(state => state.untitled)
   const shown = useApp(state => state.shownLanguage[saving.id])
+  const [suggested, setSuggested] = useState(`${UNTITLED_STEM}-${tab.number}`)
+
+  useEffect(() => {
+    let current = true
+    void extensionFor(tab.language ?? shown).then(extension => { if (current) setSuggested(`${UNTITLED_STEM}-${tab.number}.${extension}`) })
+    return () => { current = false }
+  }, [tab.language, shown, tab.number])
+
+  const text = () => drafts.text(tab.nonce)
+  return <SaveToDialog
+    title={SAVE_AS_TITLE}
+    description={`Pick where ${untitledTitle(tab)} goes. Caudra makes any missing folders.`}
+    suggested={suggested}
+    write={(client, path, hash) => hash === null ? client.createFile(path, text()) : client.write(path, text(), hash, true)}
+    refuse={read => read.status !== 304 && read.binary ? BINARY_TARGET : null}
+    saved={(target, path) => {
+      drafts.drop(tab.nonce)
+      if (saving.close) dropTab(saving.id)
+      else replaceTab(saving.id, { kind: "file", ...worktreeRefOf(target), path, ...(tab.language === undefined ? {} : { language: tab.language }) })
+      setSavingAs(null)
+    }}
+    close={() => setSavingAs(null)}
+  />
+}
+
+/** Asks which worktree, folder and name a file goes to, then writes it there. A file already
+ * there is replaced only once the person confirms, and only as it was when they did. */
+export function SaveToDialog({ title, description, suggested, write, refuse, saved, close }: SaveTo) {
+  const setCaudraMounts = useApp(state => state.setCaudraMounts)
   const projects = useApp(useShallow(everyProject))
   const worktrees = projects.flatMap(browsable)
   const machines = useApp(useShallow(state => Object.fromEntries(projects.map(project => {
@@ -65,7 +107,6 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   const parentClient = useWorkbenchClient(parent?.id ?? "", parent ? nodeOf(parent) : undefined, parent?.instance)
   const [folder, setFolder] = useState("")
   const [name, setName] = useState<string | null>(null)
-  const [suggested, setSuggested] = useState(`${UNTITLED_STEM}-${tab.number}`)
   const [folders, setFolders] = useState<string[]>([])
   const [replacing, setReplacing] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -73,11 +114,6 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   const listId = useId()
   const remote = Object.keys(machines).some(node => node !== SELF_NODE)
 
-  useEffect(() => {
-    let current = true
-    void extensionFor(tab.language ?? shown).then(extension => { if (current) setSuggested(`${UNTITLED_STEM}-${tab.number}.${extension}`) })
-    return () => { current = false }
-  }, [tab.language, shown, tab.number])
   useEffect(() => {
     if (!parent) return
     let current = true
@@ -100,14 +136,6 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
 
   const fileName = name ?? suggested
   const path = joined(folder, fileName)
-  const close = () => setSavingAs(null)
-  const saved = () => {
-    if (!target) return
-    drafts.drop(tab.nonce)
-    if (saving.close) dropTab(saving.id)
-    else replaceTab(saving.id, { kind: "file", ...worktreeRefOf(target), path, ...(tab.language === undefined ? {} : { language: tab.language }) })
-    close()
-  }
   const perform = (run: () => Promise<void>) => {
     if (busy) return
     setBusy(true)
@@ -115,19 +143,22 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
     void run().catch((failure: unknown) => setError(errorMessage(failure))).finally(() => setBusy(false))
   }
   const create = () => perform(async () => {
+    if (!target) return
     try {
-      await client.createFile(path, drafts.text(tab.nonce))
-      saved()
+      await write(client, path, null)
+      saved(target, path)
     } catch (failure) {
-      if (!(failure instanceof WorkbenchError) || failure.status !== 409) throw failure
+      if (!(failure instanceof WorkbenchError) || failure.status !== EXISTS) throw failure
       setReplacing(path)
     }
   })
   const replace = (replaced: string) => perform(async () => {
+    if (!target) return
     const read = await client.read(replaced, { include_ignored: true })
-    if (read.status !== 304 && read.binary) throw new Error(BINARY_TARGET)
-    await client.write(replaced, drafts.text(tab.nonce), read.hash, true)
-    saved()
+    const refusal = refuse?.(read)
+    if (refusal) throw new Error(refusal)
+    await write(client, replaced, read.hash)
+    saved(target, replaced)
   })
 
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
@@ -146,8 +177,8 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
         </DialogForm>
         : <DialogForm onSubmit={event => { event.preventDefault(); create() }}>
           <DialogHeader>
-            <DialogTitle>{SAVE_AS_TITLE}</DialogTitle>
-            <DialogDescription>Pick where {untitledTitle(tab)} goes. Caudra makes any missing folders.</DialogDescription>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-4">
             {worktrees.length === 0
