@@ -9,9 +9,7 @@
 //! adopted or started is closed under it. A server that holds the lock by
 //! then keeps every terminal.
 
-use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use caudra_serve::{Instance, StopSignal, TerminalHolders};
@@ -21,11 +19,10 @@ use color_eyre::Result;
 use futures_lite::future;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+
+use super::prompt::{self, interactive, says_no};
 
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
-const NO: &str = "no";
-const SHORT_NO: &str = "n";
 const TERMINAL: &str = "terminal";
 const TERMINALS: &str = "terminals";
 
@@ -37,16 +34,19 @@ pub(super) enum Stop {
     Signal(Option<StopSignal>),
     /// `caudra serve uninstall`, which stopped the login service.
     Uninstall,
+    /// A stop for a restart in place, whose server adopts the terminals.
+    Restart,
 }
 
 impl Stop {
     /// Ctrl+C and uninstalling stop on purpose. A service manager restarts
-    /// with SIGTERM or SIGHUP, and `--replace` restarts too, so the next
-    /// server adopts the terminals.
+    /// with SIGTERM or SIGHUP, and `--replace` and a restart in place
+    /// restart too, so the next server adopts the terminals.
     fn deliberate(self) -> bool {
         match self {
             Self::Signal(signal) => signal == Some(StopSignal::Interrupt),
             Self::Uninstall => true,
+            Self::Restart => false,
         }
     }
 }
@@ -118,19 +118,6 @@ fn running(holders: &Path) -> Option<Vec<Identity>> {
     }
 }
 
-/// Whether a question can be put: stdin and stderr are a terminal whose
-/// foreground this process group holds, so the answer is not read by a
-/// shell job control stopped this process for.
-fn interactive() -> bool {
-    io::stdin().is_terminal() && io::stderr().is_terminal() && in_foreground()
-}
-
-fn in_foreground() -> bool {
-    // SAFETY: both only read the calling process's and its controlling
-    // terminal's process group, and take no pointer.
-    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
-}
-
 /// [`settle`] for the server of this state directory once its login
 /// service was uninstalled, unless another server runs on it and still
 /// uses the terminals.
@@ -151,9 +138,7 @@ fn fate(interactive: bool, answer: impl FnOnce() -> Option<String>) -> Fate {
         return Fate::Close;
     }
     match answer() {
-        Some(answer) if matches!(answer.trim().to_ascii_lowercase().as_str(), SHORT_NO | NO) => {
-            Fate::Close
-        }
+        Some(answer) if says_no(&answer) => Fate::Close,
         _ => Fate::Keep,
     }
 }
@@ -170,17 +155,8 @@ fn ask(count: usize) -> Option<String> {
     .inspect_err(|error| tracing::warn!(%error, "Ctrl+C cannot interrupt the question"))
     .ok();
     let noun = if count == 1 { TERMINAL } else { TERMINALS };
-    eprint!("Keep {count} {noun} running? [Y/n] ");
-    io::stderr().flush().ok()?;
-    let (typed, line) = oneshot::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        let read = io::stdin().read_line(&mut line);
-        typed
-            .send(read.ok().filter(|&bytes| bytes > 0).map(|_| line))
-            .ok();
-    });
-    runtime.block_on(future::or(async { line.await.ok().flatten() }, async {
+    let question = format!("Keep {count} {noun} running? [Y/n] ");
+    runtime.block_on(future::or(prompt::ask(&question), async {
         match interrupt {
             Some(mut interrupt) => {
                 interrupt.recv().await;
@@ -203,6 +179,7 @@ mod tests {
     #[test_case(Stop::Signal(Some(StopSignal::Terminate)), false ; "terminate")]
     #[test_case(Stop::Signal(Some(StopSignal::Hangup)), false ; "hangup")]
     #[test_case(Stop::Signal(None), false ; "replace_or_shutdown_request")]
+    #[test_case(Stop::Restart, false ; "restart")]
     fn only_ctrl_c_and_uninstall_stop_on_purpose(stop: Stop, deliberate: bool) {
         assert_eq!(stop.deliberate(), deliberate);
     }

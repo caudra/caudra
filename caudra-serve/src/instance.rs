@@ -242,6 +242,36 @@ impl Instance {
         })
     }
 
+    /// Asks the server `running` names to restart in place, and waits up to
+    /// `budget` for the restarted one, which publishes a fresh secret.
+    pub fn restart(
+        state_dir: &StateDir,
+        running: &ServeRecord,
+        budget: Duration,
+    ) -> Result<ServeRecord, ServeError> {
+        let deadline = Instant::now() + budget;
+        let client = Client::new()?;
+        client.restart(running, REQUEST_TIMEOUT.min(budget))?;
+        let path = record_path(state_dir);
+        poll(deadline, |remaining| {
+            let Some(record) = read_record(&path)? else {
+                return Ok(None);
+            };
+            if record.secret.is(&running.secret) {
+                return Ok(None);
+            }
+            match client.ping(&record, REQUEST_TIMEOUT.min(remaining)) {
+                Ok(()) => Ok(Some(record)),
+                Err(ServeError::Unreachable { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })?
+        .ok_or(ServeError::NotBack {
+            pid: running.pid,
+            budget,
+        })
+    }
+
     /// Listens on `addr` and publishes where. The server withdraws the record
     /// before it stops listening, so the record never names a port another
     /// process could take, and lets go of the claim once it has stopped.

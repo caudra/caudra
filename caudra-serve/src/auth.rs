@@ -125,6 +125,11 @@ impl Secret {
         format!("{BEARER_SCHEME}{BEARER_SEPARATOR}{}", self.0)
     }
 
+    /// Whether both came from the same server start.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
     fn admits(&self, presented: &str) -> bool {
         self.0.as_bytes().ct_eq(presented.as_bytes()).into()
     }
@@ -1211,6 +1216,7 @@ pub(crate) mod tests {
     };
     use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
+    use crate::restart::RESTART_PATH;
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::take_over::TAKE_OVER_PATH;
@@ -1260,7 +1266,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 82] = [
+    const HUB_ROUTES: [(Method, &str); 83] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1298,6 +1304,7 @@ pub(crate) mod tests {
         (Method::GET, DEVICE_INVITATION_PATH),
         (Method::POST, LOGIN_CODE_PATH),
         (Method::POST, SHUTDOWN_PATH),
+        (Method::POST, RESTART_PATH),
         (Method::GET, INTEGRATIONS_PATH),
         (Method::POST, CONNECTIONS_PATH),
         (Method::DELETE, CONNECTION_PATH),

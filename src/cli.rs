@@ -1559,6 +1559,9 @@ pub enum ServeAction {
     },
     /// Stop the login service and remove it
     Uninstall,
+    /// Restart the running server in place, on the binary it started from,
+    /// such as a newer build at the same path
+    Restart,
     /// Print a one-time link that signs another device in to the running server
     Pair {
         /// Print a one-time `caudra link` command that pairs another Caudra
@@ -2442,6 +2445,7 @@ mod tests {
     #[test_case(&["caudra", "serve", "pair", "--interface", "tailscale0"], ServeAction::Pair { node: false, interface: Some("tailscale0".to_owned()) } ; "pair_device_at_an_interface")]
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
+    #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart ; "restart")]
     #[test_case(
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;

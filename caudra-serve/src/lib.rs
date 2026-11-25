@@ -48,6 +48,7 @@ mod qr;
 pub use qr::pairing_qr;
 mod remote_media;
 mod removals;
+mod restart;
 mod roots;
 mod route;
 mod routes;
@@ -177,6 +178,7 @@ pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;
 pub use removals::{Holders, HostClaim, IdleClose};
+pub use restart::{BinaryCheck, RestartQuestion, Restarts};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
@@ -258,6 +260,8 @@ const CHANGES_NOTICED_AFTER: Duration = Duration::from_secs(1);
 /// How long the git of the worktree changes a stop cut short has to end once
 /// killed, so none runs on once the lock is let go.
 const GIT_KILLED_WITHIN: Duration = Duration::from_secs(2);
+const KEEPS_SERVING: &str =
+    "The server keeps running. To stop it without a restart, press Ctrl+C and answer n.";
 const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the server stops; this can take a few minutes. Press Ctrl-C again to stop now and leave it unfinished";
 /// Every request a client of this server makes takes milliseconds, so a
 /// connection that is still open after this long is winding down: one that
@@ -332,6 +336,10 @@ pub enum ServeError {
     Unpublished { path: PathBuf, budget: Duration },
     #[error("the Caudra server (PID {pid}) was asked to stop but still runs after {budget:?}")]
     StillServing { pid: u32, budget: Duration },
+    #[error(
+        "the Caudra server (PID {pid}) stopped to restart but did not answer again within {budget:?}; check its terminal or log, or start it with caudra serve"
+    )]
+    NotBack { pid: u32, budget: Duration },
     #[error("the Caudra server (PID {pid}) did not answer: {source}")]
     Unreachable { pid: u32, source: io::Error },
     /// `said` is the body of the answer, empty when it had none.
@@ -544,6 +552,8 @@ pub struct Access {
     pub connect_network: Option<RelayNetwork>,
     pub messaging: Option<Messaging>,
     pub push: Option<PushConfig>,
+    /// How the server restarts in place, `None` when it cannot.
+    pub restarts: Option<Restarts>,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
@@ -764,6 +774,7 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
             cause.clone(),
+            access.restarts.clone(),
         ));
         let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
             auth: Arc::clone(&auth),
@@ -802,6 +813,8 @@ impl Server {
             docs,
             integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
+            cause: cause.clone(),
+            restarts: access.restarts,
             sockets,
             nodes: Nodes::new(own_node, links),
             events,
@@ -1016,12 +1029,15 @@ fn finish_worktree_changes(changing: &Changing) -> Result<(), ServeError> {
 
 /// Stops the server at the first stop request, which `cause` keeps unless
 /// the server was already stopping, and ends its wait for the worktree
-/// changes at any after it.
+/// changes at any after it. With a question in `restarts`, Ctrl+C first
+/// asks whether the server restarts, and a second stop request answers no.
+/// A restart whose binary does not run keeps the server serving.
 async fn hear_stop_requests(
     mut requests: impl StopRequests,
     stop: CancellationToken,
     changing: Arc<Changing>,
     cause: StopCause,
+    restarts: Option<Restarts>,
 ) {
     loop {
         let request = requests.recv().await;
@@ -1033,8 +1049,40 @@ async fn hear_stop_requests(
             changing.cut_short();
             return;
         }
-        tracing::info!(%request, "stop requested");
-        cause.0.get_or_init(|| request);
+        let question = restarts
+            .as_ref()
+            .and_then(|restarts| restarts.ask.as_ref())
+            .filter(|_| request.asks_first());
+        let restart = match question {
+            None => false,
+            Some(ask) => {
+                tracing::info!(%request, "stop requested; asking whether to restart");
+                console::unpin();
+                tokio::select! {
+                    biased;
+                    restart = ask() => restart,
+                    again = requests.recv() => {
+                        print_warning("");
+                        tracing::info!(request = %again, "stop requested again while asking; not restarting");
+                        false
+                    }
+                    () = stop.cancelled() => continue,
+                }
+            }
+        };
+        if restart
+            && let Some(restarts) = &restarts
+            && let Err(reason) = restarts.checked().await
+        {
+            tracing::warn!(%reason, "not restarting, as the binary does not run");
+            print_warning(format_args!("{reason} {KEEPS_SERVING}"));
+            continue;
+        }
+        tracing::info!(%request, restart, "stop requested");
+        cause.0.get_or_init(|| Stopped {
+            signal: Some(request),
+            restart,
+        });
         stop.cancel();
     }
 }
@@ -1077,15 +1125,52 @@ impl Display for StopSignal {
     }
 }
 
-/// The signal that stopped a server or node, kept for after the stop. A
-/// stop asked for any other way, such as `--replace`, `POST /api/shutdown`,
-/// or [`Server::stop`], has none.
+impl StopSignal {
+    /// Ctrl+C, the one stop someone at the server's terminal asks for, who
+    /// can answer whether it restarts.
+    fn asks_first(self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Interrupt => true,
+            #[cfg(windows)]
+            Self::CtrlC => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stopped {
+    signal: Option<StopSignal>,
+    restart: bool,
+}
+
+/// The signal that stopped a server or node, and whether it restarts, kept
+/// for after the stop. A stop asked for any other way, such as `--replace`,
+/// `POST /api/shutdown`, `POST /api/restart`, or [`Server::stop`], has no
+/// signal.
 #[derive(Clone, Debug, Default)]
-pub struct StopCause(Arc<OnceLock<StopSignal>>);
+pub struct StopCause(Arc<OnceLock<Stopped>>);
 
 impl StopCause {
     pub fn signal(&self) -> Option<StopSignal> {
-        self.0.get().copied()
+        self.0.get().and_then(|stopped| stopped.signal)
+    }
+
+    /// Whether the process starts its binary again once the server stopped.
+    pub fn restarts(&self) -> bool {
+        self.0.get().is_some_and(|stopped| stopped.restart)
+    }
+
+    /// Records a restart asked for without a signal, `false` when another
+    /// stop came first.
+    pub(crate) fn restart(&self) -> bool {
+        self.0
+            .set(Stopped {
+                signal: None,
+                restart: true,
+            })
+            .is_ok()
     }
 }
 
@@ -1673,7 +1758,8 @@ mod tests {
     use std::future;
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     use axum::Extension;
     use axum::body::{Body, to_bytes};
@@ -1741,6 +1827,11 @@ mod tests {
     const HEARD_WITHIN: Duration = Duration::from_secs(30);
     #[cfg(unix)]
     const STOP_REQUEST: StopSignal = StopSignal::Interrupt;
+    #[cfg(unix)]
+    const UNASKED_STOP: StopSignal = StopSignal::Terminate;
+    #[cfg(windows)]
+    const UNASKED_STOP: StopSignal = StopSignal::ConsoleClosed;
+    const BINARY_FAILS: &str = "Not restarting: the binary failed.";
     #[cfg(windows)]
     const STOP_REQUEST: StopSignal = StopSignal::CtrlC;
     const ANSWERED_EARLY: &str = "answered while every slot was held";
@@ -2190,6 +2281,7 @@ mod tests {
             stop,
             Arc::default(),
             cause.clone(),
+            None,
         ));
 
         request.send(STOP_REQUEST).unwrap();
@@ -2214,6 +2306,7 @@ mod tests {
             stop.clone(),
             Arc::clone(&changing),
             StopCause::default(),
+            None,
         ));
         let (finished, finishing) = mpsc::channel();
 
@@ -2235,6 +2328,93 @@ mod tests {
             matches!(ended, Ok(Err(ServeError::ChangesUnfinished))),
             "{ended:?}"
         );
+    }
+
+    /// What a stop request leads to once `answer`, `None` for a question
+    /// still open, answers Ctrl+C's question, and how often it was asked.
+    fn stopped_by(
+        requests: &[StopSignal],
+        answer: Option<bool>,
+        checks: Vec<Result<(), String>>,
+    ) -> (StopCause, usize) {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let stop = CancellationToken::new();
+        let cause = StopCause::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let ask: RestartQuestion = {
+            let asked = Arc::clone(&asked);
+            Arc::new(move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                match answer {
+                    Some(restart) => Box::pin(future::ready(restart)),
+                    None => Box::pin(future::pending()),
+                }
+            })
+        };
+        let checks = Arc::new(Mutex::new(checks.into_iter()));
+        let restarts = Restarts {
+            check: Arc::new(move || checks.lock().unwrap().next().unwrap_or(Ok(()))),
+            ask: Some(ask),
+        };
+        let (request, received) = unbounded_channel();
+        let _hearing = runtime.spawn(hear_stop_requests(
+            received,
+            stop.clone(),
+            Arc::default(),
+            cause.clone(),
+            Some(restarts),
+        ));
+
+        for sent in requests {
+            request.send(*sent).unwrap();
+        }
+        runtime.block_on(stop.cancelled());
+
+        (cause, asked.load(Ordering::Relaxed))
+    }
+
+    #[test_case(Some(true), true ; "yes_restarts")]
+    #[test_case(Some(false), false ; "no_only_stops")]
+    fn ctrl_c_asks_whether_the_server_restarts(answer: Option<bool>, restarts: bool) {
+        let (cause, asked) = stopped_by(&[STOP_REQUEST], answer, Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(STOP_REQUEST), restarts, 1)
+        );
+    }
+
+    #[test]
+    fn a_second_ctrl_c_while_asking_stops_without_a_restart() {
+        let (cause, asked) = stopped_by(&[STOP_REQUEST, STOP_REQUEST], None, Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(STOP_REQUEST), false, 1)
+        );
+    }
+
+    #[test]
+    fn a_stop_signal_other_than_ctrl_c_stops_without_asking() {
+        let (cause, asked) = stopped_by(&[UNASKED_STOP], Some(true), Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(UNASKED_STOP), false, 0)
+        );
+    }
+
+    /// The first Ctrl+C asks for a restart on a binary that fails, so the
+    /// server keeps serving, and the next asks again.
+    #[test]
+    fn a_restart_whose_binary_fails_keeps_the_server_serving() {
+        let (cause, asked) = stopped_by(
+            &[STOP_REQUEST, STOP_REQUEST],
+            Some(true),
+            vec![Err(BINARY_FAILS.to_owned())],
+        );
+
+        assert_eq!((cause.restarts(), asked), (true, 2));
     }
 
     #[test]

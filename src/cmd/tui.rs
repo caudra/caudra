@@ -60,6 +60,7 @@ use caudra_workcell::{PatternObligationKind, RemoteConnectionStatus};
 use super::commissions::OwnerDesk;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
+use super::restart::Restart;
 use super::{Finish, restart};
 use crate::cli::Cli;
 use crate::cmd::permissions::discover::{
@@ -2284,7 +2285,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         return Ok(match finished {
                             Updated::Installed(binary) if !storage.is_ephemeral() => {
                                 match restart::restart_command(&binary, env::args_os(), &attach) {
-                                    Ok(command) => Finish::Restart(command),
+                                    Ok(command) => Finish::Restart(Restart::resuming(command)),
                                     Err(error) => {
                                         eprintln!("{UPDATE_NO_RESTART}: {error}");
                                         ExitCode::SUCCESS.into()

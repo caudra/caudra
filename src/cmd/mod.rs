@@ -15,6 +15,7 @@ mod mobile;
 mod node;
 mod open;
 mod permissions;
+mod prompt;
 mod restart;
 mod sandbox;
 mod sandbox_transfer;
@@ -756,14 +757,16 @@ pub fn dispatch(
             ..
         }) => return serve::nodes(action).map(Finish::Exit),
         Some(Command::Serve {
+            action: Some(ServeAction::Restart),
+            ..
+        }) => return serve::restart().map(Finish::Exit),
+        Some(Command::Serve {
             action: None,
             port,
             bind,
             replace,
             no_startup_link,
-        }) => {
-            return serve::run(port, bind, replace, no_startup_link, &cli, held).map(Finish::Exit);
-        }
+        }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
         Some(Command::Node { roots, hubs, name }) => {
             return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
         }
