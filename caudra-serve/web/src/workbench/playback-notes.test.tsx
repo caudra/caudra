@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test, type Mock } from "bun:test"
 import { act } from "react"
 import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { MAX_MARKS, type Mark } from "@/annotate/marks"
 import { ADD_NOTE, MARK_FRAME, MARKS_FULL, NOTES_FULL, PLAY_NOTE, frameName, frameTitle, markingPhrase, playbackChanged, unreadablePlaybackNotes } from "@/annotate/playback"
@@ -241,10 +242,10 @@ test("Mark frame pauses on the frame where the marked stretch starts, and saving
 test("Mark frame on a file whose notes file holds the most notes it takes says so, and opens no editor", async () => {
   const full = Array.from({ length: MAX_MARKS }, (_, index): Note => ({ ...PLAIN, id: `n${index + 1}` }))
   await mount(JSON.stringify(sidecar(full)))
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await click(MARK_FRAME)
 
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_FULL }])
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_FULL }])
   expect(editorOpen()).toBe(false)
 })
 
@@ -254,10 +255,10 @@ test("Mark frame takes as many marks as the other notes leave the file, and says
   await click(MARK_FRAME)
   await until(editorOpen)
   await settle()
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   dragOnEditor([10, 10], [30, 30])
   dragOnEditor([40, 40], [60, 60])
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: MARKS_FULL }])
+  expect(shown()).toMatchObject([{ type: "error", title: MARKS_FULL }])
 
   await click(SAVE_NOTES)
   await until(() => client.write.mock.calls.length > 0)

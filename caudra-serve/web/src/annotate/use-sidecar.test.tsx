@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { MAX_MARKS, type Mark } from "@/annotate/marks"
 import { MARKS_FULL, NOTES_FULL } from "@/annotate/playback"
@@ -122,7 +122,7 @@ test.each<[string, Sidecar, string]>([
 
 test("a change that would leave the notes unreadable is refused with why, and writes nothing", async () => {
   const { client, sidecar } = await probe([SAVED_HASH])
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
 
   let took: boolean | undefined
   await act(async () => {
@@ -131,5 +131,5 @@ test("a change that would leave the notes unreadable is refused with why, and wr
 
   expect(took).toBe(false)
   expect(client.write).not.toHaveBeenCalled()
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: UNREADABLE_CHANGE }])
+  expect(shown()).toMatchObject([{ type: "error", title: UNREADABLE_CHANGE }])
 })

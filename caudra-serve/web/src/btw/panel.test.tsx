@@ -2,7 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { btwEndedSchema, type BtwEnded } from "@/acp/btw"
 import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
@@ -310,10 +310,10 @@ test("a refused command keeps the draft; catch-up sends the focus", () => {
     store.setState({ commands: { [SESSION]: [{ name: "compact", description: "Compact" }] } })
   })
   const panel = input.closest<HTMLElement>("aside")!
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   type(panel, "/compact")
   press(panel)
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: sideCommandRefusal("compact") }])
+  expect(shown()).toMatchObject([{ type: "error", title: sideCommandRefusal("compact") }])
   expect(input.value).toBe("/compact")
   type(panel, "/catchup x")
   press(panel)

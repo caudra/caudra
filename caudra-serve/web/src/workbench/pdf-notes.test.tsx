@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act, useEffect, type ComponentProps } from "react"
 import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { PDF_FEATURE } from "@/acp/composer"
 import { MAX_MARKS, type Mark } from "@/annotate/marks"
@@ -189,10 +190,10 @@ test("the editor on a page takes as many marks as the notes on the other pages l
   await click(ANNOTATE)
   await until(editorOpen)
   await settle()
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   dragOnEditor([10, 10], [30, 30])
   dragOnEditor([40, 40], [60, 60])
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: MARKS_FULL }])
+  expect(shown()).toMatchObject([{ type: "error", title: MARKS_FULL }])
 
   await click(SAVE_NOTES)
   expect(parseSidecar(client.write.mock.calls[0]![1])?.sidecar.notes.map((note) => [note.target.type === "pdf" && note.target.page, note.marks.length])).toEqual([

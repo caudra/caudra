@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import * as dialog from "#web/components/ui/dialog"
 import AnnotateEditor, { TOO_MANY_MARKS } from "./editor"
@@ -136,11 +136,11 @@ test.each<[string, number, number | undefined, string]>([
   ["the marks the file's other notes leave", 1, 1, MARKS_FULL]
 ])("a mark past %s is refused, and the editor says why", async (_case, held, limit, refusal) => {
   const view = await mount(Array.from({ length: held }, () => ARROW), limit)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   view.drag([30, 30], [90, 90])
 
   expect(view.confirmed()).toHaveLength(held)
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: refusal }])
+  expect(shown()).toMatchObject([{ type: "error", title: refusal }])
 })
 
 test("markers count up with each click", async () => {

@@ -3,7 +3,7 @@ import { darkThemeVariables } from "@ironcalc/workbook"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { goNoteLabel, noteLabel, NO_NOTES } from "#web/annotate/notes-list"
 import { UNTITLED_SESSION } from "#web/chat/chat-pane"
@@ -769,10 +769,10 @@ test("a view that goes saves the edits it holds", async () => {
 /** Closes the view of the workbook, checks the page says its edits are not saved, and opens the
  * workbook again. */
 async function reopened(disk: Disk) {
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   act(() => mounted.pop()!.unmount())
   await settle()
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: editsKept(BOOK), description: KEPT_HINT, action: { label: OPEN } }])
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(BOOK), description: KEPT_HINT, action: { label: OPEN } }])
   mountLive(disk.hash())
   await settled(() => kept() !== null)
 }
@@ -943,12 +943,12 @@ test("Ask about selection saves the view's edits before it attaches the cells", 
 test("Ask about selection attaches nothing while the file refuses the view's edits, and says why", async () => {
   const disk = new Disk()
   await conflicted(disk)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await act(async () => button(ASK_ABOUT_SELECTION).click())
   await settle()
 
   expect(attached()).toEqual([])
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${BOOK} changed on disk since it was opened` }])
+  expect(shown()).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${BOOK} changed on disk since it was opened` }])
 })
 
 test("Add note keeps a note on the selected cells beside the workbook, which a later view reads back and selects", async () => {
@@ -986,11 +986,11 @@ test("Add note on a workbook whose notes file holds the most notes it takes says
   disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
   await opened(disk, undefined, notes.host)
   await settled(() => noteField(MAX_MARKS) !== null)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
   await act(async () => button(ADD_NOTE).click())
   await settle()
 
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_FULL }])
+  expect(shown()).toMatchObject([{ type: "error", title: NOTES_FULL }])
   expect(notes.sidecar()).toEqual(full)
 })
 
