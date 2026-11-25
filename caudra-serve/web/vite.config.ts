@@ -6,7 +6,7 @@ import babel from "@rolldown/plugin-babel"
 import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
-import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts"
+import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts.ts"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
 const PACKAGE_FONTS = resolve(import.meta.dirname, "node_modules/@excalidraw/excalidraw/dist/prod/fonts")
