@@ -1,0 +1,178 @@
+import { saveConflict } from "@/media/sheet"
+
+/** How long after the last edit its save starts. */
+export const SAVE_DELAY_MS = 1_000
+/** How often a view asks the engine for the edits made since it last asked. */
+export const EDIT_POLL_MS = 250
+/** The length of the engine's queue of edits with none in it. */
+const EMPTY_QUEUE = 1
+
+/** The part of IronCalc's model a save reads. */
+export interface SheetEngine {
+  flushSendQueue(): Uint8Array
+  toBytes(): Uint8Array
+}
+
+/** Writes a workbook in the engine's encoding over the file version `base`, answering the hash of
+ * the file it wrote. */
+export type WriteSheet = (bytes: Uint8Array<ArrayBuffer>, base: string) => Promise<string>
+
+/** Where a view's edits are: all in the file, waiting for their save, in a save, refused by what the
+ * file holds now, or not saved for another reason. */
+export type SaveState = { status: "saved" | "unsaved" | "saving" } | { status: "conflict" | "failed"; error: unknown }
+
+const SAVED: SaveState = { status: "saved" }
+const UNSAVED: SaveState = { status: "unsaved" }
+const SAVING: SaveState = { status: "saving" }
+
+/** Saves the edits made in a workbook view to its file: a second after the last, one save at a
+ * time, each with every edit made before it began. Once the file refuses a save for what it holds
+ * now, edits wait in the view until a save the person asks for. */
+export class SheetSaver {
+  /** Whether the engine's edits are the person's. While the view is read-only, they are dropped. */
+  editable = false
+  private engine: SheetEngine | null = null
+  private write: WriteSheet | null = null
+  private generation = 0
+  private base = ""
+  private readonly seen = new Set<string>()
+  private edited = false
+  private failure: unknown = null
+  private flight: Promise<void> | null = null
+  private queued: Promise<void> | null = null
+  private last: Promise<void> | null = null
+  private delay: ReturnType<typeof setTimeout> | undefined
+  private poller: ReturnType<typeof setInterval> | undefined
+  private shown = SAVED
+  private readonly listeners = new Set<() => void>()
+
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  readonly state = (): SaveState => this.shown
+
+  /** The hash of the file version the next save replaces. */
+  get version(): string {
+    return this.base
+  }
+
+  /** Shows `engine`, loaded from the file version `hash`, which `write` saves over, in place of the
+   * view's earlier engine and the edits it held. */
+  adopt(engine: SheetEngine, hash: string, write: WriteSheet) {
+    this.engine = engine
+    this.write = write
+    this.generation++
+    this.base = hash
+    this.seen.add(hash)
+    this.edited = false
+    this.failure = null
+    clearTimeout(this.delay)
+    this.poller ??= setInterval(() => this.poll(), EDIT_POLL_MS)
+    this.publish()
+  }
+
+  /** Whether the view loaded, saved, or caught up with the file version `hash`. */
+  knows(hash: string): boolean {
+    return this.seen.has(hash)
+  }
+
+  know(hash: string) {
+    this.seen.add(hash)
+  }
+
+  /** Whether the view holds nothing the file lacks, with no save on its way, so a reload loses
+   * nothing. */
+  clean(): boolean {
+    this.poll()
+    return !this.edited && this.flight === null && this.queued === null
+  }
+
+  /** Takes the edits the engine made since it was last asked, and puts their save off until a
+   * second after the last. */
+  poll() {
+    if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return
+    this.edited = true
+    if (!saveConflict(this.failure)) {
+      clearTimeout(this.delay)
+      this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
+    }
+    this.publish()
+  }
+
+  /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and
+   * rejects with why it does not. */
+  save(): Promise<void> {
+    this.queued ??= this.settled().then(() => {
+      this.queued = null
+      return this.send()
+    })
+    return this.queued
+  }
+
+  /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
+   * edits it holds are saved first, unless the file refused them. */
+  release(engine: SheetEngine) {
+    if (engine !== this.engine) return
+    this.poll()
+    clearInterval(this.poller)
+    clearTimeout(this.delay)
+    this.poller = undefined
+    this.engine = null
+    const write = this.write
+    if (!this.edited || write === null || saveConflict(this.failure)) return
+    const bytes = new Uint8Array(engine.toBytes())
+    this.last = this.settled().then(async () => {
+      await write(bytes, this.base)
+    })
+    this.last.catch(() => {})
+  }
+
+  private settled(): Promise<void> {
+    return (this.flight ?? Promise.resolve()).catch(() => {})
+  }
+
+  private send(): Promise<void> {
+    const { engine, write, generation, base } = this
+    if (engine === null || write === null) return this.last ?? Promise.resolve()
+    this.poll()
+    if (!this.edited) return Promise.resolve()
+    clearTimeout(this.delay)
+    this.edited = false
+    this.flight = write(new Uint8Array(engine.toBytes()), base)
+      .then(
+        (hash) => {
+          if (generation !== this.generation) return
+          this.base = hash
+          this.seen.add(hash)
+          this.failure = null
+        },
+        (error: unknown) => {
+          if (generation === this.generation) {
+            this.edited = true
+            this.failure = error
+          }
+          throw error
+        }
+      )
+      .finally(() => {
+        this.flight = null
+        this.publish()
+      })
+    this.publish()
+    return this.flight
+  }
+
+  private publish() {
+    const { failure } = this
+    const next: SaveState =
+      this.flight !== null ? SAVING : failure !== null ? { status: saveConflict(failure) ? "conflict" : "failed", error: failure } : this.edited ? UNSAVED : SAVED
+    const shown = this.shown
+    if (next.status === shown.status && ("error" in next ? next.error : null) === ("error" in shown ? shown.error : null)) return
+    this.shown = next
+    for (const listener of this.listeners) listener()
+  }
+}

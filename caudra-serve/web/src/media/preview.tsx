@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react"
 
 import type { MediaItem } from "@/media/model"
+import type { LiveSheet } from "@/media/sheet"
 
 const ImageViewer = lazy(() => import("./image-viewer"))
 const PdfViewer = lazy(() => import("./pdf-viewer"))
@@ -11,7 +12,9 @@ const MarkdownPreview = lazy(() => import("./markdown-preview"))
 const PlaybackPreview = lazy(() => import("./playback-preview"))
 const SheetViewer = lazy(() => import("./sheet-viewer"))
 
-export default function Preview({ item, contents }: { item: MediaItem; contents?: string }) {
+/** `item` in the viewer of its kind. A workbook that is `live` shows its file, which the person
+ * may edit. */
+export default function Preview({ item, contents, live }: { item: MediaItem; contents?: string; live?: LiveSheet | null }) {
   return (
     <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
       {item.kind === "image" ? (
@@ -27,7 +30,7 @@ export default function Preview({ item, contents }: { item: MediaItem; contents?
       ) : item.kind === "markdown" ? (
         <MarkdownPreview item={item} contents={contents} />
       ) : item.kind === "sheet" ? (
-        <SheetViewer item={item} />
+        <SheetViewer item={item} live={live} />
       ) : (
         <PlaybackPreview item={item} />
       )}

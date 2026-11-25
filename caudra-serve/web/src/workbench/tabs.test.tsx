@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { EditorView } from "@codemirror/view"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
@@ -8,6 +8,8 @@ import { HOME_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "
 import { fallbackStructure } from "#web/diff/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SHEET_HASH_HEADER } from "@/media/sheet"
+import { SAVED } from "#web/media/sheet-viewer"
 import type { Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -41,9 +43,11 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
+const spies: { mockRestore: () => void }[] = []
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  for (const spy of spies.splice(0)) spy.mockRestore()
   retractWorkbench(KEY)
   document.body.replaceChildren()
 })
@@ -208,6 +212,8 @@ test("the next changed file takes the diff's place and stays a preview", async (
 const LATIN1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9])
 const BINARY_PATH = "latin.bin"
 const IMAGE_PATH = "picture.png"
+const BOOK_PATH = "budget.xlsx"
+const XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 const SETTLE_TIMEOUT_MS = 5000
 
 /** Lets reads answer and lazy modules load until `check` holds. */
@@ -262,4 +268,23 @@ test.each([[false, false], [true, true]])("a binary file with a preview shows it
   await settled(() => !sourceOpen || grid(IMAGE_PATH))
 
   expect(grid(IMAGE_PATH) !== null).toBe(shown)
+})
+
+test.each([true, false])("a workbook opens as it is on disk to edit, and draws its grid only while its tab shows: %p", async (shown) => {
+  const requests: string[] = []
+  spies.push(spyOn(globalThis, "fetch").mockImplementation((async (input: string) => {
+    requests.push(input)
+    return new Response(new Uint8Array(LATIN1), { headers: { [SHEET_HASH_HEADER]: "h1" } })
+  }) as unknown as typeof fetch))
+  const store = onlineStore()
+  const tab: Extract<WorktreeTab, { kind: "file" }> = { kind: "file", ...WORKTREE, path: BOOK_PATH }
+  store.getState().openFile(WORKTREE, BOOK_PATH)
+  const file: Document = { path: BOOK_PATH, snapshot: { kind: "binary", bytes: LATIN1.length, contentType: XLSX_TYPE, hash: "h1" }, draft: "", revision: 0, saving: false, issue: null, error: null }
+  const workbench = { documents: { [BOOK_PATH]: file }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, update: () => undefined }
+  publishWorkbench(KEY, { worktree: { root: "/repo" }, client: { worktreeId: WORKTREE.worktree }, workbench } as unknown as HostedWorkbench)
+  await mount(store, <FileTab id={tabId(tab)} tab={tab} shown={shown} focused={false} />)
+  await settled(() => document.querySelector('[data-testid="sheet-viewer"] [role="status"]')?.textContent === SAVED)
+
+  expect(requests).toEqual([`/api/n/self/worktrees/${WORKTREE.worktree}/sheet?path=${BOOK_PATH}`])
+  expect(document.querySelector('[data-testid="engine"]') !== null).toBe(shown)
 })

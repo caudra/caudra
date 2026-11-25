@@ -1,9 +1,7 @@
-import type { Parser } from "@lezer/common"
-import { useContext, useEffect, useMemo, useState } from "react"
+import { useContext, useMemo } from "react"
 
 import { Streaming } from "@/chat/streaming"
-import { SNIPPET_LANGUAGE } from "@/chat/tools/nested"
-import { loadedParser, loadParser } from "@/highlight/languages"
+import { useSnippetParser } from "#web/hooks/use-snippet-parser"
 import { draftedWrites, type DraftBook, type DraftedWrite } from "@/sheet/draft"
 
 export const SHOWN_ROWS = 20
@@ -26,26 +24,6 @@ export function moreCells(rows: number, columns: number): string {
 
 function widestOf(rows: string[][]): number {
   return Math.max(...rows.map((row) => row.length))
-}
-
-/** The parser snippets are written for, once it has loaded. A parser that fails to load drafts
- * nothing. */
-function useSnippetParser(): Parser | undefined {
-  const [parser, setParser] = useState(() => loadedParser(SNIPPET_LANGUAGE))
-  useEffect(() => {
-    if (parser) return
-    let current = true
-    loadParser(SNIPPET_LANGUAGE).then(
-      () => {
-        if (current) setParser(loadedParser(SNIPPET_LANGUAGE))
-      },
-      () => {}
-    )
-    return () => {
-      current = false
-    }
-  }, [parser])
-  return parser
 }
 
 /** The sheet writes a snippet that has yet to run would make, each as the first cells it writes,

@@ -6,6 +6,7 @@ import {
   columnName,
   copyPath,
   EXPECTED_HASH_FIELD,
+  fileSheet,
   freeCopyPath,
   liveSheet,
   loadWorkbook,
@@ -120,6 +121,16 @@ describe("liveSheet", () => {
     ["is a file already", { ...STORED, source: FILE }, TREE],
   ])("a workbook that %s has no live file", (_name, item, tree) => {
     expect(liveSheet(item, tree)).toBeNull()
+  })
+})
+
+describe("fileSheet", () => {
+  test("a worktree file is live at its absolute path, as the page last read it", () => {
+    expect(fileSheet({ ...STORED, source: FILE }, `${TREE.root}/`, OTHER_HASH)).toEqual({ file: FILE, path: PATH, hash: OTHER_HASH })
+  })
+
+  test("a stored version is no worktree file", () => {
+    expect(fileSheet(STORED, TREE.root, HASH)).toBeNull()
   })
 })
 

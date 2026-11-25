@@ -2,7 +2,7 @@ import { z } from "zod"
 
 import { Refused, type Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { within } from "@/lib/paths"
+import { resolvePath, within } from "@/lib/paths"
 import { treeSchema } from "@/workbench/schema"
 import type { FileSource, MediaSource, SheetMedia } from "./model"
 import type { SheetPreview } from "./schema"
@@ -91,6 +91,14 @@ export function liveSheet({ source, path }: SheetMedia, tree: MediaWorktree | nu
   if (source.type !== "media" || path === undefined || !tree?.root || path === tree.root || !within(tree.root, path)) return null
   const file: FileSource = { type: "file", path: path.slice(tree.root.length).replace(/^\/+/, ""), worktreeId: tree.id, node: tree.node, instance: tree.instance }
   return { file, path, hash: source.sha256 }
+}
+
+/** The worktree file `item` shows, in the worktree at `root`, as the page last read it: the version
+ * whose hash is `hash`. Null when `item` shows no worktree file. */
+export function fileSheet({ source }: SheetMedia, root: string, hash: string): LiveSheet | null {
+  if (source.type !== "file") return null
+  const path = resolvePath(source.path, root)
+  return path === null ? null : { file: source, path, hash }
 }
 
 /** Saves `bytes`, a workbook in the engine's encoding, as `file`: over the version whose hash is
