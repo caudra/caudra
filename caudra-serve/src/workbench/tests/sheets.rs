@@ -285,6 +285,35 @@ fn a_save_checks_the_file_before_the_engine_reads_the_body(
     assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
 }
 
+/// The viewer retries a save answered 503 and takes 409 as a conflict on disk, so a save that
+/// meets a busy worktree answers 503, while opening the workbook keeps 409.
+#[test]
+fn a_save_into_a_busy_worktree_is_one_to_retry() {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+    fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
+    let _removal = fixture.removals.claim(fixture.root.path()).unwrap();
+
+    let reply = save(
+        &fixture,
+        BOOK,
+        &hash(&xlsx),
+        raised(Book::load(&xlsx).unwrap()),
+    );
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        fixture.get(&format!("sheet?path={BOOK}")).status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
+}
+
 #[test]
 fn a_save_over_a_missing_file_makes_none() {
     let fixture = Fixture::new();

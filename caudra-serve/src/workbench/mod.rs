@@ -176,7 +176,12 @@ struct Admission {
     _change: Change,
 }
 
-async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admission, ApiError> {
+async fn admit(
+    state: Arc<NodeState>,
+    id: String,
+    access: Access,
+    busy: StatusCode,
+) -> Result<Admission, ApiError> {
     let change = state
         .projects
         .changing()
@@ -189,7 +194,7 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
     let claim = removals
         .use_worktree(&root, access)
         .await
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, BUSY))?;
+        .ok_or_else(|| ApiError::new(busy, BUSY))?;
     spawn_blocking(move || {
         Ok(Admission {
             root: Root::new(&root)?,
@@ -244,7 +249,18 @@ async fn run<T: Send + 'static>(
     access: Access,
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let admission = admit(Arc::clone(&state), id, access).await?;
+    run_busy_as(state, id, access, StatusCode::CONFLICT, work).await
+}
+
+/// [`run`], answering `busy` when the worktree is still busy after the wait.
+async fn run_busy_as<T: Send + 'static>(
+    state: Arc<NodeState>,
+    id: String,
+    access: Access,
+    busy: StatusCode,
+    work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let admission = admit(Arc::clone(&state), id, access, busy).await?;
     spawn_blocking(move || {
         let result = work(&admission.root, &state.projects);
         drop(admission);

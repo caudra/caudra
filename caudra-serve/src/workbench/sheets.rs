@@ -16,7 +16,7 @@ use http::{HeaderName, StatusCode};
 use serde::Deserialize;
 
 use super::files::{EMPTY_PATH, FileQuery, HashReply, STALE, hash, require_file};
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, run_busy_as};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::routes::NO_STORE;
@@ -99,24 +99,30 @@ fn refused(error: SheetError) -> ApiError {
     ApiError::new(refusal_status(&error), error)
 }
 
+/// The workbook at `path` in the engine's encoding, converted once the read let go of the
+/// worktree, so a save never waits on the engine.
 pub(super) async fn sheet(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
 ) -> Result<Converted, ApiError> {
-    run(state, id, Access::Read, move |root, _| {
+    let bytes = run(state, id, Access::Read, move |root, _| {
         require_file(root, &query.path, query.include_ignored)?;
-        let bytes = root.read(&query.path)?;
-        convert(&bytes).map_err(refused)
+        Ok(root.read(&query.path)?)
     })
-    .await
+    .await?;
+    spawn_blocking(move || convert(&bytes))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(refused)
 }
 
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
 /// over the file whose hash is `expected_hash`, unless the file has features the engine drops,
 /// or, without one, as a new file and the folders above it, never replacing an entry there.
 /// It checks the file first, runs the engine's jobs with no claim on the worktree, and writes
-/// only while the file still holds the bytes it read.
+/// only while the file still holds the bytes it read. A worktree still busy after the wait
+/// answers 503, which the viewer retries, where other routes answer 409.
 pub(super) async fn save(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -128,10 +134,11 @@ pub(super) async fn save(
     }
     require_xlsx(query.path.as_ref()).map_err(refused)?;
     let checked = query.clone();
-    let original = run(
+    let original = run_busy_as(
         Arc::clone(&state),
         id.clone(),
         Access::Read,
+        StatusCode::SERVICE_UNAVAILABLE,
         move |root, _| replaced(root, &checked),
     )
     .await?;
@@ -152,24 +159,30 @@ pub(super) async fn save(
     })
     .await
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
-    run(state, id, Access::Write, move |root, _| {
-        let status = match &original {
-            Some(original) => {
-                root.replace_bytes(&query.path, &xlsx, original)?;
-                StatusCode::OK
-            }
-            None => {
-                root.upload(&query.path, xlsx.as_slice(), false)?;
-                StatusCode::CREATED
-            }
-        };
-        let hash = hash(&xlsx);
-        Ok((
-            status,
-            [(SHEET_HASH_HEADER, hash.clone())],
-            Json(HashReply { hash }),
-        ))
-    })
+    run_busy_as(
+        state,
+        id,
+        Access::Write,
+        StatusCode::SERVICE_UNAVAILABLE,
+        move |root, _| {
+            let status = match &original {
+                Some(original) => {
+                    root.replace_bytes(&query.path, &xlsx, original)?;
+                    StatusCode::OK
+                }
+                None => {
+                    root.upload(&query.path, xlsx.as_slice(), false)?;
+                    StatusCode::CREATED
+                }
+            };
+            let hash = hash(&xlsx);
+            Ok((
+                status,
+                [(SHEET_HASH_HEADER, hash.clone())],
+                Json(HashReply { hash }),
+            ))
+        },
+    )
     .await
 }
 
