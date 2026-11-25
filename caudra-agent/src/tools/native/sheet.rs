@@ -59,6 +59,7 @@ const RANGE_FIELD: &str = "range";
 const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
 const OTHER_SIDE: &str = "The file changed since the version you last saw";
 const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
+const DROPPED_SINCE: &str = ", which a save would drop. Nothing was written; open it again";
 const CHANGED_FIELD: &str = "changed";
 const REFUSED_FIELD: &str = "refused";
 const NOTE_FIELD: &str = "note";
@@ -577,10 +578,10 @@ impl Session {
             };
             return Ok(self.finish(call, target, &book, media, applied, text));
         };
-        if target.copy_of.is_none() && !book.dropped().is_empty() {
+        if target.in_place() && !book.dropped().is_empty() {
             return Err(SheetError::Invalid(format!(
-                "{} now has {}, which a save would drop. Nothing was written; open it again",
-                self.shown(&target.path),
+                "{} now has {}{DROPPED_SINCE}",
+                self.shown(&target.source),
                 book.dropped().join(", ")
             )));
         }
@@ -1157,6 +1158,29 @@ mod tests {
         assert!(output.text.contains("charts, macros"), "{}", output.text);
         let book = Book::load(&fs::read(copy).unwrap()).unwrap();
         assert_eq!(book.state(0, 4, 2).unwrap().shown, "1510");
+    }
+
+    #[test]
+    fn an_edit_never_overwrites_a_copy_that_gained_what_a_save_drops() {
+        let project = Project::new();
+        project.created();
+        let lossy = with_parts(
+            &fs::read(project.path(BOOK)).unwrap(),
+            &["xl/charts/chart1.xml"],
+        );
+        fs::write(project.path(BOOK), lossy).unwrap();
+        let set = json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}});
+        project.call(set.clone()).unwrap();
+        let copy = with_parts(
+            &fs::read(project.path(COPY)).unwrap(),
+            &["xl/vbaProject.bin"],
+        );
+        fs::write(project.path(COPY), &copy).unwrap();
+        let Err(SheetError::Invalid(message)) = project.call(set) else {
+            panic!("the copy was overwritten");
+        };
+        assert_eq!(message, format!("{COPY} now has macros{DROPPED_SINCE}"));
+        assert_eq!(fs::read(project.path(COPY)).unwrap(), copy);
     }
 
     fn rule(effect: Effect, scope: &str) -> PermissionRule {
