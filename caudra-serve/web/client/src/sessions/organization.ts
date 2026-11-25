@@ -1,12 +1,14 @@
 import { isSecretAsk } from "@/chat/question"
-import { doneCount, firstShown, focusOf, todosOf, type TodoStatus } from "@/chat/todos/model"
+import { doneCount, focusOf, todosOf, type TodoStatus } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
-/** The most steps a plan line shows; the server tells as many of a session's plan. */
-export const MAX_PLAN_STEPS = 12
+/** The most steps a plan's lineage lists. */
+export const MAX_LINEAGE_STEPS = 12
+/** The steps a plan line shows before it knows how wide it is. */
+const UNMEASURED_STEPS = 12
 
 export type Attention = "approval" | "secret" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
@@ -97,24 +99,20 @@ function memoLine(source: object, build: () => PlanLine): PlanLine {
   return line
 }
 
-/** The steps of the plan of the session `id`, from the same lists as
- * {@link planOf}: at most {@link MAX_PLAN_STEPS} around the step in focus,
- * the same object while the list does not change. Null without a list. */
+/** The steps of the plan of the session `id` that this page knows, from the
+ * same lists as {@link planOf}, the same object while the list does not
+ * change. Null without a list. */
 export function planLine(state: Pick<AppState, "statuses" | "sessions">, id: string): PlanLine | null {
   if (Object.hasOwn(state.sessions, id)) {
     const plan = todosOf(state.sessions[id], null)
     if (plan.length === 0) return null
-    return memoLine(plan, () => {
-      const first = firstShown(plan, MAX_PLAN_STEPS)
-      const shown = plan.slice(first, first + MAX_PLAN_STEPS)
-      return {
-        steps: shown.map(({ content, status }) => ({ text: content, status })),
-        before: first,
-        after: plan.length - first - shown.length,
-        done: doneCount(plan),
-        total: plan.length,
-      }
-    })
+    return memoLine(plan, () => ({
+      steps: plan.map(({ content, status }) => ({ text: content, status })),
+      before: 0,
+      after: 0,
+      done: doneCount(plan),
+      total: plan.length,
+    }))
   }
   const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
   const todos = status?.offline ? undefined : status?.todos
@@ -138,6 +136,92 @@ export function planLabel(line: PlanLine): string {
 /** Where the step at `index` of a line's window sits in the whole plan, such as "Step 3 of 8". */
 export function stepPosition(line: PlanLine, index: number): string {
   return `Step ${line.before + index + 1} of ${line.total}`
+}
+
+/** Where steps `from` to `to` of a plan of `total` sit, counted from 1, such as "Steps 1–5 of 20". */
+export function stepRange(from: number, to: number, total: number): string {
+  return from === to ? `Step ${from} of ${total}` : `Steps ${from}–${to} of ${total}`
+}
+
+/** How wide a plan line's parts are, in pixels: a step's dot, the link
+ * between two marks, and a stack of hidden steps. */
+export interface PlanMetrics {
+  dot: number
+  link: number
+  stack: number
+}
+
+/** The steps of a line shown, as indices into its `steps`. */
+export interface PlanWindow {
+  first: number
+  count: number
+}
+
+/** The steps a plan's lineage lists: at most {@link MAX_LINEAGE_STEPS} around the step in focus. */
+export function lineageWindow(line: PlanLine): PlanWindow {
+  return centred(line, Math.min(line.steps.length, MAX_LINEAGE_STEPS))
+}
+
+function centred(line: PlanLine, count: number): PlanWindow {
+  const focus = focusOf(line.steps) ?? 0
+  const first = Math.min(Math.max(0, focus - Math.floor((count - 1) / 2)), line.steps.length - count)
+  return { first, count }
+}
+
+/** The steps a line `width` pixels wide shows: as many as fit around the step
+ * in focus, keeping room for a stack at each end that still hides steps, and
+ * at least the step in focus. A line not yet measured shows a few. */
+export function planWindow(line: PlanLine, width: number, metrics: PlanMetrics): PlanWindow {
+  const total = line.steps.length
+  if (width <= 0) return centred(line, Math.min(total, UNMEASURED_STEPS))
+  const stack = metrics.stack + metrics.link
+  for (let count = total; count > 1; count--) {
+    const window = centred(line, count)
+    const hidden = hiddenCounts(line, window)
+    const needed = count * metrics.dot + (count - 1) * metrics.link + (hidden.before > 0 ? stack : 0) + (hidden.after > 0 ? stack : 0)
+    if (needed <= width) return window
+  }
+  return centred(line, 1)
+}
+
+function hiddenCounts(line: PlanLine, window: PlanWindow): { before: number; after: number } {
+  return {
+    before: line.before + window.first,
+    after: line.after + line.steps.length - window.first - window.count,
+  }
+}
+
+/** The steps a window leaves out at one end of a line: those this page
+ * knows, in plan order, how many more it does not, and where they all sit in
+ * the plan, counted from 1. */
+export interface HiddenSteps {
+  steps: PlanStep[]
+  unknown: number
+  from: number
+  to: number
+}
+
+/** A step's mark in a stack: its status, or unknown for a step this page never saw. */
+export type PlanMark = TodoStatus | "unknown"
+
+/** The marks a stack of `hidden` steps draws, at most `max`, nearest the
+ * window first: the steps this page knows, then those it does not. */
+export function stackMarks(hidden: HiddenSteps, side: "before" | "after", max: number): PlanMark[] {
+  const known = side === "before" ? hidden.steps.toReversed() : hidden.steps
+  const marks: PlanMark[] = known.slice(0, max).map((step) => step.status)
+  const room = Math.min(max, hidden.to - hidden.from + 1)
+  return marks.concat(Array<PlanMark>(room - marks.length).fill("unknown"))
+}
+
+/** What `window` hides of `line` before or after it; null when nothing. */
+export function hiddenSteps(line: PlanLine, window: PlanWindow, side: "before" | "after"): HiddenSteps | null {
+  const hidden = hiddenCounts(line, window)[side]
+  if (hidden === 0) return null
+  if (side === "before") {
+    return { steps: line.steps.slice(0, window.first), unknown: line.before, from: 1, to: hidden }
+  }
+  const end = window.first + window.count
+  return { steps: line.steps.slice(end), unknown: line.after, from: line.total - hidden + 1, to: line.total }
 }
 
 /** Whether a session waits on the user rather than works or rests. */
