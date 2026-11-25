@@ -1,5 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
+#[cfg(debug_assertions)]
+use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -48,6 +50,23 @@ const fn app_dir_name(debug_assertions: bool) -> &'static str {
 
 const APP_DIR_NAME: &str = app_dir_name(cfg!(debug_assertions));
 
+/// Cargo names every test binary, unit and integration alike, `<crate>-<hash>`
+/// with a hash this long, and runs the binaries it builds for `cargo run` and
+/// `CARGO_BIN_EXE_*` from a copy without one.
+#[cfg(debug_assertions)]
+const TEST_BINARY_HASH_LEN: usize = 16;
+#[cfg(debug_assertions)]
+const TEST_ROOT_PREFIX: &str = "caudra-test-";
+/// Each base a test binary resolves: the variable that names it, its directory
+/// below the test root, and the default below `HOME` it must never reach.
+#[cfg(debug_assertions)]
+const TEST_BASES: [(&str, &str, &str); 4] = [
+    ("XDG_CONFIG_HOME", "config", ".config"),
+    ("XDG_DATA_HOME", "data", ".local/share"),
+    ("XDG_STATE_HOME", "state", ".local/state"),
+    ("XDG_CACHE_HOME", "cache", ".cache"),
+];
+
 /// Rejection of an explicit namespace. The override is authoritative: an
 /// unusable value refuses to start rather than quietly falling back to the
 /// build-profile default and writing to a directory nobody asked for.
@@ -65,6 +84,12 @@ enum PathsError {
     BaseDirs,
     #[error(transparent)]
     Namespace(#[from] NamespaceError),
+    #[cfg(debug_assertions)]
+    #[error(
+        "a test binary refuses to use {}, the user's own directory. Point the XDG base variable that names it at a temporary directory, or unset it",
+        .0.display()
+    )]
+    UserDirInTest(PathBuf),
 }
 
 static STRATEGY: OnceLock<Result<Paths, PathsError>> = OnceLock::new();
@@ -266,17 +291,101 @@ fn paths_for(strategy: &impl BaseStrategy, app_dir_name: &str, temp_root: &Path)
     }
 }
 
+/// The bases a test binary resolves: each one its environment names, else a
+/// directory of its own below a root only this process uses, so a test run by
+/// hand never opens the session database, config, or caches that the user's
+/// Caudra processes share. A base that names the user's own directory anyway
+/// is refused rather than used.
+#[cfg(debug_assertions)]
+struct TestBases {
+    home: PathBuf,
+    config: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+    cache: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl TestBases {
+    fn new(
+        home: &Path,
+        root: &Path,
+        variable: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, PathsError> {
+        let [config, data, state, cache] = TEST_BASES.map(|(name, role, home_default)| {
+            let base = variable(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| root.join(role));
+            if base == home.join(home_default) {
+                return Err(PathsError::UserDirInTest(base));
+            }
+            Ok(base)
+        });
+        Ok(Self {
+            home: home.to_path_buf(),
+            config: config?,
+            data: data?,
+            state: state?,
+            cache: cache?,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+impl BaseStrategy for TestBases {
+    fn home_dir(&self) -> &Path {
+        &self.home
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.config.clone()
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data.clone()
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        self.cache.clone()
+    }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.state.clone())
+    }
+
+    fn runtime_dir(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[cfg(debug_assertions)]
+fn is_test_binary() -> bool {
+    env::current_exe().is_ok_and(|exe| {
+        exe.file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|stem| stem.rsplit_once('-'))
+            .is_some_and(|(_, hash)| {
+                hash.len() == TEST_BINARY_HASH_LEN
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    })
+}
+
 fn resolve() -> Result<&'static Paths, &'static PathsError> {
     STRATEGY
         .get_or_init(|| {
             let raw = env::var_os(NAMESPACE_ENV);
-            let namespace = namespace_from(raw.as_deref())?;
+            let namespace = namespace_from(raw.as_deref())?.unwrap_or(APP_DIR_NAME);
             let strategy = etcetera::choose_base_strategy().map_err(|_| PathsError::BaseDirs)?;
-            Ok(paths_for(
-                &strategy,
-                namespace.unwrap_or(APP_DIR_NAME),
-                &env::temp_dir(),
-            ))
+            let temp_root = env::temp_dir();
+            #[cfg(debug_assertions)]
+            if is_test_binary() {
+                let root = temp_root.join(format!("{TEST_ROOT_PREFIX}{}", std::process::id()));
+                let bases = TestBases::new(strategy.home_dir(), &root, |name| env::var_os(name))?;
+                return Ok(paths_for(&bases, namespace, &temp_root));
+            }
+            Ok(paths_for(&strategy, namespace, &temp_root))
         })
         .as_ref()
 }
@@ -285,6 +394,8 @@ fn err(error: &PathsError) -> std::io::Error {
     let kind = match error {
         PathsError::BaseDirs => std::io::ErrorKind::NotFound,
         PathsError::Namespace(_) => std::io::ErrorKind::InvalidInput,
+        #[cfg(debug_assertions)]
+        PathsError::UserDirInTest(_) => std::io::ErrorKind::PermissionDenied,
     };
     std::io::Error::new(kind, error.to_string())
 }
@@ -505,6 +616,13 @@ mod tests {
     #[cfg(unix)]
     const RESOLVING: &str = "resolving";
     #[cfg(unix)]
+    const TEST_BASE_VARIABLES: [&str; 4] = [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ];
+    #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
     #[cfg(unix)]
     const SHARED_MODE: u32 = 0o755;
@@ -579,38 +697,106 @@ mod tests {
         }
     }
 
+    /// The resolver's process id beside the directories it printed.
     #[cfg(unix)]
-    fn resolved_directories(mut resolver: Command) -> Vec<String> {
-        let output = resolver
+    fn resolved_directories(mut resolver: Command) -> (u32, Vec<String>) {
+        let child = resolver
             .args(["--exact", DIRECTORY_RESOLVER, "--nocapture"])
             .env(RESOLVES_ITS_DIRECTORIES, RESOLVING)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        String::from_utf8_lossy(&output.stdout)
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        let directories = String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(|line| line.split_once(RESOLVED_MARK))
             .map(|(_, dir)| dir.to_owned())
-            .collect()
+            .collect();
+        (pid, directories)
     }
 
     /// Nothing outside [`RESOLVER_VARIABLES`] moves a directory Caudra
-    /// resolves, of what this environment holds.
+    /// resolves, of what this environment holds. The bases are named for
+    /// both resolvers, since a test binary otherwise keeps them below a root
+    /// named for its own process.
     #[cfg(unix)]
     #[test]
     fn directories_resolve_from_the_resolver_variables_alone() {
+        let bases = tempfile::tempdir().unwrap();
+        let named = TEST_BASE_VARIABLES.map(|name| (name, bases.path().join(name)));
         let resolver = env::current_exe().unwrap();
+        let mut everything = Command::new(&resolver);
+        everything.envs(named.clone());
         let mut alone = Command::new(&resolver);
-        alone.env_clear().envs(
-            RESOLVER_VARIABLES
-                .iter()
-                .filter_map(|name| Some((name, env::var_os(name)?))),
-        );
+        alone
+            .env_clear()
+            .envs(
+                RESOLVER_VARIABLES
+                    .iter()
+                    .filter_map(|name| Some((name, env::var_os(name)?))),
+            )
+            .envs(named);
 
-        let from_everything = resolved_directories(Command::new(&resolver));
-        let from_the_resolver_variables = resolved_directories(alone);
+        let (_, from_everything) = resolved_directories(everything);
+        let (_, from_the_resolver_variables) = resolved_directories(alone);
 
         assert!(!from_everything.is_empty());
         assert_eq!(from_the_resolver_variables, from_everything);
+    }
+
+    /// A test binary run by hand, without nextest's fresh directories, keeps
+    /// every base its environment leaves unnamed below a root of its own, and
+    /// nothing below `HOME`.
+    #[cfg(all(unix, debug_assertions))]
+    #[test_case(&[] ; "none named")]
+    #[test_case(&["XDG_STATE_HOME"] ; "state named")]
+    #[test_case(&TEST_BASE_VARIABLES ; "all named")]
+    fn a_test_binary_resolves_unnamed_bases_below_a_root_of_its_own(named: &[&str]) {
+        let home = tempfile::tempdir().unwrap();
+        let temp_root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut resolver = Command::new(env::current_exe().unwrap());
+        resolver
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", temp_root.path())
+            .envs(named.iter().map(|name| (name, elsewhere.path().join(name))));
+
+        let (pid, resolved) = resolved_directories(resolver);
+
+        let root = temp_root.path().join(format!("{TEST_ROOT_PREFIX}{pid}"));
+        for (name, role, _) in TEST_BASES {
+            let base = if named.contains(&name) {
+                elsewhere.path().join(name)
+            } else {
+                root.join(role)
+            };
+            let expected = base.join(APP_DIR_NAME).display().to_string();
+            assert!(resolved.contains(&expected), "{expected} in {resolved:?}");
+        }
+        assert!(
+            resolved
+                .iter()
+                .all(|dir| !Path::new(dir).starts_with(home.path())),
+            "{resolved:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case("XDG_CONFIG_HOME", ".config" ; "config")]
+    #[test_case("XDG_DATA_HOME", ".local/share" ; "data")]
+    #[test_case("XDG_STATE_HOME", ".local/state" ; "state")]
+    #[test_case("XDG_CACHE_HOME", ".cache" ; "cache")]
+    fn a_test_binary_refuses_a_base_that_names_the_users_own(name: &str, home_default: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let users_own = home.path().join(home_default);
+
+        let bases = TestBases::new(home.path(), &home.path().join("root"), |variable| {
+            (variable == name).then(|| users_own.clone().into_os_string())
+        });
+
+        assert!(matches!(bases, Err(PathsError::UserDirInTest(dir)) if dir == users_own));
     }
 
     #[test]
