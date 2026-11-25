@@ -4,6 +4,7 @@
 
 mod binding;
 pub mod describe;
+pub mod diff;
 pub mod edit;
 mod element;
 mod geometry;

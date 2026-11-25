@@ -4,7 +4,8 @@
 //! A call settles the drawing's canonical file once and uses it for everything. A read asks as a
 //! file read would, and an edit as a file write would. An edit changes the drawing it loaded and
 //! saves it atomically only while the file still holds what the call loaded, so a change made
-//! meanwhile is never overwritten. Every version a call reads or leaves goes into the media store.
+//! meanwhile is never overwritten. Every version a call reads or leaves goes into the media store,
+//! and the agent's turn starts with what changed since in each drawing it saw.
 
 use std::borrow::Cow;
 use std::fs;
@@ -13,18 +14,21 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use caudra_files::fs::read::{SaveError, replace_snapshot};
-use caudra_storage::media::{MediaStore, StoredMedia};
+use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
+use crate::agent::tool_dispatch::unasked_read_target;
+use crate::code::drawing::diff::diff;
 use crate::code::drawing::output::tally;
 use crate::code::drawing::{
     Camera, Change, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
     MAX_FILE_BYTES, Scene, create, read_drawing, require_excalidraw, within_bound,
 };
+use crate::code::versions::SeenVersions;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -55,6 +59,21 @@ const IGNORED_BECAUSE: &str =
     "a bound end meets its shape where the arrow points, as with start and end";
 /// The unused binding fields a note names before it counts the rest.
 const MAX_NOTED_IGNORED: usize = 5;
+const REMINDER_OPEN: &str = "<system-reminder>\n";
+const REMINDER_CLOSE: &str = "\n</system-reminder>";
+pub(crate) const CHANGED_HEADING: &str = "# Drawing changed: ";
+const CHANGED_SINCE: &str = " (since your last drawing call)";
+const UNREADABLE: &str = "It can no longer be read: ";
+const UNCOMPARABLE: &str =
+    "The version you last saw can no longer be compared with it. Read it again with drawing.read.";
+const READ_ONLY_NOW: &str = "It is read-only now: ";
+const MORE_CHANGED: &str = "more drawings changed (since your last drawing call)";
+const MORE_LATER: &str =
+    "Read them with drawing.read, or a later turn reports what changed in each.";
+/// The most changed drawings one turn's start reports in full.
+const MAX_REPORTED: usize = 3;
+/// The drawings past [`MAX_REPORTED`] a turn's start names before it counts the rest.
+const MAX_NAMED_MORE: usize = 10;
 
 pub struct DrawingTool;
 
@@ -326,6 +345,7 @@ impl ToolInvocation for DrawingCall {
             };
             let session = Session {
                 store,
+                versions: ctx.code.drawings().clone(),
                 cwd: ctx.permissions.project_cwd(),
             };
             let writes = self.action.writes();
@@ -373,6 +393,7 @@ struct Described<'a> {
 /// What a call works with besides its own input.
 struct Session {
     store: MediaStore,
+    versions: SeenVersions,
     cwd: PathBuf,
 }
 
@@ -381,10 +402,20 @@ impl Session {
         relative_path(&path.to_string_lossy(), &self.cwd)
     }
 
-    fn keep(&self, bytes: &[u8]) -> Result<StoredMedia, DrawingError> {
-        self.store
+    /// Stores `bytes` as the version of the drawing at `path` the agent saw last.
+    fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, DrawingError> {
+        let media = self
+            .store
             .put(bytes)
-            .map_err(|error| DrawingError::Io(error.to_string()))
+            .map_err(|error| DrawingError::Io(error.to_string()))?;
+        self.versions.see(path, media.sha256.clone());
+        Ok(media)
+    }
+
+    fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
+        fs::read(self.store.path(version))
+            .ok()
+            .filter(|bytes| MediaHash::of(bytes) == *version)
     }
 
     fn run(&self, call: &DrawingCall, path: &Path) -> Result<(DrawingOutput, Value), DrawingError> {
@@ -396,12 +427,12 @@ impl Session {
                 let (scene, change) = create(elements, app_state.as_ref())?;
                 let bytes = scene.to_json().into_bytes();
                 write_new(path, &bytes)?;
-                return Ok(self.edited(call.action, path, self.keep(&bytes)?, &change));
+                return Ok(self.edited(call.action, path, self.keep(path, &bytes)?, &change));
             }
             Request::Read(filter) => {
                 let current = read_drawing(path)?;
                 let description = Scene::load(&current)?.describe(filter);
-                return Ok(self.read(path, self.keep(&current)?, &description));
+                return Ok(self.read(path, self.keep(path, &current)?, &description));
             }
             Request::Edit(edit) => edit,
         };
@@ -416,7 +447,63 @@ impl Session {
                 bytes
             }
         };
-        Ok(self.edited(call.action, path, self.keep(&bytes)?, &change))
+        Ok(self.edited(call.action, path, self.keep(path, &bytes)?, &change))
+    }
+
+    /// The reminders for the drawings in `seen`, each `(seen as, file, version seen)`, whose files
+    /// changed since: the first few in full, then one naming the rest, which keep the version
+    /// seen until a turn reports them in full.
+    fn reminders(&self, seen: Vec<(PathBuf, PathBuf, MediaHash)>) -> Vec<String> {
+        let mut reminders = Vec::new();
+        let mut more = Vec::new();
+        for (seen_as, path, version) in seen {
+            if reminders.len() < MAX_REPORTED {
+                reminders.extend(self.changed(&seen_as, &path, &version));
+            } else if !read_drawing(&path).is_ok_and(|current| MediaHash::of(&current) == version) {
+                more.push(self.shown(&path));
+            }
+        }
+        if !more.is_empty() {
+            reminders.push(more_changed(&more));
+        }
+        reminders
+    }
+
+    /// The reminder for the drawing at `path` when its file no longer holds `seen`, the version
+    /// kept under `seen_as`, which then keeps the file's version instead. A file that can no
+    /// longer be read gets a line saying so and is compared no more.
+    fn changed(&self, seen_as: &Path, path: &Path, seen: &MediaHash) -> Option<String> {
+        let shown = self.shown(path);
+        let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
+        let noted = |note: &str| Some(format!("{REMINDER_OPEN}{heading}\n{note}{REMINDER_CLOSE}"));
+        let current = match read_drawing(path) {
+            Ok(current) if MediaHash::of(&current) == *seen => return None,
+            Ok(current) => current,
+            Err(error) => {
+                self.versions.forget(seen_as);
+                return noted(&format!("{UNREADABLE}{error}."));
+            }
+        };
+        self.keep(seen_as, &current).ok()?;
+        let after = match Scene::load(&current) {
+            Ok(after) => after,
+            Err(error) => return noted(&format!("{UNREADABLE}{error}.")),
+        };
+        let Some(before) = self.stored(seen).and_then(|base| Scene::load(&base).ok()) else {
+            return noted(UNCOMPARABLE);
+        };
+        let changes = diff(&before, &after);
+        let read_only = after.read_only().filter(|_| before.read_only().is_none());
+        let mut body = match changes.is_empty() {
+            true => heading.clone(),
+            false => changes.render(&heading, &shown),
+        };
+        match read_only {
+            Some(reason) => body.push_str(&format!("\n{READ_ONLY_NOW}{reason}.")),
+            None if changes.is_empty() => return None,
+            None => {}
+        }
+        Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
     }
 
     fn read(
@@ -473,6 +560,52 @@ impl Session {
         });
         (output, value)
     }
+}
+
+/// The reminder for the changed drawings past the ones a turn's start reports in full, `shown`
+/// as the model names them.
+fn more_changed(shown: &[String]) -> String {
+    let mut named: Vec<String> = shown
+        .iter()
+        .take(MAX_NAMED_MORE)
+        .map(|path| Value::from(path.as_str()).to_string())
+        .collect();
+    if shown.len() > MAX_NAMED_MORE {
+        named.push(format!("and {} more", shown.len() - MAX_NAMED_MORE));
+    }
+    format!(
+        "{REMINDER_OPEN}# {} {MORE_CHANGED}\n{}\n{MORE_LATER}{REMINDER_CLOSE}",
+        shown.len(),
+        named.join(", ")
+    )
+}
+
+/// What changed in each drawing this agent has seen whose file changed since, for the reminders
+/// a turn starts with. A drawing counts only while the rules let this agent read it without
+/// asking anyone, judged as a `drawing.read` of it would be; any other is skipped and keeps the
+/// version last seen. A reported file's version then counts as seen, so the next turn does not
+/// report the change again.
+pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<String> {
+    let versions = ctx.code.drawings().clone();
+    let mut readable = Vec::new();
+    for (seen_as, seen) in versions.all() {
+        let read = json!({
+            ACTION_FIELD: DrawingAction::Read.name(),
+            PATH_FIELD: seen_as.to_string_lossy(),
+        });
+        if let Some(path) = unasked_read_target(ctx, NAME, &read).await {
+            readable.push((seen_as, path, seen));
+        }
+    }
+    if readable.is_empty() {
+        return Vec::new();
+    }
+    let session = Session {
+        store,
+        versions,
+        cwd: ctx.permissions.project_cwd(),
+    };
+    smol::unblock(move || session.reminders(readable)).await
 }
 
 /// What an edit of the drawing shown as `shown` did, in words.
@@ -543,17 +676,21 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), DrawingError> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
-    use caudra_storage::media::MediaHash;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::tools::test_support::stub_ctx_in;
 
     const FLOW: &str = "flow.excalidraw";
     const STATE: &str = "state";
     const NEWER_FORMAT: &str = r#"{"type": "excalidraw", "version": 3, "source": "elsewhere", "elements": [], "appState": {}, "files": {}}"#;
     const NEWER_FORMAT_REASON: &str = "format version 3";
+    const NOT_JSON: &str = "{ not json";
+    const START: &str = "Start";
+    const BEGIN: &str = "Begin";
     #[cfg(unix)]
     const MOVED: &str = "moved.excalidraw";
     #[cfg(unix)]
@@ -565,25 +702,50 @@ mod tests {
 
     struct Project {
         _dir: TempDir,
+        ctx: ToolContext,
         session: Session,
     }
 
     impl Project {
         fn new() -> Self {
+            Self::under(Vec::new())
+        }
+
+        /// A project whose agent works under the configured `rules`, with what a session gives
+        /// the `drawing` tool: its registry, its versions and a state directory.
+        fn under(rules: Vec<PermissionRule>) -> Self {
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let state = StateDir::from_path(root.join(STATE));
+            let ctx = stub_ctx_in(&root, rules);
+            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            let session = Session {
+                store: MediaStore::new(&state),
+                versions: ctx.code.drawings().clone(),
+                cwd: root,
+            };
             Self {
-                session: Session {
-                    store: MediaStore::new(&state),
-                    cwd: root,
-                },
                 _dir: dir,
+                ctx,
+                session,
             }
+        }
+
+        fn changed(&self) -> Vec<String> {
+            smol::block_on(changed_since_seen(&self.ctx, self.session.store.clone()))
         }
 
         fn path(&self, name: &str) -> PathBuf {
             self.session.cwd.join(name)
+        }
+
+        /// Saves the drawing `name` with box `a` labeled anew, as the user's editor would.
+        fn relabel_elsewhere(&self, name: &str) {
+            let path = self.path(name);
+            let mut scene = Scene::load(&fs::read(&path).unwrap()).unwrap();
+            let label = json!({ "label": BEGIN });
+            scene.update("a", label.as_object().unwrap()).unwrap();
+            fs::write(&path, scene.to_json()).unwrap();
         }
 
         fn call(&self, input: Value) -> Result<(DrawingOutput, Value), DrawingError> {
@@ -595,7 +757,7 @@ mod tests {
         /// Creates the drawing `name` with a labeled box `a` and an ellipse `b` beside it.
         fn create(&self, name: &str) -> (DrawingOutput, Value) {
             let boxes = json!([
-                { "type": "rectangle", "id": "a", "x": 0, "y": 0, "width": 100, "height": 60, "label": { "text": "Start" } },
+                { "type": "rectangle", "id": "a", "x": 0, "y": 0, "width": 100, "height": 60, "label": { "text": START } },
                 { "type": "ellipse", "id": "b", "x": 300, "y": 0, "width": 100, "height": 60 },
             ]);
             self.call(json!({"action": "create", "path": name, "elements": boxes}))
@@ -699,6 +861,127 @@ mod tests {
                 .unwrap_err(),
             DrawingError::Exists(project.path(FLOW).display().to_string())
         );
+    }
+
+    fn heading(name: &str) -> String {
+        format!("{REMINDER_OPEN}{CHANGED_HEADING}{name}{CHANGED_SINCE}")
+    }
+
+    #[test]
+    fn a_turn_starts_with_what_changed_since_the_last_call() {
+        let project = Project::new();
+        project.created();
+        assert_eq!(project.changed(), Vec::<String>::new());
+        project.relabel_elsewhere(FLOW);
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), 1, "{reminders:?}");
+        assert!(reminders[0].starts_with(&heading(FLOW)), "{}", reminders[0]);
+        assert!(
+            reminders[0].contains(&format!("\"{BEGIN}\" (was \"{START}\")")),
+            "{}",
+            reminders[0]
+        );
+        assert!(reminders[0].ends_with(REMINDER_CLOSE), "{}", reminders[0]);
+        assert_eq!(project.changed(), Vec::<String>::new());
+    }
+
+    #[test_case(Effect::Ask ; "one_the_rules_ask_about")]
+    #[test_case(Effect::Deny ; "one_the_rules_deny")]
+    fn a_turn_start_skips_a_drawing_the_agent_may_not_read_unasked(effect: Effect) {
+        let project = Project::under(vec![PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: Some(FLOW.to_owned()),
+            effect,
+        }]);
+        project.created();
+        let seen = project.session.versions.all();
+        project.relabel_elsewhere(FLOW);
+        assert_eq!(project.changed(), Vec::<String>::new());
+        assert_eq!(project.session.versions.all(), seen);
+    }
+
+    fn garbled(project: &Project) {
+        fs::write(project.path(FLOW), NOT_JSON).unwrap();
+    }
+
+    fn past_the_bound(project: &Project) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(project.path(FLOW))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+    }
+
+    #[test_case(garbled ; "garbled")]
+    #[test_case(past_the_bound ; "past_the_size_bound")]
+    fn a_drawing_that_can_no_longer_be_read_is_noted_once(spoil: fn(&Project)) {
+        let project = Project::new();
+        project.created();
+        spoil(&project);
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), 1, "{reminders:?}");
+        assert!(
+            reminders[0].starts_with(&format!("{}\n{UNREADABLE}", heading(FLOW))),
+            "{}",
+            reminders[0]
+        );
+        assert_eq!(project.changed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_drawing_saved_in_a_newer_format_is_noted_read_only() {
+        let project = Project::new();
+        project.created();
+        let path = project.path(FLOW);
+        let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["version"] = json!(3);
+        fs::write(&path, file.to_string()).unwrap();
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), 1, "{reminders:?}");
+        assert!(
+            reminders[0].starts_with(&format!("{}\n{READ_ONLY_NOW}", heading(FLOW))),
+            "{}",
+            reminders[0]
+        );
+        assert!(
+            reminders[0].contains(NEWER_FORMAT_REASON),
+            "{}",
+            reminders[0]
+        );
+    }
+
+    #[test]
+    fn a_turn_start_reports_a_few_drawings_in_full_and_names_the_rest() {
+        let project = Project::new();
+        let names: Vec<String> = (0..MAX_REPORTED + 2)
+            .map(|index| format!("flow{index}.excalidraw"))
+            .collect();
+        for name in &names {
+            project.create(name);
+            project.relabel_elsewhere(name);
+        }
+        let (full, rest) = names.split_at(MAX_REPORTED);
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), MAX_REPORTED + 1, "{reminders:?}");
+        for (reminder, name) in reminders.iter().zip(full) {
+            assert!(reminder.starts_with(&heading(name)), "{reminder}");
+        }
+        let more = &reminders[MAX_REPORTED];
+        assert!(
+            more.starts_with(&format!("{REMINDER_OPEN}# {} {MORE_CHANGED}", rest.len())),
+            "{more}"
+        );
+        assert!(
+            rest.iter()
+                .all(|name| more.contains(&Value::from(name.as_str()).to_string())),
+            "{more}"
+        );
+        let later = project.changed();
+        assert_eq!(later.len(), rest.len(), "{later:?}");
+        for (reminder, name) in later.iter().zip(rest) {
+            assert!(reminder.starts_with(&heading(name)), "{reminder}");
+        }
     }
 
     #[test_case("flow.json" ; "json")]

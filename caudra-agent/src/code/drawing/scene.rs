@@ -42,6 +42,8 @@ const APP_STATE_KEYS: [&str; 4] = [
 ];
 const SEPARATOR: &str = "; ";
 const NOT_TEXT: &str = "the file is not UTF-8 text";
+/// The unknown element types a read-only reason names before it counts the rest.
+const MAX_NAMED_TYPES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
@@ -158,10 +160,17 @@ impl Scene {
             .filter(|kind| !KNOWN_TYPES.contains(kind))
             .collect();
         if !unknown.is_empty() {
-            let unknown: Vec<String> = unknown.into_iter().map(quoted).collect();
+            let mut named: Vec<String> = unknown
+                .iter()
+                .take(MAX_NAMED_TYPES)
+                .map(|kind| quoted(kind))
+                .collect();
+            if unknown.len() > MAX_NAMED_TYPES {
+                named.push(format!("and {} more", unknown.len() - MAX_NAMED_TYPES));
+            }
             reasons.push(format!(
                 "it holds element types this build does not know: {}",
-                unknown.join(", ")
+                named.join(", ")
             ));
         }
         let other_schema = list.iter().any(|element| {
@@ -240,6 +249,19 @@ mod tests {
                 "{reason:?} does not say {fragment:?}"
             ),
         }
+    }
+
+    #[test]
+    fn a_read_only_reason_names_a_few_unknown_types_and_counts_the_rest() {
+        let elements: Vec<Value> = (0..MAX_NAMED_TYPES + 2)
+            .map(|index| json!({ "id": index.to_string(), "type": format!("kind{index}") }))
+            .collect();
+        let text = json!({ "type": "excalidraw", "version": FILE_VERSION, "elements": elements });
+        let reason = Scene::parse(&text.to_string())
+            .expect("the drawing parses")
+            .read_only()
+            .expect("unknown types make it read-only");
+        assert!(reason.ends_with(", and 2 more"), "{reason}");
     }
 
     #[test_case("[]"; "not_an_object")]

@@ -94,6 +94,7 @@ use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
+use crate::tools::native::drawing;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
@@ -1640,7 +1641,7 @@ impl<'h> Agent<'h> {
             autopilot.human_input();
         }
         if let Some(store) = media {
-            standing.extend(self.changed_sheets(store.clone()).await);
+            standing.extend(self.changed_files(store.clone()).await);
             standing = crate::media::stored_message_images(standing, store).await;
         }
         for message in standing {
@@ -1649,14 +1650,13 @@ impl<'h> Agent<'h> {
         telemetry.join("\n\n")
     }
 
-    /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
-    /// user edited it between turns.
-    async fn changed_sheets(&self, store: MediaStore) -> Vec<Message> {
-        sheet::changed_since_seen(&self.tool_context(), store)
-            .await
-            .into_iter()
-            .map(Message::observation)
-            .collect()
+    /// A reminder for each workbook a `sheet` call and each drawing a `drawing` call saw whose
+    /// file changed since, as when the user edited it between turns.
+    async fn changed_files(&self, store: MediaStore) -> Vec<Message> {
+        let ctx = self.tool_context();
+        let mut reminders = sheet::changed_since_seen(&ctx, store.clone()).await;
+        reminders.extend(drawing::changed_since_seen(&ctx, store).await);
+        reminders.into_iter().map(Message::observation).collect()
     }
 
     /// Resolves the caller's mentions into hidden context. A slice gets a

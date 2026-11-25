@@ -26,9 +26,10 @@ use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
 use crate::code::sheet::edit::{self, Planned, Refused};
 use crate::code::sheet::output::MAX_LISTED_CELLS;
 use crate::code::sheet::{
-    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
-    XLSX_EXTENSION, archive, read_workbook, require_xlsx, within_bound,
+    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, XLSX_EXTENSION,
+    archive, read_workbook, require_xlsx, within_bound,
 };
+use crate::code::versions::SeenVersions;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -478,7 +479,7 @@ impl ToolInvocation for SheetCall {
 /// What a call works with besides its own input.
 struct Session {
     store: MediaStore,
-    versions: SheetVersions,
+    versions: SeenVersions,
     cwd: PathBuf,
 }
 

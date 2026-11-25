@@ -188,7 +188,7 @@ fn summary(element: &Element, elements: &Elements) -> Summary {
 }
 
 /// A text's own text, or the text of the label bound to the element.
-fn text_of<'a>(element: &'a Element, elements: &'a Elements) -> Option<&'a str> {
+pub(super) fn text_of<'a>(element: &'a Element, elements: &'a Elements) -> Option<&'a str> {
     let text = match element.kind() {
         TEXT => element,
         _ => elements.get(&element.bound_text_id()?)?,
@@ -196,7 +196,8 @@ fn text_of<'a>(element: &'a Element, elements: &'a Elements) -> Option<&'a str> 
     Some(text.original_text()).filter(|text| !text.is_empty())
 }
 
-fn connects(arrow: &Element, elements: &Elements) -> String {
+/// What the arrow's ends are bound to, `"A" → "B"` by their text or `#id` without, and its label.
+pub(super) fn connects(arrow: &Element, elements: &Elements) -> String {
     let end = |end: End| match arrow.binding(end) {
         None => UNBOUND.to_owned(),
         Some(binding) => match elements.get(&binding.element_id) {
