@@ -15,6 +15,7 @@ import { MainPane, NewChat } from "#web/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
+import { isSignedIn } from "#web/lib/server-status"
 import { routedSession, useLeaveSession, useOpenSession } from "#web/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
@@ -81,9 +82,9 @@ function useTabShown(id: TabId): { shown: boolean; focused: boolean } {
 }
 
 function TerminalContent({ tab, focused }: { tab: Extract<CenterTab, { kind: "terminal" }>; focused: boolean }) {
-  const online = useApp((state) => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const listed = useApp((state) => state.terminals.some((terminal) => terminal.id === tab.id && nodeOf(terminal) === tab.node))
-  if (!online) return <p className={LOADING}>Sign in to open a terminal.</p>
+  if (!signedIn) return <p className={LOADING}>Sign in to open a terminal.</p>
   if (!listed) return <p className={LOADING}>Connecting to the terminal…</p>
   return (
     <Suspense fallback={<p className={LOADING}>Loading terminal…</p>}>
@@ -109,8 +110,8 @@ function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
 }
 
 function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
-  const online = useApp((state) => state.connection === "online")
-  if (!online) return <p className={LOADING}>Sign in to open the browser.</p>
+  const signedIn = useApp(isSignedIn)
+  if (!signedIn) return <p className={LOADING}>Sign in to open the browser.</p>
   return (
     <Suspense fallback={<p className={LOADING}>Loading browser…</p>}>
       <BrowserPage id={id} tab={tab} />

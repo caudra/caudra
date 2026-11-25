@@ -194,3 +194,35 @@ test("a working session's row draws its plan as dots, and a tap on them lists th
   expect(sheet).toHaveTextContent(planProgress(PLAN_DONE, PLAN_STEPS.length), { exact: false })
   for (const step of PLAN_STEPS) expect(sheet).toHaveTextContent(step.text, { exact: false })
 })
+
+const LONG_STEPS = 20
+const LONG_FOCUS = 10
+const LONG_PLAN = Array.from({ length: LONG_STEPS }, (_, index) => ({
+  text: `Step ${index + 1}`,
+  status: index < LONG_FOCUS ? ("completed" as const) : index === LONG_FOCUS ? ("in_progress" as const) : ("pending" as const),
+}))
+/** What a dot, a link and a stack of three take on the phone, in points. */
+const DOT_PT = 8
+const LINK_PT = 6
+const STACK_PT = 14
+const NARROW_DOTS = 5
+const dotsWidth = (count: number) => count * DOT_PT + (count - 1) * LINK_PT
+
+test.each([
+  ["stacks the steps a narrow row has no room for", dotsWidth(NARROW_DOTS) + 2 * (STACK_PT + LINK_PT), NARROW_DOTS, true],
+  ["shows every step a wide row holds", dotsWidth(LONG_STEPS), LONG_STEPS, false],
+])("a long plan's line %s, keeping the step in progress", async (_, width, dots, stacked) => {
+  const store = quietStore()
+  const told = working(LIVE.id)
+  store.setState({ listed: [LIVE], statuses: { [LIVE.id]: { ...told, todos: { items: LONG_PLAN, first: 0, done: LONG_FOCUS, cancelled: 0, total: LONG_STEPS, focus: LONG_FOCUS } } } })
+  await show(store)
+  const id = `plan-line-${LIVE.id}`
+
+  await fireEvent(screen.getByTestId(id), "layout", { nativeEvent: { layout: { width } } })
+
+  const drawn = ["completed", "in_progress", "pending"].flatMap((status) => screen.queryAllByTestId(`${id}-${status}`))
+  expect(drawn).toHaveLength(dots)
+  expect(screen.getByTestId(`${id}-in_progress`)).toBeOnTheScreen()
+  expect(screen.queryByTestId(`${id}-stack-before`) !== null).toBe(stacked)
+  expect(screen.queryByTestId(`${id}-stack-after`) !== null).toBe(stacked)
+})

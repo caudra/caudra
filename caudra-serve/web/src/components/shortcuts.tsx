@@ -29,6 +29,7 @@ import { requestDocsSearch } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { isSignedIn } from "#web/lib/server-status"
 import {
   altLetterContext,
   CHAT_KEYS,
@@ -245,6 +246,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const active = useApp((state) => state.activeSessionId)
   const open = useApp((state) => state.open)
   const addContext = useApp((state) => state.addContext)
@@ -416,8 +418,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", handle)
   }, [bindings, online, mac])
   useEffect(() => {
-    if (!online) setSheet(null)
-  }, [online])
+    if (!signedIn) setSheet(null)
+  }, [signedIn])
   return (
     <ShellContext.Provider value={shell}>
       {children}

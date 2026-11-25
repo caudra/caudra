@@ -3,7 +3,7 @@ import type { ChatPlacement } from "@/center/model"
 import { ServerText } from "#web/components/server-text"
 import { NEW_SESSION } from "#web/components/shell"
 import type { NodeId } from "@/lib/node"
-import { serverSummary } from "#web/lib/server-status"
+import { isSignedIn, serverSummary } from "#web/lib/server-status"
 import { useApp } from "@/store"
 
 const SessionStarter = lazy(() => import("#web/sessions/session-starter"))
@@ -11,12 +11,14 @@ const SessionStarter = lazy(() => import("#web/sessions/session-starter"))
 const SIGN_IN =
   "Run `caudra serve` and open the link it prints to sign in. On another device, open a link `caudra serve pair` prints."
 
-/** A chat tab's frame: what it shows once signed in, else how to sign in. */
+/** A chat tab's frame: what it shows once signed in, kept while the server
+ * is unreachable, else how to sign in. */
 export function MainPane({ children }: { children: ReactNode }) {
   const connection = useApp((state) => state.connection)
+  const signedIn = useApp(isSignedIn)
   const summary = useApp(serverSummary)
   const refusal = useApp((state) => state.refusal)
-  if (connection === "online") {
+  if (signedIn) {
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {refusal && (

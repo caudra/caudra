@@ -1,6 +1,6 @@
 .plan-line {
-  --plan-dot: 0.4375rem;
   display: flex;
+  width: 100%;
   min-width: 0;
   align-items: center;
   overflow: hidden;
@@ -37,18 +37,21 @@
 }
 .plan-link {
   flex: none;
-  width: 0.5rem;
+  width: var(--plan-link);
   height: 1px;
   background: var(--border);
 }
 .plan-link[data-done] {
   background: color-mix(in oklab, var(--git-added) 60%, transparent);
 }
-.plan-more {
+.plan-stack {
+  display: flex;
   flex: none;
-  padding-inline: 0.25rem;
-  font-size: 0.625rem;
-  opacity: 0.7;
+  align-items: center;
+  padding-block: 0.25rem;
+}
+.plan-stack .plan-dot + .plan-dot {
+  margin-left: calc(var(--plan-stack-step) - var(--plan-dot));
 }
 
 .plan-lineage-steps {

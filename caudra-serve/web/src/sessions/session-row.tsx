@@ -383,7 +383,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
         </span>
         {plan && (
-          <span className="pl-6 text-xs font-normal text-muted-foreground">
+          <span className="flex min-w-0 pl-6 text-xs font-normal text-muted-foreground">
             <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />
           </span>
         )}

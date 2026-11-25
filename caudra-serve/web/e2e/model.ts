@@ -215,6 +215,16 @@ export const TODOS_PARENT_REPLY = "The child kept its own todo list."
 export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
 export const TODOS_CHILD_LABEL = "Plan the fix"
 const TODOS_CHILD_REPLY = "The child's todo list is written."
+/** A turn that writes a long todo list, then waits for a release, for the sidebar's plan line. */
+export const TODOS_LONG_PROMPT = "Keep a long todo list for the sidebar's plan line."
+export const TODOS_LONG_REPLY = "The long todo list is written."
+export const TODOS_LONG_STEPS = 24
+export const TODOS_LONG_FOCUS = 12
+const TODOS_LONG_ITEMS = Array.from({ length: TODOS_LONG_STEPS }, (_, index) => ({
+  content: `Long step ${index + 1}`,
+  status: index < TODOS_LONG_FOCUS ? "completed" : index === TODOS_LONG_FOCUS ? "in_progress" : "pending",
+  priority: "medium",
+}))
 /** A turn that writes its todo list in three steps, waiting for a release after each, for the phone's live card. */
 export const LIVE_PROMPT = "Keep a todo list while the phone shows live progress."
 export const LIVE_FIRST = "The live progress turn waits after its first todo."
@@ -491,6 +501,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
+  { prompt: TODOS_LONG_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_LONG_ITEMS } } }, { text: TODOS_LONG_REPLY, hold: true }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
   { prompt: LIVE_PROMPT, turns: LIVE_TURNS },
   { prompt: LIVE_AGAIN_PROMPT, turns: LIVE_TURNS },

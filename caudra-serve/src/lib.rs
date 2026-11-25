@@ -1384,8 +1384,9 @@ fn connect_builder() -> AutoBuilder<TokioExecutor> {
 /// Runs `connection` until it ends, or until `lifetime` ends or a stop
 /// comes, when `shut_down` asks it to finish what it carries and take
 /// nothing more: an HTTP/2 one sends GOAWAY, even while its sockets hold it.
-/// Whatever it still carries once the drain budget passed and no request or
-/// socket holds it is dropped, and a stop drops every socket an HTTP/2
+/// Whatever it still carries once no request or socket holds it and the
+/// drain budget passed, counted again from the last that let go, is
+/// dropped, and a stop drops every socket an HTTP/2
 /// connection carries once the budget passed.
 async fn drive<C, E>(
     connection: C,
@@ -1423,8 +1424,9 @@ pub(crate) async fn ending(lifetime: &Lifetime, stop: &CancellationToken) {
     }
 }
 
-/// Waits until a connection asked to wind down may be dropped: the drain
-/// budget passed and no request holds it, or the budget passed after a stop.
+/// Waits until a connection asked to wind down may be dropped: no request
+/// holds it and the drain budget passed since the last let go, or the
+/// budget passed after a stop.
 pub(crate) async fn wound_down(lifetime: &Lifetime, stop: &CancellationToken) {
     let stopped = async {
         stop.cancelled().await;
@@ -1665,6 +1667,7 @@ impl StopRequests for StopSignals {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     #[cfg(unix)]
     use std::env;
     use std::future;
@@ -1672,15 +1675,18 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
     use std::sync::mpsc;
 
-    use axum::body::Body;
+    use axum::Extension;
+    use axum::body::{Body, to_bytes};
     use axum::extract::Request;
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process;
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, StreamExt, stream};
     use http::Method;
     use http::header::SEC_WEBSOCKET_VERSION;
+    use hyper::body::Incoming;
+    use hyper::client::conn::http1;
     use hyper::client::conn::http2::{self, SendRequest};
     use hyper::ext::Protocol;
     use hyper::upgrade::Upgraded;
@@ -1694,6 +1700,7 @@ mod tests {
 
     use super::*;
     use crate::auth::LoginCode;
+    use crate::lifetime::Hold;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
     use crate::websocket::{self, WEBSOCKET};
 
@@ -1715,6 +1722,11 @@ mod tests {
     const SOCKET_OUTLIVED_STOP: &str = "a socket outlived the stop and the drain budget";
     const STREAM_AFTER_GOAWAY: &str =
         "a connection held by its sockets took a stream past its lifetime";
+    const FIRST_CHUNK: &str = "event: info\n\n";
+    const LAST_CHUNK: &str = "event: renew\n\n";
+    const BEFORE_THE_LAST_CHUNK: Duration = Duration::from_millis(10);
+    const ANSWER_CUT_SHORT: &str = "the connection dropped before its answer was written out";
+    const NEVER_CLOSED: &str = "the connection outlived the answer it was held for";
 
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
@@ -1828,17 +1840,15 @@ mod tests {
         response
     }
 
-    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
-    /// client on its other end.
-    async fn http2_to(
+    /// One connection served with `router` as `ingress` for `lifetime`, and
+    /// its client's end.
+    fn served_with(
+        router: Router,
         ingress: Ingress,
         lifetime: Duration,
         stop: &CancellationToken,
-    ) -> (SendRequest<Body>, JoinHandle<()>) {
+    ) -> (DuplexStream, JoinHandle<()>) {
         let (client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(H2_TEST_BUFFER);
-        let router = Router::new()
-            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
-            .fallback(get(|| async { StatusCode::OK }));
         let served = tokio::spawn(serve_connection(
             TokioIo::new(server),
             router,
@@ -1848,11 +1858,86 @@ mod tests {
             lifetime,
             stop.clone(),
         ));
+        (client, served)
+    }
+
+    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
+    /// client on its other end.
+    async fn http2_to(
+        ingress: Ingress,
+        lifetime: Duration,
+        stop: &CancellationToken,
+    ) -> (SendRequest<Body>, JoinHandle<()>) {
+        let router = Router::new()
+            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
+            .fallback(get(|| async { StatusCode::OK }));
+        let (client, served) = served_with(router, ingress, lifetime, stop);
         let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
             .await
             .unwrap();
         tokio::spawn(connection);
         (sender, served)
+    }
+
+    /// The answer to a page asked for over `client`: HTTP/1.1 on a plaintext
+    /// listener, HTTP/2 on the tunnel's.
+    async fn asked_on(ingress: Ingress, client: DuplexStream) -> http::Response<Incoming> {
+        let io = TokioIo::new(client);
+        match ingress {
+            Ingress::Direct => {
+                let (mut sender, connection) = http1::handshake(io).await.unwrap();
+                tokio::spawn(connection);
+                sender.send_request(page(false)).await.unwrap()
+            }
+            Ingress::Connect => {
+                let (mut sender, connection) =
+                    http2::handshake(TokioExecutor::new(), io).await.unwrap();
+                tokio::spawn(connection);
+                sender.send_request(page(false)).await.unwrap()
+            }
+        }
+    }
+
+    /// An event stream at its age lets go of its connection as it queues
+    /// its last event, before hyper writes it and the end of the answer, so
+    /// a connection past its lifetime still sends them.
+    #[test_case(Ingress::Direct ; "http1")]
+    #[test_case(Ingress::Connect ; "http2")]
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_whose_hold_lets_go_before_it_is_written_reaches_its_end(ingress: Ingress) {
+        let (handed, mut held) = unbounded_channel();
+        let router =
+            Router::new().fallback(get(move |Extension(lifetime): Extension<Lifetime>| {
+                let handed = handed.clone();
+                async move {
+                    let (chunks, written) = unbounded_channel::<&'static str>();
+                    handed.send((lifetime.hold_open(), chunks)).unwrap();
+                    Body::from_stream(stream::unfold(written, |mut written| async move {
+                        let chunk = written.recv().await?;
+                        Some((Ok::<_, Infallible>(chunk), written))
+                    }))
+                }
+            }));
+        let stop = CancellationToken::new();
+        let (client, served) = served_with(router, ingress, SHORT_LIFETIME, &stop);
+        let answer = asked_on(ingress, client).await;
+        let (hold, chunks): (Hold, _) = held.recv().await.unwrap();
+        chunks.send(FIRST_CHUNK).unwrap();
+        time::sleep(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+
+        drop(hold);
+        time::sleep(BEFORE_THE_LAST_CHUNK).await;
+        chunks.send(LAST_CHUNK).expect(ANSWER_CUT_SHORT);
+        drop(chunks);
+
+        let body = to_bytes(Body::new(answer.into_body()), usize::MAX)
+            .await
+            .expect(ANSWER_CUT_SHORT);
+        assert_eq!(body, format!("{FIRST_CHUNK}{LAST_CHUNK}"));
+        time::timeout(DRAIN_BUDGET, served)
+            .await
+            .expect(NEVER_CLOSED)
+            .unwrap();
     }
 
     fn page(oversized: bool) -> http::Request<Body> {

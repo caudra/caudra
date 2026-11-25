@@ -9,6 +9,7 @@ import { docsApi, hitPlace, hitTitle, type DocsFound, type DocsHeading, type Doc
 import { DocsLinks, SEARCH_REQUESTED, takeSearchRequest } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { copy } from "#web/lib/clipboard"
+import { isSignedIn } from "#web/lib/server-status"
 import { cn } from "#web/lib/utils"
 import { usePanel } from "#web/router"
 import { Snippet } from "#web/sessions/session-list"
@@ -33,7 +34,7 @@ const SEARCHING = "Searching…"
 /** The manual this build shipped with: its contents, a page, or a search
  * over every section, and the place it shows in the panel's link. */
 export default function DocsPanel() {
-  const online = useApp((state) => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const place = useApp((state) => state.docsPlace)
   const query = useApp((state) => state.docsQuery)
   const setQuery = useApp((state) => state.setDocsQuery)
@@ -65,7 +66,7 @@ export default function DocsPanel() {
     window.addEventListener(SEARCH_REQUESTED, focus)
     return () => window.removeEventListener(SEARCH_REQUESTED, focus)
   }, [])
-  if (!online) return <p className="p-6 text-sm text-muted-foreground">{SIGN_IN}</p>
+  if (!signedIn) return <p className="p-6 text-sm text-muted-foreground">{SIGN_IN}</p>
   return (
     <DocsLinks.Provider value={go}>
       <div className="@container flex min-h-0 flex-1 flex-col" data-testid="docs-panel">
