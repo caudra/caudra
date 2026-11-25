@@ -20,28 +20,30 @@ import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { SheetGrid } from "./sheet-grid"
 import { SheetSaver, type SaveState, type WriteSheet } from "./sheet-saver"
+import {
+  AGENT_EDITING,
+  CHANGED_ON_DISK,
+  COPY_DESCRIPTION,
+  LOADING_WORKBOOK,
+  NOT_SAVED,
+  ON_A_PHONE,
+  OPEN,
+  READ_ONLY,
+  RELOAD,
+  RELOAD_DESCRIPTION,
+  RELOAD_TITLE,
+  RETRY,
+  SAVE_AS_COPY,
+  SAVE_COPY,
+  SAVED,
+  SAVING,
+  SHOWN_WITHOUT,
+  STOP,
+  STORED_VERSION,
+  UNSAVED,
+  WOULD_LOSE,
+} from "./sheet-words"
 
-export const LOADING_WORKBOOK = "Loading workbook…"
-export const READ_ONLY = "Read-only"
-export const STORED_VERSION = "Read-only: a stored version"
-export const ON_A_PHONE = "Read-only on a phone"
-export const SHOWN_WITHOUT = "Shown without"
-export const WOULD_LOSE = "Read-only, since a save would lose them"
-export const AGENT_EDITING = "Agent is editing"
-export const STOP = "Stop"
-export const SAVED = "Saved"
-export const UNSAVED = "Unsaved edits"
-export const SAVING = "Saving…"
-export const NOT_SAVED = "Not saved"
-export const CHANGED_ON_DISK = "The file changed on disk, so your edits here are not saved."
-export const SAVE_AS_COPY = "Save as copy"
-export const SAVE_COPY = "Save copy"
-export const COPY_DESCRIPTION = "Your edits go to a new file beside this one. This view then shows the file on disk."
-export const RELOAD = "Reload"
-export const RELOAD_TITLE = "Reload from disk?"
-export const RELOAD_DESCRIPTION = "Your unsaved edits will be replaced by the file on disk."
-export const RETRY = "Retry"
-export const OPEN = "Open"
 /** How long a view waits after its file changes before it reloads, so a burst of writes reloads it
  * once. */
 export const RELOAD_DELAY_MS = 300

@@ -13,14 +13,14 @@ import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, type Live
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
 import { EDIT_POLL_MS, SAVE_DELAY_MS } from "./sheet-saver"
-import SheetViewer, {
+import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
+import {
   AGENT_EDITING,
   CHANGED_ON_DISK,
   LOADING_WORKBOOK,
   NOT_SAVED,
   ON_A_PHONE,
   RELOAD,
-  RELOAD_DELAY_MS,
   RELOAD_TITLE,
   RETRY,
   SAVE_AS_COPY,
@@ -31,7 +31,7 @@ import SheetViewer, {
   STORED_VERSION,
   UNSAVED,
   WOULD_LOSE,
-} from "./sheet-viewer"
+} from "./sheet-words"
 
 const HASH = "a".repeat(64)
 const DROPPED = "charts, pivot tables"
