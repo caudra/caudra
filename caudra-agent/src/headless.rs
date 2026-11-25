@@ -137,15 +137,15 @@ use crate::tools::{
 };
 use crate::types::{AutopilotEvent, HOST_EVENT_RUN_ID, TodoItem};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
-    ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
-    McpSession, OpenTurn, PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox,
-    SettingsChange, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
-    SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutputLines, commits, mentions,
-    open_stored_session_with_cursor, record_tool_call, template,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, ConversationControl,
+    DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle, McpSession, OpenTurn,
+    PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox, SettingsChange, SharedHistory,
+    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
+    ToolDoneEvent, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
+    record_tool_call, template,
 };
 #[cfg(debug_assertions)]
-use crate::{ExtractedCommand, InterruptSource};
+use crate::{AgentError, ExtractedCommand, InterruptSource};
 
 mod handle;
 mod next_input;
