@@ -276,6 +276,74 @@ describe("a chat ticket", () => {
   })
 })
 
+/** A chat socket that answers `initialize` and nothing else, and whose close never comes back, as over a connection that died while the phone slept. */
+class DeadOnCloseSocket {
+  static readonly OPEN = 1
+  static opened: DeadOnCloseSocket[] = []
+  readyState = DeadOnCloseSocket.OPEN
+  private readonly listeners = new Map<string, ((event: unknown) => void)[]>()
+  constructor() {
+    DeadOnCloseSocket.opened.push(this)
+    queueMicrotask(() => this.dispatch("open", {}))
+  }
+  addEventListener(type: string, listener: (event: unknown) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+  }
+  removeEventListener() {}
+  send(data: string) {
+    const message = JSON.parse(data) as { id?: number; method?: string }
+    if (message.method !== "initialize") return
+    queueMicrotask(() => this.dispatch("message", { data: JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } }) }))
+  }
+  close() {}
+  private dispatch(type: string, event: unknown) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event)
+  }
+}
+
+/** The paired server at `HOME_LAN`, which proves `VECTOR`, says it is online, and hands out a chat ticket to each request for one. */
+function ticketingServer() {
+  let tickets = 0
+  mockFetch.mockImplementation(async (url, init) => {
+    const { pathname } = new URL(url)
+    if (pathname === CHALLENGE_PATH) return Response.json({ proof: await proofFor(init) })
+    if (pathname === INFO_PATH) return Response.json(INFO)
+    if (pathname === TICKET_PATH) return Response.json({ ticket: `ticket-${++tickets}` })
+    return new Promise<Response>((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+  })
+}
+
+describe("the chat socket", () => {
+  const platformSocket = globalThis.WebSocket
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] })
+    DeadOnCloseSocket.opened = []
+    globalThis.WebSocket = DeadOnCloseSocket as unknown as typeof WebSocket
+  })
+  afterEach(() => {
+    globalThis.WebSocket = platformSocket
+    jest.useRealTimers()
+  })
+
+  test("opens again after a return to the foreground, though the one closed in the background never said it closed", async () => {
+    ticketingServer()
+    const connection = connect()
+    try {
+      void connection.wake()
+      await untilFaked(() => connection.store.getState().chatConnection === "open")
+      expect(DeadOnCloseSocket.opened).toHaveLength(1)
+
+      connection.suspend()
+      void connection.wake()
+      await after(RETRY_FIRST_MS, () => DeadOnCloseSocket.opened.length > 1)
+
+      expect(DeadOnCloseSocket.opened).toHaveLength(2)
+    } finally {
+      connection.suspend()
+    }
+  })
+})
+
 test("a request proves the address first, and the image access appears only once it has", async () => {
   const server = homeServer()
   const connection = connect()
