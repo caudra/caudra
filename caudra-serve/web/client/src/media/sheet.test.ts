@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 
 import { Refused, type Send } from "@/lib/api"
 import type { FileSource, MediaSource, SheetMedia } from "./model"
@@ -13,12 +14,14 @@ import {
   previewAxes,
   previewRange,
   previewText,
+  rangeAt,
   SAVE_CONFLICTS,
   saveConflict,
   saveWorkbook,
   SHEET_DROPPED_HEADER,
   SHEET_HASH_HEADER,
   sheetUrl,
+  writeFileBytes,
   type SheetTarget
 } from "./sheet"
 
@@ -40,6 +43,8 @@ const NOT_FOUND = "No such media"
 const DENIED = "Not this session's media"
 const PREVIEW = { sheet: "Q1", range: "A1:B2", rows: [["Item", "Cost"], ["Rent\nmonthly", "1200"]] }
 const STORED: SheetMedia = { kind: "sheet", title: "budget.xlsx", source: { type: "media", sha256: HASH, bytes: 1 }, path: PATH, preview: PREVIEW }
+const SHARED_RANGES = new URL("../../../../../caudra-workcell/testdata/annotation-ranges.json", import.meta.url)
+const RANGES: { valid: string[] } = JSON.parse(readFileSync(SHARED_RANGES, "utf8"))
 
 function workbook(hash: string): Response {
   return new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: hash, [SHEET_DROPPED_HEADER]: DROPPED } })
@@ -213,4 +218,28 @@ test.each([
 test("a preview reads as tab-separated rows under the workbook and range it shows", () => {
   expect(previewText(STORED)).toBe(`${PATH} Q1!A1:B2\nItem\tCost\nRent monthly\t1200`)
   expect(previewText({ ...STORED, preview: undefined })).toBeNull()
+})
+
+test("bytes written as they are replace the version they name, and answer the hash of what was written", async () => {
+  const { send, paths, sent } = server(Response.json({ hash: OTHER_HASH }))
+  const bytes = new Uint8Array(BYTES)
+
+  expect(await writeFileBytes(FILE, TARGET, bytes, HASH, send)).toEqual({ hash: OTHER_HASH })
+  expect(paths).toEqual([`/api/n/self/worktrees/tree%201/write-bytes?path=books%2Fbudget.xlsx&${EXPECTED_HASH_FIELD}=${HASH}`])
+  expect(sent[0]).toMatchObject({ method: "PUT", body: bytes })
+})
+
+test.each<[string, ReturnType<typeof rangeAt>]>([
+  ["Q1!B2:D9", { sheet: "Q1", rect: { top: 2, left: 2, bottom: 9, right: 4 } }],
+  ["'Bob''s'!$C$3", { sheet: "Bob's", rect: { top: 3, left: 3, bottom: 3, right: 3 } }],
+  ["D9:B2", { sheet: null, rect: { top: 2, left: 2, bottom: 9, right: 4 } }],
+  ["Q1!", null],
+  ["Q1!B2:", null],
+  ["budget", null],
+])("the range %p names %p", (range, named) => {
+  expect(rangeAt(range)).toEqual(named)
+})
+
+test.each(RANGES.valid)("the range %p a note may hold names cells a view can select", (range) => {
+  expect(rangeAt(range)).not.toBeNull()
 })

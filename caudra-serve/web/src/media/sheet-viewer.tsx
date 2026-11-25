@@ -1,30 +1,45 @@
 import "@ironcalc/workbook/style.css"
 import { darkThemeVariables, init, IronCalc, Model } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
+import { MessageSquareQuoteIcon } from "lucide-react"
 import { memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
+import { sessionTitle } from "#web/chat/chat-pane"
 import { useResolvedTheme } from "#web/components/theme"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
+import { usePanel } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
+import { useAddToChat } from "#web/workbench/open"
 import { worktreeRef } from "@/center/model"
+import { textAttachment } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeOf } from "@/lib/node"
+import { useKept } from "@/lib/use-kept"
 import { mediaKey, type SheetMedia } from "@/media/model"
-import { copyPath, freeCopyPath, loadWorkbook, saveWorkbook, type LiveSheet, type SheetTarget } from "@/media/sheet"
-import { agentEditing } from "@/sheet/editing"
+import { copyPath, freeCopyPath, loadWorkbook, rangeAt, rectAddress, saveWorkbook, sheetAddress, writeFileBytes, type CellRect, type LiveSheet, type SheetTarget } from "@/media/sheet"
+import { sessionTarget } from "@/nodes/routing"
+import { selectionBlock } from "@/sheet/ask"
+import { writingTurn } from "@/sheet/changes"
+import { agentEditing, type SheetFile } from "@/sheet/editing"
+import { revertCheck, revertTurn, type Revert } from "@/sheet/revert"
 import { useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { SheetChanges } from "./sheet-changes"
+import { redraw, reveal, selection, sheetCells } from "./sheet-engine"
 import { SheetGrid } from "./sheet-grid"
+import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { SheetSaver, type SaveState, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
+  ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   COPY_DESCRIPTION,
   LOADING_WORKBOOK,
+  NOT_ATTACHED,
   NOT_SAVED,
   ON_A_PHONE,
   OPEN,
@@ -33,6 +48,10 @@ import {
   RELOAD_DESCRIPTION,
   RELOAD_TITLE,
   RETRY,
+  REVERT,
+  REVERT_DESCRIPTION,
+  REVERT_REFUSED,
+  REVERT_TITLE,
   SAVE_AS_COPY,
   SAVE_COPY,
   SAVED,
@@ -42,6 +61,7 @@ import {
   STORED_VERSION,
   UNSAVED,
   WOULD_LOSE,
+  cellsName,
 } from "./sheet-words"
 
 /** How long a view waits after its file changes before it reloads, so a burst of writes reloads it
@@ -75,12 +95,31 @@ function startEngine(): Promise<unknown> {
 /** A workbook in IronCalc, with the cells the call left shown while it loads. A `live` workbook is
  * the file as it is on disk: the view saves the person's edits to it, tells `onEdit` once it holds
  * edits the file lacks, and reloads the file when it changes. Any other workbook is read-only.
- * While not `shown`, the view keeps the workbook and its edits but draws no grid. */
-export default function SheetViewer({ item, live = null, shown = true, onEdit }: { item: SheetMedia; live?: LiveSheet | null; shown?: boolean; onEdit?: () => void }) {
+ * While not `shown`, the view keeps the workbook and its edits but draws no grid.
+ *
+ * Beside the grid, the view lists the changes of the latest turn that wrote the workbook, or, for a
+ * stored version, of the turn that left it, and a live view offers to revert them. Ask about
+ * selection attaches the selected cells to the chat. With `notes`, the worktree that holds a live
+ * workbook, the view also keeps notes on ranges of its cells. */
+export default function SheetViewer({
+  item,
+  live = null,
+  shown = true,
+  onEdit,
+  notes,
+}: {
+  item: SheetMedia
+  live?: LiveSheet | null
+  shown?: boolean
+  onEdit?: () => void
+  notes?: NotesHost
+}) {
   const worktree = useMediaWorktree()
   const treeKey = useMediaWorktreeKey()
   const { node, instance } = useMediaTarget()
   const session = useMediaSession()
+  const { sessionId } = usePanel()
+  const addToChat = useAddToChat()
   const theme = useResolvedTheme()
   const phone = usePhoneLayout()
   const parser = useSnippetParser()
@@ -88,6 +127,14 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
   const openFile = useApp((state) => state.openFile)
   const flushBeforeSend = useApp((state) => state.flushBeforeSend)
   const editor = useApp((state) => (live ? agentEditing(state.sessions, { path: live.path, node: live.file.node }, parser) : null))
+  const shownFile: SheetFile | null = live ? { path: live.path, node: live.file.node } : item.path !== undefined && item.source.type === "media" ? { path: item.path, node: item.source.node } : null
+  const version = live === null && item.source.type === "media" ? item.source.sha256 : null
+  const writes = useApp(
+    useKept((state) => {
+      const found = shownFile && writingTurn(state.sessions, shownFile, session ?? sessionId, version)
+      return found && { ...found, ...sessionTarget(state, found.session), title: sessionTitle(state.sessions[found.session]) }
+    })
+  )
   const opened: SheetMedia = live ? { ...item, source: live.file } : item
   const key = mediaKey(opened)
   const [saver] = useState(() => new SheetSaver())
@@ -214,6 +261,61 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
     return () => window.removeEventListener("beforeunload", warn)
   }, [holding, saver])
 
+  useEffect(() => {
+    if (root === null) return
+    const resized = new ResizeObserver(() => redraw(root))
+    resized.observe(root)
+    return () => resized.disconnect()
+  }, [root])
+
+  const select = (sheet: string | null, rect: CellRect) => {
+    if (model !== null) reveal(model, root, sheet, rect)
+  }
+
+  const go = (range: string) => {
+    const at = rangeAt(range)
+    if (at !== null) select(at.sheet, at.rect)
+  }
+
+  const selected = () => {
+    if (model === null) return null
+    const { sheet, rect } = selection(model)
+    return sheetAddress(sheet, rectAddress(rect))
+  }
+
+  const ask = async () => {
+    if (model === null) return
+    const { index, sheet, rect } = selection(model)
+    const block = selectionBlock(live?.path ?? item.path ?? item.title, sheet, rect, sheetCells(model, index))
+    const name = cellsName(item.title, sheetAddress(sheet, rectAddress(rect)))
+    if (!saver.clean()) {
+      try {
+        await saver.save()
+      } catch (error) {
+        toast.error(`${NOT_ATTACHED}: ${unsavedReason(item.title, error)}`)
+        return
+      }
+    }
+    addToChat({ ...textAttachment(block), name })
+  }
+
+  const confirmRevert = (chosen: Revert) => {
+    if (live === null || writes === null) return
+    const where = target()
+    setAction({
+      title: REVERT_TITLE,
+      description: REVERT_DESCRIPTION,
+      action: REVERT,
+      destructive: true,
+      run: async () => {
+        const hash = await revertTurn(chosen, writes, mediaRequest, (bytes, expected) => writeFileBytes(live.file, where, bytes, expected, mediaRequest)).catch((error: unknown) => {
+          throw changedOnDisk(error) ? new Error(REVERT_REFUSED) : error
+        })
+        for (const hear of pageSaves) hear(pageKey(live), hash)
+      },
+    })
+  }
+
   const saveCopy = () => {
     if (live === null || model === null) return
     const where = target()
@@ -253,8 +355,10 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
               : locked
                 ? AGENT_EDITING
                 : savedText(save)
+  const revert = writes === null || live === null || model === null ? null : revertCheck(writes.outputs, { phone, agent: locked, unsaved: holding, disk: saver.version || null })
+  const noted = notes !== undefined && live !== null
   return (
-    <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
+    <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
       <div className="media-toolbar">
         <span className="min-w-0 flex-1 truncate px-1 text-xs" role="status">
           {status}
@@ -274,6 +378,12 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
             {STOP}
           </button>
         )}
+        {model !== null && (
+          <button className="media-action" disabled={!sessionId} onClick={() => void ask().catch((error: unknown) => toast.error(mediaError(error)))}>
+            <MessageSquareQuoteIcon className="size-4" />
+            {ASK_ABOUT_SELECTION}
+          </button>
+        )}
       </div>
       {save.status === "conflict" && (
         <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-conflict">
@@ -291,25 +401,33 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
           </div>
         </div>
       )}
-      {workbook ? (
-        <div ref={setRoot} className="relative min-h-0 flex-1 overflow-hidden">
-          {root && shown && (
-            <Engine
-              key={`${workbook.serial}:${theme}:${editable}`}
-              model={workbook.model}
-              rootContainer={root}
-              canEdit={editable}
-              themeVariables={theme === "dark" ? darkThemeVariables : undefined}
-            />
-          )}
-        </div>
-      ) : item.preview ? (
-        <div className="min-h-0 flex-1 overflow-auto p-2">
-          <SheetGrid preview={item.preview} />
-        </div>
-      ) : (
-        <p className="media-placeholder">{item.title}</p>
-      )}
+      <div className="flex min-h-0 flex-1 flex-col @2xl:flex-row">
+        {workbook ? (
+          <div ref={setRoot} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+            {root && shown && (
+              <Engine
+                key={`${workbook.serial}:${theme}:${editable}`}
+                model={workbook.model}
+                rootContainer={root}
+                canEdit={editable}
+                themeVariables={theme === "dark" ? darkThemeVariables : undefined}
+              />
+            )}
+          </div>
+        ) : item.preview ? (
+          <div className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
+            <SheetGrid preview={item.preview} />
+          </div>
+        ) : (
+          <p className="media-placeholder flex-1">{item.title}</p>
+        )}
+        {(writes !== null || noted) && (
+          <div className="flex max-h-[45%] shrink-0 flex-col overflow-y-auto border-t @2xl:max-h-none @2xl:w-72 @2xl:border-t-0 @2xl:border-l" data-testid="sheet-side">
+            {writes !== null && <SheetChanges writes={writes} title={writes.title} revert={revert} onRevert={confirmRevert} select={select} />}
+            {noted && <SheetNotes host={notes} path={live.file.path} hash={live.hash} selected={selected} go={go} />}
+          </div>
+        )}
+      </div>
       {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
     </section>
   )

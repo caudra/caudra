@@ -23,6 +23,9 @@ const EMPTY_CELL: CellBefore = { input: "", shown: "" }
 
 /** The workbook writes each tool call reported, read once per version of the call. */
 const reported = new WeakMap<ToolItem, readonly SheetOutput[]>()
+/** The turn of each session that wrote a workbook, by path and version, read once per version of
+ * the session, so a store change in one session leaves the others unread. */
+const sessionTurns = new WeakMap<ChatSession, Map<string, TurnWrites | null>>()
 
 export type CellBefore = NonNullable<SheetCell["before"]>
 export type CellAfter = Pick<SheetCell, "input" | "value" | "error">
@@ -80,19 +83,28 @@ export function writingTurn(
   const others = Object.values(sessions).filter((session) => session !== own && session.node === node)
   if (version !== null) {
     for (const session of [...mine, ...others]) {
-      const found = versionTurn(session, file.path, version)
+      const found = sessionTurn(session, file.path, version)
       if (found !== null) return found
     }
     return null
   }
-  const ownLatest = mine.length ? latestTurn(mine[0], file.path) : null
+  const ownLatest = mine.length ? sessionTurn(mine[0], file.path, null) : null
   if (ownLatest !== null) return ownLatest
   let latest: TurnWrites | null = null
   for (const session of others) {
-    const found = latestTurn(session, file.path)
+    const found = sessionTurn(session, file.path, null)
     if (found !== null && (latest === null || (found.at ?? 0) > (latest.at ?? 0))) latest = found
   }
   return latest
+}
+
+/** The turn of `session` that wrote `path` and left `version`, or, with null, its latest that wrote it. */
+function sessionTurn(session: ChatSession, path: string, version: string | null): TurnWrites | null {
+  const key = `${path}${KEY_SEPARATOR}${version ?? ""}`
+  let known = sessionTurns.get(session)
+  if (known === undefined) sessionTurns.set(session, (known = new Map()))
+  if (!known.has(key)) known.set(key, version === null ? latestTurn(session, path) : versionTurn(session, path, version))
+  return known.get(key) ?? null
 }
 
 function latestTurn(session: ChatSession, path: string): TurnWrites | null {
