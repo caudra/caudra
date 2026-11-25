@@ -162,6 +162,21 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: Sidecar
   }
 }
 
+/** `sidecar` with the note `id` holding `text`. */
+export function withNoteText(sidecar: Sidecar, id: string, text: string): Sidecar {
+  return { ...sidecar, notes: sidecar.notes.map((note) => (note.id === id ? { ...note, text } : note)) }
+}
+
+/** `sidecar` without the note `id` and its marks. */
+export function withoutNote(sidecar: Sidecar, id: string): Sidecar {
+  return { ...sidecar, notes: sidecar.notes.filter((note) => note.id !== id) }
+}
+
+/** Where `target` points, as both the notes list and the model read it. */
+export function targetPhrase(target: NoteTarget): string {
+  return placed(target.box)
+}
+
 /** What the model reads about the notes in `sidecar`, in its image's pixels. Note text comes from
  * whoever wrote the file, so it is flattened, clipped and quoted. caudra-workcell's describer writes
  * the same text, which the shared fixtures in `caudra-workcell/testdata` hold both to. */
@@ -169,7 +184,7 @@ export function describeSidecar({ source, notes }: Sidecar): string {
   const lines = notes.flatMap((note, index) => {
     const text = oneLine(note.text ?? "", MAX_NOTE_CHARS)
     return [
-      `- Note ${index + 1} on ${placed(note.target.box)}${text ? `: ${JSON.stringify(text)}` : ""}`,
+      `- Note ${index + 1} on ${targetPhrase(note.target)}${text ? `: ${JSON.stringify(text)}` : ""}`,
       ...note.marks.map((mark) => `  - ${markPhrase(mark)}`)
     ]
   })

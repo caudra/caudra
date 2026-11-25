@@ -20,8 +20,8 @@ type Point = { x: number; y: number }
 type Read = (signal: AbortSignal) => Promise<Blob>
 /** The images a finger turns to from the one shown. */
 export type Neighbours = { previous: ImageMedia; next: ImageMedia }
-/** Marks drawn over the image, in the pixels of the image at `size`. */
-export type MarksOverlay = { list: Mark[]; size: Size }
+/** Marks drawn over the image, in the pixels of the image at `size`. Those at `faded` show faintly. */
+export type MarksOverlay = { list: Mark[]; size: Size; faded?: number[] }
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
 const clampZoom = (zoom: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
 
@@ -83,10 +83,10 @@ export default function ImageViewer({
     painted.current = overlay.current
     const context = canvas.current.getContext("2d")
     if (overlay.current?.list.length && context) {
-      const { list, size } = overlay.current
+      const { list, size, faded } = overlay.current
       context.save()
       context.scale(canvas.current.width / size.width, canvas.current.height / size.height)
-      drawMarks(context, list, size)
+      drawMarks(context, list, size, faded)
       context.restore()
     }
     setBlob(image.blob)

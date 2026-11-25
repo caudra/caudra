@@ -13,6 +13,8 @@ import {
   serializeSidecar,
   sidecarMarks,
   sidecarPath,
+  withNoteText,
+  withoutNote,
   type Sidecar,
   type SidecarSource
 } from "./sidecar"
@@ -119,6 +121,18 @@ test("a first edit starts a sidecar for the image", () => {
 test("an edit records the image as it is now", () => {
   const changed = { ...SOURCE, sha256: "b".repeat(64), width: 800 }
   expect(annotated(sidecar(), sidecarMarks(sidecar()), changed, LATER).source).toEqual(changed)
+})
+
+test("new text reaches its note alone, and keeps the fields this version does not know", () => {
+  const original = sidecar()
+  const edited = withNoteText(original, "n1", "move it right")
+  expect(edited.notes).toEqual([{ ...original.notes[0], text: "move it right" }, original.notes[1]])
+})
+
+test("a removed note takes its marks with it", () => {
+  const removed = withoutNote(sidecar(), "n1")
+  expect(removed.notes.map((note) => note.id)).toEqual(["n2"])
+  expect(removed.notes.flatMap((note) => note.marks)).toEqual([ARROW])
 })
 
 test("the tags that tie marks to notes never reach the file", () => {

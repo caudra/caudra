@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { AtSignIcon, StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -10,6 +10,9 @@ import {
   serializeSidecar,
   sidecarMarks,
   sidecarPath,
+  targetPhrase,
+  withNoteText,
+  withoutNote,
   type Sidecar,
   type SidecarRead,
   type SidecarSource
@@ -20,6 +23,7 @@ import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { ImageMedia } from "@/media/model"
 import { WorkbenchError } from "@/workbench/client"
+import { NotesList } from "#web/annotate/notes-list"
 import { pictureBlob, withMarks, type Picture } from "#web/annotate/render"
 import { usePanel } from "#web/router"
 import type { HostedWorkbench } from "./editors"
@@ -37,6 +41,7 @@ export const NEWER_NOTES = "A newer version of Caudra wrote these notes, so they
 export const UNREADABLE_NOTES = "Caudra cannot read the notes file beside this image, so it leaves it unchanged."
 export const IMAGE_UNREADABLE = "Could not read this image."
 export const NOTES_CHANGED = "The notes changed on disk while you edited them. Cancel, then annotate again to see them."
+export const NOTES_NOT_SAVED = "The notes changed on disk, so Caudra did not save this change. Check them, then try again."
 /** The refusals of a write over notes that changed, or of a first save where notes appeared. */
 const CONFLICTS: ReadonlySet<number> = new Set([409, 412])
 const NOT_FOUND = 404
@@ -60,6 +65,7 @@ function useNotes(client: HostedWorkbench["client"], workbench: Workbench, path:
   const { batch, includeIgnored } = workbench
   const [notes, setNotes] = useState<Notes>({ kind: "loading" })
   const [changed, setChanged] = useState(batch.sequence)
+  const [reloads, setReloads] = useState(0)
   useEffect(() => {
     if (batch.all || batch.paths.has(notesPath)) setChanged(batch.sequence)
   }, [batch, notesPath])
@@ -79,13 +85,14 @@ function useNotes(client: HostedWorkbench["client"], workbench: Workbench, path:
     return () => {
       live = false
     }
-  }, [client, notesPath, includeIgnored, changed])
-  return [notes, setNotes] as const
+  }, [client, notesPath, includeIgnored, changed, reloads])
+  return [notes, setNotes, () => setReloads((count) => count + 1)] as const
 }
 
 /** An image file in a tab, with the notes kept beside it drawn over it. Annotate edits them in the
- * annotation editor and saves them to the notes file, never to the image. Attach to chat adds the
- * image, the image with the notes drawn in, and the notes in words. */
+ * annotation editor and saves them to the notes file, never to the image. The list below the image
+ * edits each note's text and deletes notes, and pointing at a note fades the marks of the others.
+ * Attach to chat adds the image, the image with the notes drawn in, and the notes in words. */
 export default function ImageNotes({
   item,
   path,
@@ -99,18 +106,25 @@ export default function ImageNotes({
   client: HostedWorkbench["client"]
   workbench: Workbench
 }) {
-  const [notes, setNotes] = useNotes(client, workbench, path)
+  const [notes, setNotes, reload] = useNotes(client, workbench, path)
   const [editing, setEditing] = useState<Editing | null>(null)
+  const [active, setActive] = useState<string | null>(null)
+  /** The notes as last read or written, which each list edit applies to in turn. */
+  const latest = useRef(notes)
+  latest.current = notes
+  const writes = useRef(Promise.resolve(true))
   const { sessionId } = usePanel()
   const addToChat = useAddToChat()
   const name = path.split("/").at(-1) || path
   const sidecar = notes.kind === "read" ? notes.sidecar : null
   const stale = sidecar !== null && sidecar.source.sha256 !== hash
   const editable = notes.kind === "none" || (notes.kind === "read" && !notes.readOnly)
-  const overlay = useMemo(
-    () => (notes.kind === "read" ? { list: sidecarMarks(notes.sidecar), size: notes.sidecar.source } : undefined),
-    [notes]
-  )
+  const overlay = useMemo(() => {
+    if (notes.kind !== "read") return undefined
+    const owners = notes.sidecar.notes.flatMap((note) => note.marks.map(() => note.id))
+    const faded = active === null ? undefined : owners.flatMap((owner, index) => (owner === active ? [] : [index]))
+    return { list: sidecarMarks(notes.sidecar), size: notes.sidecar.source, faded }
+  }, [notes, active])
   const message =
     notes.kind === "failed"
       ? notes.error
@@ -155,20 +169,44 @@ export default function ImageNotes({
     }
   }
 
+  /** Writes the notes `edit` makes of them, once every list edit before it is done, and answers
+   * whether the file took them. A refusal over notes that changed reads them again. */
+  const change = (edit: (sidecar: Sidecar) => Sidecar) => {
+    const turn = writes.current.then(async () => {
+      const base = latest.current
+      if (base.kind !== "read") return false
+      const next = edit(base.sidecar)
+      try {
+        const written = await client.write(sidecarPath(path), serializeSidecar(next), base.hash, workbench.includeIgnored)
+        latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
+        setNotes(latest.current)
+        return true
+      } catch (error) {
+        const conflict = error instanceof WorkbenchError && CONFLICTS.has(error.status)
+        toast.error(conflict ? NOTES_NOT_SAVED : errorMessage(error))
+        if (conflict) reload()
+        return false
+      }
+    })
+    writes.current = turn
+    return turn
+  }
+
   const attach = async () => {
+    await writes.current
+    const kept = latest.current.kind === "read" ? latest.current.sidecar : null
     const { picture, size } = await readPicture()
     const refusal = imageRefusal({ size, type: picture.mimeType })
     if (refusal) return toast.error(refusal)
     const original: ImageAttachment = { id: randomId(), kind: "image", name, size, ...picture }
-    const list = sidecar?.notes.flatMap((note) => note.marks) ?? []
+    const list = kept?.notes.flatMap((note) => note.marks) ?? []
     const marked = list.length ? await withMarks(original, list) : null
     const composite: ImageAttachment[] =
       marked && original.size + marked.size <= MAX_ATTACHMENT_BYTES
         ? [{ id: randomId(), kind: "image", name: `${name}${WITH_MARKS}`, size: marked.size, mimeType: marked.mimeType, data: marked.data }]
         : []
-    const described = sidecar
-      ? [{ ...textAttachment([...(stale ? [ORIGINAL_CHANGED] : []), describeSidecar(sidecar)].join("\n")), name: notesName(name) }]
-      : []
+    const warning = kept && kept.source.sha256 !== hash ? [ORIGINAL_CHANGED] : []
+    const described = kept ? [{ ...textAttachment([...warning, describeSidecar(kept)].join("\n")), name: notesName(name) }] : []
     addToChat(original, ...composite, ...described)
   }
 
@@ -201,6 +239,16 @@ export default function ImageNotes({
           }
         />
       </Suspense>
+      {notes.kind === "read" && (
+        <NotesList
+          notes={notes.sidecar.notes}
+          summarize={targetPhrase}
+          readOnly={notes.readOnly}
+          save={(id, text) => change((kept) => withNoteText(kept, id, text))}
+          remove={(id) => change((kept) => withoutNote(kept, id))}
+          onActive={setActive}
+        />
+      )}
       {editing && (
         <Suspense fallback={null}>
           <Editor

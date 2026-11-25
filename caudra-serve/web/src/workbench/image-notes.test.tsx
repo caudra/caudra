@@ -3,11 +3,14 @@ import { act } from "react"
 import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
-import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
+import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Sidecar } from "@/annotate/sidecar"
+import { WITH_MARKS } from "@/composer/draft"
+import { toBase64 } from "@/lib/base64"
 import { WorkbenchError } from "@/workbench/client"
 import type { ImageMedia } from "@/media/model"
+import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import type { HostedWorkbench } from "./editors"
-import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
+import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, NOTES_NOT_SAVED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
 
@@ -20,22 +23,34 @@ const WRITTEN_HASH = "d".repeat(64)
 const SESSION = "s1"
 const BITMAP = { width: 640, height: 480 }
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+const MARKED_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
 const ITEM: ImageMedia = { kind: "image", title: "photo.png", source: { type: "base64", data: "iVBORw0KGgo=", media_type: "image/png" } }
-const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 300, height: 80 }
+const BOX = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 300, height: 80 } satisfies Mark
+const SECOND_BOX = { kind: "rect", color: "blue", size: "medium", x: 400, y: 300, width: 100, height: 50 } satisfies Mark
+const SECOND_NOTE: Note = { id: "n2", created: "2026-11-24T10:05:00.000Z", target: { type: "image", box: { x: 400, y: 300, width: 100, height: 50 } }, marks: [SECOND_BOX] }
+const UNMARKED_NOTE: Note = { id: "n3", text: "too dark overall", created: "2026-11-24T10:06:00.000Z", target: { type: "image", box: { x: 0, y: 0, width: 640, height: 480 } }, marks: [] }
 const NOTE_TEXT = "button misaligned"
+const EDITED_TEXT = "button sits 4 px low"
 const BATCH = { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }
 const STALE = 412
 const MISSING = 404
 const SETTLE_ROUNDS = 50
 
 let strokes: unknown[][] = []
+/** The strokes drawn faintly, as the marks of a note other than the one in hand. */
+let faint: unknown[][] = []
 let restore: (() => void)[] = []
 
 beforeEach(() => {
   strokes = []
+  faint = []
   const noop = () => {}
+  const strokeRect = function (this: { globalAlpha: number }, ...args: unknown[]) {
+    strokes.push(args)
+    if (this.globalAlpha < 1) faint.push(args)
+  }
   const context = spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((() =>
-    new Proxy({ measureText: () => ({ width: 10 }), strokeRect: (...args: unknown[]) => void strokes.push(args) }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
+    new Proxy({ measureText: () => ({ width: 10 }), strokeRect }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
   Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, writable: true, value: async () => ({ ...BITMAP, close: noop }) })
   restore = [
@@ -85,12 +100,30 @@ async function mount(notes: string | null, { hash = IMAGE_HASH, session = false 
 
 const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 0)))
 const button = (label: string) => [...document.querySelectorAll("button")].find(element => element.textContent === label)!
+async function until(done: () => boolean) {
+  for (let round = 0; round < SETTLE_ROUNDS && !done(); round++) await settle()
+}
 async function click(label: string) {
-  for (let round = 0; round < SETTLE_ROUNDS && !button(label); round++) await settle()
+  await until(() => !!button(label))
   await act(async () => button(label).click())
   await settle()
 }
 const status = () => document.querySelector('[role="status"]')?.textContent ?? null
+const field = (number: number) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(number)}"]`)!
+const deleteButton = (number: number) => document.querySelector<HTMLButtonElement>(`button[aria-label="${deleteNoteLabel(number)}"]`)
+const rect = ({ x, y, width, height }: typeof BOX | typeof SECOND_BOX) => [x, y, width, height]
+const notesReads = (client: ReturnType<typeof fakeClient>) => client.read.mock.calls.filter(([path]) => path === NOTES_PATH).length
+async function type(number: number, text: string) {
+  await act(async () => {
+    field(number).focus()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field(number), text)
+    field(number).dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+async function leave(number: number) {
+  await act(async () => field(number).blur())
+  await settle()
+}
 
 test("the saved notes draw over the image", async () => {
   await mount(JSON.stringify(sidecar()))
@@ -157,4 +190,90 @@ test("attaching adds the image and its notes in words to the chat", async () => 
 test("attaching needs an open session", async () => {
   await mount(null)
   expect(button(ATTACH_TO_CHAT).disabled).toBe(true)
+})
+
+// happy-dom has no canvas encoder. Its toBlob answers an empty PNG a frame later, so this test
+// encodes the copy with the marks drawn in.
+test("attaching notes with marks adds the original, a copy with the marks drawn in, and the notes in words", async () => {
+  const encode = spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done: BlobCallback, type?: string) => done(new Blob([MARKED_PNG], { type })))
+  restore.push(() => encode.mockRestore())
+  const { store } = await mount(JSON.stringify(sidecar()), { session: true })
+  strokes = []
+  await click(ATTACH_TO_CHAT)
+  await until(() => !!store.getState().drafts[SESSION]?.attachments.length)
+
+  const attachments = store.getState().drafts[SESSION]?.attachments ?? []
+  expect(attachments.map(item => [item.kind, item.name])).toEqual([["image", "photo.png"], ["image", `photo.png${WITH_MARKS}`], ["text", notesName("photo.png")]])
+  const [original, marked, words] = attachments
+  expect(original?.kind === "image" && original.data).toBe(toBase64(PNG))
+  expect(marked?.kind === "image" && [marked.mimeType, marked.data, marked.size]).toEqual(["image/png", toBase64(MARKED_PNG), MARKED_PNG.length])
+  expect(strokes).toEqual([rect(BOX)])
+  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar()))
+})
+
+test("a note's text saves over the hash the notes were read at once its field is left", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  await type(1, EDITED_TEXT)
+  expect(client.write).not.toHaveBeenCalled()
+  await leave(1)
+
+  expect(client.write).toHaveBeenCalledTimes(1)
+  const [path, contents, hash] = client.write.mock.calls[0]!
+  expect([path, hash]).toEqual([NOTES_PATH, NOTES_HASH])
+  expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ notes: [{ ...sidecar().notes[0]!, text: EDITED_TEXT }] }))
+})
+
+test("a note deleted while its text saves goes once the text is written, over the hash that write left", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  let release = () => {}
+  client.write.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ hash: WRITTEN_HASH }) }))
+  await type(1, EDITED_TEXT)
+  await leave(1)
+  await act(async () => deleteButton(1)!.click())
+  expect(client.write).toHaveBeenCalledTimes(1)
+  await act(async () => release())
+  await settle()
+
+  expect(client.write).toHaveBeenCalledTimes(2)
+  const [, contents, hash] = client.write.mock.calls[1]!
+  expect(hash).toBe(WRITTEN_HASH)
+  expect(parseSidecar(contents)?.sidecar.notes).toEqual([])
+  expect(document.body.textContent).toContain(NO_NOTES)
+  expect(document.activeElement?.textContent).toBe(NOTES)
+})
+
+test("a text refused because the notes changed on disk stays in its field, and the notes are read again", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  client.write.mockImplementation(async () => { throw new WorkbenchError(STALE, "stale") })
+  const reads = notesReads(client)
+  const before = toast.getHistory().length
+  await type(1, EDITED_TEXT)
+  await leave(1)
+
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_NOT_SAVED }])
+  expect(field(1).value).toBe(EDITED_TEXT)
+  expect(notesReads(client)).toBe(reads + 1)
+})
+
+test.each([
+  ["a note with marks fades the others'", 1, [rect(SECOND_BOX)]],
+  ["a note without marks fades them all", 3, [rect(BOX), rect(SECOND_BOX)]],
+])("focusing %s until it is left", async (_case, number, faded) => {
+  await mount(JSON.stringify(sidecar({ notes: [...sidecar().notes, SECOND_NOTE, UNMARKED_NOTE] })))
+  expect(faint).toEqual([])
+  await act(async () => field(number).focus())
+  expect(faint).toEqual(faded)
+
+  faint = []
+  strokes = []
+  await leave(number)
+  expect(strokes).toEqual([rect(BOX), rect(SECOND_BOX)])
+  expect(faint).toEqual([])
+})
+
+test("notes a newer Caudra wrote list their text read-only, with nothing to delete", async () => {
+  await mount(JSON.stringify(sidecar({ version: SIDECAR_VERSION + 1 })))
+  expect(field(1).readOnly).toBe(true)
+  expect(field(1).value).toBe(NOTE_TEXT)
+  expect(deleteButton(1)).toBeNull()
 })

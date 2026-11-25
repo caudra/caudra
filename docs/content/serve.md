@@ -641,6 +641,8 @@ A file tab tints each block of conflict markers, `<<<<<<<` to `>>>>>>>` with an 
 
 **Annotate** on an image tab opens the [image editor](#image-editor) over the image. **Save notes** writes your marks to a notes file beside the image, named after it with `.caudra.json` added, such as `shot.png.caudra.json`. The image itself never changes. The tab draws saved marks over the image, and **Annotate** opens them again for editing. When the notes file changed on disk while you edited it, Caudra keeps your marks in the editor and saves nothing. Cancel, then annotate again to see the new notes.
 
+Each new mark becomes a numbered note. The list below the image shows every note with the area it covers in the image's pixels, a field for its text of up to 2,000 characters, and a delete button. The text saves when you leave the field. Pointing at a note or focusing its field fades the marks of the other notes. When the notes file changed on disk since the tab read it, Caudra saves nothing, reads the notes again, and keeps your text in the field. Leave the field again to save it.
+
 The notes file records the image's hash. When the image changed after the notes were made, the tab says so and still shows the notes, which may no longer line up. Notes written by a newer version of Caudra open read-only, and a notes file Caudra cannot read stays as it is. Caudra keeps fields it does not know when it saves.
 
 In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.

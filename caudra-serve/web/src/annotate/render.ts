@@ -91,8 +91,8 @@ export function drawSelectionBox(context: CanvasRenderingContext2D, box: Box, ha
   context.restore()
 }
 
-/** Draws `list` over `image`, in its pixels. The editor and the exported image share it. The marks
- * at `faded` show faintly, as the eraser is about to take them. */
+/** Draws `list` over `image`, in its pixels. The editor, the image tab and the exported image share
+ * it. The marks at `faded` show faintly. */
 export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], image: Size, faded: number[] = []) {
   context.save()
   context.lineCap = "round"
