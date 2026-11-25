@@ -675,7 +675,7 @@ The notes file records the image's hash. When the image changed after the notes 
 
 In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.
 
-**Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. The copy is left out when the image changed after the notes were made, or when it is larger than an attachment can be. When the agent reads a notes file, it gets the notes in words below the file's text.
+**Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. Caudra leaves the image out when the [composer](#composer) would refuse it, such as a BMP or an image over 5 MiB. The copy is a PNG, or a JPEG when the PNG passes 5 MiB, so it can go without the image. Caudra leaves the copy out when the image changed after the notes were made, or when the browser cannot draw it in 5 MiB or less. Caudra adds the image, and then the copy, only while one message can carry them with the notes. A toast names each image Caudra could not attach and says why. When the agent reads a notes file, it gets the notes in words below the file's text.
 
 #### PDF notes
 
