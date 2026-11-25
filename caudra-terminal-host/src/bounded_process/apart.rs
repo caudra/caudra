@@ -61,7 +61,7 @@ const EXITED_OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// The longest the caller waits for output before it looks for the
 /// leader's exit and its deadline again.
 const TICK: Duration = Duration::from_millis(20);
-const CHUNK: usize = 64 << 10;
+pub(super) const CHUNK: usize = 64 << 10;
 /// Reads one stream gets before the other stream and the deadlines are
 /// looked at again.
 const READS_PER_PASS: usize = 16;
@@ -825,7 +825,7 @@ impl<R: Pipe> Stream<R> {
 /// Has `tail` end with `read`, keeping no more than [`STDERR_TAIL`] bytes,
 /// with whitespace cut short, or the whitespace `tail` ends in given way to
 /// a line break, rather than push out the last line said.
-fn keep_end(tail: &mut Vec<u8>, read: &[u8]) {
+pub(super) fn keep_end(tail: &mut Vec<u8>, read: &[u8]) {
     let read = if tail.len() + read.len() > STDERR_TAIL && read.trim_ascii().is_empty() {
         whitespace_kept(tail, read)
     } else {
