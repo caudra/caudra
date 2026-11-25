@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use caudra_files::fs::confined;
 use thiserror::Error;
 
 pub use book::Book;
@@ -22,8 +23,9 @@ pub use versions::SheetVersions;
 
 const WORKBOOK: &str = "the workbook";
 
-/// The largest workbook file a call reads.
-pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// The largest workbook file a call reads or writes: the workbench's file bound, so a workbook
+/// the agent can edit is one the web workbench can read and save too.
+pub const MAX_FILE_BYTES: u64 = confined::MAX_FILE_BYTES;
 /// The most a workbook's parts may unpack to, together.
 pub const MAX_UNPACKED_BYTES: u64 = 200 * 1024 * 1024;
 /// The most parts a workbook archive may hold.
@@ -99,13 +101,18 @@ impl From<io::Error> for SheetError {
 
 /// The workbook file's bytes, once it is within [`MAX_FILE_BYTES`].
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
-    let size = fs::metadata(path)?.len();
-    if size > MAX_FILE_BYTES {
-        return Err(SheetError::TooLarge {
+    within_bound(fs::metadata(path)?.len())?;
+    Ok(fs::read(path)?)
+}
+
+/// Refuses workbook bytes past [`MAX_FILE_BYTES`], which no call could read back once saved.
+pub fn within_bound(size: u64) -> Result<(), SheetError> {
+    match size > MAX_FILE_BYTES {
+        true => Err(SheetError::TooLarge {
             what: WORKBOOK,
             size,
             limit: MAX_FILE_BYTES,
-        });
+        }),
+        false => Ok(()),
     }
-    Ok(fs::read(path)?)
 }

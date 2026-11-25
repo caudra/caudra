@@ -266,6 +266,14 @@ impl Book {
             .reduce(Rect::union)
     }
 
+    /// The cell as the sheet shows it: its value under its number format, empty for an empty
+    /// cell.
+    pub fn shown(&self, sheet: u32, row: i32, column: i32) -> String {
+        self.model
+            .get_formatted_cell_value(sheet, row, column)
+            .unwrap_or_default()
+    }
+
     /// What `sheet` holds at `row`, `column`; `None` for a cell with neither content nor
     /// formatting.
     pub fn state(&self, sheet: u32, row: i32, column: i32) -> Option<CellState> {
@@ -300,10 +308,7 @@ impl Book {
             CellValue::Number(number) => Computed::Number(number),
             CellValue::Boolean(value) => Computed::Bool(value),
         };
-        let shown = self
-            .model
-            .get_formatted_cell_value(sheet, row, column)
-            .unwrap_or_default();
+        let shown = self.shown(sheet, row, column);
         Some(CellState {
             input,
             value,

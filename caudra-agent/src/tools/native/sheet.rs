@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use caudra_storage::atomic_write;
+use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
@@ -24,7 +24,8 @@ use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
 use crate::code::sheet::edit::{self, Planned, Refused};
 use crate::code::sheet::output::MAX_LISTED_CELLS;
 use crate::code::sheet::{
-    SheetAction, SheetCell, SheetError, SheetOutput, SheetVersions, archive, read_workbook,
+    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetVersions, archive,
+    read_workbook, within_bound,
 };
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -565,7 +566,7 @@ impl Session {
                 self.replace(
                     &target.path,
                     &bytes,
-                    (source == target.path).then_some(&current_version),
+                    (source == target.path).then_some(current.as_slice()),
                 )?;
                 bytes
             }
@@ -581,21 +582,25 @@ impl Session {
         Ok(self.finish(call, target, &book, media, applied, text))
     }
 
-    /// Writes `bytes` to `path` atomically, once the file is still at `expected`, the version the
-    /// call read, or still absent when it read none.
+    /// Writes `bytes` to `path` atomically while the file still holds `expected`, the bytes the
+    /// call read, checked again right before the rename, or as a new file when it read none.
     fn replace(
         &self,
         path: &Path,
         bytes: &[u8],
-        expected: Option<&MediaHash>,
+        expected: Option<&[u8]>,
     ) -> Result<(), SheetError> {
-        match expected {
-            None => write_new(path, bytes),
-            Some(expected) if MediaHash::of(&read_workbook(path)?) == *expected => {
-                atomic_write(path, bytes).map_err(|error| SheetError::Io(error.to_string()))
-            }
-            Some(_) => Err(SheetError::Invalid(RACED.to_owned())),
-        }
+        within_bound(bytes.len() as u64)?;
+        let Some(expected) = expected else {
+            return write_new(path, bytes);
+        };
+        let resolved = fs::canonicalize(path).map_err(|_| SheetError::Invalid(RACED.to_owned()))?;
+        replace_snapshot(&resolved, bytes, expected, MAX_FILE_BYTES, None)
+            .map(|_| ())
+            .map_err(|error| match error {
+                SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
+                error => SheetError::Io(error.to_string()),
+            })
     }
 
     fn describe(&self, target: &Target, book: &Book, read: Option<&Value>) -> String {
@@ -842,7 +847,6 @@ mod tests {
     use zip::{ZipArchive, ZipWriter};
 
     use super::*;
-    use crate::code::sheet::MAX_FILE_BYTES;
 
     const BOOK: &str = "budget.xlsx";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
@@ -1087,6 +1091,52 @@ mod tests {
             reminders[0]
         );
         assert!(changed().is_empty());
+    }
+
+    #[test]
+    fn a_save_over_a_file_that_changed_since_the_call_read_it_is_refused() {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let read = fs::read(&path).unwrap();
+        project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
+        let theirs = fs::read(&path).unwrap();
+        assert_eq!(
+            project
+                .session
+                .replace(&path, &read, Some(&read))
+                .unwrap_err(),
+            SheetError::Invalid(RACED.to_owned())
+        );
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+    }
+
+    fn climbing(project: &Project) -> &'static str {
+        fs::create_dir(project.path("sub")).unwrap();
+        "sub/../budget.xlsx"
+    }
+
+    #[cfg(unix)]
+    fn linked(project: &Project) -> &'static str {
+        fs::create_dir(project.path("real")).unwrap();
+        std::os::unix::fs::symlink(project.path("real"), project.path("linked")).unwrap();
+        "linked/budget.xlsx"
+    }
+
+    #[cfg_attr(unix, test_case(linked ; "through_a_linked_folder"))]
+    #[test_case(climbing ; "through_a_parent_folder")]
+    fn a_workbook_named_by_a_roundabout_path_is_still_saved(reach: fn(&Project) -> &'static str) {
+        let project = Project::new();
+        let book = reach(&project);
+        project
+            .call(json!({"action": "create", "path": book, "sheets": ["Q1"]}))
+            .unwrap();
+        let (output, _) = project
+            .call(json!({"action": "set", "book": book, "cells": {"Q1!A1": 7}}))
+            .unwrap();
+        assert_eq!(output.changed.len(), 1, "{}", output.text);
+        let saved = Book::load(&fs::read(project.path(book)).unwrap()).unwrap();
+        assert_eq!(saved.shown(0, 1, 1), "7");
     }
 
     #[test]
