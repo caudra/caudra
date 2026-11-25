@@ -2,12 +2,13 @@
 //! found contradicted, clusters of near-duplicates, notes whose anchors fail
 //! a cheap check, volatile notes nobody confirmed for a month, notes recalled
 //! often and never read, and notes new since the last dream beside the older
-//! notes nearest them. An empty worklist means no dream runs.
+//! notes nearest them. A note a dream reread rests two weeks unless it
+//! changes or is contradicted. An empty worklist means no dream runs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use caudra_storage::memory_journal::{Access, Entry, EntryOrigin};
+use caudra_storage::memory_journal::{Access, Entry, EntryOrigin, body_hash};
 use serde::Serialize;
 
 use super::anchors::{Anchors, volatile};
@@ -24,6 +25,9 @@ const NEIGHBOURS: usize = 2;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a volatile note goes unconfirmed before a dream rereads it.
 const VOLATILE_AFTER_MS: i64 = 30 * DAY_MS;
+/// How long a note a dream reread waits before one rereads it again, unless
+/// it changed or was contradicted.
+const REST_MS: i64 = 14 * DAY_MS;
 /// Recalls without a read that make a note worth a second look.
 const RECALLED_OFTEN: u64 = 5;
 /// How much of two notes' titles must match for them to look like one.
@@ -73,6 +77,8 @@ pub struct Note {
     pub entry: Entry,
     pub access: Access,
     pub cues: Vec<String>,
+    /// When a dream last reread this version of it.
+    pub dreamed_ms: Option<i64>,
 }
 
 impl Note {
@@ -119,15 +125,21 @@ pub struct Inputs<'a> {
     pub anchors: Option<&'a Anchors<'a>>,
 }
 
-/// Every note worth rereading under its most pressing source, most pressing
-/// first, then oldest first.
+/// Every note worth rereading under its most pressing source, but one a
+/// dream reread in this version within [`REST_MS`] unless contradicted.
+/// Contradicted notes come first, then the other sources take turns, oldest
+/// first within each, the source that leads changing each day.
 pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
     let words: Vec<Words> = inputs.notes.iter().map(Words::of).collect();
     let mut found: Vec<(Source, i64, Candidate)> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
     let mut add = |source: Source, note: &Note, detail: String, beside: Vec<String>| {
         let address = note.address();
-        if listed.insert(address.clone()) {
+        let resting = source != Source::Contradicted
+            && note
+                .dreamed_ms
+                .is_some_and(|dreamed| inputs.now_ms - dreamed < REST_MS);
+        if !resting && listed.insert(address.clone()) {
             found.push((
                 source,
                 note.entry.meta.created_ms,
@@ -196,10 +208,19 @@ pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
     found.sort_by(|(a_source, a_created, a), (b_source, b_created, b)| {
         (a_source, a_created, &a.address).cmp(&(b_source, b_created, &b.address))
     });
-    found
-        .into_iter()
-        .map(|(_, _, candidate)| candidate)
-        .collect()
+    let mut queues: Vec<VecDeque<Candidate>> =
+        Source::ALL.iter().map(|_| VecDeque::new()).collect();
+    for (source, _, candidate) in found {
+        queues[source as usize].push_back(candidate);
+    }
+    let mut ordered: Vec<Candidate> = queues[Source::Contradicted as usize].drain(..).collect();
+    let mut rest = queues.split_off(Source::Contradicted as usize + 1);
+    let leading = usize::try_from(inputs.now_ms / DAY_MS).unwrap_or_default() % rest.len();
+    rest.rotate_left(leading);
+    while rest.iter().any(|queue| !queue.is_empty()) {
+        ordered.extend(rest.iter_mut().filter_map(VecDeque::pop_front));
+    }
+    ordered
 }
 
 /// The live notes of every place, with their access counts and cue words.
@@ -209,11 +230,18 @@ pub fn notes(places: &[(Place, Arc<MemoryStore>)]) -> Result<Vec<Note>, MemoryEr
         store.reconcile()?;
         let mut accesses = store.accesses()?;
         let mut cues = store.cues()?;
-        notes.extend(store.current()?.into_iter().map(|entry| Note {
-            place: place.clone(),
-            access: accesses.remove(&entry.meta.name).unwrap_or_default(),
-            cues: cues.remove(&entry.meta.name).unwrap_or_default(),
-            entry,
+        let mut dreamed = store.journal().dreamed(store.scope())?;
+        notes.extend(store.current()?.into_iter().map(|entry| {
+            Note {
+                place: place.clone(),
+                access: accesses.remove(&entry.meta.name).unwrap_or_default(),
+                cues: cues.remove(&entry.meta.name).unwrap_or_default(),
+                dreamed_ms: dreamed
+                    .remove(&entry.meta.name)
+                    .filter(|(hash, _)| *hash == body_hash(&entry.body))
+                    .map(|(_, dreamed_ms)| dreamed_ms),
+                entry,
+            }
         }));
     }
     Ok(notes)
@@ -390,6 +418,9 @@ mod tests {
     const DRY_RUN_CREATED: &str = "DREAM_DRY_RUN_CREATED";
     const DRY_RUN_REPO: &str = "DREAM_DRY_RUN_REPO";
     const DRY_RUN_SCOPE: &str = "dry-run";
+    const SIMULATED_DAYS: i64 = 30;
+    const VOLATILE_NOTES: i64 = 20;
+    const FIRST_HASH: i64 = 0xabc_1230;
 
     fn note(name: &str, heading: &str, body: &str, created_ms: i64) -> Note {
         Note {
@@ -410,6 +441,7 @@ mod tests {
             },
             access: Access::default(),
             cues: Vec::new(),
+            dreamed_ms: None,
         }
     }
 
@@ -580,6 +612,83 @@ mod tests {
             "candidates_list": found,
         });
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    }
+
+    /// One dream a day over [`SIMULATED_DAYS`], each marking what it reread.
+    /// Returns the days each note was picked on.
+    fn dream_daily(
+        notes: &mut [Note],
+        contradicted: &HashMap<String, String>,
+    ) -> HashMap<String, Vec<i64>> {
+        let mut picked_on: HashMap<String, Vec<i64>> = HashMap::new();
+        for day in 0..SIMULATED_DAYS {
+            let now_ms = NOW_MS + day * DAY_MS;
+            let inputs = Inputs {
+                notes,
+                contradicted,
+                held: &HashSet::new(),
+                last_dream_ms: Some(LAST_DREAM_MS),
+                now_ms,
+                anchors: None,
+            };
+            let reread: HashSet<String> = pick(&candidates(&inputs), &HashSet::new())
+                .into_iter()
+                .flat_map(|pick| iter::once(pick.address).chain(pick.beside))
+                .collect();
+            for note in notes
+                .iter_mut()
+                .filter(|note| reread.contains(&note.address()))
+            {
+                note.dreamed_ms = Some(now_ms);
+                picked_on.entry(note.address()).or_default().push(day);
+            }
+        }
+        picked_on
+    }
+
+    #[test]
+    fn every_due_note_gets_a_turn_and_then_rests() {
+        let mut notes = store();
+        notes.extend((0..VOLATILE_NOTES).map(|index| {
+            note(
+                &format!("deploy{index}.md"),
+                &format!("Deploy{index}"),
+                &format!("Commit {:07x} is unpushed.", FIRST_HASH + index),
+                OLD_MS,
+            )
+        }));
+        let due: Vec<String> = sources(&notes, &HashMap::new())
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+
+        let picked_on = dream_daily(&mut notes, &HashMap::new());
+
+        for address in &due {
+            let days = picked_on
+                .get(address)
+                .unwrap_or_else(|| panic!("{address} starved"));
+            assert!(
+                days[0] < REST_MS / DAY_MS,
+                "{address} waited until day {}",
+                days[0]
+            );
+            assert!(
+                days.windows(2)
+                    .all(|pair| pair[1] - pair[0] >= REST_MS / DAY_MS),
+                "{address} reread on days {days:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_contradicted_note_never_rests() {
+        let mut notes = store();
+        let contradicted = HashMap::from([("ports.md".to_owned(), "moved to 5000".to_owned())]);
+
+        let picked_on = dream_daily(&mut notes, &contradicted);
+
+        assert_eq!(picked_on["ports.md"].len(), SIMULATED_DAYS as usize);
     }
 
     #[test]

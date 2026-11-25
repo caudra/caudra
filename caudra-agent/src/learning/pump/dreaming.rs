@@ -309,7 +309,12 @@ impl Shared {
         }));
         let counts = {
             let model = model.clone();
-            smol::unblock(move || dream::apply(&plan, &stores, run_id, &model)).await
+            smol::unblock(move || {
+                let counts = dream::apply(&plan, &stores, run_id, &model);
+                dream::mark_dreamed(&shown, &stores, run_id, now_ms());
+                counts
+            })
+            .await
         };
         FinishedRun {
             outcome: match counts.conflicted + counts.failed {

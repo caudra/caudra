@@ -27,6 +27,7 @@ const RECOVER_OPERATION: &str = "memory group recover";
 const CLAIM_OPERATION: &str = "memory note claim";
 const PROPOSE_OPERATION: &str = "memory group propose";
 const DREAM_DAY_OPERATION: &str = "memory dream day";
+const DREAMED_OPERATION: &str = "memory note dreamed";
 const CUES_FIELD: &str = "note cues";
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
@@ -57,6 +58,13 @@ CREATE TABLE memory_claims (
 CREATE TABLE memory_dream_days (
     scope      TEXT PRIMARY KEY,
     dreamed_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_dreamed (
+    scope      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    hash       BLOB NOT NULL,
+    dreamed_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope, name)
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE learning_edits ADD COLUMN op INTEGER;
 ALTER TABLE learning_edits ADD COLUMN proposal TEXT;
@@ -328,6 +336,39 @@ impl MemoryJournal {
              WHERE dreamed_ms < ?3",
             params![scope, now_ms, since_ms],
         )? > 0)
+    }
+
+    /// Records that a dream reread each note at `now_ms` in the version
+    /// whose body hashes to the hash beside it.
+    pub fn mark_dreamed(
+        &self,
+        scope: &str,
+        notes: &[(String, [u8; 32])],
+        now_ms: i64,
+    ) -> Result<(), MemoryJournalError> {
+        let transaction = self.begin_write(DREAMED_OPERATION)?;
+        for (name, hash) in notes {
+            transaction.execute(
+                "INSERT INTO memory_dreamed (scope, name, hash, dreamed_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(scope, name) DO UPDATE SET hash = excluded.hash, \
+                 dreamed_ms = excluded.dreamed_ms",
+                params![scope, name, hash, now_ms],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// When a dream last reread each note, by name, with the hash of the
+    /// version it read.
+    pub fn dreamed(
+        &self,
+        scope: &str,
+    ) -> Result<HashMap<String, ([u8; 32], i64)>, MemoryJournalError> {
+        self.connection()
+            .prepare("SELECT name, hash, dreamed_ms FROM memory_dreamed WHERE scope = ?1")?
+            .query_and_then([scope], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect()
     }
 
     /// Records `edits` as operation `op` of run `run_id`, proposed for the

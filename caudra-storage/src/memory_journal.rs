@@ -153,11 +153,12 @@ const CONFIRM_OPERATION: &str = "memory note confirm";
 /// What a note keeps beside its entries, and loses when it goes.
 const CARRIED_TABLES: [&str; 2] = ["memory_access", "memory_cues"];
 /// Every row a note has outside its entries, which Forget and purge drop.
-const NOTE_SIDE_TABLES: [&str; 4] = [
+const NOTE_SIDE_TABLES: [&str; 5] = [
     "memory_access",
     "memory_cues",
     "memory_pending",
     "memory_claims",
+    "memory_dreamed",
 ];
 
 /// The journal as a fresh database creates it.

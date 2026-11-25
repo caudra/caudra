@@ -10,6 +10,7 @@ use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -17,6 +18,8 @@ use crate::worktree::git::Git;
 
 /// Most git commands one worklist runs.
 const MAX_GIT_CHECKS: usize = 48;
+/// Longest the git checks of one worklist take together.
+const GIT_DEADLINE: Duration = Duration::from_secs(10);
 const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
 const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
 const MAKEFILE: &str = "Makefile";
@@ -78,11 +81,13 @@ pub struct Anchors<'a> {
     tracked: Option<Vec<String>>,
     make: Option<String>,
     git_budget: Cell<usize>,
+    git_deadline: Instant,
 }
 
 impl<'a> Anchors<'a> {
     pub fn new(root: &'a Path) -> Self {
-        let git = root.join(".git").exists().then(|| Git::new(root));
+        let git_deadline = Instant::now() + GIT_DEADLINE;
+        let git = root.join(".git").exists().then(|| Git::offline(root));
         let main = git.and_then(|git| {
             MAIN_BRANCHES
                 .into_iter()
@@ -100,6 +105,7 @@ impl<'a> Anchors<'a> {
             tracked,
             make: makefiles(root),
             git_budget: Cell::new(MAX_GIT_CHECKS.saturating_sub(MAIN_BRANCHES.len() + 1)),
+            git_deadline,
         }
     }
 
@@ -199,11 +205,12 @@ impl<'a> Anchors<'a> {
             .map(|branch| format!("branch `{branch}` is gone"))
     }
 
-    /// Takes one git command from the budget, false once it is spent.
+    /// Takes one git command from the budget, false once it is spent or the
+    /// checks ran past their deadline.
     fn spend(&self) -> bool {
         let left = self.git_budget.get();
         self.git_budget.set(left.saturating_sub(1));
-        left > 0
+        left > 0 && Instant::now() < self.git_deadline
     }
 }
 

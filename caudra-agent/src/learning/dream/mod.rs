@@ -186,6 +186,32 @@ pub fn reach(
     }
 }
 
+/// Records each note run `run_id` was shown as reread at `now_ms`, in its
+/// live version when that is the one shown or the one the run wrote. A note
+/// someone else changed since stays due.
+pub fn mark_dreamed(
+    shown: &HashMap<String, ShownNote>,
+    stores: &HashMap<Place, Arc<MemoryStore>>,
+    run_id: i64,
+    now_ms: i64,
+) {
+    for (place, store) in stores {
+        let reread: Vec<(String, [u8; 32])> = shown
+            .values()
+            .filter(|note| &note.place == place)
+            .filter_map(|note| {
+                let live = store.journal().live(store.scope(), &note.name).ok()??;
+                let hash = body_hash(&live.body);
+                (hash == note.hash || live.meta.origin == EntryOrigin::Dream(run_id))
+                    .then(|| (note.name.clone(), hash))
+            })
+            .collect();
+        if let Err(error) = store.journal().mark_dreamed(store.scope(), &reread, now_ms) {
+            warn!(scope = store.scope(), %error, "dreamed notes not recorded");
+        }
+    }
+}
+
 /// Applies each planned operation as run `run`'s, written by `model`, in the
 /// store its place names. An operation whose notes moved since the dream read
 /// them is left out and counted as conflicted; one that fails is left out,
@@ -917,6 +943,31 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(KEPT)).unwrap(), KEPT_BODY);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
+    }
+
+    #[test]
+    fn a_dream_marks_what_it_reread_but_not_what_changed_under_it() {
+        let fixture = Fixture::new();
+        let shown = fixture.shown();
+        let (run, _) = fixture.dream(vec![json!({"op": "revise", "name": KEPT,
+            "content": REVISED_BODY, "evidence": fixture.cited})]);
+        fixture
+            .memory
+            .write(STALE, MERGED_BODY, &session_origin())
+            .unwrap();
+        let stores = HashMap::from([(Place::Project, fixture.memory.clone())]);
+
+        mark_dreamed(&shown, &stores, run, NOW_MS);
+
+        let dreamed: HashMap<String, Option<i64>> =
+            worklist::notes(&[(Place::Project, fixture.memory.clone())])
+                .unwrap()
+                .into_iter()
+                .map(|note| (note.entry.meta.name, note.dreamed_ms))
+                .collect();
+        assert_eq!(dreamed[KEPT], Some(NOW_MS));
+        assert_eq!(dreamed[DUPLICATE], Some(NOW_MS));
+        assert_eq!(dreamed[STALE], None);
     }
 
     #[derive(Clone, Copy)]
