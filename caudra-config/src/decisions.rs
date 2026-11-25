@@ -326,7 +326,7 @@ features! {
     memory_recall: [Advise] = Advise,
         "Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt.";
     memory_duplicates: [Advise] = Advise,
-        "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Sends redacted excerpts of the new note and of keyword-matched notes.";
+        "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
     memory_scope: [Advise] = Advise,
@@ -339,6 +339,10 @@ features! {
         "In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text.";
     learning_salience: [Advise, Enforce] = Enforce,
         "Before a learning run, score each item of its digest by how likely a later session would act differently for knowing it. `enforce` leaves out the items judged routine at `routing_confidence`, fills the digest with the likeliest first, and skips the run, with no learner model call, when nothing is left. `advise` only logs what it would leave out. Sends a redacted excerpt of each item.";
+    memory_volatility: [Advise, Enforce] = Enforce,
+        "Before a dream, judge whether the oldest notes that look like a status, a commit, a version or a plan really go stale on their own. `enforce` keeps the notes judged stable off the dream's worklist. `advise` only logs the judgement. Sends each note's name and a redacted excerpt.";
+    memory_still_true: [Advise, Enforce] = Enforce,
+        "Before a dream, judge whether a later history item confirms or contradicts a note recalled since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

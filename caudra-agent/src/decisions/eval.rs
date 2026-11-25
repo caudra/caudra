@@ -34,6 +34,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+use super::memory_dream::{self, NoteText};
 use super::memory_scope::{NoteScope, ScopedNote};
 use super::output_pointers::{
     MAX_WINDOWS, MIN_WINDOW_LINES, OmittedOutput, advise_pointers, output_focus,
@@ -307,6 +308,48 @@ impl MemoryScopeCase {
     }
 }
 
+#[derive(Deserialize)]
+struct EvalNote {
+    name: String,
+    text: String,
+}
+
+impl EvalNote {
+    fn text(&self) -> NoteText<'_> {
+        NoteText {
+            name: &self.name,
+            text: &self.text,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryVolatilityCase {
+    label: String,
+    #[serde(flatten)]
+    note: EvalNote,
+    volatile: bool,
+}
+
+/// `expect` is a choice key of the `still_true` question.
+#[derive(Deserialize)]
+struct MemoryStillTrueCase {
+    label: String,
+    #[serde(flatten)]
+    note: EvalNote,
+    later: String,
+    expect: String,
+}
+
+/// `expect` is a choice key of the `relation` question.
+#[derive(Deserialize)]
+struct MemoryRelationCase {
+    label: String,
+    older: EvalNote,
+    newer: EvalNote,
+    expect: String,
+}
+
 /// One hand-labelled reranking fixture: candidates in their lexical order,
 /// and which of them are relevant to the query.
 #[derive(Deserialize)]
@@ -542,6 +585,24 @@ fn decision_eval() {
                 |case| memory_scope_case(decisions, case),
             ),
             suite!(
+                run,
+                "memory_volatility",
+                include_str!("eval/memory_volatility.json"),
+                |case| memory_volatility_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_still_true",
+                include_str!("eval/memory_still_true.json"),
+                |case| memory_still_true_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_relation",
+                include_str!("eval/memory_duplicates_relation.json"),
+                |case| memory_relation_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -667,6 +728,8 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
     features.history_search = FeatureMode::Enforce;
     features.memory_recall = FeatureMode::Advise;
     features.memory_duplicates = FeatureMode::Advise;
+    features.memory_volatility = FeatureMode::Advise;
+    features.memory_still_true = FeatureMode::Advise;
     features.source_code_context = FeatureMode::Enforce;
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
@@ -1212,6 +1275,110 @@ fn memory_scope_fixture_states_fit_and_expectations_are_choices() {
             .unwrap();
         assert!(choices.contains_key(&case.expect), "{}", case.label);
         assert!(choices.contains_key(&case.current), "{}", case.label);
+    }
+}
+
+/// A note judged either way at `routing_confidence` is an action; between the
+/// two bounds the dream leaves it to the volatility pattern.
+async fn memory_volatility_case(decisions: &Decisions, case: MemoryVolatilityCase) -> Scored {
+    let questions = questions::MEMORY_VOLATILITY.as_ref().expect(SET_INVALID);
+    let state = memory_dream::volatility_state(case.note.text()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryVolatility,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = memory_dream::volatility(&outcome);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = probability.and_then(|probability| {
+        (probability >= threshold)
+            .then_some(true)
+            .or((probability <= 1.0 - threshold).then_some(false))
+    });
+    let verdict = matched(probability.is_some(), chosen, Some(case.volatile));
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+async fn memory_still_true_case(decisions: &Decisions, case: MemoryStillTrueCase) -> Scored {
+    let questions = questions::MEMORY_STILL_TRUE.as_ref().expect(SET_INVALID);
+    let state = memory_dream::still_true_state(case.note.text(), &case.later).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryStillTrue,
+        state.value(),
+        questions,
+    )
+    .await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let answered = memory_dream::bearing(&outcome, 0.0);
+    let verdict = matched(
+        answered.is_some(),
+        memory_dream::bearing(&outcome, threshold),
+        memory_dream::Bearing::from_key(&case.expect),
+    );
+    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+}
+
+async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -> Scored {
+    let questions = questions::MEMORY_DUPLICATES.as_ref().expect(SET_INVALID);
+    let state =
+        memory_dream::relation_state(case.older.text(), case.newer.text()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryDuplicates,
+        state.value(),
+        questions,
+    )
+    .await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let answered = memory_dream::relation(&outcome, 0.0);
+    let verdict = matched(
+        answered.is_some(),
+        memory_dream::relation(&outcome, threshold),
+        memory_dream::Relation::from_key(&case.expect),
+    );
+    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+}
+
+fn unique_labels<'a>(labels: impl ExactSizeIterator<Item = &'a String>) {
+    let count = labels.len();
+    assert_eq!(labels.collect::<BTreeSet<_>>().len(), count);
+}
+
+#[test]
+fn memory_dream_fixture_states_fit_and_expectations_are_choices() {
+    let volatility: Fixture<MemoryVolatilityCase> =
+        serde_json::from_str(include_str!("eval/memory_volatility.json")).unwrap();
+    unique_labels(volatility.cases.iter().map(|case| &case.label));
+    for case in &volatility.cases {
+        let state = memory_dream::volatility_state(case.note.text()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+    let still_true: Fixture<MemoryStillTrueCase> =
+        serde_json::from_str(include_str!("eval/memory_still_true.json")).unwrap();
+    unique_labels(still_true.cases.iter().map(|case| &case.label));
+    let bearings = memory_dream::choices(
+        questions::MEMORY_STILL_TRUE.as_ref().unwrap(),
+        memory_dream::STILL_TRUE,
+    );
+    for case in &still_true.cases {
+        let state = memory_dream::still_true_state(case.note.text(), &case.later).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        assert!(bearings.contains(&case.expect), "{}", case.label);
+    }
+    let relation: Fixture<MemoryRelationCase> =
+        serde_json::from_str(include_str!("eval/memory_duplicates_relation.json")).unwrap();
+    unique_labels(relation.cases.iter().map(|case| &case.label));
+    let relations = memory_dream::choices(
+        questions::MEMORY_DUPLICATES.as_ref().unwrap(),
+        memory_dream::RELATION,
+    );
+    for case in &relation.cases {
+        let state = memory_dream::relation_state(case.older.text(), case.newer.text()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        assert!(relations.contains(&case.expect), "{}", case.label);
     }
 }
 

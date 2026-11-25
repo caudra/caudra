@@ -1,0 +1,28 @@
+{
+  "baseline": {"right": 13, "wrong": 0, "undecided": 9, "p50_ms": 422, "p95_ms": 879},
+  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 13 right, 0 wrong; the 9 undecided all lean the labelled way below 0.9.",
+  "cases": [
+    {"label": "unpushed_branch", "name": "login-fix-branch.md", "text": "# Login fix\nBranch fix-login holds commit 4f2a9c1, not pushed yet. Rebase onto main before opening the PR.", "volatile": true},
+    {"label": "current_release", "name": "release-state.md", "text": "# Release state\nCurrent release is 0.3.0-preview.1. preview.2 ships after the memory work lands.", "volatile": true},
+    {"label": "phase_progress", "name": "memory-program.md", "text": "# Memory program\nPhase 1 and 2 are merged. Phase 3 (dreaming) is in progress on branch memory; review comes next.", "volatile": true},
+    {"label": "open_flake", "name": "remote-queue-flake.md", "text": "# remote_queue flake\nremote_queue::a_replace_on_a_remote_tab still fails about one run in ten under load; rerun it alone.", "volatile": true},
+    {"label": "pr_in_review", "name": "pr-1432.md", "text": "# PR 1432\nThe proxy rework is in review as PR 1432; Alice asked for a test of NO_PROXY before it merges.", "volatile": true},
+    {"label": "todo_next_steps", "name": "workbench-next.md", "text": "# Workbench next steps\n1. Wire the diff gutter.\n2. Add the blame view.\n3. Then ask the user about keybindings.", "volatile": true},
+    {"label": "benchmark_of_the_moment", "name": "startup-time.md", "text": "# Startup time\nCold start is 410 ms on the dev laptop as of this week, down from 620 ms.", "volatile": true},
+    {"label": "uncommitted_changes", "name": "uncommitted-docs.md", "text": "# Docs edits\nThe docs edits in docs/content/memory.md are UNCOMMITTED; commit them with the dreaming change.", "volatile": true},
+    {"label": "waiting_on_upstream", "name": "wasmtime-bump.md", "text": "# wasmtime bump\nBlocked until wasmtime 41 is released; the guest needs its new component ABI.", "volatile": true},
+    {"label": "running_experiment", "name": "eval-sweep.md", "text": "# Eval sweep\nThe recall threshold sweep is running on the GPU box; results land in /tmp/sweep tomorrow.", "volatile": true},
+    {"label": "schema_rule_with_commit", "name": "storage-schema-bumps.md", "text": "# Schema bumps\nBump SCHEMA_VERSION with a Migration, a fresh-schema update and a downgrade test macro, as commit 1faef427d did.", "volatile": false},
+    {"label": "lint_rule", "name": "lint.md", "text": "# Lint\nRun make lint WEB_UI=0 before handing off; it denies Clippy warnings on the crates you changed.", "volatile": false},
+    {"label": "where_code_lives", "name": "parser-layout.md", "text": "# Parser layout\nThe parser lives in src/syntax/, and every token kind needs a test in tests/lexer.rs.", "volatile": false},
+    {"label": "gotcha_with_fix", "name": "shared-target.md", "text": "# Shared target dir\nNever share CARGO_TARGET_DIR between worktrees: builds race and corrupt each other. Give each worktree its own.", "volatile": false},
+    {"label": "decision_with_reason", "name": "no-embeddings.md", "text": "# No embeddings\nMemory search stays lexical with decision reranking; we decided against embeddings to keep the binary offline and small.", "volatile": false},
+    {"label": "tool_behaviour", "name": "nextest-cache.md", "text": "# nextest cache\nOn Unix nextest gives each run a fresh XDG_CACHE_HOME, so tests never read the cached model catalog.", "volatile": false},
+    {"label": "version_as_pin", "name": "toolchain.md", "text": "# Toolchain\nrust-toolchain.toml pins the compiler; bump it in its own commit and rerun make lint-all, since new lints land with each release.", "volatile": false},
+    {"label": "user_preference", "name": "commit-style.md", "text": "# Commit style\nOn main, leave work uncommitted until the user says commit this. On other branches, commit each verified unit.", "volatile": false},
+    {"label": "api_contract", "name": "decisions-shape.md", "text": "# Decision questions\nA choice question needs at least two criteria, and a score question two to ten levels, low to high.", "volatile": false},
+    {"label": "command_recipe", "name": "js-guest.md", "text": "# js-guest\nBefore plain cargo, run make js-guest once and export WORKCELL_JS_GUEST_WASM and WORKCELL_TYPESCRIPT_JS_GZ.", "volatile": false},
+    {"label": "convention_in_tests", "name": "test-style.md", "text": "# Test style\nUse test_case, snake_case names, and shared constants for asserted messages; never sleep in a test.", "volatile": false},
+    {"label": "historic_fix_explained", "name": "wal-checkpoint.md", "text": "# WAL checkpoint\nThe 2026-10 slowdown came from an unbounded WAL; the store now checkpoints after each large write. Keep that call in place.", "volatile": false}
+  ]
+}

@@ -6,6 +6,7 @@ pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
 pub(crate) mod learning_salience;
+pub mod memory_dream;
 pub(crate) mod memory_nudge;
 pub mod memory_scope;
 mod note;
@@ -118,11 +119,13 @@ pub enum DecisionFeature {
     OutputPointers,
     SourceCodeContext,
     LearningSalience,
+    MemoryVolatility,
+    MemoryStillTrue,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -142,6 +145,8 @@ impl DecisionFeature {
         Self::OutputPointers,
         Self::SourceCodeContext,
         Self::LearningSalience,
+        Self::MemoryVolatility,
+        Self::MemoryStillTrue,
         Self::Code,
     ];
 
@@ -169,6 +174,8 @@ impl DecisionFeature {
             Self::OutputPointers => "output_pointers",
             Self::SourceCodeContext => "source_code_context",
             Self::LearningSalience => "learning_salience",
+            Self::MemoryVolatility => "memory_volatility",
+            Self::MemoryStillTrue => "memory_still_true",
         }
     }
 
@@ -197,6 +204,8 @@ impl DecisionFeature {
             Self::OutputPointers => Some("output_pointers"),
             Self::SourceCodeContext => Some("source_code_context"),
             Self::LearningSalience => Some("learning_salience"),
+            Self::MemoryVolatility => Some("memory_volatility"),
+            Self::MemoryStillTrue => Some("memory_still_true"),
         }
     }
 
@@ -241,6 +250,8 @@ impl DecisionFeature {
             Self::OutputPointers => &features.output_pointers,
             Self::SourceCodeContext => &features.source_code_context,
             Self::LearningSalience => &features.learning_salience,
+            Self::MemoryVolatility => &features.memory_volatility,
+            Self::MemoryStillTrue => &features.memory_still_true,
         }
     }
 
@@ -268,6 +279,8 @@ impl DecisionFeature {
             | Self::MemoryRecall
             | Self::MemoryNudge
             | Self::LearningSalience
+            | Self::MemoryVolatility
+            | Self::MemoryStillTrue
             | Self::MemoryScope => config.timeout_ms,
         }
     }
@@ -303,6 +316,8 @@ impl DecisionFeature {
             | Self::QuestionToolNudge
             | Self::MemoryNudge
             | Self::LearningSalience
+            | Self::MemoryVolatility
+            | Self::MemoryStillTrue
             | Self::MemoryScope => None,
         }
     }

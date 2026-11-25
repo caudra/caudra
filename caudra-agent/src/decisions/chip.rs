@@ -155,6 +155,8 @@ impl DecisionFeature {
             Self::MemoryScope => deciding("judging where the note belongs", "no suggestion"),
             Self::CompactionRetention => deciding("picking results to keep", "kept as is"),
             Self::LearningSalience => deciding("screening history", "nothing screened out"),
+            Self::MemoryVolatility => deciding("checking whether a note dates", "lasting"),
+            Self::MemoryStillTrue => deciding("checking a note against later work", "no bearing"),
             Self::Code | Self::PermissionAdvice => DECIDING,
         }
     }

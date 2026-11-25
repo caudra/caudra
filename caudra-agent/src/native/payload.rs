@@ -154,6 +154,8 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     SourceCodeContext,
     CodeSuggestions,
     LearningSalience,
+    MemoryVolatility,
+    MemoryStillTrue,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

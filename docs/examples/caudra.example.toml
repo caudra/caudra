@@ -1185,8 +1185,11 @@ version = 8
 
 # When a new memory note is written, name existing notes that may cover the
 # same topic in the write receipt. The write itself is never blocked or
-# changed. Sends redacted excerpts of the new note and of keyword-matched
-# notes. Modes: off, shadow, advise.
+# changed. Before a dream, also judge whether two notes a dream rereads
+# together are duplicates, whether one supersedes or refines the other, or
+# whether they are unrelated, as a hint to the dream. Sends redacted excerpts
+# of the new note and of keyword-matched notes, or of both notes. Modes: off,
+# shadow, advise.
 # Type: string.
 # memory_duplicates = "advise"
 
@@ -1236,6 +1239,22 @@ version = 8
 # item. Modes: off, shadow, advise, enforce.
 # Type: string.
 # learning_salience = "enforce"
+
+# Before a dream, judge whether the oldest notes that look like a status, a
+# commit, a version or a plan really go stale on their own. `enforce` keeps the
+# notes judged stable off the dream's worklist. `advise` only logs the
+# judgement. Sends each note's name and a redacted excerpt. Modes: off, shadow,
+# advise, enforce.
+# Type: string.
+# memory_volatility = "enforce"
+
+# Before a dream, judge whether a later history item confirms or contradicts a
+# note recalled since the last dream. `enforce` puts a contradicted note on the
+# dream's worklist. `advise` only logs the judgement. Sends the note's name, a
+# redacted excerpt, and a redacted excerpt of the history item. Modes: off,
+# shadow, advise, enforce.
+# Type: string.
+# memory_still_true = "enforce"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
