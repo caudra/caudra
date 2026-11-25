@@ -77,6 +77,7 @@ test.each([
   ["page", HTML, HTML, null],
   ["data.bin", BYTES, BYTES, null],
   ["paper.pdf", BYTES, null, "pdf"],
+  ["budget.xlsx", BYTES, BYTES, null],
 ] as const)("%s previews as %p", (path, old, next, kind) => {
   expect(binaryPreviewKind(source(path, old, next))).toBe(kind)
 })

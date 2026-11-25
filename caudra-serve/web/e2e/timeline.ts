@@ -7,6 +7,8 @@ import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
+/** The label of a `sheet` call's workbook, from `Sheet` in `src/chat/tools/bodies/registry.ts`. */
+const SPREADSHEET = "Spreadsheet"
 
 /** The actions a child's or a background task's menu leads with, among the row's own. */
 const CARD_ACTIONS = '[data-testid="stop-child"], [data-testid="background-child"]'
@@ -132,6 +134,18 @@ async function openLatestClosedCall(page: Page): Promise<Locator> {
   await card.locator(".tool-toggle").first().click()
   await expect(card).toHaveAttribute("data-open", "true")
   return card
+}
+
+/** The workbook the latest open call that left one shows last, scrolled to. */
+export async function latestSheet(page: Page): Promise<Locator> {
+  const sheets = page.getByRole("group", { name: SPREADSHEET, exact: true })
+  await revealEarlier(page, sheets)
+  const index = await sheets.evaluateAll((elements) =>
+    Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
+  )
+  const sheet = page.locator(`[data-row-index="${index}"]`).getByRole("group", { name: SPREADSHEET, exact: true }).last()
+  await sheet.scrollIntoViewIfNeeded()
+  return sheet
 }
 
 /** The page the latest closed call rendered, with that call opened and scrolled to: a preview loads only near the view. */

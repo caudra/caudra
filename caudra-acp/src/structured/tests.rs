@@ -95,6 +95,15 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Instructions": {"blocks": [{"path": "AGENTS.md", "content": "Run tests."}]}}),
         json!({"SavedImage": {"path": "/project/image.png", "text": "Generated image"}}),
         json!({"HtmlRender": {"media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5}, "title": "Preview", "bytes": 5}}),
+        json!({"Sheet": {
+            "action": "set", "path": "/project/budget.xlsx",
+            "media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5},
+            "sheets": ["Q1"],
+            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0}],
+            "refused": [{"sheet": "Q1", "cell": "B3", "kind": "content", "input": "310", "value": 310.0}],
+            "preview": {"sheet": "Q1", "range": "A1:C3", "rows": [["Item", "Cost", "With tax"], ["Rent", "1200", "1440"], ["Food", "310", ""]]},
+            "text": "Changed 1 cell in budget.xlsx."
+        }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
@@ -137,6 +146,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::Image { .. } => "Image",
         ToolOutput::SavedImage { .. } => "SavedImage",
         ToolOutput::HtmlRender { .. } => "HtmlRender",
+        ToolOutput::Sheet(_) => "Sheet",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
         ToolOutput::Mcp(_) => "Mcp",

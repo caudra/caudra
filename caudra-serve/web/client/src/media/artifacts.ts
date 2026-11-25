@@ -14,8 +14,9 @@ export interface ArtifactVersion {
 
 /** What a session made or was given, once however often it was shown, with its versions oldest
  * first. Pages that `render.html` titled alike are versions of one page: the model renders the
- * same title again when it revises a page. An untitled page, an image, and any other stored media
- * stand alone. A project file is one artifact that always shows the file as it is now. */
+ * same title again when it revises a page. The versions `sheet` calls stored of one workbook are
+ * versions of it. An untitled page, an image, and any other stored media stand alone. A project
+ * file is one artifact that always shows the file as it is now. */
 export interface Artifact {
   id: string
   kind: PreviewKind
@@ -59,6 +60,7 @@ export interface AutoOpen {
 export const ARTIFACTS_PANEL = "preview"
 const CLOSED_PANEL = "chat"
 const PAGE_PREFIX = "page:"
+const SHEET_PREFIX = "sheet:"
 const MEDIA_PREFIX = "media:"
 const FILE_PREFIX = "file:"
 const EXTENSIONS: Partial<Record<PreviewKind, string>> = {
@@ -67,7 +69,8 @@ const EXTENSIONS: Partial<Record<PreviewKind, string>> = {
   pdf: "pdf",
   csv: "csv",
   tsv: "tsv",
-  markdown: "md"
+  markdown: "md",
+  sheet: "xlsx"
 }
 const IMAGE_EXTENSIONS: Record<string, string> = {
   "image/png": "png",
@@ -83,6 +86,7 @@ const FALLBACK_NAME = "artifact"
 /** The artifact `item` is a version of, or null for media no link can name. */
 export function artifactId(item: MediaItem): string | null {
   const source = item.source
+  if (source?.type === "media" && item.kind === "sheet" && item.path) return `${SHEET_PREFIX}${item.path}`
   if (source?.type === "media")
     return item.kind === "html" && item.title !== HTML_TITLE ? `${PAGE_PREFIX}${item.title}` : `${MEDIA_PREFIX}${source.sha256}`
   if (source?.type === "file") return `${FILE_PREFIX}${mediaKey(item)}`

@@ -1,0 +1,1231 @@
+//! `sheet`: `.xlsx` workbooks a `code` snippet creates, edits and reads through the `sheet`
+//! module, computed by IronCalc on this machine.
+//!
+//! An edit asks as a file write would, for the file it writes: the workbook itself, or a copy
+//! beside it when the file has features a save would drop. It writes atomically and merges: when
+//! the file changed since the version this agent last saw, the cells the other side changed are
+//! left as they are and reported, and the rest land on top of the new file. Every version a call
+//! reads or leaves goes into the media store, so the next call can tell what changed since.
+
+use std::borrow::Cow;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use caudra_files::fs::read::{SaveError, replace_snapshot};
+use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+use serde_json::{Map, Value, json};
+use tempfile::NamedTempFile;
+
+use crate::code::sheet::address::{Address, sheet_prefix};
+use crate::code::sheet::book::{Book, Format};
+use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
+use crate::code::sheet::edit::{self, Planned, Refused};
+use crate::code::sheet::output::MAX_LISTED_CELLS;
+use crate::code::sheet::{
+    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
+    archive, read_workbook, within_bound,
+};
+use crate::permissions::{
+    PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+    filesystem_permission_resource,
+};
+use crate::tools::registry::{
+    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
+    PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
+    ToolInvocation,
+};
+use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
+use crate::types::ToolOutput;
+
+pub const NAME: &str = "sheet";
+pub const DESCRIPTION: &str =
+    "Creates, edits and reads .xlsx workbooks for the `sheet` module of the `code` tool.";
+pub const UNAVAILABLE: &str = "sheet is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+const XLSX_EXTENSION: &str = "xlsx";
+const ODS_EXTENSION: &str = "ods";
+const COPY_INFIX: &str = "edited";
+const NEW_FILE_MODE: u32 = 0o644;
+const ACTION_FIELD: &str = "action";
+const PATH_FIELD: &str = "path";
+const BOOK_FIELD: &str = "book";
+const VERSION_FIELD: &str = "version";
+const SHEETS_FIELD: &str = "sheets";
+const AT_FIELD: &str = "at";
+const GRID_FIELD: &str = "grid";
+const CELLS_FIELD: &str = "cells";
+const RANGE_FIELD: &str = "range";
+const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
+const OTHER_SIDE: &str = "The file changed since the version you last saw";
+const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
+const CHANGED_FIELD: &str = "changed";
+const REFUSED_FIELD: &str = "refused";
+const NOTE_FIELD: &str = "note";
+const EMPTY_SHEET: &str = "empty";
+const NO_STATE: &str = "the state directory is unavailable, so sheet cannot keep versions";
+const REMINDER_OPEN: &str = "<system-reminder>\n";
+const REMINDER_CLOSE: &str = "\n</system-reminder>";
+const CHANGED_HEADING: &str = "# Sheet changed: ";
+const CHANGED_SINCE: &str = " (since your last sheet call)";
+const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw can no longer be compared with it. Read it again with sheet.read before you edit it.";
+
+pub struct SheetTool;
+
+impl Tool for SheetTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        Cow::Borrowed(DESCRIPTION)
+    }
+
+    fn schema(&self) -> Value {
+        let actions: Vec<&str> = SheetAction::ALL
+            .iter()
+            .map(|action| action.name())
+            .collect();
+        json!({"type": "object", "properties": {
+            ACTION_FIELD: {"type": "string", "enum": actions},
+            PATH_FIELD: {"type": "string", "description": "For create and open: the .xlsx file"},
+            BOOK_FIELD: {"description": "What create or open returned, or the file's path"},
+            SHEETS_FIELD: {"type": "array", "items": {"type": "string"}, "description": "For create: the sheets' names"},
+            AT_FIELD: {"type": "string", "description": "For write: the top-left cell, such as Q1!A1"},
+            GRID_FIELD: {"type": "string", "description": "For write: rows on lines, cells split by tabs or commas"},
+            CELLS_FIELD: {"type": "object", "description": "For set: values by cell address"},
+            RANGE_FIELD: {"type": "string", "description": "For format and read: cells such as Q1!B2:C9"},
+            "number": {"type": "string"},
+            "bold": {"type": "boolean"},
+            "italic": {"type": "boolean"},
+            "color": {"type": "string"},
+            "fill": {"type": "string"},
+            "align": {"type": "string", "enum": ["left", "center", "right"]},
+        }, "required": [ACTION_FIELD], "additionalProperties": false})
+    }
+
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::MAIN | ToolAudience::GENERAL_SUB
+    }
+
+    fn tool_kind(&self) -> Option<&str> {
+        Some("write")
+    }
+
+    fn has_read_only_calls(&self) -> bool {
+        true
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        SheetCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
+    }
+}
+
+pub fn available(ctx: &ToolContext) -> bool {
+    ctx.workspace_session.is_none()
+}
+
+enum Request {
+    Create { sheets: Vec<String> },
+    Open,
+    Write { at: String, grid: String },
+    Set { cells: Map<String, Value> },
+    Format { range: String, format: Format },
+    Read { range: Option<String> },
+}
+
+impl Request {
+    fn action(&self) -> SheetAction {
+        match self {
+            Self::Create { .. } => SheetAction::Create,
+            Self::Open => SheetAction::Open,
+            Self::Write { .. } => SheetAction::Write,
+            Self::Set { .. } => SheetAction::Set,
+            Self::Format { .. } => SheetAction::Format,
+            Self::Read { .. } => SheetAction::Read,
+        }
+    }
+
+    /// The sheet the call's cells or range name, when they name one.
+    fn sheet(&self) -> Option<String> {
+        let address = match self {
+            Self::Write { at, .. } => at,
+            Self::Format { range, .. } | Self::Read { range: Some(range) } => range,
+            Self::Set { cells } => cells.keys().next()?,
+            Self::Create { .. } | Self::Open | Self::Read { range: None } => return None,
+        };
+        Address::parse(address).ok()?.sheet
+    }
+
+    /// The cells an edit changes; `None` for a call that edits nothing.
+    fn edits(&self) -> Result<Option<Vec<Planned>>, SheetError> {
+        match self {
+            Self::Write { at, grid } => edit::write(at, grid).map(Some),
+            Self::Set { cells } => edit::set(cells).map(Some),
+            Self::Format { range, format } => edit::format(range, format).map(Some),
+            Self::Create { .. } | Self::Open | Self::Read { .. } => Ok(None),
+        }
+    }
+}
+
+/// The file a call reads or writes, settled once before it asks.
+#[derive(Clone, Debug)]
+struct Target {
+    /// What the call changes or reads: the file asked for, or its copy.
+    path: PathBuf,
+    /// The file asked for, when the call writes a copy of it because a save would drop
+    /// `dropped` from it.
+    copy_of: Option<(PathBuf, Vec<&'static str>)>,
+}
+
+struct SheetCall {
+    request: Request,
+    raw_path: String,
+    /// The version the handle a snippet passed names, for a workbook this agent has not seen.
+    handle_version: Option<MediaHash>,
+    target: OnceLock<Target>,
+}
+
+fn invalid(message: impl Into<String>) -> ParseError {
+    ParseError::custom(message.into())
+}
+
+fn string(input: &Value, field: &str) -> Result<String, ParseError> {
+    input
+        .get(field)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| invalid(format!("{field} must be a string")))
+}
+
+impl SheetCall {
+    fn parse(input: &Value) -> Result<Self, ParseError> {
+        let action = input
+            .get(ACTION_FIELD)
+            .and_then(Value::as_str)
+            .and_then(SheetAction::parse)
+            .ok_or_else(|| invalid("action must name a sheet call"))?;
+        let (raw_path, handle_version) = match action {
+            SheetAction::Create | SheetAction::Open => (string(input, PATH_FIELD)?, None),
+            _ => book(input.get(BOOK_FIELD))?,
+        };
+        let request = match action {
+            SheetAction::Create => Request::Create {
+                sheets: match input.get(SHEETS_FIELD) {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(sheets) => serde_json::from_value(sheets.clone())
+                        .map_err(|_| invalid("sheets must be a list of names"))?,
+                },
+            },
+            SheetAction::Open => Request::Open,
+            SheetAction::Write => Request::Write {
+                at: string(input, AT_FIELD)?,
+                grid: string(input, GRID_FIELD)?,
+            },
+            SheetAction::Set => Request::Set {
+                cells: input
+                    .get(CELLS_FIELD)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .ok_or_else(|| invalid("cells must map addresses to values"))?,
+            },
+            SheetAction::Format => {
+                let fields: Map<String, Value> = FORMAT_FIELDS
+                    .iter()
+                    .filter_map(|field| {
+                        input
+                            .get(*field)
+                            .filter(|value| !value.is_null())
+                            .map(|value| ((*field).to_owned(), value.clone()))
+                    })
+                    .collect();
+                Request::Format {
+                    range: string(input, RANGE_FIELD)?,
+                    format: serde_json::from_value(Value::Object(fields))
+                        .map_err(|error| invalid(error.to_string()))?,
+                }
+            }
+            SheetAction::Read => Request::Read {
+                range: input
+                    .get(RANGE_FIELD)
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            },
+        };
+        Ok(Self {
+            request,
+            raw_path,
+            handle_version,
+            target: OnceLock::new(),
+        })
+    }
+
+    fn action(&self) -> SheetAction {
+        self.request.action()
+    }
+
+    fn target(&self, ctx: &ToolContext) -> Result<&Target, ToolError> {
+        if let Some(target) = self.target.get() {
+            return Ok(target);
+        }
+        let cwd = ctx.permissions.project_cwd();
+        let path = resolve_path(&self.raw_path, &cwd)
+            .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
+        let target = settle(Path::new(&path), self.action()).map_err(tool_error)?;
+        Ok(self.target.get_or_init(|| target))
+    }
+
+    fn targets(&self, ctx: &ToolContext, writes: bool) -> Vec<PathBuf> {
+        let Ok(target) = self.target(ctx) else {
+            return Vec::new();
+        };
+        match (writes, self.action().writes()) {
+            (true, true) => vec![target.path.clone()],
+            (false, false) => vec![target.path.clone()],
+            (false, true) => target
+                .copy_of
+                .iter()
+                .filter(|_| !target.path.exists())
+                .map(|(original, _)| original.clone())
+                .collect(),
+            (true, false) => Vec::new(),
+        }
+    }
+}
+
+/// The path and version a `book` argument names: a path, or the handle `create` or `open`
+/// returned.
+fn book(value: Option<&Value>) -> Result<(String, Option<MediaHash>), ParseError> {
+    match value {
+        Some(Value::String(path)) => Ok((path.clone(), None)),
+        Some(Value::Object(handle)) => {
+            let path = handle
+                .get(PATH_FIELD)
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("book must be what sheet.open returned, or a path"))?;
+            let version = handle
+                .get(VERSION_FIELD)
+                .and_then(Value::as_str)
+                .and_then(|version| version.parse().ok());
+            Ok((path.to_owned(), version))
+        }
+        _ => Err(invalid("book must be what sheet.open returned, or a path")),
+    }
+}
+
+fn tool_error(error: SheetError) -> ToolError {
+    let failure = match error {
+        SheetError::Missing(_) => ToolFailure::NotFound,
+        SheetError::Io(_) => ToolFailure::Other,
+        _ => ToolFailure::InvalidInput,
+    };
+    ToolError::new(failure, error.to_string())
+}
+
+/// Where a call on `path` reads or writes: the file itself, or the copy an edit of a file with
+/// features IronCalc drops writes.
+fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
+    let shown = path.display().to_string();
+    match path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(XLSX_EXTENSION) => {}
+        Some(ODS_EXTENSION) => return Err(SheetError::Ods(shown)),
+        _ => return Err(SheetError::NotXlsx(shown)),
+    }
+    let exists = path.exists();
+    match (action, exists) {
+        (SheetAction::Create, true) => return Err(SheetError::Exists(shown)),
+        (SheetAction::Create, false) => {
+            return Ok(Target {
+                path: path.to_path_buf(),
+                copy_of: None,
+            });
+        }
+        (_, false) => return Err(SheetError::Missing(shown)),
+        _ => {}
+    }
+    let dropped = archive::inspect(&read_workbook(path)?)?;
+    if !action.writes() || dropped.is_empty() {
+        return Ok(Target {
+            path: path.to_path_buf(),
+            copy_of: None,
+        });
+    }
+    Ok(Target {
+        path: copy_path(path),
+        copy_of: Some((path.to_path_buf(), dropped)),
+    })
+}
+
+fn copy_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.{COPY_INFIX}.{XLSX_EXTENSION}"))
+}
+
+impl ToolInvocation for SheetCall {
+    fn start_header(&self, root: &Path) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(format!(
+            "{} {}",
+            self.action().name(),
+            relative_path(&self.raw_path, root)
+        )))
+    }
+
+    fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+        self.targets(ctx, true)
+    }
+
+    fn read_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+        self.targets(ctx, false)
+    }
+
+    fn plan_mode_access(&self) -> PlanModeAccess {
+        match self.action().writes() {
+            true => PlanModeAccess::Refused,
+            false => PlanModeAccess::ReadOnly,
+        }
+    }
+
+    fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
+        match self.action().writes() {
+            true => registered,
+            false => ToolEffect::ReadOnly,
+        }
+    }
+
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
+        Box::pin(std::future::ready(self.target.get().map(|target| {
+            PermissionScopes::single(target.path.display().to_string())
+        })))
+    }
+
+    /// A read asks to read the file. An edit asks as a file write does, through the scopes, so
+    /// the rules that hold a file tool's writes hold it too.
+    fn preflight<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+        Box::pin(async move {
+            if !available(ctx) {
+                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
+            }
+            let target = self.target(ctx)?;
+            if self.action().writes() {
+                return Ok(None);
+            }
+            let cwd = ctx.permissions.project_cwd();
+            Ok(Some(
+                PermissionIntent::new(
+                    PermissionScopes::single(target.path.display().to_string()),
+                    vec![filesystem_permission_resource(
+                        PermissionResourceKind::File,
+                        &target.path,
+                        PermissionResourceAccess::Read,
+                        &cwd,
+                    )],
+                    PermissionRisk::Low,
+                )
+                .with_authority(PermissionAuthorityProfile::Filesystem {
+                    input_pointers: Vec::new(),
+                }),
+            ))
+        })
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            let target = match self.target(ctx) {
+                Ok(target) => target.clone(),
+                Err(error) => return ToolExecResult::failed(error.failure, error.message),
+            };
+            let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
+                return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
+            };
+            let session = Session {
+                store,
+                versions: ctx.code.sheets().clone(),
+                cwd: ctx.permissions.project_cwd(),
+            };
+            let writes = self.action().writes();
+            let hosted = ctx.hosted.clone();
+            let ran = smol::unblock(move || session.run(&self, &target)).await;
+            match ran {
+                Ok((output, value)) => {
+                    if let Some(hosted) = hosted {
+                        hosted.offer(value);
+                    }
+                    let written = writes.then(|| output.path.clone());
+                    ToolExecResult::from(Ok(ToolOutput::Sheet(output))).with_written_path(written)
+                }
+                Err(error) => {
+                    let error = tool_error(error);
+                    ToolExecResult::failed(error.failure, error.message)
+                }
+            }
+        })
+    }
+}
+
+/// What a call works with besides its own input.
+struct Session {
+    store: MediaStore,
+    versions: SheetVersions,
+    cwd: PathBuf,
+}
+
+impl Session {
+    fn shown(&self, path: &Path) -> String {
+        relative_path(&path.to_string_lossy(), &self.cwd)
+    }
+
+    fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, SheetError> {
+        let media = self
+            .store
+            .put(bytes)
+            .map_err(|error| SheetError::Io(error.to_string()))?;
+        self.versions.see(path, media.sha256.clone());
+        Ok(media)
+    }
+
+    fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
+        fs::read(self.store.path(version))
+            .ok()
+            .filter(|bytes| MediaHash::of(bytes) == *version)
+    }
+
+    fn run(&self, call: &SheetCall, target: &Target) -> Result<(SheetOutput, Value), SheetError> {
+        if let Request::Create { sheets } = &call.request {
+            let book = Book::create(sheets)?;
+            let bytes = book.save()?;
+            if let Some(parent) = target.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_new(&target.path, &bytes)?;
+            let media = self.keep(&target.path, &bytes)?;
+            let text = format!(
+                "Created {} with sheets {}.",
+                self.shown(&target.path),
+                book.sheet_names().join(", ")
+            );
+            return Ok(self.finish(call, target, &book, media, Applied::default(), text));
+        }
+        let source = match (&target.copy_of, target.path.exists()) {
+            (Some((original, _)), false) => original.clone(),
+            _ => target.path.clone(),
+        };
+        let current = read_workbook(&source)?;
+        let current_version = MediaHash::of(&current);
+        let mut book = Book::load(&current)?;
+        let Some(edits) = call.request.edits()? else {
+            let media = self.keep(&target.path, &current)?;
+            let read = match &call.request {
+                Request::Read { range } => Some(edit::read(&book, range.as_deref())?),
+                _ => None,
+            };
+            let text = self.describe(target, &book, read.as_ref());
+            let applied = Applied {
+                read,
+                ..Applied::default()
+            };
+            return Ok(self.finish(call, target, &book, media, applied, text));
+        };
+        if target.copy_of.is_none() && !book.dropped().is_empty() {
+            return Err(SheetError::Invalid(format!(
+                "{} now has {}, which a save would drop. Nothing was written; open it again",
+                self.shown(&target.path),
+                book.dropped().join(", ")
+            )));
+        }
+        let seen = self
+            .versions
+            .seen(&target.path)
+            .or_else(|| call.handle_version.clone())
+            .filter(|_| source == target.path);
+        let theirs = match seen {
+            Some(seen) if seen != current_version => {
+                let base = self.stored(&seen).ok_or(SheetError::UnknownBase)?;
+                Some(diff(&Book::load(&base)?.snapshot(), &book.snapshot()))
+            }
+            _ => None,
+        };
+        let before = book.snapshot();
+        let refused = match edit::apply(&mut book, &edits, theirs.as_ref()) {
+            Err(error @ SheetError::Moved(_)) => {
+                self.keep(&target.path, &current)?;
+                let mut message = error.to_string();
+                if let Some(theirs) = theirs {
+                    message = format!("{message}\n\n{}", theirs.render(OTHER_SIDE, &call.raw_path));
+                }
+                return Err(SheetError::Invalid(message));
+            }
+            refused => refused?,
+        };
+        let ours = changes(&before, &book.snapshot());
+        let bytes = match ours.is_empty() && source == target.path {
+            true => current,
+            false => {
+                let bytes = book.save()?;
+                self.replace(
+                    &target.path,
+                    &bytes,
+                    (source == target.path).then_some(current.as_slice()),
+                )?;
+                bytes
+            }
+        };
+        let media = self.keep(&target.path, &bytes)?;
+        let applied = Applied {
+            ours,
+            refused,
+            theirs,
+            read: None,
+        };
+        let text = self.report(call, target, &book, &applied);
+        Ok(self.finish(call, target, &book, media, applied, text))
+    }
+
+    /// Writes `bytes` to `path` atomically while the file still holds `expected`, the bytes the
+    /// call read, checked again right before the rename, or as a new file when it read none.
+    fn replace(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(), SheetError> {
+        within_bound(bytes.len() as u64)?;
+        let Some(expected) = expected else {
+            return write_new(path, bytes);
+        };
+        let resolved = fs::canonicalize(path).map_err(|_| SheetError::Invalid(RACED.to_owned()))?;
+        replace_snapshot(&resolved, bytes, expected, MAX_FILE_BYTES, None)
+            .map(|_| ())
+            .map_err(|error| match error {
+                SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
+                error => SheetError::Io(error.to_string()),
+            })
+    }
+
+    fn describe(&self, target: &Target, book: &Book, read: Option<&Value>) -> String {
+        let shown = self.shown(&target.path);
+        if let Some(read) = read {
+            return format!(
+                "Read {} of {shown}.",
+                read[RANGE_FIELD].as_str().unwrap_or_default()
+            );
+        }
+        let sheets: Vec<String> = book
+            .sheet_names()
+            .iter()
+            .zip(0..)
+            .map(|(name, index)| {
+                let used = book
+                    .used(index)
+                    .map_or_else(|| EMPTY_SHEET.to_owned(), |rect| rect.a1());
+                format!("{name} ({used})")
+            })
+            .collect();
+        let opened = format!("Opened {shown}: {}.", sheets.join(", "));
+        match book.dropped() {
+            [] => opened,
+            dropped => format!(
+                "{opened} It has {}, which a save would drop, so edits go to a copy, {}.",
+                dropped.join(", "),
+                self.shown(&copy_path(&target.path))
+            ),
+        }
+    }
+
+    fn report(&self, call: &SheetCall, target: &Target, book: &Book, applied: &Applied) -> String {
+        let edited = applied
+            .ours
+            .sheets
+            .iter()
+            .flat_map(|sheet| &sheet.cells)
+            .filter(|cell| cell.kind != ChangeKind::Value)
+            .count();
+        let verb = match call.action() {
+            SheetAction::Format => "Formatted",
+            _ => "Changed",
+        };
+        let mut lines = vec![format!(
+            "{verb} {edited} {} in {}.",
+            cells_word(edited),
+            self.shown(&target.path)
+        )];
+        if let Some((original, dropped)) = &target.copy_of {
+            lines.push(format!(
+                "{} has {}, which a save would drop, so this call wrote a copy. Use the copy's path from now on.",
+                self.shown(original),
+                dropped.join(", ")
+            ));
+        }
+        let errors: Vec<String> = applied
+            .ours
+            .cells()
+            .into_iter()
+            .filter_map(|cell| {
+                let error = cell.error?;
+                Some(format!(
+                    "{}!{} {error}",
+                    sheet_prefix(&cell.sheet),
+                    cell.cell
+                ))
+            })
+            .collect();
+        if !errors.is_empty() {
+            lines.push(format!("Errors: {}.", errors.join(", ")));
+        }
+        if !applied.refused.is_empty() {
+            let refused: Vec<String> = applied
+                .refused
+                .iter()
+                .map(|refused| {
+                    let cell = refused_cell(book, refused);
+                    format!(
+                        "{}!{} now {}",
+                        sheet_prefix(&cell.sheet),
+                        cell.cell,
+                        cell.value
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "Left {} {} as the other side changed them first: {}.",
+                refused.len(),
+                cells_word(refused.len()),
+                refused.join("; ")
+            ));
+        }
+        if let Some(theirs) = &applied.theirs {
+            lines.push(theirs.render(OTHER_SIDE, &call.raw_path));
+        }
+        lines.join("\n")
+    }
+
+    fn finish(
+        &self,
+        call: &SheetCall,
+        target: &Target,
+        book: &Book,
+        media: StoredMedia,
+        applied: Applied,
+        text: String,
+    ) -> (SheetOutput, Value) {
+        let mut changed = applied.ours.cells();
+        let more = changed.len().saturating_sub(MAX_LISTED_CELLS);
+        changed.truncate(MAX_LISTED_CELLS);
+        let refused: Vec<SheetCell> = applied
+            .refused
+            .iter()
+            .map(|refused| refused_cell(book, refused))
+            .collect();
+        let shown = self.shown(&target.path);
+        let version = media.sha256.to_string();
+        let value = match applied.read {
+            Some(mut read) => {
+                read[PATH_FIELD] = json!(shown);
+                read[VERSION_FIELD] = json!(version);
+                read
+            }
+            None => json!({
+                PATH_FIELD: shown,
+                VERSION_FIELD: version,
+                SHEETS_FIELD: book.sheet_names(),
+                CHANGED_FIELD: changed.len() + more,
+                REFUSED_FIELD: refused,
+                NOTE_FIELD: text,
+            }),
+        };
+        let shown_sheet = book
+            .sheet(call.request.sheet().as_deref())
+            .unwrap_or_default();
+        let output = SheetOutput {
+            action: call.action(),
+            path: target.path.display().to_string(),
+            media,
+            sheets: book.sheet_names(),
+            changed,
+            more,
+            refused,
+            copied_from: target
+                .copy_of
+                .as_ref()
+                .map(|(original, _)| original.display().to_string()),
+            preview: SheetPreview::of(book, shown_sheet),
+            text,
+        };
+        (output, value)
+    }
+}
+
+fn cells_word(count: usize) -> &'static str {
+    match count {
+        1 => "cell",
+        _ => "cells",
+    }
+}
+
+/// What a call did: the cells it changed, those it left to the other side, what the other side
+/// changed since the version it started from, and what a read found.
+#[derive(Default)]
+struct Applied {
+    ours: BookDiff,
+    refused: Vec<Refused>,
+    theirs: Option<BookDiff>,
+    read: Option<Value>,
+}
+
+fn refused_cell(book: &Book, refused: &Refused) -> SheetCell {
+    SheetCell::at(
+        &book.sheet_name(refused.sheet),
+        refused.row,
+        refused.column,
+        ChangeKind::Content,
+        book.state(refused.sheet, refused.row, refused.column)
+            .as_ref(),
+    )
+}
+
+/// The cell diff of each workbook this agent has seen whose file changed since, for the reminder
+/// a turn starts with. The file's version then counts as seen, so the next call merges against
+/// it and the next turn does not report the change again.
+pub fn changed_since_seen(versions: &SheetVersions, store: &MediaStore, cwd: &Path) -> Vec<String> {
+    let session = Session {
+        store: store.clone(),
+        versions: versions.clone(),
+        cwd: cwd.to_path_buf(),
+    };
+    versions
+        .all()
+        .into_iter()
+        .filter_map(|(path, seen)| {
+            let current = read_workbook(&path).ok()?;
+            let version = MediaHash::of(&current);
+            if version == seen {
+                return None;
+            }
+            let shown = session.shown(&path);
+            let changes = session.stored(&seen).and_then(|base| {
+                Some(diff(
+                    &Book::load(&base).ok()?.snapshot(),
+                    &Book::load(&current).ok()?.snapshot(),
+                ))
+            });
+            session.keep(&path, &current).ok()?;
+            let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
+            let body = match changes {
+                Some(changes) if changes.is_empty() => return None,
+                Some(changes) => changes.render(&heading, &shown),
+                None => format!("{heading}\n{UNREADABLE_CHANGE}"),
+            };
+            Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
+        })
+        .collect()
+}
+
+/// Writes a file that must not exist yet, atomically.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), SheetError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_data()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(NEW_FILE_MODE))?;
+    }
+    temp.persist_noclobber(path)
+        .map_err(|error| match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => SheetError::Exists(path.display().to_string()),
+            _ => SheetError::Io(error.error.to_string()),
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+
+    use caudra_storage::StateDir;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use zip::write::SimpleFileOptions;
+    use zip::{ZipArchive, ZipWriter};
+
+    use super::*;
+    use crate::code::sheet::output::{PREVIEW_COLUMNS, PREVIEW_ROWS};
+
+    const BOOK: &str = "budget.xlsx";
+    const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
+
+    struct Project {
+        dir: TempDir,
+        session: Session,
+    }
+
+    impl Project {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let session = Session {
+                store: MediaStore::new(&StateDir::from_path(dir.path().join("state"))),
+                versions: SheetVersions::default(),
+                cwd: dir.path().to_path_buf(),
+            };
+            Self { dir, session }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
+            let call = SheetCall::parse(&input).unwrap();
+            let path = self.path(&call.raw_path);
+            let target = settle(&path, call.action())?;
+            self.session.run(&call, &target)
+        }
+
+        fn created(&self) -> (SheetOutput, Value) {
+            self.call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+                .unwrap();
+            self.call(json!({"action": "write", "book": BOOK, "at": "Q1!A1", "grid": BUDGET}))
+                .unwrap()
+        }
+
+        fn values(&self, range: &str) -> Value {
+            let (_, read) = self
+                .call(json!({"action": "read", "book": BOOK, "range": range}))
+                .unwrap();
+            read["values"].clone()
+        }
+
+        /// Another program saves the workbook with `cells` changed.
+        fn edit_elsewhere(&self, cells: Value) {
+            let path = self.path(BOOK);
+            let mut book = Book::load(&fs::read(&path).unwrap()).unwrap();
+            edit::apply(
+                &mut book,
+                &edit::set(cells.as_object().unwrap()).unwrap(),
+                None,
+            )
+            .unwrap();
+            fs::write(&path, book.save().unwrap()).unwrap();
+        }
+    }
+
+    /// `xlsx` with `extra` parts added, as a file Excel saved with a chart or macros would be.
+    fn with_parts(xlsx: &[u8], extra: &[&str]) -> Vec<u8> {
+        let mut source = ZipArchive::new(Cursor::new(xlsx)).unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..source.len() {
+            let mut part = source.by_index(index).unwrap();
+            let name = part.name().unwrap().into_owned();
+            let mut contents = Vec::new();
+            part.read_to_end(&mut contents).unwrap();
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&contents).unwrap();
+        }
+        for name in extra {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"<x/>").unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_created_workbook_computes_its_formulas() {
+        let project = Project::new();
+        let (output, value) = project.created();
+        assert_eq!(output.action, SheetAction::Write);
+        assert_eq!(value["changed"], 8);
+        assert_eq!(
+            project.values("Q1!B4"),
+            json!([[1500.0]]),
+            "{}",
+            output.text
+        );
+        let saved = MediaHash::of(&fs::read(project.path(BOOK)).unwrap());
+        assert_eq!(output.media.sha256, saved);
+        assert_eq!(value[VERSION_FIELD], saved.to_string());
+        assert!(project.session.store.path(&saved).exists());
+    }
+
+    #[test]
+    fn a_set_reports_the_cells_it_changed_and_their_dependents() {
+        let project = Project::new();
+        project.created();
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 1350}}))
+            .unwrap();
+        let changed: Vec<(&str, ChangeKind)> = output
+            .changed
+            .iter()
+            .map(|cell| (cell.cell.as_str(), cell.kind))
+            .collect();
+        assert_eq!(
+            changed,
+            [("B2", ChangeKind::Content), ("B4", ChangeKind::Value)]
+        );
+    }
+
+    #[test]
+    fn a_format_changes_how_numbers_show() {
+        let project = Project::new();
+        project.created();
+        let (output, _) = project
+            .call(json!({"action": "format", "book": BOOK, "range": "Q1!B2:B4", "number": "#,##0.00", "bold": true}))
+            .unwrap();
+        assert_eq!(output.changed.len(), 3);
+        assert!(
+            output
+                .changed
+                .iter()
+                .all(|cell| cell.kind == ChangeKind::Format)
+        );
+        let book = Book::load(&fs::read(project.path(BOOK)).unwrap()).unwrap();
+        assert_eq!(book.state(0, 2, 2).unwrap().shown, "1,200.00");
+    }
+
+    #[test]
+    fn an_edit_of_cells_nobody_else_changed_lands_on_the_new_file() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        assert!(output.refused.is_empty());
+        assert!(output.text.contains(OTHER_SIDE), "{}", output.text);
+        assert!(output.text.contains("\"Insurance\""), "{}", output.text);
+        assert_eq!(
+            project.values("Q1!A3:B5"),
+            json!([["Food", 310.0], ["Total", 1510.0], ["Insurance", null]])
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_cell_the_other_side_changed_is_refused_with_its_value() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 999}));
+        let (output, value) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 1350, "Q1!B3": 310}}))
+            .unwrap();
+        assert_eq!(output.refused.len(), 1);
+        assert_eq!(output.refused[0].cell, "B2");
+        assert_eq!(output.refused[0].value, json!(999.0));
+        assert_eq!(value["refused"][0]["value"], json!(999.0));
+        assert_eq!(project.values("Q1!B2:B3"), json!([[999.0], [310.0]]));
+    }
+
+    #[test]
+    fn a_file_with_a_chart_is_edited_as_a_copy() {
+        let project = Project::new();
+        project.created();
+        let original = fs::read(project.path(BOOK)).unwrap();
+        let lossy = with_parts(&original, &["xl/charts/chart1.xml", "xl/vbaProject.bin"]);
+        fs::write(project.path(BOOK), &lossy).unwrap();
+        let (output, value) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), lossy);
+        let copy = project.path("budget.edited.xlsx");
+        assert_eq!(output.path, copy.display().to_string());
+        assert_eq!(value[PATH_FIELD], "budget.edited.xlsx");
+        assert!(output.text.contains("charts, macros"), "{}", output.text);
+        let book = Book::load(&fs::read(copy).unwrap()).unwrap();
+        assert_eq!(book.state(0, 4, 2).unwrap().shown, "1510");
+    }
+
+    #[test_case("budget.ods", SheetError::Ods ; "ods")]
+    #[test_case("budget.csv", SheetError::NotXlsx ; "csv")]
+    fn only_xlsx_is_opened(name: &str, error: fn(String) -> SheetError) {
+        let project = Project::new();
+        let path = project.path(name);
+        fs::write(&path, b"x").unwrap();
+        assert_eq!(
+            settle(&path, SheetAction::Open).unwrap_err(),
+            error(path.display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_file_past_the_size_bound_is_refused() {
+        let project = Project::new();
+        let path = project.path(BOOK);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            settle(&path, SheetAction::Read),
+            Err(SheetError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn create_never_overwrites() {
+        let project = Project::new();
+        project.created();
+        assert_eq!(
+            settle(&project.path(BOOK), SheetAction::Create).unwrap_err(),
+            SheetError::Exists(project.path(BOOK).display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_turn_starts_with_what_changed_since_the_last_call() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let changed = || {
+            changed_since_seen(
+                &project.session.versions,
+                &project.session.store,
+                &project.session.cwd,
+            )
+        };
+        let reminders = changed();
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].starts_with(REMINDER_OPEN), "{}", reminders[0]);
+        assert!(
+            reminders[0].contains("Q1!B2    1200 → 1350"),
+            "{}",
+            reminders[0]
+        );
+        assert!(changed().is_empty());
+    }
+
+    #[test]
+    fn a_save_over_a_file_that_changed_since_the_call_read_it_is_refused() {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let read = fs::read(&path).unwrap();
+        project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
+        let theirs = fs::read(&path).unwrap();
+        assert_eq!(
+            project
+                .session
+                .replace(&path, &read, Some(&read))
+                .unwrap_err(),
+            SheetError::Invalid(RACED.to_owned())
+        );
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+    }
+
+    fn climbing(project: &Project) -> &'static str {
+        fs::create_dir(project.path("sub")).unwrap();
+        "sub/../budget.xlsx"
+    }
+
+    #[cfg(unix)]
+    fn linked(project: &Project) -> &'static str {
+        fs::create_dir(project.path("real")).unwrap();
+        std::os::unix::fs::symlink(project.path("real"), project.path("linked")).unwrap();
+        "linked/budget.xlsx"
+    }
+
+    #[cfg_attr(unix, test_case(linked ; "through_a_linked_folder"))]
+    #[test_case(climbing ; "through_a_parent_folder")]
+    fn a_workbook_named_by_a_roundabout_path_is_still_saved(reach: fn(&Project) -> &'static str) {
+        let project = Project::new();
+        let book = reach(&project);
+        project
+            .call(json!({"action": "create", "path": book, "sheets": ["Q1"]}))
+            .unwrap();
+        let (output, _) = project
+            .call(json!({"action": "set", "book": book, "cells": {"Q1!A1": 7}}))
+            .unwrap();
+        assert_eq!(output.changed.len(), 1, "{}", output.text);
+        let saved = Book::load(&fs::read(project.path(book)).unwrap()).unwrap();
+        assert_eq!(saved.shown(0, 1, 1), "7");
+    }
+
+    #[test]
+    fn a_preview_shows_the_sheet_the_call_named_from_its_top_left_cell() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1", "Q2"]}))
+            .unwrap();
+        let grid = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(C3:C4)";
+        let (output, _) = project
+            .call(json!({"action": "write", "book": BOOK, "at": "Q2!B2", "grid": grid}))
+            .unwrap();
+        let rows = [
+            ["Item", "Cost"],
+            ["Rent", "1200"],
+            ["Food", "300"],
+            ["Total", "1500"],
+        ];
+        assert_eq!(
+            output.preview,
+            Some(SheetPreview {
+                sheet: "Q2".to_owned(),
+                range: "B2:C5".to_owned(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.map(str::to_owned).to_vec())
+                    .collect(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_preview_holds_at_most_its_block() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+            .unwrap();
+        let row = vec!["1"; PREVIEW_COLUMNS as usize + 2].join(",");
+        let grid = vec![row; PREVIEW_ROWS as usize + 5].join("\n");
+        let (output, _) = project
+            .call(json!({"action": "write", "book": BOOK, "at": "Q1!A1", "grid": grid}))
+            .unwrap();
+        let preview = output.preview.unwrap();
+        assert_eq!(preview.range, "A1:H20");
+        assert_eq!(preview.rows.len(), PREVIEW_ROWS as usize);
+        assert!(
+            preview
+                .rows
+                .iter()
+                .all(|row| row.len() == PREVIEW_COLUMNS as usize)
+        );
+    }
+
+    #[test]
+    fn an_empty_sheet_has_no_preview() {
+        let project = Project::new();
+        let (output, _) = project
+            .call(json!({"action": "create", "path": BOOK, "sheets": ["Q1"]}))
+            .unwrap();
+        assert_eq!(output.preview, None);
+    }
+
+    #[test]
+    fn a_version_no_longer_stored_refuses_the_edit() {
+        let project = Project::new();
+        let (output, _) = project.created();
+        fs::remove_file(project.session.store.path(&output.media.sha256)).unwrap();
+        project.edit_elsewhere(json!({"Q1!A5": "x"}));
+        assert_eq!(
+            project
+                .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 1}}))
+                .unwrap_err(),
+            SheetError::UnknownBase
+        );
+    }
+}

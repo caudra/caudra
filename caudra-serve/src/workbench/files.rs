@@ -291,7 +291,7 @@ fn byte_range(value: &str, size: usize) -> Option<Range<usize>> {
     (start < end && start < size).then_some(start..end)
 }
 
-fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), ApiError> {
+pub(super) fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), ApiError> {
     if path.is_empty() {
         return Err(ApiError::bad(EMPTY_PATH));
     }

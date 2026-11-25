@@ -97,6 +97,7 @@ use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
+use crate::tools::native::sheet;
 use crate::tools::native::skill;
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
@@ -1639,12 +1640,25 @@ impl<'h> Agent<'h> {
             autopilot.human_input();
         }
         if let Some(store) = media {
+            standing.extend(self.changed_sheets(store.clone()).await);
             standing = crate::media::stored_message_images(standing, store).await;
         }
         for message in standing {
             self.push_injected(message);
         }
         telemetry.join("\n\n")
+    }
+
+    /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
+    /// user edited it between turns.
+    async fn changed_sheets(&self, store: MediaStore) -> Vec<Message> {
+        let versions = self.code.sheets().clone();
+        let cwd = self.permissions.project_cwd();
+        smol::unblock(move || sheet::changed_since_seen(&versions, &store, &cwd))
+            .await
+            .into_iter()
+            .map(Message::observation)
+            .collect()
     }
 
     /// Resolves the caller's mentions into hidden context. A slice gets a

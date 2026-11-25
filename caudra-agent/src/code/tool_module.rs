@@ -1,4 +1,5 @@
-//! Modules backed by a registered tool: `image`, `render`, `host`, `automation` and `browser`.
+//! Modules backed by a registered tool: `image`, `render`, `sheet`, `host`, `automation` and
+//! `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -6,12 +7,14 @@ use serde_json::{Map, Value, json};
 
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
-use super::names::{AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE};
+use super::names::{
+    AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, SHEET_MODULE,
+};
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, Param, Type};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, browser, html_render};
+use crate::tools::native::{automation, browser, html_render, sheet};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
 };
@@ -47,6 +50,17 @@ const HEIGHT_PARAM: &str = "height";
 const FULL_PAGE_PARAM: &str = "full_page";
 const THEME_PARAM: &str = "theme";
 const THEMES: &[&str] = &["light", "dark"];
+const ALIGNMENTS: &[&str] = &["left", "center", "right"];
+const BOOK: Param = Param::required(
+    "book",
+    Type::Any,
+    "What `sheet.create` or `sheet.open` returned, or the file's path.",
+);
+const SHEET_PATH: Param = Param::required(
+    PATH_FIELD,
+    Type::Str,
+    "The `.xlsx` file, relative to the project directory unless absolute.",
+);
 const NAME: Param = Param::required(
     NAME_PARAM,
     Type::Str,
@@ -191,6 +205,144 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
             replay_safe: false,
             read_first: false,
             page: "Draws the page in a throwaway tab of the project's browser in `caudra serve`, with the sandbox and content policy of the web UI's frame, and saves a PNG in the scratch directory. Pass `media` or `html`, not both. The page gets the theme message the web UI sends. The capture waits up to 10 s for the load event, then half a second more, so turn off chart animations. Returns `{ path, width, height }`. The tab never shows in the Browser panel. Needs a running `caudra serve`. Example: `const shot = await render.screenshot({ media: page.media.sha256 })`, then `view_image` on `shot.path`.",
+        },
+    ],
+};
+
+static SHEET: ToolBacking = ToolBacking {
+    doc: &SHEET_DOC,
+    tool: sheet::NAME,
+    methods: &[
+        action("create"),
+        action("open"),
+        action("write"),
+        action("set"),
+        action("format"),
+        action("read"),
+    ],
+};
+
+pub static SHEET_DOC: ModuleDoc = ModuleDoc {
+    cues: &["spreadsheet", "xlsx", "excel", "workbook", "formula"],
+    namespace: SHEET_MODULE,
+    summary: "`sheet`: create, edit and check `.xlsx` spreadsheets. Write rows with `sheet.write`, then check the computed values with `sheet.read`. Read `help(\"sheet\")` first.",
+    page: "sheet: `.xlsx` workbooks in the project, computed on this machine by IronCalc, so formulas give the values the user sees. Edits need the same permission as file writes.\n\
+Write whole blocks with `sheet.write` and grid text: one row per line, cells split by tabs, or by commas when the text has no tab. Quote a cell that holds a comma, a tab or a line break in double quotes, with `\"\"` for a quote inside. A cell starting with `=` is a formula; commas inside its parentheses stay in it. `'0042` keeps the text as typed. Then `sheet.read` the range and check `errors`.\n\
+Addresses are A1 style: `Q1!B3`, `Q1!A1:C9`, `'Q1 2026'!A1`, `Q1!` for a whole sheet. Without a sheet name, an address means the first sheet, so `Q1` alone is the cell Q1.\n\
+The user may edit the file between your calls, in Caudra or another program. Each edit starts from the version you last saw: cells the user changed are left as they are and listed in `refused` with what they hold now, and the rest land on top. A file with features a save would drop, such as charts, macros or pivot tables, is never written in place: edits go to `<name>.edited.xlsx`, and the result says so.\n\
+Example: `const book = await sheet.create(\"reports/budget.xlsx\", { sheets: [\"Q1\"] })`, `await sheet.write(book, \"Q1!A1\", \"Item,Cost\\nRent,1200\\nTotal,=SUM(B2:B2)\")`, then `await sheet.read(book, \"Q1!A1:B3\")`.",
+    members: &[
+        MemberDoc {
+            name: "create",
+            params: &[
+                SHEET_PATH,
+                Param::optional(
+                    "sheets",
+                    Type::List(&Type::Str),
+                    Fallback::Null,
+                    "The sheets' names, in order: one `Sheet1` when left out.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Creates a workbook that must not exist yet. Returns the handle `{ path, version, sheets }` the other calls take as `book`.",
+        },
+        MemberDoc {
+            name: "open",
+            params: &[SHEET_PATH],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Opens an existing `.xlsx` and returns the handle `{ path, version, sheets }`, with a `note` naming each sheet's used range. `.ods` is not supported yet.",
+        },
+        MemberDoc {
+            name: "write",
+            params: &[
+                BOOK,
+                Param::required(
+                    "at",
+                    Type::Str,
+                    "The block's top-left cell, such as `Q1!A1`.",
+                ),
+                Param::required(
+                    "grid",
+                    Type::Str,
+                    "Rows on lines, cells split by tabs or commas.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes grid text with its top-left cell at `at`; an empty cell clears that cell. Returns `{ path, version, sheets, changed, refused, note }`: `changed` counts the cells whose content, value or format changed, and `note` lists formula errors and what the user changed since your last call.",
+        },
+        MemberDoc {
+            name: "set",
+            params: &[
+                BOOK,
+                Param::required(
+                    "cells",
+                    Type::Dict,
+                    "Values by address: text as typed (`=` starts a formula), a number, a boolean, or `null` to clear.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Sets single cells, such as `{ \"Q1!C2\": \"=B2*1.2\", \"Q1!D2\": 5 }`. Returns what `write` returns.",
+        },
+        MemberDoc {
+            name: "format",
+            params: &[
+                BOOK,
+                Param::required("range", Type::Str, "The cells, such as `Q1!B2:C9`."),
+                Param::optional(
+                    "number",
+                    Type::Str,
+                    Fallback::Null,
+                    "A number format, such as `#,##0.00`, `0%` or `yyyy-mm-dd`.",
+                ),
+                Param::optional("bold", Type::Bool, Fallback::Null, "Bold text."),
+                Param::optional("italic", Type::Bool, Fallback::Null, "Italic text."),
+                Param::optional(
+                    "color",
+                    Type::Str,
+                    Fallback::Null,
+                    "Text color as `#RRGGBB`.",
+                ),
+                Param::optional(
+                    "fill",
+                    Type::Str,
+                    Fallback::Null,
+                    "Background as `#RRGGBB`.",
+                ),
+                Param::optional(
+                    "align",
+                    Type::OneOf(ALIGNMENTS),
+                    Fallback::Null,
+                    "Horizontal alignment.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Formats every cell of `range`, changing only what the call names. Returns what `write` returns.",
+        },
+        MemberDoc {
+            name: "read",
+            params: &[
+                BOOK,
+                Param::positional(
+                    "range",
+                    Type::Str,
+                    Fallback::Null,
+                    "The cells, or a sheet as `Q1!`: the first sheet's used cells when left out.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ path, version, range, values, formulas, errors }`: `values` holds one array per row of computed values, `null` for an empty cell and the code, such as `#DIV/0!`, for an error. `formulas` and `errors` map each such cell's address to its formula or error. Reads at most 5,000 cells.",
         },
     ],
 };
@@ -580,6 +732,10 @@ impl ToolModule {
             html_render::available(ctx),
         )
     }
+    pub fn sheet(ctx: &ToolContext) -> Self {
+        Self::of(ctx, &SHEET, sheet::UNAVAILABLE, sheet::available(ctx))
+    }
+
     pub fn image(ctx: &ToolContext) -> Self {
         Self::of(ctx, &IMAGE, IMAGE_UNAVAILABLE, true)
     }
@@ -755,6 +911,7 @@ mod tests {
     /// one of the tools only modules reach.
     #[test_case(&IMAGE ; "image")]
     #[test_case(&RENDER ; "render")]
+    #[test_case(&SHEET ; "sheet")]
     #[test_case(&HOST ; "host")]
     #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]

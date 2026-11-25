@@ -8,6 +8,7 @@ mod git;
 pub(crate) mod intel;
 mod overview;
 mod replace;
+pub(crate) mod sheets;
 mod streams;
 #[cfg(test)]
 mod tests;
@@ -330,6 +331,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
+        .route("/worktrees/{id}/sheet", get(sheets::sheet))
         .route("/worktrees/{id}/write", post(files::write))
         .route("/worktrees/{id}/write-bytes", put(files::write_bytes))
         .route("/worktrees/{id}/create", post(files::create))

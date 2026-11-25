@@ -1,0 +1,118 @@
+//! Spreadsheets for the `sheet` module: `.xlsx` workbooks computed with IronCalc, the grid text a
+//! write takes, and the cell diff that tells one side what the other changed.
+
+pub mod address;
+pub mod archive;
+pub mod book;
+pub mod diff;
+pub mod edit;
+pub mod grid;
+pub mod output;
+pub mod versions;
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use caudra_files::fs::confined;
+use thiserror::Error;
+
+pub use book::Book;
+pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
+pub use versions::SheetVersions;
+
+const WORKBOOK: &str = "the workbook";
+
+/// The largest workbook file a call reads or writes: the workbench's file bound, so a workbook
+/// the agent can edit is one the web workbench can read and save too.
+pub const MAX_FILE_BYTES: u64 = confined::MAX_FILE_BYTES;
+/// The most a workbook's parts may unpack to, together.
+pub const MAX_UNPACKED_BYTES: u64 = 200 * 1024 * 1024;
+/// The most parts a workbook archive may hold.
+pub const MAX_PARTS: usize = 10_000;
+/// The most cells a workbook may hold, which bounds every recalculation.
+pub const MAX_CELLS: usize = 200_000;
+/// The largest grid text one write takes.
+pub const MAX_GRID_BYTES: usize = 1024 * 1024;
+/// The most cells one call may change.
+pub const MAX_EDIT_CELLS: usize = 20_000;
+/// The most cells one read returns.
+pub const MAX_READ_CELLS: usize = 5_000;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SheetError {
+    #[error("{what} is {size} bytes, over the {limit}-byte limit")]
+    TooLarge {
+        what: &'static str,
+        size: u64,
+        limit: u64,
+    },
+    #[error("the workbook unpacks to more than {MAX_UNPACKED_BYTES} bytes")]
+    Unpacked,
+    #[error("the workbook has more than {MAX_PARTS} parts")]
+    TooManyParts,
+    #[error("the workbook has more than {MAX_CELLS} cells")]
+    TooManyCells,
+    #[error("one call may change at most {MAX_EDIT_CELLS} cells")]
+    TooManyEdits,
+    #[error(
+        "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
+    )]
+    TooManyReadCells { range: String, cells: u64 },
+    #[error("not a readable .xlsx workbook: {0}")]
+    Archive(String),
+    #[error("{0}")]
+    Engine(String),
+    #[error("`{text}` is not a cell or range: {reason}")]
+    Address { text: String, reason: &'static str },
+    #[error("grid text: {0}")]
+    Grid(String),
+    #[error("the workbook has no sheet named {0:?}; it has {1}")]
+    NoSheet(String, String),
+    #[error("{0} does not exist; create it with sheet.create")]
+    Missing(String),
+    #[error("{0} already exists; open it with sheet.open")]
+    Exists(String),
+    #[error(
+        "{0} is an OpenDocument spreadsheet, which sheet cannot read yet. Convert it to .xlsx first, for example with `soffice --headless --convert-to xlsx`"
+    )]
+    Ods(String),
+    #[error("{0} is not an .xlsx workbook")]
+    NotXlsx(String),
+    #[error(
+        "rows of sheet {0:?} were inserted or deleted since the version this call started from, so its addresses may name other cells now. Nothing was written; read the sheet again and retry"
+    )]
+    Moved(String),
+    #[error(
+        "the file changed since the version this call started from, and that version is no longer stored. Nothing was written; open the file again with sheet.open and retry"
+    )]
+    UnknownBase,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<io::Error> for SheetError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// The workbook file's bytes, once it is within [`MAX_FILE_BYTES`].
+pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
+    within_bound(fs::metadata(path)?.len())?;
+    Ok(fs::read(path)?)
+}
+
+/// Refuses workbook bytes past [`MAX_FILE_BYTES`], which no call could read back once saved.
+pub fn within_bound(size: u64) -> Result<(), SheetError> {
+    match size > MAX_FILE_BYTES {
+        true => Err(SheetError::TooLarge {
+            what: WORKBOOK,
+            size,
+            limit: MAX_FILE_BYTES,
+        }),
+        false => Ok(()),
+    }
+}

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { readdirSync, readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -17,12 +18,13 @@ import JsonTree, { COPY_PATH, COPY_VALUE, FORMATTED } from "#web/chat/tools/bodi
 import { MORE_ROWS, showWhole } from "@/chat/json-tree-rows"
 import { ExitInHeader, LiveOutput } from "#web/chat/tools/bodies/kit"
 import { ARGUMENTS, NOT_PICKED, PICKED } from "@/chat/tools/bodies"
+import { OPEN_IN_ARTIFACTS } from "#web/chat/tools/bodies/media"
 import { FallbackBody, OutputBody } from "#web/chat/tools/bodies/output"
 import { bodyOf } from "#web/chat/tools/bodies/registry"
 import { MAX_MARKED_LINE, MAX_MARKED_LINES, MAX_MARKS_PER_LINE } from "@/chat/tools/search"
 import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, REDUCTION_LABELS, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/shell"
 import { PRINTED, RETURNED } from "@/chat/tools/nested"
-import { MAX_NESTING, PAGE_ENTRIES, TOO_DEEP } from "@/chat/tools/output"
+import { MAX_NESTING, PAGE_ENTRIES, TOO_DEEP, type OutputOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
@@ -30,6 +32,8 @@ import { EDIT } from "#web/diff/fixtures"
 import type { ChatEvent } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
 import { couldNotCopy } from "#web/lib/clipboard"
+import { ARTIFACTS_PANEL } from "@/media/artifacts"
+import { appRouter } from "#web/router"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const fixtures = new URL("../../fixtures/structured/", import.meta.url)
@@ -291,6 +295,25 @@ describe("bodies", () => {
     expect(line.textContent).toBe("art.png · 1024×768 · 2.0 MB")
     expect(line.getAttribute("title")).toBe(`${path}\n${text}`)
     expect(caption.lastElementChild?.textContent).toBe(note)
+  })
+
+  test("a sheet call shows the cells it left by their letters and numbers, and opens that version in Artifacts", async () => {
+    const output: { Sheet: OutputOf<"Sheet"> } = JSON.parse(readFileSync(new URL("Sheet.json", fixtures), "utf8")).output
+    const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+    await router.load()
+    const container = mount(
+      <RouterContextProvider router={router}>
+        <OutputBody output={output} scope="sheet" />
+      </RouterContextProvider>
+    )
+    const grid = container.querySelector('[data-testid="sheet-grid"]')!
+
+    expect(grid.getAttribute("aria-label")).toBe("Q1!A1:C3")
+    expect([...grid.querySelectorAll("thead th")].map((cell) => cell.textContent)).toEqual(["", "A", "B", "C"])
+    expect([...grid.querySelectorAll("tbody th")].map((cell) => cell.textContent)).toEqual(["1", "2", "3"])
+    expect(container.querySelector("figcaption span")?.textContent).toBe("budget.xlsx · Q1!A1:C3")
+    await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
+    expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Sheet.media.sha256 })
   })
 
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {

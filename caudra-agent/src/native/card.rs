@@ -70,6 +70,7 @@ impl Project for ToolOutput {
             | Self::Image { .. }
             | Self::SavedImage { .. }
             | Self::HtmlRender { .. }
+            | Self::Sheet(_)
             | Self::Tasks(_)
             | Self::Peers(_) => WireToolOutput::Card(self.clone()),
         }

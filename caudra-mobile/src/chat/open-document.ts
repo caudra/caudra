@@ -4,7 +4,7 @@ import { randomId } from "@/lib/random-id"
 import type { MediaItem } from "@/media/model"
 import { previewDirectory } from "~/servers/server-files"
 
-const DOCUMENT_TYPES = { csv: "text/csv", tsv: "text/tab-separated-values", markdown: "text/markdown", html: "text/plain", svg: "text/plain", pdf: "application/pdf" }
+const DOCUMENT_TYPES = { csv: "text/csv", tsv: "text/tab-separated-values", markdown: "text/markdown", html: "text/plain", svg: "text/plain", pdf: "application/pdf", sheet: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
 
 /** Only the private copy goes to the viewer, never the server URL or token. */
 export async function openDocument(serverId: string, response: Response, item: Exclude<MediaItem, { kind: "image" }>, signal: AbortSignal) {

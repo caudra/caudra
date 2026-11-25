@@ -1,9 +1,18 @@
+import { PanelRightIcon } from "lucide-react"
+
 import { FileLink } from "#web/chat/file-link"
-import type { BodyProps, OutputOf } from "#web/chat/tools/bodies/kit"
+import { Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Button } from "#web/components/ui/button"
+import { useShowPanel } from "#web/router"
+import { ARTIFACTS_PANEL } from "@/media/artifacts"
 import { captionLine, savedImageNote } from "#web/media/caption"
 import { useMedia } from "#web/media/context"
 import { outputMedia, type MediaItem } from "@/media/model"
 import { MediaRow } from "#web/media/row"
+import { previewRange } from "@/media/sheet"
+import { SheetGrid } from "#web/media/sheet-grid"
+
+export const OPEN_IN_ARTIFACTS = "Open in Artifacts"
 
 /** The path the call that made an image named, as `view_image` takes it. */
 function inputPath(input: unknown): string | undefined {
@@ -69,4 +78,34 @@ export function SavedImageBody({ value }: BodyProps<OutputOf<"SavedImage">>) {
 
 export function HtmlBody({ value }: BodyProps<OutputOf<"HtmlRender">>) {
   return <MediaRow item={outputMedia({ HtmlRender: value })[0]} />
+}
+
+/** A workbook as a `sheet` call left it: the top left of the sheet it named, the call's note, and
+ * a button that shows that version in the Artifacts panel. */
+export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
+  const showPanel = useShowPanel()
+  const [item] = outputMedia({ Sheet: value })
+  return (
+    <>
+      <figure className="flex flex-col gap-1">
+        {value.preview && <SheetGrid preview={value.preview} />}
+        <figcaption className="tool-caption flex flex-wrap items-center gap-2">
+          <span className="min-w-0 truncate" title={value.path}>
+            {value.preview ? `${item.title} · ${previewRange(value.preview)}` : item.title}
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            className="pointer-coarse:min-h-11"
+            onClick={() => showPanel(ARTIFACTS_PANEL, { media: value.media.sha256, artifact: undefined })}
+          >
+            <PanelRightIcon aria-hidden />
+            {OPEN_IN_ARTIFACTS}
+          </Button>
+        </figcaption>
+      </figure>
+      {value.text && <Text text={value.text} />}
+    </>
+  )
 }

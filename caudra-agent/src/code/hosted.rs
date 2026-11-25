@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::names::{
     AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, MESSAGING_MODULE, RENDER_MODULE,
+    SHEET_MODULE,
 };
 use crate::tools::native::peers::{
     COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, READ_NAME, SEND_NAME, WORK_NAME,
@@ -24,6 +25,7 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         RENDER_MODULE,
         "await render.html(html, { title })",
     ),
+    ("sheet", SHEET_MODULE, "await sheet.<action>(...)"),
     (
         "image_generate",
         IMAGE_MODULE,

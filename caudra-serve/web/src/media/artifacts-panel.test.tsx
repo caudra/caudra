@@ -7,6 +7,8 @@ import { appRouter } from "#web/router"
 import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
+import { previewText } from "@/media/sheet"
+import type { SheetMedia } from "@/media/model"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST } from "./artifacts-panel"
 
@@ -15,6 +17,13 @@ const TURN = "turn:1"
 const REPORT = "Build report"
 const [FIRST, SECOND, THIRD] = ["a", "b", "c"].map((digit) => digit.repeat(64))
 const SETTLE_TIMEOUT_MS = 2000
+const BOOK: SheetMedia = {
+  kind: "sheet",
+  title: "budget.xlsx",
+  source: { type: "media", sha256: FIRST, bytes: 1 },
+  path: "/project/budget.xlsx",
+  preview: { sheet: "Q1", range: "A1:B1", rows: [["Item", "Cost"]] }
+}
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -40,7 +49,7 @@ const ITEMS = [
   tool("3", { HtmlRender: { title: REPORT, media: { sha256: THIRD, bytes: 1 }, bytes: 1 } })
 ]
 
-async function mount(search: string) {
+async function mount(search: string, items = ITEMS) {
   globalThis.fetch = (() => new Promise(() => undefined)) as unknown as typeof fetch
   const store: AppStore = createAppStore({
     fetch: () => new Promise(() => undefined),
@@ -56,10 +65,10 @@ async function mount(search: string) {
     sessions: {
       [SESSION]: {
         ...emptySession(SESSION, "/project"),
-        entities: Object.fromEntries(ITEMS.map((item) => [item.key, item])),
+        entities: Object.fromEntries(items.map((item) => [item.key, item])),
         turns: {
           order: [TURN],
-          byId: { [TURN]: { id: TURN, prompt: null, items: ITEMS.map((item) => item.key), state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE } },
+          byId: { [TURN]: { id: TURN, prompt: null, items: items.map((item) => item.key), state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE } },
           owner: {},
           revs: {},
           minted: 0
@@ -80,7 +89,7 @@ async function mount(search: string) {
       </RouterContextProvider>
     )
   )
-  return router
+  return { router, store }
 }
 
 const version = () => document.querySelector<HTMLSelectElement>('select[aria-label="Version"]')
@@ -110,7 +119,7 @@ test("the panel follows the artifact changed last at its latest version", async 
 })
 
 test("a chat card's hash pins its version until Show latest", async () => {
-  const router = await mount(`&media=${FIRST}`)
+  const { router } = await mount(`&media=${FIRST}`)
   expect(version()?.value).toBe("0")
   await click(SHOW_LATEST)
   await settled(() => version()?.value === "1")
@@ -119,11 +128,19 @@ test("a chat card's hash pins its version until Show latest", async () => {
 })
 
 test("the list names each artifact once and opens the one picked", async () => {
-  const router = await mount("")
+  const { router } = await mount("")
   await click(`${ARTIFACTS} (2)`)
   const rows = [...document.querySelectorAll('ul[aria-label="Artifacts"] button')].map((row) => row.textContent)
   expect(rows).toEqual([`${REPORT}Page · 2 versions`, "ChartImage"])
   await click("ChartImage")
   await settled(() => version() === null)
   expect(router.state.location.search).toMatchObject({ artifact: `media:${SECOND}` })
+})
+
+test("a workbook attaches the cells its call left, as text", async () => {
+  const { store } = await mount("", [tool("1", { Sheet: { action: "set", path: BOOK.path, media: { sha256: FIRST, bytes: 1 }, sheets: ["Q1"], preview: BOOK.preview, text: "" } })])
+  expect(buttonNamed(SAVE_TO_PROJECT)).toBeUndefined()
+  await click(ATTACH_TO_CHAT)
+
+  expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
 })

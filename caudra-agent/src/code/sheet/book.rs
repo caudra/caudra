@@ -1,0 +1,437 @@
+//! One workbook in IronCalc: loaded under the bounds, edited a cell at a time, recalculated, and
+//! saved back to `.xlsx` bytes.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+
+use ironcalc::base::Model;
+use ironcalc::base::cell::CellValue;
+use ironcalc::base::types::{CellType, Color, HorizontalAlignment, Style};
+use ironcalc::export::save_xlsx_to_writer;
+use ironcalc::import::load_from_xlsx_bytes;
+use serde::Deserialize;
+
+use super::address::Rect;
+use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
+use super::{MAX_CELLS, MAX_UNPACKED_BYTES, SheetError, archive};
+
+const BOOK_NAME: &str = "workbook";
+const ENGINE_BYTES: &str = "the workbook's engine encoding";
+const LOCALE: &str = "en";
+const TIMEZONE: &str = "UTC";
+const LANGUAGE: &str = "en";
+const HEX_DIGITS: usize = 6;
+const COLOR_PREFIX: char = '#';
+
+/// What a call writes into one cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellInput {
+    /// Text as a user types it: `=` starts a formula, numbers and `TRUE` read as such, and a
+    /// leading `'` keeps the rest as text.
+    Typed(String),
+    Number(f64),
+    Bool(bool),
+    Clear,
+}
+
+impl CellInput {
+    /// The input as [`CellState::input`] would read it back, for comparing a planned edit with a
+    /// cell's current content.
+    pub fn typed(&self) -> String {
+        match self {
+            Self::Typed(text) => text.clone(),
+            Self::Number(number) => number.to_string(),
+            Self::Bool(value) => value.to_string().to_uppercase(),
+            Self::Clear => String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The formatting a call applies to a range; only what it sets changes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Format {
+    pub number: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub color: Option<String>,
+    pub fill: Option<String>,
+    pub align: Option<Align>,
+}
+
+impl Format {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn apply(&self, style: &mut Style) -> Result<(), SheetError> {
+        if let Some(number) = &self.number {
+            style.num_fmt.clone_from(number);
+        }
+        if let Some(bold) = self.bold {
+            style.font.b = bold;
+        }
+        if let Some(italic) = self.italic {
+            style.font.i = italic;
+        }
+        if let Some(color) = &self.color {
+            style.font.color = rgb(color)?;
+        }
+        if let Some(fill) = &self.fill {
+            style.fill.color = rgb(fill)?;
+        }
+        if let Some(align) = self.align {
+            style.alignment.get_or_insert_default().horizontal = match align {
+                Align::Left => HorizontalAlignment::Left,
+                Align::Center => HorizontalAlignment::Center,
+                Align::Right => HorizontalAlignment::Right,
+            };
+        }
+        Ok(())
+    }
+}
+
+fn rgb(color: &str) -> Result<Color, SheetError> {
+    color
+        .strip_prefix(COLOR_PREFIX)
+        .filter(|hex| hex.len() == HEX_DIGITS && hex.chars().all(|char| char.is_ascii_hexdigit()))
+        .map(|hex| Color::Rgb(format!("{COLOR_PREFIX}{}", hex.to_ascii_uppercase())))
+        .ok_or_else(|| SheetError::Invalid(format!("{color:?} is not a #RRGGBB color")))
+}
+
+pub struct Book {
+    model: Model<'static>,
+    /// Features the file had that a save would drop.
+    dropped: Vec<&'static str>,
+    default_style: String,
+}
+
+fn engine(error: impl ToString) -> SheetError {
+    SheetError::Engine(error.to_string())
+}
+
+impl Book {
+    /// A new workbook with `sheets`, or IronCalc's one default sheet when empty.
+    pub fn create(sheets: &[String]) -> Result<Self, SheetError> {
+        let mut model = Model::new_empty(BOOK_NAME, LOCALE, TIMEZONE, LANGUAGE).map_err(engine)?;
+        for (index, name) in sheets.iter().enumerate() {
+            match index {
+                0 => model.rename_sheet_by_index(0, name),
+                _ => model.add_sheet(name),
+            }
+            .map_err(engine)?;
+        }
+        Ok(Self::of(model, Vec::new()))
+    }
+
+    /// The workbook in `bytes`, recalculated, once its archive passed the bounds.
+    pub fn load(bytes: &[u8]) -> Result<Self, SheetError> {
+        let dropped = archive::inspect(bytes)?;
+        let workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
+            .map_err(|error| SheetError::Archive(error.to_string()))?;
+        let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
+        let mut book = Self::of(model, dropped);
+        book.evaluate()?;
+        Ok(book)
+    }
+
+    /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
+    /// recalculated once it passed the bounds. Pairs with [`Book::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > MAX_UNPACKED_BYTES {
+            return Err(SheetError::TooLarge {
+                what: ENGINE_BYTES,
+                size,
+                limit: MAX_UNPACKED_BYTES,
+            });
+        }
+        let model = Model::from_bytes(bytes, LANGUAGE).map_err(engine)?;
+        let mut book = Self::of(model, Vec::new());
+        book.evaluate()?;
+        Ok(book)
+    }
+
+    /// The workbook in IronCalc's own encoding, which the web viewer's engine of the same
+    /// version loads.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.model.to_bytes()
+    }
+
+    fn of(model: Model<'static>, dropped: Vec<&'static str>) -> Self {
+        Self {
+            model,
+            dropped,
+            default_style: style_key(&Style::default()),
+        }
+    }
+
+    pub fn dropped(&self) -> &[&'static str] {
+        &self.dropped
+    }
+
+    pub fn save(&self) -> Result<Vec<u8>, SheetError> {
+        save_xlsx_to_writer(&self.model, Cursor::new(Vec::new()))
+            .map(Cursor::into_inner)
+            .map_err(engine)
+    }
+
+    /// Recalculates every formula, once the workbook is within the cell bound.
+    pub fn evaluate(&mut self) -> Result<(), SheetError> {
+        if self.model.get_all_cells().len() > MAX_CELLS {
+            return Err(SheetError::TooManyCells);
+        }
+        self.model.evaluate();
+        Ok(())
+    }
+
+    pub fn sheet_names(&self) -> Vec<String> {
+        self.model
+            .get_worksheets_properties()
+            .into_iter()
+            .map(|sheet| sheet.name)
+            .collect()
+    }
+
+    /// The index of the sheet `name` names, or of the first sheet.
+    pub fn sheet(&self, name: Option<&str>) -> Result<u32, SheetError> {
+        let names = self.sheet_names();
+        let Some(name) = name else {
+            return Ok(0);
+        };
+        names
+            .iter()
+            .position(|sheet| sheet.eq_ignore_ascii_case(name))
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(|| SheetError::NoSheet(name.to_owned(), names.join(", ")))
+    }
+
+    pub fn sheet_name(&self, sheet: u32) -> String {
+        self.sheet_names()
+            .into_iter()
+            .nth(sheet as usize)
+            .unwrap_or_default()
+    }
+
+    pub fn set(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        input: &CellInput,
+    ) -> Result<(), SheetError> {
+        match input {
+            CellInput::Typed(text) => self.model.set_user_input(sheet, row, column, text.clone()),
+            CellInput::Number(number) => self
+                .model
+                .update_cell_with_number(sheet, row, column, *number),
+            CellInput::Bool(value) => self.model.update_cell_with_bool(sheet, row, column, *value),
+            CellInput::Clear => self.model.set_user_input(sheet, row, column, String::new()),
+        }
+        .map_err(engine)
+    }
+
+    pub fn format(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        format: &Format,
+    ) -> Result<(), SheetError> {
+        let mut style = self
+            .model
+            .get_style_for_cell(sheet, row, column)
+            .map_err(engine)?;
+        format.apply(&mut style)?;
+        self.model
+            .set_cell_style(sheet, row, column, &style)
+            .map_err(engine)
+    }
+
+    /// The rectangle holding every cell of `sheet` that has content or formatting.
+    pub fn used(&self, sheet: u32) -> Option<Rect> {
+        self.model
+            .get_all_cells()
+            .into_iter()
+            .filter(|cell| cell.index == sheet)
+            .map(|cell| Rect::cell(cell.row, cell.column))
+            .reduce(Rect::union)
+    }
+
+    /// The cell as the sheet shows it: its value under its number format, empty for an empty
+    /// cell.
+    pub fn shown(&self, sheet: u32, row: i32, column: i32) -> String {
+        self.model
+            .get_formatted_cell_value(sheet, row, column)
+            .unwrap_or_default()
+    }
+
+    /// What `sheet` holds at `row`, `column`; `None` for a cell with neither content nor
+    /// formatting.
+    pub fn state(&self, sheet: u32, row: i32, column: i32) -> Option<CellState> {
+        let input = self
+            .model
+            .get_localized_cell_content(sheet, row, column)
+            .ok()?;
+        let style = self
+            .model
+            .get_cell_style_or_none(sheet, row, column)
+            .ok()
+            .flatten()
+            .map(|style| style_key(&style))
+            .filter(|style| *style != self.default_style)
+            .unwrap_or_default();
+        if input.is_empty() && style.is_empty() {
+            return None;
+        }
+        let value = match self
+            .model
+            .get_cell_value_by_index(sheet, row, column)
+            .ok()?
+        {
+            CellValue::None => Computed::Empty,
+            CellValue::String(text)
+                if self.model.get_cell_type(sheet, row, column).ok()? == CellType::ErrorValue =>
+            {
+                Computed::Error(text)
+            }
+            CellValue::String(text) if text.is_empty() => Computed::Empty,
+            CellValue::String(text) => Computed::Text(text),
+            CellValue::Number(number) => Computed::Number(number),
+            CellValue::Boolean(value) => Computed::Bool(value),
+        };
+        let shown = self.shown(sheet, row, column);
+        Some(CellState {
+            input,
+            value,
+            shown,
+            style,
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let mut sheets: Vec<SheetSnapshot> = self
+            .sheet_names()
+            .into_iter()
+            .map(|name| SheetSnapshot {
+                name,
+                rows: BTreeMap::new(),
+            })
+            .collect();
+        for cell in self.model.get_all_cells() {
+            let Some(state) = self.state(cell.index, cell.row, cell.column) else {
+                continue;
+            };
+            if let Some(sheet) = sheets.get_mut(cell.index as usize) {
+                sheet
+                    .rows
+                    .entry(cell.row)
+                    .or_default()
+                    .insert(cell.column, state);
+            }
+        }
+        Snapshot { sheets }
+    }
+}
+
+fn style_key(style: &Style) -> String {
+    serde_json::to_string(style).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const SHEET: &str = "Q1";
+
+    pub fn book(cells: &[(i32, i32, &str)]) -> Book {
+        let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
+        for (row, column, input) in cells {
+            book.set(0, *row, *column, &CellInput::Typed((*input).to_owned()))
+                .unwrap();
+        }
+        book.evaluate().unwrap();
+        book
+    }
+
+    #[test_case("1200", Computed::Number(1200.0) ; "number")]
+    #[test_case("Rent", Computed::Text("Rent".to_owned()) ; "text")]
+    #[test_case("'0042", Computed::Text("0042".to_owned()) ; "quote_prefix_keeps_text")]
+    #[test_case("TRUE", Computed::Bool(true) ; "boolean")]
+    #[test_case("=1/0", Computed::Error("#DIV/0!".to_owned()) ; "error")]
+    #[test_case("=SUM(2,3)*2", Computed::Number(10.0) ; "formula")]
+    fn typed_input_computes_like_a_spreadsheet(input: &str, value: Computed) {
+        let book = book(&[(1, 1, input)]);
+        assert_eq!(book.state(0, 1, 1).unwrap().value, value);
+    }
+
+    #[test]
+    fn a_formula_follows_the_cells_it_reads() {
+        let mut book = book(&[(1, 1, "2"), (2, 1, "=A1*3")]);
+        book.set(0, 1, 1, &CellInput::Number(5.0)).unwrap();
+        book.evaluate().unwrap();
+        let state = book.state(0, 2, 1).unwrap();
+        assert_eq!(state.input, "=A1*3");
+        assert_eq!(state.value, Computed::Number(15.0));
+    }
+
+    #[test]
+    fn a_saved_workbook_loads_back() {
+        let mut book = book(&[(1, 1, "Total"), (1, 2, "=2+2")]);
+        book.format(
+            0,
+            1,
+            2,
+            &Format {
+                number: Some("#,##0.00".to_owned()),
+                bold: Some(true),
+                ..Format::default()
+            },
+        )
+        .unwrap();
+        let loaded = Book::load(&book.save().unwrap()).unwrap();
+        assert_eq!(loaded.sheet_names(), [SHEET]);
+        assert_eq!(loaded.snapshot(), book.snapshot());
+        assert_eq!(loaded.state(0, 1, 2).unwrap().shown, "4.00");
+        assert!(loaded.dropped().is_empty());
+    }
+
+    #[test]
+    fn engine_bytes_load_back() {
+        let book = book(&[(1, 1, "2"), (2, 1, "=A1*3")]);
+        let loaded = Book::from_bytes(&book.to_bytes()).unwrap();
+        assert_eq!(loaded.snapshot(), book.snapshot());
+    }
+
+    #[test]
+    fn engine_bytes_that_do_not_decode_are_refused() {
+        assert!(matches!(
+            Book::from_bytes(b"not a workbook"),
+            Err(SheetError::Engine(_))
+        ));
+    }
+
+    #[test_case(&["Q1", "Q2"], &["Q1", "Q2"] ; "named")]
+    #[test_case(&[], &["Sheet1"] ; "default")]
+    fn a_new_workbook_has_its_sheets(sheets: &[&str], expected: &[&str]) {
+        let sheets: Vec<String> = sheets.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(Book::create(&sheets).unwrap().sheet_names(), expected);
+    }
+
+    #[test_case("#ff0000", true ; "hex")]
+    #[test_case("red", false ; "name")]
+    #[test_case("#ff00", false ; "short")]
+    fn colors_are_hex(color: &str, accepted: bool) {
+        assert_eq!(rgb(color).is_ok(), accepted);
+    }
+}
