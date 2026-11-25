@@ -1,5 +1,6 @@
 import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { RefreshControl } from "react-native"
 import { router } from "expo-router"
 
 import type { BlockKind, SessionStatus } from "@/events/stream"
@@ -22,7 +23,7 @@ const LIVE: ListedSession = { id: "live", cwd: "/repo", title: "Ship the release
 const BLOCKED: ListedSession = { id: "blocked", cwd: "/repo", title: "Rotate the keys", name: "blocked", updatedAt: new Date(SAVED_AT).toISOString() }
 const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version", name: "done", updatedAt: new Date(SAVED_AT + 60_000).toISOString(), lastReply: "The version is bumped." }
 const OTHER: ListedSession = { id: "other", cwd: "/elsewhere", title: "Tidy the docs", name: "other" }
-const CONNECTION = { wake: async () => undefined }
+const CONNECTION: { reconnect: () => Promise<void> } = { reconnect: async () => undefined }
 const mockServerName = "Studio"
 const REMOTE: LinkedNode = { id: nodeIdSchema.parse("a".repeat(43)), kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null,
   revoked_at: null, sessions: { total: 0, offline: 0 }, scopes: [], instances: [] }
@@ -34,10 +35,10 @@ function blocked(session: string, kind: BlockKind = "permission"): SessionStatus
   return { session, state: { blocked: kind }, subagents: [], more: 0, holder: "server" }
 }
 
-async function show(store: AppStore) {
+async function show(store: AppStore, connection = CONNECTION) {
   await render(
     <StoreContext value={store}>
-      <SessionList connection={CONNECTION} />
+      <SessionList connection={connection} />
     </StoreContext>
   )
 }
@@ -132,6 +133,31 @@ test("while the live status reconnects, the list says it may be out of date", as
   await show(store)
 
   expect(screen.getByTestId("status-stale")).toHaveTextContent(STATUS_STALE)
+})
+
+test("pulling the list down reconnects, saying nothing of the status it drops meanwhile, then lists the sessions again", async () => {
+  const store = quietStore()
+  const reconnected = Promise.withResolvers<void>()
+  const reconnect = jest.fn(() => reconnected.promise)
+  const refreshSessions = jest.fn<AppState["refreshSessions"]>(async () => undefined)
+  store.setState({ listed: [LIVE], connection: "online", statusLive: true, refreshSessions })
+  await show(store, { reconnect })
+  const { latestRef } = RefreshControl as typeof RefreshControl & { latestRef: RefreshControl }
+
+  let pulled!: Promise<void>
+  await act(async () => {
+    pulled = Promise.resolve(latestRef.props.onRefresh!())
+  })
+  await act(async () => store.setState({ statusLive: false }))
+  expect(reconnect).toHaveBeenCalledTimes(1)
+  expect(screen.queryByTestId("status-stale")).toBeNull()
+  expect(refreshSessions).not.toHaveBeenCalled()
+
+  await act(async () => {
+    reconnected.resolve()
+    await pulled
+  })
+  expect(refreshSessions).toHaveBeenCalled()
 })
 
 test("grouped by project, each project's heading stays at the top while its sessions scroll under it", async () => {

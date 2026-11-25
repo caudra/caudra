@@ -91,6 +91,8 @@ export interface ServerConnection {
   leave: (sessionId: string) => void
   /** Picks the address that answers, lets requests through, and connects again. Until `suspend`, a change of the phone's network does both again. */
   wake: () => Promise<void>
+  /** Picks the address again, the closest that answers first rather than the one that worked last, and connects again over it. */
+  reconnect: () => Promise<void>
   /** Holds every request and closes the server's sockets, for the app in the background, and stops watching the network. */
   suspend: () => void
   /** Signs this device out at the server where it can be reached, or once its pairing was cancelled, only at an address that already proved the paired server. */
@@ -147,6 +149,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   /** The pick in flight, and the trust generation it began in. */
   let picking: { generation: number; done: Promise<ConnectionFailure | null> } | null = null
   let learning = false
+  /** The next pick tries the closest address first, not the one that worked last. */
+  let closestFirst = false
   let cancelReprobe: (() => void) | null = null
   let reprobeMs = REPROBE_FIRST_MS
   let cancelSave: (() => void) | null = null
@@ -425,7 +429,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       void probe.then((failure) => note(failure ?? "answered"), (error: unknown) => note(transportFailure(error)))
       return probe
     }
-    const done = firstReachable(probeOrder(addresses, lastWorking), noted)
+    const order = probeOrder(addresses, closestFirst ? null : lastWorking)
+    closestFirst = false
+    const done = firstReachable(order, noted)
       .then(({ url, failure }) => {
         if (cancelled()) return failure
         if (trust.generation() !== generation && (url === null || !trust.proved(url))) return awake ? pick() : failure
@@ -632,12 +638,21 @@ export function createConnection(server: ServerRecord, { storage, notify, change
 
   /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
   function networkChanged() {
-    if (!awake) return
+    if (awake) void restart()
+  }
+
+  function restart(): Promise<void> {
     dropNearby()
     holePunch.forget()
     if (socketTransports.getState()[origin.host] === "punched") socketTransports.setState({ [origin.host]: undefined })
     pause()
-    void resume()
+    return resume()
+  }
+
+  async function wake() {
+    stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
+    stopHearingSockets ??= hearOpenings(socketOpened)
+    await resume()
   }
 
   /** Where a sign-out goes: the address that proves itself, or once the pairing was cancelled, only one that proved itself already, without probing. With none, the app forgets the device and leaves it listed on the server. */
@@ -676,10 +691,10 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     leave: (sessionId) => {
       if (routed === sessionId) routeTo(null)
     },
-    wake: async () => {
-      stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
-      stopHearingSockets ??= hearOpenings(socketOpened)
-      await resume()
+    wake,
+    reconnect: () => {
+      closestFirst = true
+      return stopWatching === null ? wake() : restart()
     },
     suspend: () => {
       stopWatching?.()

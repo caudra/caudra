@@ -248,6 +248,15 @@ describe("on the relay", () => {
       expect(server.challengesAt(HOME_LAN)).toBeGreaterThan(looked)
       expect(connection.route.getState()?.url).toBe(HOME_LAN)
     }))
+
+  test("a reconnect moves to the home address at once, though the relay worked last and still answers", () =>
+    onRelay(async ({ server, connection }) => {
+      server.comeHome()
+      void connection.reconnect()
+      await untilFaked(() => connection.route.getState()?.url === HOME_LAN)
+
+      expect(connection.route.getState()).toEqual({ url: HOME_LAN, kind: "direct", reach: "closest" })
+    }))
 })
 
 describe("a chat ticket", () => {
@@ -325,7 +334,13 @@ describe("the chat socket", () => {
     jest.useRealTimers()
   })
 
-  test("opens again after a return to the foreground, though the one closed in the background never said it closed", async () => {
+  test.each<[string, (connection: ServerConnection) => void]>([
+    ["a return to the foreground", (connection) => {
+      connection.suspend()
+      void connection.wake()
+    }],
+    ["a reconnect", (connection) => void connection.reconnect()],
+  ])("opens again after %s, though the one it closed never said it closed", async (_case, restart) => {
     ticketingServer()
     const connection = connect()
     try {
@@ -333,8 +348,7 @@ describe("the chat socket", () => {
       await untilFaked(() => connection.store.getState().chatConnection === "open")
       expect(DeadOnCloseSocket.opened).toHaveLength(1)
 
-      connection.suspend()
-      void connection.wake()
+      restart(connection)
       await after(RETRY_FIRST_MS, () => DeadOnCloseSocket.opened.length > 1)
 
       expect(DeadOnCloseSocket.opened).toHaveLength(2)
