@@ -30,8 +30,9 @@ use tempfile::TempDir;
 
 use super::apply::{Reverted, RunCounts};
 use super::digest::KINDS;
+use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
-use super::pump::{LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
+use super::pump::{FAILED, LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
 use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
 use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerStep};
@@ -875,4 +876,100 @@ fn an_empty_worklist_makes_no_dream() {
     let store = LearningStore::open(&fixture.state).unwrap();
     let project = fixture.learner.handle().project().to_owned();
     assert_eq!(store.last_run(&project, DREAM).unwrap(), None);
+}
+
+/// Notes that each name a source file that is gone, one more than a dream rereads.
+const GONE: [&str; MAX_NOTES + 1] = ["alder", "birch", "cedar", "dogwood", "elm", "fir", "ginkgo"];
+const SOURCE_DIR: &str = "src";
+const CHECKED: &str = "checked the notes that name gone files";
+const CATCH_UP_DREAMS: usize = 2;
+
+/// A learner run that changes nothing, then [`CATCH_UP_DREAMS`] dreams that change nothing.
+fn catch_up_script(_: &[String]) -> Script {
+    let mut responses = Vec::from(reported(json!({"summary": LEARNED_NOTHING})));
+    for _ in 0..CATCH_UP_DREAMS {
+        responses.extend(reported(json!({"summary": CHECKED})));
+    }
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+impl Fixture {
+    /// Puts every [`GONE`] note on the worklist: each names a file missing from a directory
+    /// that exists.
+    fn plant_gone_notes(&self) {
+        fs::create_dir(self.project.join(SOURCE_DIR)).unwrap();
+        for name in GONE {
+            let body = format!("# {name}\nEdit `{SOURCE_DIR}/{name}.rs` first.");
+            self.memory
+                .write(
+                    &format!("{name}.md"),
+                    &body,
+                    &EntryOrigin::Session(WRITER_SESSION.to_owned()),
+                )
+                .unwrap();
+        }
+    }
+
+    /// Waits out a quiet spell, then returns the outcomes of the project's dreams, oldest
+    /// first, and whether the quiet spell held.
+    fn dreams_once_quiet(&self) -> (Vec<String>, bool) {
+        let quiet = self
+            .events
+            .recv_timeout(INDEX_BUDGET)
+            .is_err_and(|error| error == flume::RecvTimeoutError::Timeout);
+        let mut outcomes: Vec<String> = LearningStore::open(&self.state)
+            .unwrap()
+            .runs(self.learner.handle().project(), GONE.len())
+            .unwrap()
+            .into_iter()
+            .filter(|run| run.kind == DREAM)
+            .map(|run| run.outcome)
+            .collect();
+        outcomes.reverse();
+        (outcomes, quiet)
+    }
+}
+
+/// With more notes on the worklist than one dream rereads, a second dream follows the first
+/// at once, and none follows once the worklist is empty.
+#[test]
+fn dreams_catch_up_until_the_worklist_is_empty() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "dreams_catch_up_until_the_worklist_is_empty",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(catch_up_script, None);
+    fixture.plant_gone_notes();
+
+    fixture.finish(1 + CATCH_UP_DREAMS);
+
+    let (dreams, quiet) = fixture.dreams_once_quiet();
+    assert_eq!(dreams, [LEARNED; CATCH_UP_DREAMS]);
+    assert!(quiet, "a dream ran after the worklist emptied");
+}
+
+/// A dream that fails leaves its notes on the worklist, and no dream follows it at once.
+#[test]
+fn a_failed_dream_stops_the_catch_up() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_failed_dream_stops_the_catch_up",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(quiet_script, None);
+    fixture.plant_gone_notes();
+
+    fixture.finish(2);
+
+    let (dreams, quiet) = fixture.dreams_once_quiet();
+    assert_eq!(dreams, [FAILED]);
+    assert!(quiet, "a dream followed a failed one");
 }

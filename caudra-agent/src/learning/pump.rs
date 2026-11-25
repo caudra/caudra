@@ -52,7 +52,11 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 pub const BACKLOG_INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub const IDLE_GRACE: Duration = Duration::from_secs(60);
 pub const BOOTSTRAP_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Learner runs one project may start a day. Dreams count apart, so a
+/// dream catching up never takes the learner's runs.
 pub const MAX_RUNS_PER_DAY: usize = 8;
+/// Runs of either kind one project may start a day.
+const RUNS_PER_DAY: usize = MAX_RUNS_PER_DAY + MAX_DREAMS_PER_DAY;
 /// While a project has no memory notes, the learner runs after this many
 /// typed messages and [`BACKLOG_INTERVAL`] apart, so the first notes come
 /// early and later sessions have examples to follow.
@@ -248,8 +252,8 @@ struct Shared {
     project: HistoryProject,
     root: PathBuf,
     owner: String,
-    /// When the dream worklist was last looked at without a learner run
-    /// prompting it.
+    /// When a dream last ran, or the dream worklist was last looked at
+    /// without a learner run prompting it.
     dream_checked: Mutex<Option<Instant>>,
 }
 
@@ -266,41 +270,48 @@ impl Shared {
         }
     }
 
+    /// Runs the learner, then a dream, once the session stays idle for
+    /// [`IDLE_GRACE`] after a turn. While dreams catch up, the next runs as
+    /// soon as no wake is waiting, and a started turn holds it until the
+    /// session is idle again. The learner always gets its turn first.
     async fn run(self: Arc<Self>, woken: Receiver<Wake>) {
-        let mut armed = false;
+        let mut grace = None;
+        let mut catching_up = false;
         loop {
-            let wake = match armed {
-                true => {
+            let wake = match grace {
+                Some(grace) => {
                     future::or(async { Some(woken.recv_async().await) }, async {
-                        smol::Timer::after(IDLE_GRACE).await;
+                        Timer::after(grace).await;
                         None
                     })
                     .await
                 }
-                false => Some(woken.recv_async().await),
+                None => Some(woken.recv_async().await),
             };
             let forced = match wake {
                 Some(Err(_)) => return,
                 Some(Ok(Wake::Settled)) => {
-                    armed = true;
+                    grace = Some(IDLE_GRACE);
                     continue;
                 }
                 Some(Ok(Wake::Busy)) => {
-                    armed = false;
+                    grace = None;
                     continue;
                 }
                 Some(Ok(Wake::Now)) => true,
                 None => false,
             };
-            armed = false;
             let learned = self
                 .attempt(forced)
                 .await
                 .inspect_err(|error| warn!(project = %self.project.label, %error, "continual learning run failed"))
                 .unwrap_or(false);
-            if let Err(error) = self.dream(learned).await {
-                warn!(project = %self.project.label, %error, "dream failed");
-            }
+            catching_up = self
+                .dream(learned || catching_up)
+                .await
+                .inspect_err(|error| warn!(project = %self.project.label, %error, "dream failed"))
+                .unwrap_or(false);
+            grace = catching_up.then_some(Duration::ZERO);
         }
     }
 
@@ -316,7 +327,7 @@ impl Shared {
             smol::unblock(move || {
                 let state = store.project(&project)?;
                 let last = store.last_run(&project, LEARN)?;
-                let today = store.runs_since(&project, now - millis(DAY))?;
+                let today = store.kind_since(&project, LEARN, now - millis(DAY))?;
                 let empty = match memory {
                     Some(memory) => memory.live_count()? == 0,
                     None => false,
@@ -370,11 +381,7 @@ impl Shared {
         let store = self.store().await?;
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
-            let cap = RunCap {
-                since_ms: now - millis(DAY),
-                runs: MAX_RUNS_PER_DAY,
-                of_kind: MAX_RUNS_PER_DAY,
-            };
+            let cap = day_cap(now, MAX_RUNS_PER_DAY);
             smol::unblock(move || {
                 store.begin(
                     &project,
@@ -886,6 +893,15 @@ fn notice(run_id: i64, finished: &FinishedRun) -> LearnedNotice {
     }
 }
 
+/// The cap a run of a kind allowed `of_kind` runs a day begins under.
+fn day_cap(now_ms: i64, of_kind: usize) -> RunCap {
+    RunCap {
+        since_ms: now_ms - millis(DAY),
+        runs: RUNS_PER_DAY,
+        of_kind,
+    }
+}
+
 fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
@@ -906,6 +922,7 @@ mod tests {
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::learning::DREAM;
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_workspace::ProjectKey;
@@ -917,6 +934,7 @@ mod tests {
 
     const NOW_MS: i64 = 1_767_225_600_000;
     const DOCUMENT_PROJECT: &str = "learned-project";
+    const OWNER: &str = "this-process";
     const ITEMS: usize = 2 * MAX_MISSES;
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
 
@@ -1098,6 +1116,46 @@ mod tests {
             root.path(),
         )
         .map(|global| global.collection.to_string())
+    }
+
+    #[test]
+    fn a_day_of_dreams_leaves_the_learner_its_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let begin = |kind: &str, of_kind: usize| {
+            store
+                .begin(
+                    DOCUMENT_PROJECT,
+                    OWNER,
+                    NOW_MS,
+                    millis(LEASE),
+                    NOW_MS,
+                    kind,
+                    Some(&day_cap(NOW_MS, of_kind)),
+                )
+                .unwrap()
+        };
+        let finished = FinishedRun {
+            outcome: LEARNED.to_owned(),
+            model: String::new(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: "[]".to_owned(),
+            counts: RunCounts::default().json(),
+            contradicted: "[]".to_owned(),
+            through_ms: None,
+            edits: Vec::new(),
+            transcript: None,
+        };
+        for _ in 0..MAX_DREAMS_PER_DAY {
+            let dream = begin(DREAM, MAX_DREAMS_PER_DAY).unwrap();
+            store
+                .finish(DOCUMENT_PROJECT, OWNER, dream.id, NOW_MS, &finished)
+                .unwrap();
+        }
+
+        assert_eq!(begin(DREAM, MAX_DREAMS_PER_DAY), None);
+        assert!(begin(LEARN, MAX_RUNS_PER_DAY).is_some());
     }
 
     #[test]

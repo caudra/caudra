@@ -130,7 +130,7 @@ A project whose view no longer fits a line per entry can keep a topic index at t
 index|releasing: cut a release, bump the version and publish the crates -> release.md, changelog.md
 ```
 
-[Dreams](/docs/learning/#dreams) write the index. A row may name only a note read in at least 2 sessions, or one that a current row already names. The index holds at most 40 rows and 4 KiB, which come out of the view's 32 KiB, so the summary lines fold into the room left. A row goes stale when a note it names changes, and leaves the view until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream.
+[Dreams](/docs/learning/#dreams) write the index. A row may name only a note read in at least 2 sessions, or one that a current row already names. The index holds at most 40 rows and 4 KiB, which come out of the view's 32 KiB, so the summary lines fold into the room left. A row goes stale when a note it names changes, and leaves the view until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream once a day.
 
 Recall reads the index too. With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine picks up to 3 rows for the request, each scored at or above `index_confidence`, 0.5 by default. When the feature is off or the engine fails, recall takes the 3 rows that share the most words with the request instead. The notes of the rows taken join the notes recall weighs, ahead of the word matches, and `memory_recall` then judges each note as usual. The index changes only when the view is taken again, never mid-session.
 

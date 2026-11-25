@@ -401,12 +401,6 @@ impl LearningStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Runs of the project that started at or after `since_ms`, leaving out
-    /// skipped ones.
-    pub fn runs_since(&self, project: &str, since_ms: i64) -> Result<usize, SessionError> {
-        count_runs(self.connection(), project, None, since_ms)
-    }
-
     /// The project's newest run of `kind`.
     pub fn last_run(&self, project: &str, kind: &str) -> Result<Option<LearningRun>, SessionError> {
         Ok(self
@@ -807,7 +801,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(store.runs_since(PROJECT, NOW_MS).unwrap(), 1);
+        assert_eq!(store.kind_since(PROJECT, LEARN, NOW_MS).unwrap(), 1);
     }
 
     #[test_case(DONE, 1 ; "a_run_counts")]
@@ -827,6 +821,6 @@ mod tests {
             .finish(PROJECT, OWNER, begun.id, NOW_MS, &run)
             .unwrap();
 
-        assert_eq!(store.runs_since(PROJECT, NOW_MS).unwrap(), counted);
+        assert_eq!(store.kind_since(PROJECT, LEARN, NOW_MS).unwrap(), counted);
     }
 }

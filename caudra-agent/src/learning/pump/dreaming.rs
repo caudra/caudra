@@ -1,17 +1,19 @@
-//! When a dream runs, and the run itself. A project dreams at most once a
-//! day, after a learner run that changed memory or once the worklist has
-//! notes on it, and only when it does: an empty worklist makes no run and no
-//! model call.
+//! When a dream runs, and the run itself. A project looks for a dream after a
+//! learner run that changed memory, and otherwise at most every
+//! [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
+//! rereads, dreams follow each other until it is empty, a dream fails or
+//! rereads nothing, or the day's dreams are spent. An empty worklist makes no
+//! run and no model call unless the index alone is due, at most once a day.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::iter;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
 use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistoryScope, HistorySort};
-use caudra_storage::learning::{DREAM, FinishedRun, LearningRun, RunCap};
+use caudra_storage::learning::{DREAM, FinishedRun, LearningRun};
 use caudra_storage::memory_journal::body_hash;
 use futures_lite::future;
 use serde_json::json;
@@ -19,8 +21,8 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 
 use super::{
-    BOOTSTRAP_WINDOW, CONFLICT, DAILY_CAP, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
-    MAX_RUNS_PER_DAY, MIN_INTERVAL, PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, millis,
+    BOOTSTRAP_WINDOW, CONFLICT, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError, MIN_INTERVAL,
+    PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, day_cap, millis,
 };
 use crate::decisions::memory_dream::{Bearing, NoteText, Relation};
 use crate::decisions::{DecisionFeature, Decisions};
@@ -39,8 +41,8 @@ use crate::memory::search::{name_words, significant_words};
 use crate::memory::store::{MemoryError, MemoryStore, now_ms};
 use crate::types::AgentEvent;
 
-/// Dreams one project may run a day.
-pub const MAX_DREAMS_PER_DAY: usize = 1;
+/// Dreams one project may run a day, however far behind its worklist is.
+pub const MAX_DREAMS_PER_DAY: usize = 24;
 /// How far back a project that never dreamed looks for contradicted notes.
 const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Notes read since the last dream that the still-true check asks about.
@@ -49,7 +51,7 @@ const MAX_STILL_TRUE: usize = 6;
 const MAX_VOLATILITY: usize = 12;
 /// What a dream files a question it could not settle under.
 const UNRESOLVED: &str = "unresolved";
-const ALREADY_DREAMED: &str = "dreamed today already";
+const DREAMS_SPENT: &str = "the day's dreams are spent";
 /// Only what a person said bears on whether a note still holds: a tool result
 /// may hold text fetched from anywhere.
 const HISTORY_KINDS: [HistoryKind; 1] = [HistoryKind::User];
@@ -66,20 +68,21 @@ struct Ground {
 }
 
 impl Shared {
-    /// Dreams when one is due and the worklist has notes on it. `learned`
-    /// says the learner run before it changed memory, which makes a dream
-    /// worth checking for at once.
-    pub(super) async fn dream(&self, learned: bool) -> Result<(), LearnError> {
+    /// Dreams when one is due and the worklist has notes on it. `at_once`
+    /// says the learner run before it changed memory, or the dream before it
+    /// left notes on the worklist, which makes a dream worth checking for at
+    /// once. True when the next dream should follow right away.
+    pub(super) async fn dream(&self, at_once: bool) -> Result<bool, LearnError> {
         let Some(memory) = self.memory() else {
-            return Ok(());
+            return Ok(false);
         };
-        if !learned && !self.dream_check_due() {
-            return Ok(());
+        if !at_once && !self.dream_check_due() {
+            return Ok(false);
         }
         let project = self.project.label.clone();
         let now = now_ms();
         let store = self.store().await?;
-        let (state, runs_today, dreams_today, last_dream, contradicted) = {
+        let (state, dreams_today, last_dream, contradicted) = {
             let project = project.clone();
             smol::unblock(move || {
                 let last = store.last_run(&project, DREAM)?;
@@ -88,7 +91,6 @@ impl Shared {
                     .map_or(now - millis(FIRST_LOOKBACK), |run| run.started_ms);
                 Ok::<_, LearnError>((
                     store.project(&project)?,
-                    store.runs_since(&project, now - millis(DAY))?,
                     store.kind_since(&project, DREAM, now - millis(DAY))?,
                     last,
                     store.contradicted_since(&project, since)?,
@@ -98,13 +100,12 @@ impl Shared {
         };
         let waiting = match () {
             _ if state.is_some_and(|state| state.paused) => Some(PAUSED),
-            _ if runs_today >= MAX_RUNS_PER_DAY => Some(DAILY_CAP),
-            _ if dreams_today >= MAX_DREAMS_PER_DAY => Some(ALREADY_DREAMED),
+            _ if dreams_today >= MAX_DREAMS_PER_DAY => Some(DREAMS_SPENT),
             _ => None,
         };
         if let Some(reason) = waiting {
             debug!(%project, reason, "dream waits");
-            return Ok(());
+            return Ok(false);
         }
         let ground = {
             let (state, config, no_global_memory, cwd) = (
@@ -149,13 +150,11 @@ impl Shared {
         self.pick_and_dream(ground).await
     }
 
-    /// Whether enough time passed since the worklist was last looked at
-    /// without a learner run to prompt it, and marks it looked at.
+    /// Whether enough time passed since a dream last ran or the worklist was
+    /// last looked at without a learner run to prompt it, and marks it
+    /// looked at.
     fn dream_check_due(&self) -> bool {
-        let mut checked = self
-            .dream_checked
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut checked = self.dream_checked();
         let due = checked.is_none_or(|at| at.elapsed() >= MIN_INTERVAL);
         if due {
             *checked = Some(Instant::now());
@@ -163,7 +162,13 @@ impl Shared {
         due
     }
 
-    async fn pick_and_dream(&self, mut ground: Ground) -> Result<(), LearnError> {
+    fn dream_checked(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.dream_checked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    async fn pick_and_dream(&self, mut ground: Ground) -> Result<bool, LearnError> {
         let project = self.project.label.clone();
         let decisions = self.dream_decisions();
         let since = ground.last_dream.as_ref().map(|run| run.started_ms);
@@ -193,21 +198,19 @@ impl Shared {
             self.relate(decisions, &mut picked, &ground).await;
             self.file_decision_spend(decisions).await;
         }
-        let index_due = ground.index.as_ref().is_some_and(IndexGround::due);
+        let now = now_ms();
+        let index_due = ground.index.as_ref().is_some_and(IndexGround::due)
+            && since.is_none_or(|since| now - since >= millis(DAY));
         if picked.is_empty() && !index_due {
             debug!(%project, notes = ground.notes.len(), "dream worklist empty");
-            return Ok(());
+            return Ok(false);
         }
+        let left = candidates.len() > picked.len();
         let store = self.store().await?;
-        let now = now_ms();
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
             let first_from = now - millis(BOOTSTRAP_WINDOW);
-            let cap = RunCap {
-                since_ms: now - millis(DAY),
-                runs: MAX_RUNS_PER_DAY,
-                of_kind: MAX_DREAMS_PER_DAY,
-            };
+            let cap = day_cap(now, MAX_DREAMS_PER_DAY);
             smol::unblock(move || {
                 store.begin(
                     &project,
@@ -223,18 +226,21 @@ impl Shared {
         };
         let Some(begun) = begun else {
             debug!(%project, "another process is learning this project, or one took the day's last run");
-            return Ok(());
+            return Ok(false);
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
         let claimed = claim(&ground.reach.places, &picked, begun.id, now).await;
-        let finished = match claimed {
-            Ok(shown) if !shown.is_empty() || index_due => {
-                self.dream_run(begun.id, &picked, shown, &ground).await
-            }
-            Ok(_) => idle_dream(),
-            Err(error) => failed_dream(error.to_string(), String::new(), 0, None),
+        let (reread, finished) = match claimed {
+            Ok(shown) if !shown.is_empty() || index_due => (
+                shown.len(),
+                self.dream_run(begun.id, &picked, shown, &ground).await,
+            ),
+            Ok(_) => (0, idle_dream()),
+            Err(error) => (0, failed_dream(error.to_string(), String::new(), 0, None)),
         };
+        *self.dream_checked() = Some(Instant::now());
+        let more = catches_up(&finished.outcome, reread, left);
         let places = ground.reach.places.clone();
         let released = smol::unblock(move || {
             places
@@ -256,7 +262,7 @@ impl Shared {
         let (project_key, owner) = (project.clone(), self.owner.clone());
         smol::unblock(move || store.finish(&project_key, &owner, begun.id, now_ms(), &finished))
             .await?;
-        info!(%project, run = begun.id, outcome, applied, "dream finished");
+        info!(%project, run = begun.id, outcome, applied, reread, more, "dream finished");
         self.announce(begun.id, LearnerStep::Finished { outcome });
         if applied > 0 {
             self.deps
@@ -271,7 +277,7 @@ impl Shared {
                     global: 0,
                 })));
         }
-        Ok(())
+        Ok(more)
     }
 
     async fn dream_run(
@@ -560,6 +566,13 @@ impl Shared {
     }
 }
 
+/// Whether the next dream follows at once: this one finished after
+/// rereading notes, which then rest, and it left candidates on the worklist.
+/// A dream that failed or reread nothing leaves the next to the usual pace.
+fn catches_up(outcome: &str, reread: usize, left: bool) -> bool {
+    left && reread > 0 && [LEARNED, CONFLICT].contains(&outcome)
+}
+
 /// The notes learner runs found contradicted, by address, with why.
 fn contradicted_notes(runs: &[String]) -> HashMap<String, String> {
     runs.iter()
@@ -738,5 +751,24 @@ fn mark_stable(places: &[(Place, Arc<MemoryStore>)], fresh: &[(Place, String, [u
         if let Err(error) = store.journal().mark_stable(store.scope(), &notes) {
             warn!(scope = store.scope(), %error, "stable notes not recorded");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const ONE_DREAM: usize = worklist::MAX_NOTES;
+
+    #[test_case(LEARNED, ONE_DREAM, true => true ; "notes_left_after_a_dream")]
+    #[test_case(CONFLICT, ONE_DREAM, true => true ; "notes_left_after_a_conflict")]
+    #[test_case(LEARNED, ONE_DREAM, false => false ; "the_worklist_is_empty")]
+    #[test_case(FAILED, ONE_DREAM, true => false ; "a_failed_dream_backs_off")]
+    #[test_case(SKIPPED, 0, true => false ; "a_dream_that_got_no_notes_backs_off")]
+    #[test_case(LEARNED, 0, true => false ; "an_index_dream_backs_off")]
+    fn when_dreams_catch_up(outcome: &str, reread: usize, left: bool) -> bool {
+        catches_up(outcome, reread, left)
     }
 }

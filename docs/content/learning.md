@@ -17,7 +17,7 @@ Each interactive session (the TUI, the SDK and ACP) runs a learner for its proje
 
 While a project has no [memory notes](/docs/memory/), its first 2 runs of the day need only 3 typed messages and 10 minutes since the last run. The notes from these runs are available to later sessions.
 
-A project runs at most 8 times a day, not counting `skipped` runs. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
+The learner runs at most 8 times a day in a project, not counting `skipped` runs. [Dreams](#dreams) do not count toward these 8. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
 
 The first run in a project reads the last 7 days. Each later run reads from where the last one stopped.
 
@@ -91,7 +91,7 @@ A dream is a learning run that rereads a few existing memory notes beside the hi
 
 ### When a dream runs
 
-A project dreams at most once a day. Caudra looks for a dream after a learner run that changed memory, and otherwise at most every 2 hours while a session runs a learner. A dream counts toward the 8 runs a day, and it waits while learning is paused.
+Caudra looks for a dream after a learner run that changed memory, and otherwise at most every 2 hours while a session runs a learner. Dreams wait while learning is paused.
 
 Caudra first builds a worklist without a model. A note goes on it when one of these is true:
 
@@ -102,7 +102,9 @@ Caudra first builds a worklist without a model. A note goes on it when one of th
 - Recall named it at least 5 times and nothing ever read it.
 - It is new since the last dream. The 2 older notes nearest it come with it.
 
-A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When the worklist is empty, no dream runs and no model is called.
+A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When the worklist is empty, no dream runs and no model is called, unless the [topic index](/docs/memory/#the-topic-index) needs writing. A dream for the index alone runs at most once a day.
+
+When a dream leaves notes on the worklist, the next one starts right away, until the worklist is empty. A due learner run goes first, and a turn you start holds the next dream until the session has been idle for a minute. Dreams stop following each other when one fails or rereads no note, and after 24 dreams in a day. Caudra then looks again 2 hours later, or sooner after a learner run that changed memory.
 
 While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether what you said most recently about each note read since the last dream contradicts it. `memory_volatility` takes off the worklist the notes it judges stable, and does not ask about a note again until it changes. By default `memory_still_true` is in `advise`, so it only logs what it finds, and `memory_volatility` is in `enforce`. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
 
