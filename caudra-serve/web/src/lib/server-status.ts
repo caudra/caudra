@@ -4,6 +4,13 @@ type Seen = Pick<ShellState, "connection" | "info">
 
 const UNKNOWN_VERSION = "Server version unknown"
 
+/** Whether the page shows what the server gave it: while the server answers,
+ * and while one that answered before is unreachable, so open tabs keep their
+ * place until it is back. */
+export function isSignedIn({ connection, info }: Seen): boolean {
+  return connection === "online" || (connection === "unreachable" && info !== null)
+}
+
 /** Only a server answering now is running; one gone quiet was last seen. */
 export function serverSummary({ connection, info }: Seen): string | null {
   if (info === null) {

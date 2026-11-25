@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 
+import { isSignedIn } from "#web/lib/server-status"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
@@ -13,6 +14,7 @@ export default function PreviewPanel() {
   const { search, sessionId } = usePanel()
   const { node, instance } = useMediaTarget(sessionId)
   const online = useApp((state) => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const known = useMemo(() => {
@@ -55,7 +57,7 @@ export default function PreviewPanel() {
   }, [search.media, known, online, node, instance])
   const result = resolved?.hash === search.media ? resolved : null
   const item = known ?? result?.item
-  if (!online) return <p className="media-placeholder">Sign in to view media.</p>
+  if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
   if (!search.media)
     return <p className="media-placeholder">Open media from the conversation to preview it here.</p>
   if (!item)

@@ -16,13 +16,15 @@ import { drawnWith } from "#web/test/drawn"
 import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
-import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
+import { createAppStore, StoreContext, terminalTab, type AppStore, type ServerInfo } from "@/store"
 
 const FIRST = terminalTab(1, SELF_NODE)
 const SECOND = terminalTab(2, SELF_NODE)
 const PANE = '[data-testid="center-pane"]'
 const TAB = '[role="tab"]'
 const SIGN_IN = '[data-testid="sign-in"]'
+const SERVER_SUMMARY = '[data-testid="server-summary"]'
+const INFO: ServerInfo = { version: "0.3.0", pid: 42, started_at: "2026-11-25T00:00:00Z", ephemeral: false }
 const SESSION = "s1"
 const OTHER = "s2"
 const DIR = "/project"
@@ -154,6 +156,37 @@ test("two chats sit side by side, each showing its own session", async () => {
   const shownChats = (pane: Element) =>
     [...pane.querySelectorAll(CHAT)].filter((chat) => chat.closest("[hidden]") === null).map((chat) => chat.getAttribute("data-session-id"))
   expect([...document.querySelectorAll(PANE)].map(shownChats)).toEqual([[SESSION], [OTHER]])
+})
+
+test("a chat stays as it was while the server is unreachable, and gives way to the sign-in once signed out", async () => {
+  const store = signedOutStore()
+  store.setState({
+    connection: "online",
+    info: INFO,
+    refreshTerminals: async () => undefined,
+    refresh: async () => undefined,
+    reached: () => undefined,
+    resume: () => undefined,
+    followEvents: () => undefined,
+    refreshLooked: async () => undefined,
+    refreshWebhooks: async () => undefined,
+    sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready" as const } },
+  })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  await mount(store)
+  const chat = document.querySelector(CHAT)
+  expect(chat).not.toBeNull()
+
+  for (const connection of ["unreachable", "online"] as const) {
+    await act(async () => store.setState({ connection }))
+    expect(document.querySelector(CHAT)).toBe(chat)
+    expect(document.querySelector(SIGN_IN)).toBeNull()
+    expect(document.querySelector(SERVER_SUMMARY)).toBeNull()
+  }
+
+  await act(async () => store.setState({ connection: "signed-out", info: null }))
+  expect(document.querySelector(CHAT)).toBeNull()
+  expect(document.querySelector(SIGN_IN)).not.toBeNull()
 })
 
 test.each<["right" | "bottom" | "left" | "top", number]>([

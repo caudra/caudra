@@ -127,7 +127,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     let cancelSilence: (() => void) | null = null
     let retryMs = STATUS_RETRY_FIRST_MS
     /** The server ended the stream at its age, so the next opens at once and
-     * what was heard stays live until its snapshot replaces it. */
+     * what was heard stays live until its snapshot replaces it, even when the
+     * connection drops before the stream's end arrives. */
     let renewed = false
     /** The linked nodes the page asked the hub about, so rows of their
      * sessions can name their machine. */
@@ -299,7 +300,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       following = null
       cancelSilence?.()
       cancelSilence = null
-      if (error === null && renewed) {
+      if (renewed) {
         followEvents()
         return
       }

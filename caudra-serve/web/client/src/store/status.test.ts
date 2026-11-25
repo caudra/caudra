@@ -42,6 +42,7 @@ const BUSY_REASON = "too many Caudra tabs are open on this server. Close one and
 /** Enough turns of the event loop for a read to reach the store. */
 const TURNS = 50
 const NOT_REACHED = "the store never got there"
+const CUT_SHORT = "network error"
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const UNLISTED = nodeIdSchema.parse("u".repeat(43))
 const LISTED_BY = "instance-1"
@@ -107,6 +108,7 @@ function stream() {
     response: new Response(body),
     send: (text: string) => controller.enqueue(encoder.encode(text)),
     end: () => controller.close(),
+    fail: (error: Error) => controller.error(error),
   }
 }
 
@@ -182,7 +184,10 @@ test("a reconnect's snapshot replaces what was heard before the stream dropped",
   expect(store.getState().statuses).toEqual({ s2: status("s2", "idle", "terminal") })
 })
 
-test("a stream the server renews opens again at once and stays live until the next snapshot", async () => {
+test.each([
+  ["ends", (ended: ReturnType<typeof stream>) => ended.end()],
+  ["drops before its end arrives", (ended: ReturnType<typeof stream>) => ended.fail(new TypeError(CUT_SHORT))],
+])("a stream the server renews, which then %s, opens again at once and stays live until the next snapshot", async (_, close) => {
   const first = stream()
   const second = stream()
   const answers = [async () => first.response, async () => second.response]
@@ -192,7 +197,8 @@ test("a stream the server renews opens again at once and stays live until the ne
   await until(() => store.getState().statusLive)
 
   first.send(frame(RENEW_EVENT, {}))
-  first.end()
+  await turn()
+  close(first)
   await until(() => answers.length === 0)
   const meanwhile = store.getState()
   second.send(frame(SNAPSHOT_EVENT, [status("s2", "idle")]))
@@ -200,6 +206,7 @@ test("a stream the server renews opens again at once and stays live until the ne
 
   expect(timers).toEqual([])
   expect(meanwhile.statusLive).toBe(true)
+  expect(meanwhile.connection).toBe("online")
   expect(meanwhile.statuses).toEqual({ s1: status("s1", "working") })
   expect(store.getState().statuses).toEqual({ s2: status("s2", "idle") })
 })
