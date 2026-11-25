@@ -470,6 +470,10 @@ struct Audience {
     activity: Option<Activity>,
     /// The shell commands the session runs, in a turn or in the background.
     shells: Vec<PaneShell>,
+    /// Whether background work runs or settles, or a result of it waits for
+    /// the run that delivers it, so a turn ending before then ends no turn
+    /// of the session's.
+    work_owed: bool,
     /// The todo list the main agent last committed, kept for a sink told
     /// later. `None` while it never wrote one.
     todos: Option<TodoSummary>,
@@ -569,7 +573,8 @@ impl Audience {
         let busy = self.turn.is_some()
             || self.running.is_some()
             || activity.running()
-            || !self.shells.is_empty();
+            || !self.shells.is_empty()
+            || self.work_owed;
         activity.tell(
             session_state(waiting, busy, self.ready_plan.is_some()),
             &self.shells,
@@ -1169,10 +1174,17 @@ impl Outbound {
 
     /// The session runs `shells`, background jobs included, which keep it
     /// working, and its runtime lists each agent task in the background or
-    /// not as `modes` says.
-    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>, modes: HashMap<String, bool>) {
+    /// not as `modes` says. While `work_owed`, the session works on with no
+    /// turn or job listed, as its background work settles into a run.
+    pub(crate) fn shells_running(
+        &self,
+        shells: Vec<PaneShell>,
+        modes: HashMap<String, bool>,
+        work_owed: bool,
+    ) {
         let mut audience = locked(&self.0);
         audience.shells = shells;
+        audience.work_owed = work_owed;
         if let Some(activity) = audience.activity.as_mut() {
             activity.subagent_modes(modes);
         }
@@ -4144,9 +4156,9 @@ mod tests {
         let told = watched(&session);
         let both = vec![foreground_shell(), background_shell()];
 
-        session.shells_running(both.clone(), HashMap::new());
-        session.shells_running(both.clone(), HashMap::new());
-        session.shells_running(Vec::new(), HashMap::new());
+        session.shells_running(both.clone(), HashMap::new(), false);
+        session.shells_running(both.clone(), HashMap::new(), false);
+        session.shells_running(Vec::new(), HashMap::new(), false);
 
         assert_eq!(told_shells(&told), [Vec::new(), both, Vec::new()]);
     }
@@ -4157,9 +4169,9 @@ mod tests {
         let told = watched(&session);
 
         session.turn_started(&sid(), Some(opener), PROMPT_ID);
-        session.shells_running(vec![background_shell()], HashMap::new());
+        session.shells_running(vec![background_shell()], HashMap::new(), false);
         session.turn_ended(&Ok(StopReason::EndTurn));
-        session.shells_running(Vec::new(), HashMap::new());
+        session.shells_running(Vec::new(), HashMap::new(), false);
 
         assert_eq!(
             states(&told),
@@ -4194,6 +4206,53 @@ mod tests {
                 PaneState::Working,
                 PaneState::Idle,
             ]
+        );
+    }
+
+    /// A job that ends after the turn hands its result to the run that
+    /// delivers it with no rest in between.
+    #[test_case(true ; "a_subagent")]
+    #[test_case(false ; "a_background_shell")]
+    fn a_session_works_on_until_the_run_that_delivers_its_last_job(subagent: bool) {
+        let (opener, session, _frames) = opened();
+        let told = watched(&session);
+        let shells = if subagent {
+            Vec::new()
+        } else {
+            vec![background_shell()]
+        };
+
+        session.turn_started(&sid(), Some(opener), PROMPT_ID);
+        if subagent {
+            session.subagent_started(WORKING, WORKING_SESSION);
+        }
+        session.shells_running(shells, HashMap::new(), true);
+        session.turn_ended(&Ok(StopReason::EndTurn));
+        session.subagent_ended(WORKING);
+        session.shells_running(Vec::new(), HashMap::new(), true);
+        session.run_started(FIRST_RUN);
+        session.shells_running(Vec::new(), HashMap::new(), false);
+        session.runs_ended_before(FIRST_RUN + 1);
+
+        let mut states = states(&told);
+        states.dedup();
+        assert_eq!(
+            states,
+            [PaneState::Idle, PaneState::Working, PaneState::Idle]
+        );
+    }
+
+    #[test]
+    fn owed_work_that_settles_without_a_run_rests() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.shells_running(Vec::new(), HashMap::new(), true);
+        session.shells_running(Vec::new(), HashMap::new(), false);
+
+        assert_eq!(
+            states(&told),
+            [PaneState::Idle, PaneState::Working, PaneState::Idle]
         );
     }
 
@@ -4257,7 +4316,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.shells_running(vec![foreground_shell()], HashMap::new());
+        session.shells_running(vec![foreground_shell()], HashMap::new(), false);
         let id = session
             .ask(
                 &pending,
@@ -4268,7 +4327,7 @@ mod tests {
             )
             .unwrap();
         session.forget(&pending, id);
-        session.shells_running(Vec::new(), HashMap::new());
+        session.shells_running(Vec::new(), HashMap::new(), false);
 
         assert_eq!(
             states(&told),
@@ -4285,7 +4344,7 @@ mod tests {
     #[test]
     fn a_sink_reported_to_later_hears_the_shells_already_running() {
         let (_, session, _frames) = opened();
-        session.shells_running(vec![foreground_shell()], HashMap::new());
+        session.shells_running(vec![foreground_shell()], HashMap::new(), false);
 
         let told = watched(&session);
 

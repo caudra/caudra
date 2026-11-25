@@ -1290,7 +1290,12 @@ pub(crate) async fn watch_shells(background: BackgroundTasks, outbound: Outbound
             .filter(|card| card.kind == JobKind::Agent)
             .map(|card| (card.task_id.clone(), card.background))
             .collect();
-        outbound.shells_running(shells.snapshot().running(tasks.cards()), modes);
+        let work = background.work();
+        outbound.shells_running(
+            shells.snapshot().running(tasks.cards()),
+            modes,
+            work.running || work.active || background.has_pending(),
+        );
         changed.await;
     }
 }
