@@ -92,7 +92,8 @@ function useNotes(client: HostedWorkbench["client"], workbench: Workbench, path:
 /** An image file in a tab, with the notes kept beside it drawn over it. Annotate edits them in the
  * annotation editor and saves them to the notes file, never to the image. The list below the image
  * edits each note's text and deletes notes, and pointing at a note fades the marks of the others.
- * Attach to chat adds the image, the image with the notes drawn in, and the notes in words. */
+ * Attach to chat adds the image, the image with the notes drawn in when they were made on it as it
+ * is now, and the notes in words. */
 export default function ImageNotes({
   item,
   path,
@@ -195,19 +196,19 @@ export default function ImageNotes({
   const attach = async () => {
     await writes.current
     const kept = latest.current.kind === "read" ? latest.current.sidecar : null
-    const { picture, size } = await readPicture()
+    const { picture, hash: current, size } = await readPicture()
     const refusal = imageRefusal({ size, type: picture.mimeType })
     if (refusal) return toast.error(refusal)
     const original: ImageAttachment = { id: randomId(), kind: "image", name, size, ...picture }
-    const list = kept?.notes.flatMap((note) => note.marks) ?? []
+    const matches = kept?.source.sha256 === current
+    // Marks made on another version of the image would be drawn where they no longer belong.
+    const list = matches ? kept.notes.flatMap((note) => note.marks) : []
     const marked = list.length ? await withMarks(original, list) : null
     const composite: ImageAttachment[] =
       marked && original.size + marked.size <= MAX_ATTACHMENT_BYTES
         ? [{ id: randomId(), kind: "image", name: `${name}${WITH_MARKS}`, size: marked.size, mimeType: marked.mimeType, data: marked.data }]
         : []
-    const described = kept
-      ? [{ ...textAttachment(describeSidecar(kept, kept.source.sha256 === hash ? "matches" : "changed")), name: notesName(name) }]
-      : []
+    const described = kept ? [{ ...textAttachment(describeSidecar(kept, matches ? "matches" : "changed")), name: notesName(name) }] : []
     addToChat(original, ...composite, ...described)
   }
 
