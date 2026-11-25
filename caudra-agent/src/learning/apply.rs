@@ -3,12 +3,15 @@
 //! each change so it can be reverted. The model never writes a file.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use caudra_config::LearningTarget;
+use caudra_storage::StateDir;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::SessionId;
 use caudra_storage::learning::LearningEdit;
+use caudra_storage::memory_collections::{Collection, GLOBAL_DIR};
 use caudra_storage::memory_journal::EntryOrigin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +21,7 @@ use super::targets::{
     BLOCK_CLOSE, BLOCK_OPEN, InstructionFile, MAX_BULLET_BYTES, MAX_BULLETS, Written, bullets,
     ensure_ignored,
 };
+use crate::memory::global::GlobalStore;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, note_name};
 use crate::permissions::review::redact_text;
 
@@ -37,7 +41,10 @@ pub const CONFLICT: &str = "the file changed while the run was learning";
 pub const BAD_NAME: &str = "not a valid note name";
 pub const DUPLICATE: &str = "repeats another bullet";
 pub const UNKNOWN_NOTE: &str = "names a memory note that does not exist";
+pub const GLOBAL_EXISTS: &str = "would rewrite a global note the learner cannot read";
 const COMMENT_OPEN: &str = "<!--";
+/// Joins `global`, a collection and a note name into a learned note's path.
+const GLOBAL_PATH_SEPARATOR: char = '/';
 
 /// The shape a learner reports in, given to it as its `output_schema`.
 pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -67,6 +74,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                         "name": {"type": "string"},
                         "content": {"type": "string"},
                         "evidence": evidence,
+                        "scope": {"type": "string", "enum": ["project", "global"]},
                     },
                     "required": ["name", "content", "evidence"],
                 },
@@ -126,6 +134,18 @@ pub struct NoteItem {
     pub content: String,
     #[serde(default)]
     pub evidence: Vec<String>,
+    #[serde(default)]
+    pub scope: NoteScope,
+}
+
+/// Where a learned note goes: the project's memory, or the global collection
+/// the project writes to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteScope {
+    #[default]
+    Project,
+    Global,
 }
 
 /// `None` leaves a target's block as it is.
@@ -224,6 +244,7 @@ pub struct NotePlan {
     pub name: String,
     pub content: String,
     pub evidence: Vec<String>,
+    pub scope: NoteScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,15 +288,18 @@ impl RunCounts {
 }
 
 /// Checks the report against the files the learner was shown, the targets
-/// enabled here, and the names of the live memory notes, `None` when memory
-/// is not a target. An invalid item is dropped and the rest stand.
+/// enabled here, the names of the live memory notes, `None` when memory is
+/// not a target, and the names of the live notes in the collection global
+/// notes go to, `None` when the learner may not write there. A global note
+/// only adds: the learner cannot read the collection, so it never rewrites
+/// one of its notes. An invalid item is dropped and the rest stand.
 pub fn validate(
     report: &Report,
     files: &[InstructionFile],
     notes: Option<&HashSet<String>>,
+    global_notes: Option<&HashSet<String>>,
     evidence: &Evidence,
 ) -> Plan {
-    let memory_enabled = notes.is_some();
     let mut plan = Plan::default();
     for (target, block) in report.blocks() {
         let Some(file) = files.iter().find(|file| file.target == target) else {
@@ -303,16 +327,26 @@ pub fn validate(
         ));
     }
     for note in &report.memory {
-        let target = LearningTarget::Memory;
+        let (target, existing) = match note.scope {
+            NoteScope::Project => (LearningTarget::Memory, notes),
+            NoteScope::Global => (LearningTarget::Global, global_notes),
+        };
         let content = note.content.trim();
-        let reason = match () {
-            _ if !memory_enabled => Some(UNAVAILABLE),
-            _ if note_name(&note.name).is_err() => Some(BAD_NAME),
+        let reason = match (existing, note_name(&note.name)) {
+            (None, _) => Some(UNAVAILABLE),
+            (_, Err(_)) => Some(BAD_NAME),
+            // A project note named like a global one would be reverted there.
+            (Some(existing), Ok(name)) => match note.scope {
+                NoteScope::Project => global_note(&name).map(|_| BAD_NAME),
+                NoteScope::Global => existing.contains(&name).then_some(GLOBAL_EXISTS),
+            },
+        }
+        .or(match () {
             _ if content.is_empty() => Some(EMPTY),
             _ if content.len() > MAX_NOTE_BYTES => Some(TOO_LONG),
             _ if redact_text(content) != content => Some(SECRET),
             _ => None,
-        };
+        });
         plan.proposed += 1;
         let (sessions, cited) = evidence.sessions(&note.evidence);
         match reason.or((sessions == 0).then_some(NO_EVIDENCE)) {
@@ -321,6 +355,7 @@ pub fn validate(
                 name: note.name.clone(),
                 content: format!("{content}\n"),
                 evidence: cited,
+                scope: note.scope,
             }),
         }
     }
@@ -432,12 +467,14 @@ impl Applied {
 }
 
 /// Applies the plan: each block through a compare-and-write against the file
-/// the learner was shown, each note through the journal as `run`'s. The local
-/// file is kept out of version control before anything is written to it.
+/// the learner was shown, each note through the journal as `run`'s, a global
+/// one into `global`'s. The local file is kept out of version control before
+/// anything is written to it.
 pub fn apply(
     plan: &Plan,
     files: &[InstructionFile],
     memory: Option<&MemoryStore>,
+    global: Option<&GlobalStore>,
     run: i64,
 ) -> Result<Applied, ApplyError> {
     let mut applied = Applied::default();
@@ -470,10 +507,16 @@ pub fn apply(
             }
         }
     }
-    let Some(memory) = memory else {
-        return Ok(applied);
-    };
     for note in &plan.notes {
+        let name = note_name(&note.name)?;
+        let (memory, path) = match (note.scope, memory, global) {
+            (NoteScope::Project, Some(memory), _) => (memory, name),
+            (NoteScope::Global, _, Some(global)) => (
+                &*global.store,
+                format!("{}{GLOBAL_PATH_SEPARATOR}{name}", global.collection.scope()),
+            ),
+            _ => continue,
+        };
         let before = note_body(memory, &note.name)?;
         if memory
             .write(&note.name, &note.content, &EntryOrigin::Learner(run))?
@@ -484,7 +527,7 @@ pub fn apply(
             applied.counts.applied += 1;
             applied.edits.push(LearningEdit {
                 target: LearningTarget::Memory.as_str().to_owned(),
-                path: note_name(&note.name)?,
+                path,
                 before,
                 after: Some(note.content.clone()),
                 evidence: evidence_json(&note.evidence),
@@ -502,8 +545,33 @@ pub enum Reverted {
     Changed,
 }
 
+/// The collection and note name a learned note's path holds as
+/// `global/<collection>/<name>`, `None` for a project note.
+pub fn global_note(path: &str) -> Option<(Collection, &str)> {
+    let rest = path
+        .strip_prefix(GLOBAL_DIR)?
+        .strip_prefix(GLOBAL_PATH_SEPARATOR)?;
+    let (collection, name) = rest.split_once(GLOBAL_PATH_SEPARATOR)?;
+    Some((Collection::new(collection).ok()?, name))
+}
+
+/// The memory holding the note a learned edit's `path` names: a global
+/// collection's, or the project's at `cwd`.
+pub fn note_store(
+    path: &str,
+    state: &StateDir,
+    cwd: &Path,
+    global_dir: Option<&Path>,
+) -> Result<Arc<MemoryStore>, MemoryError> {
+    match global_note(path) {
+        Some((collection, _)) => MemoryStore::global(state, &collection, global_dir),
+        None => MemoryStore::for_cwd(state, cwd),
+    }
+}
+
 /// Undoes one edit, provided what it wrote is still there: a block gets its
 /// old bullets back, a note its old body, and a note the run created goes.
+/// A note's edit needs `memory` to be the store [`note_store`] names.
 pub fn revert(
     edit: &LearningEdit,
     memory: Option<&MemoryStore>,
@@ -517,14 +585,15 @@ pub fn revert(
         let Some(memory) = memory else {
             return Ok(Reverted::Changed);
         };
-        let current = note_body(memory, &edit.path)?;
+        let name = global_note(&edit.path).map_or(edit.path.as_str(), |(_, name)| name);
+        let current = note_body(memory, name)?;
         let written = edit.after.as_deref().map(journal_body);
         if current.as_deref().map(journal_body) != written {
             return Ok(Reverted::Changed);
         }
         match &edit.before {
-            Some(before) => memory.write(&edit.path, before, origin)?,
-            None => memory.delete(&edit.path, origin)?,
+            Some(before) => memory.write(name, before, origin)?,
+            None => memory.delete(name, origin)?,
         };
         return Ok(Reverted::Reverted);
     }
@@ -576,6 +645,7 @@ mod tests {
 
     use super::*;
     use crate::learning::targets::target_path;
+    use crate::memory::store::collection_dir;
 
     const RULE: &str = "Run cargo nextest, never cargo test";
     const OTHER_RULE: &str = "Regenerate docs with make gen-docs";
@@ -588,6 +658,10 @@ mod tests {
     const OTHER_NOTE: &str = "build.md";
     const UNSUPPORTED_NOTE: &str = "guess.md";
     const CONTRADICTION: &str = "the team moved to make test";
+    const COLLECTION: &str = "work";
+    const GLOBAL_SCOPE: &str = "global/work";
+    const GLOBAL_LOOKALIKE: &str = "global/work/testing.md";
+    const PROJECT: &str = "/work/project";
 
     fn reference(session: SessionId) -> HistoryRef {
         HistoryRef {
@@ -645,6 +719,7 @@ mod tests {
             &report,
             &[file(&dir, target, None)],
             Some(&HashSet::new()),
+            None,
             &evidence,
         );
 
@@ -665,7 +740,7 @@ mod tests {
         let report = block_report(LearningTarget::Project, text, cited);
         let files = [file(&dir, LearningTarget::Project, None)];
 
-        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), None, &evidence);
 
         assert!(plan.blocks[0].bullets.is_empty());
         assert_eq!(plan.dropped[0].reason, reason);
@@ -678,7 +753,13 @@ mod tests {
         let files = [file(&dir, LearningTarget::Project, Some(&existing))];
         let report = block_report(LearningTarget::Project, RULE, Vec::new());
 
-        let plan = validate(&report, &files, Some(&HashSet::new()), &Evidence::default());
+        let plan = validate(
+            &report,
+            &files,
+            Some(&HashSet::new()),
+            None,
+            &Evidence::default(),
+        );
 
         assert_eq!(plan.blocks[0].bullets, vec![RULE.to_owned()]);
     }
@@ -695,10 +776,10 @@ mod tests {
         report.instructions.local = block_report(LearningTarget::Local, OTHER_RULE, refs)
             .instructions
             .local;
-        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), None, &evidence);
         fs::write(&files[0].path, OTHER_RULE).unwrap();
 
-        let applied = apply(&plan, &files, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1).unwrap();
 
         assert_eq!(applied.conflicts, vec![LearningTarget::Project]);
         assert_eq!(applied.counts.conflicted, 1);
@@ -721,10 +802,11 @@ mod tests {
             &block_report(target, RULE, refs),
             &files,
             Some(&HashSet::new()),
+            None,
             &evidence,
         );
 
-        let applied = apply(&plan, &files, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1).unwrap();
 
         assert_eq!(applied.count(target), 1);
         assert_eq!(
@@ -745,9 +827,15 @@ mod tests {
         let mut report = Report::default();
         report.instructions.project = Some(Block::default());
         report.instructions.local = Some(Block::default());
-        let plan = validate(&report, &files, Some(&HashSet::new()), &Evidence::default());
+        let plan = validate(
+            &report,
+            &files,
+            Some(&HashSet::new()),
+            None,
+            &Evidence::default(),
+        );
 
-        let applied = apply(&plan, &files, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1).unwrap();
 
         assert!(applied.edits.is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -762,9 +850,10 @@ mod tests {
             &block_report(LearningTarget::Local, RULE, refs),
             &files,
             Some(&HashSet::new()),
+            None,
             &evidence,
         );
-        let applied = apply(&plan, &files, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1).unwrap();
         let origin = EntryOrigin::External;
 
         let reverted = revert(&applied.edits[0], None, &origin).unwrap();
@@ -788,12 +877,13 @@ mod tests {
                 name: NOTE.to_owned(),
                 content: NOTE_BODY.to_owned(),
                 evidence: refs,
+                scope: NoteScope::Project,
             }],
             ..Report::default()
         };
-        let plan = validate(&report, &[], Some(&HashSet::new()), &evidence);
+        let plan = validate(&report, &[], Some(&HashSet::new()), None, &evidence);
 
-        let applied = apply(&plan, &[], Some(&memory), 7).unwrap();
+        let applied = apply(&plan, &[], Some(&memory), None, 7).unwrap();
 
         let entries = memory.journal().current(memory.scope()).unwrap();
         assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(7));
@@ -802,11 +892,82 @@ mod tests {
         assert!(note_body(&memory, NOTE).unwrap().is_none());
     }
 
+    #[test]
+    fn a_global_note_is_written_into_the_collection_and_reverted_away() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let collection = Collection::new(COLLECTION).unwrap();
+        let global = GlobalStore {
+            store: MemoryStore::global(&state, &collection, None).unwrap(),
+            collection: collection.clone(),
+        };
+        let (evidence, refs) = evidence();
+        let report = Report {
+            memory: vec![NoteItem {
+                scope: NoteScope::Global,
+                ..note(NOTE, refs)
+            }],
+            ..Report::default()
+        };
+        let plan = validate(&report, &[], None, Some(&HashSet::new()), &evidence);
+
+        let applied = apply(&plan, &[], None, Some(&global), 7).unwrap();
+
+        let file = collection_dir(&state, &collection, None).join(NOTE);
+        assert_eq!(fs::read_to_string(&file).unwrap(), format!("{NOTE_BODY}\n"));
+        let entries = global.store.journal().current(GLOBAL_SCOPE).unwrap();
+        assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(7));
+        let edit = &applied.edits[0];
+        let store = note_store(&edit.path, &state, Path::new(PROJECT), None).unwrap();
+        assert_eq!(store.scope(), GLOBAL_SCOPE);
+        let reverted = revert(edit, Some(&store), &EntryOrigin::External);
+        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        assert!(!file.exists());
+        assert!(note_body(&global.store, NOTE).unwrap().is_none());
+    }
+
+    #[test_case(NoteScope::Global, OTHER_NOTE, true, None ; "a_new_global_note")]
+    #[test_case(NoteScope::Global, OTHER_NOTE, false, Some(UNAVAILABLE) ; "global_notes_off")]
+    #[test_case(NoteScope::Global, NOTE, true, Some(GLOBAL_EXISTS) ; "a_global_note_that_exists")]
+    #[test_case(NoteScope::Project, GLOBAL_LOOKALIKE, true, Some(BAD_NAME) ; "a_project_note_named_like_a_global_one")]
+    fn a_global_note_only_adds_where_it_may(
+        scope: NoteScope,
+        name: &str,
+        enabled: bool,
+        dropped: Option<&str>,
+    ) {
+        let (evidence, refs) = evidence();
+        let report = Report {
+            memory: vec![NoteItem {
+                scope,
+                ..note(name, refs)
+            }],
+            ..Report::default()
+        };
+        let existing = HashSet::from([NOTE.to_owned()]);
+
+        let plan = validate(
+            &report,
+            &[],
+            Some(&HashSet::new()),
+            enabled.then_some(&existing),
+            &evidence,
+        );
+
+        let reasons: Vec<&str> = plan
+            .dropped
+            .iter()
+            .map(|item| item.reason.as_str())
+            .collect();
+        assert_eq!(reasons, Vec::from_iter(dropped));
+    }
+
     fn note(name: &str, evidence: Vec<String>) -> NoteItem {
         NoteItem {
             name: name.to_owned(),
             content: NOTE_BODY.to_owned(),
             evidence,
+            scope: NoteScope::Project,
         }
     }
 
@@ -833,9 +994,9 @@ mod tests {
             note(OTHER_NOTE, refs),
             note(UNSUPPORTED_NOTE, Vec::new()),
         ];
-        let plan = validate(&report, &files, Some(&HashSet::new()), &evidence);
+        let plan = validate(&report, &files, Some(&HashSet::new()), None, &evidence);
 
-        let applied = apply(&plan, &files, Some(&memory), 1).unwrap();
+        let applied = apply(&plan, &files, Some(&memory), None, 1).unwrap();
 
         assert_eq!(
             applied.counts,
@@ -872,7 +1033,7 @@ mod tests {
         };
         let notes = HashSet::from([NOTE.to_owned()]);
 
-        let plan = validate(&report, &[], Some(&notes), &evidence);
+        let plan = validate(&report, &[], Some(&notes), None, &evidence);
 
         let reasons: Vec<&str> = plan
             .dropped

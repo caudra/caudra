@@ -85,6 +85,7 @@ struct LearnPlace {
     project: Option<String>,
     /// Memory on this machine: a remote session's notes are not ours to revert.
     local: bool,
+    global_dir: Option<PathBuf>,
 }
 
 impl LearnPlace {
@@ -94,11 +95,12 @@ impl LearnPlace {
             .unwrap_or_else(|| HistoryProject::local(&self.cwd).label)
     }
 
-    fn memory(&self) -> Option<Arc<MemoryStore>> {
+    /// The project's memory, or the global collection, holding the note at `path`.
+    fn memory(&self, path: &str) -> Option<Arc<MemoryStore>> {
         if !self.local {
             return None;
         }
-        MemoryStore::for_cwd(&self.state, &self.cwd)
+        apply::note_store(path, &self.state, &self.cwd, self.global_dir.as_deref())
             .inspect_err(|error| warn!(%error, "memory not opened to revert a learned note"))
             .ok()
     }
@@ -123,6 +125,7 @@ impl App {
                 .learner_handle()
                 .map(|handle| handle.project().to_owned()),
             local: self.workspace_session.is_none(),
+            global_dir: self.memory_config.global_dir.clone(),
         }
     }
 
@@ -348,10 +351,10 @@ fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, Session
 /// Reverted as this session's edit, and recorded only when the file or note
 /// still held what the run wrote.
 fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session: String) -> String {
-    let memory = (edit.edit.target == LearningTarget::Memory.as_str())
-        .then(|| place.memory())
-        .flatten();
     let path = &edit.edit.path;
+    let memory = (edit.edit.target == LearningTarget::Memory.as_str())
+        .then(|| place.memory(path))
+        .flatten();
     match apply::revert(
         &edit.edit,
         memory.as_deref(),
@@ -376,12 +379,15 @@ mod tests {
     use caudra_agent::learning::pump::LEARNED;
     use caudra_agent::learning::targets::{InstructionFile, bullets};
     use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
+    use caudra_agent::memory::store::{MemoryStore, collection_dir};
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::{AgentEvent, StoredSession};
     use caudra_config::{LearningTarget, PermissionsConfig};
     use caudra_providers::Message;
     use caudra_storage::StateDir;
     use caudra_storage::learning::{FinishedRun, LearningEdit, LearningStore};
+    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::memory_journal::EntryOrigin;
     use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
     use test_case::test_case;
 
@@ -398,6 +404,8 @@ mod tests {
 
     const ORIGINAL: &str = "# Rules\n";
     const LEARNED_BULLET: &str = "Run make check before committing";
+    const NOTE: &str = "shell.md";
+    const LEARNED_NOTE: &str = "# Shell\n\nThe user runs fish.\n";
     const OWNER: &str = "test-learner";
     const LEASE_MS: i64 = 60_000;
     const NO_EVIDENCE: &str = "[]";
@@ -411,6 +419,7 @@ mod tests {
     fn seeded_run(
         state: &StateDir,
         project: &str,
+        target: LearningTarget,
         path: &str,
         after: String,
         transcript: Option<String>,
@@ -430,7 +439,7 @@ mod tests {
             contradicted: "[]".to_owned(),
             through_ms: Some(2),
             edits: vec![LearningEdit {
-                target: LearningTarget::Project.as_str().to_owned(),
+                target: target.as_str().to_owned(),
                 path: path.to_owned(),
                 before: Some(ORIGINAL.to_owned()),
                 after: Some(after),
@@ -454,7 +463,14 @@ mod tests {
         let after = file.rewritten(&[LEARNED_BULLET.to_owned()]);
         fs::write(&agents, &after).expect("learned block");
         let project = HistoryProject::local(root.path()).label;
-        let run = seeded_run(&state, &project, &agents.display().to_string(), after, None);
+        let run = seeded_run(
+            &state,
+            &project,
+            LearningTarget::Project,
+            &agents.display().to_string(),
+            after,
+            None,
+        );
         let mut app = test_app();
         app.storage = state.clone();
         app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
@@ -484,6 +500,45 @@ mod tests {
                 .handle_key(KeyEvent::from(KeyCode::Char('u'))),
             LearnAction::Flash(ALREADY_REVERTED)
         );
+    }
+
+    #[test]
+    fn revert_restores_a_global_note_in_its_collection() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let collection = Collection::fallback();
+        let global = MemoryStore::global(&state, &collection, None).expect("collection");
+        global
+            .write(NOTE, LEARNED_NOTE, &EntryOrigin::Learner(1))
+            .expect("learned note");
+        let path = format!("{}/{NOTE}", collection.scope());
+        let project = HistoryProject::local(root.path()).label;
+        seeded_run(
+            &state,
+            &project,
+            LearningTarget::Memory,
+            &path,
+            LEARNED_NOTE.to_owned(),
+            None,
+        );
+        let mut app = test_app();
+        app.storage = state.clone();
+        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
+
+        app.open_learn_inspector();
+        app.await_learn_reply();
+        let revert = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('u')));
+        app.handle_learn_action(revert);
+        app.await_learn_reply();
+
+        let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
+        assert_eq!(flash, format!("{REVERTED}{path}"));
+        let file = collection_dir(&state, &collection, None).join(NOTE);
+        assert_eq!(fs::read_to_string(file).expect("note"), ORIGINAL);
+        let project_notes = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
+        assert_eq!(project_notes.live_count().expect("count"), 0);
     }
 
     #[test]
@@ -596,7 +651,14 @@ mod tests {
         let state = StateDir::from_path(root.path().join("state"));
         let project = HistoryProject::local(root.path()).label;
         let json = transcript.map(|messages| serde_json::to_string(&messages).expect("json"));
-        let run = seeded_run(&state, &project, ORIGINAL, ORIGINAL.to_owned(), json);
+        let run = seeded_run(
+            &state,
+            &project,
+            LearningTarget::Project,
+            ORIGINAL,
+            ORIGINAL.to_owned(),
+            json,
+        );
         let mut app = test_app();
         app.storage = state;
         app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();

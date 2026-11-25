@@ -6,12 +6,12 @@
 //! The cursor moves only for a run that finished and applied all it could,
 //! so a failed or conflicting run leaves its history for the next one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use caudra_config::LearningTarget;
 use caudra_config::decisions::FeatureMode;
+use caudra_config::{LearningTarget, MemoryConfig};
 use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
@@ -34,7 +34,8 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
-use crate::memory::store::{MemoryStore, now_ms};
+use crate::memory::global::{self, GlobalStore};
+use crate::memory::store::{MemoryStore, Source, now_ms};
 use crate::session::control::LearnerControl;
 use crate::tools::LockKey;
 use crate::types::AgentEvent;
@@ -569,14 +570,30 @@ impl Shared {
         scope: &HistoryScope,
     ) -> Result<Recorded, LearnError> {
         let evidence = self.evidence(report, scope).await?;
-        let notes = match &memory {
-            Some(memory) => {
-                let memory = Arc::clone(memory);
-                Some(smol::unblock(move || apply::note_names(&memory)).await?)
-            }
-            None => None,
+        let (notes, global_notes, global) = {
+            let memory = memory.clone();
+            let (targets, state) = (self.deps.targets.clone(), self.deps.state.clone());
+            let (config, cwd) = (self.host.config.memory.clone(), self.deps.cwd.clone());
+            smol::unblock(move || {
+                let global = global_target(&targets, memory.as_deref(), &state, &config, &cwd);
+                Ok::<_, LearnError>((
+                    memory.as_deref().map(apply::note_names).transpose()?,
+                    global
+                        .as_ref()
+                        .map(|global| apply::note_names(&global.store))
+                        .transpose()?,
+                    global,
+                ))
+            })
+            .await?
         };
-        let plan = apply::validate(report, &files, notes.as_ref(), &evidence);
+        let plan = apply::validate(
+            report,
+            &files,
+            notes.as_ref(),
+            global_notes.as_ref(),
+            &evidence,
+        );
         let writes: Vec<LockKey> = files
             .iter()
             .map(|file| LockKey::Local(file.path.clone()))
@@ -584,8 +601,10 @@ impl Shared {
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
         let dropped = serde_json::to_string(&plan.dropped).unwrap_or_default();
         let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
-        let applied =
-            smol::unblock(move || apply::apply(&plan, &files, memory.as_deref(), run_id)).await?;
+        let applied = smol::unblock(move || {
+            apply::apply(&plan, &files, memory.as_deref(), global.as_ref(), run_id)
+        })
+        .await?;
         Ok(Recorded {
             applied,
             dropped,
@@ -753,6 +772,28 @@ struct Recorded {
     contradicted: String,
 }
 
+/// The collection a run writes global notes to: the project's write target,
+/// when the global and memory targets are both on, project memory lives on
+/// this machine, and the collection's folder is there.
+fn global_target(
+    targets: &[LearningTarget],
+    memory: Option<&MemoryStore>,
+    state: &StateDir,
+    config: &MemoryConfig,
+    cwd: &Path,
+) -> Option<GlobalStore> {
+    if !targets.contains(&LearningTarget::Global) || !matches!(memory?.source(), Source::Local(_)) {
+        return None;
+    }
+    let collection = global::visible(config, cwd).into_iter().next()?;
+    let store = MemoryStore::global(state, &collection, config.global_dir.as_deref())
+        .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
+        .ok()?;
+    store
+        .available()
+        .then_some(GlobalStore { collection, store })
+}
+
 /// A run that needed no learner: the cursor moves to the digest's end.
 fn idle(outcome: &str, summary: String, digest: &Digest, counts: RunCounts) -> FinishedRun {
     FinishedRun {
@@ -807,6 +848,9 @@ mod tests {
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::local_documents::LocalDocumentStore;
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_workspace::ProjectKey;
     use test_case::test_case;
 
     use super::*;
@@ -814,6 +858,7 @@ mod tests {
     use crate::learning::digest::Signal;
 
     const NOW_MS: i64 = 1_767_225_600_000;
+    const DOCUMENT_PROJECT: &str = "learned-project";
     const ITEMS: usize = 2 * MAX_MISSES;
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
 
@@ -954,6 +999,46 @@ mod tests {
     #[test_case(true, EMPTY_MEMORY_RUNS_PER_DAY => MIN_USER_MESSAGES ; "no_notes_after_the_early_runs")]
     fn how_many_messages_a_run_waits_for(empty_memory: bool, runs_today: usize) -> usize {
         min_user_messages(empty_memory, runs_today)
+    }
+
+    /// Where a test run's project notes live.
+    enum Notes {
+        Off,
+        Local,
+        Documents,
+    }
+
+    #[test_case(Notes::Local, &[LearningTarget::Memory, LearningTarget::Global] => Some(DEFAULT_COLLECTION.to_owned()) ; "local_memory_and_both_targets")]
+    #[test_case(Notes::Local, &[LearningTarget::Memory] => None ; "the_global_target_off")]
+    #[test_case(Notes::Off, &[LearningTarget::Global] => None ; "the_memory_target_off")]
+    #[test_case(Notes::Documents, &[LearningTarget::Memory, LearningTarget::Global] => None ; "a_document_store_session")]
+    fn global_notes_go_to_the_write_target_only_beside_local_memory(
+        notes: Notes,
+        targets: &[LearningTarget],
+    ) -> Option<String> {
+        let root = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(root.path().join("state"));
+        let memory = match notes {
+            Notes::Off => None,
+            Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
+            Notes::Documents => Some(
+                MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(
+                    state.clone(),
+                    root.path(),
+                    ProjectKey::new(DOCUMENT_PROJECT).unwrap(),
+                )))
+                .unwrap(),
+            ),
+        };
+
+        global_target(
+            targets,
+            memory.as_deref(),
+            &state,
+            &MemoryConfig::default(),
+            root.path(),
+        )
+        .map(|global| global.collection.to_string())
     }
 
     #[test]

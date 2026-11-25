@@ -142,7 +142,7 @@ The view carries the visible collections after the project's lines, write target
 
 The `memory` tool takes `scope: "global"` with every command. Without `collection`, a call acts on the write target. `collection` names another visible collection to view, zoom, search or read. `write` and `delete` go only to the write target. Entries that other sessions add to a collection reach the model through the `# Memory updated` reminder, as rows that start with `[global <name>]`.
 
-A remote workspace sees no collections.
+A remote workspace sees no collections. The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to the write target.
 
 The decision engine reads only project notes unless you set `global_decisions = true` in `[memory]`. Recall, search ranking and duplicate advice then cover the collections the project sees as well, and recall pools their notes with the project's. When a project note and a global note share a name, recall names the project note.
 

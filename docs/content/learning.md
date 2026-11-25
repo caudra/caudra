@@ -57,6 +57,8 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project |
 | `memory` | Project memory notes | Detail too long or narrow for an always-loaded file |
 
+With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the collection the project writes to. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note for a remote session or while the collection's folder is missing.
+
 In each instruction file, the learner owns one block between two markers. It never edits text outside them:
 
 ```markdown

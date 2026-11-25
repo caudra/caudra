@@ -236,6 +236,7 @@ fn score(case: &Case, report: &Report, digest: &Digest) -> Score {
         report,
         &files,
         Some(&notes),
+        None,
         &Evidence::new(references(digest)),
     );
     let passed = passed(&plan);

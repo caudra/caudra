@@ -26,6 +26,9 @@ hand-written part of an instruction file or the memory view already says; or gue
 - `memory`: project memory notes, for detail too long or narrow for an always-loaded file, such as
   how-tos, decisions and their reasons, and gotchas with their fixes. Name a note `topic.md`.
   Writing a name that exists rewrites that note, so read it first and keep what still holds.
+  When `global` is enabled too, a note true in any project, about how this user works or their
+  machine and tools, takes `"scope": "global"` and goes to their global memory. You cannot read
+  that memory, so give a global note a name of its own.
 
 Each instruction file holds one block of at most 12 bullets, one line of at most 240 bytes each.
 Reporting a target replaces its whole block with your bullets, so repeat every existing bullet you
