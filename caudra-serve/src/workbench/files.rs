@@ -26,9 +26,9 @@ use crate::routes::NO_SNIFF;
 
 pub(super) use caudra_diff::wire::content_hash as hash;
 
-const STALE: &str = "The file changed since it was read; reload it before saving";
+pub(super) const STALE: &str = "The file changed since it was read; reload it before saving";
 pub(super) const DIRECTORY_CONTENTS: &str = "A folder cannot be created with contents";
-const EMPTY_PATH: &str = "A file path is required";
+pub(super) const EMPTY_PATH: &str = "A file path is required";
 const RANGE_ERROR: &str = "Request one satisfiable bytes range";
 pub(crate) const BINARY_HEADER: HeaderName = HeaderName::from_static("x-caudra-binary");
 pub(crate) const HASH_HEADER: HeaderName = HeaderName::from_static("x-caudra-content-hash");

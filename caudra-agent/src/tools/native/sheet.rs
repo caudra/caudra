@@ -25,7 +25,7 @@ use crate::code::sheet::edit::{self, Planned, Refused};
 use crate::code::sheet::output::MAX_LISTED_CELLS;
 use crate::code::sheet::{
     MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
-    archive, read_workbook, within_bound,
+    XLSX_EXTENSION, archive, read_workbook, require_xlsx, within_bound,
 };
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -43,8 +43,6 @@ pub const NAME: &str = "sheet";
 pub const DESCRIPTION: &str =
     "Creates, edits and reads .xlsx workbooks for the `sheet` module of the `code` tool.";
 pub const UNAVAILABLE: &str = "sheet is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
-const XLSX_EXTENSION: &str = "xlsx";
-const ODS_EXTENSION: &str = "ods";
 const COPY_INFIX: &str = "edited";
 const NEW_FILE_MODE: u32 = 0o644;
 const ACTION_FIELD: &str = "action";
@@ -325,16 +323,8 @@ fn tool_error(error: SheetError) -> ToolError {
 /// Where a call on `path` reads or writes: the file itself, or the copy an edit of a file with
 /// features IronCalc drops writes.
 fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
+    require_xlsx(path)?;
     let shown = path.display().to_string();
-    match path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some(XLSX_EXTENSION) => {}
-        Some(ODS_EXTENSION) => return Err(SheetError::Ods(shown)),
-        _ => return Err(SheetError::NotXlsx(shown)),
-    }
     let exists = path.exists();
     match (action, exists) {
         (SheetAction::Create, true) => return Err(SheetError::Exists(shown)),
