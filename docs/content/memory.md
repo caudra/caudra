@@ -103,20 +103,20 @@ Sessions saved by this version that hold the new kinds of `memory` result, such 
 
 ## Who wrote a note and how it is used
 
-An entry that the `memory` tool writes records the model that wrote it. In the main session it also records the history item of the `write` call as its evidence. A subagent's write records only the model. An entry from the [learner](/docs/learning/) records the learner's model and the history items it drew the note from. An edit made outside Caudra and an imported note record neither.
+An entry that the `memory` tool writes records the model that wrote it. It also records the history item of the `write` call as its evidence, in the subagent's own conversation when a subagent wrote it. An entry from the [learner](/docs/learning/) records the learner's model and the history items it drew the note from. An edit made outside Caudra and an imported note record neither.
 
 Caudra also counts how each current note is used:
 
 - Each recall counts every note its reminder names.
-- A `read`, or a `zoom` with `n` = 1 on the note's newest entry, counts as a read once per session. Reading the note again in the same session adds nothing until Caudra restarts.
+- A `read`, or a `zoom` with `n` = 1 on the note's newest entry, counts as a read once per session. Reading the note again in the same session adds nothing, even after Caudra restarts.
 
-A [move](#moving-a-note) keeps the note's writer, evidence and counts. Deleting or [forgetting](#forget) a note drops its counts, and forgetting also drops the writer and evidence of every version. The [inspector](#the-inspector) shows all of it.
+A [move](#moving-a-note) keeps the note's writer, evidence and counts. A deleted note's counts are kept out of sight, so undoing the delete brings them back, and a new note written under its name starts from zero. [Forgetting](#forget) a note drops its counts, and the writer and evidence of every version. The [inspector](#the-inspector) shows all of it.
 
 ## Dreams and cue words
 
 A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire or confirm them. Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
 
-A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them, and deleting or forgetting the note drops them.
+A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them. Deleting the note hides them like its counts, and forgetting it drops them.
 
 ## When the view changes
 
@@ -289,4 +289,4 @@ A click selects a row, and a click on a chevron expands or collapses it. The whe
 
 Forgetting blanks the text of every version of the note in the journal and removes the note file. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
 
-The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. A transcript that read the note keeps its copy, and so does a view that a running session captured earlier.
+The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. It also drops what `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection. A session transcript that read the note keeps its copy, and so does a view that a running session captured earlier.

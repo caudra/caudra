@@ -87,7 +87,7 @@ Memory notes the learner writes are journaled with the origin `learner:<run>`, s
 
 ## Dreams
 
-A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and the [global collections](/docs/memory/#global-memory) the project sees. When `[memory] global_dir` is set, the collections can be shared with other machines, so dreams leave them alone.
+A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off, when `[memory] global_dir` is set, because other machines may share the collection then, and when the project's notes live in a document store. The decision features below read a collection's notes only with `[memory] global_decisions`.
 
 ### When a dream runs
 
@@ -102,9 +102,9 @@ Caudra first builds a worklist without a model. A note goes on it when one of th
 - Recall named it at least 5 times and nothing ever read it.
 - It is new since the last dream. The 2 older notes nearest it come with it.
 
-A dream rereads at most 6 notes, the most pressing first, and skips notes another dream is working on. When the worklist is empty, no dream runs and no model is called.
+A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When the worklist is empty, no dream runs and no model is called.
 
-While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether the newest history about each note read since the last dream contradicts it, and `memory_volatility` takes off the worklist the notes it judges stable. By default `memory_still_true` is in `advise`, so it only logs what it finds, and `memory_volatility` is in `enforce`. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether what you said most recently about each note read since the last dream contradicts it. `memory_volatility` takes off the worklist the notes it judges stable, and does not ask about a note again until it changes. By default `memory_still_true` is in `advise`, so it only logs what it finds, and `memory_volatility` is in `enforce`. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
 
 ### What a dream changes
 
@@ -118,7 +118,9 @@ The dreamer runs on the **Dream** model job. It reports at most 12 operations, a
 | `confirm` | Records that the note still holds, without changing it |
 | `keywords` | Gives a note up to 8 [cue words](/docs/memory/#dreams-and-cue-words) |
 
-`revise`, `merge`, `retire` and `confirm` cite history references from this project. A failed check of what the note names is enough for `revise` and `retire`. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, or you forgot it, Caudra leaves the operation out and counts it as conflicted. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items.
+`retire` and `confirm` cite history references from this project. `revise` cites them too, unless a check of what the note names failed. `merge` joins only notes the worklist found as one group of possible duplicates, and none that `memory_duplicates` judged distinct. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, even in its file on disk, or you forgot it, Caudra leaves the operation out and counts it as conflicted. An operation that fails is counted as failed, and the others still apply. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items.
+
+A `revise`, `merge` or `retire` that changes a note you wrote or edited outside Caudra, imported, or brought back by undoing a dream is only proposed. `/learn` shows it as `proposed` until you accept or reject it.
 
 Notes a dream writes or retires are journaled with the origin `dream:<run>`. A retired note is a delete in the journal, so `zoom` still reaches its earlier versions.
 
@@ -128,7 +130,7 @@ A dream may make 18 calls, counting each `code` snippet and each `history` call 
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
 
-`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons. A line under each run counts the learner's items: proposed, applied, already written, conflicted because the file changed, and dropped, by reason. It also counts the digest items the pre-screen screened out.
+`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons. A line under each run counts the learner's items: proposed, applied, already written, conflicted because the file changed, and dropped, by reason. It also counts the digest items the pre-screen screened out, and a dream's failed operations and the proposals awaiting review.
 
 | Key | Action |
 | --- | --- |
@@ -138,11 +140,12 @@ When a run changes something, the status bar says so briefly. SDK clients receiv
 | `n` | Run now, ignoring the message count and the spacing between runs |
 | `u` | Revert the selected change, or the whole dream operation it belongs to |
 | `U` | Revert every operation of the selected dream run |
+| `a` / `x` | Accept or reject the selected proposed dream operation |
 | `p` | Pause or resume learning for this project |
 
 The selected note change shows as a unified diff. A dream's changes carry the number of their operation, such as `op 2`, because a merge changes several notes at once.
 
-A revert restores a block or note only while it still holds what the run wrote. A note the run created is deleted, and a note a dream retired comes back. A dream operation reverts whole, as one journal step, or not at all. Changes to the committed project file also show in git and the [workbench](/docs/workbench/), so you can review them before you commit.
+A revert restores a block or note only while it still holds what the run wrote. A note the run created is deleted, and a note a dream retired comes back. A dream operation reverts whole, as one journal step, or not at all, and so does a whole dream run: if a later change touched any note the run changed, `U` reverts nothing. Reverting a `confirm` puts back when the note was last found true. Notes a revert writes or brings back are journaled with the origin `revert:<run>`. Accepting a proposal applies it only while its notes still hold what the dream read. Changes to the committed project file also show in git and the [workbench](/docs/workbench/), so you can review them before you commit.
 
 The transcript shows the learner's conversation: the digest it was given, its `history` calls, and its report. A run in progress in this session updates live. Drag over the transcript to select a passage, and releasing the mouse button copies it. `Esc` goes back to the list. Caudra keeps the transcripts of each project's last 20 runs, compressed, so finished runs open from any session. Transcripts are never indexed for `history.search`.
 

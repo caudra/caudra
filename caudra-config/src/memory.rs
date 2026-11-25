@@ -87,7 +87,7 @@ impl MemoryConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted",
+            description: "A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted. Dreams never change the collections in this folder",
         },
         ConfigField {
             name: "global_decisions",
@@ -97,7 +97,7 @@ impl MemoryConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` may judge them. When off, the engine reads only project notes",
+            description: "Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` and a dream's decision features may judge them. When off, the engine reads only project notes",
         },
     ];
 
