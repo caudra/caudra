@@ -7,7 +7,7 @@ import type { PillTone } from "@/lib/state-tone"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS, needsUser, planLine, planProgress, sessionAttention, type Attention, type PlanLine } from "@/sessions/organization"
+import { attentionLabel, needsUser, planLine, planProgress, sessionAttention, sessionMode, type Attention, type PlanLine } from "@/sessions/organization"
 import { BLOCKERS, blockerDetail, finishedSinceLooked, waited, waitingSince } from "@/sessions/triage"
 import { nodeLabel, projectsOf, remoteMachines, useApp, type AppState } from "@/store"
 import { useServerName } from "~/servers/use-server-name"
@@ -64,6 +64,7 @@ function planTodos(line: PlanLine) {
 export function SessionRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
   const pill = useApp((state) => sessionAttention(state, session.id))
+  const mode = useApp((state) => sessionMode(state, session.id))
   const detail = useApp((state) => blockerDetail(state.sessions[session.id]))
   const heard = useApp((state) => state.heardWaiting[session.id])
   const serverName = useServerName()
@@ -100,7 +101,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
           onPress={() => router.push(chatHref(nodeOf(session), session.id))}
         >
           <View className="flex-row items-center gap-2">
-            <SessionGlyph pill={pill} pinned={session.pinned} />
+            <SessionGlyph pill={pill} pinned={session.pinned} mode={mode} />
             <Text numberOfLines={1} className="flex-1 text-base text-foreground">
               {title}
             </Text>
@@ -109,7 +110,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
                 <Icon icon={icons.mute} size="sm" className="text-muted-foreground" />
               </View>
             )}
-            {pill !== null && <StatusPill label={ATTENTION_LABELS[pill]} tone={ATTENTION_TONES[pill]} live={pill === "working"} />}
+            {pill !== null && <StatusPill label={attentionLabel(pill, mode)} tone={ATTENTION_TONES[pill]} live={pill === "working"} />}
           </View>
           <Text testID={blocker === null ? undefined : `blocker-${session.id}`} numberOfLines={2} className="text-sm text-muted-foreground">
             {lead !== null && <Text className={blocker === null ? undefined : "font-medium text-foreground"}>{lead}{PLACE_SEPARATOR}</Text>}

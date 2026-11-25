@@ -4,8 +4,10 @@ import { ActivityIndicator, Text, View } from "react-native"
 import { RETRY_NOW_FEATURE, type RuntimeState } from "@/acp/controls"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
+import type { AgentMode } from "@/events/stream"
 import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
+import { sessionMode } from "@/sessions/organization"
 import { activityOf } from "@/status/activity"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 import { SaidLine, SheetButton } from "~/asks/controls"
@@ -16,6 +18,10 @@ import { OpenSheet } from "~/chat/sheets"
 import { icons } from "~/ui/icons"
 
 const CLOCK_SEPARATOR = "· "
+const SPINNER_TONES: Record<AgentMode, string> = {
+  build: "accent-violet-600 dark:accent-violet-400",
+  plan: "accent-pink-600 dark:accent-pink-400",
+}
 
 function RetryControl({ sessionId, retry }: { sessionId: string; retry: NonNullable<RuntimeState["retry"]> }) {
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
@@ -46,6 +52,7 @@ export function RetryWait({ sessionId, children }: { sessionId: string; children
  * the reader. */
 export function ActivityLine({ session }: { session: ChatSession }) {
   const activity = activityOf(session)
+  const mode = useApp((state) => sessionMode(state, session.id))
   const open = useContext(OpenSheet)
   const { prefill } = session
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
@@ -55,7 +62,7 @@ export function ActivityLine({ session }: { session: ChatSession }) {
         <RetryWait sessionId={session.id}>
           <View testID="activity" className="min-h-6 flex-row items-center gap-2 pl-4">
             {activity.kind === "working" || activity.kind === "stopping" ? (
-              <ActivityIndicator size="small" colorClassName="accent-primary" />
+              <ActivityIndicator size="small" colorClassName={SPINNER_TONES[mode]} />
             ) : (
               <View className={`size-2 rounded-full ${activity.kind === "waiting" ? "bg-destructive" : "bg-muted-foreground"}`} />
             )}

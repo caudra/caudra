@@ -35,7 +35,7 @@ import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions
 import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
 import { RENAME_KEY } from "#web/sessions/rename-form"
-import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "#web/sessions/session-row"
+import { ARCHIVE, ARCHIVE_KEY, MODE_TONES, PIN_DRAG_TYPE } from "#web/sessions/session-row"
 import { NOT_LISTED, useActiveOutside, useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "#web/status/session-status"
 import type { ChatTarget } from "@/chat/reveal"
@@ -515,6 +515,19 @@ test("the working shelf stays folded as the user left it", async () => {
   } finally {
     localStorage.clear()
   }
+})
+
+test("a working session's spinner takes the colour of the mode its agent works in", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("builds", APP), listedIn("plans", DOCS)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { builds: statusOf("builds", "working"), plans: { ...statusOf("plans", "working"), mode: "plan" } } })
+
+  const container = mount(store, <SessionList />)
+
+  const spinner = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"] [data-testid="status-spinner"]`)!
+  expect(spinner("builds").dataset.mode).toBe("build")
+  expect(spinner("plans").dataset.mode).toBe("plan")
+  expect(spinner("plans").getAttribute("class")).toContain(MODE_TONES.plan)
 })
 
 test("switching to a session in the folded working shelf opens it, and the sidebar scrolls as little as it takes to show the row", async () => {

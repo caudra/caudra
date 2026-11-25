@@ -52,8 +52,10 @@ import {
   pinOrder,
   planLine,
   sessionAttention,
+  sessionMode,
   type Attention,
 } from "@/sessions/organization"
+import type { AgentMode } from "@/events/stream"
 import { SelectionContext } from "#web/sessions/selection"
 import {
   SessionHolder,
@@ -87,13 +89,19 @@ export function actionFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not change the session")
 }
 
+/** The colour of a working session's spinner, by the mode its agent works in, as the TUI marks them. */
+export const MODE_TONES: Record<AgentMode, string> = {
+  build: "text-violet-600 dark:text-violet-400",
+  plan: "text-pink-600 dark:text-pink-400",
+}
+
 export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   secret: "text-teal-600 dark:text-teal-400",
   input: "text-sky-600 dark:text-sky-400",
   plan: "text-fuchsia-600 dark:text-fuchsia-400",
   failed: "text-destructive",
-  working: "text-violet-600 dark:text-violet-400",
+  working: MODE_TONES.build,
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
 /** Leaves room for the row's actions button, and hides the word it covers
@@ -118,7 +126,7 @@ export function middleClickOpens(open: (session: ListedSession, where: "tab") =>
   }
 }
 
-export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
+export function Glyph({ pill, pinned, mode = "build" }: { pill: Attention | null; pinned: boolean; mode?: AgentMode }) {
   const tone = pill ? TONES[pill] : undefined
   switch (pill) {
     case "approval":
@@ -132,7 +140,7 @@ export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolea
     case "failed":
       return <CircleAlertIcon aria-hidden className={tone} />
     case "working":
-      return <LoaderCircleIcon aria-hidden className={cn(tone, "animate-spin")} data-testid="status-spinner" />
+      return <LoaderCircleIcon aria-hidden className={cn(MODE_TONES[mode], "animate-spin motion-reduce:animate-none")} data-testid="status-spinner" data-mode={mode} />
     case "unseen":
       return <CircleIcon aria-hidden className={cn(tone, "scale-50 fill-current")} />
     case null:
@@ -310,6 +318,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const { move } = usePinMove(session)
   const title = useSessionLabel(session)
   const attentive = stopping || needsUser(pill)
+  const mode = useApp((state) => sessionMode(state, session.id))
   const plan = useApp((state) => (attentive || pill === "working" ? planLine(state, session.id) : null))
   const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? null : updated
   const content = (
@@ -355,7 +364,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
-          <Glyph pill={pill} pinned={session.pinned === true} />
+          <Glyph pill={pill} pinned={session.pinned === true} mode={mode} />
           <span className={cn("min-w-0 flex-1 truncate", (needsUser(pill) || pill === "unseen") && "font-medium")}>
             {title}
           </span>

@@ -1,5 +1,5 @@
 import { expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { RefreshControl } from "react-native"
 import { router } from "expo-router"
 
@@ -8,7 +8,7 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS, planLabel, planLine, planProgress, planSteps } from "@/sessions/organization"
+import { ATTENTION_LABELS, planLabel, planLine, planProgress, planSteps, PLANNING } from "@/sessions/organization"
 import { BLOCKERS } from "@/sessions/triage"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { savedCopyText } from "~/servers/saved-copy-note"
@@ -200,6 +200,17 @@ function working(session: string): SessionStatus {
     todos: { items: PLAN_STEPS, first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_STEPS.length, focus: PLAN_DONE },
   }
 }
+
+test("a session that plans says so and spins in the plan colour, one that builds in the build colour", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE, OTHER], statuses: { [LIVE.id]: { ...working(LIVE.id), mode: "plan" }, [OTHER.id]: working(OTHER.id) } })
+  await show(store)
+
+  expect(screen.getByTestId(`session-${LIVE.id}`)).toHaveTextContent(PLANNING, { exact: false })
+  expect(screen.getByTestId(`session-${OTHER.id}`)).toHaveTextContent(ATTENTION_LABELS.working, { exact: false })
+  expect(within(screen.getByTestId(`session-${LIVE.id}`)).getByTestId("session-glyph-working-plan", { includeHiddenElements: true })).toBeOnTheScreen()
+  expect(within(screen.getByTestId(`session-${OTHER.id}`)).getByTestId("session-glyph-working-build", { includeHiddenElements: true })).toBeOnTheScreen()
+})
 
 test("a working session's row draws its plan as dots, and a tap on them lists the steps without opening the session", async () => {
   const store = quietStore()

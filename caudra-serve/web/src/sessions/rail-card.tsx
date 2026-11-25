@@ -11,7 +11,7 @@ import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
-import { age, ATTENTION_LABELS, JUST_NOW, planLine, type Attention } from "@/sessions/organization"
+import { age, attentionLabel, JUST_NOW, planLine, sessionMode, type Attention } from "@/sessions/organization"
 import { PlanLineage } from "#web/sessions/plan-line"
 import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
@@ -80,18 +80,19 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
   const first = session.firstPrompt?.trim()
   const last = session.lastPrompt?.trim()
   const stopping = status?.stopping === true
+  const mode = useApp((state) => sessionMode(state, session.id))
   return (
     <div className="flex flex-col gap-2 text-xs" data-testid="rail-card">
       <div className="flex items-start gap-2">
         <span className="flex h-4 shrink-0 items-center [&_svg]:size-3.5">
-          <Glyph pill={pill} pinned={session.pinned === true} />
+          <Glyph pill={pill} pinned={session.pinned === true} mode={mode} />
         </span>
         <span className="line-clamp-2 min-w-0 flex-1 font-medium break-words">{title}</span>
         {(stopping || pill) && (
           <StatusPill
             size="sm"
             tone={stopping ? "muted" : PILL_TONES[pill!]}
-            label={stopping ? STOPPING : ATTENTION_LABELS[pill!]}
+            label={stopping ? STOPPING : attentionLabel(pill!, mode)}
             className="shrink-0"
             data-testid="card-status"
           />
