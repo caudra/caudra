@@ -588,9 +588,10 @@ impl MemoryStore {
     /// The live notes that best match `query`, best first.
     pub fn search(&self, query: &str) -> Result<Vec<Hit>, MemoryError> {
         let current = self.journal().current(&self.scope)?;
+        let cues = self.cues()?;
         Ok(search::search(
             &search::terms(query),
-            current.iter().map(document),
+            current.iter().map(|entry| document(entry, &cues)),
         ))
     }
 
@@ -598,9 +599,10 @@ impl MemoryStore {
     /// with an excerpt of its body.
     pub fn search_pool(&self, query: &str) -> Result<Vec<Candidate>, MemoryError> {
         let current = self.journal().current(&self.scope)?;
+        let cues = self.cues()?;
         Ok(search::pool(
             &search::terms(query),
-            current.iter().map(document),
+            current.iter().map(|entry| document(entry, &cues)),
         ))
     }
 
@@ -613,9 +615,10 @@ impl MemoryStore {
         skip: impl Fn(&Document<'_>) -> bool,
     ) -> Result<Vec<Candidate>, MemoryError> {
         let current = self.journal().current(&self.scope)?;
+        let cues = self.cues()?;
         let documents = current
             .iter()
-            .map(document)
+            .map(|entry| document(entry, &cues))
             .filter(|document| !skip(document));
         Ok(search::related(words, documents, limit))
     }
@@ -856,12 +859,17 @@ fn leaf(meta: &EntryMeta, body: Option<String>) -> Leaf {
     }
 }
 
-pub(super) fn document(entry: &Entry) -> Document<'_> {
+/// `entry` as search reads it, with the cue words `cues` holds for it.
+pub(super) fn document<'a>(
+    entry: &'a Entry,
+    cues: &'a HashMap<String, Vec<String>>,
+) -> Document<'a> {
     Document {
         seq: entry.meta.seq,
         name: &entry.meta.name,
         heading: &entry.meta.heading,
         body: &entry.body,
+        cues: cues.get(&entry.meta.name).map_or(&[], Vec::as_slice),
     }
 }
 

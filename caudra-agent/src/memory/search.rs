@@ -42,6 +42,9 @@ pub struct Document<'a> {
     pub name: &'a str,
     pub heading: &'a str,
     pub body: &'a str,
+    /// Words a dream gave the note for requests its text does not use,
+    /// weighed like its name.
+    pub cues: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,12 +145,10 @@ pub fn related_tagged<'a, T>(
     let documents: Vec<(T, Document<'a>, BTreeSet<String>, BTreeSet<String>)> = documents
         .into_iter()
         .map(|(tag, document)| {
-            let titled = folded(
-                name_words(document.name)
-                    .iter()
-                    .chain(&significant_words(document.heading))
-                    .map(String::as_str),
-            );
+            let mut titled = name_words(document.name);
+            titled.extend(significant_words(document.heading));
+            titled.extend(document.cues.iter().flat_map(|cue| significant_words(cue)));
+            let titled = stems(&titled);
             let body = folded(significant_words(document.body).iter().map(String::as_str));
             (tag, document, titled, body)
         })
@@ -264,7 +265,9 @@ fn matching<'a>(
             let score: usize = terms
                 .iter()
                 .map(|term| {
-                    NAME_WEIGHT * usize::from(name.contains(term.as_str()))
+                    let named = name.contains(term.as_str())
+                        || document.cues.iter().any(|cue| cue.contains(term.as_str()));
+                    NAME_WEIGHT * usize::from(named)
                         + BODY_WEIGHT * usize::from(body.contains(term.as_str()))
                 })
                 .sum();
@@ -326,7 +329,34 @@ mod tests {
             name,
             heading: HEADING,
             body,
+            cues: &[],
         }
+    }
+
+    #[test]
+    fn a_cue_word_counts_like_the_name() {
+        let cues = ["publish".to_owned()];
+        let cued = Document {
+            cues: &cues,
+            ..document(0, "release.md", "Tag from main.")
+        };
+        let words = significant_words("publish the crate");
+
+        let related = related(&words, [cued, document(1, "notes.md", "publish")], 2);
+        let hits = search(
+            &terms("publish"),
+            [
+                document(2, "other.md", "Tag."),
+                Document {
+                    cues: &cues,
+                    ..document(3, "release.md", "Tag from main.")
+                },
+            ],
+        );
+
+        assert_eq!(related[0].hit.name, "release.md");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "release.md");
     }
 
     fn names(hits: &[Hit]) -> Vec<&str> {

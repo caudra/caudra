@@ -27,6 +27,8 @@ use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
 use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
+use caudra_storage::memory_journal::{EntryOrigin, Provenance};
 use jiff::civil;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
@@ -42,8 +44,8 @@ use super::output_pointers::{
 use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
-    PermissionAction, Screening, Withholding, learning_salience, memory_nudge, memory_scope, permission,
-    question_tool_nudge, questions, rerank_source_code_context, shell_effect,
+    PermissionAction, Screening, Withholding, learning_salience, memory_nudge, memory_scope,
+    permission, question_tool_nudge, questions, rerank_source_code_context, shell_effect,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
@@ -57,6 +59,7 @@ use crate::history::{self, PoolJudgement};
 use crate::memory::relevance::tests::note_store;
 use crate::memory::relevance::{self, Advice, Judge, MAX_RECALLED, RecallFocus, RecallQuery};
 use crate::memory::search::{Candidate, Hit};
+use crate::memory::store::MemoryStore;
 use crate::permissions::{PermissionResource, decision_state};
 use crate::types::{TodoItem, TodoPriority, TodoStatus};
 use crate::{CancelToken, SubagentTaskMode};
@@ -104,6 +107,9 @@ const NOTE_INVALID: &str = "a memory candidate needs a name, a heading and a bod
 const SCOPE_INVALID: &str = "a memory_scope case names an invalid scope or collection";
 const POOL_OUTSIDE_FIXTURE: &str = "the recall pool named a note the case never wrote";
 const NAME_FIELD: &str = "name";
+/// The recall case whose note only its cue words match.
+const CUED_QUERY: &str = "Bump the version and publish the crate";
+const CUED_NOTE: &str = "release.md";
 /// The confidence levels a recall run reports what it would name at.
 const RECALL_SWEEP: [f64; 5] = [0.7, 0.75, 0.8, 0.85, 0.9];
 const EXCERPT_INVALID: &str =
@@ -414,6 +420,9 @@ struct FixtureNote {
     name: String,
     heading: String,
     body: String,
+    /// Cue words a dream gave the note.
+    #[serde(default)]
+    cues: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1772,6 +1781,7 @@ async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
         .map(|note| (note.hit.name.as_str(), note.excerpt.as_str()))
         .collect();
     let store = note_store(state.path(), &written);
+    give_cues(&store, &case.candidates);
     let todos = case.focus.todos();
     let query = RecallQuery::new(
         &case.query,
@@ -1954,6 +1964,35 @@ fn memory_notes(candidates: &[Value]) -> Result<Vec<Candidate>, &'static str> {
             })
         })
         .collect()
+}
+
+/// Gives each fixture note its cue words, as a dream's `keywords` would.
+fn give_cues(store: &MemoryStore, candidates: &[Value]) {
+    let changes: Vec<NoteChange> = candidates
+        .iter()
+        .filter_map(|candidate| FixtureNote::deserialize(candidate).ok())
+        .filter(|note| !note.cues.is_empty())
+        .map(|note| NoteChange {
+            name: note.name,
+            expected: Expected {
+                body: Holds::Any,
+                cues: None,
+            },
+            body: BodyChange::Keep,
+            cues: Some(note.cues),
+        })
+        .collect();
+    if changes.is_empty() {
+        return;
+    }
+    let group = ChangeGroup {
+        changes,
+        origin: EntryOrigin::External,
+        provenance: Provenance::default(),
+        ledger: Ledger::Silent,
+        now_ms: 0,
+    };
+    store.apply_group(&group).unwrap().expect(NOTE_INVALID);
 }
 
 fn new_note(query: &str) -> Result<(&str, &str), &'static str> {
@@ -2274,6 +2313,37 @@ fn memory_fixtures_hold_what_their_surfaces_take(source: &str, new_note_query: b
             new_note(&case.query).unwrap();
         }
     }
+}
+
+/// A note whose text shares no word with a request reaches the recall pool
+/// through the cue words a dream gave it.
+#[test]
+fn a_cue_brings_a_note_into_the_recall_pool() {
+    let fixture = rank_fixture(include_str!("eval/memory_recall.json")).unwrap();
+    let case = fixture
+        .cases
+        .iter()
+        .find(|case| case.query == CUED_QUERY)
+        .unwrap();
+    let notes = memory_notes(&case.candidates).unwrap();
+    let written: Vec<(&str, &str)> = notes
+        .iter()
+        .map(|note| (note.hit.name.as_str(), note.excerpt.as_str()))
+        .collect();
+    let pooled = |cued: bool| {
+        let state = tempfile::tempdir().unwrap();
+        let store = note_store(state.path(), &written);
+        if cued {
+            give_cues(&store, &case.candidates);
+        }
+        let query = RecallQuery::new(CUED_QUERY, RecallFocus::default());
+        relevance::fresh_recall_pool(&store, &query)
+            .into_iter()
+            .any(|candidate| candidate.hit.name == CUED_NOTE)
+    };
+
+    assert!(!pooled(false));
+    assert!(pooled(true));
 }
 
 #[test]

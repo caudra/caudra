@@ -3,7 +3,7 @@
 //! new one may repeat. Each surface only orders, prunes or advises, and
 //! without an answer it behaves as it does with the engine off.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::iter;
 use std::sync::Arc;
 
@@ -662,6 +662,9 @@ pub async fn duplicate_advice(
     .await
 }
 
+/// Each note's cue words, by name.
+type Cues = HashMap<String, Vec<String>>;
+
 /// The notes of the project and of `collections` sharing the most of a
 /// query's `words`, under one limit, leaving out those the conversation
 /// already has. A name the project holds hides a collection's note of that
@@ -681,21 +684,26 @@ fn recall_pool(
             .iter()
             .map(|global| (Some(global.collection.clone()), global.store.as_ref())),
     );
-    let current: Vec<(Place, Vec<Entry>)> = sources
+    let current: Vec<(Place, Vec<Entry>, Cues)> = sources
         .filter_map(|(place, store)| {
             store
                 .current()
+                .and_then(|entries| Ok((entries, store.cues()?)))
                 .inspect_err(
                     |error| warn!(scope = store.scope(), %error, "memory recall unreadable"),
                 )
                 .ok()
-                .map(|entries| (place, entries))
+                .map(|(entries, cues)| (place, entries, cues))
         })
         .collect();
     let mut names: HashSet<&str> = HashSet::new();
     let documents = current
         .iter()
-        .flat_map(|(place, entries)| entries.iter().map(move |entry| (place, document(entry))))
+        .flat_map(|(place, entries, cues)| {
+            entries
+                .iter()
+                .map(move |entry| (place, document(entry, cues)))
+        })
         .filter(|(_, document)| names.insert(document.name))
         .filter(|(place, document)| !known.holds(place, document));
     let (places, notes) = related_tagged(words, documents, RECALL_CANDIDATES)
@@ -1787,6 +1795,7 @@ pub(crate) mod tests {
             name: SHARED_NAME,
             heading: HEADING,
             body: BODY,
+            cues: &[],
         };
 
         let known = Known::new(&[read], Some(&collection));
@@ -1808,6 +1817,7 @@ pub(crate) mod tests {
             name: SHARED_NAME,
             heading: HEADING,
             body: BODY,
+            cues: &[],
         };
 
         assert!(known.holds(&Some(collection), &document));
