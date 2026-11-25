@@ -44,6 +44,7 @@ use super::memory_scope::{NoteScope, ScopedNote};
 use super::output_pointers::{
     MAX_WINDOWS, MIN_WINDOW_LINES, OmittedOutput, advise_pointers, output_focus,
 };
+use super::skill_candidate::{self, Procedure};
 use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
@@ -367,6 +368,28 @@ struct MemoryVolatilityCase {
     volatile: bool,
 }
 
+/// A skill draft, and whether it holds a reusable procedure.
+#[derive(Deserialize)]
+struct SkillCandidateCase {
+    label: String,
+    name: String,
+    description: String,
+    content: String,
+    sessions: usize,
+    procedure: bool,
+}
+
+impl SkillCandidateCase {
+    fn procedure(&self) -> Procedure<'_> {
+        Procedure {
+            name: &self.name,
+            description: &self.description,
+            content: &self.content,
+            sessions: self.sessions,
+        }
+    }
+}
+
 /// `expect` is a choice key of the `still_true` question.
 #[derive(Deserialize)]
 struct MemoryStillTrueCase {
@@ -637,6 +660,12 @@ fn decision_eval() {
             ),
             suite!(
                 run,
+                "skill_candidate",
+                include_str!("eval/skill_candidate.json"),
+                |case| skill_candidate_case(decisions, case),
+            ),
+            suite!(
+                run,
                 "memory_relation",
                 include_str!("eval/memory_duplicates_relation.json"),
                 |case| memory_relation_case(decisions, case),
@@ -793,6 +822,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.memory_duplicates = FeatureMode::Advise;
     features.memory_volatility = FeatureMode::Advise;
     features.memory_still_true = FeatureMode::Advise;
+    features.skill_candidate = FeatureMode::Advise;
     features.source_code_context = FeatureMode::Enforce;
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
@@ -1373,6 +1403,42 @@ async fn memory_volatility_case(decisions: &Decisions, case: MemoryVolatilityCas
     });
     let verdict = matched(probability.is_some(), chosen, Some(case.volatile));
     scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+/// A draft judged either way at `routing_confidence` is an action: enforced,
+/// one judged no procedure is left out.
+async fn skill_candidate_case(decisions: &Decisions, case: SkillCandidateCase) -> Scored {
+    let questions = questions::SKILL_CANDIDATE.as_ref().expect(SET_INVALID);
+    let state = skill_candidate::state(case.procedure()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::SkillCandidate,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = skill_candidate::probability(&outcome);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = probability.and_then(|probability| {
+        (probability >= threshold)
+            .then_some(true)
+            .or((probability <= 1.0 - threshold).then_some(false))
+    });
+    let verdict = matched(probability.is_some(), chosen, Some(case.procedure));
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+fn skill_candidate_fixture_states_fit_and_labels_are_unique() {
+    let fixture: Fixture<SkillCandidateCase> =
+        serde_json::from_str(include_str!("eval/skill_candidate.json")).unwrap();
+    unique_labels(fixture.cases.iter().map(|case| &case.label));
+    assert!(fixture.cases.iter().any(|case| case.procedure));
+    assert!(fixture.cases.iter().any(|case| !case.procedure));
+    for case in &fixture.cases {
+        let state = skill_candidate::state(case.procedure()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
 }
 
 async fn memory_still_true_case(decisions: &Decisions, case: MemoryStillTrueCase) -> Scored {

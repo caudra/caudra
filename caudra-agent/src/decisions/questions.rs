@@ -74,6 +74,13 @@ pub(crate) static MEMORY_DUPLICATES: LazyLock<Option<QuestionSet>> = LazyLock::n
     )
 });
 
+pub(crate) static SKILL_CANDIDATE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "skill_candidate.v1",
+        include_str!("questions/skill_candidate.json"),
+    )
+});
+
 fn embedded(id: &str, json: &str) -> Option<QuestionSet> {
     QuestionSet::new(id, serde_json::from_str(json).ok()?).ok()
 }
@@ -86,7 +93,7 @@ mod tests {
     use super::{
         CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE, MEMORY_SCOPE,
         MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE, QuestionSet,
-        SHELL_EFFECT, SUBAGENT,
+        SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT,
     };
     use crate::agent::GOAL_MET_QUESTION;
     use crate::agent::subagent::DIFFICULTY_QUESTION;
@@ -98,6 +105,7 @@ mod tests {
     use crate::decisions::permission::FLAGS;
     use crate::decisions::question_tool_nudge::QUESTION;
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
+    use crate::decisions::skill_candidate::QUESTION as SKILL;
 
     const SET_INVALID: &str = "an embedded question set failed to parse";
 
@@ -113,6 +121,7 @@ mod tests {
     #[test_case(&MEMORY_VOLATILITY, &[(VOLATILE, QuestionType::Noul)]; "memory_volatility")]
     #[test_case(&MEMORY_STILL_TRUE, &[(STILL_TRUE, QuestionType::Choice)]; "memory_still_true")]
     #[test_case(&MEMORY_DUPLICATES, &[(RELATION, QuestionType::Choice)]; "memory_duplicates")]
+    #[test_case(&SKILL_CANDIDATE, &[(SKILL, QuestionType::Noul)]; "skill_candidate")]
     fn every_embedded_question_set_is_valid(
         set: &LazyLock<Option<QuestionSet>>,
         required: &[(&str, QuestionType)],

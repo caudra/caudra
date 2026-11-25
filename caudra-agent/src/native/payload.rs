@@ -157,6 +157,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryVolatility,
     MemoryStillTrue,
     MemoryIndex,
+    SkillCandidate,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

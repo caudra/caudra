@@ -17,6 +17,7 @@ pub(crate) mod questions;
 mod rerank;
 mod scripted;
 mod shell_effect;
+pub mod skill_candidate;
 mod source_code_context;
 mod spend;
 mod state;
@@ -122,11 +123,12 @@ pub enum DecisionFeature {
     MemoryVolatility,
     MemoryStillTrue,
     MemoryIndex,
+    SkillCandidate,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -149,6 +151,7 @@ impl DecisionFeature {
         Self::MemoryVolatility,
         Self::MemoryStillTrue,
         Self::MemoryIndex,
+        Self::SkillCandidate,
         Self::Code,
     ];
 
@@ -179,6 +182,7 @@ impl DecisionFeature {
             Self::MemoryVolatility => "memory_volatility",
             Self::MemoryStillTrue => "memory_still_true",
             Self::MemoryIndex => "memory_index",
+            Self::SkillCandidate => "skill_candidate",
         }
     }
 
@@ -210,6 +214,7 @@ impl DecisionFeature {
             Self::MemoryVolatility => Some("memory_volatility"),
             Self::MemoryStillTrue => Some("memory_still_true"),
             Self::MemoryIndex => Some("memory_index"),
+            Self::SkillCandidate => Some("skill_candidate"),
         }
     }
 
@@ -257,6 +262,7 @@ impl DecisionFeature {
             Self::MemoryVolatility => &features.memory_volatility,
             Self::MemoryStillTrue => &features.memory_still_true,
             Self::MemoryIndex => &features.memory_index,
+            Self::SkillCandidate => &features.skill_candidate,
         }
     }
 
@@ -287,7 +293,8 @@ impl DecisionFeature {
             | Self::LearningSalience
             | Self::MemoryVolatility
             | Self::MemoryStillTrue
-            | Self::MemoryScope => config.timeout_ms,
+            | Self::MemoryScope
+            | Self::SkillCandidate => config.timeout_ms,
         }
     }
 
@@ -325,7 +332,8 @@ impl DecisionFeature {
             | Self::LearningSalience
             | Self::MemoryVolatility
             | Self::MemoryStillTrue
-            | Self::MemoryScope => None,
+            | Self::MemoryScope
+            | Self::SkillCandidate => None,
         }
     }
 }
