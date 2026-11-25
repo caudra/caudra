@@ -472,6 +472,33 @@ test("a save and a redraw of the view's host leave the engine as drawn, so the c
   expect(shownEngine.draws).toHaveLength(draws)
 })
 
+test("a change in the room the grid has makes IronCalc fit the grid to it as at a window resize, which keeps the cell being typed in open", async () => {
+  const original = globalThis.ResizeObserver
+  let resized = () => {}
+  globalThis.ResizeObserver = class {
+    constructor(callback: () => void) {
+      resized = callback
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  const resizes: Event[] = []
+  const hear = (event: Event) => void resizes.push(event)
+  window.addEventListener("resize", hear)
+  spies.push({
+    mockRestore: () => {
+      globalThis.ResizeObserver = original
+      window.removeEventListener("resize", hear)
+    },
+  })
+  await opened(new Disk())
+
+  act(() => resized())
+  expect(resizes).toHaveLength(1)
+  expect(shownEngine.escapes).toBe(0)
+})
+
 test("the change the view's own save made leaves the view as it is, and another change reloads it on the cell it had", async () => {
   const disk = new Disk()
   const show = await opened(disk)

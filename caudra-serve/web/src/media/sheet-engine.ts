@@ -7,8 +7,11 @@ import type { SheetCells } from "@/sheet/ask"
  * one it draws the cells in. */
 const WORKBOOK = ".ic-workbook-container"
 const CELLS = ".ic-worksheet-sheet-container"
-/** The key on which IronCalc draws its workbook again from its model, leaving any copy or cut. */
+/** The key on which IronCalc draws its workbook again from its model, leaving any copy or cut and
+ * closing a cell being typed in. */
 const DRAW_KEY = "Escape"
+/** The window event on which IronCalc measures its grid again, leaving a cell being typed in open. */
+const MEASURE_EVENT = "resize"
 /** The height of IronCalc's column headings and the width of its row headings, in pixels, which
  * the cells it draws leave free. */
 const HEADINGS_HEIGHT = 28
@@ -42,8 +45,14 @@ export function sheetCells(model: Model, index: number): SheetCells {
 
 /** Has IronCalc in `root` draw its workbook again from its model, as one of its own keys does,
  * without starting it anew. */
-export function redraw(root: HTMLElement) {
+function redraw(root: HTMLElement) {
   root.querySelector(WORKBOOK)?.dispatchEvent(new KeyboardEvent("keydown", { key: DRAW_KEY, bubbles: true }))
+}
+
+/** Has IronCalc fit its grid to the room it has now, as it does when the window resizes. Unlike a
+ * redraw, this keeps open a cell being typed in. */
+export function remeasure() {
+  window.dispatchEvent(new Event(MEASURE_EVENT))
 }
 
 /** Selects `rect` on the sheet named `sheet`, or on the selected sheet when null, scrolled to put

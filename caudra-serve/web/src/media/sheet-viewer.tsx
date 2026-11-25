@@ -29,7 +29,7 @@ import { EVERY_SESSION } from "@/store/send-gate"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { SheetChanges } from "./sheet-changes"
-import { redraw, reveal, selection, sheetCells } from "./sheet-engine"
+import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { SheetSaver, type SaveState, type WriteSheet } from "./sheet-saver"
@@ -263,7 +263,7 @@ export default function SheetViewer({
 
   useEffect(() => {
     if (root === null) return
-    const resized = new ResizeObserver(() => redraw(root))
+    const resized = new ResizeObserver(remeasure)
     resized.observe(root)
     return () => resized.disconnect()
   }, [root])
