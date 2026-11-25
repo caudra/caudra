@@ -19,7 +19,7 @@ use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
 pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{
-    FinishedRun, LEARN, LearningProject, LearningRun, LearningStore, RunCap,
+    FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -32,7 +32,7 @@ use tracing::{debug, info, warn};
 use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts};
 use super::digest::{self, Digest, Entry};
 use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
-use super::skills::{self, SkillDraft, SkillGround, SkillItem};
+use super::skills::{self, SkillDraft, SkillGround, SkillItem, SkillRemoval};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
@@ -599,6 +599,7 @@ impl Shared {
                             run_id,
                             0,
                             &report.skills,
+                            &report.skill_removals,
                             ground,
                             &applied.evidence,
                             &mut applied.applied.counts,
@@ -710,30 +711,41 @@ impl Shared {
 
     /// Proposes as operations of run `run_id` from `first_op` the skills
     /// `items` drafted that pass their checks and the `skill_candidate`
-    /// screen, for the user to accept in `/learn`. Counts them into `counts`
-    /// and returns the drafts it refused.
+    /// screen, then the `removals` that pass theirs, for the user to accept
+    /// in `/learn`. Counts them into `counts` and returns the ones it refused.
+    /// A removal skips the screen: it asks whether a draft holds a procedure,
+    /// which the user settled when accepting the skill.
+    #[expect(clippy::too_many_arguments)]
     async fn propose_skills(
         &self,
         run_id: i64,
         first_op: usize,
         items: &[SkillItem],
+        removals: &[SkillRemoval],
         ground: &SkillGround,
         evidence: &Evidence,
         counts: &mut RunCounts,
     ) -> Vec<Dropped> {
-        if items.is_empty() {
+        if items.is_empty() && removals.is_empty() {
             return Vec::new();
         }
         let (drafts, mut refused) = skills::validate(items, ground, evidence);
         let (drafts, screened) = self.screen_skills(run_id, drafts).await;
-        counts.proposed += items.len();
+        let (removed, unsupported) = skills::validate_removals(removals, &drafts, ground, evidence);
+        counts.proposed += items.len() + removals.len();
         refused.extend(screened);
-        if drafts.is_empty() {
+        refused.extend(unsupported);
+        let edits: Vec<LearningEdit> = drafts
+            .into_iter()
+            .map(|draft| draft.edit)
+            .chain(removed)
+            .collect();
+        if edits.is_empty() {
             return refused;
         }
-        let proposals = drafts.len();
+        let proposals = edits.len();
         let stored = match self.store().await {
-            Ok(store) => smol::unblock(move || skills::propose(&store, run_id, first_op, &drafts))
+            Ok(store) => smol::unblock(move || skills::propose(&store, run_id, first_op, edits))
                 .await
                 .map_err(LearnError::from),
             Err(error) => Err(error),

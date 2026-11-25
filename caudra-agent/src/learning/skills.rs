@@ -1,7 +1,8 @@
 //! Skill drafts: a procedure the learner or a dream saw work in at least
 //! three sessions, proposed as a skill for the user to accept in `/learn`.
 //! Nothing reaches a skills directory before the user accepts it. A draft
-//! named like a skill an earlier draft wrote is a proposed patch of it.
+//! named like a skill an earlier draft wrote is a proposed patch of it, and a
+//! run may propose removing such a skill, never one a draft did not write.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
@@ -36,12 +37,14 @@ const NAME_SEPARATOR: char = '-';
 const SHOWN_BYTES: usize = 16 * 1024;
 const NEW_FILE_MODE: u32 = 0o644;
 pub const FEW_SESSIONS: &str = "a skill needs a procedure seen working in three sessions";
+pub const FEW_REMOVAL_SESSIONS: &str = "removing a skill needs evidence from three sessions";
 pub const BAD_SKILL_NAME: &str = "a skill name is 1 to 64 lowercase letters, digits and dashes";
 pub const BAD_DESCRIPTION: &str = "a skill needs a one-line description";
 pub const TAKEN: &str = "names a skill no draft wrote";
-pub const NOT_SHOWN: &str = "patches a skill the run was not shown";
-pub const AWAITING_REVIEW: &str = "a draft of this skill awaits review";
+pub const NOT_SHOWN: &str = "names a skill the run was not shown";
+pub const AWAITING_REVIEW: &str = "a proposal for this skill awaits review";
 pub const REJECTED: &str = "the user rejected a draft of this skill";
+pub const KEPT: &str = "the user kept this skill when its removal was proposed";
 pub const UNCHANGED: &str = "repeats the skill as it is";
 pub const NOT_A_PROCEDURE: &str = "judged no reusable procedure";
 
@@ -62,12 +65,35 @@ pub fn schema() -> Value {
     })
 }
 
+/// The `skill_removals` field of a learner's or a dreamer's report.
+pub fn removal_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name", "evidence"],
+        },
+    })
+}
+
 /// A skill a run reports.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillItem {
     pub name: String,
     pub description: String,
     pub content: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// A skill an earlier draft wrote that a run reports wrong or obsolete.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkillRemoval {
+    pub name: String,
     #[serde(default)]
     pub evidence: Vec<String>,
 }
@@ -81,9 +107,10 @@ struct Drafted {
     shown: bool,
 }
 
-/// What a run checks its drafts against: where a new skill goes, the skills
-/// earlier drafts wrote, the names other skills take, and the drafts the
-/// user has yet to settle or turned down.
+/// What a run checks its drafts and removals against: where a new skill
+/// goes, the skills earlier drafts wrote, the names other skills take, the
+/// proposals the user has yet to settle, the drafts the user turned down, and
+/// the skills the user kept, as they read now, when their removal was proposed.
 #[derive(Debug, Clone, Default)]
 pub struct SkillGround {
     dir: PathBuf,
@@ -91,6 +118,7 @@ pub struct SkillGround {
     taken: HashSet<String>,
     open: HashSet<String>,
     rejected: HashSet<String>,
+    kept: HashSet<String>,
 }
 
 impl SkillGround {
@@ -127,15 +155,27 @@ impl SkillGround {
             .filter(|stored| stored.standing())
             .map(|stored| stored.edit.path.as_str())
             .collect();
+        let refused_removals: HashSet<(&str, &str)> = edits
+            .iter()
+            .filter(|stored| {
+                stored.proposal == Some(Proposal::Rejected) && stored.edit.after.is_none()
+            })
+            .filter_map(|stored| Some((stored.edit.path.as_str(), stored.edit.before.as_deref()?)))
+            .collect();
         let mut room = SHOWN_BYTES;
         let mut drafted = BTreeMap::new();
-        for path in standing.into_iter().map(PathBuf::from) {
+        let mut kept = HashSet::new();
+        for key in standing {
+            let path = PathBuf::from(key);
             let (Some(name), Ok(Some(text))) = (skill_name(&path), read_optional(&path)) else {
                 continue;
             };
             let shown = text.len() <= room;
             if shown {
                 room -= text.len();
+            }
+            if refused_removals.contains(&(key, text.as_str())) {
+                kept.insert(name.clone());
             }
             drafted.insert(name, Drafted { path, text, shown });
         }
@@ -151,6 +191,7 @@ impl SkillGround {
             taken,
             open,
             rejected,
+            kept,
         })
     }
 
@@ -165,7 +206,10 @@ impl SkillGround {
             section.push_str("No earlier draft wrote a skill yet.\n");
             return section;
         }
-        section.push_str("Skills earlier drafts wrote, which a draft of the same name patches:\n");
+        section.push_str(
+            "Skills earlier drafts wrote, which a draft of the same name patches and \
+             `skill_removals` may propose removing:\n",
+        );
         for (name, drafted) in &self.drafted {
             let _ = write!(section, "\n### `{name}`\n\n");
             match drafted.shown {
@@ -176,7 +220,7 @@ impl SkillGround {
                         redact_text(drafted.text.trim_end())
                     );
                 }
-                false => section.push_str("(too long to show; it cannot be patched)\n"),
+                false => section.push_str("(too long to show; it cannot be patched or removed)\n"),
             }
         }
         section
@@ -229,7 +273,7 @@ pub fn validate(
         });
         match checked {
             Ok(draft) => drafts.push(draft),
-            Err(reason) => dropped.push(dropped_draft(&item.name, reason)),
+            Err(reason) => dropped.push(dropped_skill(&item.name, reason)),
         }
     }
     (drafts, dropped)
@@ -284,6 +328,65 @@ fn check(
     }
 }
 
+/// Checks each reported removal against `ground`, the evidence it cites and
+/// the run's `drafts`, and returns the edits that propose the removals that
+/// stand. A removal that fails a check is dropped and the rest stand.
+pub fn validate_removals(
+    removals: &[SkillRemoval],
+    drafts: &[SkillDraft],
+    ground: &SkillGround,
+    evidence: &Evidence,
+) -> (Vec<LearningEdit>, Vec<Dropped>) {
+    let mut edits: Vec<LearningEdit> = Vec::new();
+    let mut dropped = Vec::new();
+    for removal in removals {
+        let name = removal.name.trim();
+        let (sessions, cited) = evidence.sessions(&removal.evidence);
+        let checked = check_removal(name, ground, sessions).and_then(|drafted| {
+            let path = drafted.path.display().to_string();
+            match drafts.iter().any(|draft| draft.name == name)
+                || edits.iter().any(|edit| edit.path == path)
+            {
+                true => Err(AWAITING_REVIEW),
+                false => Ok(LearningEdit {
+                    target: SKILL_TARGET.to_owned(),
+                    path,
+                    before: Some(drafted.text.clone()),
+                    after: None,
+                    evidence: serde_json::to_string(&cited).unwrap_or_default(),
+                }),
+            }
+        });
+        match checked {
+            Ok(edit) => edits.push(edit),
+            Err(reason) => dropped.push(dropped_skill(&removal.name, reason)),
+        }
+    }
+    (edits, dropped)
+}
+
+/// The skill an earlier draft wrote that a removal of `name` deletes, or why
+/// it cannot.
+fn check_removal<'a>(
+    name: &str,
+    ground: &'a SkillGround,
+    sessions: usize,
+) -> Result<&'a Drafted, &'static str> {
+    if !valid_name(name) {
+        return Err(BAD_SKILL_NAME);
+    }
+    if sessions < SKILL_SESSIONS {
+        return Err(FEW_REMOVAL_SESSIONS);
+    }
+    let drafted = ground.drafted.get(name).ok_or(TAKEN)?;
+    match () {
+        _ if !drafted.shown => Err(NOT_SHOWN),
+        _ if ground.open.contains(&drafted.path.display().to_string()) => Err(AWAITING_REVIEW),
+        _ if ground.kept.contains(name) => Err(KEPT),
+        _ => Ok(drafted),
+    }
+}
+
 /// Leaves out, when `skill_candidate` is enforced, each draft the engine
 /// judges no procedure at `routing_confidence`; advised, it only logs.
 pub async fn screen(
@@ -306,25 +409,25 @@ pub async fn screen(
         let refused = probability.is_some_and(|probability| probability <= below);
         info!(skill = %draft.name, ?probability, refused, enforced, "skill draft judged");
         match refused && enforced {
-            true => dropped.push(dropped_draft(&draft.name, NOT_A_PROCEDURE)),
+            true => dropped.push(dropped_skill(&draft.name, NOT_A_PROCEDURE)),
             false => kept.push(draft),
         }
     }
     (kept, dropped)
 }
 
-/// Records `drafts` as open proposals of run `run_id`, numbered from
-/// `first_op`.
+/// Records the skill `edits` drafts and removals make as open proposals of
+/// run `run_id`, numbered from `first_op`.
 pub fn propose(
     learning: &LearningStore,
     run_id: i64,
     first_op: usize,
-    drafts: &[SkillDraft],
+    edits: Vec<LearningEdit>,
 ) -> Result<(), SessionError> {
-    let proposals: Vec<(i64, LearningEdit)> = drafts
-        .iter()
+    let proposals: Vec<(i64, LearningEdit)> = edits
+        .into_iter()
         .zip(first_op..)
-        .map(|(draft, op)| (i64::try_from(op).unwrap_or(i64::MAX), draft.edit.clone()))
+        .map(|(edit, op)| (i64::try_from(op).unwrap_or(i64::MAX), edit))
         .collect();
     learning.propose(run_id, &proposals)
 }
@@ -338,8 +441,9 @@ pub enum SkillError {
 }
 
 /// Writes the skill file the open draft of operation `op` of run `run_id`
-/// proposed, provided the file still holds what the draft was made from, and
-/// marks it accepted. False when the file changed or the draft is settled.
+/// proposed, or deletes the one its removal names, provided the file still
+/// holds what the proposal was made from, and marks it accepted. False when
+/// the file changed or the proposal is settled.
 pub fn accept(learning: &LearningStore, run_id: i64, op: i64) -> Result<bool, SkillError> {
     learning.accept_with(run_id, op, |edits| {
         let [stored] = edits else {
@@ -355,7 +459,8 @@ pub fn accept(learning: &LearningStore, run_id: i64, op: i64) -> Result<bool, Sk
 }
 
 /// Puts back what an accepted draft replaced, provided the file still holds
-/// what it wrote.
+/// what it wrote, or a skill an accepted removal deleted, provided its path
+/// is still free.
 pub fn revert(edit: &LearningEdit) -> Result<Reverted, StorageError> {
     Ok(
         match replace(
@@ -412,7 +517,7 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == NAME_SEPARATOR)
 }
 
-fn dropped_draft(name: &str, reason: &str) -> Dropped {
+fn dropped_skill(name: &str, reason: &str) -> Dropped {
     Dropped {
         target: SKILL_TARGET.to_owned(),
         item: name.to_owned(),
@@ -422,15 +527,18 @@ fn dropped_draft(name: &str, reason: &str) -> Dropped {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use caudra_storage::StateDir;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionId};
-    use caudra_storage::learning::LEARN;
+    use caudra_storage::learning::{DREAM, LEARN};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::memory::store::now_ms;
+    use crate::learning::dream::{self, Place};
+    use crate::memory::store::{MemoryError, MemoryStore, now_ms};
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "owner";
@@ -442,10 +550,12 @@ mod tests {
     const HAND_WRITTEN: &str = "---\nname: release\ndescription: mine\n---\n\nMy steps.\n";
     const SECRET_STEP: &str = "Export OPENAI_API_KEY=sk-live-0123456789abcdefghijklmnop first.";
     const EDITED: &str = "edited by hand\n";
+    const OTHER: &str = "deploy";
 
     struct Fixture {
         root: PathBuf,
         learning: LearningStore,
+        memory: Arc<MemoryStore>,
         evidence: Evidence,
         cited: Vec<String>,
         _dir: TempDir,
@@ -455,7 +565,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
-        let learning = LearningStore::open(&StateDir::from_path(dir.path().join("state"))).unwrap();
+        let state = StateDir::from_path(dir.path().join("state"));
+        let learning = LearningStore::open(&state).unwrap();
+        let memory = MemoryStore::for_cwd(&state, Path::new(PROJECT)).unwrap();
         let references: Vec<HistoryRef> = (0..SKILL_SESSIONS)
             .map(|_| HistoryRef {
                 session: SessionId::generate(),
@@ -466,6 +578,7 @@ mod tests {
         Fixture {
             root,
             learning,
+            memory,
             cited: references.iter().map(ToString::to_string).collect(),
             evidence: Evidence::new(references),
             _dir: dir,
@@ -492,23 +605,71 @@ mod tests {
             dropped.into_iter().next().map(|dropped| dropped.reason)
         }
 
+        fn begin(&self, kind: &str) -> i64 {
+            self.learning
+                .begin(PROJECT, OWNER, now_ms(), LEASE_MS, 0, kind, None)
+                .unwrap()
+                .unwrap()
+                .id
+        }
+
         /// Proposes `content` as operation 0 of a run of its own.
         fn propose(&self, content: &str) -> (i64, SkillDraft) {
             let (mut drafts, dropped) =
                 validate(&[self.item(content)], &self.ground(), &self.evidence);
             assert_eq!(dropped, Vec::new());
-            let run = self
-                .learning
-                .begin(PROJECT, OWNER, now_ms(), LEASE_MS, 0, LEARN, None)
-                .unwrap()
-                .unwrap()
-                .id;
-            propose(&self.learning, run, 0, &drafts).unwrap();
+            let run = self.begin(LEARN);
+            propose(&self.learning, run, 0, vec![drafts[0].edit.clone()]).unwrap();
             (run, drafts.remove(0))
+        }
+
+        /// Proposes and accepts a draft of the skill, and returns what it wrote.
+        fn drafted(&self) -> String {
+            let (run, draft) = self.propose(STEPS);
+            assert!(super::accept(&self.learning, run, 0).unwrap());
+            draft.edit.after.unwrap()
+        }
+
+        fn removal(&self) -> SkillRemoval {
+            SkillRemoval {
+                name: NAME.to_owned(),
+                evidence: self.cited.clone(),
+            }
+        }
+
+        /// Why `removal` is refused, `None` when it is proposed.
+        fn removal_refusal(&self, removal: &SkillRemoval) -> Option<String> {
+            let (_, dropped) = validate_removals(
+                std::slice::from_ref(removal),
+                &[],
+                &self.ground(),
+                &self.evidence,
+            );
+            dropped.into_iter().next().map(|dropped| dropped.reason)
+        }
+
+        /// Proposes removing the skill as operation 0 of a run of `kind`.
+        fn propose_removal(&self, kind: &str) -> (i64, LearningEdit) {
+            let (mut edits, dropped) =
+                validate_removals(&[self.removal()], &[], &self.ground(), &self.evidence);
+            assert_eq!(dropped, Vec::new());
+            let run = self.begin(kind);
+            propose(&self.learning, run, 0, edits.clone()).unwrap();
+            (run, edits.remove(0))
+        }
+
+        fn store_for(&self) -> impl Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError> + '_ {
+            |_| Ok(Arc::clone(&self.memory))
         }
 
         fn skill_path(&self) -> PathBuf {
             project_skill_dir(&self.root).join(NAME).join(SKILL_FILE)
+        }
+
+        fn write_skill(&self, name: &str, text: &str) {
+            let path = project_skill_dir(&self.root).join(name).join(SKILL_FILE);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
         }
     }
 
@@ -528,9 +689,7 @@ mod tests {
     #[test]
     fn a_draft_never_takes_the_name_of_a_skill_it_did_not_write() {
         let fixture = fixture();
-        let path = fixture.skill_path();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, HAND_WRITTEN).unwrap();
+        fixture.write_skill(NAME, HAND_WRITTEN);
 
         assert_eq!(
             fixture.refusal(&fixture.item(STEPS)).as_deref(),
@@ -606,13 +765,14 @@ mod tests {
     fn an_accept_leaves_a_file_written_since_alone() {
         let fixture = fixture();
         let (run, _) = fixture.propose(STEPS);
-        let path = fixture.skill_path();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, HAND_WRITTEN).unwrap();
+        fixture.write_skill(NAME, HAND_WRITTEN);
 
         assert!(!super::accept(&fixture.learning, run, 0).unwrap());
 
-        assert_eq!(fs::read_to_string(&path).unwrap(), HAND_WRITTEN);
+        assert_eq!(
+            fs::read_to_string(fixture.skill_path()).unwrap(),
+            HAND_WRITTEN
+        );
         let edits = fixture.learning.edits(run).unwrap();
         assert_eq!(edits[0].proposal, Some(Proposal::Open));
     }
@@ -630,5 +790,127 @@ mod tests {
         let reverted = revert(&draft.edit).unwrap();
 
         (reverted, read_optional(&fixture.skill_path()).unwrap())
+    }
+
+    /// A removal is only a proposal: the skill stays until it is accepted,
+    /// accepting deletes exactly that skill, and rejecting deletes nothing
+    /// and keeps the removal from coming back while the skill reads the same.
+    #[test_case(true ; "accepted")]
+    #[test_case(false ; "rejected")]
+    fn a_removal_deletes_only_once_accepted(accept: bool) {
+        let fixture = fixture();
+        let written = fixture.drafted();
+        fixture.write_skill(OTHER, HAND_WRITTEN);
+        let (run, removal) = fixture.propose_removal(LEARN);
+        assert_eq!(removal.before.as_deref(), Some(written.as_str()));
+        assert_eq!(removal.after, None);
+        assert_eq!(
+            read_optional(&fixture.skill_path()).unwrap().as_deref(),
+            Some(written.as_str())
+        );
+        assert_eq!(
+            fixture.removal_refusal(&fixture.removal()).as_deref(),
+            Some(AWAITING_REVIEW)
+        );
+        assert_eq!(
+            fixture.refusal(&fixture.item(PATCHED)).as_deref(),
+            Some(AWAITING_REVIEW)
+        );
+
+        let settled = match accept {
+            true => super::accept(&fixture.learning, run, 0).unwrap(),
+            false => fixture.learning.reject(run, 0).unwrap(),
+        };
+
+        assert!(settled);
+        let other = project_skill_dir(&fixture.root)
+            .join(OTHER)
+            .join(SKILL_FILE);
+        assert_eq!(fs::read_to_string(other).unwrap(), HAND_WRITTEN);
+        match accept {
+            true => {
+                assert!(!fixture.skill_path().parent().unwrap().exists());
+                assert_eq!(
+                    fixture.removal_refusal(&fixture.removal()).as_deref(),
+                    Some(TAKEN)
+                );
+            }
+            false => {
+                assert_eq!(read_optional(&fixture.skill_path()).unwrap(), Some(written));
+                assert_eq!(
+                    fixture.removal_refusal(&fixture.removal()).as_deref(),
+                    Some(KEPT)
+                );
+            }
+        }
+    }
+
+    /// Accepting a removal of a skill someone edited since leaves the file
+    /// alone and the removal open.
+    #[test]
+    fn a_removal_leaves_a_skill_edited_since_alone() {
+        let fixture = fixture();
+        fixture.drafted();
+        let (run, _) = fixture.propose_removal(LEARN);
+        fs::write(fixture.skill_path(), EDITED).unwrap();
+
+        assert!(!super::accept(&fixture.learning, run, 0).unwrap());
+
+        assert_eq!(fs::read_to_string(fixture.skill_path()).unwrap(), EDITED);
+        let edits = fixture.learning.edits(run).unwrap();
+        assert_eq!(edits[0].proposal, Some(Proposal::Open));
+    }
+
+    #[test_case(|fixture, _| fixture.write_skill(NAME, HAND_WRITTEN) => TAKEN ; "a_skill_no_draft_wrote")]
+    #[test_case(|_, _| {} => TAKEN ; "a_skill_that_is_not_there")]
+    #[test_case(|fixture, removal| { fixture.drafted(); removal.evidence.truncate(SKILL_SESSIONS - 1); } => FEW_REMOVAL_SESSIONS ; "too_few_sessions")]
+    fn a_bad_removal_is_dropped(prepare: fn(&Fixture, &mut SkillRemoval)) -> String {
+        let fixture = fixture();
+        let mut removal = fixture.removal();
+        prepare(&fixture, &mut removal);
+        fixture.removal_refusal(&removal).unwrap()
+    }
+
+    /// `u` on an accepted removal puts the skill back while its path is free.
+    #[test_case(false => (Reverted::Reverted, true) ; "a_free_path_gets_the_skill_back")]
+    #[test_case(true => (Reverted::Changed, false) ; "a_taken_path_stays_as_it_is")]
+    fn undoing_an_accepted_removal(taken: bool) -> (Reverted, bool) {
+        let fixture = fixture();
+        let written = fixture.drafted();
+        let (run, _) = fixture.propose_removal(LEARN);
+        assert!(super::accept(&fixture.learning, run, 0).unwrap());
+        if taken {
+            fixture.write_skill(NAME, HAND_WRITTEN);
+        }
+
+        let reverted = dream::revert_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap();
+
+        let now = read_optional(&fixture.skill_path()).unwrap();
+        let expected = if taken {
+            HAND_WRITTEN
+        } else {
+            written.as_str()
+        };
+        assert_eq!(now.as_deref(), Some(expected));
+        (
+            reverted,
+            fixture.learning.edits(run).unwrap()[0]
+                .reverted_ms
+                .is_some(),
+        )
+    }
+
+    /// `U` undoes a dream's notes and leaves the skills it removed removed.
+    #[test]
+    fn undoing_a_whole_dream_leaves_its_removal_alone() {
+        let fixture = fixture();
+        fixture.drafted();
+        let (run, _) = fixture.propose_removal(DREAM);
+        assert!(dream::accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
+
+        dream::revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
+
+        assert!(!fixture.skill_path().exists());
+        assert!(fixture.learning.edits(run).unwrap()[0].standing());
     }
 }

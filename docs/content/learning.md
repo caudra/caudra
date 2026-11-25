@@ -156,11 +156,15 @@ Caudra drops a draft when:
 - It has no one-line description, or is over 8 KiB.
 - It looks like it holds a secret.
 - It takes the name of a skill that no accepted draft wrote.
-- A draft of the same skill already waits for review.
+- A draft or removal of the same skill already waits for review.
 
-When later history shows a flaw in a skill an accepted draft wrote, a run may propose a corrected version under the same name. `/learn` shows this patch as `~ skill patched`. Accepting it applies only while the file still holds what the patch was made from. Reverting an accepted draft with `u` puts back the earlier version, or deletes a new skill, while the file still holds what the draft wrote. `U` leaves skills alone.
+When later history shows a flaw in a skill an accepted draft wrote, a run may propose a corrected version under the same name. `/learn` shows this patch as `~ skill patched`. Accepting it applies only while the file still holds what the patch was made from. Reverting an accepted draft with `u` puts back the earlier version, or deletes a new skill, while the file still holds what the draft wrote.
 
-While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `skill_candidate` [decision feature](/docs/configuration/#reranking) judges each draft before it is proposed. In `enforce`, the default, Caudra drops a draft judged to hold a fact, a status or a one-off fix rather than steps to repeat. In `advise`, it only logs the judgement.
+When later history shows such a skill is wrong or obsolete, a run may propose removing it. Like a draft, a removal cites three sessions, and the run says why in its summary. A run never proposes removing a skill that no accepted draft wrote. `/learn` shows the removal as `- skill removed`. Accepting it deletes the skill only while the file still holds what the last accepted draft or patch wrote. Rejecting it deletes nothing, and no run proposes that removal again until the skill changes. Reverting an accepted removal with `u` puts the skill back while nothing else took its path.
+
+`U` never reverts a skill draft, patch or removal.
+
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `skill_candidate` [decision feature](/docs/configuration/#reranking) judges each draft before it is proposed. In `enforce`, the default, Caudra drops a draft judged to hold a fact, a status or a one-off fix rather than steps to repeat. In `advise`, it only logs the judgement. It does not judge removals, because you accepted the skill as a procedure when you accepted its draft.
 
 ## Reviewing what it learned
 
@@ -175,8 +179,8 @@ When a run changes something, the status bar says so briefly. SDK clients receiv
 | `t` / `Enter` | Open the selected run's transcript |
 | `n` | Run now, ignoring the message count and the spacing between runs |
 | `u` | Revert the selected change, or the whole dream operation it belongs to |
-| `U` | Revert every operation of the selected dream run |
-| `a` / `x` | Accept or reject the selected proposed dream operation or skill draft |
+| `U` | Revert every operation of the selected dream run, leaving skills alone |
+| `a` / `x` | Accept or reject the selected proposed dream operation, skill draft or skill removal |
 | `p` | Pause or resume learning for this project |
 
 The selected note change shows as a unified diff. A dream's changes carry the number of their operation, such as `op 2`, because a merge changes several notes at once.

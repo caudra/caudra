@@ -18,7 +18,7 @@ use crate::learning::apply::{
     BAD_NAME, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES, NO_EVIDENCE, SECRET, TOO_LONG,
 };
 use crate::learning::problem;
-use crate::learning::skills::{self, SkillItem};
+use crate::learning::skills::{self, SkillItem, SkillRemoval};
 use crate::memory::store::note_name;
 use crate::permissions::review::redact_text;
 
@@ -93,6 +93,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 },
             },
             "skills": skills::schema(),
+            "skill_removals": skills::removal_schema(),
             "summary": {"type": "string"},
         },
         "required": ["summary"],
@@ -109,6 +110,9 @@ pub struct DreamReport {
     /// Procedures to propose as skills.
     #[serde(default)]
     pub skills: Vec<SkillItem>,
+    /// Skills earlier drafts wrote to propose removing.
+    #[serde(default)]
+    pub skill_removals: Vec<SkillRemoval>,
     #[serde(default)]
     pub summary: String,
 }
@@ -168,12 +172,17 @@ impl DreamReport {
     /// Every history reference the report cites, for [`Evidence`] to resolve.
     pub fn cited(&self) -> HashSet<String> {
         let skills = self.skills.iter().flat_map(|skill| skill.evidence.clone());
+        let removals = self
+            .skill_removals
+            .iter()
+            .flat_map(|removal| removal.evidence.clone());
         self.ops
             .iter()
             .filter_map(|op| op.get("evidence")?.as_array())
             .flatten()
             .filter_map(|reference| Some(reference.as_str()?.to_owned()))
             .chain(skills)
+            .chain(removals)
             .collect()
     }
 }

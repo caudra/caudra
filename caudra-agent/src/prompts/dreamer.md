@@ -72,7 +72,11 @@ what they showed.
 When a note, or a problem record's recommendation, describes a procedure the history shows
 working in at least three sessions, report it under `skills`: a `name` of lowercase letters,
 digits and dashes, a one-line `description` of when to use it, the steps as `content`, and
-`evidence` citing each of those sessions. A draft waits in `/learn` until the user accepts it.
+`evidence` citing each of those sessions. A draft waits in `/learn` until the user accepts it. A
+draft named like a skill listed under Skills below proposes a patch of it. When the history shows
+such a skill is wrong or obsolete and no patch would save it, list it under `skill_removals` with
+its `name` and `evidence` citing three sessions that show it, and say why in `summary`. A removal
+also waits for the user, and only a skill listed there can be removed.
 
 Never record secrets, credentials, tokens or private URLs. Never touch instruction files; you have
 no operation for them.

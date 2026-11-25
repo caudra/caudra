@@ -64,6 +64,9 @@ use it, the steps a later session follows as `content`, and `evidence` citing ea
 sessions. Caudra drops a draft that cites fewer than three sessions. A draft is only proposed: it
 waits in `/learn` until the user accepts it. When later history shows a flaw in a skill listed
 under Skills below, report the corrected skill under the same name, and it is proposed as a patch.
+When later history shows such a skill is wrong or obsolete and no correction would save it, list
+it under `skill_removals` with its `name` and `evidence` citing three sessions that show it, and
+say why in `summary`. Removing a skill is only proposed too, and only a skill listed there can be.
 
 ## How to work
 

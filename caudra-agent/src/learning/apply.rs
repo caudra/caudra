@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use super::dream::Place;
 use super::problem;
-use super::skills::{self, SKILL_TARGET, SkillItem};
+use super::skills::{self, SKILL_TARGET, SkillItem, SkillRemoval};
 use super::targets::{
     BLOCK_CLOSE, BLOCK_OPEN, InstructionFile, MAX_BULLET_BYTES, MAX_BULLETS, Written, bullets,
     ensure_ignored,
@@ -99,6 +99,7 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 },
             },
             "skills": skills::schema(),
+            "skill_removals": skills::removal_schema(),
             "summary": {"type": "string"},
             "reviewed_through": {"type": "string"},
         },
@@ -118,6 +119,9 @@ pub struct Report {
     /// Procedures to propose as skills.
     #[serde(default)]
     pub skills: Vec<SkillItem>,
+    /// Skills earlier drafts wrote to propose removing.
+    #[serde(default)]
+    pub skill_removals: Vec<SkillRemoval>,
     #[serde(default)]
     pub summary: String,
     /// The last digest item a learner stopped at its budget reviewed.
@@ -186,10 +190,15 @@ impl Report {
             .flat_map(|bullet| &bullet.evidence);
         let contradicted = self.contradicted.iter().flat_map(|note| &note.evidence);
         let skills = self.skills.iter().flat_map(|skill| &skill.evidence);
+        let removals = self
+            .skill_removals
+            .iter()
+            .flat_map(|removal| &removal.evidence);
         notes
             .chain(bullets)
             .chain(contradicted)
             .chain(skills)
+            .chain(removals)
             .cloned()
             .collect()
     }

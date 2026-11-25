@@ -440,6 +440,7 @@ impl Shared {
                     run_id,
                     first_skill_op,
                     &report.skills,
+                    &report.skill_removals,
                     skill_ground,
                     &evidence,
                     &mut counts,
