@@ -2193,6 +2193,70 @@ async fn enforce_permission(
     Ok(())
 }
 
+/// The local file a `name` call with `input` would read, when dispatch would
+/// run that call now without asking anyone: the tool is open to this agent,
+/// the call only reads, and the rules allow it outright. The call is prepared
+/// as dispatch prepares it, then abandoned, so it never runs. A plugin guard is
+/// never shown a call the model did not make, so while one is active no call
+/// qualifies.
+pub async fn unasked_read_target(ctx: &ToolContext, name: &str, input: &Value) -> Option<PathBuf> {
+    if ctx.local_tools.contains_key(name)
+        || ctx.permissions.tool_guard().is_some()
+        || !ctx.tool_available(name)
+    {
+        return None;
+    }
+    let entry = ctx
+        .registry
+        .get(name)
+        .filter(|entry| entry.tool.audience().contains(ctx.audience))?;
+    let invocation = entry.try_parse(input)?;
+    let target = unasked_target(ctx, &entry, invocation.as_ref(), name, input).await;
+    invocation.abandon(ctx).await;
+    target
+}
+
+async fn unasked_target(
+    ctx: &ToolContext,
+    entry: &RegisteredTool,
+    invocation: &dyn ToolInvocation,
+    name: &str,
+    input: &Value,
+) -> Option<PathBuf> {
+    let mut intent = match invocation.preflight(ctx).await.ok()? {
+        Some(intent) => intent,
+        None => invocation.permission_intent(ctx).await?,
+    };
+    if entry.effect_for(invocation) != ToolEffect::ReadOnly
+        || invocation.active_plan_access().is_some()
+        || intent.authority == PermissionAuthorityProfile::RemoteResource
+    {
+        return None;
+    }
+    if ctx.mode.is_planning() {
+        match invocation.plan_mode_access() {
+            PlanModeAccess::Refused => return None,
+            PlanModeAccess::Prompted => intent.scopes.plan_scoped = true,
+            PlanModeAccess::Standard | PlanModeAccess::ReadOnly => {}
+        }
+    }
+    let target = invocation.read_targets(ctx).into_iter().next()?;
+    let source = TrustedToolSource::from_registered(entry, None);
+    ctx.permissions
+        .allows_unasked(
+            &ToolKey::native(name),
+            &intent,
+            invocation.permission_input().unwrap_or(input),
+            source
+                .as_ref()
+                .map(|source| (source.subject().clone(), source.executor().clone())),
+            source
+                .as_ref()
+                .is_some_and(TrustedToolSource::builtin_allows),
+        )
+        .then_some(target)
+}
+
 /// A prompt abandoned because the turn was cancelled surfaces as a denial, so
 /// the cancellation token, not the message, says which it was.
 fn permission_refusal(ctx: &ToolContext, error: &PermissionError) -> ToolError {

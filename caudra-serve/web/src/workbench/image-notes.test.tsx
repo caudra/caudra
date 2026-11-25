@@ -208,7 +208,7 @@ test("attaching notes with marks adds the original, a copy with the marks drawn 
   expect(original?.kind === "image" && original.data).toBe(toBase64(PNG))
   expect(marked?.kind === "image" && [marked.mimeType, marked.data, marked.size]).toEqual(["image/png", toBase64(MARKED_PNG), MARKED_PNG.length])
   expect(strokes).toEqual([rect(BOX)])
-  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar()))
+  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar(), "matches"))
 })
 
 test("a note's text saves over the hash the notes were read at once its field is left", async () => {

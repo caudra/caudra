@@ -205,8 +205,9 @@ export default function ImageNotes({
       marked && original.size + marked.size <= MAX_ATTACHMENT_BYTES
         ? [{ id: randomId(), kind: "image", name: `${name}${WITH_MARKS}`, size: marked.size, mimeType: marked.mimeType, data: marked.data }]
         : []
-    const warning = kept && kept.source.sha256 !== hash ? [ORIGINAL_CHANGED] : []
-    const described = kept ? [{ ...textAttachment([...warning, describeSidecar(kept)].join("\n")), name: notesName(name) }] : []
+    const described = kept
+      ? [{ ...textAttachment(describeSidecar(kept, kept.source.sha256 === hash ? "matches" : "changed")), name: notesName(name) }]
+      : []
     addToChat(original, ...composite, ...described)
   }
 

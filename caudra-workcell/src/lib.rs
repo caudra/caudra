@@ -19,6 +19,7 @@ mod transfer_inventory;
 mod transfer_session;
 mod websearch;
 
+use annotations::Original;
 pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
 use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};
@@ -2634,7 +2635,7 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             limit_clamped_to,
         },
     };
-    file_read_result(output)
+    file_read_result(output, Original::Unchecked)
 }
 
 fn remote_index_result(output: WorkcellIndexOutput, model_output: &str) -> ToolExecResult {
@@ -3090,7 +3091,7 @@ impl WorkcellInvocation {
                     })
                     .await
                 {
-                    Ok(Ok(output)) => file_read_result(output),
+                    Ok(Ok(output)) => file_read_result(output, Original::Unchecked),
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
                 }
@@ -3104,10 +3105,14 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(output)) => {
-                        if let FileReadOutput::File { path, .. } = &output {
-                            ctx.file_tracker.record_read(Path::new(path));
-                        }
-                        file_read_result(output)
+                        let original = match &output {
+                            FileReadOutput::File { path, text, .. } => {
+                                ctx.file_tracker.record_read(Path::new(path));
+                                annotations::original_state(ctx, path, text).await
+                            }
+                            FileReadOutput::Directory { .. } => Original::Unchecked,
+                        };
+                        file_read_result(output, original)
                     }
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
@@ -4090,8 +4095,9 @@ fn text_result(
 /// `ReadCode` numbers its lines and names the offset that continues the file,
 /// which is the form the tool documents and the form a batched read has always
 /// returned. Serializing the record instead sent the text twice, once escaped
-/// into a JSON string, and dropped the line numbers on the way.
-fn file_read_result(output: FileReadOutput) -> ToolExecResult {
+/// into a JSON string, and dropped the line numbers on the way. A sidecar's
+/// notes follow in words, saying how its `original` file compares.
+fn file_read_result(output: FileReadOutput, original: Original) -> ToolExecResult {
     let state = serde_json::to_value(&output).expect("file read output serializes");
     let model_suffix = match &output {
         FileReadOutput::File {
@@ -4102,7 +4108,7 @@ fn file_read_result(output: FileReadOutput) -> ToolExecResult {
         } => [
             limit_clamped_to.map(limit_clamped_notice),
             annotations::is_sidecar(path)
-                .then(|| annotations::describe_sidecar(text))
+                .then(|| annotations::describe_sidecar(text, original))
                 .flatten(),
         ]
         .into_iter()
@@ -5182,7 +5188,7 @@ mod tests {
     use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
     use caudra_agent::tools::execution::configure_declared;
     use caudra_agent::tools::{
-        Deadline, FILE_GLOB_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
+        Deadline, FILE_GLOB_TOOL_NAME, FILE_READ_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
         READ_ONLY_TOOL_RESTRICTED, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
         STALE_READ_MSG, standalone_tool_ctx,
     };
@@ -5794,7 +5800,7 @@ mod tests {
             limit_clamped_to: None,
         };
         let model_output = output.model_text().into_owned();
-        let embedded = file_read_result(output.clone());
+        let embedded = file_read_result(output.clone(), Original::Unchecked);
         let remote = remote_result(
             ToolKind::FileRead,
             &Input::FileRead(FileReadInput {
@@ -9944,17 +9950,20 @@ mod tests {
 
     #[test]
     fn file_results_use_syntax_aware_presentations() {
-        let read = file_read_result(FileReadOutput::File {
-            path: "/project/src/lib.rs".into(),
-            relative_path: "src/lib.rs".into(),
-            text: "fn main() {}".into(),
-            numbered_text: "1: fn main() {}".into(),
-            line_start: 1,
-            line_end: 1,
-            total_lines: 1,
-            truncated: false,
-            limit_clamped_to: None,
-        })
+        let read = file_read_result(
+            FileReadOutput::File {
+                path: "/project/src/lib.rs".into(),
+                relative_path: "src/lib.rs".into(),
+                text: "fn main() {}".into(),
+                numbered_text: "1: fn main() {}".into(),
+                line_start: 1,
+                line_end: 1,
+                total_lines: 1,
+                truncated: false,
+                limit_clamped_to: None,
+            },
+            Original::Unchecked,
+        )
         .output
         .expect("read output");
         assert!(matches!(
@@ -11837,26 +11846,62 @@ mod tests {
 
     const SIDECAR_FILE: &str = "photo.png.caudra.json";
     const SIDECAR_NOTE: &str = "- Note 1 on 300×80 at (10, 20): \"button misaligned\"";
+    const PHOTO_FILE: &str = "photo.png";
+    const PHOTO: &str = "a photo";
+    const PHOTO_SHA256: &str = "d4e24d749a4fe2f161af2de913c0402b04e3ae287dafd0f9dbfa4a5c56c69285";
+    const EDITED_PHOTO: &str = "an edited photo";
 
-    #[test]
-    fn reading_a_sidecar_tells_the_model_its_notes_in_words() {
+    /// The notes say whether the file they are on changed only when this agent
+    /// could read that file without asking, so the check never answers for a
+    /// file the agent may not read.
+    #[test_case(Some(PHOTO), None, Original::Matches ; "the_file_they_were_made_on")]
+    #[test_case(Some(EDITED_PHOTO), None, Original::Changed ; "a_file_edited_since")]
+    #[test_case(None, None, Original::Unchecked ; "no_file")]
+    #[test_case(Some(PHOTO), Some(Effect::Deny), Original::Unchecked ; "a_file_reads_are_denied")]
+    #[test_case(Some(PHOTO), Some(Effect::Ask), Original::Unchecked ; "a_file_reads_ask_about")]
+    fn reading_a_sidecar_tells_the_model_its_notes_and_whether_their_file_changed(
+        photo: Option<&str>,
+        photo_rule: Option<Effect>,
+        expected: Original,
+    ) {
         let root = TempDir::new().expect("tempdir");
-        let (_host, registry) = host_and_registry(root.path());
-        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let project = root.path().canonicalize().unwrap();
+        let (_host, registry) = host_and_registry(&project);
+        let mut ctx = context(&project, Arc::clone(&registry), CancelToken::none());
+        ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig {
+                default: DefaultEffect::Allow,
+                rules: photo_rule
+                    .map(|effect| PermissionRule {
+                        tool: ToolKey::native(FILE_READ_TOOL_NAME),
+                        scope: Some(project.join(PHOTO_FILE).to_string_lossy().into_owned()),
+                        effect,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PermissionsConfig::default()
+            },
+            project.clone(),
+            Arc::default(),
+        ));
         let sidecar = json!({
             "format": "caudra-annotations", "version": 1,
-            "source": { "name": "photo.png", "sha256": "0".repeat(64), "media": "image", "width": 1920, "height": 1080 },
+            "source": { "name": PHOTO_FILE, "sha256": PHOTO_SHA256, "media": "image", "width": 1920, "height": 1080 },
             "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
                 "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
                 "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
-        });
-        fs::write(root.path().join(SIDECAR_FILE), sidecar.to_string()).unwrap();
+        })
+        .to_string();
+        fs::write(project.join(SIDECAR_FILE), &sidecar).unwrap();
+        if let Some(photo) = photo {
+            fs::write(project.join(PHOTO_FILE), photo).unwrap();
+        }
 
         let done = smol::block_on(tool_dispatch::run(
             &registry,
             None,
             "read-sidecar".into(),
-            "file_read",
+            FILE_READ_TOOL_NAME,
             &json!({"filePath": SIDECAR_FILE}),
             &ctx,
             Emit::Silent,
@@ -11865,6 +11910,10 @@ mod tests {
         assert!(!done.is_error);
         let notes = done.model_suffix.unwrap_or_default();
         assert!(notes.contains(SIDECAR_NOTE), "{notes}");
+        assert_eq!(
+            Some(notes),
+            annotations::describe_sidecar(&sidecar, expected)
+        );
     }
 
     #[test]

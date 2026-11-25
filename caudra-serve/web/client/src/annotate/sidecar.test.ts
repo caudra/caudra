@@ -17,11 +17,13 @@ import {
   withNoteText,
   withoutNote,
   type ImageSource,
+  type Original,
   type Sidecar
 } from "./sidecar"
 
 interface Case {
   name: string
+  original?: Original
   sidecar: unknown
   description: string[] | null
 }
@@ -51,9 +53,9 @@ function sidecar(extra: object = {}): Sidecar {
   }
 }
 
-test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s reads the same in both describers", (_name, { sidecar, description }) => {
+test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s reads the same in both describers", (_name, { sidecar, original, description }) => {
   const read = parseSidecar(JSON.stringify(sidecar))
-  expect(read && describeSidecar(read.sidecar).split("\n")).toEqual(description)
+  expect(read && describeSidecar(read.sidecar, original ?? "matches").split("\n")).toEqual(description)
 })
 
 test.each([...RANGES.valid.map((range) => [range, true] as const), ...RANGES.invalid.map((range) => [range, false] as const)])(

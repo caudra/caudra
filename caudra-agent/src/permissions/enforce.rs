@@ -634,6 +634,68 @@ impl PermissionManager {
         .await
     }
 
+    /// Whether the current rules let `tool` run `intent` without asking
+    /// anyone, as [`Self::enforce_with_intent`] decides before it would
+    /// prompt. Nothing is prompted or recorded. Auto never screens the call
+    /// and no plan access is verified, so the answer is no wherever either
+    /// would be needed.
+    pub fn allows_unasked(
+        &self,
+        tool: &ToolKey,
+        intent: &PermissionIntent,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+    ) -> bool {
+        let scopes = &intent.scopes;
+        let (cwd, revision) = {
+            let revision = self
+                .context_revision
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            (self.project().cwd.clone(), *revision)
+        };
+        let mut request = match identity {
+            Some((subject, executor)) => PermissionRequest::from_intent_with_identity(
+                String::new(),
+                tool.clone(),
+                intent,
+                input.clone(),
+                &cwd,
+                subject,
+                executor,
+            ),
+            None => PermissionRequest::from_intent(
+                String::new(),
+                tool.clone(),
+                intent,
+                input.clone(),
+                &cwd,
+            ),
+        };
+        if request.resources.is_empty() && !is_unscoped_tool(tool) {
+            return false;
+        }
+        let context = EvaluationContext {
+            revision,
+            plan_scoped: scopes.plan_scoped,
+            builtin_allows: include_builtin_allows,
+            force_prompt: scopes.force_prompt
+                || scopes.plan_scoped
+                || request
+                    .resources
+                    .iter()
+                    .any(|resource| resource.requires_prompt),
+            forced: scopes.force_prompt,
+            exact_plan: None,
+        };
+        if scopes.plan_scoped {
+            contain_authority_to_the_plan(&mut request);
+        }
+        self.current_policy(&request, &context)
+            .is_ok_and(|policy| policy.automatic)
+    }
+
     pub async fn enforce_active_plan(
         &self,
         intent: &PermissionIntent,
@@ -3334,6 +3396,44 @@ pub(super) mod tests {
             PermissionExecutorKind::Native,
         );
         assert!(denied_by_rule(&mgr, &request));
+    }
+
+    /// Whether a call runs unasked is what enforcing it settles before any
+    /// prompt, which a manager with nobody to ask reports as a refusal.
+    #[test_case(&ALLOWED_COMMANDS, vec![allow_rule("cargo *"), allow_rule("git *")], DefaultEffect::Prompt, false => true ; "covered_by_rules")]
+    #[test_case(&ALLOWED_COMMANDS, vec![allow_rule("cargo *")], DefaultEffect::Prompt, false => false ; "partly_covered")]
+    #[test_case(&[COVERAGE_COMMAND], Vec::new(), DefaultEffect::Allow, false => true ; "allowed_by_default")]
+    #[test_case(&ALLOWED_COMMANDS, Vec::new(), DefaultEffect::Allow, false => false ; "a_command_asked_about_unless_a_rule_allows_it")]
+    #[test_case(&ALLOWED_COMMANDS, vec![allow_rule("cargo *"), deny_rule("git *")], DefaultEffect::Allow, false => false ; "denied_by_a_rule")]
+    #[test_case(&ALLOWED_COMMANDS, vec![allow_rule("cargo *"), shell_policy_rule("git *", Effect::Ask)], DefaultEffect::Allow, false => false ; "asked_about_by_a_rule")]
+    #[test_case(&ALLOWED_COMMANDS, vec![allow_rule("cargo *"), allow_rule("git *")], DefaultEffect::Prompt, true => false ; "forced_to_ask")]
+    fn a_call_runs_unasked_when_enforcing_it_asks_nobody(
+        commands: &[&str],
+        rules: Vec<PermissionRule>,
+        default: DefaultEffect,
+        forced: bool,
+    ) -> bool {
+        smol::block_on(async {
+            let manager = mgr_with(
+                PermissionsConfig {
+                    default,
+                    ..make_config(rules)
+                },
+                PathBuf::from(SHELL_WORKDIR),
+            );
+            let mut intent = shell_intent(commands);
+            intent.scopes.force_prompt = forced;
+            let unasked = manager.allows_unasked(
+                &ToolKey::native(SHELL_TOOL_NAME),
+                &intent,
+                &json!({"command": commands.join(" && "), "workdir": SHELL_WORKDIR}),
+                Some((workcell_shell_subject(), PermissionExecutorKind::Native)),
+                true,
+            );
+            let enforced = enforce_shell_without_prompt(&manager, commands, forced).await;
+            assert_eq!(unasked, enforced.is_ok());
+            unasked
+        })
     }
 
     #[test]
