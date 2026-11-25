@@ -452,11 +452,15 @@
       ]
     },
     "@excalidraw/excalidraw@0.18.0-9c2e462": {
-      "reason": "The npm package declares MIT but ships no license text. Its version names commit 9c2e462ec23e54c4cf0493328840d6a27191c674 of github.com/excalidraw/excalidraw, and Excalidraw.txt is byte-identical to that revision's root LICENSE.",
+      "reason": "The npm package declares MIT but ships no license text. Its version names commit 9c2e462ec23e54c4cf0493328840d6a27191c674 of github.com/excalidraw/excalidraw, and Excalidraw.txt is byte-identical to that revision's root LICENSE. ExcalidrawFonts.txt holds the notices and licenses of the fonts the web UI ships from its dist/prod/fonts/.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/Excalidraw.txt",
           "sha256": "1352d204fdb90d5e482c13139d848bc2c9300a9a7de358a0a558a23e72d0d8be"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/ExcalidrawFonts.txt",
+          "sha256": "e0a86544464e395eb435c0ab560b2d5e701cf96a2b34325ecf09965254162655"
         }
       ]
     },

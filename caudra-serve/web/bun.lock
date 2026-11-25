@@ -98,6 +98,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@excalidraw/excalidraw@0.18.0-9c2e462": "patches/@excalidraw%2Fexcalidraw@0.18.0-9c2e462.patch",
+  },
   "packages": {
     "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@1.4.0", "", { "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-/eufudw+aFY1LKLolT6yFE6UMmYRl7fMJ/DEONSIyR6wI3slHWITBsANRGqXEY8FRzqUxwh7QEaGiZHcJPVThg=="],
 

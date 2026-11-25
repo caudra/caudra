@@ -162,11 +162,13 @@
 
       webDir = ./caudra-serve/web;
       webLock = webDir + "/bun.lock";
-      # The node_modules `bun install` fetches for the web UI, for every OS
-      # and CPU so one hash fits every system. The name carries the lock's
-      # own hash, so editing bun.lock changes the output path and the stale
-      # hash fails the build with the real one: set this to it.
-      webUiDepsHash = "sha256-q1Rj3mmttQtUkRyZQ51XNysIV6nSwsK51694sfCL7qc=";
+      webPatches = webDir + "/patches";
+      # The node_modules `bun install` fetches and patches for the web UI, for
+      # every OS and CPU so one hash fits every system. The name carries the
+      # hashes of the lock and of the patches, so editing either changes the
+      # output path and the stale hash fails the build with the real one: set
+      # this to it.
+      webUiDepsHash = "sha256-RgE6F9zWjsswVtBdQNN0VQOYs50woSEnmUms3cYhTJM=";
       webUiFeatures = "--features caudra-serve/web-ui";
     in
     {
@@ -239,13 +241,20 @@
 
           webUiDeps = pkgs.stdenvNoCC.mkDerivation {
             pname = "caudra-web-ui-deps";
-            version = builtins.substring 0 16 (builtins.hashFile "sha256" webLock);
+            version = builtins.substring 0 16 (
+              builtins.hashString "sha256" (
+                lib.concatMapStrings (builtins.hashFile "sha256") (
+                  [ webLock ] ++ lib.filesystem.listFilesRecursive webPatches
+                )
+              )
+            );
             src = lib.fileset.toSource {
               root = webDir;
               fileset = lib.fileset.unions [
                 (webDir + "/package.json")
                 webLock
                 (webDir + "/bunfig.toml")
+                webPatches
               ];
             };
             nativeBuildInputs = [ pkgs.bun ];

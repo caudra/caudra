@@ -1,11 +1,21 @@
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { createHash } from "node:crypto"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { join, resolve } from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import babel from "@rolldown/plugin-babel"
 import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
+import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts"
+
 const DEBUG_SERVER = "http://127.0.0.1:22838"
+const PACKAGE_FONTS = resolve(import.meta.dirname, "node_modules/@excalidraw/excalidraw/dist/prod/fonts")
+const LIBERATION_FONTS = resolve(import.meta.dirname, "fonts", LIBERATION_FOLDER)
+const FONT_EXTENSION = ".woff2"
+const FONT_TYPE = "font/woff2"
+/** Hex digits of the fonts' digest in their folder's name, which changes whenever a font does, as
+ * every file under `assets/` is cached for a year. */
+const FONT_DIGEST_LENGTH = 8
 const server = process.env.CAUDRA_SERVE_URL ?? DEBUG_SERVER
 const XTERM_STYLE_ATTRIBUTE = 'setAttribute("style",`${t.getAttribute("style")||""}${e};`)'
 const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
@@ -87,6 +97,37 @@ function imageTiles(): Plugin {
   }
 }
 
+/** Serves the fonts drawings render with from one folder whose name carries their digest.
+ * `__DRAWING_ASSETS__` names the folder, and the package reads the fonts from its `fonts/`. */
+function drawingFonts(): Plugin {
+  const fonts = new Map(DRAWING_FONT_FOLDERS.flatMap((folder) => {
+    const source = folder === LIBERATION_FOLDER ? LIBERATION_FONTS : join(PACKAGE_FONTS, folder)
+    return readdirSync(source).filter((name) => name.endsWith(FONT_EXTENSION)).map((name): [string, string] => {
+      if (source === LIBERATION_FONTS && !existsSync(join(PACKAGE_FONTS, folder, name)))
+        throw new Error(`${join(source, name)} stands in for fonts/${folder}/${name}, which the Excalidraw package no longer has`)
+      return [`fonts/${folder}/${name}`, join(source, name)]
+    })
+  }))
+  const digest = createHash("sha256")
+  for (const [name, path] of [...fonts].sort()) digest.update(`${name}\0`).update(readFileSync(path))
+  const base = `/assets/excalidraw-${digest.digest("hex").slice(0, FONT_DIGEST_LENGTH)}/`
+  return {
+    name: "drawing-fonts",
+    config: () => ({ define: { __DRAWING_ASSETS__: JSON.stringify(base) } }),
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const path = req.url?.startsWith(base) ? fonts.get(decodeURIComponent(req.url.slice(base.length).split("?")[0])) : undefined
+        if (!path) return next()
+        res.setHeader("Content-Type", FONT_TYPE)
+        res.end(readFileSync(path))
+      })
+    },
+    generateBundle() {
+      for (const [name, path] of fonts) this.emitFile({ type: "asset", fileName: `${base.slice(1)}${name}`, source: readFileSync(path) })
+    },
+  }
+}
+
 function workspaceVersion(): string {
   const version = WORKSPACE_VERSION.exec(readFileSync(WORKSPACE_MANIFEST, "utf8"))?.[1]
   if (version === undefined) throw new Error(`${WORKSPACE_MANIFEST} names no [workspace.package] version`)
@@ -95,7 +136,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), drawingFonts(),
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",
