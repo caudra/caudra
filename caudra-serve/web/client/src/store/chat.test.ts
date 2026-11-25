@@ -30,6 +30,8 @@ import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessi
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { BEFORE_PROMPT_WAIT_MS } from "@/store/chat-runtime"
+import { SAVES_TOO_SLOW, SEND_GATE_WAIT_MS } from "@/store/send-gate"
+import { notSentText } from "@/chat/machine/prompts"
 import { outboxText, type OutboxEntry } from "@/chat/outbox"
 import type { OwnerQueue } from "@/acp/controls"
 import { itemsOf } from "@/chat/reducer"
@@ -58,6 +60,9 @@ const LINKED_NODE: LinkedNode = {
 const LINKED_DIR = "/somewhere-a-link-chose"
 const FIRST_PROMPT = "first"
 const STEER_PROMPT = "steer"
+const QUEUED_PROMPT = "queued"
+const SHEET = "/proj/budget.xlsx"
+const UNSAVED = "budget.xlsx changed on disk since it was opened"
 const SAID = "earlier prompt"
 const REPLIED = "earlier reply"
 const LISTED_TITLE = "Explain the build"
@@ -306,6 +311,14 @@ const transcript = (store: AppStore, sessionId: string = SESSION) =>
   itemsOf(store.getState().sessions[sessionId]!).map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
 
 const heldSession = (store: AppStore) => store.getState().sessions[HELD_SESSION]!
+
+const noticesOf = (store: AppStore) => itemsOf(store.getState().sessions[SESSION]!).flatMap((item) => (item.type === "notice" ? [item.text] : []))
+
+/** The text of each prompt the agent got, in the order it got them. */
+const promptedTexts = (agent: ScriptedAgent) => agent.requests("session/prompt").map((params) => (params.prompt as { text: string }[])[0]!.text)
+
+/** Registers a save of `SESSION` that fails as `UNSAVED`. */
+const failingSave = (store: AppStore) => store.getState().flushBeforeSend(SESSION, SHEET, () => Promise.reject(new Error(UNSAVED)))
 
 /** Every answer the page gave the agent's own requests, once `count` came
  * and the page had the chance to send more. */
@@ -1014,4 +1027,101 @@ test("a prompt goes out after BEFORE_PROMPT_WAIT_MS however long beforePrompt ta
 
   fireTimers()
   await until(() => agent.requests("session/prompt").length === 1)
+})
+
+test("prompts wait for their session's saves, then go out in the order they were sent", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().newSession(DIR)
+  let saved!: () => void
+  const saving = new Promise<void>((resolve) => (saved = resolve))
+  store.getState().flushBeforeSend(SESSION, SHEET, () => saving)
+
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  expect(store.getState().send(SESSION, STEER_PROMPT)).toBe(true)
+  await tick()
+  expect(agent.requests("session/prompt")).toEqual([])
+  saved()
+
+  await until(() => agent.requests("session/prompt").length === 2)
+  expect(promptedTexts(agent)).toEqual([FIRST_PROMPT, STEER_PROMPT])
+})
+
+test("a prompt to a session whose saves were all forgotten goes out without a deadline", async () => {
+  const agent = new ScriptedAgent()
+  const { store, pendingTimers } = start(agent)
+  await store.getState().newSession(DIR)
+  store.getState().flushBeforeSend(SESSION, SHEET, () => new Promise(() => undefined))()
+
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  await until(() => agent.requests("session/prompt").length === 1)
+  expect(pendingTimers()).not.toContain(SEND_GATE_WAIT_MS)
+})
+
+test.each<[string, (agent: ScriptedAgent) => Promise<{ store: AppStore; text: string }>]>([
+  [
+    "a prompt",
+    async (agent) => {
+      const { store } = start(agent)
+      await store.getState().newSession(DIR)
+      failingSave(store)
+      store.getState().send(SESSION, FIRST_PROMPT)
+      return { store, text: FIRST_PROMPT }
+    },
+  ],
+  [
+    "a queued prompt",
+    async (agent) => {
+      const { store } = start(agent)
+      await running(store, agent)
+      failingSave(store)
+      store.getState().queuePrompt(SESSION, [{ type: "text", text: QUEUED_PROMPT }])
+      return { store, text: QUEUED_PROMPT }
+    },
+  ],
+  [
+    "a steer",
+    async (agent) => {
+      const { store } = start(agent)
+      await running(store, agent)
+      failingSave(store)
+      store.getState().send(SESSION, STEER_PROMPT)
+      return { store, text: STEER_PROMPT }
+    },
+  ],
+  [
+    "a prompt held while the chat reconnects",
+    async (agent) => {
+      const { store, fireTimers } = await reloaded(agent)
+      store.getState().send(SESSION, FIRST_PROMPT)
+      failingSave(store)
+      fireTimers()
+      return { store, text: FIRST_PROMPT }
+    },
+  ],
+])("%s whose session's save fails never reaches the server, goes back to the composer, and says why", async (_, sends) => {
+  const agent = new ScriptedAgent()
+  const { store, text } = await sends(agent)
+
+  await until(() => noticesOf(store).includes(notSentText(UNSAVED)))
+  await tick()
+
+  expect(promptedTexts(agent)).not.toContain(text)
+  expect(store.getState().drafts[SESSION]?.text).toBe(text)
+  expect(store.getState().outbox.map((entry) => entry.text)).not.toContain(text)
+})
+
+test("a prompt whose saves outlast SEND_GATE_WAIT_MS never reaches the server, and says the saves were too slow", async () => {
+  const agent = new ScriptedAgent()
+  const { store, pendingTimers, fireTimers } = start(agent)
+  await store.getState().newSession(DIR)
+  store.getState().flushBeforeSend(SESSION, SHEET, () => new Promise(() => undefined))
+
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  await until(() => pendingTimers().includes(SEND_GATE_WAIT_MS))
+  fireTimers()
+
+  await until(() => noticesOf(store).includes(notSentText(SAVES_TOO_SLOW)))
+  expect(agent.requests("session/prompt")).toEqual([])
+  expect(store.getState().drafts[SESSION]?.text).toBe(FIRST_PROMPT)
 })

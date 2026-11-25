@@ -41,6 +41,7 @@ import { listedSession, type ListedSession, type SessionPage } from "@/sessions/
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
+import type { SendGate } from "@/store/send-gate"
 
 export { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatConnection, type NodeChat } from "@/chat/machine/model"
 export { NOT_CONNECTED, TOO_BIG_TO_SHOW } from "@/chat/machine/links"
@@ -171,6 +172,12 @@ export interface ChatState {
   adoptHeld: (prompts: readonly OutboxEntry[]) => boolean
   /** Shows `session` as the app saved it while nothing shows it, then loads it. */
   openSaved: (session: ChatSession) => void
+  /** Runs `flush` to save what the person changed before each prompt to
+   * `sessionId` goes out. When a save fails or takes longer than
+   * `SEND_GATE_WAIT_MS`, the prompt stays unsent and its draft goes back to
+   * the composer. Registering `key` again replaces its flush, and the
+   * returned function unregisters it. */
+  flushBeforeSend: SendGate["register"]
   /** Prompts the session, or steers its running turn; while its chat
    * connects, the outbox holds the prompt. False when the session takes no
    * prompt, so the text is not sent. */
@@ -279,6 +286,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       cancelHeld: (messageId) => void dispatch({ type: "CancelledHeld", messageId }),
       resendHeld: (messageId) => void dispatch({ type: "ResentHeld", messageId }),
       adoptHeld: (prompts) => dispatch({ type: "AdoptedHeld", prompts }),
+      flushBeforeSend: runtime.flushBeforeSend,
       openSaved: (session) => dispatch({ type: "OpenedSaved", session }),
       queuePrompt: (sessionId, content, delivery = "queue", draft) => {
         if (ready(sessionId) === null) return false
