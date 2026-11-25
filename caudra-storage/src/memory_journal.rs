@@ -129,6 +129,8 @@ const BODY_BYTES_FIELD: &str = "body size";
 const EVIDENCE_FIELD: &str = "note evidence";
 const COUNT_FIELD_RECALLED: &str = "recall count";
 const COUNT_FIELD_READ: &str = "read count";
+/// How many sessions' reads of one note are remembered, so each counts once.
+pub const MAX_READERS: i64 = 256;
 /// Every [`EntryMeta`] column, in the order [`entry_meta`] reads them. The
 /// body is the table's last column and `octet_length` takes its size from the
 /// record header, so listing entries never loads a body.
@@ -153,11 +155,12 @@ const TRANSFER_OPERATION: &str = "memory journal transfer";
 const ACCESS_OPERATION: &str = "memory access count";
 const CONFIRM_OPERATION: &str = "memory note confirm";
 /// What a note keeps beside its entries, and loses when it goes.
-const CARRIED_TABLES: [&str; 2] = ["memory_access", "memory_cues"];
+const CARRIED_TABLES: [&str; 3] = ["memory_access", "memory_cues", "memory_reads"];
 /// Every row a note has outside its entries, which Forget and purge drop.
-const NOTE_SIDE_TABLES: [&str; 5] = [
+const NOTE_SIDE_TABLES: [&str; 6] = [
     "memory_access",
     "memory_cues",
+    "memory_reads",
     "memory_pending",
     "memory_claims",
     "memory_dreamed",
@@ -806,26 +809,43 @@ impl MemoryJournal {
         Ok(())
     }
 
-    /// Counts one read of the live note `name` at `now_ms`. False when no
-    /// live note has that name.
+    /// Counts session `session` reading the live note `name` at `now_ms`,
+    /// once however often it rereads. False when no live note has that name
+    /// or the session read it before. Each note remembers its latest
+    /// [`MAX_READERS`] readers.
     pub fn count_read(
         &self,
         scope: &str,
         name: &str,
+        session: &str,
         now_ms: i64,
     ) -> Result<bool, MemoryJournalError> {
-        let counted = self.write_one(
-            ACCESS_OPERATION,
+        let transaction = self.begin_write(ACCESS_OPERATION)?;
+        let first = transaction.execute(
             &format!(
-                "INSERT INTO memory_access (scope, name, read, last_read_ms) \
-                 SELECT ?1, ?2, 1, ?3 WHERE EXISTS \
+                "INSERT INTO memory_reads (scope, name, session, read_ms) \
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS \
                  (SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}) \
-                 ON CONFLICT(scope, name) DO UPDATE SET read = read + 1, \
-                 last_read_ms = excluded.last_read_ms"
+                 ON CONFLICT(scope, name, session) DO NOTHING"
             ),
-            params![scope, name, now_ms],
-        )?;
-        Ok(counted > 0)
+            params![scope, name, session, now_ms],
+        )? > 0;
+        if first {
+            transaction.execute(
+                "INSERT INTO memory_access (scope, name, read, last_read_ms) \
+                 VALUES (?1, ?2, 1, ?3) ON CONFLICT(scope, name) DO UPDATE \
+                 SET read = read + 1, last_read_ms = excluded.last_read_ms",
+                params![scope, name, now_ms],
+            )?;
+            transaction.execute(
+                "DELETE FROM memory_reads WHERE scope = ?1 AND name = ?2 AND session NOT IN \
+                 (SELECT session FROM memory_reads WHERE scope = ?1 AND name = ?2 \
+                 ORDER BY read_ms DESC, session LIMIT ?3)",
+                params![scope, name, MAX_READERS],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(first)
     }
 
     /// Records that the live note `name` still held at `now_ms`, without an
@@ -1079,6 +1099,7 @@ mod tests {
     use crate::StateDir;
 
     const SCOPE: &str = "project-a";
+    const READER: &str = "session-a";
     const OTHER_SCOPE: &str = "project-b";
     const SESSION: &str = "session-a";
     const NAME: &str = "build.md";
@@ -1417,8 +1438,13 @@ mod tests {
             .count_recalls(SCOPE, &[NAME, OTHER_NAME, MISSING_NAME])
             .unwrap();
         journal.count_recalls(SCOPE, &[NAME]).unwrap();
-        assert!(journal.count_read(SCOPE, NAME, NOW_MS).unwrap());
-        assert!(!journal.count_read(SCOPE, MISSING_NAME, NOW_MS).unwrap());
+        assert!(journal.count_read(SCOPE, NAME, READER, NOW_MS).unwrap());
+        assert!(!journal.count_read(SCOPE, NAME, READER, NOW_MS).unwrap());
+        assert!(
+            !journal
+                .count_read(SCOPE, MISSING_NAME, READER, NOW_MS)
+                .unwrap()
+        );
 
         let accesses = journal.accesses(SCOPE).unwrap();
         assert_eq!(

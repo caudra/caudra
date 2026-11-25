@@ -72,7 +72,7 @@ use caudra_providers::images::images_available;
 use caudra_providers::provider::Provider;
 use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
-use caudra_storage::history_search::HistoryRef;
+use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -594,10 +594,13 @@ pub struct ToolContext {
     pub context_publisher: Option<ContextPublisher>,
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub tool_use_id: Option<String>,
-    /// The history item of the call this context serves, once the main
-    /// conversation holds it. `None` in a subagent, and for a call started
-    /// before its response was whole.
+    /// The history item of the call this context serves, once its
+    /// conversation holds it. `None` for a call started before its response
+    /// was whole.
     pub call_ref: Option<HistoryRef>,
+    /// The conversation this agent's calls are kept in: the main one, or a
+    /// subagent's, by its task id.
+    pub stream: HistoryStream,
     pub root_tool_use_id: Option<String>,
     /// The tool result in this conversation that acknowledges owned job admission.
     /// Unlike the display root, this never names a call in a parent agent's history.
@@ -941,6 +944,7 @@ pub fn standalone_tool_ctx(
         tool_output_store: None,
         tool_use_id: None,
         call_ref: None,
+        stream: HistoryStream::Main,
         root_tool_use_id: None,
         local_root_tool_use_id: None,
         answers,

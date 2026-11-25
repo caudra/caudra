@@ -23,6 +23,7 @@ use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
 use caudra_providers::{RequestOptions, Timeouts, ToolNameAliases};
+use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -792,6 +793,7 @@ impl TaskHostContext {
             tool_output_store: self.tool_output_store.clone(),
             tool_use_id: Some(call_id.to_owned()),
             call_ref: None,
+            stream: HistoryStream::Main,
             root_tool_use_id: Some(call_id.to_owned()),
             local_root_tool_use_id: None,
             answers: self.answers.clone(),

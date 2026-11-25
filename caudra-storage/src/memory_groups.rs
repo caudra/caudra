@@ -43,8 +43,9 @@ const LATEST_HASH: &str = "SELECT hash FROM memory_entries WHERE scope = ?1 AND 
 pub const PENDING_LEASE_MS: i64 = 60_000;
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
-/// words, which dreaming run holds a note, the scopes each dream read, and
-/// the operation each learned edit belongs to.
+/// words, the sessions that read each note, which dreaming run holds a
+/// note, the scopes each dream read, and the operation each learned edit
+/// belongs to.
 pub(crate) const DREAM_SCHEMA: &str = r#"
 CREATE TABLE memory_pending (
     scope      TEXT NOT NULL,
@@ -79,6 +80,13 @@ CREATE TABLE memory_dreamed (
     hash       BLOB NOT NULL,
     dreamed_ms INTEGER NOT NULL,
     PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_reads (
+    scope   TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    session TEXT NOT NULL,
+    read_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope, name, session)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE memory_dream_scopes (
     run_id INTEGER NOT NULL REFERENCES learning_runs(id) ON DELETE CASCADE,

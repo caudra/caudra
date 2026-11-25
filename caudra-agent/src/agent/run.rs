@@ -119,6 +119,7 @@ use caudra_storage::background::JobOwner;
 use caudra_storage::cache_warming::Boundary;
 use caudra_storage::decision_log::{DecisionEffect, DecisionLabel};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
+use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::{MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::media::MediaStore;
@@ -4895,6 +4896,10 @@ impl<'h> Agent<'h> {
             tool_output_store: self.tool_output_store.clone(),
             tool_use_id: None,
             call_ref: None,
+            stream: match (self.is_main_session(), &self.task_id) {
+                (false, Some(task)) => HistoryStream::Subagent(task.clone()),
+                _ => HistoryStream::Main,
+            },
             root_tool_use_id: self.root_tool_use_id.clone(),
             local_root_tool_use_id: None,
             answers: self.answers.clone(),

@@ -2205,15 +2205,15 @@ pub(crate) fn mcp_call_scope(ctx: &ToolContext) -> CallScope {
     CallScope::new(elicitor, ctx.live_sink.clone(), ctx.cancel.clone())
 }
 
-/// The history item of the call `id` in the main conversation, which a
-/// subagent's context never names.
+/// The history item of the call `id` in the conversation `ctx` serves. A
+/// context under another call that names no subagent stream has none.
 fn call_ref(history: &History, ctx: &ToolContext, id: &str) -> Option<HistoryRef> {
-    if ctx.root_tool_use_id.is_some() {
+    if ctx.root_tool_use_id.is_some() && ctx.stream == HistoryStream::Main {
         return None;
     }
     Some(HistoryRef {
         session: ctx.session_id.as_ref()?.id(),
-        stream: HistoryStream::Main,
+        stream: ctx.stream.clone(),
         item: history.call_item(id)?,
     })
 }
@@ -2558,6 +2558,9 @@ mod tests {
 
     const OBSERVED_TOOL: &str = "observed";
     const OBSERVED_ERROR: &str = "invalid JSON permission denied";
+    const CITED_CALL: &str = "call-cited";
+    const PARENT_CALL: &str = "call-parent";
+    const CHILD_TASK: &str = "task-child";
     const OBSERVATION_WINDOW: usize = 3;
     const PATH_CWD: &str = "/home/ubuntu/workspace/caudra";
     const READ_TOOL: &str = "file_read";
@@ -6973,6 +6976,32 @@ mod tests {
 
     fn recorded(path: &str) -> RecordScope {
         RecordScope::Paths(BTreeSet::from([WorkspacePath::new(path).unwrap()]))
+    }
+
+    #[test_case(None, HistoryStream::Main, true; "main")]
+    #[test_case(Some(PARENT_CALL), HistoryStream::Subagent(CHILD_TASK.into()), true; "subagent")]
+    #[test_case(Some(PARENT_CALL), HistoryStream::Main, false; "unnamed_stream")]
+    fn a_call_cites_the_conversation_it_runs_in(
+        root: Option<&str>,
+        stream: HistoryStream,
+        cited: bool,
+    ) {
+        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.session_id = Some(SessionRef::generate());
+        ctx.root_tool_use_id = root.map(str::to_owned);
+        ctx.stream = stream.clone();
+        let history = History::new(vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(CITED_CALL, OBSERVED_TOOL, json!({}))],
+            ..Default::default()
+        }]);
+
+        let reference = call_ref(&history, &ctx, CITED_CALL);
+
+        assert_eq!(
+            reference.map(|reference| reference.stream),
+            cited.then_some(stream)
+        );
     }
 
     fn recorded_ctx(changes: &Arc<FakeChanges>) -> ToolContext {

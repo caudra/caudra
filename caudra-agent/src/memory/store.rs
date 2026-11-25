@@ -235,9 +235,6 @@ pub struct MemoryStore {
     /// Each file's size and modification time when reconcile last looked, so
     /// a turn that changed nothing on disk only lists the directory.
     seen: Mutex<HashMap<String, (u64, i64)>>,
-    /// The notes each session has read in this process, by session id, so
-    /// a session's rereads count once.
-    read_by: Mutex<HashSet<(String, String)>>,
 }
 
 impl MemoryStore {
@@ -257,7 +254,6 @@ impl MemoryStore {
             absence,
             journal: Mutex::new(MemoryJournal::open(state)?),
             seen: Mutex::default(),
-            read_by: Mutex::default(),
         })
     }
 
@@ -517,13 +513,8 @@ impl MemoryStore {
     /// Counts `session` reading the live note `name`, once per session: a
     /// note shown is not a note used, and a reread adds nothing.
     pub fn count_read(&self, name: &str, session: &str) -> Result<(), MemoryError> {
-        let key = (session.to_owned(), note_name(name)?);
-        if lock(&self.read_by).contains(&key) {
-            return Ok(());
-        }
-        if self.journal().count_read(&self.scope, &key.1, now_ms())? {
-            lock(&self.read_by).insert(key);
-        }
+        self.journal()
+            .count_read(&self.scope, &note_name(name)?, session, now_ms())?;
         Ok(())
     }
 
