@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::code::sheet::address::{cell_a1, sheet_prefix};
+use crate::code::sheet::address::{cell_a1, sheet_prefix, shown_sheet};
 use crate::code::sheet::book::Book;
 use crate::code::sheet::diff::{BookDiff, ChangeKind, Computed, changes, diff};
 use crate::code::sheet::edit::{self, Planned, Refused};
@@ -97,7 +97,11 @@ pub(super) fn run(
     let sheet = book.sheet(job.sheet.as_deref()).unwrap_or_default();
     let called = Called {
         dropped,
-        sheets: book.sheet_names(),
+        sheets: book
+            .sheet_names()
+            .iter()
+            .map(|name| shown_sheet(name).into_owned())
+            .collect(),
         preview: SheetPreview::of(&book, sheet),
         outcome,
     };

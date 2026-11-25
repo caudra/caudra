@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::address::{Address, Rect, qualified};
+use super::address::{Address, Rect, qualified, shown_sheet};
 use super::book::{Book, CellInput, Format};
 use super::diff::{BookDiff, Computed};
 use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, formula, grid};
@@ -179,7 +179,7 @@ pub fn apply(
         let sheet = book.sheet(planned.sheet.as_deref())?;
         if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(&book.sheet_name(sheet))) {
             if theirs.is_structural() {
-                return Err(SheetError::Moved(theirs.name.clone()));
+                return Err(SheetError::Moved(shown_sheet(&theirs.name).into_owned()));
             }
             let conflict = theirs
                 .changed(planned.row, planned.column)
@@ -224,7 +224,9 @@ pub fn read(book: &Book, range: Option<&str>) -> Result<Value, SheetError> {
         .and_then(|address| address.rect)
         .or_else(|| book.used(sheet))
     else {
-        return Ok(json!({"range": name, "values": [], "formulas": {}, "errors": {}}));
+        return Ok(
+            json!({"range": shown_sheet(&name), "values": [], "formulas": {}, "errors": {}}),
+        );
     };
     let range = qualified(&name, &rect);
     if rect.cells() > MAX_READ_CELLS as u64 {

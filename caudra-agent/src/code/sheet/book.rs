@@ -13,7 +13,7 @@ use ironcalc::export::save_xlsx_to_writer;
 use ironcalc::import::load_from_xlsx_bytes;
 use serde::{Deserialize, Serialize};
 
-use super::address::{Rect, qualified};
+use super::address::{Rect, qualified, shown_sheet};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, Form};
 use super::{
@@ -240,7 +240,13 @@ impl Book {
             .iter()
             .position(|sheet| sheet.eq_ignore_ascii_case(name))
             .and_then(|index| u32::try_from(index).ok())
-            .ok_or_else(|| SheetError::NoSheet(name.to_owned(), names.join(", ")))
+            .ok_or_else(|| {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| shown_sheet(name).into_owned())
+                    .collect();
+                SheetError::NoSheet(name.to_owned(), names.join(", "))
+            })
     }
 
     pub fn sheet_name(&self, sheet: u32) -> String {

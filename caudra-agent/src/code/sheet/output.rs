@@ -7,7 +7,8 @@
 //! `before_media` is the version an edit started from, also in the media store. Each of
 //! `changed` and `refused` is a list of at most [`MAX_LISTED_CELLS`] [`SheetCell`]s, and `more`
 //! and `more_refused` count the rest: `{ sheet, cell, kind, input, value, error?, before? }`,
-//! each text cut to [`MAX_CELL_CHARS`]. A changed cell's `before` is a [`CellBefore`],
+//! each text cut to [`MAX_CELL_CHARS`]. Every sheet name here, in `sheets` too, is cut as
+//! [`shown_sheet`] cuts it. A changed cell's `before` is a [`CellBefore`],
 //! `{ input, shown }`, absent when the cell was empty. `preview` is a
 //! [`SheetPreview`], `{ sheet, range, rows }`: the top-left block of the sheet the call named,
 //! or of the first sheet, as its cells show, which a card draws without loading the workbook. A
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Book;
-use super::address::{Rect, cell_a1};
+use super::address::{Rect, cell_a1, shown_sheet};
 use super::diff::{CellChange, CellState, ChangeKind, Computed};
 
 /// The most changed cells one output lists; `more` counts the rest.
@@ -137,7 +138,7 @@ impl SheetCell {
             },
         };
         Self {
-            sheet: sheet.to_owned(),
+            sheet: shown_sheet(sheet).into_owned(),
             cell: cell_a1(row, column),
             kind,
             input,
@@ -211,7 +212,7 @@ impl SheetPreview {
             })
             .collect();
         Some(Self {
-            sheet: book.sheet_name(sheet),
+            sheet: shown_sheet(&book.sheet_name(sheet)).into_owned(),
             range: block.a1(),
             rows,
         })
