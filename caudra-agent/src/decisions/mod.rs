@@ -17,6 +17,7 @@ mod shell_effect;
 mod source_code_context;
 mod spend;
 mod state;
+pub(crate) mod todo_nudge;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +112,7 @@ pub enum DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
+    TodoNudge,
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
@@ -118,7 +120,7 @@ pub enum DecisionFeature {
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -133,6 +135,7 @@ impl DecisionFeature {
         Self::MemoryRecall,
         Self::MemoryDuplicates,
         Self::MemoryNudge,
+        Self::TodoNudge,
         Self::CompactionRetention,
         Self::OutputPointers,
         Self::SourceCodeContext,
@@ -158,6 +161,7 @@ impl DecisionFeature {
             Self::MemoryRecall => "memory_recall",
             Self::MemoryDuplicates => "memory_duplicates",
             Self::MemoryNudge => "memory_nudge",
+            Self::TodoNudge => "todo_nudge",
             Self::CompactionRetention => "compaction_retention",
             Self::OutputPointers => "output_pointers",
             Self::SourceCodeContext => "source_code_context",
@@ -184,6 +188,7 @@ impl DecisionFeature {
             Self::MemoryRecall => Some("memory_recall"),
             Self::MemoryDuplicates => Some("memory_duplicates"),
             Self::MemoryNudge => Some("memory_nudge"),
+            Self::TodoNudge => Some("todo_nudge"),
             Self::CompactionRetention => Some("compaction_retention"),
             Self::OutputPointers => Some("output_pointers"),
             Self::SourceCodeContext => Some("source_code_context"),
@@ -226,6 +231,7 @@ impl DecisionFeature {
             Self::MemoryRecall => &features.memory_recall,
             Self::MemoryDuplicates => &features.memory_duplicates,
             Self::MemoryNudge => &features.memory_nudge,
+            Self::TodoNudge => &features.todo_nudge,
             Self::CompactionRetention => &features.compaction_retention,
             Self::OutputPointers => &features.output_pointers,
             Self::SourceCodeContext => &features.source_code_context,
@@ -254,7 +260,8 @@ impl DecisionFeature {
             | Self::SubagentRouting
             | Self::QuestionToolNudge
             | Self::MemoryRecall
-            | Self::MemoryNudge => config.timeout_ms,
+            | Self::MemoryNudge
+            | Self::TodoNudge => config.timeout_ms,
         }
     }
 
@@ -287,7 +294,8 @@ impl DecisionFeature {
             | Self::GoalPrescreen
             | Self::SubagentRouting
             | Self::QuestionToolNudge
-            | Self::MemoryNudge => None,
+            | Self::MemoryNudge
+            | Self::TodoNudge => None,
         }
     }
 }
@@ -329,6 +337,8 @@ pub fn stats_thresholds(config: &DecisionThresholds, feature: &str) -> StatsThre
         );
     } else if feature == DecisionFeature::MemoryNudge.name() {
         overrides.insert(memory_nudge::QUESTION.into(), config.routing_confidence);
+    } else if feature == DecisionFeature::TodoNudge.name() {
+        overrides.insert(todo_nudge::QUESTION.into(), config.todo_nudge);
     } else if feature == DecisionFeature::ShellEffect.name()
         && let Some(threshold) = config.shell_writes
     {
@@ -2057,6 +2067,7 @@ mod tests {
     #[test_case(DecisionFeature::QuestionToolNudge, false; "question_tool_nudge")]
     #[test_case(DecisionFeature::MemoryRecall, false; "memory_recall_delays_the_turn")]
     #[test_case(DecisionFeature::MemoryNudge, false; "memory_nudge_delays_the_turn")]
+    #[test_case(DecisionFeature::TodoNudge, false; "todo_nudge_delays_the_turn")]
     #[test_case(DecisionFeature::MemorySearch, true; "memory_search")]
     #[test_case(DecisionFeature::HistorySearch, true; "history_search")]
     #[test_case(DecisionFeature::MemoryDuplicates, true; "memory_duplicates")]

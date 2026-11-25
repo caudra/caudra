@@ -25,6 +25,7 @@ const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
 const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
 const DEFAULT_GOAL_SKIP_BELOW: f64 = 0.05;
 const DEFAULT_QUESTION_TOOL_NUDGE: f64 = 0.85;
+const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
 const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
@@ -329,6 +330,8 @@ features! {
         "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Sends redacted excerpts of the new note and of keyword-matched notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
+    todo_nudge: [Advise] = Shadow,
+        "Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it.";
     compaction_retention: [Enforce] = Enforce,
         "During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts.";
     output_pointers: [Advise] = Advise,
@@ -347,6 +350,7 @@ pub struct DecisionThresholds {
     pub routing_confidence: f64,
     pub goal_skip_below: f64,
     pub question_tool_nudge: f64,
+    pub todo_nudge: f64,
     pub relevance_floor: f64,
     pub recall_confidence: f64,
     pub shell_writes: Option<f64>,
@@ -362,6 +366,7 @@ impl Default for DecisionThresholds {
             routing_confidence: DEFAULT_CONFIDENCE_THRESHOLD,
             goal_skip_below: DEFAULT_GOAL_SKIP_BELOW,
             question_tool_nudge: DEFAULT_QUESTION_TOOL_NUDGE,
+            todo_nudge: DEFAULT_TODO_NUDGE,
             relevance_floor: DEFAULT_RELEVANCE_FLOOR,
             recall_confidence: DEFAULT_RECALL_CONFIDENCE,
             shell_writes: None,
@@ -452,6 +457,16 @@ impl DecisionThresholds {
             description: "Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn.",
         },
         ConfigField {
+            name: "todo_nudge",
+            ty: "float",
+            default: ConfigValue::F64(DEFAULT_TODO_NUDGE),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force.",
+        },
+        ConfigField {
             name: "relevance_floor",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_RELEVANCE_FLOOR),
@@ -491,6 +506,7 @@ impl DecisionThresholds {
                 "thresholds.question_tool_nudge",
                 Some(self.question_tool_nudge),
             ),
+            ("thresholds.todo_nudge", Some(self.todo_nudge)),
             ("thresholds.relevance_floor", Some(self.relevance_floor)),
             ("thresholds.recall_confidence", Some(self.recall_confidence)),
             ("thresholds.shell_writes", self.shell_writes),
@@ -1199,6 +1215,8 @@ mod tests {
         assert_eq!(config.features.auto_screening, FeatureMode::Enforce);
         assert_eq!(config.features.content_screening, FeatureMode::Enforce);
         assert_eq!(config.features.memory_nudge, FeatureMode::Off);
+        assert_eq!(config.features.todo_nudge, FeatureMode::Shadow);
+        assert_eq!(config.thresholds.todo_nudge, super::DEFAULT_TODO_NUDGE);
         assert!(!config.restricts_auto());
         assert_eq!(
             config.thresholds.question_tool_nudge,
@@ -1606,6 +1624,7 @@ mod tests {
     #[test_case("subagent_routing", false, true)]
     #[test_case("question_tool_nudge", true, false)]
     #[test_case("memory_nudge", true, false)]
+    #[test_case("todo_nudge", true, false)]
     #[test_case("memory_search", false, true)]
     #[test_case("memory_recall", true, false)]
     #[test_case("memory_duplicates", true, false)]
@@ -1792,6 +1811,8 @@ mod tests {
 
     #[test_case("question_tool_nudge", FeatureMode::Advise, true; "question_tool_nudge_disabled")]
     #[test_case("question_tool_nudge", FeatureMode::Advise, false; "question_tool_nudge_preserved")]
+    #[test_case("todo_nudge", FeatureMode::Advise, true; "todo_nudge_disabled")]
+    #[test_case("todo_nudge", FeatureMode::Shadow, false; "todo_nudge_preserved")]
     #[test_case("memory_search", FeatureMode::Enforce, true; "memory_search_disabled")]
     #[test_case("memory_search", FeatureMode::Enforce, false; "memory_search_preserved")]
     #[test_case("memory_recall", FeatureMode::Advise, true; "memory_recall_disabled")]
@@ -1853,6 +1874,8 @@ mod tests {
         "[thresholds]\nquestion_tool_nudge = inf",
         "thresholds.question_tool_nudge"
     )]
+    #[test_case("[thresholds]\ntodo_nudge = -0.1", "thresholds.todo_nudge")]
+    #[test_case("[thresholds]\ntodo_nudge = nan", "thresholds.todo_nudge")]
     fn invalid_global_settings_are_rejected(source: &str, field: &str) {
         let raw: RawDecisionsConfig = toml::from_str(source).unwrap();
         assert!(

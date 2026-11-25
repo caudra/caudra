@@ -152,6 +152,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     OutputPointers,
     SourceCodeContext,
     CodeSuggestions,
+    TodoNudge,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

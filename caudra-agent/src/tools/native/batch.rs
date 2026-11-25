@@ -675,9 +675,20 @@ fn render_llm(entries: &[BatchToolEntry], model_outputs: &[Option<String>]) -> S
             total - failed
         ));
     } else {
-        out.push_str(&format!("All {total} tools executed successfully."));
+        out.push_str(&all_succeeded_tally(total));
     }
     out
+}
+
+fn all_succeeded_tally(total: usize) -> String {
+    format!("All {total} tools executed successfully.")
+}
+
+/// Whether a committed batch result reports every one of its `children` as
+/// successful. A result cut short or rewritten reads as unknown, never as
+/// success.
+pub(crate) fn every_child_succeeded(result: &str, children: usize) -> bool {
+    children > 0 && result.ends_with(&all_succeeded_tally(children))
 }
 
 #[cfg(test)]
@@ -1371,6 +1382,23 @@ mod tests {
                 "## {READ}\n{ERROR_PREFIX}{FAILURE}\n\n## {GREP}\n3 matches\n\nExecuted 1/2 successfully. 1 failed."
             )
         );
+    }
+
+    #[test_case(BatchToolStatus::Success, 2 => true ; "every_child_succeeded")]
+    #[test_case(BatchToolStatus::Error, 2 => false ; "a_child_failed")]
+    #[test_case(BatchToolStatus::Success, 3 => false ; "another_child_count")]
+    fn the_tally_tells_whether_every_child_succeeded(
+        second: BatchToolStatus,
+        children: usize,
+    ) -> bool {
+        let text = render_llm(
+            &[
+                entry(READ, BatchToolStatus::Success, BODY),
+                entry(GREP, second, "3 matches"),
+            ],
+            &[],
+        );
+        every_child_succeeded(&text, children)
     }
 
     #[test]

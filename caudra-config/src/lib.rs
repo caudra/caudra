@@ -171,6 +171,8 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_BACKGROUND_REMINDER_TURNS: u32 = 0;
 pub const DEFAULT_WORK_NUDGE_COMPACTIONS: u32 = 2;
+pub const DEFAULT_TODO_NUDGE_EDITS: u32 = 3;
+pub const DEFAULT_TODO_NUDGE_ROUNDS: u32 = 8;
 pub const DEFAULT_SHELL_WAIT_NUDGE_MINUTES: u32 = 30;
 const SECS_PER_MINUTE: u64 = 60;
 pub const DEFAULT_SHELL_FOREGROUND_LIMIT_SECS: u64 = 600;
@@ -1769,6 +1771,8 @@ pub struct AgentFileConfig {
     pub background_reminder_turns: Option<u32>,
     pub todo_reminder: Option<bool>,
     pub work_nudge_compactions: Option<u32>,
+    pub todo_nudge_edits: Option<u32>,
+    pub todo_nudge_rounds: Option<u32>,
     pub shell_wait_nudge_minutes: Option<u32>,
     pub task_model_choice: Option<bool>,
     pub deferred_questions: Option<bool>,
@@ -1818,6 +1822,8 @@ impl AgentFileConfig {
             background_reminder_turns,
             todo_reminder,
             work_nudge_compactions,
+            todo_nudge_edits,
+            todo_nudge_rounds,
             shell_wait_nudge_minutes,
             task_model_choice,
             deferred_questions,
@@ -3139,6 +3145,18 @@ pub struct AgentConfig {
     pub work_nudge_compactions: u32,
 
     #[config(
+        default = DEFAULT_TODO_NUDGE_EDITS,
+        desc = "Successful file edits or build-mode task delegations, across at least two files, since the latest request before Caudra reminds the main agent to start a todo list. Caudra sends it once per request, and never after the agent called `todo_write` for that request or while the list has open items. 0 disables this trigger"
+    )]
+    pub todo_nudge_edits: u32,
+
+    #[config(
+        default = DEFAULT_TODO_NUDGE_ROUNDS,
+        desc = "Tool-call responses since the latest request before Caudra reminds the main agent to start a todo list, whatever the tools did. Parallel calls and a `batch` count as one. Shares the once-per-request limit of `todo_nudge_edits`. 0 disables this trigger"
+    )]
+    pub todo_nudge_rounds: u32,
+
+    #[config(
         default = DEFAULT_SHELL_WAIT_NUDGE_MINUTES,
         desc = "Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables"
     )]
@@ -3373,6 +3391,8 @@ impl AgentConfig {
             work_nudge_compactions: file
                 .work_nudge_compactions
                 .unwrap_or(DEFAULT_WORK_NUDGE_COMPACTIONS),
+            todo_nudge_edits: file.todo_nudge_edits.unwrap_or(DEFAULT_TODO_NUDGE_EDITS),
+            todo_nudge_rounds: file.todo_nudge_rounds.unwrap_or(DEFAULT_TODO_NUDGE_ROUNDS),
             shell_wait_nudge_minutes: file
                 .shell_wait_nudge_minutes
                 .unwrap_or(DEFAULT_SHELL_WAIT_NUDGE_MINUTES),
@@ -5149,6 +5169,8 @@ mod tests {
     const TASK_MODEL_CHOICE_FIELD: &str = "task_model_choice";
     const DEFERRED_QUESTIONS_FIELD: &str = "deferred_questions";
     const WORK_NUDGE_FIELD: &str = "work_nudge_compactions";
+    const TODO_NUDGE_EDITS_FIELD: &str = "todo_nudge_edits";
+    const TODO_NUDGE_ROUNDS_FIELD: &str = "todo_nudge_rounds";
     const SHELL_WAIT_NUDGE_FIELD: &str = "shell_wait_nudge_minutes";
     const BOOLEAN_EXPECTED_ERROR: &str = "expected a boolean";
     const SHELL_LIMIT_FIELD: &str = "shell_foreground_limit_secs";
@@ -6968,6 +6990,70 @@ mod tests {
             field.default.format_default(),
             AgentConfig::default().work_nudge_compactions.to_string()
         );
+    }
+
+    #[test_case("", DEFAULT_TODO_NUDGE_EDITS, DEFAULT_TODO_NUDGE_ROUNDS ; "enabled_by_default")]
+    #[test_case("todo_nudge_edits = 0\ntodo_nudge_rounds = 0", 0, 0 ; "disabled")]
+    #[test_case("todo_nudge_edits = 5\ntodo_nudge_rounds = 12", 5, 12 ; "custom")]
+    fn todo_nudge_config(source: &str, edits: u32, rounds: u32) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{source}")).unwrap();
+        let config = raw.into_config(false).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            (
+                config.agent.todo_nudge_edits,
+                config.agent.todo_nudge_rounds
+            ),
+            (edits, rounds)
+        );
+        let json = serde_json::to_value(&config.agent).unwrap();
+        assert_eq!(json[TODO_NUDGE_EDITS_FIELD], edits);
+        assert_eq!(json[TODO_NUDGE_ROUNDS_FIELD], rounds);
+    }
+
+    #[test_case(Some(0), None, 0 ; "omitted_overlay_keeps_disabled")]
+    #[test_case(Some(0), Some(3), 3 ; "overlay_reenables")]
+    #[test_case(None, Some(0), 0 ; "overlay_disables")]
+    fn todo_nudge_config_merge(base: Option<u32>, overlay: Option<u32>, expected: u32) {
+        let layer = |count| RawConfig {
+            agent: AgentFileConfig {
+                todo_nudge_edits: count,
+                todo_nudge_rounds: count,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = layer(base);
+        raw.merge(layer(overlay));
+        let agent = raw.into_config(false).unwrap().agent;
+        assert_eq!(
+            (agent.todo_nudge_edits, agent.todo_nudge_rounds),
+            (expected, expected)
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, "-1" ; "negative_edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, "\"off\"" ; "string_rounds")]
+    fn todo_nudge_config_rejects_non_count(field: &str, value: &str) {
+        let source = format!("[agent]\n{field} = {value}");
+        let error = toml::from_str::<RawConfig>(&source).unwrap_err();
+        assert!(
+            error.to_string().contains(UNSIGNED_REMINDER_ERROR),
+            "{error}"
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, DEFAULT_TODO_NUDGE_EDITS ; "edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, DEFAULT_TODO_NUDGE_ROUNDS ; "rounds")]
+    fn todo_nudge_metadata_matches_runtime_default(name: &str, runtime: u32) {
+        let field = AgentConfig::FIELDS
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.ty, "u32");
+        assert_eq!(field.default.format_default(), runtime.to_string());
+        let json = serde_json::to_value(AgentConfig::default()).unwrap();
+        assert_eq!(json[name], runtime);
     }
 
     const WRONG_TOUCH: &str = "touch mode consulted the terminal when it was told not to";

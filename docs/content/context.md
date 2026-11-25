@@ -198,6 +198,7 @@ Part of what the model reads was written by Caudra rather than typed by you. The
 | Continuation | After a nudge or a compaction, to say what the model should pick up |
 | Background work | Before an already-scheduled main request when a task changes state or the configured response interval expires, and after successful compaction of a session with background work |
 | Open todo items | When the main agent is about to hand control back while its todo list has pending or in-progress items and no background work is running, at most once per run |
+| Starting a todo list | After a tool round, once per request, when the main agent has made `todo_nudge_edits` changes across files or `todo_nudge_rounds` rounds of tool calls without a todo list |
 | Stalled work | After a compaction, when a request has gone through `work_nudge_compactions` compactions with no work started |
 | Long-running shell | Every `shell_wait_nudge_minutes` while a background shell runs, to the agent waiting on it |
 | Save what you learned | After a recovered command, a long search ending in an edit, a correction, or near compaction, while the project has few [memory notes](/docs/memory/#reminders-to-save-notes) |
@@ -246,6 +247,29 @@ To turn it off:
 ```toml
 [agent]
 todo_reminder = false
+```
+
+### Starting a todo list
+
+A todo list shows you the progress on a request that takes several steps, and compaction keeps it. Most models write one unprompted, but some start editing and never do. Once the work on a request grows past a few steps with no list, Caudra adds a reminder after the latest tool results. It asks the model to write the list if more than one step remains, or to give its answer if only that is left.
+
+The reminder goes in when either count is reached since your latest message:
+
+| Setting | Default | Counts |
+|---------|---------|--------|
+| `todo_nudge_edits` | `3` | Successful file writes, edits, and patches, and tasks that do not run in plan mode, once they reach at least two files |
+| `todo_nudge_rounds` | `8` | Responses that called tools, whatever the tools did. Parallel calls and a `batch` count once |
+
+It goes in at most once per request, and never once the model has called `todo_write` for the request, even with an empty list, or while the list still has open items. Subagents never get it, and neither does read-only mode or a session whose plan is saved. Caudra adds it to a request the model was already going to make, so it never reopens a finished answer. When another reminder went into the same request, it waits for the next tool round.
+
+With a [decision endpoint](/docs/providers/#decision-endpoints), the `todo_nudge` feature judges at the start of each turn whether your message asks for work of several steps. It runs in `shadow` by default and only records its score. In `advise`, a score at or above `decisions.thresholds.todo_nudge` lets the reminder go in after one change.
+
+To turn either count off, set it to `0`:
+
+```toml
+[agent]
+todo_nudge_edits = 0
+todo_nudge_rounds = 0
 ```
 
 ### Stalled work after compaction
