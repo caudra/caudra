@@ -7,6 +7,7 @@ mod files;
 mod git;
 pub(crate) mod intel;
 mod overview;
+mod preview;
 mod replace;
 pub(crate) mod sheets;
 mod streams;
@@ -332,6 +333,11 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
+        .route(
+            "/worktrees/{id}/preview",
+            get(preview::preview).head(preview::probe),
+        )
+        .route("/worktrees/{id}/hash", get(preview::hash))
         .route(
             "/worktrees/{id}/sheet",
             get(sheets::sheet)
