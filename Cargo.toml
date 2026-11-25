@@ -427,6 +427,7 @@ tree-sitter-tlaplus = "1.5.0"
 tree-sitter-xml = "0.7.0"
 wiremock = "0.6.5"
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
+ironcalc = "=0.9.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
