@@ -660,8 +660,8 @@ pub(super) mod tests {
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::host_lua::{ForkAdoption, HostAsk};
     use crate::event_loop::tests::{
-        Landed, drive_while, forked, idle_runtime_configured, idle_runtime_with_context,
-        quiet_event_loop, undrawn_terminal,
+        Landed, drive_while, forked, holds_a_key, idle_runtime_configured,
+        idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
     use crate::event_loop::{EventLoop, SessionAddress, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
@@ -670,6 +670,9 @@ pub(super) mod tests {
 
     const FORK_PROMPT: &str = "Fork this conversation";
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
+    const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+    const TWO_ROOTS_TEST: &str =
+        "event_loop::linked::tests::a_hub_opens_tabs_in_two_roots_each_on_the_model_it_asked_for";
     const DEADLINE: Duration = Duration::from_secs(30);
     const UNANSWERED: &str = "the tab a hub asked for was never published";
     const NEVER_CAME: &str = "what the test waited for never came";
@@ -1069,6 +1072,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_hub_opens_tabs_in_two_roots_each_on_the_model_it_asked_for() {
+        if !holds_a_key(OPENAI_KEY_ENV, TWO_ROOTS_TEST) {
+            return;
+        }
         let (parent, ctx) = idle_runtime_with_context();
         let default = ctx.model_slot.load().model.spec();
         let roots = [TempDir::new().unwrap(), TempDir::new().unwrap()];

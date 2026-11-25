@@ -29,16 +29,12 @@ use caudra_agent::{
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_config::PermissionsConfig;
 use caudra_providers::model::Model;
-use caudra_providers::provider::{BoxFuture, Provider};
-use caudra_providers::{
-    AgentError, CacheKey, Message, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
-    ThinkingConfig,
-};
+use caudra_providers::{Message, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
-use flume::{Receiver, Sender};
+use flume::Receiver;
 use futures::io::AsyncReadExt;
 use serde_json::Value;
 use smol::{Task, Timer, future};
@@ -57,7 +53,8 @@ use crate::server::{Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
 use crate::test_support::{
-    FRAME_TIMEOUT, SELECTED_SPEC, guidance_input, history_items, hold_task, permission_manager,
+    FRAME_TIMEOUT, SELECTED_SPEC, Shown, guidance_input, history_items, hold_task,
+    permission_manager,
 };
 
 const CONTROLLER: &str = "remote-tab";
@@ -66,7 +63,6 @@ const CONTROLLER: &str = "remote-tab";
 const LET_GO_WITHIN: Duration = Duration::from_secs(5);
 const STORED_ITEMS: usize = 2 * TRANSCRIPT_CHUNK_ITEMS + 1;
 const SAID: &str = "said on the host";
-const SHOWN_ONLY: &str = "a remote tab's own model only shows, it never runs";
 const NO_EVENT: &str = "a tab hears the event its session published";
 const SECTION_DIVERGED: &str = "a remote tab must show each section the host's tab shows";
 const STILL_SERVING: &str = "closing a remote tab must let go of its channel";
@@ -94,31 +90,6 @@ pub(crate) fn shown() -> Arc<ArcSwap<ModelSlot>> {
         provider: Arc::new(Shown),
         home: None,
     }))
-}
-
-struct Shown;
-
-impl Provider for Shown {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
-        _: &'a Sender<ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a CacheKey>,
-    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async {
-            Err(AgentError::Config {
-                message: SHOWN_ONLY.into(),
-            })
-        })
-    }
-
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
 }
 
 /// The host's own tab of a stored session whose transcript takes several chunks, published

@@ -30,9 +30,11 @@ use caudra_agent::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
+use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
-    HistoryItem, Message, ReasoningOption, ReasoningOptions, ThinkingConfig, ThinkingSupport,
-    Timeouts, expand_message,
+    AgentError, CacheKey, HistoryItem, Message, ModelInfo, ProviderEvent, ReasoningOption,
+    ReasoningOptions, RequestOptions, StreamResponse, ThinkingConfig, ThinkingSupport, Timeouts,
+    expand_message,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef};
@@ -84,6 +86,7 @@ pub(crate) const USER_MESSAGE_CHUNK: &str = "user_message_chunk";
 /// Sells fast mode, which a test cannot make up the way it makes up levels.
 pub(crate) const FAST_SPEC: &str = "anthropic/claude-opus-5";
 pub(crate) const LEVELS: [&str; 3] = ["low", "medium", "high"];
+const SHOWN_ONLY: &str = "a remote tab's own model only shows, it never runs";
 pub(crate) const LOGIN_MISSING: &str =
     "no saved credentials for 'openai' — run `caudra auth login openai`";
 const PROJECT: &str = "/project";
@@ -1176,5 +1179,32 @@ impl AgentQueue {
             .into_iter()
             .filter(|compact| *compact)
             .count()
+    }
+}
+
+/// A provider a test only shows or carries, which never runs. A test cannot build a real one,
+/// since it never reads the developer's own login.
+pub(crate) struct Shown;
+
+impl Provider for Shown {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a CacheKey>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Config {
+                message: SHOWN_ONLY.into(),
+            })
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
