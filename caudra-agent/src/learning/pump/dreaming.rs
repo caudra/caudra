@@ -46,7 +46,9 @@ const MAX_VOLATILITY: usize = 12;
 /// What a dream files a question it could not settle under.
 const UNRESOLVED: &str = "unresolved";
 const ALREADY_DREAMED: &str = "dreamed today already";
-const HISTORY_KINDS: [HistoryKind; 2] = [HistoryKind::User, HistoryKind::ToolResult];
+/// Only what a person said bears on whether a note still holds: a tool result
+/// may hold text fetched from anywhere.
+const HISTORY_KINDS: [HistoryKind; 1] = [HistoryKind::User];
 
 /// What a dream reads before it decides to run.
 struct Ground {
@@ -246,7 +248,7 @@ impl Shared {
         shown: HashMap<String, ShownNote>,
         ground: &Ground,
     ) -> FinishedRun {
-        let prompt = dream::prompt::prompt(picked, &shown);
+        let prompt = dream::prompt::prompt(picked, &shown, &dream::prompt::nonce());
         self.announce(
             run_id,
             LearnerStep::Started {
