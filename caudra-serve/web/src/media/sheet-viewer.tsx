@@ -1,7 +1,7 @@
 import "@ironcalc/workbook/style.css"
 import { darkThemeVariables, init, IronCalc, Model } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
 import { useResolvedTheme } from "#web/components/theme"
@@ -50,6 +50,9 @@ export const RELOAD_DELAY_MS = 300
 const LANGUAGE = "en"
 const PRECONDITION_FAILED = 412
 const NO_PATHS: ReadonlySet<string> = new Set()
+/** IronCalc, drawn again only when its props change: each draw starts it on an empty editing
+ * state, which closes the cell a person is typing in and drops what they typed. */
+const Engine = memo(IronCalc)
 
 type Shown = { key: string; serial: number; model: Model; dropped: string }
 type Loaded = Shown | { key: string; error: string }
@@ -291,7 +294,7 @@ export default function SheetViewer({ item, live = null, shown = true, onEdit }:
       {workbook ? (
         <div ref={setRoot} className="relative min-h-0 flex-1 overflow-hidden">
           {root && shown && (
-            <IronCalc
+            <Engine
               key={`${workbook.serial}:${theme}:${editable}`}
               model={workbook.model}
               rootContainer={root}

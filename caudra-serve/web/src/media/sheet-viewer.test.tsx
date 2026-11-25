@@ -326,6 +326,19 @@ test("a worktree file opens as it is on disk, and an edit saves to it a second a
   expect(disk.saves.at(-1)).toEqual({ path: BOOK, base: "h2", bytes: [...LOADED, 7, 8] })
 })
 
+test("a save and a redraw of the view's host leave the engine as drawn, so the cell being typed in stays open", async () => {
+  const disk = new Disk()
+  const show = await opened(disk)
+  const draws = shownEngine.draws.length
+
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  show(disk.hash())
+  await elapse(RELOAD_DELAY_MS)
+  expect(disk.saves).toHaveLength(1)
+  expect(shownEngine.draws).toHaveLength(draws)
+})
+
 test("the change the view's own save made leaves the view as it is, and another change reloads it on the cell it had", async () => {
   const disk = new Disk()
   const show = await opened(disk)
