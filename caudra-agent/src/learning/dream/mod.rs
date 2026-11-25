@@ -183,7 +183,12 @@ pub fn reach(
             .journal()
             .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
             .unwrap_or(true);
-        (store.available() && !dreamed).then_some((Place::Collection(collection), store))
+        let mirrored = store
+            .journal()
+            .mirrors(collection.as_str())
+            .unwrap_or(true);
+        (store.available() && !dreamed && !mirrored)
+            .then_some((Place::Collection(collection), store))
     }));
     Reach {
         places,
@@ -643,6 +648,8 @@ mod tests {
     const SESSION: &str = "ses_writer";
     const TARGET: &str = "work";
     const ALSO_SEEN: &str = "team";
+    const HUB: &str = "hub-a";
+    const NODE: &str = "node-a";
     const PROJECT_PATTERN: &str = "/work/**";
     const SHARED_DIR: &str = "synced";
     const DOCUMENT_PROJECT: &str = "remote-project";
@@ -1007,6 +1014,7 @@ mod tests {
     #[test_case(EntryOrigin::External => (0, 1) ; "edited_outside_caudra")]
     #[test_case(EntryOrigin::Revert(1) => (0, 1) ; "brought_back_by_a_revert")]
     #[test_case(EntryOrigin::Import => (1, 0) ; "imported")]
+    #[test_case(EntryOrigin::Synced => (0, 1) ; "written_on_another_machine")]
     fn which_changes_wait_to_be_accepted(origin: EntryOrigin) -> (usize, usize) {
         let fixture = Fixture::new();
         fixture
@@ -1389,6 +1397,8 @@ mod tests {
         NoGlobalMemory,
         DocumentStore,
         DreamedToday,
+        MirroredFromAHub,
+        SharedFromThisHub,
     }
 
     #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
@@ -1396,6 +1406,8 @@ mod tests {
     #[test_case(Session::NoGlobalMemory => Vec::<String>::new() ; "no_global_memory")]
     #[test_case(Session::DocumentStore => Vec::<String>::new() ; "a_document_store_session")]
     #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
+    #[test_case(Session::MirroredFromAHub => Vec::<String>::new() ; "a_collection_mirrored_from_a_hub")]
+    #[test_case(Session::SharedFromThisHub => vec![TARGET.to_owned()] ; "a_collection_this_hub_shares")]
     fn a_dream_reaches_a_collection_only_from_a_plain_local_session(
         session: Session,
     ) -> Vec<String> {
@@ -1413,6 +1425,15 @@ mod tests {
                 .take_dream_day(target.scope(), NOW_MS, 0)
                 .unwrap();
         }
+        let journal = fixture.memory.journal();
+        match session {
+            Session::MirroredFromAHub => journal.accept_collection(TARGET, HUB, NOW_MS).unwrap(),
+            Session::SharedFromThisHub => {
+                journal.add_sync_member(TARGET, NODE).unwrap();
+            }
+            _ => {}
+        }
+        drop(journal);
         let project = match session {
             Session::DocumentStore => {
                 MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(

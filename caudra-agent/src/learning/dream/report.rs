@@ -253,7 +253,10 @@ pub fn validate(
                     shown
                         .get(&planned.place.address(&change.name))
                         .is_some_and(|note| {
-                            matches!(note.origin, EntryOrigin::External | EntryOrigin::Revert(_))
+                            matches!(
+                                note.origin,
+                                EntryOrigin::External | EntryOrigin::Revert(_) | EntryOrigin::Synced
+                            )
                         })
                 });
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));

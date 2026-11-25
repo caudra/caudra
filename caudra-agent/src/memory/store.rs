@@ -8,7 +8,7 @@
 //! the import of the notes already there.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -29,6 +29,7 @@ use tracing::{info, warn};
 
 use super::index;
 use super::search::{self, Candidate, Document, Hit};
+use super::sync;
 use super::tree::{self, Block, Leaf, LeafKind, Part, Tree, VIEW};
 
 const MEMORIES_DIR: &str = "memories";
@@ -306,6 +307,37 @@ impl MemoryStore {
         &self.source
     }
 
+    /// Every note's text by name, as its file holds it, or `None` when the
+    /// notes directory does not exist. A file that is not text is left out.
+    pub fn files(&self) -> Result<Option<BTreeMap<String, String>>, MemoryError> {
+        let Some(listing) = self.source.list()? else {
+            return Ok(None);
+        };
+        let mut files = BTreeMap::new();
+        for stat in listing {
+            match self.source.image(&stat.name) {
+                Ok(Some(text)) => {
+                    files.insert(stat.name, text);
+                }
+                Ok(None) => {}
+                Err(error) => warn!(scope = %self.scope, note = %stat.name, %error, "memory note not read"),
+            }
+        }
+        Ok(Some(files))
+    }
+
+    /// Note `name`'s text as its file holds it, `None` when it has no file.
+    pub fn file(&self, name: &str) -> Result<Option<String>, MemoryError> {
+        Ok(self.source.image(&note_name(name)?)?)
+    }
+
+    /// Wakes the memory sync after a global collection's notes changed.
+    fn tell(&self) {
+        if Collection::from_scope(&self.scope).is_some() {
+            sync::tell_changed();
+        }
+    }
+
     /// How many live notes the project has, as the journal last recorded.
     pub fn live_count(&self) -> Result<u64, MemoryError> {
         Ok(self.journal().live_count(&self.scope)?)
@@ -398,6 +430,9 @@ impl MemoryStore {
             true => Vec::new(),
             false => journal.reconcile(&self.scope, &changes, &origin)?,
         };
+        if !appended.is_empty() {
+            self.tell();
+        }
         *seen = listing
             .iter()
             .map(|stat| (stat.name.clone(), stamp(stat)))
@@ -434,9 +469,11 @@ impl MemoryStore {
             created_ms: now_ms(),
             provenance,
         };
-        Ok(self.journal().append(&self.scope, change, origin, || {
+        let seq = self.journal().append(&self.scope, change, origin, || {
             self.source.write(&name, content)
-        })?)
+        })?;
+        self.tell();
+        Ok(seq)
     }
 
     /// Deletes the note's file and records that. `None` when the journal
@@ -451,10 +488,13 @@ impl MemoryStore {
         };
         let journal = self.journal();
         let live = journal.live(&self.scope, &name)?.is_some();
-        Ok(journal.append(&self.scope, change, origin, || match live {
+        let seq = journal.append(&self.scope, change, origin, || match live {
             true => self.remove_if_present(&name),
             false => self.source.remove(&name),
-        })?)
+        })?;
+        drop(journal);
+        self.tell();
+        Ok(seq)
     }
 
     /// Moves the note into `target` as one journaled step: its file is written
@@ -485,7 +525,7 @@ impl MemoryStore {
             created_ms: now_ms(),
             provenance,
         };
-        Ok(self
+        let moved = self
             .journal()
             .transfer(&self.scope, &target.scope, note, origin, || {
                 target.source.write(&name, &content)?;
@@ -494,16 +534,21 @@ impl MemoryStore {
                         warn!(scope = %target.scope, note = %name, %error, "moved note copy not removed");
                     }
                 })
-            })?)
+            })?;
+        self.tell();
+        target.tell();
+        Ok(moved)
     }
 
     /// Purges every version of the note, its file, and every summary that
     /// could have read it. Only the user does this, to take a secret out.
     pub fn forget(&self, name: &str) -> Result<ForgetReport, MemoryError> {
         let name = note_name(name)?;
-        Ok(self
+        let report = self
             .journal()
-            .forget(&self.scope, &name, || self.remove_if_present(&name))?)
+            .forget(&self.scope, &name, || self.remove_if_present(&name))?;
+        self.tell();
+        Ok(report)
     }
 
     /// Counts one recall of each live note among `names`.
@@ -622,6 +667,9 @@ impl MemoryStore {
         if moved.get() {
             info!(scope = %first.scope, "memory group left alone: a note changed on disk as it applied");
             return Ok(None);
+        }
+        for (store, _) in parts {
+            store.tell();
         }
         Ok(applied?)
     }
