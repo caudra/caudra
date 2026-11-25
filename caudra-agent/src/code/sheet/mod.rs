@@ -22,12 +22,17 @@ pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
 pub use versions::SheetVersions;
 
 const WORKBOOK: &str = "the workbook";
+pub const XLSX_EXTENSION: &str = "xlsx";
+const ODS_EXTENSION: &str = "ods";
 
 /// The largest workbook file a call reads or writes: the workbench's file bound, so a workbook
 /// the agent can edit is one the web workbench can read and save too.
 pub const MAX_FILE_BYTES: u64 = confined::MAX_FILE_BYTES;
 /// The most a workbook's parts may unpack to, together.
 pub const MAX_UNPACKED_BYTES: u64 = 200 * 1024 * 1024;
+/// The largest workbook in IronCalc's own encoding that a save takes. An encoding is smaller than
+/// the unpacked parts it came from, so this bound refuses no workbook the others let open.
+pub const MAX_ENGINE_BYTES: u64 = MAX_UNPACKED_BYTES;
 /// The most parts a workbook archive may hold.
 pub const MAX_PARTS: usize = 10_000;
 /// The most cells a workbook may hold, which bounds every recalculation.
@@ -103,6 +108,20 @@ impl From<io::Error> for SheetError {
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
     within_bound(fs::metadata(path)?.len())?;
     Ok(fs::read(path)?)
+}
+
+/// Refuses a path that names no `.xlsx` workbook, telling an OpenDocument spreadsheet apart.
+pub fn require_xlsx(path: &Path) -> Result<(), SheetError> {
+    let shown = path.display().to_string();
+    match path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(XLSX_EXTENSION) => Ok(()),
+        Some(ODS_EXTENSION) => Err(SheetError::Ods(shown)),
+        _ => Err(SheetError::NotXlsx(shown)),
+    }
 }
 
 /// Refuses workbook bytes past [`MAX_FILE_BYTES`], which no call could read back once saved.

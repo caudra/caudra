@@ -2,13 +2,15 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, sheets, changed, refused?, more?, copied_from?, preview?, text }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, refused?, more?, copied_from?, preview?, text }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
-//! Each of `changed` and `refused` is a list of [`SheetCell`]:
-//! `{ sheet, cell, kind, input, value, error? }`. `preview` is a [`SheetPreview`],
-//! `{ sheet, range, rows }`: the top-left block of the sheet the call named, or of the first
-//! sheet, as its cells show, which a card draws without loading the workbook. A sheet with no
-//! cells has none.
+//! `before_media` is the version an edit started from, also in the media store. Each of
+//! `changed` and `refused` is a list of [`SheetCell`]:
+//! `{ sheet, cell, kind, input, value, error?, before? }`. A changed cell's `before` is a
+//! [`CellBefore`], `{ input, shown }`, absent when the cell was empty. `preview` is a
+//! [`SheetPreview`], `{ sheet, range, rows }`: the top-left block of the sheet the call named,
+//! or of the first sheet, as its cells show, which a card draws without loading the workbook. A
+//! sheet with no cells has none.
 
 use caudra_storage::media::StoredMedia;
 use serde::{Deserialize, Serialize};
@@ -83,17 +85,36 @@ pub struct SheetCell {
     /// The error code, such as `#DIV/0!`, when the cell computes to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What a changed cell held before the call, or none when it was empty. A refused cell has
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<CellBefore>,
+}
+
+/// A cell as it was before a call changed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellBefore {
+    /// What was typed into it: a formula starts with `=`.
+    pub input: String,
+    /// Its value as its format showed it.
+    pub shown: String,
 }
 
 impl SheetCell {
     pub fn of(sheet: &str, change: &CellChange) -> Self {
-        Self::at(
-            sheet,
-            change.row,
-            change.column,
-            change.kind,
-            change.after.as_ref(),
-        )
+        Self {
+            before: change.before.as_ref().map(|state| CellBefore {
+                input: state.input.clone(),
+                shown: state.shown.clone(),
+            }),
+            ..Self::at(
+                sheet,
+                change.row,
+                change.column,
+                change.kind,
+                change.after.as_ref(),
+            )
+        }
     }
 
     pub fn at(
@@ -117,6 +138,7 @@ impl SheetCell {
             input,
             value,
             error,
+            before: None,
         }
     }
 }
@@ -128,6 +150,10 @@ pub struct SheetOutput {
     pub path: String,
     /// The version the call left or read, stored in the media store.
     pub media: StoredMedia,
+    /// The version an edit started from, stored in the media store: the original file for the
+    /// first edit of a copy, and none for `create` or a call that only reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_media: Option<StoredMedia>,
     pub sheets: Vec<String>,
     /// Cells whose content, value or formatting the call changed, at most [`MAX_LISTED_CELLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -207,6 +233,7 @@ mod tests {
     use super::*;
 
     const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    const BEFORE_HASH: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
 
     #[test_case(SheetAction::Write, true ; "write")]
     #[test_case(SheetAction::Read, false ; "read")]
@@ -222,13 +249,18 @@ mod tests {
             "action": "set",
             "path": "/project/budget.xlsx",
             "media": {"sha256": HASH, "bytes": 5},
+            "before_media": {"sha256": BEFORE_HASH, "bytes": 5},
             "sheets": ["Q1"],
-            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=1/0", "value": null, "error": "#DIV/0!"}],
+            "changed": [
+                {"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=1/0", "value": null, "error": "#DIV/0!", "before": {"input": "=B2*1.2", "shown": "1,440.00"}},
+                {"sheet": "Q1", "cell": "C3", "kind": "content", "input": "7", "value": 7.0},
+            ],
             "preview": {"sheet": "Q1", "range": "C2", "rows": [["#DIV/0!"]]},
             "text": "Set 1 cell",
         });
         let output: SheetOutput = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(output.changed[0].error.as_deref(), Some("#DIV/0!"));
+        assert_eq!(output.changed[1].before, None);
         assert_eq!(serde_json::to_value(&output).unwrap(), wire);
     }
 

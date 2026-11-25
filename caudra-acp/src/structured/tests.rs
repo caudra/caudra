@@ -98,8 +98,9 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Sheet": {
             "action": "set", "path": "/project/budget.xlsx",
             "media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5},
+            "before_media": {"sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7", "bytes": 5},
             "sheets": ["Q1"],
-            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0}],
+            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0, "before": {"input": "=B2*1.1", "shown": "1320"}}],
             "refused": [{"sheet": "Q1", "cell": "B3", "kind": "content", "input": "310", "value": 310.0}],
             "preview": {"sheet": "Q1", "range": "A1:C3", "rows": [["Item", "Cost", "With tax"], ["Rent", "1200", "1440"], ["Food", "310", ""]]},
             "text": "Changed 1 cell in budget.xlsx."

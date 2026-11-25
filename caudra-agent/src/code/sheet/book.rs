@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use super::address::Rect;
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
-use super::{MAX_CELLS, MAX_UNPACKED_BYTES, SheetError, archive};
+use super::{MAX_CELLS, MAX_ENGINE_BYTES, SheetError, archive};
 
 const BOOK_NAME: &str = "workbook";
 const ENGINE_BYTES: &str = "the workbook's engine encoding";
@@ -147,11 +147,11 @@ impl Book {
     /// recalculated once it passed the bounds. Pairs with [`Book::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if size > MAX_UNPACKED_BYTES {
+        if size > MAX_ENGINE_BYTES {
             return Err(SheetError::TooLarge {
                 what: ENGINE_BYTES,
                 size,
-                limit: MAX_UNPACKED_BYTES,
+                limit: MAX_ENGINE_BYTES,
             });
         }
         let model = Model::from_bytes(bytes, LANGUAGE).map_err(engine)?;

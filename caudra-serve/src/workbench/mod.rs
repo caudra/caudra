@@ -22,6 +22,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
@@ -331,7 +332,11 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
-        .route("/worktrees/{id}/sheet", get(sheets::sheet))
+        .route(
+            "/worktrees/{id}/sheet",
+            get(sheets::sheet)
+                .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
+        )
         .route("/worktrees/{id}/write", post(files::write))
         .route("/worktrees/{id}/write-bytes", put(files::write_bytes))
         .route("/worktrees/{id}/create", post(files::create))

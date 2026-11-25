@@ -663,7 +663,7 @@ mod tests {
     use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_storage::id::SessionId;
-    use caudra_storage::media::{MediaHash, MediaStore};
+    use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -860,27 +860,33 @@ mod tests {
         book.save().unwrap()
     }
 
+    fn sheet_call(media: StoredMedia, before_media: Option<StoredMedia>) -> ToolOutput {
+        ToolOutput::Sheet(SheetOutput {
+            action: SheetAction::Write,
+            path: WORKBOOK_PATH.into(),
+            media,
+            before_media,
+            sheets: vec![SHEET.into()],
+            changed: Vec::new(),
+            more: 0,
+            refused: Vec::new(),
+            copied_from: None,
+            preview: None,
+            text: String::new(),
+        })
+    }
+
+    fn engine_path(media: &StoredMedia) -> String {
+        format!("{SELF_PREFIX}{PREFIX}{}{SHEET_ROUTE}", media.sha256)
+    }
+
     /// Where the engine reads `xlsx` once a `sheet` call stored it, and a session shows the call
     /// when `shown`.
     fn stored_workbook(server: &TestServer, xlsx: &[u8], shown: bool) -> String {
         let media = MediaStore::new(&server.state_dir).put(xlsx).unwrap();
-        let path = format!("{SELF_PREFIX}{PREFIX}{}{SHEET_ROUTE}", media.sha256);
+        let path = engine_path(&media);
         if shown {
-            save(
-                server,
-                ToolOutput::Sheet(SheetOutput {
-                    action: SheetAction::Create,
-                    path: WORKBOOK_PATH.into(),
-                    media,
-                    sheets: vec![SHEET.into()],
-                    changed: Vec::new(),
-                    more: 0,
-                    refused: Vec::new(),
-                    copied_from: None,
-                    preview: None,
-                    text: String::new(),
-                }),
-            );
+            save(server, sheet_call(media, None));
         }
         path
     }
@@ -900,6 +906,26 @@ mod tests {
         );
         assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
         assert_eq!(Book::from_bytes(&reply.body).unwrap().shown(0, 1, 1), CELL);
+    }
+
+    #[test_case(false, StatusCode::NOT_FOUND ; "until_a_session_shows_the_edit")]
+    #[test_case(true, StatusCode::OK ; "once_a_session_shows_the_edit")]
+    fn the_version_an_edit_started_from_reaches_the_engine(shown: bool, status: StatusCode) {
+        let server = TestServer::start();
+        let store = MediaStore::new(&server.state_dir);
+        let before = store.put(&workbook()).unwrap();
+        let path = engine_path(&before);
+        if shown {
+            let after = Book::create(&[SHEET.to_owned()]).unwrap().save().unwrap();
+            save(
+                &server,
+                sheet_call(store.put(&after).unwrap(), Some(before)),
+            );
+        }
+        let reply = server.send(Method::GET, &path, |request| {
+            request.bearer_auth(server.device_token())
+        });
+        assert_eq!(reply.status, status, "{}", reply.body);
     }
 
     #[test_case(Refused::NoToken, StatusCode::UNAUTHORIZED ; "without_a_token")]

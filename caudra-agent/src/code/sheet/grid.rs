@@ -1,6 +1,9 @@
-//! Grid text: rows on lines, cells split by tabs, or by commas when the text has no tab. A cell
-//! in double quotes may hold the separator, line breaks and doubled quotes. A cell starting with
-//! `=` is a formula, and the separators inside its parentheses or string literals stay in it.
+//! Grid text: rows on lines, cells split by tabs, or by commas when the text has no tab. One tab
+//! anywhere, even inside a quoted cell or a formula, splits every row by tabs. Spaces around a
+//! cell are dropped. A cell that starts with a double quote may hold the separator, line breaks
+//! and doubled quotes, and text after its closing quote joins it. A cell starting with `=` is a
+//! formula, and the separators inside its parentheses or string literals stay in it.
+//! `testdata/sheet-grid-cases.json` holds the cases this parser and the web's preview both check.
 
 use std::iter::Peekable;
 use std::mem;
@@ -10,6 +13,7 @@ use super::{MAX_GRID_BYTES, SheetError};
 
 const TAB: char = '\t';
 const COMMA: char = ',';
+const SPACE: char = ' ';
 const UNCLOSED: &str = "a quoted cell needs its closing quote";
 const QUOTE: char = '"';
 const FORMULA: char = '=';
@@ -32,6 +36,7 @@ pub fn parse(text: &str) -> Result<Vec<Vec<String>>, SheetError> {
     let mut row = Vec::new();
     let mut chars = text.chars().peekable();
     loop {
+        while chars.next_if_eq(&SPACE).is_some() {}
         row.push(match chars.peek() {
             Some(&QUOTE) => {
                 chars.next();
@@ -64,13 +69,15 @@ fn quoted(chars: &mut Peekable<Chars>, separator: char) -> Result<String, SheetE
             Some(char) => cell.push(char),
         }
     }
+    let mut after = String::new();
     while let Some(&char) = chars.peek() {
         if char == '\n' || char == separator {
             break;
         }
-        cell.push(char);
+        after.push(char);
         chars.next();
     }
+    cell.push_str(after.trim_end_matches(SPACE));
     Ok(cell)
 }
 
@@ -95,41 +102,36 @@ fn unquoted(chars: &mut Peekable<Chars>, separator: char) -> String {
         cell.push(char);
         chars.next();
     }
-    cell.trim_matches(' ').to_owned()
+    cell.trim_end_matches(SPACE).to_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
+    use serde::Deserialize;
 
     use super::*;
 
-    fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
-        rows.iter()
-            .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
-            .collect()
-    }
+    /// Shared with the web's parser in `caudra-serve/web`, which shows a write's cells while the
+    /// model still types it, so the cells it shows are the cells the write makes.
+    const SHARED_CASES: &str = include_str!("../../../testdata/sheet-grid-cases.json");
 
-    #[test_case("Item,Cost\nRent,1200", &[&["Item", "Cost"], &["Rent", "1200"]] ; "commas")]
-    #[test_case("Item\tCost\nRent\t1,200", &[&["Item", "Cost"], &["Rent", "1,200"]] ; "tabs_keep_commas")]
-    #[test_case("a,b\r\nc,d\n", &[&["a", "b"], &["c", "d"]] ; "crlf_and_trailing_newline")]
-    #[test_case("\"Rent, office\",1200", &[&["Rent, office", "1200"]] ; "quoted_separator")]
-    #[test_case("\"say \"\"hi\"\"\",x", &[&["say \"hi\"", "x"]] ; "doubled_quotes")]
-    #[test_case("\"two\nlines\",x", &[&["two\nlines", "x"]] ; "quoted_line_break")]
-    #[test_case("Total,=SUM(B2,B3),=IF(A1=\"a,b\",1,2)", &[&["Total", "=SUM(B2,B3)", "=IF(A1=\"a,b\",1,2)"]] ; "formula_commas")]
-    #[test_case("a,,c", &[&["a", "", "c"]] ; "empty_cell")]
-    #[test_case(" Item , Cost ", &[&["Item", "Cost"]] ; "spaces_trimmed")]
-    #[test_case("'0042,x", &[&["'0042", "x"]] ; "quote_prefix_kept")]
-    fn grid_text_splits_into_cells(text: &str, expected: &[&[&str]]) {
-        assert_eq!(parse(text).unwrap(), rows(expected));
+    #[derive(Deserialize)]
+    struct GridCase {
+        name: String,
+        text: String,
+        /// The cells, or none for a grid that ends inside a quoted cell.
+        rows: Option<Vec<Vec<String>>>,
     }
 
     #[test]
-    fn an_unclosed_quote_is_refused() {
-        assert_eq!(
-            parse("\"open,x"),
-            Err(SheetError::Grid(UNCLOSED.to_owned()))
-        );
+    fn every_shared_case_splits_as_the_web_splits_it() {
+        let cases: Vec<GridCase> = serde_json::from_str(SHARED_CASES).unwrap();
+        for case in cases {
+            let expected = case
+                .rows
+                .ok_or_else(|| SheetError::Grid(UNCLOSED.to_owned()));
+            assert_eq!(parse(&case.text), expected, "{}", case.name);
+        }
     }
 
     #[test]
