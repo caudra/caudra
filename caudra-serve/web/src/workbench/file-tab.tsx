@@ -12,7 +12,7 @@ import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { errorMessage } from "@/lib/error-message"
 import { fileSheet } from "@/media/sheet"
-import { dirty, snapshot } from "@/workbench/model"
+import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
 
@@ -46,7 +46,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
   const media = documentMedia(path, document, client, workbench.includeIgnored)
-  const sheet = media?.kind === "sheet" && document?.snapshot ? fileSheet(media, worktree.root, document.snapshot.hash) : null
+  const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
   const keepEdited = useCallback(() => keep(id), [keep, id])
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
@@ -88,12 +88,13 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       if (target) open.file(tab, target.path, { line: target.diagnostic.range.start.line + 1, column: target.diagnostic.range.start.character + 1, keep: true, side: false })
     },
   }
+  const streamed = document?.snapshot?.kind === "stream"
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
-      <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : "The file changed on disk. Your unsaved edits have been kept."}</p>
+      <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>
       <div className="flex flex-wrap">
         <button className="wb-action" disabled={document.saving} onClick={reload}>Reload</button>
-        {document.issue !== "removed" && <>
+        {document.issue !== "removed" && !streamed && <>
           <button className="wb-action" onClick={compare}>Compare</button>
           <button className="wb-action" disabled={document.saving} onClick={() => setAction({ title: "Overwrite disk contents?", description: "Replace the current file on disk with your draft. A concurrent write will still be refused.", action: "Overwrite", destructive: true, run: async () => { await save(true); setComparison(null) } })}>Overwrite</button>
         </>}
@@ -107,6 +108,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
+    </Suspense>}
+    {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
+      {shown && <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={() => workbench.update(path, current => ({ ...current, issue: "external" }))} />}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
       {comparison !== null ? <>

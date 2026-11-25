@@ -13,6 +13,10 @@ const HASH = "d".repeat(64)
 const TOKEN = "test-device-token"
 const ETAG = "\"1-etag\""
 const REFUSAL = "The file changed since it was read; reload it before saving"
+const VERSION = "0123456789abcdef0123456789abcdef"
+const PDF_TYPE = "application/pdf"
+const STREAMED = "big report.pdf"
+const STREAMED_BYTES = 9 * 1024 * 1024
 
 const fixtureSchema = z.strictObject({
   tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
@@ -275,5 +279,29 @@ describe("workbench client", () => {
       { path: "/api/n/self/worktrees/id/replace/apply", body: { ...request, files } },
     ])
     expect(applied.files.map(file => file.status)).toEqual(["replaced", "stale", "skipped", "skipped", "skipped"])
+  })
+
+  test("a file a viewer streams is probed for its version, then read and hashed at that version alone", async () => {
+    const requests: { path: string; method?: string }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      requests.push({ path, method: init?.method })
+      if (init?.method === "HEAD") return new Response(null, { headers: { "content-type": PDF_TYPE, "content-length": String(STREAMED_BYTES), etag: `"${VERSION}"` } })
+      return Response.json({ version: VERSION, bytes: STREAMED_BYTES, sha256: HASH })
+    } })
+
+    expect(await client.probe(STREAMED, true)).toEqual({ contentType: PDF_TYPE, bytes: STREAMED_BYTES, version: VERSION })
+    expect(client.previewUrl(STREAMED, VERSION)).toBe(`/api/n/self/worktrees/id/preview?path=big+report.pdf&include_ignored=false&v=${VERSION}`)
+    expect(await client.hash(STREAMED, VERSION)).toEqual({ version: VERSION, bytes: STREAMED_BYTES, sha256: HASH })
+    expect(requests).toEqual([
+      { path: "/api/n/self/worktrees/id/preview?path=big+report.pdf&include_ignored=true", method: "HEAD" },
+      { path: `/api/n/self/worktrees/id/hash?path=big+report.pdf&include_ignored=false&v=${VERSION}`, method: undefined },
+    ])
+  })
+
+  test.each([null, "W/\"weak\"", `"${VERSION.toUpperCase()}"`])("a probe whose entity tag %p names no version is refused", async etag => {
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => new Response(null, {
+      headers: { "content-type": PDF_TYPE, "content-length": String(STREAMED_BYTES), ...(etag !== null && { etag }) },
+    }) })
+    await expect(client.probe(STREAMED)).rejects.toThrow()
   })
 })

@@ -2,6 +2,21 @@ import { z } from "zod"
 
 const natural = z.number().int().nonnegative()
 const hash = z.string().regex(/^[a-f0-9]{64}$/)
+const version = z.string().regex(/^[a-f0-9]{32}$/)
+
+/** The query field naming the version of a file that a preview streams, a hash is read at, or a
+ * play ticket plays. */
+export const VERSION_FIELD = "v"
+/** A file's version as a preview's entity tag names it. */
+export const taggedVersionSchema = z.string().regex(/^".*"$/).transform(tag => tag.slice(1, -1)).pipe(version)
+/** What the `HEAD` of a preview says of the PDF, audio or video file a viewer streams from it. */
+export const streamSchema = z.strictObject({
+  contentType: z.string().min(1),
+  bytes: z.string().regex(/^\d+$/).transform(Number),
+  version: taggedVersionSchema,
+})
+/** A file's SHA-256 and length at a version. */
+export const versionHashSchema = z.strictObject({ version, bytes: natural, sha256: hash })
 
 export const treeSchema = z.strictObject({
   entries: z.array(z.strictObject({
@@ -163,6 +178,7 @@ export const eventSchema = z.discriminatedUnion("type", [
 ])
 
 export type WorkbenchEvent = z.infer<typeof eventSchema>
+export type Stream = z.output<typeof streamSchema>
 export type Tree = z.infer<typeof treeSchema>
 export type TreeEntry = Tree["entries"][number]
 export type CaudraKind = (typeof CAUDRA_KINDS)[number]

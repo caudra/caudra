@@ -1,10 +1,10 @@
 import { z } from "zod"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
-  treeSchema, undoCommitSchema, uploadCheckSchema,
+  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, streamSchema, ticketSchema,
+  treeSchema, undoCommitSchema, uploadCheckSchema, VERSION_FIELD, versionHashSchema,
   type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
+  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
@@ -149,6 +149,17 @@ export function workbenchClient(id: string, options: Options) {
     },
     /** Where `read` fetches `filePath` from, for a reader that asks for its own ranges through `send`. */
     readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
+    /** The type, length and version of the PDF, audio or video file `filePath` names, which a
+     * viewer streams at that version from `previewUrl`. */
+    async probe(filePath: string, include_ignored = false): Promise<Stream> {
+      const { headers } = await request(path("preview", { path: filePath, include_ignored }), { method: "HEAD" })
+      return streamSchema.parse({ contentType: headers.get("content-type"), bytes: headers.get("content-length"), version: headers.get("etag") })
+    },
+    /** Where a viewer reads `filePath` in ranges through `send`, refused with 412 once the file has
+     * left `version`. */
+    previewUrl: (filePath: string, version: string, include_ignored = false) => path("preview", { path: filePath, include_ignored, [VERSION_FIELD]: version }),
+    /** The SHA-256 of `filePath` at `version`, refused with 412 once the file has left it. */
+    hash: (filePath: string, version: string, include_ignored = false) => get(versionHashSchema, "hash", { path: filePath, include_ignored, [VERSION_FIELD]: version }),
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
     url: path,

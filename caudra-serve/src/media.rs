@@ -707,6 +707,7 @@ mod tests {
     const FIXTURE_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const FIXTURE_WORKTREE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const FIXTURE_VIDEO: &str = "recordings/run 1.mp4";
+    const FIXTURE_VERSION: &str = "0123456789abcdef0123456789abcdef";
     const FIXTURE_SVG: &str = "docs/diagram.svg";
     const FIXTURE_FOLDER: &str = "build/out & logs";
     const WHOLE_WORKTREE: &str = "";
@@ -1511,12 +1512,19 @@ mod tests {
             FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_FRAME_PREFIX, &hash))),
             PLAY_FIXTURE => json!([
                 play(Delivery::Play.path(SELF_FRAME_PREFIX, &hash)),
-                play(file_scope(
+                play(workbench::play_scope(
                     SELF_FRAME_PREFIX,
-                    workbench::PLAY_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
-                    true
+                    true,
+                    None
+                )),
+                play(workbench::play_scope(
+                    SELF_FRAME_PREFIX,
+                    FIXTURE_WORKTREE,
+                    FIXTURE_VIDEO,
+                    false,
+                    Some(FIXTURE_VERSION)
                 )),
             ]),
             DOWNLOAD_FIXTURE => json!([FIXTURE_VIDEO, FIXTURE_FOLDER, WHOLE_WORKTREE].map(

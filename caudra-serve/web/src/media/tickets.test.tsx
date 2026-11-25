@@ -20,6 +20,9 @@ const STORED: MediaSource = { type: "media", sha256: HASH, bytes: 44 }
 const FILE: MediaSource = {
   type: "file", path: "clip #1.wav", worktreeId: "tree", includeIgnored: true
 }
+const VERSION = "c".repeat(32)
+const FILE_PLAY = "/f/self/worktrees/tree/play?path=clip+%231.wav&include_ignored=true&"
+const REFUSAL = "The file changed after this version of it was read"
 const CLEANUP: (() => void)[] = []
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -63,12 +66,25 @@ test.each([
   `/f/self/media/${HASH}/play?ticket=${TICKET}&token=${TOKEN}`,
   `https://external.invalid/f/self/media/${HASH}/play?ticket=${TICKET}`,
   `/f/self/worktrees/tree/play?path=other.wav&include_ignored=true&ticket=${TICKET}`,
-  `/f/self/worktrees/tree/play?path=clip+%231.wav&ticket=${TICKET}`
+  `/f/self/worktrees/tree/play?path=clip+%231.wav&ticket=${TICKET}`,
+  `${FILE_PLAY}v=${VERSION}&ticket=${TICKET}`
 ])("rejects a ticket for another resource or with credentials: %s", async (url) => {
   const source = url.includes("worktrees") ? FILE : STORED
   await expect(playTicket(source, new AbortController().signal, null,
     async () => Response.json({ url, expiresAt: new Date().toISOString() })
   )).rejects.toThrow()
+})
+
+test.each<[string, string, boolean]>([
+  ["one that plays it is accepted", `${FILE_PLAY}v=${VERSION}&ticket=${TICKET}`, true],
+  ["one that plays the file as it is is refused", `${FILE_PLAY}ticket=${TICKET}`, false],
+  ["one that plays another version is refused", `${FILE_PLAY}v=${"d".repeat(32)}&ticket=${TICKET}`, false],
+])("a play ticket for a file at a version asks for that version, and %s", async (_, url, accepted) => {
+  const send = mock(async (_path: string, _init?: RequestInit) => Response.json({ url, expiresAt: new Date().toISOString() }))
+  const ticket = playTicket({ ...FILE, version: VERSION }, new AbortController().signal, null, send)
+  if (accepted) expect((await ticket).url).toBe(url)
+  else await expect(ticket).rejects.toThrow()
+  expect(JSON.parse(send.mock.calls[0][1]?.body as string)).toEqual({ path: FILE.path, include_ignored: true, v: VERSION })
 })
 
 test.each(["play", "svg-frame"] as const)("%s ticket requests and returned URLs keep the source instance", async (kind) => {
@@ -195,11 +211,11 @@ test("unmount aborts issuance, removes the source and stops refresh timers", asy
   expect(issue).toHaveBeenCalledTimes(2)
 })
 
-function mount(item: FileMedia) {
+function mount(item: FileMedia, changed?: () => void) {
   const container = document.createElement("div")
   const root = createRoot(container)
   const render = (next: FileMedia) => act(() => root.render(
-    next.kind === "svg" ? <SvgPreview item={next} /> : <PlaybackPreview item={next} />
+    next.kind === "svg" ? <SvgPreview item={next} /> : <PlaybackPreview item={next} changed={changed} />
   ))
   render(item)
   CLEANUP.push(() => { act(() => root.unmount()); container.remove() })
@@ -243,6 +259,18 @@ test.each(["audio", "video"] as const)("%s mounts a ticket source with native co
   expect(player.hasAttribute("controls")).toBe(true)
   expect(player.getAttribute("preload")).toBe("none")
   expect(container.innerHTML).not.toContain(TOKEN)
+})
+
+test.each<[string, number, number]>([
+  ["a play ticket refused because the file left its version tells the tab", 412, 1],
+  ["a play ticket refused for another reason does not", 404, 0],
+])("%s", async (_, status, told) => {
+  spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: REFUSAL }, { status }))
+  const changed = mock(() => {})
+  const { container } = mount({ kind: "audio", title: "clip", source: { ...FILE, version: VERSION } }, changed)
+  await act(async () => {})
+  expect(changed).toHaveBeenCalledTimes(told)
+  expect(container.querySelector("audio")!.hasAttribute("src")).toBe(false)
 })
 
 test.each(["audio", "video", "svg"] as const)("equivalent %s sources survive parent rerenders without reloading", async (kind) => {

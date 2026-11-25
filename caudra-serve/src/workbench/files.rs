@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,7 +16,9 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
+use url::form_urlencoded;
 
+use super::preview::{VERSION_FIELD, VersionQuery, at_version};
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
 use crate::link::Selection;
@@ -79,6 +81,15 @@ pub(super) struct WriteRequest {
     expected_hash: String,
     #[serde(default)]
     include_ignored: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PlayRequest {
+    #[serde(flatten)]
+    file: FileQuery,
+    /// The version of the file the ticket plays alone. Without one it plays
+    /// the file as it is at each request.
+    v: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -304,17 +315,20 @@ pub(super) async fn play_ticket(
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
-    Json(request): Json<FileQuery>,
+    Json(request): Json<PlayRequest>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
-    let scope = file_scope(
+    let scope = play_scope(
         &state.frame_prefix,
-        PLAY_PATH,
         &id,
-        &request.path,
-        request.include_ignored,
+        &request.file.path,
+        request.file.include_ignored,
+        request.v.as_deref(),
     );
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
-        playable(root, &request).map(drop)
+        let (_, metadata, _) = playable(root, &request.file)?;
+        request
+            .v
+            .map_or(Ok(()), |expected| at_version(&metadata, &expected))
     })
     .await?;
     Ok(Json(media::play_ticket_reply(
@@ -326,47 +340,89 @@ pub(super) async fn play_ticket(
 }
 
 /// A project file's audio or video for a media element that sends a playback
-/// ticket, in the range it asks for, until the ticket's device signs out.
+/// ticket, in the range it asks for, until the ticket's device signs out, and
+/// only while the file is at the version the ticket names, when it names one.
 /// The file is open before the reply streams, so the reply holds no claim on
 /// the worktree.
 pub(super) async fn play(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
+    Query(version): Query<VersionQuery>,
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
+    let scope = play_scope(
         &state.frame_prefix,
-        PLAY_PATH,
         &id,
         &query.path,
         query.include_ignored,
+        version.v.as_deref(),
     );
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let (file, size, kind) = run(state, id, Access::Read, move |root, _| {
-        playable(root, &query)
+    let (file, metadata, kind) = run(state, id, Access::Read, move |root, _| {
+        let played = playable(root, &query)?;
+        if let Some(expected) = &version.v {
+            at_version(&played.1, expected)?;
+        }
+        Ok(played)
     })
     .await?;
-    let response = media::ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
+    let response = media::ranged(
+        file,
+        metadata.len(),
+        None,
+        &headers,
+        closed.cancelled_owned(),
+    )
+    .await?;
     Ok(media::playback(response, kind))
 }
 
-fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiError> {
+/// Where a play ticket for the file at `path` opens it: at `version` alone,
+/// when it names one.
+pub(crate) fn play_scope(
+    prefix: &str,
+    id: &str,
+    path: &str,
+    include_ignored: bool,
+    version: Option<&str>,
+) -> String {
+    let scope = file_scope(prefix, PLAY_PATH, id, path, include_ignored);
+    match version {
+        Some(version) => format!(
+            "{scope}&{}",
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair(VERSION_FIELD, version)
+                .finish()
+        ),
+        None => scope,
+    }
+}
+
+fn playable(root: &Root, query: &FileQuery) -> Result<(File, Metadata, Kind), ApiError> {
+    sniffed(root, query, media::playable, media::NOT_PLAYABLE)
+}
+
+/// The file `query` names, open at its start, with its metadata and the kind
+/// it sniffs as, refused with 415 and `refusal` unless `admits` that kind.
+pub(super) fn sniffed(
+    root: &Root,
+    query: &FileQuery,
+    admits: impl Fn(Kind) -> bool,
+    refusal: &'static str,
+) -> Result<(File, Metadata, Kind), ApiError> {
     require_file(root, &query.path, query.include_ignored)?;
     let mut file = root.open(&query.path)?;
-    let size = file.metadata().map_err(confined::Error::from)?.len();
+    let metadata = file.metadata().map_err(confined::Error::from)?;
     let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
-    if !media::playable(kind) {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            media::NOT_PLAYABLE,
-        ));
+    if !admits(kind) {
+        return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, refusal));
     }
-    Ok((file, size, kind))
+    Ok((file, metadata, kind))
 }
 
 pub(super) async fn svg_frame_ticket(
