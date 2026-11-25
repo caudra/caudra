@@ -99,7 +99,8 @@ export default function ImageNotes({
     })
     const source: ImageSource = { name, sha256, media: "image", width: bitmap.width, height: bitmap.height }
     bitmap.close()
-    setEditing({ picture, source, base: notes, initial: sidecarMarks(sidecar) })
+    const base = await settled()
+    setEditing({ picture, source, base, initial: sidecarMarks(base.kind === "read" ? base.sidecar : null) })
   }
 
   const saveEdited = async ({ source, base }: Editing, list: Mark[]) => {

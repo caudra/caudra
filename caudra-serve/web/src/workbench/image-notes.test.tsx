@@ -265,6 +265,20 @@ test("a note's text saves over the hash the notes were read at once its field is
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ notes: [{ ...sidecar().notes[0]!, text: EDITED_TEXT }] }))
 })
 
+test("Annotate while a note's text saves opens on the notes that save leaves, so saving the marks keeps the text and writes over its hash", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  let release = () => {}
+  client.write.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ hash: WRITTEN_HASH }) }))
+  await type(1, EDITED_TEXT)
+  await leave(1)
+  await click(ANNOTATE)
+  await act(async () => release())
+  await click(SAVE_NOTES)
+
+  expect(client.write.mock.calls.map(([, , hash]) => hash)).toEqual([NOTES_HASH, WRITTEN_HASH])
+  expect(parseSidecar(client.write.mock.calls[1]![1])?.sidecar.notes[0]?.text).toBe(EDITED_TEXT)
+})
+
 test("a note deleted while its text saves goes once the text is written, over the hash that write left", async () => {
   const { client } = await mount(JSON.stringify(sidecar()))
   let release = () => {}
