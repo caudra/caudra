@@ -91,6 +91,12 @@ impl CodeSession {
         }
     }
 
+    /// Works with `sheets`, the versions a session's record keeps, in place of its own.
+    pub fn with_sheets(mut self, sheets: SheetVersions) -> Self {
+        self.sheets = sheets;
+        self
+    }
+
     pub fn repl(&self) -> &SharedRepl {
         &self.repl
     }

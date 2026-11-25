@@ -353,7 +353,7 @@ pub(super) async fn spawn_prepared_session(
     );
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
-    let code = CodeSession::new(history.as_slice());
+    let code = CodeSession::new(history.as_slice()).with_sheets(store.sheets.clone());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_config_tools(&params.config)
@@ -3951,7 +3951,7 @@ mod tests {
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
-        StoredQueuedPrompt,
+        StoredQueuedPrompt, StoredSheetVersions,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3962,9 +3962,7 @@ mod tests {
 
     #[cfg(unix)]
     use jiff::Timestamp;
-    #[cfg(unix)]
-    use serde_json::Map;
-    use serde_json::Value;
+    use serde_json::{Map, Value};
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -3986,13 +3984,16 @@ mod tests {
     use crate::cancel::CancelToken;
     #[cfg(unix)]
     use crate::code::names::AUTOMATION_MODULE;
+    use crate::code::names::SHEET_MODULE;
     use crate::code::output::CANCELLED;
     use crate::code::resume::begin_test_run;
-    use crate::code::runner::{
-        RunFuture, ScriptOutcome, ScriptResume, ScriptRun, ScriptRunner, install,
-    };
     #[cfg(unix)]
-    use crate::code::runner::{ScriptCall, ScriptInvocation, ScriptReply};
+    use crate::code::runner::ScriptReply;
+    use crate::code::runner::{
+        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptResume, ScriptRun,
+        ScriptRunner, install,
+    };
+    use crate::code::sheet::{Book, edit};
     use crate::context::ContextReadiness;
     #[cfg(debug_assertions)]
     use crate::headless::Refuse;
@@ -4071,6 +4072,7 @@ mod tests {
     };
 
     use crate::tools::native::code::CODE_FIELD;
+    use crate::tools::native::sheet::CHANGED_HEADING;
     use crate::tools::registry::BoxFuture;
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
@@ -9551,6 +9553,232 @@ mod tests {
             shutdown_interactive(handle).await;
             let reply = listed.recv_async().await.unwrap();
             assert!(reply.is_ok(), "{HOSTED_REFUSED}: {reply:?}");
+        });
+    }
+
+    const BOOK: &str = "budget.xlsx";
+
+    const SHEET: &str = "Q1";
+
+    const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
+
+    const WRITE_CALL: &str = "sheet-write";
+
+    const EDIT_CALL: &str = "sheet-edit";
+
+    /// The cell the user's save fills, which no formula reads.
+    const SAVED_CELL: &str = "Q1!A5";
+
+    const EDITED_COST: &str = "Q1!B3";
+
+    const EDITED_TOTAL: &str = "Q1!B4";
+
+    const SHEET_CALL_RAISED: &str = "a sheet call raised";
+
+    /// Runs each snippet as the `sheet` calls it lists, a JSON array of `[member, options]`, and
+    /// hands the test what any of them raised.
+    struct SheetRunner(flume::Sender<String>);
+
+    impl ScriptRunner for SheetRunner {
+        fn run(&self, run: ScriptRun) -> RunFuture {
+            let raised = self.0.clone();
+            Box::pin(async move {
+                let calls: Vec<(String, Map<String, Value>)> =
+                    serde_json::from_str(&run.code).unwrap_or_default();
+                for (name, kwargs) in calls {
+                    let call = run.host.call(ScriptCall {
+                        namespace: Some(SHEET_MODULE.to_owned()),
+                        name,
+                        args: Vec::new(),
+                        kwargs,
+                    });
+                    let reply = match call {
+                        ScriptInvocation::Ready(reply) => reply,
+                        ScriptInvocation::Deferred(reply) => reply.await,
+                    };
+                    if let Err(error) = reply {
+                        let _ = raised.send(error.message);
+                    }
+                }
+                ScriptOutcome::default()
+            })
+        }
+    }
+
+    /// A session whose `code` calls run through [`SheetRunner`], resumed from its record at each
+    /// start, with the receiver of what its calls raised.
+    fn sheet_session() -> (TestSession, Receiver<String>) {
+        let (raised, raises) = flume::unbounded();
+        install(Arc::new(SheetRunner(raised)));
+        let session = TestSession {
+            resume_stored: true,
+            ..TestSession::new(false)
+        };
+        crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+        (session, raises)
+    }
+
+    /// A `code` call whose snippet runs `calls` through the `sheet` module.
+    fn sheet_calls(id: &str, calls: Value) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    CODE_TOOL_NAME,
+                    serde_json::json!({ CODE_FIELD: calls.to_string() }),
+                )],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    fn budget_written() -> StreamResponse {
+        sheet_calls(
+            WRITE_CALL,
+            serde_json::json!([
+                ["create", {"path": BOOK, "sheets": [SHEET]}],
+                ["write", {"book": BOOK, "at": format!("{SHEET}!A1"), "grid": BUDGET}],
+            ]),
+        )
+    }
+
+    /// Saves `path` with `cells` set, as the web viewer does: its engine's bytes, made into the
+    /// `.xlsx` the save route writes.
+    fn save_from_viewer(path: &Path, cells: Value) {
+        let mut book = Book::load(&fs::read(path).unwrap()).unwrap();
+        let edits = edit::set(cells.as_object().unwrap()).unwrap();
+        edit::apply(&mut book, &edits, None).unwrap();
+        let saved = Book::from_bytes(&book.to_bytes()).unwrap().save().unwrap();
+        fs::write(path, saved).unwrap();
+    }
+
+    /// Drops the workbook versions from the session's record, which an older build's record or
+    /// a fork's never kept.
+    fn forget_sheet_versions(state_dir: &StateDir) {
+        let mut stored = StoredSession::load(session_id(), state_dir).unwrap();
+        stored.meta.sheet_seen = StoredSheetVersions::default();
+        stored.save(state_dir).unwrap();
+    }
+
+    /// For each request, the cells each `sheet` reminder in it names.
+    fn sheet_reminders(session: &TestSession) -> Vec<Vec<Vec<String>>> {
+        let cell = format!("{SHEET}!");
+        let requests = session.provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|request| {
+                request
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } if text.contains(CHANGED_HEADING) => Some(
+                            text.split_whitespace()
+                                .filter(|word| word.starts_with(&cell))
+                                .map(str::to_owned)
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The agent writes the budget and the user saves one cell of it in the viewer. The next
+    /// turn starts with that cell alone, and the one after with nothing new, whether the
+    /// session restarts between turns or its record kept no versions.
+    #[test_case(false, false ; "in_one_process")]
+    #[test_case(true, false ; "across_restarts")]
+    #[test_case(true, true ; "from_a_record_that_kept_no_versions")]
+    fn a_turn_starts_with_the_cells_the_user_saved_since_the_agent_wrote(
+        restart: bool,
+        forget: bool,
+    ) {
+        smol::block_on(async {
+            let (session, raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses.send(budget_written()).unwrap();
+            let mut handle = session.spawn().await;
+            for (turn, text) in [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
+                .into_iter()
+                .enumerate()
+            {
+                responses.send(text_answer()).unwrap();
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                let first = turn == 0;
+                if first {
+                    save_from_viewer(
+                        &session.project.join(BOOK),
+                        serde_json::json!({ SAVED_CELL: "Insurance" }),
+                    );
+                }
+                if restart {
+                    shutdown_interactive(handle).await;
+                    if forget && first {
+                        forget_sheet_versions(&session.state_dir);
+                    }
+                    handle = session.spawn().await;
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            let saved = vec![vec![SAVED_CELL]];
+            assert_eq!(
+                sheet_reminders(&session),
+                [vec![], vec![], saved.clone(), saved]
+            );
+        });
+    }
+
+    /// The agent writes the budget, then edits a cost. Taken back to before the edit, the
+    /// conversation hears of the cells it changed at the next turn's start, and a restart keeps
+    /// that it did.
+    #[test]
+    fn a_rewound_conversation_hears_of_the_edit_it_no_longer_holds() {
+        smol::block_on(async {
+            let (session, raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let edited = sheet_calls(
+                EDIT_CALL,
+                serde_json::json!([["set", {"book": BOOK, "cells": { EDITED_COST: 310 }}]]),
+            );
+            for response in [
+                budget_written(),
+                text_answer(),
+                edited,
+                text_answer(),
+                text_answer(),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            let handle = session.spawn().await;
+            for text in [PROMPT, SECOND_PROMPT] {
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+            handle.rewind(None).await.unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            let edited = vec![vec![EDITED_COST, EDITED_TOTAL]];
+            assert_eq!(
+                sheet_reminders(&session),
+                [vec![], vec![], vec![], vec![], edited.clone(), edited]
+            );
         });
     }
 

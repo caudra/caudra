@@ -5,7 +5,7 @@
 
 use std::cmp::{self, Reverse};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
@@ -23,6 +23,7 @@ use crate::autopilot::StoredAutopilot;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
 use crate::id::{ItemId, MessageId, SessionId};
+use crate::media::MediaHash;
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
@@ -676,6 +677,26 @@ pub struct SessionMeta {
     pub record_coverage: Option<RecordCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_run: Option<StoredOpenRun>,
+    #[serde(default, skip_serializing_if = "StoredSheetVersions::is_empty")]
+    pub sheet_seen: StoredSheetVersions,
+}
+
+/// The version of each workbook the session's `sheet` calls last saw, by absolute path: what the
+/// next call merges against, and what the next turn's start compares the file with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSheetVersions {
+    /// The conversation head that had seen them, which tells a conversation that moved since, as
+    /// a revert moves it, from one that stands where they were taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub versions: BTreeMap<String, MediaHash>,
+}
+
+impl StoredSheetVersions {
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none() && self.versions.is_empty()
+    }
 }
 
 /// A main run that started and has not settled. Written as the run starts and cleared when it
