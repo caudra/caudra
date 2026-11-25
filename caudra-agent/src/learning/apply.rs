@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use super::dream::Place;
 use super::targets::{
     BLOCK_CLOSE, BLOCK_OPEN, InstructionFile, MAX_BULLET_BYTES, MAX_BULLETS, Written, bullets,
     ensure_ignored,
@@ -573,10 +574,7 @@ pub fn note_store(
     cwd: &Path,
     global_dir: Option<&Path>,
 ) -> Result<Arc<MemoryStore>, MemoryError> {
-    match global_note(path) {
-        Some((collection, _)) => MemoryStore::global(state, &collection, global_dir),
-        None => MemoryStore::for_cwd(state, cwd),
-    }
+    Place::locate(path).0.store(state, cwd, global_dir)
 }
 
 /// Undoes one edit, provided what it wrote is still there: a block gets its

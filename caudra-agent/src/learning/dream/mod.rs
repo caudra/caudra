@@ -64,6 +64,19 @@ impl Place {
         }
     }
 
+    /// The memory this place names, a collection kept in `global_dir` when set.
+    pub fn store(
+        &self,
+        state: &StateDir,
+        cwd: &Path,
+        global_dir: Option<&Path>,
+    ) -> Result<Arc<MemoryStore>, MemoryError> {
+        match self {
+            Self::Project => MemoryStore::for_cwd(state, cwd),
+            Self::Collection(collection) => MemoryStore::global(state, collection, global_dir),
+        }
+    }
+
     /// The note name `address` holds when it names a note here.
     pub fn name_in<'a>(&self, address: &'a str) -> Option<&'a str> {
         let (place, name) = Self::locate(address);

@@ -7,12 +7,14 @@ use std::mem;
 use std::ops::Range;
 
 use caudra_agent::learning::apply::{Dropped, RunCounts};
+use caudra_agent::learning::dream::report::CUES_TARGET;
 use caudra_agent::learning::pump::{CONFLICT, FAILED, LEARNED, PARTIAL};
 use caudra_agent::learning::targets::bullets;
 use caudra_config::LearningTarget;
+use caudra_diff::{DiffLine, compute_hunks, span_text};
 use caudra_grab::grab_scope;
 use caudra_providers::token_label;
-use caudra_storage::learning::{LearningProject, LearningRun, StoredEdit};
+use caudra_storage::learning::{DREAM, LearningProject, LearningRun, StoredEdit};
 use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
@@ -63,6 +65,9 @@ const REFS: &str = " refs";
 const ONE_REF: &str = " ref";
 const ADDED: &str = "+ ";
 const REMOVED: &str = "- ";
+const UNCHANGED: &str = "  ";
+const HUNK_GAP: &str = "\u{2026}";
+pub(crate) const OP_LABEL: &str = "op ";
 pub(crate) const NEW_NOTE: &str = "+ new note";
 pub(crate) const REWROTE_NOTE: &str = "~ note rewritten";
 pub(crate) const REMOVED_NOTE: &str = "- note removed";
@@ -76,13 +81,16 @@ const DROPPED: &str = "dropped";
 const REASON_SEPARATOR: &str = ", ";
 pub(crate) const NOTHING_SELECTED: &str = "This run changed nothing to revert";
 pub(crate) const ALREADY_REVERTED: &str = "That change is already reverted";
+pub(crate) const RUN_ALREADY_REVERTED: &str = "Everything this run changed is already reverted";
+pub(crate) const NOT_A_DREAM: &str = "Only a dream run reverts whole; u reverts one change";
 pub(crate) const PAUSED_NO_RUN: &str = "Learning is paused for this project; press p to resume";
+const REVERT_TIP: &str = "Reverts the selected change, or the whole dream operation it belongs to. U reverts a whole dream run";
 /// Fits the narrowest modal, so `Esc` is never the hint that is dropped.
 const HINTS: &[Hint] = &[
     Hint::inert("\u{2191}\u{2193}\u{2190}\u{2192}", "select"),
     Hint::char("t", "transcript"),
     Hint::char("n", "run now"),
-    Hint::char("u", "revert"),
+    Hint::char("u", "revert").tip(REVERT_TIP),
     Hint::char("p", "pause"),
     Hint::key("Esc", KeyCode::Esc, "close"),
 ];
@@ -116,6 +124,13 @@ pub(crate) enum LearnAction {
     Close,
     RunNow,
     Revert(StoredEdit),
+    /// Undo the dream operation this change belongs to, whole.
+    RevertOp {
+        run_id: i64,
+        op: i64,
+    },
+    /// Undo every operation of this dream run.
+    RevertRun(i64),
     SetPaused(bool),
     /// Open this run's conversation.
     Transcript(i64),
@@ -260,6 +275,7 @@ impl LearnInspector {
                 };
             }
             KeyCode::Char('u') => return self.revert(),
+            KeyCode::Char('U') => return self.revert_run(),
             KeyCode::Enter | KeyCode::Char('t') => return self.transcript(),
             KeyCode::Char('p') => {
                 if let Some(Ok(snapshot)) = &self.snapshot {
@@ -277,7 +293,26 @@ impl LearnInspector {
         match self.selected_edit() {
             None => LearnAction::Flash(NOTHING_SELECTED),
             Some(edit) if edit.reverted_ms.is_some() => LearnAction::Flash(ALREADY_REVERTED),
+            Some(StoredEdit {
+                run_id,
+                op: Some(op),
+                ..
+            }) => LearnAction::RevertOp {
+                run_id: *run_id,
+                op: *op,
+            },
             Some(edit) => LearnAction::Revert(edit.clone()),
+        }
+    }
+
+    fn revert_run(&self) -> LearnAction {
+        match self.selected_run() {
+            None => LearnAction::Flash(NOTHING_SELECTED),
+            Some(run) if run.run.kind != DREAM => LearnAction::Flash(NOT_A_DREAM),
+            Some(run) if run.edits.iter().all(|edit| edit.reverted_ms.is_some()) => {
+                LearnAction::Flash(RUN_ALREADY_REVERTED)
+            }
+            Some(run) => LearnAction::RevertRun(run.run.id),
         }
     }
 
@@ -645,7 +680,7 @@ fn detail_lines(run: &LearnRun, selected: usize, theme: &Theme, body: &mut Body)
     for (index, edit) in run.edits.iter().enumerate() {
         let target = Some(RowTarget::Edit(index));
         body.push(edit_line(edit, index == selected, theme), target);
-        for line in diff_lines(edit, theme) {
+        for line in diff_lines(edit, index == selected, theme) {
             body.push(line, target);
         }
     }
@@ -691,15 +726,22 @@ fn edit_line(edit: &StoredEdit, selected: bool, theme: &Theme) -> Line<'static> 
         Span::styled(escape_terminal_controls(&edit.edit.path), theme.tool_path),
         Span::styled(format!("{SEPARATOR}{refs}{unit}"), theme.status_dim),
     ];
+    if let Some(op) = edit.op {
+        spans.push(Span::styled(
+            format!("{SEPARATOR}{OP_LABEL}{}", op + 1),
+            theme.status_dim,
+        ));
+    }
     if edit.reverted_ms.is_some() {
         spans.push(Span::styled(REVERTED_MARK, theme.tool_warning));
     }
     Line::from(spans)
 }
 
-/// What a change did: the bullets an instruction block lost and gained, or
-/// what became of a note.
-fn diff_lines(edit: &StoredEdit, theme: &Theme) -> Vec<Line<'static>> {
+/// What a change did: the bullets an instruction block or the cue words a
+/// note lost and gained, or what became of a note, with the selected note's
+/// lines as a unified diff.
+fn diff_lines(edit: &StoredEdit, selected: bool, theme: &Theme) -> Vec<Line<'static>> {
     let (before, after) = (edit.edit.before.as_deref(), edit.edit.after.as_deref());
     if edit.edit.target == LearningTarget::Memory.as_str() {
         let (text, style) = match (before, after) {
@@ -707,27 +749,69 @@ fn diff_lines(edit: &StoredEdit, theme: &Theme) -> Vec<Line<'static>> {
             (Some(_), Some(_)) => (REWROTE_NOTE, theme.tool_dim),
             (Some(_), None) => (REMOVED_NOTE, theme.diff_old),
         };
-        return vec![Line::styled(format!("{DETAIL_INDENT}{text}"), style)];
+        let mut lines = vec![Line::styled(format!("{DETAIL_INDENT}{text}"), style)];
+        if selected {
+            lines.extend(note_diff(
+                before.unwrap_or_default(),
+                after.unwrap_or_default(),
+                theme,
+            ));
+        }
+        return lines;
     }
-    let before = before.map(bullets).unwrap_or_default();
-    let after = after.map(bullets).unwrap_or_default();
+    let items = |text: &str| match edit.edit.target == CUES_TARGET {
+        true => serde_json::from_str::<Vec<String>>(text).unwrap_or_default(),
+        false => bullets(text),
+    };
+    let before = before.map(items).unwrap_or_default();
+    let after = after.map(items).unwrap_or_default();
     let removed = before
         .iter()
-        .filter(|bullet| !after.contains(bullet))
-        .map(|bullet| (REMOVED, bullet, theme.diff_old));
+        .filter(|item| !after.contains(item))
+        .map(|item| (REMOVED, item.as_str(), theme.diff_old));
     let added = after
         .iter()
-        .filter(|bullet| !before.contains(bullet))
-        .map(|bullet| (ADDED, bullet, theme.diff_new));
+        .filter(|item| !before.contains(item))
+        .map(|item| (ADDED, item.as_str(), theme.diff_new));
     removed
         .chain(added)
-        .map(|(sign, bullet, style)| {
-            Line::styled(
-                format!("{DETAIL_INDENT}{sign}{}", escape_terminal_controls(bullet)),
-                style,
-            )
-        })
+        .map(|(sign, item, style)| diff_line(sign, item, style))
         .collect()
+}
+
+/// The note's changed lines with their context, a gap between hunks.
+fn note_diff(before: &str, after: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, hunk) in compute_hunks(before, after).into_iter().enumerate() {
+        if index > 0 {
+            lines.push(diff_line(UNCHANGED, HUNK_GAP, theme.status_dim));
+        }
+        for line in hunk.lines {
+            match line {
+                DiffLine::Unchanged(text) => {
+                    lines.push(diff_line(UNCHANGED, &text, theme.tool_dim));
+                }
+                DiffLine::Reindented { before, after } => {
+                    lines.push(diff_line(REMOVED, &span_text(&before), theme.diff_old));
+                    lines.push(diff_line(ADDED, &span_text(&after), theme.diff_new));
+                }
+                DiffLine::Removed(spans) => {
+                    lines.push(diff_line(REMOVED, &span_text(&spans), theme.diff_old));
+                }
+                DiffLine::Added(spans) => {
+                    lines.push(diff_line(ADDED, &span_text(&spans), theme.diff_new));
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn diff_line(sign: &str, text: &str, style: Style) -> Line<'static> {
+    Line::styled(
+        format!("{DETAIL_INDENT}{sign}{}", escape_terminal_controls(text)),
+        style,
+    )
 }
 
 fn mark(selected: bool) -> &'static str {
@@ -766,6 +850,7 @@ mod tests {
         NO_RUNS, NOTHING_SELECTED, PAUSED_NO_RUN, Position, REMOVED, REWROTE_NOTE, Rect, RowTarget,
         RunCounts, StoredEdit, WIDTH_PERCENT, count_line, diff_lines, run_line, theme,
     };
+    use super::{CUES_TARGET, DREAM, NOT_A_DREAM, RUN_ALREADY_REVERTED, UNCHANGED};
     use crate::components::hint_hits;
 
     const RUN_ID: i64 = 7;
@@ -913,7 +998,7 @@ mod tests {
             Some(block(&[KEPT, LOST])),
             &block(&[KEPT, GAINED]),
         );
-        let shown = text(&diff_lines(&changed, &theme::current()));
+        let shown = text(&diff_lines(&changed, false, &theme::current()));
         assert_eq!(
             shown,
             format!("{DETAIL_INDENT}{REMOVED}{LOST}\n{DETAIL_INDENT}{ADDED}{GAINED}")
@@ -924,7 +1009,7 @@ mod tests {
     #[test_case(Some(KEPT), REWROTE_NOTE; "rewritten")]
     fn a_note_change_says_what_became_of_the_note(before: Option<&str>, expected: &str) {
         let changed = edit(0, LearningTarget::Memory, before.map(str::to_owned), GAINED);
-        let shown = text(&diff_lines(&changed, &theme::current()));
+        let shown = text(&diff_lines(&changed, false, &theme::current()));
         assert_eq!(shown, format!("{DETAIL_INDENT}{expected}"));
     }
 
@@ -944,6 +1029,64 @@ mod tests {
             press(&mut inspector, KeyCode::Char('u')),
             LearnAction::Revert(second)
         );
+    }
+
+    #[test]
+    fn the_selected_note_change_shows_a_unified_diff() {
+        let before = format!("{KEPT}\n{LOST}\n");
+        let after = format!("{KEPT}\n{GAINED}\n");
+        let changed = edit(0, LearningTarget::Memory, Some(before), &after);
+        let shown = text(&diff_lines(&changed, true, &theme::current()));
+        assert_eq!(
+            shown,
+            [
+                format!("{DETAIL_INDENT}{REWROTE_NOTE}"),
+                format!("{DETAIL_INDENT}{UNCHANGED}{KEPT}"),
+                format!("{DETAIL_INDENT}{REMOVED}{LOST}"),
+                format!("{DETAIL_INDENT}{ADDED}{GAINED}"),
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_cue_change_shows_the_words_it_moved() {
+        let mut changed = edit(
+            0,
+            LearningTarget::Memory,
+            Some(json(&[KEPT, LOST])),
+            &json(&[KEPT, GAINED]),
+        );
+        changed.edit.target = CUES_TARGET.to_owned();
+        let shown = text(&diff_lines(&changed, true, &theme::current()));
+        assert_eq!(
+            shown,
+            format!("{DETAIL_INDENT}{REMOVED}{LOST}\n{DETAIL_INDENT}{ADDED}{GAINED}")
+        );
+    }
+
+    fn json(words: &[&str]) -> String {
+        serde_json::to_string(words).expect("cue words")
+    }
+
+    fn dream(edits: Vec<StoredEdit>) -> LearnRun {
+        let mut dreamt = run(edits
+            .into_iter()
+            .map(|edit| StoredEdit {
+                op: Some(edit.seq),
+                ..edit
+            })
+            .collect());
+        dreamt.run.kind = DREAM.to_owned();
+        dreamt
+    }
+
+    #[test_case(dream(vec![edit(0, LearningTarget::Memory, None, KEPT)]), KeyCode::Char('u') => LearnAction::RevertOp { run_id: RUN_ID, op: 0 }; "a_dream_change_reverts_its_operation")]
+    #[test_case(dream(vec![edit(0, LearningTarget::Memory, None, KEPT)]), KeyCode::Char('U') => LearnAction::RevertRun(RUN_ID); "a_dream_reverts_whole")]
+    #[test_case(run(vec![edit(0, LearningTarget::Memory, None, KEPT)]), KeyCode::Char('U') => LearnAction::Flash(NOT_A_DREAM); "a_learning_run_does_not_revert_whole")]
+    #[test_case(dream(Vec::new()), KeyCode::Char('U') => LearnAction::Flash(RUN_ALREADY_REVERTED); "a_dream_with_nothing_left_says_so")]
+    fn a_dream_reverts_by_operation_or_whole(run: LearnRun, key: KeyCode) -> LearnAction {
+        press(&mut inspector(vec![run]), key)
     }
 
     #[test]
