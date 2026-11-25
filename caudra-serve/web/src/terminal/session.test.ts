@@ -566,3 +566,78 @@ test("a long press tells of its selection again after a clear, on the word it se
   expect(session.xterm.getSelection()).toBe("word42")
   expect(told).toHaveBeenCalled()
 })
+
+const FOCUS_REPORTS = "\x1b[?1004h"
+const FOCUS_OUT = "\x1b[O"
+
+test.each([
+  ["a resting finger keeps xterm's field focused, and no program hears of a blur", true, true, true],
+  ["with no finger down, the field loses the focus", true, false, false],
+  ["on the web, a resting finger leaves the focus to the browser", false, true, false],
+])("%s", async (_, touchSelects, resting, kept) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, { touchSelects })
+  await draw(session, FOCUS_REPORTS)
+  const field = session.xterm.textarea!
+  field.focus()
+  input.mockClear()
+  const element = session.xterm.element!.parentElement!
+  if (resting) element.dispatchEvent(new TouchEvent("touchstart", { touches: [new Touch({ identifier: 0, target: element, clientX: 0, clientY: 0 })], cancelable: true }))
+  field.blur()
+  expect(document.activeElement === field).toBe(kept)
+  expect(input.mock.calls.some(([data]) => data === FOCUS_OUT)).toBe(!kept)
+})
+
+const WIDE = 414
+const NARROW = 314
+const TALL = 200
+const SHORT = 140
+const WORD = "word42"
+
+/** Opens a session in an element the test resizes, running the refit a browser's resize observer would. */
+function fitted(options: Partial<Parameters<typeof openTerminalSession>[1]>) {
+  let refit: () => void = () => undefined
+  const observer = spyOn(globalThis, "ResizeObserver").mockImplementation(((callback: () => void) => {
+    refit = callback
+    return { observe: () => undefined, disconnect: () => undefined }
+  }) as never)
+  const session = open({}, options)
+  observer.mockRestore()
+  const element = session.xterm.element!.parentElement!
+  session.xterm.element!.style.padding = "0px"
+  const resize = (width: number, height: number) => {
+    Object.assign(element.style, { width: `${width}px`, height: `${height}px` })
+    Object.defineProperties(element, { clientWidth: { configurable: true, value: width }, clientHeight: { configurable: true, value: height } })
+    measure(session)
+    refit()
+  }
+  resize(WIDE, TALL)
+  return { session, resize }
+}
+
+test.each([
+  ["new rows keep a touch selection on the same cells", { touchSelects: true }, WIDE, WORD],
+  ["new columns leave a touch selection cleared", { touchSelects: true }, NARROW, ""],
+  ["on the web, new rows clear the selection", {}, WIDE, ""],
+])("%s", async (_, options, width, selected) => {
+  const { session, resize } = fitted(options)
+  await draw(session, `first\r\n${WORD} abc\r\nthird`)
+  session.xterm.select(0, 1, WORD.length)
+  const told: string[] = []
+  session.onSelectionChange(() => told.push(session.xterm.getSelection()))
+  resize(width, SHORT)
+  expect(session.xterm.getSelection()).toBe(selected)
+  expect(told.at(-1)).toBe(selected)
+})
+
+test("new rows keep a touch selection on its line as they trim the top of a full scrollback", async () => {
+  const { session, resize } = fitted({ touchSelects: true })
+  const lines = Array.from({ length: session.xterm.options.scrollback! + session.xterm.rows }, (_, line) => `line${line}`)
+  await draw(session, lines.join("\r\n"))
+  const buffer = session.xterm.buffer.active
+  const row = buffer.baseY + 1
+  const text = buffer.getLine(row)!.translateToString(true)
+  session.xterm.select(0, row, text.length)
+  resize(WIDE, SHORT)
+  expect(session.xterm.getSelection()).toBe(text)
+})

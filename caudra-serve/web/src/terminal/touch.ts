@@ -282,12 +282,31 @@ export function attachTouch(element: HTMLElement, target: TouchTarget): { dispos
     event.preventDefault()
     event.stopPropagation()
   }
+  // Before its menu, Chromium's long press takes the focus from xterm's field, and the on-screen keyboard goes with
+  // it. The field takes it back unseen, so xterm tells no program that asked of the focus leaving and coming back.
+  let restoring = false
+  const unseen = (event: FocusEvent) => {
+    if (restoring) event.stopImmediatePropagation()
+  }
+  const keepFocus = (event: FocusEvent) => {
+    const field = event.target
+    const resting = gesture.kind === "pending" || gesture.kind === "selecting"
+    if (!resting || event.relatedTarget !== null || !document.hasFocus() || !(field instanceof HTMLElement)) return
+    event.stopImmediatePropagation()
+    restoring = true
+    field.focus({ preventScroll: true })
+    restoring = false
+  }
   const listening = { passive: false }
   element.addEventListener("touchstart", started, listening)
   element.addEventListener("touchmove", moved, listening)
   element.addEventListener("touchend", ended, listening)
   element.addEventListener("touchcancel", ended, listening)
-  if (selection) element.addEventListener("contextmenu", menu, true)
+  if (selection) {
+    element.addEventListener("contextmenu", menu, true)
+    element.addEventListener("blur", keepFocus, true)
+    element.addEventListener("focus", unseen, true)
+  }
   return {
     dispose: () => {
       cancelAnimationFrame(pending)
@@ -297,6 +316,8 @@ export function attachTouch(element: HTMLElement, target: TouchTarget): { dispos
       element.removeEventListener("touchend", ended)
       element.removeEventListener("touchcancel", ended)
       element.removeEventListener("contextmenu", menu, true)
+      element.removeEventListener("blur", keepFocus, true)
+      element.removeEventListener("focus", unseen, true)
     },
   }
 }

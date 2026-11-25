@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type IDisposable, type IFunctionIdentifier, type ILink } from "@xterm/xterm"
+import { Terminal as XTerm, type IDisposable, type IFunctionIdentifier, type ILink, type IMarker } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 
 import type { TerminalSize } from "@/terminal/api"
@@ -93,7 +93,7 @@ interface SessionOptions {
   predict?: PredictSetting
   /** Types a keyboard app's keys from their input events instead of xterm's field timer. */
   keyboardAppKeys?: boolean
-  /** A long press selects the word under the finger, and a tap clears the selection. */
+  /** A long press selects the word under the finger, a tap clears the selection, and a change of rows keeps it. */
   touchSelects?: boolean
   /** Reports `OSC 52` through XTGETTCAP's `Ms`, so programs such as Neovim copy and paste through
    * it, and answers a clipboard read the host refuses with an empty clipboard, so they never wait. */
@@ -104,6 +104,12 @@ interface SessionOptions {
 }
 
 type InputSequence = number | null | void
+
+interface KeptSelection {
+  span: Span
+  cols: number
+  first: IMarker
+}
 
 /** Which end of the selection a handle holds. */
 export type SelectionEnd = "start" | "end"
@@ -399,12 +405,36 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     if (rtt !== null) predict({ kind: "rtt", srtt: rtt })
     predict({ kind: "tick", now: performance.now() })
   }, PREDICT_TICK_MS)
+  const selectedSpan = (): Span | null => {
+    const range = xterm.getSelectionPosition()
+    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
+  }
+  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
+  const selectionWatchers = new Set<() => void>()
+  /** The selection, with a marker that follows its first line as a resize trims the top of a full scrollback. */
+  const keepSelection = (): KeptSelection | null => {
+    const span = selectedSpan()
+    const buffer = xterm.buffer.active
+    if (span === null || buffer.type === ALTERNATE_BUFFER) return null
+    return { span, cols: xterm.cols, first: xterm.registerMarker(Math.floor(span.start / xterm.cols) - buffer.baseY - buffer.cursorY) }
+  }
+  /** xterm clears the selection whenever the row count changes, though rows alone move no line on the normal screen,
+   * so the same cells are selected again. New columns reflow the lines, so the selection then stays cleared. */
+  const restoreSelection = ({ span, cols, first }: KeptSelection) => {
+    if (cols === xterm.cols && !xterm.hasSelection() && !first.isDisposed) {
+      xterm.select(span.start % cols, first.line, span.end - span.start)
+      for (const watcher of selectionWatchers) watcher()
+    }
+    first.dispose()
+  }
   let size = ""
   const refit = () => {
     if (element.clientWidth === 0 || element.clientHeight === 0) {
       return
     }
+    const kept = options.touchSelects ? keepSelection() : null
     fit.fit()
+    if (kept) restoreSelection(kept)
     const next = measuredSize(xterm)
     const key = JSON.stringify(next)
     if (key !== size) {
@@ -429,14 +459,8 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     const { left, top } = screen.getBoundingClientRect()
     return { left, top, cellWidth: cell.width, cellHeight: cell.height, cols: xterm.cols, rows: xterm.rows }
   }
-  const selectedSpan = (): Span | null => {
-    const range = xterm.getSelectionPosition()
-    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
-  }
-  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
   // The cells a drag keeps selected wherever the finger goes: the word a long press chose, or the end a handle did not hold.
   let anchor: Span | null = null
-  const wordSelected = new Set<() => void>()
   const dragSelection = (at: Point) => {
     const screen = screenGeometry()
     if (anchor === null || screen === null) return
@@ -454,7 +478,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const word = wordAt(line, screen.cols, cell.col, xterm.options.wordSeparator ?? "")
       anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
       selectSpan(anchor)
-      for (const listener of wordSelected) listener()
+      for (const watcher of selectionWatchers) watcher()
       host.selectionStarted?.()
     },
     extend: dragSelection,
@@ -567,15 +591,15 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       anchor = span && (end === "end" ? { start: span.start, end: span.start + 1 } : { start: span.end - 1, end: span.end })
     },
     dragSelection,
-    /** Calls `listener` as the selection changes, and as a long press selects a word even where xterm tells of no
-     * change: it tells only of a span other than the last it told of, which clearing the selection never resets. */
+    /** Calls `listener` as the selection changes, and as a long press or a resize selects again even where xterm tells
+     * of no change: it tells only of a span other than the last it told of, which clearing the selection never resets. */
     onSelectionChange: (listener: () => void): IDisposable => {
       const changed = xterm.onSelectionChange(listener)
-      wordSelected.add(listener)
+      selectionWatchers.add(listener)
       return {
         dispose: () => {
           changed.dispose()
-          wordSelected.delete(listener)
+          selectionWatchers.delete(listener)
         },
       }
     },
