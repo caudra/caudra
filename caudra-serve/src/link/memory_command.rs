@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use caudra_agent::memory::sync::{HubSync, SyncError, tell_changed};
+use caudra_agent::memory::sync::{self, HubSync, SyncError, tell_changed};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{Collection, CollectionError};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
@@ -191,9 +191,7 @@ pub fn accept_collection(
 /// leave` prints. Its notes stay.
 pub fn leave_collection(state: &StateDir, collection: &str) -> Result<String, CollectionsError> {
     let collection = Collection::new(collection)?;
-    let left = MemoryJournal::open(state)?.leave_collection(collection.as_str())?;
-    tell_changed();
-    Ok(match left {
+    Ok(match sync::leave(state, &collection)? {
         true => format!("Left {collection}. Its notes stay on this machine and no longer sync."),
         false => format!("{collection} was not accepted from any hub."),
     })

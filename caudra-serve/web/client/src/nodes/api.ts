@@ -14,7 +14,7 @@ export const HUB_PATH = "/api/hub"
 export const LINKING_UNAVAILABLE = 503
 export const NO_LINKING = "This server links no processes now."
 /** What a hub grants a paired node, in the order the hub lists them. */
-export const NODE_SCOPES = ["sessions", "workbench", "terminal", "browser", "mail", "mail:wake"] as const
+export const NODE_SCOPES = ["sessions", "workbench", "terminal", "browser", "mail", "mail:wake", "memory"] as const
 export type NodeScope = (typeof NODE_SCOPES)[number]
 
 const millis = z.number().int().nonnegative()

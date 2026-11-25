@@ -860,6 +860,11 @@ pub enum Command {
         #[command(subcommand)]
         action: CommissionAction,
     },
+    /// Share global memory collections between this machine and its hub or nodes
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
 }
 
 impl Command {
@@ -1614,11 +1619,50 @@ pub enum ConnectAction {
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum MemoryAction {
+    /// List the collections this machine shares with nodes, accepted from
+    /// hubs, or is offered, or change which of them sync
+    Collections {
+        #[command(subcommand)]
+        action: Option<CollectionsAction>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum CollectionsAction {
+    /// On a node: sync a collection the hub shares into this machine's
+    /// collection of the same name
+    Accept {
+        collection: String,
+        /// The hub's id or label, as caudra link list prints it. Needed
+        /// only when more than one hub could offer the collection
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// On a node: stop syncing a collection. Its notes stay
+    Leave { collection: String },
+    /// On a hub: share a collection with a paired node, which syncs it once
+    /// it accepts it
+    Share {
+        collection: String,
+        /// The node's id, as caudra serve nodes list prints it
+        node: String,
+    },
+    /// On a hub: stop sharing a collection with a node. The node keeps its
+    /// copy
+    Unshare {
+        collection: String,
+        /// The node's id, as caudra serve nodes list prints it
+        node: String,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum NodesAction {
     /// List every paired node and each process of this machine linked now
     List,
     /// Grant a node exactly the scopes named, among sessions, workbench, terminal, browser,
-    /// mail, and mail:wake
+    /// mail, mail:wake, and memory
     Grant {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
@@ -2344,6 +2388,8 @@ mod tests {
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
     const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
+    const COLLECTION: &str = "team";
+    const HUB: &str = "office";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
@@ -2458,6 +2504,35 @@ mod tests {
                 action: Some(action),
                 ..
             }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "memory", "collections"], None ; "list_collections")]
+    #[test_case(
+        &["caudra", "memory", "collections", "accept", COLLECTION, "--hub", HUB],
+        Some(CollectionsAction::Accept { collection: COLLECTION.to_owned(), hub: Some(HUB.to_owned()) }) ;
+        "accept_from_a_named_hub"
+    )]
+    #[test_case(
+        &["caudra", "memory", "collections", "leave", COLLECTION],
+        Some(CollectionsAction::Leave { collection: COLLECTION.to_owned() }) ;
+        "leave"
+    )]
+    #[test_case(
+        &["caudra", "memory", "collections", "share", COLLECTION, NODE_ID],
+        Some(CollectionsAction::Share { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
+        "share_with_a_node"
+    )]
+    #[test_case(
+        &["caudra", "memory", "collections", "unshare", COLLECTION, NODE_ID],
+        Some(CollectionsAction::Unshare { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
+        "unshare_with_a_node"
+    )]
+    fn memory_collection_actions_parse(args: &[&str], expected: Option<CollectionsAction>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Memory { action: MemoryAction::Collections { action } }) if action == expected
         ));
     }
 

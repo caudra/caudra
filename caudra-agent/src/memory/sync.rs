@@ -61,6 +61,31 @@ pub fn tell_changed() {
     CHANGED.notify(usize::MAX);
 }
 
+/// Accepts `collection` from the one hub that offers it, and answers the
+/// hubs that offer it: nothing is accepted unless exactly one does.
+pub fn accept_offered(state: &StateDir, collection: &Collection) -> Result<Vec<String>, SyncError> {
+    let journal = MemoryJournal::open(state)?;
+    let hubs: Vec<String> = journal
+        .offers()?
+        .into_iter()
+        .filter(|(_, offered)| offered == collection.as_str())
+        .map(|(hub, _)| hub)
+        .collect();
+    if let [hub] = hubs.as_slice() {
+        journal.accept_collection(collection.as_str(), hub, Timestamp::now().as_millisecond())?;
+        tell_changed();
+    }
+    Ok(hubs)
+}
+
+/// Stops syncing `collection`, whose notes stay. False when no hub's was
+/// accepted.
+pub fn leave(state: &StateDir, collection: &Collection) -> Result<bool, SyncError> {
+    let left = MemoryJournal::open(state)?.leave_collection(collection.as_str())?;
+    tell_changed();
+    Ok(left)
+}
+
 #[derive(Debug, Error)]
 pub enum SyncError {
     #[error(transparent)]

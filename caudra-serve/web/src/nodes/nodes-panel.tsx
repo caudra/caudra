@@ -38,6 +38,7 @@ export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = 
   browser: { label: "Browser", detail: "View and drive its browser" },
   mail: { label: "Messaging", detail: "Its agents send and receive mail here" },
   "mail:wake": { label: "Agent wake", detail: "Start its persistent agents when mail waits for them" },
+  memory: { label: "Memory", detail: "Sync the global memory collections shared with it" },
 }
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */

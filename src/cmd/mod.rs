@@ -10,6 +10,7 @@ mod held_terminals;
 mod images;
 mod link;
 mod logs;
+mod memory;
 mod message;
 mod mobile;
 mod node;
@@ -522,9 +523,12 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             action: Some(ServeAction::Uninstall),
             ..
         }) => Ok(()),
-        Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
-            features.require(Feature::Serve)
-        }
+        Some(
+            Command::Serve { .. }
+            | Command::Node { .. }
+            | Command::Link { .. }
+            | Command::Memory { .. },
+        ) => features.require(Feature::Serve),
         Some(Command::Connect { .. }) => features
             .require(Feature::Serve)
             .and_then(|()| features.require(Feature::Connect)),
@@ -610,6 +614,7 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
+        Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
