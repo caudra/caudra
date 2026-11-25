@@ -318,7 +318,7 @@ HTML results run inline when their rows are near the viewport. Drag the frame's 
 
 The **Artifacts** panel collects the pages, images, and other media the conversation showed, and the previewable project files an agent read or wrote. It opens on the artifact that changed last. The **Artifacts** button in its toolbar lists them all, the one changed last first. When `render.html` renders a page under a title it used before, the page becomes a new version of the earlier one. An untitled page stands alone. The versions that `sheet` calls store of one workbook are versions of one artifact. A page or workbook with several versions gets a **Version** menu. The panel follows the latest version. **Open in Artifacts** on a chat card opens the version that card shows, and **Show latest** returns to the newest one. A project file has one version: the file as it is now.
 
-**Download** saves the artifact. **Save to project** copies a page, an image, or an SVG into the session's worktree at a path you pick, up to 8 MiB, and creates any missing folders. If a file is already there, it asks before replacing it. **Attach to chat** adds an image, or the text of a page, an SVG, a table, or a Markdown file, to the message box. For a workbook, it adds the cells the call's card shows, as tab-separated text.
+**Download** saves the artifact. **Save to project** copies a page, an image, an SVG, or a PDF into the session's worktree at a path you pick, up to 8 MiB, and creates any missing folders. If a file is already there, it asks before replacing it. **Attach to chat** adds an image, or the text of a page, an SVG, a table, or a Markdown file, to the message box. For a workbook, it adds the cells the call's card shows, as tab-separated text.
 
 A tool call that shows a new artifact during a turn opens the panel beside the chat. It stays closed on a phone, while another panel is open, and for the rest of a turn in which you closed it. It does not switch the shown artifact while the keyboard focus is in the panel, while a dialog is open, or after you picked a version. Loading or replaying a session opens nothing. To turn this off in a browser, clear **Open new artifacts beside the chat** in **Settings**.
 
@@ -673,7 +673,7 @@ In **Files**, a note icon marks a file with notes, and the notes file itself sta
 
 The list below the PDF shows each note's page and the area it covers. **Show** on a note turns to its page when you click it or press Enter. Editing note text, the note icon in **Files**, and read-only notes from a newer Caudra work as for [image notes](#image-notes).
 
-The notes file records the hash of the version of the PDF that the tab shows, including a PDF past 8 MiB that the tab streams. When the PDF changed after the notes were made, the tab says so and still shows the notes.
+The notes file records the hash of the version of the PDF that the tab shows, including a PDF past 8 MiB that the tab streams. When the PDF changed after the notes were made, the tab says so and still shows the notes. Saving notes on any page then records the new version for the notes on every page, so check the other pages first.
 
 **Attach to chat** adds the PDF, a picture of the page shown with its marks drawn on it, and the notes in words. It needs an open session. The PDF is left out when the session cannot take PDFs or when it is too large for one message. The picture has no marks when the PDF changed after the notes were made.
 
