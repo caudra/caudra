@@ -21,6 +21,12 @@ export type WriteSheet = (bytes: Uint8Array<ArrayBuffer>, base: string) => Promi
  * file holds now, or not saved for another reason. */
 export type SaveState = { status: "saved" | "unsaved" | "saving" } | { status: "conflict" | "failed"; error: unknown }
 
+/** Edits a view let go of before its file took them: the workbook in the engine's encoding, and why
+ * the file did not take it. */
+export type Unsaved = { bytes: Uint8Array<ArrayBuffer>; error: unknown }
+/** Unsaved edits a view of the workbook file `file` let go of. */
+export type Kept = Unsaved & { file: string }
+
 const SAVED: SaveState = { status: "saved" }
 const UNSAVED: SaveState = { status: "unsaved" }
 const SAVING: SaveState = { status: "saving" }
@@ -123,21 +129,27 @@ export class SheetSaver {
   }
 
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
-   * edits it holds are saved first, unless the file refused them. */
-  release(engine: SheetEngine) {
-    if (engine !== this.engine) return
+   * edits it holds are saved first, once the save on its way ends, unless the file refused them.
+   * Answers the edits the file did not take, or null once it holds them all. */
+  async release(engine: SheetEngine): Promise<Unsaved | null> {
+    if (engine !== this.engine) return null
     this.poll()
     clearInterval(this.poller)
     clearTimeout(this.delay)
     this.poller = undefined
     this.engine = null
     const write = this.write
-    if (!this.edited || write === null || saveConflict(this.failure)) return
+    if (write === null || (!this.edited && this.flight === null)) return null
     const bytes = new Uint8Array(engine.toBytes())
     this.last = this.settled().then(async () => {
+      if (!this.edited) return
+      if (saveConflict(this.failure)) throw this.failure
       await write(bytes, this.base)
     })
-    this.last.catch(() => {})
+    return this.last.then(
+      () => null,
+      (error: unknown) => ({ bytes, error })
+    )
   }
 
   private settled(): Promise<void> {
@@ -185,3 +197,34 @@ export class SheetSaver {
     for (const listener of this.listeners) listener()
   }
 }
+
+class KeptEdits {
+  private kept: readonly Kept[] = []
+  private readonly listeners = new Set<() => void>()
+
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  readonly all = (): readonly Kept[] => this.kept
+
+  keep(kept: Kept) {
+    this.set([...this.kept, kept])
+  }
+
+  drop(kept: Kept) {
+    this.set(this.kept.filter((other) => other !== kept))
+  }
+
+  private set(kept: readonly Kept[]) {
+    this.kept = kept
+    for (const listener of this.listeners) listener()
+  }
+}
+
+/** The unsaved edits the page's views let go of, oldest first, which wait for the person to save
+ * them as a copy or discard them. They last until the page reloads. */
+export const keptEdits = new KeptEdits()

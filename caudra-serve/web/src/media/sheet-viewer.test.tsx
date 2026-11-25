@@ -26,7 +26,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
 import { WorkbenchError } from "@/workbench/client"
 import type { NotesHost } from "./sheet-notes"
-import { EDIT_POLL_MS, SAVE_DELAY_MS } from "./sheet-saver"
+import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
   ADD_NOTE,
@@ -34,11 +34,17 @@ import {
   ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   CHANGES,
+  DISCARD,
+  DISCARD_TITLE,
+  KEPT_CHANGED,
+  KEPT_COPY_DESCRIPTION,
+  KEPT_HINT,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
   NOT_SAVED,
   NOTES_STALE,
   ON_A_PHONE,
+  OPEN,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
@@ -57,6 +63,7 @@ import {
   UNSAVED,
   WOULD_LOSE,
   cellsName,
+  editsKept,
 } from "./sheet-words"
 
 const HASH = "a".repeat(64)
@@ -124,6 +131,7 @@ beforeEach(async () => {
   })
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
   await router.load()
+  for (const entry of keptEdits.all()) keptEdits.drop(entry)
 })
 
 afterEach(async () => {
@@ -253,6 +261,7 @@ const status = () => document.querySelector('[data-testid="sheet-viewer"] [role=
 const engine = () => document.querySelector('[data-testid="engine"]')
 const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
+const kept = () => document.querySelector('[data-testid="sheet-kept"]')
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
 
@@ -751,6 +760,60 @@ test("a view that goes saves the edits it holds", async () => {
   act(() => mounted.pop()!.unmount())
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+/** Closes the view of the workbook, checks the page says its edits are not saved, and opens the
+ * workbook again. */
+async function reopened(disk: Disk) {
+  const before = toast.getHistory().length
+  act(() => mounted.pop()!.unmount())
+  await settle()
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: editsKept(BOOK), description: KEPT_HINT, action: { label: OPEN } }])
+  mountLive(disk.hash())
+  await settled(() => kept() !== null)
+}
+
+test.each<[string, (disk: Disk) => Promise<unknown>]>([
+  ["the file refused before the view went", conflicted],
+  [
+    "the file refuses as the view goes",
+    async (disk) => {
+      await opened(disk)
+      shownModel()!.edit(7)
+      disk.write(BOOK, OUTSIDE_EDIT)
+    },
+  ],
+])("edits %s stay in the page, and the file's next view saves them as a copy and leaves the file as it is", async (_name, arrange) => {
+  const disk = new Disk()
+  await arrange(disk)
+  await reopened(disk)
+  expect(kept()?.querySelector("p")?.textContent).toBe(KEPT_CHANGED)
+
+  await act(async () => button(SAVE_AS_COPY, kept()!).click())
+  await settled(() => dialog()?.querySelector("input") != null)
+  expect(dialog()?.textContent).toContain(KEPT_COPY_DESCRIPTION)
+  await confirm(SAVE_COPY)
+
+  expect(disk.saves).toEqual([
+    { path: BOOK, base: "h1", bytes: [...LOADED, 7] },
+    { path: FIRST_COPY, base: null, bytes: [...LOADED, 7] },
+  ])
+  expect(disk.files.get(BOOK)?.bytes).toEqual(OUTSIDE_EDIT)
+  expect(kept()).toBeNull()
+})
+
+test("Discard asks first, then drops the edits a closed view kept and writes nothing", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  await reopened(disk)
+
+  await act(async () => button(DISCARD, kept()!).click())
+  expect(dialog()?.textContent).toContain(DISCARD_TITLE)
+  await confirm(DISCARD)
+
+  expect(kept()).toBeNull()
+  expect(disk.saves).toHaveLength(1)
+  expect(disk.files.get(BOOK)?.bytes).toEqual(OUTSIDE_EDIT)
 })
 
 test("the latest turn that wrote the workbook lists its changes beside the grid, under its session and when it ran, and a row selects its cell without drawing the grid anew", async () => {

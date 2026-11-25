@@ -183,25 +183,50 @@ test.each<[string, boolean, number[][]]>([
   expect(calls.map(({ bytes }) => bytes)).toEqual(saved)
 })
 
-test("a view that goes saves the edits it holds before its engine is freed", async () => {
+test("a view that goes saves the edits it holds before its engine is freed, and answers none once the file holds them", async () => {
   engine.edit(1)
-  saver.release(engine)
+  const released = saver.release(engine)
   engine.edit(2)
   await settle()
-
   expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([[[1], LOADED]])
+
+  calls[0].answer(FIRST_SAVE)
+  expect(await released).toBeNull()
 })
 
-test("a view that goes after the file refused its edits saves nothing more", async () => {
+test.each([
+  ["before the view goes", true],
+  ["as the view goes", false],
+])("a view whose save the file refuses %s saves nothing more, and answers its edits with the refusal", async (_when, refusedFirst) => {
+  const refusal = new Refused(STALE, PRECONDITION_FAILED)
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
-  calls[0].refuse(new Refused(STALE, PRECONDITION_FAILED))
+  if (refusedFirst) calls[0].refuse(refusal)
   await settle()
+  const released = saver.release(engine)
+  calls[0].refuse(refusal)
 
-  saver.release(engine)
-  await settle()
+  expect(await released).toEqual({ bytes: new Uint8Array([1]), error: refusal })
   expect(calls).toHaveLength(1)
+})
+
+test("a view that goes while its save fails for another reason saves every edit once more, and answers them when that save fails too", async () => {
+  const failure = new Error(OFFLINE)
+  edit(1)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  engine.edit(2)
+  const released = saver.release(engine)
+  calls[0].refuse(failure)
+  await settle()
+  expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([
+    [[1], LOADED],
+    [[1, 2], LOADED],
+  ])
+
+  calls[1].refuse(failure)
+  expect(await released).toEqual({ bytes: new Uint8Array([1, 2]), error: failure })
 })
 
 test("a reload drops the edits the earlier engine held, and the answer of its save, whose version is then news to the view", async () => {
