@@ -296,7 +296,7 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
         upgrade_unscoped(&mut stored).ok_or_else(|| corrupt(()))?;
     }
     if (UNSCOPED_NODES_VERSION..=PRE_MEMORY_NODES_VERSION).contains(&version) {
-        grant(&mut stored, &[Scope::Memory]).ok_or_else(|| corrupt(()))?;
+        grant_memory(&mut stored).ok_or_else(|| corrupt(()))?;
     } else if version != NODES_VERSION {
         return Err(LinkError::StoreVersion {
             file: NODES_FILE_NAME,
@@ -334,6 +334,24 @@ fn grant(stored: &mut Value, scopes: &[Scope]) -> Option<()> {
     Some(())
 }
 
+/// Brings a v2 registry to v3: a node that still holds every scope a v2
+/// pairing granted gains `memory`, as a node paired now does. A node whose
+/// scopes the owner narrowed keeps them as they are.
+fn grant_memory(stored: &mut Value) -> Option<()> {
+    for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
+        let held = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
+        let whole = Scope::ALL
+            .iter()
+            .filter(|scope| **scope != Scope::Memory)
+            .all(|scope| held.iter().any(|name| name == scope.name()));
+        if whole {
+            held.push(Value::from(Scope::Memory.name()));
+        }
+    }
+    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
@@ -360,6 +378,9 @@ mod tests {
         "mail",
         "mail:wake",
     ];
+
+    const NARROWED_NAMES: &[&str] = &["sessions", "mail"];
+    const NARROWED: &[Scope] = &[Scope::Sessions, Scope::Mail];
 
     fn private_directory() -> TempDir {
         Builder::new()
@@ -466,9 +487,15 @@ mod tests {
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
 
-    #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
-    #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES ; "a_v2_node_gains_memory")]
-    fn an_older_registry_grants_what_its_nodes_held_then(version: u32, scopes: &[&str]) {
+    #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES, &Scope::ALL ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
+    #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES, &Scope::ALL ; "a_v2_node_gains_memory")]
+    #[test_case(PRE_MEMORY_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_narrowed_v2_node_keeps_its_scopes")]
+    #[test_case(PRE_MEMORY_NODES_VERSION, &[], &[] ; "a_v2_node_granted_nothing_gains_nothing")]
+    fn an_older_registry_grants_what_its_nodes_held_then(
+        version: u32,
+        scopes: &[&str],
+        granted: &[Scope],
+    ) {
         let (_directory, registry) = registry();
         registry.trust(&identity(), PAIRED_AT).unwrap();
         let snapshot = registry.load().unwrap();
@@ -489,7 +516,10 @@ mod tests {
         let saved: Value =
             serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap();
 
-        assert_eq!(registry.list().unwrap()[0].scopes, Scope::all());
+        assert_eq!(
+            registry.list().unwrap()[0].scopes,
+            granted.iter().copied().collect()
+        );
         assert_eq!(saved[VERSION_FIELD], Value::from(NODES_VERSION));
     }
 

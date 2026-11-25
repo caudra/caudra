@@ -8,6 +8,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::routing::{get, put};
 use axum::{Json, Router};
+use caudra_agent::memory::store::MemoryError;
 use caudra_agent::memory::sync::{HubSync, SyncError};
 use caudra_storage::memory_collections::Collection;
 use http::StatusCode;
@@ -25,6 +26,8 @@ const MEMORY_OFF: &str = "This server shares no memory collections\n";
 const NO_COLLECTION: &str = "No collection has this name\n";
 const NO_NOTE: &str = "The collection has no note of this name\n";
 const NO_NODE: &str = "No node with this id is paired with this server\n";
+const ACCEPTED_HERE: &str =
+    "This server accepted the collection from another hub, so it cannot share it\n";
 const NOT_READ: &str = "The server could not read its memory; see the server's log\n";
 
 /// A collection as `GET /api/memory/collections` lists it.
@@ -156,10 +159,9 @@ async fn note(
     let (_, sync) = hub_sync(&state)?;
     let collection = named(&collection)?;
     let wanted = name.clone();
-    let body = read(move || {
-        Ok(sync
-            .notes(&collection)?
-            .and_then(|mut notes| notes.remove(&wanted)))
+    let body = read(move || match sync.note(&collection, &wanted) {
+        Err(SyncError::Memory(MemoryError::InvalidName { .. })) => Ok(None),
+        read => read,
     })
     .await?
     .ok_or_else(|| refusal(StatusCode::NOT_FOUND, NO_NOTE))?;
@@ -192,21 +194,20 @@ async fn change(
 ) -> Result<StatusCode, Refusal> {
     let (links, sync) = hub_sync(state)?;
     let collection = named(collection)?;
-    let changed = read(move || {
+    read(move || {
         if member && !links.pairs(&node) {
-            return Ok(false);
+            return Ok(Err(refusal(StatusCode::NOT_FOUND, NO_NODE)));
         }
-        match member {
-            true => sync.share(&collection, &node)?,
-            false => sync.unshare(&collection, &node)?,
+        let changed = match member {
+            true => sync.share(&collection, &node),
+            false => sync.unshare(&collection, &node),
         };
-        Ok(true)
+        match changed {
+            Err(SyncError::Accepted(_)) => Ok(Err(refusal(StatusCode::CONFLICT, ACCEPTED_HERE))),
+            changed => changed.map(|_| Ok(StatusCode::NO_CONTENT)),
+        }
     })
-    .await?;
-    match changed {
-        true => Ok(StatusCode::NO_CONTENT),
-        false => Err(refusal(StatusCode::NOT_FOUND, NO_NODE)),
-    }
+    .await?
 }
 
 impl LinkHub {

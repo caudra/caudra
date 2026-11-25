@@ -308,27 +308,45 @@ impl MemoryStore {
     }
 
     /// Every note's text by name, as its file holds it, or `None` when the
-    /// notes directory does not exist. A file that is not text is left out.
+    /// notes directory does not exist. A file that is not text, or larger
+    /// than the journal keeps, is left out.
     pub fn files(&self) -> Result<Option<BTreeMap<String, String>>, MemoryError> {
         let Some(listing) = self.source.list()? else {
             return Ok(None);
         };
         let mut files = BTreeMap::new();
         for stat in listing {
+            if stat.size > MAX_ENTRY_BODY_BYTES as u64 {
+                warn!(scope = %self.scope, note = %stat.name, bytes = stat.size, "memory note too large to sync");
+                continue;
+            }
             match self.source.image(&stat.name) {
                 Ok(Some(text)) => {
                     files.insert(stat.name, text);
                 }
                 Ok(None) => {}
-                Err(error) => warn!(scope = %self.scope, note = %stat.name, %error, "memory note not read"),
+                Err(error) => {
+                    warn!(scope = %self.scope, note = %stat.name, %error, "memory note not read")
+                }
             }
         }
         Ok(Some(files))
     }
 
     /// Note `name`'s text as its file holds it, `None` when it has no file.
+    /// Refused for a file larger than the journal keeps, which is never read.
     pub fn file(&self, name: &str) -> Result<Option<String>, MemoryError> {
-        Ok(self.source.image(&note_name(name)?)?)
+        let name = note_name(name)?;
+        if let Source::Local(dir) = &self.source
+            && let Ok(metadata) = fs::metadata(confined(dir, &name)?)
+            && metadata.len() > MAX_ENTRY_BODY_BYTES as u64
+        {
+            return Err(MemoryError::TooLarge {
+                name,
+                bytes: metadata.len(),
+            });
+        }
+        Ok(self.source.image(&name)?)
     }
 
     /// Wakes the memory sync after a global collection's notes changed.
@@ -460,6 +478,29 @@ impl MemoryStore {
         origin: &EntryOrigin,
         provenance: Provenance,
     ) -> Result<Option<u64>, MemoryError> {
+        self.record_write(name, content, origin, provenance, Source::write)
+    }
+
+    /// Writes a note another machine sent: replaced whole, never through a
+    /// symbolic link.
+    pub fn write_synced(&self, name: &str, content: &str) -> Result<Option<u64>, MemoryError> {
+        self.record_write(
+            name,
+            content,
+            &EntryOrigin::Synced,
+            Provenance::default(),
+            Source::replace,
+        )
+    }
+
+    fn record_write(
+        &self,
+        name: &str,
+        content: &str,
+        origin: &EntryOrigin,
+        provenance: Provenance,
+        effect: fn(&Source, &str, &str) -> io::Result<()>,
+    ) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
         self.source.admits(&name)?;
         self.ensure_available()?;
@@ -470,7 +511,7 @@ impl MemoryStore {
             provenance,
         };
         let seq = self.journal().append(&self.scope, change, origin, || {
-            self.source.write(&name, content)
+            effect(&self.source, &name, content)
         })?;
         self.tell();
         Ok(seq)
@@ -493,6 +534,24 @@ impl MemoryStore {
             false => self.source.remove(&name),
         })?;
         drop(journal);
+        self.tell();
+        Ok(seq)
+    }
+
+    /// Deletes a note as another machine did, never through a symbolic
+    /// link. A note with no file is recorded as deleted all the same.
+    pub fn delete_synced(&self, name: &str) -> Result<Option<u64>, MemoryError> {
+        let name = note_name(name)?;
+        self.ensure_available()?;
+        let change = JournalChange::Delete {
+            name: name.clone(),
+            created_ms: now_ms(),
+        };
+        let seq = self
+            .journal()
+            .append(&self.scope, change, &EntryOrigin::Synced, || {
+                self.source.unlink(&name)
+            })?;
         self.tell();
         Ok(seq)
     }
@@ -547,6 +606,17 @@ impl MemoryStore {
         let report = self
             .journal()
             .forget(&self.scope, &name, || self.remove_if_present(&name))?;
+        self.tell();
+        Ok(report)
+    }
+
+    /// [`Self::forget`] as another machine asked: the file goes only when it
+    /// is reached through no symbolic link.
+    pub fn forget_synced(&self, name: &str) -> Result<ForgetReport, MemoryError> {
+        let name = note_name(name)?;
+        let report = self
+            .journal()
+            .forget(&self.scope, &name, || self.source.unlink(&name))?;
         self.tell();
         Ok(report)
     }

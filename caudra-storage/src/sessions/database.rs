@@ -166,7 +166,7 @@ CREATE TABLE workflow_run_events (
 macro_rules! memory_sync_downgrade {
     () => {
         "DROP TABLE memory_sync_members; DROP TABLE memory_sync_heads; \
-         DROP TABLE memory_sync_notes; DROP TABLE memory_sync_forgets; \
+         DROP TABLE memory_sync_notes; DROP TABLE memory_sync_applied; \
          DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
          DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
          DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten;"

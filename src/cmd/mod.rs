@@ -614,7 +614,7 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
-        Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
+        Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
