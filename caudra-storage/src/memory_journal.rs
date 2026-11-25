@@ -16,6 +16,7 @@ use rusqlite::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 
@@ -186,7 +187,7 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    const fn storage_name(self) -> &'static str {
+    pub(crate) const fn storage_name(self) -> &'static str {
         match self {
             Self::Note => NOTE_KIND,
             Self::Delete => DELETE_KIND,
@@ -709,7 +710,9 @@ impl MemoryJournal {
     /// leased, whose range ends after the name's first entry, because any
     /// summary written since could have read the note. A node ends after
     /// `first` exactly when `idx >= first >> level`, which, unlike
-    /// `(idx + 1) << level`, cannot overflow.
+    /// `(idx + 1) << level`, cannot overflow. The learned edits of the note
+    /// go too, so nothing can bring it back, with the conversation of every
+    /// run that wrote it and of every dream that read its scope.
     pub fn forget(
         &self,
         scope: &str,
@@ -718,6 +721,33 @@ impl MemoryJournal {
     ) -> Result<ForgetReport, MemoryJournalError> {
         let transaction = self.begin_write(FORGET_OPERATION)?;
         effect()?;
+        let address = match Collection::from_scope(scope) {
+            Some(_) => format!("{scope}{SCOPE_SEPARATOR}{name}"),
+            None => name.to_owned(),
+        };
+        let mut runs: Vec<i64> = transaction
+            .prepare("SELECT run_id FROM memory_dream_scopes WHERE scope = ?1")?
+            .query_map([scope], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let origins: Vec<String> = transaction
+            .prepare("SELECT DISTINCT origin FROM memory_entries WHERE scope = ?1 AND name = ?2")?
+            .query_map(params![scope, name], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        runs.extend(origins.iter().filter_map(|origin| {
+            match EntryOrigin::from_storage_name(origin)? {
+                EntryOrigin::Learner(run) | EntryOrigin::Dream(run) => Some(run),
+                _ => None,
+            }
+        }));
+        let runs = Value::from(runs).to_string();
+        transaction.execute(
+            "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+            params![address, runs],
+        )?;
+        transaction.execute(
+            "DELETE FROM learning_transcripts WHERE run_id IN (SELECT value FROM json_each(?1))",
+            [runs],
+        )?;
         let nodes = transaction.execute(
             "DELETE FROM memory_nodes WHERE scope = ?1 AND idx >= \
              ((SELECT min(seq) FROM memory_entries WHERE scope = ?1 AND name = ?2) >> level)",

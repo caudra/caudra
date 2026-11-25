@@ -293,7 +293,7 @@ fn confirm(store: &MemoryStore, changes: &[NoteChange]) -> Result<bool, MemoryEr
         let live = store.journal().live(store.scope(), &change.name)?;
         let holds = match change.expected.body {
             Holds::Body(hash) => live.is_some_and(|entry| body_hash(&entry.body) == hash),
-            Holds::Any | Holds::Absent => false,
+            Holds::Any | Holds::Absent | Holds::RemovedBy(_) => false,
         };
         confirmed &= holds && store.confirm(&change.name)?;
     }
@@ -459,9 +459,12 @@ fn undo(stored: &StoredEdit) -> NoteChange {
     NoteChange {
         name,
         expected: Expected {
-            body: edit.after.as_deref().map_or(Holds::Absent, |after| {
-                Holds::Body(body_hash(journal_body(after)))
-            }),
+            body: edit
+                .after
+                .as_deref()
+                .map_or(Holds::RemovedBy(stored.run_id), |after| {
+                    Holds::Body(body_hash(journal_body(after)))
+                }),
             cues: None,
         },
         body: edit
@@ -482,7 +485,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionId};
-    use caudra_storage::learning::DREAM;
+    use caudra_storage::learning::{DREAM, FinishedRun};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_workspace::ProjectKey;
     use serde_json::json;
@@ -495,6 +498,7 @@ mod tests {
     };
     use super::*;
     use crate::learning::apply::Evidence;
+    use crate::learning::pump::LEARNED;
     use crate::memory::global::tests::rules;
 
     const PROJECT: &str = "/work/project";
@@ -914,7 +918,26 @@ mod tests {
         let (run, _) = fixture.dream(vec![
             json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
         ]);
+        let finished = FinishedRun {
+            outcome: LEARNED.to_owned(),
+            model: MODEL.to_owned(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: "[]".to_owned(),
+            counts: "{}".to_owned(),
+            contradicted: "[]".to_owned(),
+            through_ms: None,
+            edits: Vec::new(),
+            transcript: Some(json!([STALE_BODY]).to_string()),
+        };
+        fixture
+            .learning
+            .finish(PROJECT, OWNER, run, now_ms(), &finished)
+            .unwrap();
         fixture.memory.forget(STALE).unwrap();
+
+        assert!(fixture.learning.edits(run).unwrap().is_empty());
+        assert_eq!(fixture.learning.transcript(run).unwrap(), None);
 
         let reverted = revert_op(
             &fixture.learning,
@@ -927,6 +950,30 @@ mod tests {
         assert_eq!(reverted.unwrap(), Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
         assert!(!notes_dir(&fixture).join(STALE).exists());
+    }
+
+    #[test]
+    fn a_retired_note_written_and_deleted_since_stays_deleted() {
+        let fixture = Fixture::new();
+        let (run, _) = fixture.dream(vec![
+            json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
+        ]);
+        fixture
+            .memory
+            .write(STALE, REVISED_BODY, &session_origin())
+            .unwrap();
+        fixture.memory.delete(STALE, &session_origin()).unwrap();
+
+        let reverted = revert_op(
+            &fixture.learning,
+            run,
+            0,
+            &fixture.store_for(),
+            &EntryOrigin::External,
+        );
+
+        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(fixture.body(STALE), None);
     }
 
     #[test]

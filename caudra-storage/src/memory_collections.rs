@@ -15,7 +15,7 @@ pub const GLOBAL_DIR: &str = "global";
 /// The collection a project sees when no rule maps it to another.
 pub const DEFAULT_COLLECTION: &str = "default";
 pub const MAX_COLLECTION_BYTES: usize = 64;
-const SCOPE_SEPARATOR: char = '/';
+pub(crate) const SCOPE_SEPARATOR: char = '/';
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CollectionError {

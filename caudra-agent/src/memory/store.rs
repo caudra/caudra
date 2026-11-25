@@ -596,7 +596,7 @@ impl MemoryStore {
         Ok(now == *image
             && match change.expected.body {
                 Holds::Any => true,
-                Holds::Absent => now.is_none(),
+                Holds::Absent | Holds::RemovedBy(_) => now.is_none(),
                 Holds::Body(hash) => now.is_some_and(|now| body_hash(journal_body(&now)) == hash),
             })
     }

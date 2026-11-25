@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
-    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
+    EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
 };
 
 const PENDING_OPERATION: &str = "memory group pending";
@@ -43,8 +43,8 @@ const LATEST_HASH: &str = "SELECT hash FROM memory_entries WHERE scope = ?1 AND 
 pub const PENDING_LEASE_MS: i64 = 60_000;
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
-/// words, which dreaming run holds a note, and the operation each learned
-/// edit belongs to.
+/// words, which dreaming run holds a note, the scopes each dream read, and
+/// the operation each learned edit belongs to.
 pub(crate) const DREAM_SCHEMA: &str = r#"
 CREATE TABLE memory_pending (
     scope      TEXT NOT NULL,
@@ -80,6 +80,11 @@ CREATE TABLE memory_dreamed (
     dreamed_ms INTEGER NOT NULL,
     PRIMARY KEY(scope, name)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_dream_scopes (
+    run_id INTEGER NOT NULL REFERENCES learning_runs(id) ON DELETE CASCADE,
+    scope  TEXT NOT NULL,
+    PRIMARY KEY(scope, run_id)
+) STRICT, WITHOUT ROWID;
 ALTER TABLE learning_edits ADD COLUMN op INTEGER;
 ALTER TABLE learning_edits ADD COLUMN proposal TEXT;
 "#;
@@ -101,6 +106,9 @@ pub enum Holds {
     Absent,
     /// A live body with this hash.
     Body([u8; 32]),
+    /// The deletion dreaming run `run` made, still the note's latest entry:
+    /// never a later one, and never a note forgotten since.
+    RemovedBy(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +387,12 @@ impl MemoryJournal {
                 claimed.push(name.clone());
             }
         }
+        if !claimed.is_empty() {
+            transaction.execute(
+                "INSERT OR IGNORE INTO memory_dream_scopes (run_id, scope) VALUES (?1, ?2)",
+                params![run_id, scope],
+            )?;
+        }
         transaction.commit()?;
         Ok(claimed)
     }
@@ -515,18 +529,25 @@ fn holds(
     changes: &[NoteChange],
 ) -> Result<bool, MemoryJournalError> {
     for change in changes {
-        let latest: Option<(Option<[u8; 32]>, bool)> = transaction
+        let latest: Option<(Option<[u8; 32]>, bool, String, String)> = transaction
             .query_row(
-                "SELECT hash, forgotten FROM memory_entries WHERE scope = ?1 AND name = ?2 \
-                 ORDER BY seq DESC LIMIT 1",
+                "SELECT hash, forgotten, kind, origin FROM memory_entries \
+                 WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1",
                 params![scope, change.name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
         let held = match (change.expected.body, latest) {
-            (Holds::Any, _) | (Holds::Absent, None | Some((None, false))) => true,
+            (Holds::Any, _) | (Holds::Absent, None | Some((None, false, _, _))) => true,
             (Holds::Absent, Some(_)) => false,
-            (Holds::Body(expected), latest) => latest.and_then(|(hash, _)| hash) == Some(expected),
+            (Holds::Body(expected), latest) => latest.and_then(|(hash, ..)| hash) == Some(expected),
+            (Holds::RemovedBy(run), latest) => {
+                latest.is_some_and(|(_, forgotten, kind, origin)| {
+                    !forgotten
+                        && kind == EntryKind::Delete.storage_name()
+                        && origin == EntryOrigin::Dream(run).storage_name()
+                })
+            }
         };
         if !held {
             return Ok(false);
@@ -749,7 +770,6 @@ mod tests {
     const KEPT_FILE: &str = "---\ndescription: kept\n---\n# Kept\nRun make check.";
     const CUE: &str = "lint";
     const RUN: i64 = 7;
-    const OTHER_RUN: i64 = 8;
     const NOW_MS: i64 = 1_000;
     const LATER_MS: i64 = 2_000;
     const MOVED: &str = "a note that moved since the group was planned rejects the whole group";
@@ -1072,34 +1092,42 @@ mod tests {
 
     #[test]
     fn a_claim_holds_until_it_lapses() {
-        let (_root, journal) = journal();
+        let (root, journal) = journal();
+        let learning = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let [run, other_run] = [KEPT, MERGED].map(|project| {
+            learning
+                .begin(project, OWNER, NOW_MS, NOW_MS, 0, DREAM, None)
+                .unwrap()
+                .unwrap()
+                .id
+        });
         let names = [KEPT.to_owned()];
 
         assert_eq!(
             journal
-                .claim_notes(SCOPE, &names, RUN, NOW_MS, LATER_MS)
+                .claim_notes(SCOPE, &names, run, NOW_MS, LATER_MS)
                 .unwrap(),
             names
         );
         assert!(
             journal
-                .claim_notes(SCOPE, &names, OTHER_RUN, NOW_MS, LATER_MS)
+                .claim_notes(SCOPE, &names, other_run, NOW_MS, LATER_MS)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             journal
-                .claimed(SCOPE, OTHER_RUN, NOW_MS)
+                .claimed(SCOPE, other_run, NOW_MS)
                 .unwrap()
                 .contains(KEPT)
         );
         assert_eq!(
             journal
-                .claim_notes(SCOPE, &names, OTHER_RUN, LATER_MS, LATER_MS * 2)
+                .claim_notes(SCOPE, &names, other_run, LATER_MS, LATER_MS * 2)
                 .unwrap(),
             names
         );
-        journal.release_claims(OTHER_RUN).unwrap();
-        assert!(journal.claimed(SCOPE, RUN, NOW_MS).unwrap().is_empty());
+        journal.release_claims(other_run).unwrap();
+        assert!(journal.claimed(SCOPE, run, NOW_MS).unwrap().is_empty());
     }
 }
