@@ -135,11 +135,12 @@ export type NoteTarget = (
   Loose
 export type Note = { id: string; text?: string; created: string; target: NoteTarget; marks: Mark[] } & Loose
 export type ImageSource = Named & { media: "image"; width: number; height: number }
+export type PdfSource = Named & { media: "pdf"; pages: number }
 /** The file the notes are on, as it was when they were last edited. A duration the file did not
  * report is left out. */
 export type SidecarSource = (
   | ImageSource
-  | (Named & { media: "pdf"; pages: number })
+  | PdfSource
   | (Named & { media: "audio"; duration?: number })
   | (Named & { media: "video"; duration?: number; width: number; height: number })
   | (Named & { media: "sheet" })
@@ -207,9 +208,16 @@ export function serializeSidecar(sidecar: Sidecar): string {
   return `${JSON.stringify(sidecar, null, 2)}\n`
 }
 
-/** Every mark of `sidecar`, for the editor, each knowing its note. */
-export function sidecarMarks(sidecar: Sidecar | null): Mark[] {
-  return sidecar?.notes.flatMap((note) => note.marks.map((mark): Tagged => ({ ...mark, [NOTE]: note.id }))) ?? []
+/** Every mark of `sidecar`, for the editor, each knowing its note. With `page`, only those of the
+ * notes on that page of a PDF. */
+export function sidecarMarks(sidecar: Sidecar | null, page?: number): Mark[] {
+  const notes = sidecar?.notes.filter((note) => page === undefined || onPage(note.target, page)) ?? []
+  return notes.flatMap((note) => note.marks.map((mark): Tagged => ({ ...mark, [NOTE]: note.id })))
+}
+
+/** Whether `target` points at `page` of a PDF. */
+export function onPage(target: NoteTarget, page: number): boolean {
+  return target.type === "pdf" && target.page === page
 }
 
 function around(marks: Mark[]): Box {
@@ -225,8 +233,11 @@ function around(marks: Mark[]): Box {
 }
 
 /** `sidecar`, or a new one for `source`, holding `list` as the editor hands it back. New notes are
- * stamped `created`. */
-export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource, created: string): Sidecar {
+ * stamped `created`. On a PDF the editor holds the marks of one `page`: the notes on other pages
+ * pass through, and new notes point at it. */
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource, created: string): Sidecar
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: PdfSource, created: string, page: number): Sidecar
+export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSource | PdfSource, created: string, page?: number): Sidecar {
   const notes = sidecar?.notes ?? []
   const known = new Set(notes.map((note) => note.id))
   const grouped = new Map<string, Mark[]>()
@@ -237,13 +248,14 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSo
   }
   const kept = notes.flatMap((note): Note[] => {
     const marks = grouped.get(note.id)
-    if (!note.marks.length) return [note]
+    if (!note.marks.length || (page !== undefined && !onPage(note.target, page))) return [note]
     return marks ? [{ ...note, target: { ...note.target, box: around(marks) }, marks }] : []
   })
   let next = Math.max(0, ...kept.map((note) => Number(NUMBERED_ID.exec(note.id)?.[1] ?? 0))) + 1
-  const added = fresh.map(
-    (mark): Note => ({ id: `${NOTE_ID_PREFIX}${next++}`, created, target: { type: "image", box: around([mark]) }, marks: [mark] })
-  )
+  const added = fresh.map((mark): Note => {
+    const box = around([mark])
+    return { id: `${NOTE_ID_PREFIX}${next++}`, created, target: page === undefined ? { type: "image", box } : { type: "pdf", page, box }, marks: [mark] }
+  })
   return {
     ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
     source: { ...sidecar?.source, ...source },
