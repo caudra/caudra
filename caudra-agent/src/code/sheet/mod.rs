@@ -10,6 +10,7 @@ pub mod grid;
 pub mod output;
 pub mod versions;
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -125,20 +126,26 @@ impl From<io::Error> for SheetError {
 /// link or waiting for a FIFO's writer, and read no further than one byte past
 /// [`MAX_FILE_BYTES`], so a file that grows while it is read is refused too.
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
-    let shown = || path.display().to_string();
-    let file = confined::open_no_follow(path).map_err(|error| match error {
-        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-            SheetError::Missing(shown())
-        }
-        confined::Error::Io(error) => SheetError::Io(error.to_string()),
-        _ => SheetError::NotAFile(shown()),
-    })?;
+    let file = open_workbook(path)?;
     let size = file.metadata()?.len();
     within_bound(size)?;
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     within_bound(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+/// The workbook file at the absolute canonical `path`, opened without following a link or
+/// waiting for a FIFO's writer.
+pub fn open_workbook(path: &Path) -> Result<File, SheetError> {
+    let shown = || path.display().to_string();
+    confined::open_no_follow(path).map_err(|error| match error {
+        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            SheetError::Missing(shown())
+        }
+        confined::Error::Io(error) => SheetError::Io(error.to_string()),
+        _ => SheetError::NotAFile(shown()),
+    })
 }
 
 /// Refuses a path that names no `.xlsx` workbook, telling an OpenDocument spreadsheet apart.

@@ -46,7 +46,10 @@ pub const DESCRIPTION: &str =
     "Creates, edits and reads .xlsx workbooks for the `sheet` module of the `code` tool.";
 pub const UNAVAILABLE: &str = "sheet is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
 const COPY_INFIX: &str = "edited";
-const NEW_FILE_MODE: u32 = 0o644;
+#[cfg(unix)]
+const NEW_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const PERMISSION_BITS: u32 = 0o777;
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const BOOK_FIELD: &str = "book";
@@ -553,7 +556,7 @@ impl Session {
             if let Some(parent) = target.path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_new(&target.path, &bytes)?;
+            write_new(&target.path, &bytes, None)?;
             let media = self.keep(&target.path, &bytes)?;
             let text = format!(
                 "Created {} with sheets {}.",
@@ -615,11 +618,7 @@ impl Session {
             true => current,
             false => {
                 let bytes = book.save()?;
-                self.replace(
-                    &target.path,
-                    &bytes,
-                    target.in_place().then_some(current.as_slice()),
-                )?;
+                self.replace(target, &bytes, &current)?;
                 bytes
             }
         };
@@ -659,19 +658,14 @@ impl Session {
         Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
     }
 
-    /// Writes `bytes` to `path` atomically while the file still holds `expected`, the bytes the
-    /// call read, checked again right before the rename, or as a new file when it read none.
-    fn replace(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-        expected: Option<&[u8]>,
-    ) -> Result<(), SheetError> {
+    /// Writes `bytes` to the target atomically: over the file it loaded while that still holds
+    /// `current`, checked again right before the rename, or as the new copy of that file.
+    fn replace(&self, target: &Target, bytes: &[u8], current: &[u8]) -> Result<(), SheetError> {
         within_bound(bytes.len() as u64)?;
-        let Some(expected) = expected else {
-            return write_new(path, bytes);
-        };
-        replace_snapshot(path, bytes, expected, MAX_FILE_BYTES, None)
+        if !target.in_place() {
+            return write_new(&target.path, bytes, Some(&target.source));
+        }
+        replace_snapshot(&target.path, bytes, current, MAX_FILE_BYTES, None)
             .map(|_| ())
             .map_err(|error| match error {
                 SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
@@ -894,8 +888,9 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
     .await
 }
 
-/// Writes a file that must not exist yet, atomically.
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), SheetError> {
+/// Writes a file that must not exist yet, atomically, with the permissions of `like`, the file it
+/// copies, or for a new workbook, open to its owner only, as the file tools write a new file.
+fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), SheetError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -903,8 +898,18 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), SheetError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(NEW_FILE_MODE))?;
+
+        use crate::code::sheet::open_workbook;
+
+        let mode = match like {
+            Some(like) => open_workbook(like)?.metadata()?.permissions().mode() & PERMISSION_BITS,
+            None => NEW_FILE_MODE,
+        };
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = like;
     temp.persist_noclobber(path)
         .map_err(|error| match error.error.kind() {
             std::io::ErrorKind::AlreadyExists => SheetError::Exists(path.display().to_string()),
@@ -942,6 +947,8 @@ mod tests {
     const MOVED_BOOK: &str = "moved.xlsx";
     #[cfg(unix)]
     const MKFIFO: &str = "mkfifo";
+    #[cfg(unix)]
+    const SHARED_MODE: u32 = 0o640;
 
     struct Project {
         _dir: TempDir,
@@ -1183,6 +1190,38 @@ mod tests {
         assert_eq!(fs::read(project.path(COPY)).unwrap(), copy);
     }
 
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_workbook_is_open_to_its_owner_only() {
+        let project = Project::new();
+        project.created();
+        assert_eq!(mode(&project.path(BOOK)), NEW_FILE_MODE);
+    }
+
+    #[cfg(unix)]
+    #[test_case(&[], BOOK ; "the_file_it_replaces")]
+    #[test_case(&["xl/charts/chart1.xml"], COPY ; "the_copy_it_writes")]
+    fn an_edit_keeps_the_permissions_of_the_file_it_loaded(parts: &[&str], written: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = Project::new();
+        project.created();
+        let bytes = with_parts(&fs::read(project.path(BOOK)).unwrap(), parts);
+        fs::write(project.path(BOOK), bytes).unwrap();
+        fs::set_permissions(project.path(BOOK), fs::Permissions::from_mode(SHARED_MODE)).unwrap();
+        project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        assert_eq!(mode(&project.path(written)), SHARED_MODE);
+    }
+
     fn rule(effect: Effect, scope: &str) -> PermissionRule {
         PermissionRule {
             tool: ToolKey::native(NAME),
@@ -1344,14 +1383,12 @@ mod tests {
         let project = Project::new();
         project.created();
         let path = project.path(BOOK);
+        let target = locate(BOOK, &project.session.cwd, SheetAction::Set).unwrap();
         let read = fs::read(&path).unwrap();
         project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
         let theirs = fs::read(&path).unwrap();
         assert_eq!(
-            project
-                .session
-                .replace(&path, &read, Some(&read))
-                .unwrap_err(),
+            project.session.replace(&target, &read, &read).unwrap_err(),
             SheetError::Invalid(RACED.to_owned())
         );
         assert_eq!(fs::read(&path).unwrap(), theirs);
