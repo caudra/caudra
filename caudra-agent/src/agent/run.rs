@@ -4894,6 +4894,7 @@ impl<'h> Agent<'h> {
             context_publisher: self.context_publisher.clone(),
             tool_output_store: self.tool_output_store.clone(),
             tool_use_id: None,
+            call_ref: None,
             root_tool_use_id: self.root_tool_use_id.clone(),
             local_root_tool_use_id: None,
             answers: self.answers.clone(),

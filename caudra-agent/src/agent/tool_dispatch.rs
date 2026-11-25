@@ -13,6 +13,7 @@ use tracing::{Instrument, debug, error, info_span, warn};
 
 use super::aside::ASIDE_TOOLS_SPENT;
 use super::change_recording;
+use super::history::History;
 use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
 use crate::background::{
     JobScope, RunningShell, ShellJobMetadata, ShellLive, Unsettled, WaitNudge,
@@ -52,6 +53,7 @@ use crate::{
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
+use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
 use caudra_storage::shell_runs::reading::Call;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
@@ -2203,12 +2205,25 @@ pub(crate) fn mcp_call_scope(ctx: &ToolContext) -> CallScope {
     CallScope::new(elicitor, ctx.live_sink.clone(), ctx.cancel.clone())
 }
 
+/// The history item of the call `id` in the main conversation, which a
+/// subagent's context never names.
+fn call_ref(history: &History, ctx: &ToolContext, id: &str) -> Option<HistoryRef> {
+    if ctx.root_tool_use_id.is_some() {
+        return None;
+    }
+    Some(HistoryRef {
+        session: ctx.session_id.as_ref()?.id(),
+        stream: HistoryStream::Main,
+        item: history.call_item(id)?,
+    })
+}
+
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
 pub(super) async fn process_tool_calls(
     tool_uses: Vec<(String, String, Value)>,
     recent_calls: &mut RecentCalls,
     mcp: Option<&McpSession>,
-    history: &mut super::history::History,
+    history: &mut History,
     event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<(), AgentError> {
@@ -2251,6 +2266,7 @@ pub(super) async fn process_tool_calls(
     for (index, (id, name, input)) in tool_uses.into_iter().enumerate() {
         let mut tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
+            call_ref: call_ref(history, ctx, &id),
             root_tool_use_id: ctx.root_tool_use_id.clone().or_else(|| Some(id.clone())),
             local_root_tool_use_id: Some(id.clone()),
             steering_order: vec![index],

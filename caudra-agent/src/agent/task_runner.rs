@@ -791,6 +791,7 @@ impl TaskHostContext {
             context_publisher: self.context_publisher.clone(),
             tool_output_store: self.tool_output_store.clone(),
             tool_use_id: Some(call_id.to_owned()),
+            call_ref: None,
             root_tool_use_id: Some(call_id.to_owned()),
             local_root_tool_use_id: None,
             answers: self.answers.clone(),

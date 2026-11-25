@@ -12,7 +12,7 @@ use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::SessionId;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_collections::{Collection, GLOBAL_DIR};
-use caudra_storage::memory_journal::EntryOrigin;
+use caudra_storage::memory_journal::{EntryOrigin, Provenance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -467,15 +467,16 @@ impl Applied {
 }
 
 /// Applies the plan: each block through a compare-and-write against the file
-/// the learner was shown, each note through the journal as `run`'s, a global
-/// one into `global`'s. The local file is kept out of version control before
-/// anything is written to it.
+/// the learner was shown, each note through the journal as `run`'s, written
+/// by `model` and citing its evidence, a global one into `global`'s. The local
+/// file is kept out of version control before anything is written to it.
 pub fn apply(
     plan: &Plan,
     files: &[InstructionFile],
     memory: Option<&MemoryStore>,
     global: Option<&GlobalStore>,
     run: i64,
+    model: &str,
 ) -> Result<Applied, ApplyError> {
     let mut applied = Applied::default();
     applied.counts.proposed = plan.proposed;
@@ -518,8 +519,17 @@ pub fn apply(
             _ => continue,
         };
         let before = note_body(memory, &note.name)?;
+        let provenance = Provenance {
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            evidence: note.evidence.clone(),
+        };
         if memory
-            .write(&note.name, &note.content, &EntryOrigin::Learner(run))?
+            .write_with(
+                &note.name,
+                &note.content,
+                &EntryOrigin::Learner(run),
+                provenance,
+            )?
             .is_none()
         {
             applied.counts.identical += 1;
@@ -662,6 +672,7 @@ mod tests {
     const GLOBAL_SCOPE: &str = "global/work";
     const GLOBAL_LOOKALIKE: &str = "global/work/testing.md";
     const PROJECT: &str = "/work/project";
+    const MODEL: &str = "anthropic/claude-learner";
 
     fn reference(session: SessionId) -> HistoryRef {
         HistoryRef {
@@ -779,7 +790,7 @@ mod tests {
         let plan = validate(&report, &files, Some(&HashSet::new()), None, &evidence);
         fs::write(&files[0].path, OTHER_RULE).unwrap();
 
-        let applied = apply(&plan, &files, None, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1, MODEL).unwrap();
 
         assert_eq!(applied.conflicts, vec![LearningTarget::Project]);
         assert_eq!(applied.counts.conflicted, 1);
@@ -806,7 +817,7 @@ mod tests {
             &evidence,
         );
 
-        let applied = apply(&plan, &files, None, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1, MODEL).unwrap();
 
         assert_eq!(applied.count(target), 1);
         assert_eq!(
@@ -835,7 +846,7 @@ mod tests {
             &Evidence::default(),
         );
 
-        let applied = apply(&plan, &files, None, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1, MODEL).unwrap();
 
         assert!(applied.edits.is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -853,7 +864,7 @@ mod tests {
             None,
             &evidence,
         );
-        let applied = apply(&plan, &files, None, None, 1).unwrap();
+        let applied = apply(&plan, &files, None, None, 1, MODEL).unwrap();
         let origin = EntryOrigin::External;
 
         let reverted = revert(&applied.edits[0], None, &origin).unwrap();
@@ -883,10 +894,18 @@ mod tests {
         };
         let plan = validate(&report, &[], Some(&HashSet::new()), None, &evidence);
 
-        let applied = apply(&plan, &[], Some(&memory), None, 7).unwrap();
+        let applied = apply(&plan, &[], Some(&memory), None, 7, MODEL).unwrap();
 
         let entries = memory.journal().current(memory.scope()).unwrap();
         assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(7));
+        assert_eq!(
+            entries[0].meta.provenance,
+            Provenance {
+                model: Some(MODEL.to_owned()),
+                evidence: plan.notes[0].evidence.clone(),
+            }
+        );
+        assert!(!plan.notes[0].evidence.is_empty());
         let reverted = revert(&applied.edits[0], Some(&memory), &EntryOrigin::External);
         assert_eq!(reverted.unwrap(), Reverted::Reverted);
         assert!(note_body(&memory, NOTE).unwrap().is_none());
@@ -911,7 +930,7 @@ mod tests {
         };
         let plan = validate(&report, &[], None, Some(&HashSet::new()), &evidence);
 
-        let applied = apply(&plan, &[], None, Some(&global), 7).unwrap();
+        let applied = apply(&plan, &[], None, Some(&global), 7, MODEL).unwrap();
 
         let file = collection_dir(&state, &collection, None).join(NOTE);
         assert_eq!(fs::read_to_string(&file).unwrap(), format!("{NOTE_BODY}\n"));
@@ -996,7 +1015,7 @@ mod tests {
         ];
         let plan = validate(&report, &files, Some(&HashSet::new()), None, &evidence);
 
-        let applied = apply(&plan, &files, Some(&memory), None, 1).unwrap();
+        let applied = apply(&plan, &files, Some(&memory), None, 1, MODEL).unwrap();
 
         assert_eq!(
             applied.counts,

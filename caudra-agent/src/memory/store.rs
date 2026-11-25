@@ -16,8 +16,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
-    Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange, MAX_ENTRY_BODY_BYTES,
-    MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
+    Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
+    MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
 };
 use caudra_storage::projects::project_subdir;
 use caudra_storage::{StateDir, StorageError};
@@ -166,6 +166,9 @@ pub struct MemoryStore {
     /// Each file's size and modification time when reconcile last looked, so
     /// a turn that changed nothing on disk only lists the directory.
     seen: Mutex<HashMap<String, (u64, i64)>>,
+    /// The notes each session has read in this process, by session id, so
+    /// a session's rereads count once.
+    read_by: Mutex<HashSet<(String, String)>>,
 }
 
 impl MemoryStore {
@@ -185,6 +188,7 @@ impl MemoryStore {
             absence,
             journal: Mutex::new(MemoryJournal::open(state)?),
             seen: Mutex::default(),
+            read_by: Mutex::default(),
         })
     }
 
@@ -337,6 +341,18 @@ impl MemoryStore {
         content: &str,
         origin: &EntryOrigin,
     ) -> Result<Option<u64>, MemoryError> {
+        self.write_with(name, content, origin, Provenance::default())
+    }
+
+    /// [`Self::write`], recording the model that wrote the note and the
+    /// history it cites.
+    pub fn write_with(
+        &self,
+        name: &str,
+        content: &str,
+        origin: &EntryOrigin,
+        provenance: Provenance,
+    ) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
         self.source.admits(&name)?;
         self.ensure_available()?;
@@ -344,7 +360,7 @@ impl MemoryStore {
             name: name.clone(),
             body: journal_body(content).to_owned(),
             created_ms: now_ms(),
-            provenance: Provenance::default(),
+            provenance,
         };
         Ok(self.journal().append(&self.scope, change, origin, || {
             self.source.write(&name, content)
@@ -367,7 +383,8 @@ impl MemoryStore {
 
     /// Moves the note into `target` as one journaled step: its file is written
     /// there and removed here, and both journals record it, or nothing
-    /// changes. `None` when this store holds no live note of that name.
+    /// changes. The note keeps its writer, its evidence and its access counts.
+    /// `None` when this store holds no live note of that name.
     pub fn move_to(
         &self,
         name: &str,
@@ -381,11 +398,16 @@ impl MemoryStore {
         self.reconcile()?;
         target.reconcile()?;
         let content = self.source.read(&name)?;
+        let provenance = self
+            .journal()
+            .live(&self.scope, &name)?
+            .map(|entry| entry.meta.provenance)
+            .unwrap_or_default();
         let note = JournalChange::Note {
             name: name.clone(),
             body: journal_body(&content).to_owned(),
             created_ms: now_ms(),
-            provenance: Provenance::default(),
+            provenance,
         };
         Ok(self
             .journal()
@@ -409,6 +431,38 @@ impl MemoryStore {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 result => result,
             })?)
+    }
+
+    /// Counts one recall of each live note among `names`.
+    pub fn count_recalls(&self, names: &[&str]) -> Result<(), MemoryError> {
+        Ok(self.journal().count_recalls(&self.scope, names)?)
+    }
+
+    /// Counts `session` reading the live note `name`, once per session: a
+    /// note shown is not a note used, and a reread adds nothing.
+    pub fn count_read(&self, name: &str, session: &str) -> Result<(), MemoryError> {
+        let key = (session.to_owned(), note_name(name)?);
+        if lock(&self.read_by).contains(&key) {
+            return Ok(());
+        }
+        if self.journal().count_read(&self.scope, &key.1, now_ms())? {
+            lock(&self.read_by).insert(key);
+        }
+        Ok(())
+    }
+
+    /// Records that the live note `name` still holds, without an entry, so
+    /// the tree and the view stay as they are. False when no live note has
+    /// that name.
+    pub fn confirm(&self, name: &str) -> Result<bool, MemoryError> {
+        Ok(self
+            .journal()
+            .confirm(&self.scope, &note_name(name)?, now_ms())?)
+    }
+
+    /// The access counts of every note that has any, by name.
+    pub fn accesses(&self) -> Result<HashMap<String, Access>, MemoryError> {
+        Ok(self.journal().accesses(&self.scope)?)
     }
 
     /// Entries, nodes and the tree, read in one transaction.
@@ -770,6 +824,12 @@ mod tests {
     const EMPTY_IS_AVAILABLE: &str = "a collection that never held notes is ready to write";
     const JOURNAL_KEPT: &str = "a missing collection folder must never purge its journal";
     const NOT_RECREATED: &str = "a refused write must not create the missing folder";
+    const OTHER_SESSION: &str = "session-b";
+    const AUTHOR_MODEL: &str = "anthropic/claude-test";
+    const EVIDENCE_REF: &str = "session-a/item";
+    const READ_ONCE: &str = "a session's rereads must count once";
+    const CONFIRM_APPENDED: &str =
+        "a confirmation must leave the journal and the view as they were";
 
     struct Fixture {
         _state: TempDir,
@@ -1001,6 +1061,34 @@ mod tests {
     }
 
     #[test]
+    fn a_move_keeps_the_writer_the_evidence_and_the_counts() {
+        let global = global();
+        let project = global.project();
+        let collection = global.open(None);
+        let provenance = Provenance {
+            model: Some(AUTHOR_MODEL.to_owned()),
+            evidence: vec![EVIDENCE_REF.to_owned()],
+        };
+        project
+            .write_with(NOTE, BODY, &session(), provenance.clone())
+            .unwrap();
+        project.count_recalls(&[NOTE]).unwrap();
+
+        project
+            .move_to(NOTE, &collection, &EntryOrigin::External)
+            .unwrap();
+
+        let moved = collection
+            .journal()
+            .live(collection.scope(), NOTE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.meta.provenance, provenance);
+        assert_eq!(collection.accesses().unwrap()[NOTE].recalled, 1);
+        assert!(project.accesses().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_move_onto_a_note_of_the_same_name_changes_nothing() {
         let global = global();
         let project = global.project();
@@ -1130,6 +1218,43 @@ mod tests {
         assert!(fixture.store.reconcile().unwrap().is_empty());
         let tree = fixture.store.load().unwrap().tree;
         assert_eq!(tree.line(&Part::leaf(0)), format!("forgotten {NOTE}"));
+    }
+
+    #[test]
+    fn a_session_reading_a_note_again_counts_once() {
+        let fixture = fixture();
+        fixture.store.write(NOTE, BODY, &session()).unwrap();
+
+        for reader in [SESSION, SESSION, OTHER_SESSION] {
+            fixture.store.count_read(NOTE, reader).unwrap();
+        }
+
+        assert_eq!(
+            fixture.store.accesses().unwrap()[NOTE].read,
+            2,
+            "{READ_ONCE}"
+        );
+    }
+
+    #[test]
+    fn confirming_a_note_leaves_the_journal_and_the_view_alone() {
+        let fixture = fixture();
+        fixture.store.write(NOTE, BODY, &session()).unwrap();
+        let lines = |store: &MemoryStore| -> Vec<String> {
+            let view = store.view().unwrap();
+            view.lines.into_iter().map(|line| line.text).collect()
+        };
+        let before = lines(&fixture.store);
+
+        assert!(fixture.store.confirm(NOTE).unwrap());
+
+        assert_eq!(fixture.entries().len(), 1, "{CONFIRM_APPENDED}");
+        assert_eq!(lines(&fixture.store), before, "{CONFIRM_APPENDED}");
+        assert!(
+            fixture.store.accesses().unwrap()[NOTE]
+                .last_verified_ms
+                .is_some()
+        );
     }
 
     #[test]

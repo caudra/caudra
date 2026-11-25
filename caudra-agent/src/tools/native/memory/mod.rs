@@ -20,7 +20,7 @@ use caudra_storage::StateDir;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
-    EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, body_hash,
+    EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, Provenance, body_hash,
 };
 use caudra_workspace::RecordScope;
 use serde_json::{Value, json};
@@ -536,7 +536,7 @@ impl MemoryCall {
         &self,
         store: &MemoryStore,
         request: Request<'_>,
-        origin: &EntryOrigin,
+        caller: &Caller,
         judge: Option<&Judge>,
         rows: Option<&NoteSink>,
     ) -> Result<Answer, ToolError> {
@@ -550,13 +550,13 @@ impl MemoryCall {
         }
         match request {
             Request::View => view(store).map(Answer::Found),
-            Request::Zoom { id, n } => zoom(store, id, n).map(Answer::Found),
+            Request::Zoom { id, n } => zoom(store, id, n, caller).map(Answer::Found),
             Request::Search(query) => search(store, query, judge, rows).await.map(Answer::Found),
-            Request::Read(path) => read(store, path).map(Answer::Found),
+            Request::Read(path) => read(store, path, caller).map(Answer::Found),
             Request::Write { path, content } => {
-                write(store, path, content, origin, judge, rows).await
+                write(store, path, content, caller, judge, rows).await
             }
-            Request::Delete(path) => delete(store, path, origin),
+            Request::Delete(path) => delete(store, path, &caller.origin),
         }
     }
 
@@ -707,7 +707,7 @@ impl ToolInvocation for MemoryCall {
                     self.answer(
                         &store,
                         request,
-                        &entry_origin(ctx),
+                        &Caller::of(ctx),
                         judge.as_ref(),
                         rows.as_ref(),
                     )
@@ -759,6 +759,36 @@ fn entry_origin(ctx: &ToolContext) -> EntryOrigin {
     })
 }
 
+/// Who a call acts for: the origin its changes record, the model and the
+/// call a write cites, and the session whose reads count once.
+struct Caller {
+    origin: EntryOrigin,
+    provenance: Provenance,
+}
+
+impl Caller {
+    fn of(ctx: &ToolContext) -> Self {
+        Self {
+            origin: entry_origin(ctx),
+            provenance: Provenance {
+                model: Some(ctx.model.spec()),
+                evidence: ctx.call_ref.iter().map(ToString::to_string).collect(),
+            },
+        }
+    }
+
+    /// Counts the session reading the live note `name`. A failed count
+    /// never fails the read.
+    fn read(&self, store: &MemoryStore, name: &str) {
+        let EntryOrigin::Session(session) = &self.origin else {
+            return;
+        };
+        if let Err(error) = store.count_read(name, session) {
+            warn!(scope = store.scope(), note = %name, %error, "memory read not counted");
+        }
+    }
+}
+
 fn view(store: &MemoryStore) -> Result<MemoryOutput, ToolError> {
     let block = store.view()?;
     let mut notices = Vec::new();
@@ -796,14 +826,14 @@ fn view_heading(entries: u64, lines: usize) -> String {
 
 /// The two lines `id+n` was made from, or for `n` = 1 the entry whole and
 /// what became of it.
-fn zoom(store: &MemoryStore, id: u64, n: u64) -> Result<MemoryOutput, ToolError> {
+fn zoom(store: &MemoryStore, id: u64, n: u64, caller: &Caller) -> Result<MemoryOutput, ToolError> {
     let entries = store
         .journal()
         .len(store.scope())
         .map_err(MemoryError::from)?;
     let part = tree::zoom(id, n, entries).map_err(|error| invalid(error.to_string()))?;
     let Some(children) = part.children() else {
-        return entry(store, id);
+        return entry(store, id, caller);
     };
     let tree = store.load()?.tree;
     Ok(MemoryOutput::Lines {
@@ -816,7 +846,9 @@ fn zoom(store: &MemoryStore, id: u64, n: u64) -> Result<MemoryOutput, ToolError>
     })
 }
 
-fn entry(store: &MemoryStore, seq: u64) -> Result<MemoryOutput, ToolError> {
+/// The entry whole. Reading a note's current version counts as reading the
+/// note.
+fn entry(store: &MemoryStore, seq: u64, caller: &Caller) -> Result<MemoryOutput, ToolError> {
     let scope = store.scope();
     let (entry, later) = store
         .journal()
@@ -825,7 +857,11 @@ fn entry(store: &MemoryStore, seq: u64) -> Result<MemoryOutput, ToolError> {
     let entry = entry.ok_or_else(|| {
         ToolError::new(ToolFailure::NotFound, format!("entry {seq} does not exist"))
     })?;
-    let notice = status_notice(&entry.meta, status(&entry.meta, &later));
+    let status = status(&entry.meta, &later);
+    if status == EntryStatus::Current && entry.meta.kind == EntryKind::Note {
+        caller.read(store, &entry.meta.name);
+    }
+    let notice = status_notice(&entry.meta, status);
     Ok(MemoryOutput::Notes {
         directory: directory(store),
         notes: Vec::from([memory_note(store, &entry.meta.name, entry.body)?]),
@@ -954,13 +990,14 @@ fn omitted_notice(names: &[String]) -> String {
     format!("{} {phrase}: {listed}{more}. {OMITTED_HINT}", names.len())
 }
 
-fn read(store: &MemoryStore, path: &str) -> Result<MemoryOutput, ToolError> {
+fn read(store: &MemoryStore, path: &str, caller: &Caller) -> Result<MemoryOutput, ToolError> {
     let name = note_name(path)?;
     let entry = store
         .journal()
         .live(store.scope(), &name)
         .map_err(MemoryError::from)?
         .ok_or_else(|| missing(&name))?;
+    caller.read(store, &name);
     Ok(MemoryOutput::Notes {
         directory: directory(store),
         notes: Vec::from([memory_note(store, &name, entry.body)?]),
@@ -975,7 +1012,7 @@ async fn write(
     store: &MemoryStore,
     path: &str,
     content: &str,
-    origin: &EntryOrigin,
+    caller: &Caller,
     judge: Option<&Judge>,
     rows: Option<&NoteSink>,
 ) -> Result<Answer, ToolError> {
@@ -987,7 +1024,8 @@ async fn write(
         judge.enabled(&DecisionFeature::MemoryDuplicates)
             && matches!(store.journal().live(store.scope(), &name), Ok(None))
     });
-    let mut receipt = match store.write(&name, content, origin)? {
+    let written = store.write_with(&name, content, &caller.origin, caller.provenance.clone())?;
+    let mut receipt = match written {
         Some(seq) => format!("wrote {name} (entry {seq})"),
         None => format!("{name} {UNCHANGED}"),
     };
@@ -1171,7 +1209,8 @@ mod tests {
         DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_storage::decision_log::DecisionEffect;
-    use caudra_storage::id::SessionRef;
+    use caudra_storage::history_search::{HistoryRef, HistoryStream};
+    use caudra_storage::id::{ItemId, SessionRef};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1233,6 +1272,9 @@ mod tests {
     const HIDDEN_COLLECTION: &str = "hidden";
     const HIDDEN_PATTERN: &str = "/nowhere/**";
     const INVISIBLE_MSG: &str = "a collection the project cannot see must get no rule";
+    const AUTHOR_MODEL: &str = "anthropic/claude-test";
+    const CALL_REF: &str = "session-a/call-item";
+    const READ_ONCE_MSG: &str = "a session's reads of one note count once";
 
     struct Fixture {
         _state: TempDir,
@@ -1277,7 +1319,7 @@ mod tests {
             let rows = NoteSink::new(EventSender::new(tx, 0), NoteAnchor::Tool(CALL_ID.into()));
             let call = call(input);
             let answer = call.request().and_then(|request| {
-                smol::block_on(call.answer(&self.store, request, &session(), judge, Some(&rows)))
+                smol::block_on(call.answer(&self.store, request, &caller(), judge, Some(&rows)))
             });
             let notes = rx
                 .try_iter()
@@ -1309,7 +1351,7 @@ mod tests {
         fn execute(&self, input: Value) -> ToolExecResult {
             let call = call(input);
             call.reply(call.request().and_then(|request| {
-                smol::block_on(call.answer(&self.store, request, &session(), None, None))
+                smol::block_on(call.answer(&self.store, request, &caller(), None, None))
             }))
         }
 
@@ -1325,6 +1367,20 @@ mod tests {
 
     fn session() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
+    }
+
+    fn provenance() -> Provenance {
+        Provenance {
+            model: Some(AUTHOR_MODEL.to_owned()),
+            evidence: vec![CALL_REF.to_owned()],
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            origin: session(),
+            provenance: provenance(),
+        }
     }
 
     fn call(input: Value) -> MemoryCall {
@@ -1392,6 +1448,52 @@ mod tests {
         ctx.session_id = Some(session);
 
         assert_eq!(entry_origin(&ctx), expected);
+    }
+
+    #[test]
+    fn a_write_cites_the_calling_model_and_its_own_call() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let session = SessionRef::generate();
+        let reference = HistoryRef {
+            session: session.id(),
+            stream: HistoryStream::Main,
+            item: ItemId::generate(),
+        };
+        ctx.session_id = Some(session);
+        ctx.call_ref = Some(reference.clone());
+
+        let caller = Caller::of(&ctx);
+
+        assert_eq!(
+            caller.provenance,
+            Provenance {
+                model: Some(ctx.model.spec()),
+                evidence: vec![reference.to_string()],
+            }
+        );
+        let notes = fixture();
+        notes.write(NOTE, BODY);
+        let entry = notes.store.journal().live(SCOPE, NOTE).unwrap().unwrap();
+        assert_eq!(entry.meta.provenance, provenance());
+    }
+
+    #[test]
+    fn reads_and_whole_entry_zooms_count_once_per_session() {
+        let notes = fixture();
+        notes.write(NOTE, BODY);
+        notes.write(OTHER, BODY);
+        notes.write(OTHER, EDITED);
+
+        notes.found(json!({ "command": "read", "path": NOTE }));
+        notes.found(json!({ "command": "read", "path": NOTE }));
+        notes.found(zoom_input(0, 1));
+        notes.found(zoom_input(1, 1));
+
+        let accesses = notes.store.accesses().unwrap();
+        assert_eq!(accesses[NOTE].read, 1, "{READ_ONCE_MSG}");
+        assert!(!accesses.contains_key(OTHER));
+        notes.found(zoom_input(2, 1));
+        assert_eq!(notes.store.accesses().unwrap()[OTHER].read, 1);
     }
 
     /// A note edited outside the tool is an entry before the call reads, and

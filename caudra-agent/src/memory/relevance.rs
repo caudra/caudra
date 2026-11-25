@@ -484,8 +484,11 @@ impl Recall {
             rows,
         } = self;
         let words = query.words();
-        let Pool { notes, places } =
-            smol::unblock(move || recall_pool(&store, &collections, &words, &known)).await;
+        let (Pool { notes, places }, store, collections) = smol::unblock(move || {
+            let pool = recall_pool(&store, &collections, &words, &known);
+            (pool, store, collections)
+        })
+        .await;
         if notes.is_empty() {
             rows.skipped(
                 &judge.decisions,
@@ -511,13 +514,44 @@ impl Recall {
             counted(advice.advised.len(), NOTE_ONE, NOTE_MANY)
         );
         pending.emit(advice.note(DecisionFeature::MemoryRecall, &acted, &notes));
+        if !advice.applied() {
+            return None;
+        }
         let reminder = recall_reminder(
             advice
                 .advised
                 .iter()
                 .map(|index| (places[*index].as_ref(), &notes[*index].hit)),
         );
-        advice.applied().then_some(Recalled { reminder, advice })
+        let named: Vec<(Place, String)> = advice
+            .advised
+            .iter()
+            .map(|index| (places[*index].clone(), notes[*index].hit.name.clone()))
+            .collect();
+        smol::unblock(move || count_recalls(&store, &collections, &named)).await;
+        Some(Recalled { reminder, advice })
+    }
+}
+
+/// Counts one recall of each note a reminder named, in the store it lives in.
+fn count_recalls(store: &MemoryStore, collections: &[GlobalStore], named: &[(Place, String)]) {
+    let sources = iter::once((None, store)).chain(
+        collections
+            .iter()
+            .map(|global| (Some(&global.collection), global.store.as_ref())),
+    );
+    for (place, store) in sources {
+        let names: Vec<&str> = named
+            .iter()
+            .filter(|(named_place, _)| named_place.as_ref() == place)
+            .map(|(_, name)| name.as_str())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        if let Err(error) = store.count_recalls(&names) {
+            warn!(scope = store.scope(), %error, "memory recalls not counted");
+        }
     }
 }
 
@@ -866,6 +900,7 @@ pub(crate) mod tests {
     const SIBLING: &str = "release-11.md";
     const SIBLING_COUNT: usize = 11;
     const LOOSE: &str = "release-5.md";
+    const COUNTED_NAMED: &str = "a recall counts exactly the notes its reminder named";
     const TAGS: &str = "tags.md";
     const RELEASE: &str = "release.md";
     const RELEASE_NOTE: &str = "# Release tags\nTags are signed with the release key.";
@@ -1269,9 +1304,10 @@ pub(crate) mod tests {
                 })
                 .collect();
             let (sink, events) = row_sink();
+            let store = store_of(&state, &notes);
             let recall = Recall::new(
                 recall_judge(&state, NoteEngine::scoring(&scores)),
-                store_of(&state, &notes),
+                Arc::clone(&store),
                 Vec::new(),
                 &[],
                 query(REQUEST),
@@ -1303,6 +1339,10 @@ pub(crate) mod tests {
             };
             assert!(past_the_limit.ends_with(PAST_THE_LIMIT));
             assert!(below_the_bar.contains(LOOSE) && below_the_bar.contains(BELOW_THE_BAR));
+            let accesses = store.accesses().unwrap();
+            assert_eq!(accesses.len(), MAX_RECALLED, "{COUNTED_NAMED}");
+            assert!(accesses.values().all(|access| access.recalled == 1));
+            assert!(!accesses.contains_key(LOOSE), "{COUNTED_NAMED}");
             recalled.record();
             assert_effects(state.path(), &[DecisionEffect::Advised]).await;
         });

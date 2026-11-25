@@ -238,6 +238,17 @@ impl History {
         self.active_items().last().map(|item| item.id)
     }
 
+    /// The item of the call `call_id` on the active branch, newest first.
+    pub fn call_item(&self, call_id: &str) -> Option<ItemId> {
+        self.active_items()
+            .iter()
+            .rev()
+            .find(|item| {
+                matches!(&item.kind, HistoryItemKind::ToolCall { call_id: id, .. } if id == call_id)
+            })
+            .map(|item| item.id)
+    }
+
     pub fn push(&mut self, msg: Message) {
         self.extend([msg]);
     }
@@ -958,11 +969,36 @@ mod tests {
     const SECOND: &str = "second";
     const GO: &str = "go";
     const ANCHOR: &str = "anchor";
+    const CALL: &str = "toolu_call";
     /// The messages a compaction in these tests summarizes.
     const COMPACTED_HEAD: usize = 2;
     const FAILURE: &str = "inference engine is unavailable";
     const EMPTY_RULE: &str = "empty_response";
     const SPENT: &str = "a reply typed into a stall does not refill the budget";
+
+    #[test]
+    fn call_item_names_the_item_of_the_call() {
+        let mut history = History::new(vec![Message::user(GO.into())]);
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                CALL,
+                TODOWRITE_TOOL_NAME,
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        });
+
+        let item = history.call_item(CALL).expect("the call has an item");
+
+        let kind = history
+            .active_items()
+            .iter()
+            .find(|candidate| candidate.id == item)
+            .map(|candidate| &candidate.kind);
+        assert!(matches!(kind, Some(HistoryItemKind::ToolCall { call_id, .. }) if call_id == CALL));
+        assert_eq!(history.call_item(ANCHOR), None);
+    }
 
     #[test_case(false; "live")]
     #[test_case(true; "canonical_round_trip")]

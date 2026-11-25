@@ -531,7 +531,10 @@ impl Shared {
         if !self.holds_lease().await {
             return failed(LEASE_LOST.to_owned(), model, tokens, transcript);
         }
-        match self.apply(run_id, &report, files, memory, scope).await {
+        match self
+            .apply(run_id, &model, &report, files, memory, scope)
+            .await
+        {
             Ok(applied) => FinishedRun {
                 outcome: match (applied.applied.conflicts.is_empty(), truncated) {
                     (false, _) => CONFLICT,
@@ -564,6 +567,7 @@ impl Shared {
     async fn apply(
         &self,
         run_id: i64,
+        model: &str,
         report: &Report,
         files: Vec<InstructionFile>,
         memory: Option<Arc<MemoryStore>>,
@@ -601,8 +605,16 @@ impl Shared {
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
         let dropped = serde_json::to_string(&plan.dropped).unwrap_or_default();
         let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
+        let model = model.to_owned();
         let applied = smol::unblock(move || {
-            apply::apply(&plan, &files, memory.as_deref(), global.as_ref(), run_id)
+            apply::apply(
+                &plan,
+                &files,
+                memory.as_deref(),
+                global.as_ref(),
+                run_id,
+                &model,
+            )
         })
         .await?;
         Ok(Recorded {
