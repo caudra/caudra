@@ -13,7 +13,7 @@ import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
 import { useDocumentTitle } from "#web/components/document-title"
 import { Notice } from "#web/components/surfaces/notice"
-import { settingsActions } from "#web/components/settings-menu"
+import { RestartServerDialog, settingsActions } from "#web/components/settings-menu"
 import { NEW_SESSION, ShellContext, type Shell } from "#web/components/shell"
 import {
   Dialog,
@@ -220,7 +220,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(sheet !== null)
   const shell = useMemo<Shell>(
@@ -239,6 +239,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
+      askRestart: () => setSheet("restart"),
     }),
     [store, router]
   )
@@ -454,6 +455,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onOpenChange={(open) => setSheet(open ? "inbox" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
+      <RestartServerDialog open={sheet === "restart"} onOpenChange={(open) => setSheet(open ? "restart" : null)} />
       <WatchSheet />
       <PageTitle />
       <SeenSessions />

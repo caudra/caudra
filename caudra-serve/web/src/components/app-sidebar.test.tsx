@@ -72,6 +72,7 @@ const SHELL: Shell = {
   openWebhooks: mock(),
   openInbox: mock(),
   openIssues: mock(),
+  askRestart: mock(),
 }
 
 declare global {
