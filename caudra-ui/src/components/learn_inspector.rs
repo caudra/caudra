@@ -751,7 +751,7 @@ fn clock(at: i64) -> String {
 #[cfg(test)]
 mod tests {
     use caudra_agent::learning::targets::{BLOCK_CLOSE, BLOCK_OPEN};
-    use caudra_storage::learning::LearningEdit;
+    use caudra_storage::learning::{LEARN, LearningEdit};
     use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -809,6 +809,7 @@ mod tests {
                 evidence: r#"["s1#1","s2#4"]"#.to_owned(),
             },
             reverted_ms: None,
+            op: None,
         }
     }
 
@@ -827,6 +828,7 @@ mod tests {
                 dropped: "[]".to_owned(),
                 counts: "{}".to_owned(),
                 contradicted: "[]".to_owned(),
+                kind: LEARN.to_owned(),
             },
             edits,
             dropped: Vec::new(),

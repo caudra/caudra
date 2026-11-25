@@ -15,6 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Pending};
 use caudra_storage::memory_journal::{
     Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
     MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
@@ -39,6 +40,7 @@ pub const NAME_MUST_BE_RELATIVE: &str = "path must be relative";
 pub const NAME_TRAVERSAL: &str = "path traversal outside memories directory is not allowed";
 pub const NAME_HIDDEN: &str = "path parts must not start with a dot";
 pub const NAME_NOT_MARKDOWN: &str = "a remote session's notes must end in .md";
+pub const NAME_NOT_CANONICAL: &str = "a note in a group must be named as the journal names it";
 
 /// Every open store, by persistent state root and scope.
 type Registry = HashMap<(PathBuf, String), Arc<MemoryStore>>;
@@ -269,6 +271,9 @@ impl MemoryStore {
     /// collection's stays. Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
         let mut seen = lock(&self.seen);
+        if seen.is_empty() && self.journal().has_pending(&self.scope)? {
+            self.recover()?;
+        }
         let Some(listing) = self.source.list()? else {
             seen.clear();
             if self.absence == Absence::Purge {
@@ -427,10 +432,7 @@ impl MemoryStore {
         let name = note_name(name)?;
         Ok(self
             .journal()
-            .forget(&self.scope, &name, || match self.source.remove(&name) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            })?)
+            .forget(&self.scope, &name, || self.remove_if_present(&name))?)
     }
 
     /// Counts one recall of each live note among `names`.
@@ -458,6 +460,73 @@ impl MemoryStore {
         Ok(self
             .journal()
             .confirm(&self.scope, &note_name(name)?, now_ms())?)
+    }
+
+    /// Applies `group` as one step once the files' own changes are recorded:
+    /// every note it names must still hold what the group expects, or
+    /// nothing changes and the answer is `None`. Files a failed write left
+    /// half done are put back before the error returns.
+    pub fn apply_group(&self, group: &ChangeGroup) -> Result<Option<Vec<u64>>, MemoryError> {
+        for change in &group.changes {
+            let name = note_name(&change.name)?;
+            if name != change.name {
+                return Err(MemoryError::InvalidName {
+                    name: change.name.clone(),
+                    reason: NAME_NOT_CANONICAL,
+                });
+            }
+            self.source.admits(&name)?;
+        }
+        self.ensure_available()?;
+        self.reconcile()?;
+        let applied = self.journal().apply_group(&self.scope, group, || {
+            group
+                .changes
+                .iter()
+                .try_for_each(|change| match &change.body {
+                    BodyChange::Keep => Ok(()),
+                    BodyChange::Write(body) => self.source.write(&change.name, body),
+                    BodyChange::Remove => self.remove_if_present(&change.name),
+                })
+        });
+        if applied.is_err() {
+            self.recover()?;
+        }
+        Ok(applied?)
+    }
+
+    /// Puts back the files a group was rewriting when it stopped: a file
+    /// that holds what the group wrote gets what it held before, and any
+    /// other file is left as it is. Returns how many notes were pending.
+    pub fn recover(&self) -> Result<usize, MemoryError> {
+        let restored = self.journal().recover(&self.scope, |pending| {
+            let on_disk = match self.source.read(&pending.name) {
+                Ok(content) => Some(journal_body(&content).to_owned()),
+                Err(MemoryError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(MemoryError::Documents(_)) => None,
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if on_disk != pending.after {
+                return Ok(());
+            }
+            restore(self, pending)
+        })?;
+        if restored > 0 {
+            info!(scope = %self.scope, notes = restored, "an interrupted memory change was put back");
+        }
+        Ok(restored)
+    }
+
+    /// Each note's cue words, by name.
+    pub fn cues(&self) -> Result<HashMap<String, Vec<String>>, MemoryError> {
+        Ok(self.journal().cues(&self.scope)?)
+    }
+
+    fn remove_if_present(&self, name: &str) -> io::Result<()> {
+        match self.source.remove(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     /// The access counts of every note that has any, by name.
@@ -636,6 +705,13 @@ pub fn journal_body(content: &str) -> &str {
     match rest.find(FRONTMATTER_CLOSE) {
         Some(end) => rest[end + FRONTMATTER_CLOSE.len()..].trim_start_matches(['\n', '\r']),
         None => content,
+    }
+}
+
+fn restore(store: &MemoryStore, pending: &Pending) -> io::Result<()> {
+    match &pending.before {
+        Some(before) => store.source.write(&pending.name, before),
+        None => store.remove_if_present(&pending.name),
     }
 }
 

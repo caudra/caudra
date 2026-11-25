@@ -150,6 +150,15 @@ const RELEASE_OPERATION: &str = "memory node release";
 const TRANSFER_OPERATION: &str = "memory journal transfer";
 const ACCESS_OPERATION: &str = "memory access count";
 const CONFIRM_OPERATION: &str = "memory note confirm";
+/// What a note keeps beside its entries, and loses when it goes.
+const CARRIED_TABLES: [&str; 2] = ["memory_access", "memory_cues"];
+/// Every row a note has outside its entries, which Forget and purge drop.
+const NOTE_SIDE_TABLES: [&str; 4] = [
+    "memory_access",
+    "memory_cues",
+    "memory_pending",
+    "memory_claims",
+];
 
 /// The journal as a fresh database creates it.
 pub(crate) const TABLES: &str = concat!(entries_table!(), nodes_table!(), access_table!());
@@ -310,7 +319,7 @@ impl JournalChange {
         }
     }
 
-    fn validate(&self) -> Result<(), MemoryJournalError> {
+    pub(crate) fn validate(&self) -> Result<(), MemoryJournalError> {
         match self {
             Self::Note { name, body, .. } if body.len() > MAX_ENTRY_BODY_BYTES => {
                 Err(MemoryJournalError::TooLarge {
@@ -563,14 +572,16 @@ impl MemoryJournal {
             });
         }
         effect()?;
-        transaction.execute(
-            "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
-            params![to, name],
-        )?;
-        transaction.execute(
-            "UPDATE memory_access SET scope = ?2 WHERE scope = ?1 AND name = ?3",
-            params![from, to, name],
-        )?;
+        for table in CARRIED_TABLES {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+                params![to, name],
+            )?;
+            transaction.execute(
+                &format!("UPDATE {table} SET scope = ?2 WHERE scope = ?1 AND name = ?3"),
+                params![from, to, name],
+            )?;
+        }
         let origin = origin.storage_name();
         let delete = JournalChange::Delete {
             name: name.clone(),
@@ -716,10 +727,12 @@ impl MemoryJournal {
              model = NULL, evidence = NULL WHERE scope = ?1 AND name = ?2 AND forgotten = 0",
             params![scope, name],
         )?;
-        transaction.execute(
-            "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
-            params![scope, name],
-        )?;
+        for table in NOTE_SIDE_TABLES {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+                params![scope, name],
+            )?;
+        }
         transaction.commit()?;
         Ok(ForgetReport { entries, nodes })
     }
@@ -732,7 +745,9 @@ impl MemoryJournal {
             transaction.execute("DELETE FROM memory_entries WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
-        transaction.execute("DELETE FROM memory_access WHERE scope = ?1", [scope])?;
+        for table in NOTE_SIDE_TABLES {
+            transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
+        }
         transaction.commit()?;
         Ok(entries as u64)
     }
@@ -823,7 +838,10 @@ impl MemoryJournal {
     /// Takes the write lock, waiting out other writers for the runtime
     /// contention budget rather than a single busy timeout. Only taking the
     /// lock is retried, so an effect run inside the transaction runs once.
-    fn begin_write(&self, operation: &'static str) -> Result<Transaction<'_>, MemoryJournalError> {
+    pub(crate) fn begin_write(
+        &self,
+        operation: &'static str,
+    ) -> Result<Transaction<'_>, MemoryJournalError> {
         let retry = RuntimeRetry::new(None, &|| false);
         Ok(retry.run(operation, || {
             Ok(Transaction::new_unchecked(
@@ -874,7 +892,7 @@ fn holds_live(
 }
 
 /// Appends `change` unless it changes nothing, and returns its number.
-fn record(
+pub(crate) fn record(
     transaction: &Transaction<'_>,
     scope: &str,
     change: &JournalChange,
@@ -899,10 +917,12 @@ fn record(
         }
         JournalChange::Delete { .. } if live.is_none() => return Ok(None),
         JournalChange::Delete { name, .. } => {
-            transaction.execute(
-                "DELETE FROM memory_access WHERE scope = ?1 AND name = ?2",
-                params![scope, name],
-            )?;
+            for table in CARRIED_TABLES {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+                    params![scope, name],
+                )?;
+            }
             (EntryKind::Delete, "", None, None)
         }
     };

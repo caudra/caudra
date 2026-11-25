@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod digest;
+pub mod dream;
 pub mod pump;
 pub mod runner;
 pub mod targets;

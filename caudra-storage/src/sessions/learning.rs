@@ -25,8 +25,12 @@ const INTERRUPTED: &str = "interrupted";
 /// A run the pre-screen ended with no learner, which a daily cap never counts.
 pub const SKIPPED: &str = "skipped";
 const RUN_COLUMNS: &str = "id, started_ms, finished_ms, from_ms, through_ms, outcome, model, tokens, \
-     summary, dropped, counts, contradicted";
-const EDIT_COLUMNS: &str = "run_id, seq, target, path, before, after, evidence, reverted_ms";
+     summary, dropped, counts, contradicted, kind";
+const EDIT_COLUMNS: &str = "run_id, seq, target, path, before, after, evidence, reverted_ms, op";
+/// A run that learns from history into instructions and notes.
+pub const LEARN: &str = "learn";
+/// A run that consolidates the notes memory already holds.
+pub const DREAM: &str = "dream";
 const TRANSCRIPT_FIELD: &str = "learning_transcripts.body";
 /// Runs per project whose transcript is kept; older ones lose it.
 pub const KEPT_TRANSCRIPTS: i64 = 20;
@@ -151,6 +155,8 @@ pub struct LearningRun {
     pub dropped: String,
     pub counts: String,
     pub contradicted: String,
+    /// [`LEARN`] or [`DREAM`].
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +165,9 @@ pub struct StoredEdit {
     pub seq: i64,
     pub edit: LearningEdit,
     pub reverted_ms: Option<i64>,
+    /// The operation of a dreaming run the edit belongs to, whose edits
+    /// revert together.
+    pub op: Option<i64>,
 }
 
 pub struct LearningStore {
@@ -176,9 +185,10 @@ impl LearningStore {
         project_row(self.connection(), project)
     }
 
-    /// Opens a run for `owner` unless another owner holds an unexpired lease
-    /// or the project is paused. A project seen for the first time starts at
-    /// `first_from_ms`.
+    /// Opens a run of `kind` for `owner` unless another owner holds an
+    /// unexpired lease or the project is paused. A project seen for the first
+    /// time starts at `first_from_ms`.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &self,
         project: &str,
@@ -186,6 +196,7 @@ impl LearningStore {
         now_ms: i64,
         lease_ms: i64,
         first_from_ms: i64,
+        kind: &str,
     ) -> Result<Option<BegunRun>, SessionError> {
         let transaction = self.begin_write(BEGIN_OPERATION)?;
         let state = match project_row(&transaction, project)? {
@@ -224,9 +235,9 @@ impl LearningStore {
             params![project, owner, now_ms.saturating_add(lease_ms)],
         )?;
         transaction.execute(
-            "INSERT INTO learning_runs (project, started_ms, from_ms, through_ms, outcome) \
-             VALUES (?1, ?2, ?3, ?3, ?4)",
-            params![project, now_ms, from_ms, RUNNING],
+            "INSERT INTO learning_runs (project, started_ms, from_ms, through_ms, outcome, kind) \
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+            params![project, now_ms, from_ms, RUNNING, kind],
         )?;
         let id = transaction.last_insert_rowid();
         transaction.commit()?;
@@ -346,6 +357,69 @@ impl LearningStore {
         Ok(usize::try_from(count).unwrap_or_default())
     }
 
+    /// The project's newest run of `kind`.
+    pub fn last_run(&self, project: &str, kind: &str) -> Result<Option<LearningRun>, SessionError> {
+        Ok(self
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM learning_runs WHERE project = ?1 AND kind = ?2 \
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![project, kind],
+                run_row,
+            )
+            .optional()?)
+    }
+
+    /// Runs of `kind` that started at or after `since_ms`, leaving out
+    /// skipped ones.
+    pub fn kind_since(
+        &self,
+        project: &str,
+        kind: &str,
+        since_ms: i64,
+    ) -> Result<usize, SessionError> {
+        let count: i64 = self.connection().query_row(
+            "SELECT count(*) FROM learning_runs \
+             WHERE project = ?1 AND kind = ?2 AND started_ms >= ?3 AND outcome != ?4",
+            params![project, kind, since_ms, SKIPPED],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
+    }
+
+    /// The `contradicted` JSON of every learning run that started at or
+    /// after `since_ms`, oldest first.
+    pub fn contradicted_since(
+        &self,
+        project: &str,
+        since_ms: i64,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut statement = self.connection().prepare(
+            "SELECT contradicted FROM learning_runs \
+             WHERE project = ?1 AND kind = ?2 AND started_ms >= ?3 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![project, LEARN, since_ms], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether a learning run that started at or after `since_ms` changed a
+    /// memory note.
+    pub fn memory_learned_since(&self, project: &str, since_ms: i64) -> Result<bool, SessionError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM learning_edits JOIN learning_runs ON learning_runs.id = run_id \
+                 WHERE project = ?1 AND kind = ?2 AND started_ms >= ?3 AND target = 'memory' \
+                 LIMIT 1",
+                params![project, LEARN, since_ms],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn edits(&self, run_id: i64) -> Result<Vec<StoredEdit>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {EDIT_COLUMNS} FROM learning_edits WHERE run_id = ?1 ORDER BY seq"
@@ -433,6 +507,7 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<LearningRun> {
         dropped: row.get(9)?,
         counts: row.get(10)?,
         contradicted: row.get(11)?,
+        kind: row.get(12)?,
     })
 }
 
@@ -448,6 +523,7 @@ fn edit_row(row: &Row<'_>) -> rusqlite::Result<StoredEdit> {
             evidence: row.get(6)?,
         },
         reverted_ms: row.get(7)?,
+        op: row.get(8)?,
     })
 }
 
@@ -504,7 +580,7 @@ mod tests {
     fn a_new_project_starts_from_the_first_window() {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
             .unwrap()
             .unwrap();
         assert_eq!(begun.from_ms, FIRST_FROM_MS);
@@ -516,11 +592,11 @@ mod tests {
     fn another_owner_waits_for_the_lease(at_ms: i64, admitted: bool) {
         let (_temp, store) = store();
         store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
             .unwrap()
             .unwrap();
         let second = store
-            .begin(PROJECT, OTHER_OWNER, at_ms, LEASE_MS, FIRST_FROM_MS)
+            .begin(PROJECT, OTHER_OWNER, at_ms, LEASE_MS, FIRST_FROM_MS, LEARN)
             .unwrap();
         assert_eq!(second.is_some(), admitted, "{BLOCKED}");
         if admitted {
@@ -533,7 +609,7 @@ mod tests {
     fn finishing_records_the_run(through: Option<i64>, expected: i64) {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
             .unwrap()
             .unwrap();
         store
@@ -559,7 +635,14 @@ mod tests {
         let runs: Vec<i64> = (0..=KEPT_TRANSCRIPTS)
             .map(|offset| {
                 let begun = store
-                    .begin(PROJECT, OWNER, NOW_MS + offset, LEASE_MS, FIRST_FROM_MS)
+                    .begin(
+                        PROJECT,
+                        OWNER,
+                        NOW_MS + offset,
+                        LEASE_MS,
+                        FIRST_FROM_MS,
+                        LEARN,
+                    )
                     .unwrap()
                     .unwrap();
                 store
@@ -581,14 +664,14 @@ mod tests {
         store.set_paused(PROJECT, true).unwrap();
         assert_eq!(
             store
-                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
                 .unwrap(),
             None
         );
         store.set_paused(PROJECT, false).unwrap();
         assert!(
             store
-                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
                 .unwrap()
                 .is_some()
         );
@@ -600,7 +683,7 @@ mod tests {
     fn the_daily_count(outcome: &str, counted: usize) {
         let (_temp, store) = store();
         let begun = store
-            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS)
+            .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, LEARN)
             .unwrap()
             .unwrap();
         let run = FinishedRun {

@@ -385,7 +385,7 @@ mod tests {
     use caudra_config::{LearningTarget, PermissionsConfig};
     use caudra_providers::Message;
     use caudra_storage::StateDir;
-    use caudra_storage::learning::{FinishedRun, LearningEdit, LearningStore};
+    use caudra_storage::learning::{FinishedRun, LEARN, LearningEdit, LearningStore};
     use caudra_storage::memory_collections::Collection;
     use caudra_storage::memory_journal::EntryOrigin;
     use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
@@ -426,7 +426,7 @@ mod tests {
     ) -> i64 {
         let store = LearningStore::open(state).expect("learning store");
         let begun = store
-            .begin(project, OWNER, 1, LEASE_MS, 0)
+            .begin(project, OWNER, 1, LEASE_MS, 0, LEARN)
             .expect("begin")
             .expect("lease");
         let finished = FinishedRun {

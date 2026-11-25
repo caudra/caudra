@@ -1,0 +1,688 @@
+//! Changes to several notes that stand or fall together, as dreaming makes
+//! them and a revert undoes them, and the cue words a note is also found by.
+//!
+//! A group names the version every note it touches must hold, and changes
+//! nothing when one of them moved. Its files are rewritten in two steps: the
+//! notes' bodies before and after are committed as pending first, then the
+//! files are written and the journal records them in one transaction that
+//! clears the pending rows. A process that dies between the two leaves the
+//! rows, and [`MemoryJournal::recover`] puts back every file that holds what
+//! the group was writing. Forgetting a note drops its pending row, so recovery
+//! never brings a forgotten note back.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::Value;
+
+use crate::learning::LearningEdit;
+use crate::memory_journal::{
+    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
+};
+
+const PENDING_OPERATION: &str = "memory group pending";
+const GROUP_OPERATION: &str = "memory group apply";
+const RECOVER_OPERATION: &str = "memory group recover";
+const CLAIM_OPERATION: &str = "memory note claim";
+const CUES_FIELD: &str = "note cues";
+
+/// Schema 63: the pending side of a group's file writes, each note's cue
+/// words, which dreaming run holds a note, and the operation each learned
+/// edit belongs to.
+pub(crate) const DREAM_SCHEMA: &str = r#"
+CREATE TABLE memory_pending (
+    scope      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    before     TEXT,
+    after      TEXT,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_cues (
+    scope TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    cues  TEXT NOT NULL CHECK(json_valid(cues)),
+    PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_claims (
+    scope    TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    run_id   INTEGER NOT NULL,
+    until_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE learning_edits ADD COLUMN op INTEGER;
+"#;
+
+/// What a note must hold for its group to apply: its body, and its cues
+/// when they are checked too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub body: Holds,
+    pub cues: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// Whatever it holds, or nothing.
+    Any,
+    /// No live note, and none that was forgotten since its last entry, so a
+    /// group never brings a forgotten note back.
+    Absent,
+    /// A live body with this hash.
+    Body([u8; 32]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyChange {
+    Keep,
+    Write(String),
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteChange {
+    pub name: String,
+    pub expected: Expected,
+    pub body: BodyChange,
+    /// The note's cue words after, `None` to leave them.
+    pub cues: Option<Vec<String>>,
+}
+
+/// What the learning ledger records with a group, in the same transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ledger {
+    Silent,
+    /// Operation `op` of run `run_id` made these edits.
+    Applied {
+        run_id: i64,
+        op: i64,
+        edits: Vec<LearningEdit>,
+    },
+    /// These `(run_id, seq)` edits are undone at `at_ms`.
+    Reverted {
+        edits: Vec<(i64, i64)>,
+        at_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeGroup {
+    pub changes: Vec<NoteChange>,
+    pub origin: EntryOrigin,
+    pub provenance: Provenance,
+    pub ledger: Ledger,
+    pub now_ms: i64,
+}
+
+impl ChangeGroup {
+    fn written(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.changes.iter().filter_map(|change| match &change.body {
+            BodyChange::Keep => None,
+            BodyChange::Write(body) => Some((change.name.as_str(), Some(body.as_str()))),
+            BodyChange::Remove => Some((change.name.as_str(), None)),
+        })
+    }
+}
+
+/// A note a group was rewriting when its process stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub name: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+impl MemoryJournal {
+    /// Applies `group` to `scope` when every note still holds what it
+    /// expects: runs `effect`, which rewrites the files, records each body
+    /// change and the cues, and the ledger, all in one transaction. `None`
+    /// when a note moved, and nothing changed. A failed effect leaves pending
+    /// rows for [`Self::recover`].
+    pub fn apply_group(
+        &self,
+        scope: &str,
+        group: &ChangeGroup,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
+        let changes: Vec<JournalChange> = group
+            .written()
+            .map(|(name, body)| journal_change(name, body, group))
+            .collect();
+        changes.iter().try_for_each(JournalChange::validate)?;
+        let transaction = self.begin_write(PENDING_OPERATION)?;
+        if !holds(&transaction, scope, &group.changes)? {
+            return Ok(None);
+        }
+        for (name, after) in group.written() {
+            transaction.execute(
+                "INSERT OR REPLACE INTO memory_pending (scope, name, before, after, created_ms) \
+                 VALUES (?1, ?2, (SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
+                 FROM memory_entries WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1), \
+                 ?3, ?4)",
+                params![scope, name, after, group.now_ms],
+            )?;
+        }
+        transaction.commit()?;
+        let transaction = self.begin_write(GROUP_OPERATION)?;
+        if !holds(&transaction, scope, &group.changes)? {
+            clear_pending(&transaction, scope, group)?;
+            transaction.commit()?;
+            return Ok(None);
+        }
+        effect()?;
+        let origin = group.origin.storage_name();
+        let mut seqs = Vec::new();
+        for change in &changes {
+            seqs.extend(record(&transaction, scope, change, &origin)?);
+        }
+        for change in &group.changes {
+            if let Some(cues) = &change.cues {
+                set_cues(&transaction, scope, &change.name, cues)?;
+            }
+        }
+        write_ledger(&transaction, &group.ledger)?;
+        clear_pending(&transaction, scope, group)?;
+        transaction.commit()?;
+        Ok(Some(seqs))
+    }
+
+    /// Hands every pending note of `scope` to `restore` while holding the
+    /// write lock, then drops the rows. Returns how many there were.
+    pub fn recover(
+        &self,
+        scope: &str,
+        mut restore: impl FnMut(&Pending) -> io::Result<()>,
+    ) -> Result<usize, MemoryJournalError> {
+        let transaction = self.begin_write(RECOVER_OPERATION)?;
+        let pending: Vec<Pending> = transaction
+            .prepare("SELECT name, before, after FROM memory_pending WHERE scope = ?1")?
+            .query_map([scope], |row| {
+                Ok(Pending {
+                    name: row.get(0)?,
+                    before: row.get(1)?,
+                    after: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        for note in &pending {
+            restore(note)?;
+        }
+        transaction.execute("DELETE FROM memory_pending WHERE scope = ?1", [scope])?;
+        transaction.commit()?;
+        Ok(pending.len())
+    }
+
+    /// Whether `scope` has notes a group left pending.
+    pub fn has_pending(&self, scope: &str) -> Result<bool, MemoryJournalError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM memory_pending WHERE scope = ?1 LIMIT 1",
+                [scope],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Every note's cue words, by name.
+    pub fn cues(&self, scope: &str) -> Result<HashMap<String, Vec<String>>, MemoryJournalError> {
+        self.connection()
+            .prepare("SELECT name, cues FROM memory_cues WHERE scope = ?1")?
+            .query_and_then([scope], |row| {
+                let cues: String = row.get(1)?;
+                let parsed =
+                    serde_json::from_str(&cues).map_err(|_| MemoryJournalError::Invalid {
+                        field: CUES_FIELD,
+                        value: cues,
+                    })?;
+                Ok((row.get(0)?, parsed))
+            })?
+            .collect()
+    }
+
+    /// Claims `names` for run `run_id` until `until_ms`, unless another run
+    /// holds a claim that has not lapsed by `now_ms`. Returns those claimed.
+    pub fn claim_notes(
+        &self,
+        scope: &str,
+        names: &[String],
+        run_id: i64,
+        now_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<String>, MemoryJournalError> {
+        let transaction = self.begin_write(CLAIM_OPERATION)?;
+        let mut claimed = Vec::new();
+        for name in names {
+            let taken = transaction.execute(
+                "INSERT INTO memory_claims (scope, name, run_id, until_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(scope, name) DO UPDATE SET run_id = excluded.run_id, \
+                 until_ms = excluded.until_ms WHERE run_id = excluded.run_id OR until_ms <= ?5",
+                params![scope, name, run_id, until_ms, now_ms],
+            )?;
+            if taken > 0 {
+                claimed.push(name.clone());
+            }
+        }
+        transaction.commit()?;
+        Ok(claimed)
+    }
+
+    /// The notes of `scope` another run than `run_id` holds at `now_ms`.
+    pub fn claimed(
+        &self,
+        scope: &str,
+        run_id: i64,
+        now_ms: i64,
+    ) -> Result<HashSet<String>, MemoryJournalError> {
+        self.connection()
+            .prepare(
+                "SELECT name FROM memory_claims WHERE scope = ?1 AND run_id != ?2 AND until_ms > ?3",
+            )?
+            .query_and_then(params![scope, run_id, now_ms], |row| Ok(row.get(0)?))?
+            .collect()
+    }
+
+    /// Lets go of every note run `run_id` holds.
+    pub fn release_claims(&self, run_id: i64) -> Result<(), MemoryJournalError> {
+        self.write_one(
+            CLAIM_OPERATION,
+            "DELETE FROM memory_claims WHERE run_id = ?1",
+            [run_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn journal_change(name: &str, body: Option<&str>, group: &ChangeGroup) -> JournalChange {
+    match body {
+        Some(body) => JournalChange::Note {
+            name: name.to_owned(),
+            body: body.to_owned(),
+            created_ms: group.now_ms,
+            provenance: group.provenance.clone(),
+        },
+        None => JournalChange::Delete {
+            name: name.to_owned(),
+            created_ms: group.now_ms,
+        },
+    }
+}
+
+/// Whether every note holds what its change expects.
+fn holds(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    changes: &[NoteChange],
+) -> Result<bool, MemoryJournalError> {
+    for change in changes {
+        let latest: Option<(Option<[u8; 32]>, bool)> = transaction
+            .query_row(
+                "SELECT hash, forgotten FROM memory_entries WHERE scope = ?1 AND name = ?2 \
+                 ORDER BY seq DESC LIMIT 1",
+                params![scope, change.name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let held = match (change.expected.body, latest) {
+            (Holds::Any, _) | (Holds::Absent, None | Some((None, false))) => true,
+            (Holds::Absent, Some(_)) => false,
+            (Holds::Body(expected), latest) => latest.and_then(|(hash, _)| hash) == Some(expected),
+        };
+        if !held {
+            return Ok(false);
+        }
+        if let Some(expected) = &change.expected.cues {
+            let cues: Option<String> = transaction
+                .query_row(
+                    "SELECT cues FROM memory_cues WHERE scope = ?1 AND name = ?2",
+                    params![scope, change.name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let cues: Vec<String> = cues
+                .and_then(|cues| serde_json::from_str(&cues).ok())
+                .unwrap_or_default();
+            if &cues != expected {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn set_cues(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    name: &str,
+    cues: &[String],
+) -> Result<(), MemoryJournalError> {
+    match cues.is_empty() {
+        true => transaction.execute(
+            "DELETE FROM memory_cues WHERE scope = ?1 AND name = ?2",
+            params![scope, name],
+        )?,
+        false => transaction.execute(
+            "INSERT INTO memory_cues (scope, name, cues) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(scope, name) DO UPDATE SET cues = excluded.cues",
+            params![scope, name, Value::from(cues.to_vec()).to_string()],
+        )?,
+    };
+    Ok(())
+}
+
+fn clear_pending(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    group: &ChangeGroup,
+) -> Result<(), MemoryJournalError> {
+    for (name, _) in group.written() {
+        transaction.execute(
+            "DELETE FROM memory_pending WHERE scope = ?1 AND name = ?2",
+            params![scope, name],
+        )?;
+    }
+    Ok(())
+}
+
+fn write_ledger(transaction: &Transaction<'_>, ledger: &Ledger) -> Result<(), MemoryJournalError> {
+    match ledger {
+        Ledger::Silent => {}
+        Ledger::Applied { run_id, op, edits } => {
+            for edit in edits {
+                transaction.execute(
+                    "INSERT INTO learning_edits \
+                     (run_id, seq, target, path, before, after, evidence, op) VALUES \
+                     (?1, (SELECT coalesce(max(seq) + 1, 0) FROM learning_edits WHERE run_id = ?1), \
+                     ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        run_id,
+                        edit.target,
+                        edit.path,
+                        edit.before,
+                        edit.after,
+                        edit.evidence,
+                        op
+                    ],
+                )?;
+            }
+        }
+        Ledger::Reverted { edits, at_ms } => {
+            for (run_id, seq) in edits {
+                transaction.execute(
+                    "UPDATE learning_edits SET reverted_ms = ?3 \
+                     WHERE run_id = ?1 AND seq = ?2 AND reverted_ms IS NULL",
+                    params![run_id, seq, at_ms],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+    use crate::StateDir;
+    use crate::learning::{DREAM, LearningStore};
+    use crate::memory_journal::body_hash;
+
+    const SCOPE: &str = "project-a";
+    const KEPT: &str = "kept.md";
+    const MERGED: &str = "merged.md";
+    const KEPT_BODY: &str = "# Kept\nRun make check.";
+    const MERGED_BODY: &str = "# Merged\nRun make check first.";
+    const JOINED_BODY: &str = "# Kept\nRun make check first.";
+    const EDITED_BODY: &str = "# Kept\nRun make lint.";
+    const CUE: &str = "lint";
+    const RUN: i64 = 7;
+    const OTHER_RUN: i64 = 8;
+    const NOW_MS: i64 = 1_000;
+    const LATER_MS: i64 = 2_000;
+    const MOVED: &str = "a note that moved since the group was planned rejects the whole group";
+
+    fn journal() -> (TempDir, MemoryJournal) {
+        let root = tempdir().unwrap();
+        let journal = MemoryJournal::open(&StateDir::from_path(root.path().into())).unwrap();
+        for (name, body) in [(KEPT, KEPT_BODY), (MERGED, MERGED_BODY)] {
+            journal
+                .append(
+                    SCOPE,
+                    JournalChange::Note {
+                        name: name.to_owned(),
+                        body: body.to_owned(),
+                        created_ms: NOW_MS,
+                        provenance: Provenance::default(),
+                    },
+                    &EntryOrigin::External,
+                    || Ok(()),
+                )
+                .unwrap();
+        }
+        (root, journal)
+    }
+
+    fn change(name: &str, expected: &str, body: BodyChange) -> NoteChange {
+        NoteChange {
+            name: name.to_owned(),
+            expected: Expected {
+                body: Holds::Body(body_hash(expected)),
+                cues: None,
+            },
+            body,
+            cues: None,
+        }
+    }
+
+    fn merge() -> ChangeGroup {
+        ChangeGroup {
+            changes: vec![
+                change(KEPT, KEPT_BODY, BodyChange::Write(JOINED_BODY.to_owned())),
+                change(MERGED, MERGED_BODY, BodyChange::Remove),
+            ],
+            origin: EntryOrigin::Dream(RUN),
+            provenance: Provenance::default(),
+            ledger: Ledger::Silent,
+            now_ms: NOW_MS,
+        }
+    }
+
+    fn live(journal: &MemoryJournal, name: &str) -> Option<String> {
+        journal.live(SCOPE, name).unwrap().map(|entry| entry.body)
+    }
+
+    #[test]
+    fn a_group_applies_whole() {
+        let (_root, journal) = journal();
+
+        let seqs = journal.apply_group(SCOPE, &merge(), || Ok(())).unwrap();
+
+        assert_eq!(seqs.map(|seqs| seqs.len()), Some(2));
+        assert_eq!(live(&journal, KEPT).as_deref(), Some(JOINED_BODY));
+        assert_eq!(live(&journal, MERGED), None);
+        assert!(!journal.has_pending(SCOPE).unwrap());
+    }
+
+    #[test]
+    fn a_moved_note_rejects_the_whole_group() {
+        let (_root, journal) = journal();
+        let mut group = merge();
+        group.changes[1].expected.body = Holds::Body(body_hash(EDITED_BODY));
+
+        let applied = journal
+            .apply_group(SCOPE, &group, || panic!("{MOVED}"))
+            .unwrap();
+
+        assert_eq!(applied, None, "{MOVED}");
+        assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
+        assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
+    }
+
+    #[test]
+    fn a_failed_effect_leaves_what_recovery_restores() {
+        let (_root, journal) = journal();
+
+        let failed = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+
+        assert!(failed.is_err());
+        let mut pending = Vec::new();
+        assert_eq!(
+            journal
+                .recover(SCOPE, |note| {
+                    pending.push(note.clone());
+                    Ok(())
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            pending[0],
+            Pending {
+                name: KEPT.to_owned(),
+                before: Some(KEPT_BODY.to_owned()),
+                after: Some(JOINED_BODY.to_owned()),
+            }
+        );
+        assert!(!journal.has_pending(SCOPE).unwrap());
+        assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
+    }
+
+    #[test]
+    fn forget_drops_a_pending_row() {
+        let (_root, journal) = journal();
+        let _ = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+
+        journal.forget(SCOPE, MERGED, || Ok(())).unwrap();
+
+        let mut names = Vec::new();
+        journal
+            .recover(SCOPE, |note| {
+                names.push(note.name.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(names, [KEPT]);
+    }
+
+    #[test]
+    fn a_forgotten_note_is_never_absent() {
+        let (_root, journal) = journal();
+        journal.forget(SCOPE, MERGED, || Ok(())).unwrap();
+        let group = ChangeGroup {
+            changes: vec![NoteChange {
+                name: MERGED.to_owned(),
+                expected: Expected {
+                    body: Holds::Absent,
+                    cues: None,
+                },
+                body: BodyChange::Write(MERGED_BODY.to_owned()),
+                cues: None,
+            }],
+            ..merge()
+        };
+
+        assert_eq!(journal.apply_group(SCOPE, &group, || Ok(())).unwrap(), None);
+        assert_eq!(live(&journal, MERGED), None);
+    }
+
+    #[test]
+    fn cues_change_with_the_group_and_go_with_the_note() {
+        let (_root, journal) = journal();
+        let mut group = merge();
+        group.changes.truncate(1);
+        group.changes[0].body = BodyChange::Keep;
+        group.changes[0].cues = Some(vec![CUE.to_owned()]);
+
+        journal.apply_group(SCOPE, &group, || Ok(())).unwrap();
+
+        assert_eq!(journal.cues(SCOPE).unwrap()[KEPT], [CUE]);
+        group.changes[0].expected.cues = Some(Vec::new());
+        assert_eq!(journal.apply_group(SCOPE, &group, || Ok(())).unwrap(), None);
+        journal.forget(SCOPE, KEPT, || Ok(())).unwrap();
+        assert!(journal.cues(SCOPE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_ledger_records_and_reverts_in_the_group() {
+        let (root, journal) = journal();
+        let learning = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let run = learning
+            .begin(SCOPE, SCOPE, NOW_MS, NOW_MS, 0, DREAM)
+            .unwrap()
+            .unwrap();
+        let mut group = merge();
+        group.ledger = Ledger::Applied {
+            run_id: run.id,
+            op: 0,
+            edits: vec![LearningEdit {
+                target: "memory".to_owned(),
+                path: KEPT.to_owned(),
+                before: Some(KEPT_BODY.to_owned()),
+                after: Some(JOINED_BODY.to_owned()),
+                evidence: "[]".to_owned(),
+            }],
+        };
+
+        journal.apply_group(SCOPE, &group, || Ok(())).unwrap();
+        let edits = learning.edits(run.id).unwrap();
+        assert_eq!((edits.len(), edits[0].op), (1, Some(0)));
+        let revert = ChangeGroup {
+            changes: vec![change(
+                KEPT,
+                JOINED_BODY,
+                BodyChange::Write(KEPT_BODY.to_owned()),
+            )],
+            origin: EntryOrigin::Session(SCOPE.to_owned()),
+            provenance: Provenance::default(),
+            ledger: Ledger::Reverted {
+                edits: vec![(run.id, 0)],
+                at_ms: LATER_MS,
+            },
+            now_ms: LATER_MS,
+        };
+        journal.apply_group(SCOPE, &revert, || Ok(())).unwrap();
+
+        assert_eq!(
+            learning.edits(run.id).unwrap()[0].reverted_ms,
+            Some(LATER_MS)
+        );
+        assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
+    }
+
+    #[test]
+    fn a_claim_holds_until_it_lapses() {
+        let (_root, journal) = journal();
+        let names = [KEPT.to_owned()];
+
+        assert_eq!(
+            journal
+                .claim_notes(SCOPE, &names, RUN, NOW_MS, LATER_MS)
+                .unwrap(),
+            names
+        );
+        assert!(
+            journal
+                .claim_notes(SCOPE, &names, OTHER_RUN, NOW_MS, LATER_MS)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            journal
+                .claimed(SCOPE, OTHER_RUN, NOW_MS)
+                .unwrap()
+                .contains(KEPT)
+        );
+        assert_eq!(
+            journal
+                .claim_notes(SCOPE, &names, OTHER_RUN, LATER_MS, LATER_MS * 2)
+                .unwrap(),
+            names
+        );
+        journal.release_claims(OTHER_RUN).unwrap();
+        assert!(journal.claimed(SCOPE, RUN, NOW_MS).unwrap().is_empty());
+    }
+}

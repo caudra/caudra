@@ -44,7 +44,7 @@ pub const UNKNOWN_NOTE: &str = "names a memory note that does not exist";
 pub const GLOBAL_EXISTS: &str = "would rewrite a global note the learner cannot read";
 const COMMENT_OPEN: &str = "<!--";
 /// Joins `global`, a collection and a note name into a learned note's path.
-const GLOBAL_PATH_SEPARATOR: char = '/';
+pub(crate) const GLOBAL_PATH_SEPARATOR: char = '/';
 
 /// The shape a learner reports in, given to it as its `output_schema`.
 pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -213,7 +213,7 @@ impl Evidence {
     }
 
     /// The distinct sessions `cited` reaches, and the references that did.
-    fn sessions(&self, cited: &[String]) -> (usize, Vec<String>) {
+    pub(crate) fn sessions(&self, cited: &[String]) -> (usize, Vec<String>) {
         let resolved: Vec<&String> = cited.iter().filter(|r| self.0.contains_key(*r)).collect();
         let sessions: HashSet<&SessionId> =
             resolved.iter().filter_map(|r| self.0.get(*r)).collect();

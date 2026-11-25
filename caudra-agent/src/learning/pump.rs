@@ -17,7 +17,7 @@ use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
 pub use caudra_storage::learning::SKIPPED;
-use caudra_storage::learning::{FinishedRun, LearningProject, LearningRun, LearningStore};
+use caudra_storage::learning::{FinishedRun, LEARN, LearningProject, LearningRun, LearningStore};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -352,8 +352,10 @@ impl Shared {
         let store = self.store().await?;
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
-            smol::unblock(move || store.begin(&project, &owner, now, millis(LEASE), first_from))
-                .await?
+            smol::unblock(move || {
+                store.begin(&project, &owner, now, millis(LEASE), first_from, LEARN)
+            })
+            .await?
         };
         let Some(begun) = begun else {
             debug!(%project, "another process is learning this project");
@@ -976,6 +978,7 @@ mod tests {
             dropped: String::new(),
             counts: String::new(),
             contradicted: String::new(),
+            kind: LEARN.to_owned(),
         }
     }
 
