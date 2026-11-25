@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { createSendGate, SAVES_TOO_SLOW, SEND_GATE_WAIT_MS, type Flush } from "@/store/send-gate"
+import { createSendGate, EVERY_SESSION, SAVES_TOO_SLOW, SEND_GATE_WAIT_MS, type Flush } from "@/store/send-gate"
 
 const SESSION = "s1"
 const OTHER_SESSION = "s2"
@@ -106,6 +106,29 @@ test("a key flushes only what it registered last, which forgetting an earlier re
   expect(gate.holds(SESSION)).toBe(true)
   expect(await outcome(gate.pass(SESSION))).toBe(PASSED)
   expect(flushed).toEqual(["second"])
+})
+
+test("a save for every session holds and flushes the prompts to each session, beside that session's own", async () => {
+  const gate = createSendGate(neverFires)
+  const flushed: string[] = []
+  const forget = gate.register(EVERY_SESSION, SHEET, async () => void flushed.push(SHEET))
+  gate.register(SESSION, OTHER_SHEET, async () => void flushed.push(OTHER_SHEET))
+  expect([gate.holds(SESSION), gate.holds(OTHER_SESSION)]).toEqual([true, true])
+
+  expect(await outcome(gate.pass(OTHER_SESSION))).toBe(PASSED)
+  expect(flushed).toEqual([SHEET])
+  expect(await outcome(gate.pass(SESSION))).toBe(PASSED)
+  expect(flushed).toEqual([SHEET, OTHER_SHEET, SHEET])
+
+  forget()
+  expect([gate.holds(SESSION), gate.holds(OTHER_SESSION)]).toEqual([true, false])
+})
+
+test("a save for every session that fails refuses a prompt to any of them", async () => {
+  const gate = createSendGate(neverFires)
+  gate.register(EVERY_SESSION, SHEET, () => Promise.reject(new Error(CONFLICT)))
+
+  expect(await outcome(gate.pass(OTHER_SESSION))).toBe(CONFLICT)
 })
 
 test("a session holds prompts only while a save is registered for it", () => {
