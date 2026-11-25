@@ -18,20 +18,31 @@ export function deleteNoteLabel(number: number): string {
   return `Delete note ${number}`
 }
 
+export function goNoteLabel(label: string, number: number): string {
+  return `${label} note ${number}`
+}
+
 /** A note as the list shows it, whatever its file holds: an id, its words, and what it points at. */
 export type ListedNote<Target> = { id: string; text?: string; target: Target }
+
+/** What a note's own button does with it, such as playing the span it points at, and the word on
+ * that button. */
+export type NoteAction<Target> = { label: string; run: (note: ListedNote<Target>) => void }
 
 /** The notes on a file, numbered as the model reads them, each with where it points as `summarize`
  * words it. A note's text saves as its field is left. `save` and `remove` answer whether the notes
  * file took the change, and an unsaved text stays in its field to try again. Pointing at a note or
- * focusing it makes it the one `onActive` names, so the view can show what it marks. */
+ * focusing it makes it the one `onActive` names, so the view can show what it marks. With `go`, each
+ * note, read-only or not, has a button that hands it to `go.run` when pressed, by pointer or key,
+ * and never when the note is only pointed at or focused. */
 export function NotesList<Target>({
   notes,
   summarize,
   readOnly,
   save,
   remove,
-  onActive
+  onActive,
+  go
 }: {
   notes: ListedNote<Target>[]
   summarize: (target: Target) => string
@@ -39,6 +50,7 @@ export function NotesList<Target>({
   save: (id: string, text: string) => Promise<boolean>
   remove: (id: string) => Promise<boolean>
   onActive: (id: string | null) => void
+  go?: NoteAction<Target>
 }) {
   const ids = useId()
   const heading = useRef<HTMLHeadingElement>(null)
@@ -112,9 +124,16 @@ export function NotesList<Target>({
                   {number}
                 </span>
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  <p id={summary} className="truncate text-xs text-muted-foreground">
-                    {summarize(note.target)}
-                  </p>
+                  <div className="flex min-w-0 items-center gap-1">
+                    <p id={summary} className="min-w-0 truncate text-xs text-muted-foreground">
+                      {summarize(note.target)}
+                    </p>
+                    {go && (
+                      <Button variant="ghost" size="xs" aria-label={goNoteLabel(go.label, number)} onClick={() => go.run(note)}>
+                        {go.label}
+                      </Button>
+                    )}
+                  </div>
                   <Textarea
                     aria-label={noteLabel(number)}
                     aria-describedby={summary}
