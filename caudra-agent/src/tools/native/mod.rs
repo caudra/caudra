@@ -21,6 +21,7 @@ pub mod plan;
 pub mod question;
 pub(crate) mod report_to_parent;
 pub mod secret;
+pub mod sheet;
 pub mod skill;
 pub mod task;
 pub mod task_control;
@@ -126,6 +127,7 @@ fn entries(
             ToolEffect::Isolated,
             secret::DESCRIPTION,
         ),
+        entry(sheet::SheetTool, ToolEffect::Mutating, sheet::DESCRIPTION),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(

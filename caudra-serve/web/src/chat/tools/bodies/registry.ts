@@ -49,6 +49,7 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   Image: { label: "Image", Body: ImageBody },
   SavedImage: { label: "Saved image", Body: SavedImageBody },
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
+  Sheet: { label: "Spreadsheet", Body: PlainBody },
   Tasks: { label: "Tasks", Body: TasksBody },
   Peers: { label: "Peers", Body: PeersBody },
   Mcp: { label: "MCP", Body: McpBody },

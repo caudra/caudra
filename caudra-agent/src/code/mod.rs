@@ -21,6 +21,7 @@ pub mod render;
 pub mod repeats;
 pub mod resume;
 pub mod runner;
+pub mod sheet;
 pub mod tool_module;
 pub mod types;
 
@@ -31,6 +32,7 @@ use caudra_providers::{ContentBlock, Message};
 
 use self::module::ModuleDoc;
 use self::runner::{ReplSlot, SharedRepl};
+use self::sheet::SheetVersions;
 use crate::tools::CODE_TOOL_NAME;
 
 /// The language a `code` card highlights a snippet as: TypeScript, which plain JavaScript also is.
@@ -46,6 +48,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &decide::DOC,
     &tool_module::IMAGE_DOC,
     &tool_module::RENDER_DOC,
+    &tool_module::SHEET_DOC,
     &tool_module::HOST_DOC,
     &tool_module::AUTOMATION_DOC,
     &tool_module::BROWSER_DOC,
@@ -62,6 +65,8 @@ pub struct CodeSession {
     references: Arc<Mutex<HashSet<String>>>,
     /// The ids of the `code` calls in this agent's conversation, oldest first.
     calls: Arc<Mutex<Vec<String>>>,
+    /// The workbook versions this agent's `sheet` calls last saw.
+    sheets: SheetVersions,
 }
 
 impl CodeSession {
@@ -82,6 +87,7 @@ impl CodeSession {
             repl: ReplSlot::shared(!calls.is_empty()),
             references: Arc::default(),
             calls: Arc::new(Mutex::new(calls)),
+            sheets: SheetVersions::default(),
         }
     }
 
@@ -96,6 +102,10 @@ impl CodeSession {
             calls.push(id.to_owned());
         }
         calls.clone()
+    }
+
+    pub fn sheets(&self) -> &SheetVersions {
+        &self.sheets
     }
 
     pub fn has_read(&self, call: &str) -> bool {

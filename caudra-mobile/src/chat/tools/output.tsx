@@ -61,6 +61,7 @@ const BODIES: { [K in Exclude<OutputKind, MediaKind>]: Body<K> } = {
   Peers: PeersBody,
   Mcp: McpBody,
   Code: CodeBody,
+  Sheet: PlainBody,
 }
 
 /** What a value no body is known for reads as: its text, else its JSON. */

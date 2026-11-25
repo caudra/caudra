@@ -27,6 +27,16 @@ export const htmlRenderSchema = z.strictObject({
   title: z.string().nullable(),
   bytes: count,
 }).refine((page) => page.bytes === page.media.bytes, "HTML byte counts must agree")
+const sheetCellSchema = z.strictObject({
+  sheet: z.string(), cell: z.string(), kind: z.enum(["content", "value", "format"]), input: z.string(),
+  value: z.union([z.number(), z.string(), z.boolean()]).nullable(), error: z.string().optional(),
+})
+/** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read. */
+export const sheetOutputSchema = z.strictObject({
+  action: z.enum(["create", "open", "write", "set", "format", "read"]), path: z.string(), media: storedMediaSchema,
+  sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(), more: count.optional(),
+  refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(), text: z.string(),
+})
 export const documentSchema = z.strictObject({
   url: z.string(),
   filename: z.string().optional(),

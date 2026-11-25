@@ -42,6 +42,7 @@ use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
+use crate::code::sheet::SheetOutput;
 use crate::decisions::{DecisionNote, PendingDecision};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::output::McpOutput;
@@ -2385,6 +2386,8 @@ pub enum ToolOutput {
         title: Option<String>,
         bytes: u64,
     },
+    /// What a `sheet` call did to a workbook; [`crate::code::sheet::output`] describes the shape.
+    Sheet(SheetOutput),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2986,6 +2989,7 @@ impl ToolOutput {
             Self::Batch { text, .. } | Self::Image { text, .. } | Self::SavedImage { text, .. } => {
                 text.clone()
             }
+            Self::Sheet(output) => output.text.clone(),
             Self::HtmlRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })
