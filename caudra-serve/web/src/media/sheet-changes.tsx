@@ -93,7 +93,7 @@ function CellRow({ cell, select }: { cell: ChangedCell; select: (sheet: string, 
   return (
     <li>
       <button type="button" className={ROW} onClick={() => at && select(cell.sheet, { top: at.row, left: at.column, bottom: at.row, right: at.column })}>
-        <span className="font-mono">{sheetAddress(cell.sheet, cell.cell)}</span>
+        <span className="font-mono">{sheetAddress(cell.sheet, cell.cell)}</span>{" "}
         <span className="break-words">
           {cell.kind === "content" ? (
             <>
@@ -104,10 +104,13 @@ function CellRow({ cell, select }: { cell: ChangedCell; select: (sheet: string, 
           )}
         </span>
         {values && (
-          <span className="break-words text-muted-foreground">
-            {`${VALUE} `}
-            <Typed text={values.before} /> → <Typed text={values.after} />
-          </span>
+          <>
+            {" "}
+            <span className="break-words text-muted-foreground">
+              {`${VALUE} `}
+              <Typed text={values.before} /> → <Typed text={values.after} />
+            </span>
+          </>
         )}
       </button>
     </li>
