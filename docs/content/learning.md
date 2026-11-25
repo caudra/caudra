@@ -104,7 +104,7 @@ Caudra first builds a worklist without a model. A note goes on it when one of th
 
 A dream rereads at most 6 notes, the most pressing first, and skips notes another dream is working on. When the worklist is empty, no dream runs and no model is called.
 
-While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether the newest history about each note read since the last dream contradicts it, and `memory_volatility` takes off the worklist the notes it judges stable. Both are in `enforce` by default. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether the newest history about each note read since the last dream contradicts it, and `memory_volatility` takes off the worklist the notes it judges stable. By default `memory_still_true` is in `advise`, so it only logs what it finds, and `memory_volatility` is in `enforce`. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
 
 ### What a dream changes
 

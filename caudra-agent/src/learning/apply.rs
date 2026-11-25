@@ -280,6 +280,8 @@ pub struct RunCounts {
     pub conflicted: usize,
     /// Digest items the pre-screen judged routine and left out.
     pub skipped: usize,
+    /// Operations that failed to apply, each left out whole.
+    pub failed: usize,
 }
 
 impl RunCounts {

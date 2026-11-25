@@ -303,28 +303,25 @@ impl Shared {
             item: unresolved.name.clone(),
             reason: unresolved.reason.clone(),
         }));
-        let applied = {
+        let counts = {
             let model = model.clone();
             smol::unblock(move || dream::apply(&plan, &stores, run_id, &model)).await
         };
-        match applied {
-            Ok(counts) => FinishedRun {
-                outcome: match counts.conflicted {
-                    0 => LEARNED,
-                    _ => CONFLICT,
-                }
-                .to_owned(),
-                model,
-                tokens,
-                summary: report.summary.trim().to_owned(),
-                dropped: serde_json::to_string(&dropped).unwrap_or_default(),
-                counts: counts.json(),
-                contradicted: "[]".to_owned(),
-                through_ms: None,
-                edits: Vec::new(),
-                transcript,
-            },
-            Err(error) => failed_dream(error.to_string(), model, tokens, transcript),
+        FinishedRun {
+            outcome: match counts.conflicted + counts.failed {
+                0 => LEARNED,
+                _ => CONFLICT,
+            }
+            .to_owned(),
+            model,
+            tokens,
+            summary: report.summary.trim().to_owned(),
+            dropped: serde_json::to_string(&dropped).unwrap_or_default(),
+            counts: counts.json(),
+            contradicted: "[]".to_owned(),
+            through_ms: None,
+            edits: Vec::new(),
+            transcript,
         }
     }
 

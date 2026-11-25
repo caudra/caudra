@@ -20,8 +20,9 @@ use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Le
 use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
 use caudra_storage::sessions::SessionError;
 use thiserror::Error;
+use tracing::warn;
 
-use self::report::{CUES_TARGET, DreamPlan, OpKind};
+use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp};
 use super::apply::{GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
@@ -137,13 +138,14 @@ pub fn places(
 
 /// Applies each planned operation as run `run`'s, written by `model`, in the
 /// store its place names. An operation whose notes moved since the dream read
-/// them is left out and counted as conflicted.
+/// them is left out and counted as conflicted; one that fails is left out,
+/// counted as failed, and the rest still apply.
 pub fn apply(
     plan: &DreamPlan,
     stores: &HashMap<Place, Arc<MemoryStore>>,
     run: i64,
     model: &str,
-) -> Result<RunCounts, MemoryError> {
+) -> RunCounts {
     let mut counts = RunCounts {
         proposed: plan.proposed,
         ..RunCounts::default()
@@ -153,32 +155,45 @@ pub fn apply(
             counts.conflicted += 1;
             continue;
         };
-        let applied = match op.kind {
-            OpKind::Confirm => confirm(store, &op.changes)?,
-            _ => {
-                let group = ChangeGroup {
-                    changes: op.changes.clone(),
-                    origin: EntryOrigin::Dream(run),
-                    provenance: Provenance {
-                        model: (!model.is_empty()).then(|| model.to_owned()),
-                        evidence: op.evidence.clone(),
-                    },
-                    ledger: Ledger::Applied {
-                        run_id: run,
-                        op: i64::try_from(index).unwrap_or(i64::MAX),
-                        edits: op.edits.clone(),
-                    },
-                    now_ms: now_ms(),
-                };
-                store.apply_group(&group)?.is_some()
+        match apply_op(store, op, index, run, model) {
+            Ok(true) => counts.applied += 1,
+            Ok(false) => counts.conflicted += 1,
+            Err(error) => {
+                warn!(run, op = index, kind = ?op.kind, %error, "dream operation failed to apply");
+                counts.failed += 1;
             }
-        };
-        match applied {
-            true => counts.applied += 1,
-            false => counts.conflicted += 1,
         }
     }
-    Ok(counts)
+    counts
+}
+
+fn apply_op(
+    store: &MemoryStore,
+    op: &PlannedOp,
+    index: usize,
+    run: i64,
+    model: &str,
+) -> Result<bool, MemoryError> {
+    Ok(match op.kind {
+        OpKind::Confirm => confirm(store, &op.changes)?,
+        _ => {
+            let group = ChangeGroup {
+                changes: op.changes.clone(),
+                origin: EntryOrigin::Dream(run),
+                provenance: Provenance {
+                    model: (!model.is_empty()).then(|| model.to_owned()),
+                    evidence: op.evidence.clone(),
+                },
+                ledger: Ledger::Applied {
+                    run_id: run,
+                    op: i64::try_from(index).unwrap_or(i64::MAX),
+                    edits: op.edits.clone(),
+                },
+                now_ms: now_ms(),
+            };
+            store.apply_group(&group)?.is_some()
+        }
+    })
 }
 
 /// Confirms every note that still holds the body the dream read.
@@ -325,6 +340,7 @@ mod tests {
     const KEPT: &str = "build.md";
     const DUPLICATE: &str = "building.md";
     const STALE: &str = "wip.md";
+    const BLOCKED: &str = "blocked.md";
     const KEPT_BODY: &str = "# Build\nRun make check.\n";
     const DUPLICATE_BODY: &str = "# Building\nRun make check before a commit.\n";
     const STALE_BODY: &str = "# WIP\nCommit abc123 is unpushed.\n";
@@ -407,7 +423,7 @@ mod tests {
             let plan = validate(&report, &self.shown(), &exists, &self.evidence);
             assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
             let stores = HashMap::from([(Place::Project, self.memory.clone())]);
-            (run, apply(&plan, &stores, run, MODEL).unwrap())
+            (run, apply(&plan, &stores, run, MODEL))
         }
 
         fn store_for(&self) -> impl Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError> + '_ {
@@ -482,6 +498,23 @@ mod tests {
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_operation_that_fails_leaves_the_rest_applied() {
+        let fixture = Fixture::new();
+        fs::create_dir(notes_dir(&fixture).join(BLOCKED)).unwrap();
+
+        let (_, counts) = fixture.dream(vec![
+            json!({"op": "merge", "from": [KEPT, DUPLICATE], "into": BLOCKED,
+                "content": MERGED_BODY, "evidence": fixture.cited}),
+            json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
+        ]);
+
+        assert_eq!((counts.applied, counts.failed), (1, 1));
+        assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
+        assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
+        assert_eq!(fixture.body(STALE), None);
     }
 
     #[test]

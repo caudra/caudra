@@ -1266,7 +1266,7 @@ version = 8
 # redacted excerpt, and a redacted excerpt of the history item. Modes: off,
 # shadow, advise, enforce.
 # Type: string.
-# memory_still_true = "enforce"
+# memory_still_true = "advise"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
