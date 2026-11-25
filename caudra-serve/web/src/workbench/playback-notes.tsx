@@ -21,7 +21,7 @@ import {
   type Marking,
   type Playback
 } from "@/annotate/playback"
-import { describeSidecar, targetPhrase, withNoteText, withTimedNote, withoutNote, type Note, type NoteTarget, type Stretch } from "@/annotate/sidecar"
+import { describeSidecar, marksLeft, targetPhrase, withNoteText, withTimedNote, withoutNote, type Note, type NoteTarget, type Stretch } from "@/annotate/sidecar"
 import { MAX_IMAGE_BYTES, WITH_MARKS, textAttachment, type ImageAttachment } from "@/composer/draft"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
@@ -57,8 +57,8 @@ const HAVE_CURRENT_DATA = 2
 const PLAYER_EVENTS = ["loadedmetadata", "emptied"]
 const MARK_EVENTS = ["timeupdate", "seeked", "loadedmetadata", "resize"]
 
-/** The annotation editor open over the frame where `stretch` starts. */
-type Editing = { picture: Picture; stretch: Stretch }
+/** The annotation editor open over the frame where `stretch` starts, taking at most `limit` marks. */
+type Editing = { picture: Picture; stretch: Stretch; limit: number }
 
 /** An audio or video file in a tab, played at one version, with the notes kept beside it. Each note
  * points at a stretch of the file: I sets where the next one starts and O where it ends, from the
@@ -213,9 +213,13 @@ export default function PlaybackNotes({
   const markFrame = async () => {
     if (!(player instanceof HTMLVideoElement)) return
     player.pause()
+    const written = await settled()
+    const kept = written.kind === "read" ? written.sidecar : null
+    const refusal = noteRefusal(kept, [])
+    if (refusal) throw new Error(refusal)
     const stretch = markedStretch(marking, player.currentTime)
     const { canvas } = await frameAt(player, stretch.start)
-    setEditing({ picture: await canvasPicture(canvas, Number.POSITIVE_INFINITY), stretch })
+    setEditing({ picture: await canvasPicture(canvas, Number.POSITIVE_INFINITY), stretch, limit: marksLeft(kept?.notes ?? []) })
   }
 
   const saveFrame = async ({ stretch }: Editing, marks: Mark[]) => {
@@ -335,6 +339,7 @@ export default function PlaybackNotes({
             title={frameTitle(name, editing.stretch)}
             image={editing.picture}
             initial={[]}
+            limit={editing.limit}
             confirmLabel={SAVE_NOTES}
             onConfirm={(marks) => void saveFrame(editing, marks)}
             onCancel={() => setEditing(null)}

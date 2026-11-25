@@ -13,7 +13,9 @@ import { appRouter } from "#web/router"
 import { shownEngine, STAND_IN_SHEETS, type StandInModel } from "#web/test/ironcalc"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { ATTACH_TO_CHAT, notesName } from "#web/workbench/image-notes"
-import { parseSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
+import { MAX_MARKS } from "@/annotate/marks"
+import { NOTES_FULL } from "@/annotate/playback"
+import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, serializeSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
@@ -101,6 +103,7 @@ const STARTED_BYTES = [9]
 const TURN_END = 1_764_000_000_000
 const NOTES_PATH = sidecarPath(BOOK)
 const NOTE_TEXT = "Check the rent against the lease"
+const NOTE_CREATED = "2026-11-24T10:00:00.000Z"
 const MISSING = 404
 const RAISED_RENT = cellChange("B2", "content", "1300", 1300, { input: "1200", shown: "1,200" })
 const FOOD = cellChange("A3", "content", "Food", "Food")
@@ -350,9 +353,10 @@ function onAPhone() {
   spies.push(media)
 }
 
-/** The notes file beside the workbook, absent until a view writes it, and the notes it holds. */
-function notesFile() {
-  const kept: { text: string | null; writes: number } = { text: null, writes: 0 }
+/** The notes file beside the workbook, holding `text`, or absent until a view writes it, and the
+ * notes it holds. */
+function notesFile(text: string | null = null) {
+  const kept = { text, writes: 0 }
   const keep = async (_path: string, text: string) => {
     kept.text = text
     return { hash: `notes-${++kept.writes}` }
@@ -968,6 +972,26 @@ test("Add note keeps a note on the selected cells beside the workbook, which a l
   await settled(() => noteField(1)?.value === NOTE_TEXT)
   await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${goNoteLabel(SELECT, 1)}"]`)!.click())
   expect(shownModel()!.view).toMatchObject({ sheet: 1, row: 4, column: 3, range: [4, 3, 6, 5] })
+})
+
+test("Add note on a workbook whose notes file holds the most notes it takes says so, and writes nothing", async () => {
+  const full: Sidecar = {
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: { name: BOOK, sha256: HASH, media: "sheet" },
+    notes: Array.from({ length: MAX_MARKS }, (_, index) => ({ id: `n${index + 1}`, created: NOTE_CREATED, target: { type: "sheet", range: PICKED_RANGE }, marks: [] })),
+  }
+  const notes = notesFile(serializeSidecar(full))
+  const disk = new Disk()
+  disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
+  await opened(disk, undefined, notes.host)
+  await settled(() => noteField(MAX_MARKS) !== null)
+  const before = toast.getHistory().length
+  await act(async () => button(ADD_NOTE).click())
+  await settle()
+
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_FULL }])
+  expect(notes.sidecar()).toEqual(full)
 })
 
 test("once the workbook changes after its notes, they say so in a quiet line, and Attach to chat tells the model", async () => {

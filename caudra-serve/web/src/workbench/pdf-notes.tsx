@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import { PDF_FEATURE } from "@/acp/composer"
 import type { Mark } from "@/annotate/marks"
 import { PDF_CHANGED, SHOW_NOTE, UNREADABLE_PDF_NOTES, pageMarks, pageName, shownMarks, type PageView } from "@/annotate/pdf"
-import { annotated, describeSidecar, onPage, sidecarMarks, targetPhrase, withNoteText, withoutNote, type NoteTarget, type PdfSource } from "@/annotate/sidecar"
+import { annotated, describeSidecar, marksLeft, onPage, sidecarMarks, targetPhrase, withNoteText, withoutNote, type NoteTarget, type PdfSource } from "@/annotate/sidecar"
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, WITH_MARKS, draftRefusal, readAttachment, textAttachment, type Attachment, type ImageAttachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
@@ -35,7 +35,7 @@ type Shown = Pick<Stream, "version" | "bytes">
 /** The PDF the viewer loaded, and the version it read. */
 type Loaded = LoadedPdf & { version: string }
 /** The editor open over a page, started from the notes as they were then. */
-type Editing = { picture: Picture; view: PageView; page: number; source: PdfSource; base: Notes; initial: Mark[] }
+type Editing = { picture: Picture; view: PageView; page: number; source: PdfSource; base: Notes; initial: Mark[]; limit: number }
 
 /** A PDF file in a tab, read at one version, with the notes kept beside it drawn over the page
  * each is on. Annotate edits the notes on the page shown in the annotation editor and saves them
@@ -141,7 +141,8 @@ export default function PdfNotes({
     const { canvas, view } = await pdf.draw(page)
     const picture = await canvasPicture(canvas, Number.POSITIVE_INFINITY)
     const source: PdfSource = { name, sha256, media: "pdf", pages: pdf.pages }
-    setEditing({ picture, view, page, source, base: notes, initial: shownMarks(view, sidecarMarks(sidecar, page)) })
+    const elsewhere = sidecar?.notes.filter((note) => !onPage(note.target, page)) ?? []
+    setEditing({ picture, view, page, source, base: notes, initial: shownMarks(view, sidecarMarks(sidecar, page)), limit: marksLeft(elsewhere) })
   }
 
   const saveEdited = async (opened: Editing, list: Mark[]) => {
@@ -250,6 +251,7 @@ export default function PdfNotes({
             title={pageName(name, editing.page)}
             image={editing.picture}
             initial={editing.initial}
+            limit={editing.limit}
             confirmLabel={SAVE_NOTES}
             onConfirm={(list) => void saveEdited(editing, list)}
             onCancel={() => setEditing(null)}

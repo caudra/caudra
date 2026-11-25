@@ -219,6 +219,11 @@ export function onPage(target: NoteTarget, page: number): boolean {
   return target.type === "pdf" && target.page === page
 }
 
+/** How many more marks the notes on a file may carry beside those of `notes`. */
+export function marksLeft(notes: readonly Note[]): number {
+  return MAX_MARKS - notes.reduce((count, note) => count + note.marks.length, 0)
+}
+
 function around(marks: Mark[]): Box {
   const boxes = marks.map(bounds)
   const x = Math.min(...boxes.map((box) => box.x))

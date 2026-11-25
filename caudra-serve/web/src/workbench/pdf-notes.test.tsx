@@ -3,8 +3,9 @@ import { act, useEffect, type ComponentProps } from "react"
 import { toast } from "sonner"
 
 import { PDF_FEATURE } from "@/acp/composer"
-import type { Mark } from "@/annotate/marks"
+import { MAX_MARKS, type Mark } from "@/annotate/marks"
 import { PDF_CHANGED, SHOW_NOTE, UNREADABLE_PDF_NOTES, pageName, type PageView } from "@/annotate/pdf"
+import { MARKS_FULL } from "@/annotate/playback"
 import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Original, type Sidecar } from "@/annotate/sidecar"
 import { MAX_PDF_BYTES, WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
@@ -12,6 +13,7 @@ import type { PdfMedia } from "@/media/model"
 import { WorkbenchError } from "@/workbench/client"
 import { goNoteLabel } from "#web/annotate/notes-list"
 import type PdfViewer from "#web/media/pdf-viewer"
+import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
 import { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
 import PdfNotes from "./pdf-notes"
@@ -179,6 +181,24 @@ test.each<[string, Shown | undefined, string]>([
   const [path, contents] = client.createFile.mock.calls[0]!
   expect(path).toBe(NOTES_PATH)
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ source: { name: NAME, sha256: HASHES[version]!, media: "pdf", pages: PAGES }, notes: [] }))
+})
+
+test("the editor on a page takes as many marks as the notes on the other pages leave the file, and says so at the next", async () => {
+  const crowded: Note = { ...ON_SECOND, marks: Array.from({ length: MAX_MARKS - 1 }, () => SECOND_BOX) }
+  const { client } = await mount(JSON.stringify(sidecar({ notes: [crowded] })))
+  await click(ANNOTATE)
+  await until(editorOpen)
+  await settle()
+  const before = toast.getHistory().length
+  dragOnEditor([10, 10], [30, 30])
+  dragOnEditor([40, 40], [60, 60])
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: MARKS_FULL }])
+
+  await click(SAVE_NOTES)
+  expect(parseSidecar(client.write.mock.calls[0]![1])?.sidecar.notes.map((note) => [note.target.type === "pdf" && note.target.page, note.marks.length])).toEqual([
+    [2, MAX_MARKS - 1],
+    [1, 1],
+  ])
 })
 
 test("saving the notes on one page keeps those on the others", async () => {

@@ -1,5 +1,5 @@
 import { MAX_MARKS, type Box, type Mark, type Size } from "./marks"
-import { targetPhrase, type Note, type Sidecar, type Stretch } from "./sidecar"
+import { marksLeft, targetPhrase, type Note, type Sidecar, type Stretch } from "./sidecar"
 
 /** What the button that plays the stretch a note points at says. */
 export const PLAY_NOTE = "Play"
@@ -36,7 +36,7 @@ export function markedStretch({ start, end }: Marking, now: number): Stretch {
 export function noteRefusal(sidecar: Sidecar | null, marks: Mark[]): string | null {
   const notes = sidecar?.notes ?? []
   if (notes.length >= MAX_MARKS) return NOTES_FULL
-  return notes.reduce((count, note) => count + note.marks.length, marks.length) > MAX_MARKS ? MARKS_FULL : null
+  return marks.length > marksLeft(notes) ? MARKS_FULL : null
 }
 
 /** What the tab says of the stretch the next note will point at, once its start or end is set. */

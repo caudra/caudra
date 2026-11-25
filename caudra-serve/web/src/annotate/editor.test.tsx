@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { toast } from "sonner"
 
 import * as dialog from "#web/components/ui/dialog"
-import AnnotateEditor from "./editor"
+import AnnotateEditor, { TOO_MANY_MARKS } from "./editor"
 import { HELP_TITLE } from "./help"
-import type { Mark } from "@/annotate/marks"
+import { MAX_MARKS, type Mark } from "@/annotate/marks"
+import { MARKS_FULL } from "@/annotate/playback"
 
 const IMAGE = { mimeType: "image/png", data: "iVBORw0KGgo=" }
 const BITMAP = { width: 1280, height: 800 }
@@ -14,6 +16,7 @@ const SHOWN = { left: 20, top: 20, width: 640, height: 400 } as DOMRect
 const bitmapDescriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
 const roots: Root[] = []
 const EDITOR_DIALOG = "annotate-dialog"
+const ARROW: Mark = { kind: "arrow", color: "red", size: "medium", from: { x: 0, y: 0 }, to: { x: 100, y: 100 } }
 let context: ReturnType<typeof spyOn>
 
 beforeEach(() => {
@@ -36,7 +39,7 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, "createImageBitmap")
 })
 
-async function mount(initial: Mark[] = []) {
+async function mount(initial: Mark[] = [], limit?: number) {
   const confirm = mock((_list: Mark[]) => {})
   const cancel = mock(() => {})
   const container = document.createElement("div")
@@ -49,6 +52,7 @@ async function mount(initial: Mark[] = []) {
         title="Screenshot"
         image={IMAGE}
         initial={initial}
+        limit={limit}
         confirmLabel="Add"
         onConfirm={confirm}
         onCancel={cancel}
@@ -125,6 +129,18 @@ test("the pen records its path and a click alone draws no arrow", async () => {
   expect(view.confirmed()).toEqual([
     { kind: "pen", color: "red", size: "medium", points: [{ x: 20, y: 20 }, { x: 40, y: 20 }, { x: 40, y: 40 }] }
   ])
+})
+
+test.each<[string, number, number | undefined, string]>([
+  ["the most an image takes", MAX_MARKS, undefined, TOO_MANY_MARKS],
+  ["the marks the file's other notes leave", 1, 1, MARKS_FULL]
+])("a mark past %s is refused, and the editor says why", async (_case, held, limit, refusal) => {
+  const view = await mount(Array.from({ length: held }, () => ARROW), limit)
+  const before = toast.getHistory().length
+  view.drag([30, 30], [90, 90])
+
+  expect(view.confirmed()).toHaveLength(held)
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: refusal }])
 })
 
 test("markers count up with each click", async () => {

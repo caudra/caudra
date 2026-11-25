@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, mock, spyOn, test, type Mock } from "bun
 import { act } from "react"
 import { toast } from "sonner"
 
-import type { Mark } from "@/annotate/marks"
-import { ADD_NOTE, MARK_FRAME, PLAY_NOTE, frameName, frameTitle, markingPhrase, playbackChanged, unreadablePlaybackNotes } from "@/annotate/playback"
+import { MAX_MARKS, type Mark } from "@/annotate/marks"
+import { ADD_NOTE, MARK_FRAME, MARKS_FULL, NOTES_FULL, PLAY_NOTE, frameName, frameTitle, markingPhrase, playbackChanged, unreadablePlaybackNotes } from "@/annotate/playback"
 import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Sidecar, type SidecarSource } from "@/annotate/sidecar"
 import { WITH_MARKS } from "@/composer/draft"
 import { framePath } from "@/lib/node"
@@ -11,6 +11,7 @@ import type { FileMedia } from "@/media/model"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { WorkbenchError } from "@/workbench/client"
 import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
+import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
 import { ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
 import PlaybackNotes from "./playback-notes"
@@ -235,6 +236,32 @@ test("Mark frame pauses on the frame where the marked stretch starts, and saving
   await click(SAVE_NOTES)
   await until(() => client.createFile.mock.calls.length > 0)
   expect(written(client)?.notes).toMatchObject([{ id: "n1", target: { type: "video", start: 3, end: 5 }, marks: [] }])
+})
+
+test("Mark frame on a file whose notes file holds the most notes it takes says so, and opens no editor", async () => {
+  const full = Array.from({ length: MAX_MARKS }, (_, index): Note => ({ ...PLAIN, id: `n${index + 1}` }))
+  await mount(JSON.stringify(sidecar(full)))
+  const before = toast.getHistory().length
+  await click(MARK_FRAME)
+
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: NOTES_FULL }])
+  expect(editorOpen()).toBe(false)
+})
+
+test("Mark frame takes as many marks as the other notes leave the file, and says so at the next", async () => {
+  const crowded: Note = { ...MARKED, marks: Array.from({ length: MAX_MARKS - 1 }, () => BOX) }
+  const { client } = await mount(JSON.stringify(sidecar([crowded])))
+  await click(MARK_FRAME)
+  await until(editorOpen)
+  await settle()
+  const before = toast.getHistory().length
+  dragOnEditor([10, 10], [30, 30])
+  dragOnEditor([40, 40], [60, 60])
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: MARKS_FULL }])
+
+  await click(SAVE_NOTES)
+  await until(() => client.write.mock.calls.length > 0)
+  expect(written(client)?.notes.map((note) => note.marks.length)).toEqual([MAX_MARKS - 1, 1])
 })
 
 test("a file that changed after its notes were made says so, and still lists them", async () => {
