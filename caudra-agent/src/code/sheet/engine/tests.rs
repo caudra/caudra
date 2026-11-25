@@ -192,15 +192,15 @@ fn the_deepest_formulas_within_the_limits_compute_save_and_open_again(formula: &
     engine.open(&saved.unwrap()).unwrap();
 }
 
-/// IronCalc writes `1^1^1` back as `(1^1)^1`, a level deeper with each power after the second.
+/// IronCalc keeps `1^1^1` as `(1^1)^1`, a level deeper with each power after the second.
 #[test]
-fn a_formula_saved_deeper_than_the_limits_is_refused() {
+fn a_formula_kept_deeper_than_the_limits_is_refused() {
     let chain = format!("={}1", "1^".repeat(MAX_FORMULA_NESTING + 2));
     assert_eq!(
         Engine::Entry(LIMITS)
             .call(set(json!({"Q1!A1": chain})), &created(), None)
             .unwrap_err(),
-        SheetError::FormulaTooDeep(format!("cell A1 of {SHEET_PART}"))
+        SheetError::FormulaTooDeep(format!("{SHEET}!A1"))
     );
 }
 

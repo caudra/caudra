@@ -210,13 +210,12 @@ fn a_refused_save_leaves_the_file_as_it_was(
     assert_eq!(fs::read(&file).unwrap(), before);
 }
 
-/// [`workbook`] with a total IronCalc writes back deeper than Excel lets a formula nest: it
-/// keeps `1^1^1` as `(1^1)^1`.
+/// [`workbook`] with a total IronCalc writes back deeper than Excel lets a formula nest, as the
+/// web viewer's engine sends it: it keeps `1^1^1` as `(1^1)^1`.
 fn too_deep() -> Book {
     let mut book = Book::load(&workbook()).unwrap();
     let chain = format!("={}1", "1^".repeat(MAX_FORMULA_NESTING + 2));
-    book.set(0, TOTAL.0, TOTAL.1, &CellInput::Typed(chain))
-        .unwrap();
+    book.set_unchecked(0, TOTAL.0, TOTAL.1, &chain).unwrap();
     book.evaluate().unwrap();
     book
 }

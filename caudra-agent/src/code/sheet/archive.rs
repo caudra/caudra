@@ -1,10 +1,13 @@
 //! What an `.xlsx` archive holds before IronCalc reads it: every part unpacked once under a byte
 //! bound, the features IronCalc would drop on save, and formulas within Excel's limits.
 
-use std::io::{self, Cursor, Read};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt::Display;
+use std::io::{self, BufReader, Cursor, Read};
 
-use quick_xml::XmlVersion;
-use quick_xml::events::BytesStart;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
 use super::{MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError, formula};
@@ -39,6 +42,16 @@ const DROPPED_PARTS: &[(&str, &str)] = &[
 const WORKSHEET_PREFIX: &str = "xl/worksheets/";
 /// The part that holds the workbook's defined names.
 const WORKBOOK_PART: &str = "xl/workbook.xml";
+/// The part that names the parts IronCalc loads the worksheets from.
+const WORKBOOK_RELATIONSHIPS: &str = "xl/_rels/workbook.xml.rels";
+const RELATIONSHIP: &str = "Relationship";
+const RELATIONSHIP_TYPE: &str = "Type";
+const RELATIONSHIP_TARGET: &str = "Target";
+/// The end of the type of a relationship IronCalc loads a worksheet from.
+const WORKSHEET_TYPE: &str = "worksheet";
+/// Where a relationship's target is found unless it starts at the archive's root.
+const TARGET_BASE: &str = "xl/";
+const ROOT: char = '/';
 /// Elements of a worksheet whose feature IronCalc does not write back, by local name under any
 /// namespace prefix, so an extension's form such as `x14:dataValidations` counts too.
 const DROPPED_SHEET_ELEMENTS: &[(&str, &str)] = &[
@@ -80,6 +93,7 @@ pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if archive.len() > MAX_PARTS {
         return Err(SheetError::TooManyParts);
     }
+    let worksheets = worksheet_parts(&mut archive)?;
     let mut dropped = Vec::new();
     let mut unpacked = 0u64;
     for index in 0..archive.len() {
@@ -92,7 +106,7 @@ pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
             .into_owned();
         let remaining = MAX_UNPACKED_BYTES - unpacked;
         let mut limited = (&mut part).take(remaining + 1);
-        let worksheet = name.starts_with(WORKSHEET_PREFIX);
+        let worksheet = name.starts_with(WORKSHEET_PREFIX) || worksheets.contains(&name);
         let size = match worksheet || name == WORKBOOK_PART {
             true => {
                 let mut markup = Vec::new();
@@ -115,6 +129,53 @@ pub fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
         }
     }
     Ok(dropped)
+}
+
+/// The parts IronCalc loads worksheets from: the target of each worksheet relationship of the
+/// workbook, from the archive's root when it starts with `/` and from `xl/` otherwise.
+fn worksheet_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<HashSet<String>, SheetError> {
+    let Ok(part) = archive.by_name(WORKBOOK_RELATIONSHIPS) else {
+        return Ok(HashSet::new());
+    };
+    let unreadable =
+        |error: &dyn Display| SheetError::Archive(format!("{WORKBOOK_RELATIONSHIPS}: {error}"));
+    let mut reader = Reader::from_reader(BufReader::new(part.take(MAX_UNPACKED_BYTES)));
+    let mut buffer = Vec::new();
+    let mut parts = HashSet::new();
+    loop {
+        buffer.clear();
+        let element = match reader
+            .read_event_into(&mut buffer)
+            .map_err(|error| unreadable(&error))?
+        {
+            Event::Eof => return Ok(parts),
+            Event::Start(element) | Event::Empty(element) => element,
+            _ => continue,
+        };
+        if element.local_name().as_ref() != RELATIONSHIP {
+            continue;
+        }
+        let attribute = |key| -> Result<Option<Cow<str>>, SheetError> {
+            element
+                .try_get_attribute(key)
+                .map_err(|error| unreadable(&error))?
+                .map(|value| {
+                    value
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(|error| unreadable(&error))
+                })
+                .transpose()
+        };
+        if !attribute(RELATIONSHIP_TYPE)?.is_some_and(|kind| kind.ends_with(WORKSHEET_TYPE)) {
+            continue;
+        }
+        if let Some(target) = attribute(RELATIONSHIP_TARGET)? {
+            parts.insert(match target.strip_prefix(ROOT) {
+                Some(path) => path.to_owned(),
+                None => format!("{TARGET_BASE}{target}"),
+            });
+        }
+    }
 }
 
 fn note(dropped: &mut Vec<&'static str>, feature: &'static str) {
@@ -164,9 +225,16 @@ pub(super) mod tests {
 
     use super::*;
     use crate::code::sheet::book::{Book, CellInput};
+    use crate::code::sheet::formula::MAX_FORMULA_NESTING;
 
     const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
     const SHEET_END: &str = "</worksheet>";
+    const SHEET_DATA_END: &str = "</sheetData>";
+    const WORKSHEET_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+    /// Where a worksheet outside `xl/worksheets/` is, as its relationship names it and as a part.
+    const MOVED_SHEET_TARGET: &str = "data/q1.xml";
+    const MOVED_SHEET_PART: &str = "xl/data/q1.xml";
     const BOOK_END: &str = "</workbook>";
     /// The namespaces of Excel's extensions to a worksheet.
     const EXTENSIONS: &str = "xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"";
@@ -184,6 +252,35 @@ pub(super) mod tests {
             writer.write_all(contents).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    /// The workbook's relationships, naming one worksheet at `target`.
+    fn relationships(target: &str) -> String {
+        format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"{target}\"/></Relationships>"
+        )
+    }
+
+    #[test_case(MOVED_SHEET_TARGET, MOVED_SHEET_PART ; "from_xl")]
+    #[test_case("/data/q1.xml", "data/q1.xml" ; "from_the_root")]
+    fn a_formula_is_checked_where_its_sheet_relationship_points(target: &str, part: &str) {
+        let sheet = format!(
+            "<worksheet><sheetData><row r=\"3\"><c r=\"B3\"><f>{}1</f></c></row></sheetData></worksheet>",
+            "(".repeat(MAX_FORMULA_NESTING + 1)
+        );
+        let xlsx = archive(&[
+            (WORKBOOK_RELATIONSHIPS, relationships(target).as_bytes()),
+            (part, sheet.as_bytes()),
+        ]);
+        assert_eq!(
+            inspect(&xlsx),
+            Err(SheetError::FormulaTooDeep(format!("cell B3 of {part}")))
+        );
+    }
+
+    /// A workbook IronCalc wrote with one number, `rows` added to its first sheet.
+    pub fn with_rows(rows: &str) -> Vec<u8> {
+        holding(Held::Data, rows, "")
     }
 
     /// The files of an archive, each a name and its contents.
@@ -224,6 +321,8 @@ pub(super) mod tests {
     #[test_case(&[(WORKBOOK_PART, b"<workbook><calcPr iterate=\"1\"/></workbook>")], &["iterative calculation"] ; "iterative_calculation")]
     #[test_case(&[(WORKBOOK_PART, b"<workbook><sheetProtection sheet=\"1\"/></workbook>")], &[] ; "a_worksheet_element_elsewhere")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetPr><tabColor rgb=\"FFFF0000\"/></sheetPr><pageMargins left=\"0.7\"/></worksheet>")], &[] ; "layout_and_look")]
+    #[test_case(&[(WORKBOOK_RELATIONSHIPS, relationships(MOVED_SHEET_TARGET).as_bytes()), (MOVED_SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &["filters"] ; "a_sheet_where_its_relationship_points")]
+    #[test_case(&[(MOVED_SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &[] ; "a_part_no_relationship_points_to")]
     fn inspection_names_what_a_save_would_drop(parts: &[(&str, &[u8])], expected: &[&str]) {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }
@@ -233,6 +332,8 @@ pub(super) mod tests {
     enum Held {
         /// Markup at the end of its first worksheet.
         Sheet,
+        /// Rows at the end of its first worksheet's cells.
+        Data,
         /// Markup at the end of its workbook part.
         Book,
         /// A part of its own, named by the marker.
@@ -259,6 +360,7 @@ pub(super) mod tests {
         for (name, contents) in &mut files {
             let end = match (held, name.as_str()) {
                 (Held::Sheet, SHEET_PART) => SHEET_END,
+                (Held::Data, SHEET_PART) => SHEET_DATA_END,
                 (Held::Book, WORKBOOK_PART) => BOOK_END,
                 _ => continue,
             };

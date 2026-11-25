@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::address::{Rect, qualified};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
-use super::formula::{self, Excess};
+use super::formula::{self, Excess, Form};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NUMBER_FORMAT_CHARS, SheetError, archive,
 };
@@ -154,11 +154,14 @@ impl Book {
         Ok(Self::of(model, Vec::new()))
     }
 
-    /// The workbook in `bytes`, recalculated, once its archive passed the bounds.
+    /// The workbook in `bytes`, recalculated, once its archive passed the bounds and its formulas
+    /// Excel's limits, as the file holds them and as IronCalc keeps them, which is how
+    /// [`Book::from_bytes`] checks a save.
     pub fn load(bytes: &[u8]) -> Result<Self, SheetError> {
         let dropped = archive::inspect(bytes)?;
         let workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
             .map_err(|error| SheetError::Archive(error.to_string()))?;
+        check_formulas(&workbook)?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, dropped);
         book.evaluate()?;
@@ -247,6 +250,8 @@ impl Book {
             .unwrap_or_default()
     }
 
+    /// Writes `input` into a cell, refusing a formula past Excel's limits as typed or as IronCalc
+    /// keeps it, which a save writes and an open checks.
     pub fn set(
         &mut self,
         sheet: u32,
@@ -254,10 +259,9 @@ impl Book {
         column: i32,
         input: &CellInput,
     ) -> Result<(), SheetError> {
+        let at = |book: &Self| qualified(&book.sheet_name(sheet), &Rect::cell(row, column));
         if let CellInput::Typed(text) = input {
-            formula::check_typed(text, || {
-                qualified(&self.sheet_name(sheet), &Rect::cell(row, column))
-            })?;
+            formula::check_typed(text, || at(self))?;
         }
         match input {
             CellInput::Typed(text) => self.model.set_user_input(sheet, row, column, text.clone()),
@@ -267,7 +271,40 @@ impl Book {
             CellInput::Bool(value) => self.model.update_cell_with_bool(sheet, row, column, *value),
             CellInput::Clear => self.model.set_user_input(sheet, row, column, String::new()),
         }
-        .map_err(engine)
+        .map_err(engine)?;
+        match self.kept_formula(sheet, row, column) {
+            Some(kept) => formula::check(kept, Form::Engine).map_err(|excess| excess.at(at(self))),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes typed `text` into a cell unchecked, as the web viewer's engine does, so tests can
+    /// make a save that holds what [`Book::set`] refuses.
+    #[cfg(debug_assertions)]
+    pub fn set_unchecked(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        text: &str,
+    ) -> Result<(), SheetError> {
+        self.model
+            .set_user_input(sheet, row, column, text.to_owned())
+            .map_err(engine)
+    }
+
+    /// The formula of a cell as IronCalc keeps it.
+    fn kept_formula(&self, sheet: u32, row: i32, column: i32) -> Option<&str> {
+        let worksheet = self
+            .model
+            .workbook
+            .worksheets
+            .get(usize::try_from(sheet).ok()?)?;
+        let index = worksheet.cell(row, column)?.get_formula()?;
+        worksheet
+            .shared_formulas
+            .get(usize::try_from(index).ok()?)
+            .map(String::as_str)
     }
 
     pub fn format(
@@ -390,20 +427,22 @@ fn style_key(style: &Style) -> String {
     format!("{:x}", hasher.finish())
 }
 
-/// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any:
-/// those its cells share, its defined names', and its conditional formats'.
+/// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any: those
+/// its cells share, in the form IronCalc keeps them, its defined names', and its conditional
+/// formats', both as the file holds them. A workbook that loads thus saves unchanged.
 fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
     for name in &workbook.defined_names {
-        formula::check(&name.formula)
+        formula::check(&name.formula, Form::A1)
             .map_err(|excess| excess.at(format!("the defined name {}", name.name)))?;
     }
     for sheet in &workbook.worksheets {
         for (index, shared) in sheet.shared_formulas.iter().enumerate() {
-            formula::check(shared).map_err(|excess| refused_cell(sheet, index, excess))?;
+            formula::check(shared, Form::Engine)
+                .map_err(|excess| refused_cell(sheet, index, excess))?;
         }
         for format in &sheet.conditional_formatting {
             for text in rule_formulas(&format.cf_rule) {
-                formula::check(text).map_err(|excess| {
+                formula::check(text, Form::A1).map_err(|excess| {
                     excess.at(format!("a conditional format of sheet {}", sheet.name))
                 })?;
             }
@@ -491,6 +530,9 @@ pub(super) mod tests {
     const REPEAT_LONG_TEXT: &str = "=A1";
     const LONG_FORMAT_BYTES: usize = 4096;
     const LONG_FORMAT_DIGIT: &str = "0";
+    /// The most arguments Excel takes in one function call.
+    const EXCEL_ARGUMENTS: usize = 255;
+    const SUMS: usize = 10;
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
         let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
@@ -598,6 +640,56 @@ pub(super) mod tests {
     fn a_new_workbook_has_its_sheets(sheets: &[&str], expected: &[&str]) {
         let sheets: Vec<String> = sheets.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(Book::create(&sheets).unwrap().sheet_names(), expected);
+    }
+
+    /// A workbook whose cell CV1000, 997 rows down and 98 columns right of B3, holds `formula` as
+    /// its file does.
+    fn holding_formula(formula: &str) -> Vec<u8> {
+        archive::tests::with_rows(&format!(
+            "<row r=\"1000\"><c r=\"CV1000\"><f>{formula}</f></c></row>"
+        ))
+    }
+
+    /// A chain of powers within Excel's limits as written, nested past them as IronCalc keeps it:
+    /// `2^2^2` as `(2^2)^2`, one level for each power but the last.
+    fn power_chain() -> String {
+        vec!["2"; formula::MAX_FORMULA_NESTING + 3].join("^")
+    }
+
+    fn too_deep_at(row: i32, column: i32) -> SheetError {
+        SheetError::FormulaTooDeep(qualified(SHEET, &Rect::cell(row, column)))
+    }
+
+    #[test]
+    fn a_power_chain_nested_past_the_limit_once_loaded_is_refused_on_open() {
+        assert_eq!(
+            Book::load(&holding_formula(&power_chain())).err(),
+            Some(too_deep_at(1000, 100))
+        );
+    }
+
+    #[test]
+    fn a_power_chain_nested_past_the_limit_once_kept_is_refused_on_set() {
+        let mut book = book(&[]);
+        let typed = CellInput::Typed(format!("={}", power_chain()));
+        assert_eq!(book.set(0, 1, 1, &typed), Err(too_deep_at(1, 1)));
+    }
+
+    #[test]
+    fn a_long_formula_full_of_references_opens_saves_unchanged_and_reopens() {
+        let sum = format!("SUM({})", vec!["B3"; EXCEL_ARGUMENTS].join(","));
+        let formula = vec![sum; SUMS].join("+");
+        assert!(formula.len() <= formula::MAX_FORMULA_CHARS);
+        let opened = Book::load(&holding_formula(&formula)).unwrap();
+        let saved = Book::from_bytes(&opened.to_bytes())
+            .unwrap()
+            .save()
+            .unwrap();
+        let reopened = Book::load(&saved).unwrap();
+        assert_eq!(
+            reopened.state(0, 1000, 100).unwrap().input,
+            format!("={formula}")
+        );
     }
 
     #[test_case("#ff0000", true ; "hex")]

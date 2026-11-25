@@ -2,12 +2,15 @@
 //! parenthesis and brace without a bound of its own, and a chain of operators builds a tree as
 //! deep as the chain, which evaluating, printing and dropping it walk recursively.
 //!
-//! The count follows IronCalc's lexer: a parenthesis or brace inside a string literal or a quoted
-//! sheet name is text, and inside the brackets of a table reference a `'` escapes the next
-//! character. A scan that strays from the lexer only ever counts more, never less.
+//! The count follows IronCalc's lexer: a parenthesis or brace is text inside a string literal, a
+//! quoted sheet name, or the brackets a table reference such as `Sales[Cost (USD)]` opens right
+//! after its name, where a `'` escapes the next character. A scan that strays from the lexer only
+//! ever counts more, never less. The quotes around a sheet name are not counted, since IronCalc
+//! quotes every sheet name it writes.
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::mem;
 
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -19,8 +22,19 @@ pub const MAX_FORMULA_CHARS: usize = 8_192;
 /// The most levels of parentheses and braces a formula may nest, as in Excel.
 pub const MAX_FORMULA_NESTING: usize = 64;
 const FORMULA_START: char = '=';
+/// The signs IronCalc reads typed text after as a formula, sign included, unless it is a number.
+const SIGNS: [char; 2] = ['+', '-'];
 const STRING_QUOTE: char = '"';
 const NAME_QUOTE: char = '\'';
+const TABLE_OPEN: char = '[';
+const TABLE_CLOSE: char = ']';
+const IMPLICIT_INTERSECTION: char = '@';
+const ROW: char = 'R';
+const COLUMN: char = 'C';
+const NEGATIVE: char = '-';
+/// The longest R1C1 reference IronCalc writes, `R[-1048575]C[-16383]`.
+const LONGEST_REFERENCE: usize = 20;
+const NESTED_FORMULA: &str = "a formula element inside another";
 /// The elements of a workbook's XML whose text IronCalc parses as a formula: a cell's `f`, which
 /// an x14 conditional format's `xm:f` shares the local name of, a conditional format's `formula`,
 /// and a `definedName`.
@@ -52,6 +66,19 @@ impl Excess {
     }
 }
 
+/// How a formula is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Form {
+    /// As a file holds it and a user types it, with A1 references.
+    #[default]
+    A1,
+    /// As IronCalc keeps a cell's formula once loaded: with R1C1 references, where `B3` can run
+    /// to `R[-997]C[-98]`, and an `@` added wherever a range meets one cell. Each R1C1 reference
+    /// counts as one character and an `@` as none, so a formula within Excel's limits in A1 never
+    /// passes them here.
+    Engine,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 enum State {
     #[default]
@@ -59,49 +86,129 @@ enum State {
     Quoted(char),
     /// A quote that closes the text unless another one follows.
     Closing(char),
-    /// The character a `'` escapes inside table brackets.
-    Escaped,
+    /// Just inside the `[` a table reference opens.
+    Table,
+    /// In a column name of a table reference: in the outer brackets, or in `nested` ones such as
+    /// those of `T[[#Data],[Sales]]`.
+    Column {
+        nested: bool,
+    },
+    /// The character a `'` escapes in a column name.
+    Escaped {
+        nested: bool,
+    },
+    /// Between the nested brackets of a table reference.
+    Parts,
+}
+
+/// A name, reference or number of a formula in the engine form, brackets included.
+#[derive(Debug, Default)]
+struct Word {
+    chars: usize,
+    /// Its text while it is short enough to be an R1C1 reference.
+    text: String,
+}
+
+impl Word {
+    fn push(&mut self, char: char) {
+        self.chars += 1;
+        match self.chars <= LONGEST_REFERENCE {
+            true => self.text.push(char),
+            false => self.text.clear(),
+        }
+    }
 }
 
 /// One formula, read a piece at a time as an XML part hands its text over.
 #[derive(Debug, Default)]
 pub struct FormulaScan {
+    form: Form,
     chars: usize,
     depth: usize,
-    brackets: usize,
     state: State,
+    /// Whether the last character outside quotes and brackets can end a name, as a `[` right
+    /// after one opens a table reference.
+    named: bool,
+    /// In the engine form, the word being read, counted once it ends.
+    word: Word,
 }
 
 impl FormulaScan {
-    pub fn feed(&mut self, text: &str) -> Result<(), Excess> {
-        for char in text.chars() {
-            self.chars += 1;
-            if self.chars > MAX_FORMULA_CHARS {
-                return Err(Excess::Length);
-            }
-            self.step(char)?;
+    pub fn new(form: Form) -> Self {
+        Self {
+            form,
+            ..Self::default()
         }
-        Ok(())
+    }
+
+    /// Reads the next piece. In the engine form, [`FormulaScan::end_word`] counts the word a
+    /// formula ends on.
+    pub fn feed(&mut self, text: &str) -> Result<(), Excess> {
+        text.chars().try_for_each(|char| self.step(char))
+    }
+
+    /// Counts the word being read: as one character when it is an R1C1 reference.
+    pub fn end_word(&mut self) -> Result<(), Excess> {
+        let chars = match reference(&self.word.text) {
+            true => 1,
+            false => self.word.chars,
+        };
+        self.word.chars = 0;
+        self.word.text.clear();
+        self.count(chars)
     }
 
     fn step(&mut self, char: char) -> Result<(), Excess> {
-        match self.state {
-            State::Quoted(quote) => {
-                if char == quote {
-                    self.state = State::Closing(quote);
-                }
-                return Ok(());
-            }
-            State::Closing(quote) if char == quote => {
-                self.state = State::Quoted(quote);
-                return Ok(());
-            }
-            State::Escaped => {
-                self.state = State::Plain;
-                return Ok(());
-            }
-            State::Closing(_) | State::Plain => self.state = State::Plain,
+        if self.form == Form::Engine && self.in_word(char) {
+            self.word.push(char);
+            return self.read(char).map(drop);
         }
+        self.end_word()?;
+        match self.read(char)? {
+            true => self.count(1),
+            false => Ok(()),
+        }
+    }
+
+    fn count(&mut self, chars: usize) -> Result<(), Excess> {
+        self.chars += chars;
+        match self.chars > MAX_FORMULA_CHARS {
+            true => Err(Excess::Length),
+            false => Ok(()),
+        }
+    }
+
+    fn in_word(&self, char: char) -> bool {
+        match self.state {
+            State::Table | State::Column { .. } | State::Escaped { .. } | State::Parts => true,
+            State::Plain | State::Closing(_) => {
+                name_char(char) || (char == TABLE_OPEN && self.named)
+            }
+            State::Quoted(_) => false,
+        }
+    }
+
+    /// Moves the scan past `char`, answering whether it counts toward the length.
+    fn read(&mut self, char: char) -> Result<bool, Excess> {
+        let (state, counted) = match self.state {
+            State::Quoted(quote) if char == quote => (State::Closing(quote), quote != NAME_QUOTE),
+            State::Quoted(quote) => (State::Quoted(quote), true),
+            State::Closing(quote) if char == quote => (State::Quoted(quote), true),
+            State::Table if char == TABLE_OPEN => (State::Column { nested: true }, true),
+            State::Table => (column(char, false), true),
+            State::Column { nested } => (column(char, nested), true),
+            State::Escaped { nested } => (State::Column { nested }, true),
+            State::Parts => (parts(char), true),
+            State::Closing(_) | State::Plain => return self.plain(char),
+        };
+        self.state = state;
+        Ok(counted)
+    }
+
+    /// Reads `char` outside quotes and brackets.
+    fn plain(&mut self, char: char) -> Result<bool, Excess> {
+        self.state = State::Plain;
+        let named = mem::replace(&mut self.named, name_char(char));
         match char {
             '(' | '{' => {
                 self.depth += 1;
@@ -110,27 +217,82 @@ impl FormulaScan {
                 }
             }
             ')' | '}' => self.depth = self.depth.saturating_sub(1),
-            '[' => self.brackets += 1,
-            ']' => self.brackets = self.brackets.saturating_sub(1),
-            NAME_QUOTE if self.brackets > 0 => self.state = State::Escaped,
-            STRING_QUOTE | NAME_QUOTE if self.brackets == 0 => self.state = State::Quoted(char),
+            TABLE_OPEN if named => self.state = State::Table,
+            STRING_QUOTE => self.state = State::Quoted(char),
+            NAME_QUOTE => {
+                self.state = State::Quoted(char);
+                return Ok(false);
+            }
+            IMPLICIT_INTERSECTION => return Ok(self.form == Form::A1),
             _ => {}
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Refuses a formula, without its leading `=`, past either limit.
-pub fn check(formula: &str) -> Result<(), Excess> {
-    FormulaScan::default().feed(formula)
+/// Whether IronCalc's lexer reads `char` as part of a name.
+fn name_char(char: char) -> bool {
+    char.is_alphanumeric() || matches!(char, '_' | '.')
 }
 
-/// Refuses text typed into the cell `at` when it is a formula past either limit.
+/// Where a column name's `char` leaves a table reference.
+fn column(char: char, nested: bool) -> State {
+    match char {
+        NAME_QUOTE => State::Escaped { nested },
+        TABLE_CLOSE if nested => State::Parts,
+        TABLE_CLOSE => State::Plain,
+        _ => State::Column { nested },
+    }
+}
+
+/// Where `char` between nested brackets leaves a table reference.
+fn parts(char: char) -> State {
+    match char {
+        TABLE_OPEN => State::Column { nested: true },
+        TABLE_CLOSE => State::Plain,
+        _ => State::Parts,
+    }
+}
+
+/// Whether `word` is an R1C1 reference as IronCalc writes one: `R` and `C`, each followed by a
+/// number or by an offset in brackets, such as `R[-2]C3`.
+fn reference(word: &str) -> bool {
+    fn number(text: &str) -> Option<&str> {
+        let (digits, rest) = match text.strip_prefix(TABLE_OPEN) {
+            Some(offset) => {
+                let (offset, rest) = offset.split_once(TABLE_CLOSE)?;
+                (offset.strip_prefix(NEGATIVE).unwrap_or(offset), rest)
+            }
+            None => text.split_at(
+                text.find(|char: char| !char.is_ascii_digit())
+                    .unwrap_or(text.len()),
+            ),
+        };
+        (!digits.is_empty() && digits.chars().all(|char| char.is_ascii_digit())).then_some(rest)
+    }
+    word.strip_prefix(ROW)
+        .and_then(number)
+        .and_then(|rest| rest.strip_prefix(COLUMN))
+        .and_then(number)
+        .is_some_and(str::is_empty)
+}
+
+/// Refuses a formula in `form`, without its leading `=`, past either limit.
+pub fn check(formula: &str, form: Form) -> Result<(), Excess> {
+    let mut scan = FormulaScan::new(form);
+    scan.feed(formula)?;
+    scan.end_word()
+}
+
+/// Refuses text typed into the cell `at` when IronCalc reads it as a formula past either limit:
+/// what follows a leading `=`, or the whole text when it starts with a sign.
 pub fn check_typed(text: &str, at: impl FnOnce() -> String) -> Result<(), SheetError> {
-    match text.strip_prefix(FORMULA_START) {
-        Some(formula) => check(formula).map_err(|excess| excess.at(at())),
-        None => Ok(()),
-    }
+    let formula = match text.strip_prefix(FORMULA_START) {
+        Some(formula) => formula,
+        None if text.starts_with(SIGNS) => text,
+        None => return Ok(()),
+    };
+    check(formula, Form::A1).map_err(|excess| excess.at(at()))
 }
 
 /// The formula an element of an XML part holds as its text, scanned as the text comes.
@@ -152,7 +314,8 @@ struct PartScan<'a> {
 }
 
 /// Refuses the first formula of the XML part named `part` past either limit, read as IronCalc
-/// reads it before it parses any: a cell's, a conditional format's or a defined name's. Hands
+/// reads it before it parses any: a cell's, a conditional format's or a defined name's. A formula
+/// element inside another is refused too, as IronCalc would take the inner one's text. Hands
 /// `seen` every element the part opens, for what else its caller looks for in the same pass.
 pub fn check_part(
     part: &str,
@@ -180,7 +343,8 @@ pub fn check_part(
             }
             Event::Empty(element) => {
                 seen(&element);
-                scan.threshold(&element)?;
+                scan.open(&element)?;
+                scan.close(&element.to_end());
             }
             Event::End(element) => scan.close(&element),
             Event::Text(text) => scan.text(&text.xml_content(XmlVersion::Implicit1_0))?,
@@ -204,7 +368,10 @@ impl PartScan<'_> {
                 .attribute(element, CELL_REFERENCE)?
                 .map(Cow::into_owned);
         }
-        if self.held.is_none() && FORMULA_ELEMENTS.contains(&local) {
+        if FORMULA_ELEMENTS.contains(&local) {
+            if self.held.is_some() {
+                return Err(self.unreadable(NESTED_FORMULA));
+            }
             let name = match local == DEFINED_NAME {
                 true => self
                     .attribute(element, NAME_ATTRIBUTE)?
@@ -256,7 +423,9 @@ impl PartScan<'_> {
             return Ok(());
         }
         match self.attribute(element, THRESHOLD_VALUE)? {
-            Some(formula) => check(&formula).map_err(|excess| excess.at(self.part.to_owned())),
+            Some(formula) => {
+                check(&formula, Form::A1).map_err(|excess| excess.at(self.part.to_owned()))
+            }
             None => Ok(()),
         }
     }
@@ -321,12 +490,43 @@ mod tests {
     #[test_case(&format!("'Q1'!A1+{}", "(".repeat(MAX_FORMULA_NESTING + 1)), Err(Excess::Nesting) ; "a_closed_quoted_name")]
     #[test_case(&format!("T[a'b]+{}1+'x'!A1", "(".repeat(MAX_FORMULA_NESTING + 1)), Err(Excess::Nesting) ; "a_quote_escaping_in_table_brackets")]
     #[test_case(&format!("T[[a']],[b]]+\"{}\"", "(".repeat(MAX_FORMULA_NESTING + 1)), Ok(()) ; "brackets_closed_before_a_string")]
+    #[test_case(&format!("SUM(T[{}])", "(".repeat(MAX_FORMULA_NESTING + 1)), Ok(()) ; "parentheses_in_a_column_name")]
+    #[test_case(&format!("(T[a)]+{}1", "(".repeat(MAX_FORMULA_NESTING)), Err(Excess::Nesting) ; "a_column_name_closes_no_level")]
+    #[test_case(&format!("(T[[#Data],[a)]]+{}1", "(".repeat(MAX_FORMULA_NESTING)), Err(Excess::Nesting) ; "a_nested_column_name_closes_no_level")]
+    #[test_case(&format!("T[a[b]+{}1", deep()), Err(Excess::Nesting) ; "a_bracket_in_a_column_name_opens_nothing")]
+    #[test_case(&format!("LAMBDA([{}x", deep()), Err(Excess::Nesting) ; "brackets_after_no_name_hold_a_formula")]
     #[test_case(&"1".repeat(MAX_FORMULA_CHARS), Ok(()) ; "length_at_the_limit")]
     #[test_case(&"1".repeat(MAX_FORMULA_CHARS + 1), Err(Excess::Length) ; "length_past_the_limit")]
     #[test_case(&"é".repeat(MAX_FORMULA_CHARS), Ok(()) ; "length_counts_characters")]
     #[test_case(&format!("\"{}\"", "x".repeat(MAX_FORMULA_CHARS)), Err(Excess::Length) ; "length_counts_strings")]
+    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 3)), Ok(()) ; "the_quotes_of_a_sheet_name_are_not_counted")]
+    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 2)), Err(Excess::Length) ; "a_sheet_name_is_counted")]
     fn a_formula_is_held_to_excel_limits(formula: &str, expected: Result<(), Excess>) {
-        assert_eq!(check(formula), expected);
+        assert_eq!(check(formula, Form::A1), expected);
+    }
+
+    /// `B3` as IronCalc keeps it in a cell 997 rows down and 98 columns right of it.
+    const R1C1_B3: &str = "R[-997]C[-98]";
+
+    fn terms(term: &str, count: usize) -> String {
+        vec![term; count].join("+")
+    }
+
+    #[test_case(&terms(R1C1_B3, MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "a_reference_counts_as_one_character")]
+    #[test_case(&terms(R1C1_B3, MAX_FORMULA_CHARS / 2), Form::A1, Err(Excess::Length) ; "a_reference_in_a1_counts_every_character")]
+    #[test_case(&terms(R1C1_B3, MAX_FORMULA_CHARS / 2 + 1), Form::Engine, Err(Excess::Length) ; "references_past_the_limit")]
+    #[test_case(&terms("R1C1", MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_absolute_reference")]
+    #[test_case(&terms(&format!("@{R1C1_B3}"), MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_implicit_intersection_counts_nothing")]
+    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 5), Form::Engine, Ok(()) ; "a_reference_to_another_sheet")]
+    #[test_case(&terms("R1C1X", MAX_FORMULA_CHARS / 5), Form::Engine, Err(Excess::Length) ; "a_name_counts_every_character")]
+    #[test_case(&terms("R[1]", MAX_FORMULA_CHARS / 4), Form::Engine, Err(Excess::Length) ; "a_row_alone_counts_every_character")]
+    #[test_case(&format!("{}1{}", "(".repeat(MAX_FORMULA_NESTING + 1), "^1)".repeat(MAX_FORMULA_NESTING + 1)), Form::Engine, Err(Excess::Nesting) ; "nesting_counts_alike")]
+    fn the_engine_form_counts_references_as_one_character(
+        formula: &str,
+        form: Form,
+        expected: Result<(), Excess>,
+    ) {
+        assert_eq!(check(formula, form), expected);
     }
 
     #[test]
@@ -368,6 +568,10 @@ mod tests {
         format!("<worksheet><sheetData><row r=\"3\">{cells}</row></sheetData></worksheet>")
     }
 
+    fn inside_another(part: &str) -> SheetError {
+        SheetError::Archive(format!("{part}: {NESTED_FORMULA}"))
+    }
+
     #[test_case(WORKSHEET, &worksheet("<c r=\"B3\"><f>SUM(A1:A2)</f><v>3</v></c>"), Ok(()) ; "a_formula_within_the_limits")]
     #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\" t=\"str\"><v>{}</v></c>", deep())), Ok(()) ; "a_value_is_not_a_formula")]
     #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\"><f>{}</f></c>", deep())), Err(SheetError::FormulaTooDeep(IN_CELL.to_owned())) ; "a_cell_formula_too_deep")]
@@ -380,6 +584,9 @@ mod tests {
     #[test_case(WORKSHEET, &format!("<worksheet><cfRule type=\"colorScale\"><colorScale><cfvo type=\"formula\" val=\"{}\"/></colorScale></cfRule></worksheet>", deep()), Err(SheetError::FormulaTooDeep(WORKSHEET.to_owned())) ; "a_threshold_formula")]
     #[test_case(WORKSHEET, &format!("<worksheet><cfRule type=\"colorScale\"><colorScale><cfvo type=\"num\" val=\"{}\"/></colorScale></cfRule></worksheet>", deep()), Ok(()) ; "a_threshold_number")]
     #[test_case(WORKBOOK, &format!("<workbook><definedNames><definedName name=\"Total\">{}</definedName></definedNames></workbook>", deep()), Err(SheetError::FormulaTooDeep(IN_NAME.to_owned())) ; "a_defined_name")]
+    #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\"><f>1<f>{}</f></f></c>", deep())), Err(inside_another(WORKSHEET)) ; "a_formula_inside_another")]
+    #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\"><f>\"<f/>{}</f></c>", deep())), Err(inside_another(WORKSHEET)) ; "an_empty_formula_inside_another")]
+    #[test_case(WORKBOOK, &format!("<workbook><definedName name=\"Total\">1<definedName name=\"Sum\">{}</definedName></definedName></workbook>", deep()), Err(inside_another(WORKBOOK)) ; "a_defined_name_inside_another")]
     fn a_part_is_refused_at_its_first_formula_past_the_limits(
         part: &str,
         markup: &str,
@@ -393,6 +600,9 @@ mod tests {
     #[test_case(&format!("'{}", "(".repeat(MAX_FORMULA_NESTING + 1)), Ok(()) ; "text_kept_as_typed")]
     #[test_case(&format!("={}", "(".repeat(MAX_FORMULA_NESTING + 1)), Err(SheetError::FormulaTooDeep(CELL.to_owned())) ; "a_formula_too_deep")]
     #[test_case(&format!("={}", "1".repeat(MAX_FORMULA_CHARS + 1)), Err(SheetError::FormulaTooLong(CELL.to_owned())) ; "a_formula_too_long")]
+    #[test_case("-5", Ok(()) ; "a_negative_number")]
+    #[test_case(&format!("-{}", deep()), Err(SheetError::FormulaTooDeep(CELL.to_owned())) ; "a_minus_starts_a_formula")]
+    #[test_case(&format!("+{}", "1".repeat(MAX_FORMULA_CHARS)), Err(SheetError::FormulaTooLong(CELL.to_owned())) ; "a_plus_counts_in_the_formula_it_starts")]
     fn typed_text_names_the_cell_of_a_refused_formula(
         text: &str,
         expected: Result<(), SheetError>,
