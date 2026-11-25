@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
-import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, ViewIcon, XIcon } from "lucide-react"
+import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, LayersIcon, ListTreeIcon, XIcon } from "lucide-react"
 import { usePanelRef } from "react-resizable-panels"
 
 import { CenterArea } from "#web/center/center-area"
@@ -16,6 +16,7 @@ import { useDocsNavigation } from "#web/docs/navigation"
 import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
+import { useArtifactAutoOpen } from "#web/media/auto-open"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
@@ -24,14 +25,14 @@ import { useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
 
 const WorkbenchPanel = lazy(() => import("#web/workbench/panel"))
 const WorkbenchHosts = lazy(() => import("#web/workbench/hosts"))
-const PreviewPanel = lazy(() => import("#web/media/preview-panel"))
+const ArtifactsPanel = lazy(() => import("#web/media/artifacts-panel"))
 const OrchestrationPanel = lazy(() => import("#web/orchestration/panel"))
 const DocsPanel = lazy(() => import("#web/docs/panel"))
 export const PANELS = {
   chat: { label: "Tabs", icon: AppWindowIcon },
   files: { label: "Files", icon: FileIcon },
   changes: { label: "Changes", icon: GitBranchIcon },
-  preview: { label: "Preview", icon: ViewIcon },
+  preview: { label: "Artifacts", icon: LayersIcon },
   tasks: { label: "Tasks", icon: ListTreeIcon },
   docs: { label: "Docs", icon: BookOpenIcon },
 } as const
@@ -124,7 +125,7 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
     {workbenchLoaded && <div className={isWorkbenchPanel(panel) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}
-    {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
+    {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading artifacts…</p>}><ArtifactsPanel /></Suspense>}
     {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
     {panel === "docs" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}><DocsPanel /></Suspense>}
   </section>
@@ -223,6 +224,7 @@ export function Workspace() {
   const tabbed = useApp((state) => Object.values(state.center.tabs).some(isWorktreeTab))
   const [caudraView] = useCaudraFilesView()
   useFileLinks(isMobile)
+  useArtifactAutoOpen(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
   useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))

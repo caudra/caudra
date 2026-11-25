@@ -382,7 +382,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await inline.getByRole("button", { name: "Reload preview" }).click()
   await expect(frame).not.toHaveAttribute("src", firstTicket!)
   await expect(frame.contentFrame().locator("#status")).toHaveText("Script ran")
-  await inline.getByRole("button", { name: "Open in Preview" }).click()
+  await inline.getByRole("button", { name: "Open in Artifacts" }).click()
   await expect(page).toHaveURL(/panel=preview&media=[0-9a-f]{64}/)
   const panel = page.getByTestId("media-panel")
   await expect(panel.locator("iframe").contentFrame().locator("#status")).toHaveText("Script ran")
