@@ -1,8 +1,9 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test"
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 
+import { SHEET_ROUTE } from "../client/src/media/sheet"
 import { DATA_NOTE } from "../client/src/sheet/ask"
 import {
   ADD_NOTE,
@@ -74,6 +75,16 @@ async function fileHash(file: string): Promise<string> {
   return createHash("sha256").update(await readFile(file)).digest("hex")
 }
 
+/** Whether `url` reads or saves a workbook. */
+const isSheet = (url: URL) => url.pathname.endsWith(SHEET_ROUTE)
+
+/** Holds every save of a workbook until the caller lets it go. */
+async function holdSaves(page: Page): Promise<Route[]> {
+  const held: Route[] = []
+  await page.route(isSheet, (route) => (route.request().method() === "PUT" ? void held.push(route) : route.fallback()))
+  return held
+}
+
 /** Selects from the selected cell across `keys` with Shift held, as a person stretches a selection. */
 async function stretch(viewer: Locator, keys: string[]) {
   await viewer.locator(WORKBOOK).focus()
@@ -138,17 +149,23 @@ async function editThenRevert(viewer: Locator, rows: Locator, revert: Locator, f
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   await rows.nth(0).getByRole("button").click()
   await expectCell(viewer, ["ArrowLeft"], "A2", "Rent")
+  const saves = await holdSaves(page)
   await enter(viewer, TYPED_ITEM)
   await expect(status(viewer), "the prompt goes before the edit's own save").toHaveText(UNSAVED)
   const start = (await modelLog()).length
+  const askedAgain = async () => (await modelRequests(start)).filter((request) => request.turn.text === SHEET_AGAIN_WAIT)
   await page.getByTestId("chat-tab").click()
   await page.getByTestId("prompt").fill(SHEET_AGAIN_PROMPT)
   await page.getByTestId("send").click()
   try {
+    await expect.poll(() => saves.length, "the edit's save starts").toBeGreaterThan(0)
+    expect(await askedAgain(), "the prompt waits for the edit's save").toEqual([])
+    for (const save of saves) await save.continue()
+    await page.unroute(isSheet)
     await expect(page.getByText(SHEET_AGAIN_WAIT, { exact: true })).toBeVisible()
     const preimage = await fileHash(file)
-    await expect.poll(async () => (await modelRequests(start)).some((request) => request.turn.text === SHEET_AGAIN_WAIT)).toBe(true)
-    const [asked] = (await modelRequests(start)).filter((request) => request.turn.text === SHEET_AGAIN_WAIT)
+    await expect.poll(async () => (await askedAgain()).length).toBeGreaterThan(0)
+    const [asked] = await askedAgain()
     const told = asked.userMessages.map(textOf)
     expect(told.join("\n").split(SHEET_CHANGED).length - 1, "one reminder of the workbook's change").toBe(1)
     const reminder = told.find((text) => text.includes(SHEET_CHANGED))!
