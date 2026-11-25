@@ -296,7 +296,7 @@ The language button in the tab bar of a file or untitled tab shows the editor's 
 
 Click an image thumbnail to open a lightbox. This works in the main chat, a subagent's conversation, and a side question. Zoom with the controls, the mouse wheel, or a pinch, and drag a zoomed image to pan. The arrow keys and image buttons move between images in the session. On a touch screen, drag an unzoomed image sideways to move between them. The image follows your finger, and the one beside it slides in. **Download** saves the image. **Copy image** appears when the browser supports image clipboard writes. Escape closes the viewer and returns focus to its thumbnail.
 
-Stored PDF attachments open in a PDF viewer with page navigation, text selection, document search, zoom, page thumbnails, and download. **Print current page** prints the page on screen. Large PDFs load byte ranges as needed and render only visible pages. The composer can [attach a PDF](#composer) to a prompt.
+Stored PDF attachments open in a PDF viewer with page navigation, text selection, document search, zoom, page thumbnails, and download. **Print current page** prints the page on screen. Large PDFs load byte ranges as needed and render only visible pages. The composer can [attach a PDF](#composer) to a prompt. A PDF tab in **Files** can also keep [notes on its pages](#pdf-notes).
 
 CSV and TSV files open as tables with a fixed header and a row count. The preview reads at most 2 MiB and shows up to 10,000 data rows and 128 columns. The toolbar says when a preview reaches a limit. A quoted field stays in one cell, even when it contains separators or newlines. Markdown files use the chat renderer, with highlighted code, math, and sanitized diagrams. HTML in a Markdown file renders through GitHub's allow-list, which drops scripts, styles, frames, and event handlers. Its images show as links and never load. Markdown previews also read at most 2 MiB.
 
@@ -666,6 +666,16 @@ The notes file records the image's hash. When the image changed after the notes 
 In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.
 
 **Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. The copy is left out when the image changed after the notes were made, or when it is larger than an attachment can be. When the agent reads a notes file, it gets the notes in words below the file's text.
+
+#### PDF notes
+
+**Annotate** on a PDF tab opens the [image editor](#image-editor) over the page shown, turned as the viewer shows it. **Save notes** writes the marks to a notes file beside the PDF, such as `report.pdf.caudra.json`, and keeps the notes on other pages. The PDF itself never changes. The notes file keeps each mark's position in points from the top left of the page's visible area, before any rotation the PDF sets. The model gets positions in the same units. The tab draws the marks of the page shown over the page at any zoom.
+
+The list below the PDF shows each note's page and the area it covers. **Show** on a note turns to its page when you click it or press Enter. Editing note text, the note icon in **Files**, and read-only notes from a newer Caudra work as for [image notes](#image-notes).
+
+The notes file records the hash of the version of the PDF that the tab shows, including a PDF past 8 MiB that the tab streams. When the PDF changed after the notes were made, the tab says so and still shows the notes.
+
+**Attach to chat** adds the PDF, a picture of the page shown with its marks drawn on it, and the notes in words. It needs an open session. The PDF is left out when the session cannot take PDFs or when it is too large for one message. The picture has no marks when the PDF changed after the notes were made.
 
 ### Workbench API (experimental)
 
