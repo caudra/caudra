@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::address::{Address, Rect, qualified};
 use super::book::{Book, CellInput, Format};
 use super::diff::{BookDiff, Computed};
-use super::{MAX_EDIT_CELLS, MAX_READ_CELLS, SheetError, grid};
+use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, grid};
 
 const FORMULA: char = '=';
 const NOT_A_CELL: &str = "name one cell, such as Q1!C2; use sheet.write for a block";
@@ -208,25 +208,31 @@ pub fn read(book: &Book, range: Option<&str>) -> Result<Value, SheetError> {
     }
     let mut formulas = Map::new();
     let mut errors = Map::new();
-    let values: Vec<Vec<Value>> = (rect.top..=rect.bottom)
-        .map(|row| {
-            (rect.left..=rect.right)
-                .map(|column| {
-                    let Some(state) = book.state(sheet, row, column) else {
-                        return Value::Null;
-                    };
-                    let at = Rect::cell(row, column).a1();
-                    if state.input.starts_with(FORMULA) {
-                        formulas.insert(at.clone(), Value::String(state.input.clone()));
-                    }
-                    if let Computed::Error(code) = &state.value {
-                        errors.insert(at, Value::String(code.clone()));
-                    }
-                    state.value.json()
-                })
-                .collect()
-        })
-        .collect();
+    let mut values = Vec::new();
+    let mut text = 0;
+    for row in rect.top..=rect.bottom {
+        let mut cells = Vec::new();
+        for column in rect.left..=rect.right {
+            let Some(state) = book.state(sheet, row, column) else {
+                cells.push(Value::Null);
+                continue;
+            };
+            let at = Rect::cell(row, column).a1();
+            text += state.value.text_len();
+            if state.input.starts_with(FORMULA) {
+                text += state.input.len();
+                formulas.insert(at.clone(), Value::String(state.input.clone()));
+            }
+            if text > MAX_READ_BYTES {
+                return Err(SheetError::TooMuchReadText(range));
+            }
+            if let Computed::Error(code) = &state.value {
+                errors.insert(at, Value::String(code.clone()));
+            }
+            cells.push(state.value.json());
+        }
+        values.push(cells);
+    }
     Ok(json!({"range": range, "values": values, "formulas": formulas, "errors": errors}))
 }
 
@@ -235,7 +241,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::code::sheet::book::tests::book;
+    use crate::code::sheet::book::tests::{LONG_TEXT_BYTES, book, repeating};
     use crate::code::sheet::diff::diff;
 
     fn written(at: &str, text: &str) -> Book {
@@ -307,6 +313,15 @@ mod tests {
     }
 
     #[test]
+    fn a_read_refuses_cells_whose_text_passes_what_a_snippet_receives() {
+        let copies = MAX_READ_BYTES / LONG_TEXT_BYTES;
+        assert_eq!(
+            read(&repeating(copies), None),
+            Err(SheetError::TooMuchReadText(format!("Q1!A1:B{copies}")))
+        );
+    }
+
+    #[test]
     fn an_empty_format_is_refused() {
         assert!(matches!(
             format("A1", &Format::default()),
@@ -320,7 +335,7 @@ mod tests {
     fn only_cells_both_sides_changed_are_refused() {
         let base = book(&[(1, 1, "a"), (2, 2, "b"), (3, 3, "c")]);
         let mut current = book(&[(1, 1, "a"), (2, 2, "theirs"), (3, 3, "same")]);
-        let theirs = diff(&base.snapshot(), &current.snapshot());
+        let theirs = diff(&base.snapshot().unwrap(), &current.snapshot().unwrap());
         let cells = json!({"A1": "mine", "B2": "mine", "C3": "same"});
         let refused = apply(
             &mut current,
@@ -350,7 +365,7 @@ mod tests {
     fn rows_the_other_side_moved_refuse_the_call() {
         let base = book(&[(1, 1, "a"), (2, 1, "b")]);
         let mut current = book(&[(1, 1, "a"), (2, 1, "new"), (3, 1, "b")]);
-        let theirs = diff(&base.snapshot(), &current.snapshot());
+        let theirs = diff(&base.snapshot().unwrap(), &current.snapshot().unwrap());
         let edits = write("A4", "mine").unwrap();
         assert_eq!(
             apply(&mut current, &edits, Some(&theirs)),

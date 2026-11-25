@@ -593,11 +593,11 @@ impl Session {
         let theirs = match seen {
             Some(seen) if seen != current_version => {
                 let base = self.stored(&seen).ok_or(SheetError::UnknownBase)?;
-                Some(diff(&Book::load(&base)?.snapshot(), &book.snapshot()))
+                Some(diff(&Book::load(&base)?.snapshot()?, &book.snapshot()?))
             }
             _ => None,
         };
-        let before = book.snapshot();
+        let before = book.snapshot()?;
         let refused = match edit::apply(&mut book, &edits, theirs.as_ref()) {
             Err(error @ SheetError::Moved(_)) => {
                 self.keep(&target.path, &current)?;
@@ -609,7 +609,7 @@ impl Session {
             }
             refused => refused?,
         };
-        let ours = changes(&before, &book.snapshot());
+        let ours = changes(&before, &book.snapshot()?);
         let before_media = self.put(&current)?;
         let bytes = match ours.is_empty() && target.in_place() {
             true => current,
@@ -645,8 +645,8 @@ impl Session {
         let shown = self.shown(path);
         let changes = self.stored(seen).and_then(|base| {
             Some(diff(
-                &Book::load(&base).ok()?.snapshot(),
-                &Book::load(&current).ok()?.snapshot(),
+                &Book::load(&base).ok()?.snapshot().ok()?,
+                &Book::load(&current).ok()?.snapshot().ok()?,
             ))
         });
         self.keep(seen_as, &current).ok()?;

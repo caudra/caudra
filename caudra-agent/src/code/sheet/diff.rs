@@ -50,6 +50,14 @@ impl Computed {
             Self::Bool(value) => serde_json::Value::Bool(*value),
         }
     }
+
+    /// The bytes of text the value holds.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Text(text) | Self::Error(text) => text.len(),
+            Self::Empty | Self::Number(_) | Self::Bool(_) => 0,
+        }
+    }
 }
 
 /// One cell: what was typed into it, what it computes to, how its format shows that, and its
@@ -60,6 +68,13 @@ pub struct CellState {
     pub value: Computed,
     pub shown: String,
     pub style: String,
+}
+
+impl CellState {
+    /// The bytes of text the cell's state holds.
+    pub fn text_len(&self) -> usize {
+        self.input.len() + self.value.text_len() + self.shown.len() + self.style.len()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -764,7 +779,7 @@ mod tests {
                     })
             })
             .collect();
-        book(&cells).snapshot()
+        book(&cells).snapshot().unwrap()
     }
 
     fn render(before: &[&[&str]], after: &[&[&str]]) -> String {
@@ -844,18 +859,18 @@ mod tests {
     #[test]
     fn an_edit_put_back_shows_nothing() {
         let mut book = book(&[(1, 1, "1200")]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         book.set(0, 1, 1, &CellInput::Number(1350.0)).unwrap();
         book.set(0, 1, 1, &CellInput::Typed("1200".to_owned()))
             .unwrap();
         book.evaluate().unwrap();
-        assert!(diff(&before, &book.snapshot()).is_empty());
+        assert!(diff(&before, &book.snapshot().unwrap()).is_empty());
     }
 
     #[test]
     fn formatting_alone_reads_as_one_line() {
         let mut book = book(&[(1, 1, "1"), (2, 1, "2")]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         let bold = Format {
             bold: Some(true),
             ..Format::default()
@@ -863,7 +878,7 @@ mod tests {
         for row in 1..=2 {
             book.format(0, row, 1, &bold).unwrap();
         }
-        let changes = diff(&before, &book.snapshot());
+        let changes = diff(&before, &book.snapshot().unwrap());
         assert_eq!(
             changes.render(HEADING, PATH),
             body(&["Formatting changed in 2 cells: Q1!A1:A2"])
@@ -872,7 +887,7 @@ mod tests {
 
     #[test]
     fn a_large_diff_is_summarized_with_a_pointer_to_read() {
-        let before = book(&[]).snapshot();
+        let before = book(&[]).snapshot().unwrap();
         let cells: Vec<(i32, i32, String)> = (1..=100)
             .flat_map(|row| (1..=3).map(move |column| (row, column, format!("{row}"))))
             .collect();
@@ -880,7 +895,7 @@ mod tests {
             .iter()
             .map(|(row, column, input)| (*row, *column, input.as_str()))
             .collect();
-        let text = diff(&before, &book(&borrowed).snapshot()).render(HEADING, PATH);
+        let text = diff(&before, &book(&borrowed).snapshot().unwrap()).render(HEADING, PATH);
         assert!(text.len() < MAX_RENDERED_BYTES * 2, "{text}");
         assert!(text.contains("more cells changed in Q1!"), "{text}");
         assert!(
@@ -900,10 +915,10 @@ mod tests {
     #[test]
     fn a_new_sheet_is_named() {
         let mut book = book(&[]);
-        let before = book.snapshot();
+        let before = book.snapshot().unwrap();
         let _ = book;
         book = Book::create(&["Q1".to_owned(), "Q2".to_owned()]).unwrap();
-        assert_eq!(diff(&before, &book.snapshot()).added, ["Q2"]);
+        assert_eq!(diff(&before, &book.snapshot().unwrap()).added, ["Q2"]);
     }
 
     use crate::code::sheet::Book;

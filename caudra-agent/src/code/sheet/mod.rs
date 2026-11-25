@@ -16,6 +16,8 @@ use std::path::Path;
 use caudra_files::fs::confined;
 use thiserror::Error;
 
+use crate::code::gateway::MAX_RESULT_BYTES;
+
 pub use book::Book;
 pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
 pub use versions::{SheetVersions, retraced};
@@ -42,6 +44,12 @@ pub const MAX_GRID_BYTES: usize = 1024 * 1024;
 pub const MAX_EDIT_CELLS: usize = 20_000;
 /// The most cells one read returns.
 pub const MAX_READ_CELLS: usize = 5_000;
+/// The most text the cells of one read may hold, values and formulas together: no more than a
+/// snippet can receive.
+pub const MAX_READ_BYTES: usize = MAX_RESULT_BYTES;
+/// The most text a workbook's cells may hold together, as typed, computed and shown, for a call
+/// to compare one version of them with another.
+pub const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SheetError {
@@ -63,6 +71,14 @@ pub enum SheetError {
         "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
     )]
     TooManyReadCells { range: String, cells: u64 },
+    #[error(
+        "the cells of {0} hold more than {MAX_READ_BYTES} bytes of text, more than a snippet can receive. Read a smaller range"
+    )]
+    TooMuchReadText(String),
+    #[error(
+        "the workbook's cells hold more than {MAX_CELL_TEXT_BYTES} bytes of text, more than sheet can compare"
+    )]
+    TooMuchCellText,
     #[error("not a readable .xlsx workbook: {0}")]
     Archive(String),
     #[error("{0}")]
