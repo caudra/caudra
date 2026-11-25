@@ -74,7 +74,8 @@ const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw 
 const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
 const ERRORS_SEPARATOR: &str = ", ";
 const REFUSED_SEPARATOR: &str = "; ";
-/// The changed workbooks one turn start reports, each in a reminder of its own.
+/// The changed workbooks one turn start compares, each reported in a reminder of its own when
+/// its cells changed.
 const MAX_CHANGED_WORKBOOKS: usize = 5;
 
 pub struct SheetTool;
@@ -662,25 +663,28 @@ impl Session {
         }
     }
 
-    /// The reminder for the workbook at `path` when its file no longer holds `seen`, the version
-    /// kept under `seen_as`, which then keeps the file's version instead.
-    fn changed(&self, seen_as: &Path, path: &Path, seen: &MediaHash) -> Option<String> {
-        let current = read_workbook(path).ok()?;
-        if MediaHash::of(&current) == *seen {
-            return None;
-        }
+    /// The reminder for the workbook at `path`, whose file holds `current` rather than `seen`, the
+    /// version kept under `seen_as`. Once compared, the file's version counts as seen. A failed
+    /// comparison keeps `seen`, so the next edit still merges with the change, or refuses.
+    fn changed(
+        &self,
+        seen_as: &Path,
+        path: &Path,
+        seen: &MediaHash,
+        current: &[u8],
+    ) -> Option<String> {
         let shown = self.shown(path);
         let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
-        let changes = self
+        let Some(changes) = self
             .stored(seen)
-            .and_then(|base| self.engine.changed(&base, &current, &heading, &shown).ok());
-        self.keep(seen_as, &current).ok()?;
-        let body = match changes {
-            Some(None) => return None,
-            Some(Some(changes)) => changes,
-            None => format!("{heading}\n{UNREADABLE_CHANGE}"),
+            .and_then(|base| self.engine.changed(&base, current, &heading, &shown).ok())
+        else {
+            return Some(format!(
+                "{REMINDER_OPEN}{heading}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
+            ));
         };
-        Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
+        self.keep(seen_as, current).ok()?;
+        changes.map(|body| format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
     }
 
     /// Writes `bytes` to the target atomically: over the file it loaded while that still holds
@@ -855,10 +859,11 @@ struct Applied {
 /// The cell diff of each workbook this agent has seen whose file changed since, for the reminder
 /// a turn starts with. A workbook counts only while the rules let this agent read it without
 /// asking anyone, judged as a `sheet.read` of it would be; any other is skipped and keeps the
-/// version last seen. A reported file's version then counts as seen, so the next call merges
+/// version last seen. A compared file's version then counts as seen, so the next call merges
 /// against it and the next turn does not report the change again. Past
-/// [`MAX_CHANGED_WORKBOOKS`] reports, one more counts the other changed workbooks, which keep
-/// the version last seen for a later turn to report.
+/// [`MAX_CHANGED_WORKBOOKS`] comparisons, whether or not they found a changed cell, one more
+/// reminder counts the other changed workbooks, which keep the version last seen for a later
+/// turn to compare.
 pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<String> {
     let versions = ctx.code.sheets().clone();
     let mut readable = Vec::new();
@@ -879,13 +884,21 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
     };
     smol::unblock(move || {
         let mut reminders = Vec::new();
+        let mut compared = 0;
         let mut more = 0;
         for (seen_as, path, seen) in readable {
-            if reminders.len() < MAX_CHANGED_WORKBOOKS {
-                reminders.extend(session.changed(&seen_as, &path, &seen));
-            } else if read_workbook(&path).is_ok_and(|current| MediaHash::of(&current) != seen) {
-                more += 1;
+            let Ok(current) = read_workbook(&path) else {
+                continue;
+            };
+            if MediaHash::of(&current) == seen {
+                continue;
             }
+            if compared == MAX_CHANGED_WORKBOOKS {
+                more += 1;
+                continue;
+            }
+            compared += 1;
+            reminders.extend(session.changed(&seen_as, &path, &seen, &current));
         }
         if more > 0 {
             let workbooks = match more {
@@ -971,6 +984,8 @@ mod tests {
     const STATE: &str = "state";
     const CALL_ID: &str = "sheet-call";
     const MORE_WORKBOOKS: usize = 2;
+    /// A part IronCalc neither reads nor drops.
+    const UNREAD_PART: &str = "docProps/custom.xml";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
     #[cfg(unix)]
     const MOVED_BOOK: &str = "moved.xlsx";
@@ -1638,20 +1653,67 @@ mod tests {
         assert_eq!(project.session.versions.all(), seen);
     }
 
+    fn unreadable_change() -> String {
+        format!(
+            "{REMINDER_OPEN}{CHANGED_HEADING}{BOOK}{CHANGED_SINCE}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
+        )
+    }
+
     #[test]
-    fn a_turn_start_says_when_a_change_cannot_be_computed() {
+    fn a_turn_start_says_when_a_change_cannot_be_computed_and_keeps_the_version_seen() {
         let mut project = Project::new();
         project.created();
         project.session.engine = Engine::Entry(SHORT);
         let path = project.path(BOOK);
-        fs::write(&path, slow(&fs::read(&path).unwrap())).unwrap();
-        let (seen_as, seen) = project.session.versions.all().remove(0);
+        let current = slow(&fs::read(&path).unwrap());
+        fs::write(&path, &current).unwrap();
+        let seen = project.session.versions.all();
+        let (seen_as, version) = &seen[0];
         assert_eq!(
-            project.session.changed(&seen_as, &path, &seen),
-            Some(format!(
-                "{REMINDER_OPEN}{CHANGED_HEADING}{BOOK}{CHANGED_SINCE}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
-            ))
+            project.session.changed(seen_as, &path, version, &current),
+            Some(unreadable_change())
         );
+        assert_eq!(project.session.versions.all(), seen);
+    }
+
+    /// The version a failed comparison keeps makes the next edit merge with the other side's
+    /// change: here it refuses, as that version is gone from the store.
+    #[test]
+    fn an_edit_after_a_failed_comparison_leaves_the_other_sides_change() {
+        let project = Project::new();
+        project.created();
+        let (_, seen) = project.session.versions.all().remove(0);
+        fs::remove_file(project.session.store.path(&seen)).unwrap();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        assert_eq!(project.changed(), [unreadable_change()]);
+        assert_eq!(
+            project
+                .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}))
+                .unwrap_err(),
+            SheetError::UnknownBase
+        );
+        assert_eq!(project.values("Q1!B2"), json!([[1350.0]]));
+    }
+
+    /// A workbook whose bytes changed but none of its cells costs a comparison all the same.
+    #[test]
+    fn a_turn_start_compares_a_few_changed_workbooks_and_counts_the_rest() {
+        let project = Project::new();
+        for index in 0..MAX_CHANGED_WORKBOOKS + MORE_WORKBOOKS {
+            let name = format!("book{index}.{XLSX_EXTENSION}");
+            project
+                .call(json!({"action": "create", "path": name, "sheets": ["Q1"]}))
+                .unwrap();
+            let path = project.path(&name);
+            fs::write(&path, with_parts(&fs::read(&path).unwrap(), &[UNREAD_PART])).unwrap();
+        }
+        assert_eq!(
+            project.changed(),
+            [format!(
+                "{REMINDER_OPEN}{CHANGED_HEADING}{MORE_WORKBOOKS} more workbooks{CHANGED_SINCE}\n{MORE_CHANGED}{REMINDER_CLOSE}"
+            )]
+        );
+        assert!(project.changed().is_empty());
     }
 
     fn long_cells(column: char, text: &str) -> Map<String, Value> {
