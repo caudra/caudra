@@ -100,11 +100,11 @@ Caudra first builds a worklist without a model. A note goes on it when one of th
 - Something it names is gone: a path, a `make` target, a branch, or a commit it calls unpushed that is now on the main branch.
 - It records a status that goes stale, such as a commit, a version or a plan, and nobody confirmed it for 30 days.
 - Recall named it at least 5 times and nothing ever read it.
-- It is new since the last dream. The 2 older notes nearest it come with it.
+- It is new and no dream has reread it yet. The 2 older notes nearest it come with it.
 
-A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When the worklist is empty, no dream runs and no model is called, unless the [topic index](/docs/memory/#the-topic-index) needs writing. A dream for the index alone runs at most once a day.
+A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A new note that a dream had no room for stays on the worklist until a dream rereads it. A contradicted one stays until a dream rereads it or the note changes, for up to 30 days. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When the worklist is empty, no dream runs and no model is called, unless the [topic index](/docs/memory/#the-topic-index) needs writing. A dream for the index alone runs at most once a day.
 
-When a dream leaves notes on the worklist, the next one starts right away, until the worklist is empty. A due learner run goes first, and a turn you start holds the next dream until the session has been idle for a minute. Dreams stop following each other when one fails or rereads no note, and after 24 dreams in a day. Caudra then looks again 2 hours later, or sooner after a learner run that changed memory.
+When a dream leaves notes on the worklist, the next one starts right away, until the worklist is empty. A due learner run goes first, and a turn you start holds the next dream until the session has been idle for a minute. Dreams stop following each other when one fails, rereads no note or cannot record which notes it reread, and after 24 dreams in a day. Caudra then looks again 2 hours later, or sooner after a learner run that changed memory.
 
 While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether what you said most recently about each note read since the last dream contradicts it. `memory_volatility` takes off the worklist the notes it judges stable, and does not ask about a note again until it changes. By default `memory_still_true` is in `advise`, so it only logs what it finds, and `memory_volatility` is in `enforce`. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
 
@@ -119,6 +119,7 @@ The dreamer runs on the **Dream** model job. It reports at most 12 operations, a
 | `retire` | Deletes a note that no longer holds or that another note covers |
 | `confirm` | Records that the note still holds, without changing it |
 | `keywords` | Gives a note up to 8 [cue words](/docs/memory/#dreams-and-cue-words) |
+| `index` | Rewrites the project's [topic index](/docs/memory/#the-topic-index) |
 
 `retire` and `confirm` cite history references from this project. `revise` cites them too, unless a check of what the note names failed. `merge` joins only notes the worklist found as one group of possible duplicates, and none that `memory_duplicates` judged distinct. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, even in its file on disk, or you forgot it, Caudra leaves the operation out and counts it as conflicted. An operation that fails is counted as failed, and the others still apply. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items.
 

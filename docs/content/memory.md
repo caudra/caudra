@@ -59,7 +59,7 @@ Double borders mark the four lines in the view, and the label on `7+1` says its 
 
 ### Stale lines
 
-A summary line goes stale once a later entry rewrote, deleted or retired half or more of the entries it covers. When nothing else waits to be summarized, Caudra drops up to 2 stale lines of the view at a time, the most stale first, together with every line merged from them, and the Memory model writes them again. The new line names each note a later entry replaced, deleted or retired, with what became of it, such as `flaky-tests: retired`, and gives the rest of its space to what still holds.
+A summary line over 2 or more entries goes stale once half or more of them were rewritten, deleted or retired by an entry the line's writer did not know of. A line over one entry never goes stale, because the next version has a line of its own. When nothing else waits to be summarized, Caudra drops up to 2 stale lines of the view at a time, the most stale first, together with the lines merged from them that are stale by the same rule, and the Memory model writes them again. It drops at most 8 stale view lines an hour. The new line names each note a later entry replaced, deleted or retired, with what became of it, such as `flaky-tests: retired`, and gives the rest of its space to what still holds.
 
 ## The view
 
@@ -130,9 +130,9 @@ A project whose view no longer fits a line per entry can keep a topic index at t
 index|releasing: cut a release, bump the version and publish the crates -> release.md, changelog.md
 ```
 
-[Dreams](/docs/learning/#dreams) write the index. A row may name only a note read in at least 2 sessions, or one that a current row already names. The index holds at most 40 rows and 4 KiB, which come out of the view's 32 KiB, so the summary lines fold into the room left. A row goes stale when a note it names changes, and leaves the view until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream once a day.
+[Dreams](/docs/learning/#dreams) write the index from the project's own notes. A row may name only a note read in at least 2 sessions, or one that a current row already names. A dream that rereads collection notes leaves the index alone, so their text never reaches it. The index holds at most 16 rows and 4 KiB, and at most half the view. Its bytes come out of the view's 32 KiB, so the summary lines fold into the room left. Caudra binds each row to the version of each note the dream was shown, and leaves out a row over a note that changed while the dream ran. A row goes stale when a note it names changes later. A stale row leaves the view and recall until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream once a day. Undoing a dream in `/learn` drops the rows it wrote.
 
-Recall reads the index too. With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine picks up to 3 rows for the request, each scored at or above `index_confidence`, 0.5 by default. When the feature is off or the engine fails, recall takes the 3 rows that share the most words with the request instead. The notes of the rows taken join the notes recall weighs, ahead of the word matches, and `memory_recall` then judges each note as usual. The index changes only when the view is taken again, never mid-session.
+Recall reads the index too. With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine judges every current row and picks up to 3 for the request, each scored at or above `index_confidence`, 0.5 by default. When the feature is off or the engine fails, recall takes the 3 rows that share the most words with the request instead. The notes of the rows taken join the notes recall weighs, ahead of the word matches, and `memory_recall` then judges each note as usual. The rows in the view change only when the view is taken again, but recall reads the current rows at each request, so it can use rows a dream wrote mid-session.
 
 The index is off by default:
 
@@ -141,7 +141,7 @@ The index is off by default:
 index = true
 ```
 
-On a 32-note test project with a 2 KiB view, the index brought 29 of the 30 notes its requests needed into recall, where the plain notes and the summary tree each brought 15, and it named no wrong notes. It also added an engine call to each recall, which took the median recall from 0.4 to 1.9 seconds.
+We measured recall on a synthetic project of 32 notes. One dream wrote 10 rows from 43 earlier sessions, and we scored 23 new requests on the notes each one needed. Recall without the index scored nDCG@3 0.615. With rows taken by shared words, as when `memory_index` is off, it scored 0.633, and with the rows the engine picked, 0.758. No setting named a note that a request did not need. The engine's pick adds a call to each recall, which took the median recall from 0.5 to 1.8 seconds.
 
 ## When the view changes
 
@@ -314,4 +314,4 @@ A click selects a row, and a click on a chevron expands or collapses it. The whe
 
 Forgetting blanks the text of every version of the note in the journal and removes the note file. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
 
-The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. It also drops what `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection. A session transcript that read the note keeps its copy, and so does a view that a running session captured earlier.
+The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. It also drops what `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection. A dream still running over that project or collection saves no transcript and changes nothing. A session transcript that read the note keeps its copy, and so does a view that a running session captured earlier.
