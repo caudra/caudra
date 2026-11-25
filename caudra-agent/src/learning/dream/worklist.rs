@@ -4,7 +4,7 @@
 //! often and never read, and notes new since the last dream beside the older
 //! notes nearest them. An empty worklist means no dream runs.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use caudra_storage::memory_journal::{Access, Entry, EntryOrigin};
@@ -102,6 +102,10 @@ pub struct Candidate {
     pub detail: String,
     /// Notes shown with it: its cluster, or the older notes nearest it.
     pub beside: Vec<String>,
+    /// Of a duplicate cluster, whether a quick judgement found each note
+    /// beside it a duplicate of it or superseding it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub judged: BTreeMap<String, bool>,
 }
 
 pub struct Inputs<'a> {
@@ -132,6 +136,7 @@ pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
                     source,
                     detail,
                     beside,
+                    judged: BTreeMap::new(),
                 },
             ));
         }

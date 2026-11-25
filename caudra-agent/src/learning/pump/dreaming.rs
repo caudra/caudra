@@ -21,14 +21,14 @@ use super::{
     BOOTSTRAP_WINDOW, CONFLICT, DAILY_CAP, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
     MAX_RUNS_PER_DAY, MIN_INTERVAL, PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, millis,
 };
-use crate::decisions::memory_dream::{Bearing, NoteText};
+use crate::decisions::memory_dream::{Bearing, NoteText, Relation};
 use crate::decisions::{DecisionFeature, Decisions};
 use crate::history::HistoryStore;
 use crate::learning::apply::{Contradiction, Dropped, RunCounts};
 use crate::learning::dream::anchors::Anchors;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
-use crate::learning::dream::{self, Place, ShownNote};
+use crate::learning::dream::{self, Cluster, Place, ShownNote};
 use crate::learning::runner::{self, RUN_TIMEOUT};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::search::{name_words, significant_words};
@@ -471,6 +471,10 @@ impl Shared {
                     .memory_relation(note_text(older), note_text(newer), &context)
                     .await
                 {
+                    candidate.judged.insert(
+                        address.clone(),
+                        matches!(relation, Relation::Duplicate | Relation::Supersedes),
+                    );
                     judged.push(format!("`{address}` {}", relation.as_str()));
                 }
             }
@@ -524,6 +528,24 @@ async fn claim(
             )
         })
         .collect();
+    let clusters: HashMap<String, Cluster> = picked
+        .iter()
+        .filter(|candidate| candidate.source == Source::Duplicate)
+        .flat_map(|candidate| {
+            let cluster = |judged| Cluster {
+                head: candidate.address.clone(),
+                judged,
+            };
+            iter::once((candidate.address.clone(), cluster(None))).chain(
+                candidate.beside.iter().map(move |address| {
+                    (
+                        address.clone(),
+                        cluster(candidate.judged.get(address).copied()),
+                    )
+                }),
+            )
+        })
+        .collect();
     let places = places.to_vec();
     let until = now + millis(LEASE);
     smol::unblock(move || {
@@ -555,6 +577,7 @@ async fn claim(
                 let mut note =
                     ShownNote::new(place.clone(), entry.meta.name, entry.body, note_cues);
                 note.failed_check = failed;
+                note.cluster = clusters.get(&address).cloned();
                 shown.insert(address, note);
             }
         }

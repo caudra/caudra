@@ -63,6 +63,8 @@ fn push_note(prompt: &mut String, note: &ShownNote) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::learning::dream::Place;
 
@@ -99,6 +101,7 @@ mod tests {
             source: Source::Duplicate,
             detail: String::new(),
             beside: vec![NEWER.to_owned()],
+            judged: BTreeMap::new(),
         }];
 
         let prompt = prompt(&picked, &shown);

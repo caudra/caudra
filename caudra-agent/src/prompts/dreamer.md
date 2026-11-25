@@ -20,19 +20,21 @@ nearest it.
 - What the user said outweighs what the assistant said.
 - When you find no evidence either way, the note stays as it is. List it under `unresolved` with
   what you could not settle. Never retire a note because you found nothing about it.
-- A failed check shown with a note is evidence of its own: the path, target or branch it names is
-  gone, or the commit it calls unpushed is on the main branch.
+- A failed check shown with a note is reason to revise it: the path, target or branch it names is
+  gone, or the commit it calls unpushed is on the main branch. It is not reason enough to retire it.
 
 ## Operations
 
 Report at most 12. Each names notes by the address shown in its heading. `revise`, `retire` and
 `confirm` cite in `evidence` the history references that support them; a failed check shown with
-the note is enough for `revise` and `retire`.
+the note is enough for `revise`, never for `retire`. Caudra drops any operation on a note you list
+under `unresolved`.
 
 - `revise {name, content}`: rewrite one note whole. Keep everything that still holds.
 - `merge {from, into, content}`: fold the notes in `from` into `into`, which may be one of them or
-  a new name in the same place. Keep every distinct caveat, example and exception of each note;
-  merging loses nothing but repetition. The notes in `from` other than `into` are retired.
+  a new name in the same place. Merge only notes shown together as possible duplicates. Keep every
+  distinct caveat, example and exception of each note; merging loses nothing but repetition. The
+  notes in `from` other than `into` are retired.
 - `retire {name}`: take a note out of the view and recall when it no longer holds or another note
   says all of it. Its history stays, and the user can revert it.
 - `confirm {name}`: the history shows the note still holds. Nothing changes but when it was last

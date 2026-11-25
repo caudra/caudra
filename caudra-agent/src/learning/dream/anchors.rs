@@ -5,6 +5,7 @@
 //! runs a bounded number of times per worklist.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +22,9 @@ const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
 const MAKEFILE: &str = "Makefile";
 const MAKE_INCLUDE_SUFFIX: &str = ".mk";
 const MAKE_INCLUDE_DIRS: [&str; 2] = [".", "scripts"];
+const MAKE_INCLUDE: [&str; 3] = ["include ", "-include ", "sinclude "];
+/// What makes an included file's name one this cannot follow.
+const MAKE_UNFOLLOWED: &[char] = &['$', '*', '?', '['];
 const HOME_PREFIX: &str = "~/";
 const URL_MARK: &str = "://";
 const PATTERN_CHARACTERS: &[char] = &['*', '?', '{', '}', '<', '>', '$', ' ', '|', '[', ']', '#'];
@@ -171,12 +175,12 @@ impl<'a> Anchors<'a> {
             .map(|variable| format!("the Makefile never reads `{variable}`"))
     }
 
+    /// A commit a line calls unpushed or in progress that main now holds.
     fn merged_commit(&self, body: &str) -> Option<String> {
-        if !STATUS.is_match(body) {
-            return None;
-        }
         let (git, main) = (self.git?, self.main.as_deref()?);
-        commits(body)
+        body.lines()
+            .filter(|line| STATUS.is_match(line))
+            .flat_map(commits)
             .find(|hash| self.spend() && git.is_ancestor(hash, main).unwrap_or(false))
             .map(|hash| format!("commit {hash} is on {main} now"))
     }
@@ -203,22 +207,50 @@ impl<'a> Anchors<'a> {
     }
 }
 
-/// The Makefile and the `.mk` files beside it or under `scripts/`, joined.
+/// The Makefile, the `.mk` files beside it or under `scripts/`, and the files
+/// they include, joined. `None` when an include names a file this cannot
+/// read, so no check claims a target or variable is gone.
 fn makefiles(root: &Path) -> Option<String> {
-    let mut text = fs::read_to_string(root.join(MAKEFILE)).ok()?;
+    let mut queue = vec![root.join(MAKEFILE)];
     for dir in MAKE_INCLUDE_DIRS {
         let Ok(entries) = fs::read_dir(root.join(dir)) else {
             continue;
         };
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(MAKE_INCLUDE_SUFFIX)
-            {
-                text.extend(fs::read_to_string(entry.path()));
+        queue.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(MAKE_INCLUDE_SUFFIX)
+                })
+                .map(|entry| entry.path()),
+        );
+    }
+    let mut read = HashSet::new();
+    let mut text = String::new();
+    while let Some(path) = queue.pop() {
+        if !read.insert(path.clone()) {
+            continue;
+        }
+        let file = fs::read_to_string(&path).ok()?;
+        for line in file.lines() {
+            let Some(included) = MAKE_INCLUDE
+                .iter()
+                .find_map(|directive| line.strip_prefix(directive))
+            else {
+                continue;
+            };
+            for name in included.split_whitespace() {
+                if name.contains(MAKE_UNFOLLOWED) {
+                    return None;
+                }
+                queue.push(root.join(name));
             }
         }
+        text.push_str(&file);
+        text.push('\n');
     }
     Some(text)
 }
@@ -235,13 +267,23 @@ fn holds(file: &str, path: &str) -> bool {
     at(0) || file.match_indices('/').any(|(slash, _)| at(slash + 1))
 }
 
-/// Whether a rule line of `make` names `target` before its colon.
+/// Whether `make` may build `target`: a rule names it or a pattern rule
+/// matches it, or a rule's targets come from a variable this cannot expand.
 fn has_target(make: &str, target: &str) -> bool {
     make.lines()
         .filter(|line| !line.starts_with(['\t', '#']))
         .filter_map(|line| line.split_once(':'))
         .filter(|(targets, _)| !targets.contains('='))
-        .any(|(targets, _)| targets.split_whitespace().any(|named| named == target))
+        .flat_map(|(targets, _)| targets.split_whitespace())
+        .any(|named| {
+            named == target
+                || named.contains('$')
+                || named.split_once('%').is_some_and(|(prefix, suffix)| {
+                    target.len() > prefix.len() + suffix.len()
+                        && target.starts_with(prefix)
+                        && target.ends_with(suffix)
+                })
+        })
 }
 
 #[cfg(test)]
@@ -251,7 +293,7 @@ mod tests {
     use super::*;
     use crate::worktree::git::fixture::{Repository, git};
 
-    const MAKEFILE_TEXT: &str = ".PHONY: check\ncheck:\n\tcargo check $(ARGS)\nlint test: check\n";
+    const MAKEFILE_TEXT: &str = ".PHONY: check\ncheck:\n\tcargo check $(ARGS)\nlint test: check\ntest-%:\n\tcargo test $*\n";
 
     fn repository() -> Repository {
         let repository = Repository::new();
@@ -275,6 +317,7 @@ mod tests {
     #[test_case("Run `target/debug/caudra`.", None ; "a_path_git_does_not_track")]
     #[test_case("Run `make lint ARGS=-q`.", None ; "a_target_and_a_variable")]
     #[test_case("Run `make docs`.", Some("the Makefile has no `docs` target") ; "a_missing_target")]
+    #[test_case("Run `make test-agent`.", None ; "a_pattern_target")]
     #[test_case("Run `make check FAST=1`.", Some("the Makefile never reads `FAST`") ; "a_missing_variable")]
     #[test_case("Work on branch `feature` next.", Some("branch `feature` is gone") ; "a_gone_branch")]
     #[test_case("Work on branch `main` next.", None ; "a_branch_that_exists")]
@@ -297,6 +340,26 @@ mod tests {
 
         assert_eq!(failed, Some(format!("commit {commit} is on main now")));
         assert_eq!(anchors.failed(&format!("Commit {commit} fixed it.")), None);
+        assert_eq!(
+            anchors.failed(&format!("Commit {commit} fixed it.\nThe WIP is elsewhere.")),
+            None
+        );
+    }
+
+    #[test_case("", Some("the Makefile has no `site` target") ; "no_include")]
+    #[test_case("include mk/site.make\n", None ; "an_include_it_reads")]
+    #[test_case("-include $(CONFIG)\n", None ; "an_include_it_cannot_follow")]
+    #[test_case("include mk/missing.make\n", None ; "an_include_that_is_missing")]
+    fn an_included_makefile_is_followed_or_nothing_is_flagged(include: &str, failed: Option<&str>) {
+        let repository = repository();
+        let root = &repository.root;
+        fs::create_dir(root.join("mk")).unwrap();
+        fs::write(root.join("mk/site.make"), "site:\n\tmdbook build\n").unwrap();
+        fs::write(root.join(MAKEFILE), format!("{include}{MAKEFILE_TEXT}")).unwrap();
+
+        let found = Anchors::new(root).failed("Run `make site`.");
+
+        assert_eq!(found.as_deref(), failed);
     }
 
     #[test_case("Commit 1a2b3c4 is the fix.", true ; "a_hash")]

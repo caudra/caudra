@@ -32,7 +32,12 @@ pub const MALFORMED: &str = "not a valid operation";
 pub const TWO_PLACES: &str = "merges notes from different places";
 pub const EXISTS: &str = "would overwrite a note the dream was not shown";
 pub const BAD_CUES: &str = "cue words must be 1 to 8 short single-line words";
-pub const UNSUPPORTED: &str = "no history evidence and no failed check backs it";
+pub const UNSUPPORTED: &str = "cites no history that bears on it";
+pub const NOT_DUPLICATES: &str = "merges notes that were not shown as one duplicate cluster";
+pub const JUDGED_DISTINCT: &str = "merges a note judged no duplicate of the rest";
+pub const UNSETTLED: &str = "changes a note the dream left unresolved";
+/// What a merge's provenance records the cluster it came from as.
+pub const CLUSTER_PREFIX: &str = "duplicates: ";
 
 /// The shape a dreaming run reports in, given to it as its `output_schema`.
 pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -185,6 +190,11 @@ pub fn validate(
     evidence: &Evidence,
 ) -> DreamPlan {
     let mut plan = DreamPlan::default();
+    let unresolved: HashSet<&str> = report
+        .unresolved
+        .iter()
+        .map(|unresolved| unresolved.name.as_str())
+        .collect();
     let mut touched: HashSet<String> = HashSet::new();
     for raw in &report.ops {
         plan.proposed += 1;
@@ -197,7 +207,16 @@ pub fn validate(
         };
         let checked = match plan.ops.len() >= MAX_OPS {
             true => Err(OVER_CAP),
-            false => check(&op, shown, exists, evidence, &touched),
+            false => {
+                check(&op, shown, exists, evidence, &touched).and_then(|planned| {
+                    match planned.changes.iter().any(|change| {
+                        unresolved.contains(planned.place.address(&change.name).as_str())
+                    }) {
+                        true => Err(UNSETTLED),
+                        false => Ok(planned),
+                    }
+                })
+            }
         };
         match checked {
             Ok(planned) => {
@@ -238,7 +257,6 @@ fn check(
         shown.get(address).ok_or(NOT_SHOWN)
     };
     let cited = |cited: &[String]| evidence.sessions(cited).1;
-    let backed = |note: &ShownNote, cited: &[String]| !cited.is_empty() || note.failed_check;
     match op {
         Op::Revise {
             name,
@@ -248,7 +266,7 @@ fn check(
             let note = note(name)?;
             let content = checked_content(content)?;
             let cited = cited(evidence);
-            if !backed(note, &cited) {
+            if cited.is_empty() && !note.failed_check {
                 return Err(NO_EVIDENCE);
             }
             Ok(PlannedOp {
@@ -285,7 +303,8 @@ fn check(
             if target.is_some_and(|target| target.place != place) {
                 return Err(TWO_PLACES);
             }
-            let cited = cited(evidence);
+            one_cluster(sources.iter().copied().chain(target))?;
+            let mut cited = cited(evidence);
             let into_name = match target {
                 Some(target) => target.name.clone(),
                 None => new_name(&place, into)?,
@@ -306,10 +325,17 @@ fn check(
                 after: Some(content),
                 evidence: evidence_json(&cited),
             }];
-            for source in sources {
+            for source in &sources {
                 changes.push(remove(source));
                 edits.push(edit(source, None, &cited));
             }
+            let mut merged: Vec<String> = sources
+                .iter()
+                .chain(target.as_slice())
+                .map(|note| note.place.address(&note.name))
+                .collect();
+            merged.sort();
+            cited.push(format!("{CLUSTER_PREFIX}{}", merged.join(", ")));
             Ok(PlannedOp {
                 kind: OpKind::Merge,
                 place,
@@ -321,7 +347,7 @@ fn check(
         Op::Retire { name, evidence } => {
             let note = note(name)?;
             let cited = cited(evidence);
-            if !backed(note, &cited) {
+            if cited.is_empty() {
                 return Err(UNSUPPORTED);
             }
             Ok(PlannedOp {
@@ -380,6 +406,22 @@ fn check(
             })
         }
     }
+}
+
+/// Whether every note of a merge was shown in one duplicate cluster, none of
+/// them judged distinct from the rest.
+fn one_cluster<'a>(notes: impl Iterator<Item = &'a ShownNote>) -> Result<(), &'static str> {
+    let mut head = None;
+    for note in notes {
+        let cluster = note.cluster.as_ref().ok_or(NOT_DUPLICATES)?;
+        if *head.get_or_insert(cluster.head.as_str()) != cluster.head {
+            return Err(NOT_DUPLICATES);
+        }
+        if cluster.judged == Some(false) {
+            return Err(JUDGED_DISTINCT);
+        }
+    }
+    head.map(|_| ()).ok_or(MALFORMED)
 }
 
 fn checked_content(content: &str) -> Result<String, &'static str> {

@@ -93,8 +93,11 @@ pub struct ShownNote {
     pub hash: [u8; 32],
     pub place: Place,
     pub cues: Vec<String>,
-    /// A cheap check of what it names failed, which backs a change on its own.
+    /// A cheap check of what it names failed, which backs a revision on its
+    /// own.
     pub failed_check: bool,
+    /// The duplicate cluster it was shown in, the only notes it may merge with.
+    pub cluster: Option<Cluster>,
 }
 
 impl ShownNote {
@@ -106,8 +109,19 @@ impl ShownNote {
             place,
             cues,
             failed_check: false,
+            cluster: None,
         }
     }
+}
+
+/// A duplicate cluster as one of its notes sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cluster {
+    /// The address of the note the others were found beside.
+    pub head: String,
+    /// Whether a quick judgement found this note a duplicate of the head, or
+    /// superseding it; `None` when nothing judged it.
+    pub judged: Option<bool>,
 }
 
 /// The places a dream rereads: the project's memory, and the collections the
@@ -329,7 +343,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::report::{DreamReport, validate};
+    use super::report::{
+        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, NOT_DUPLICATES, UNSETTLED, UNSUPPORTED,
+        Unresolved, validate,
+    };
     use super::*;
     use crate::learning::apply::Evidence;
     use crate::memory::store::Source;
@@ -391,12 +408,36 @@ mod tests {
                 .into_iter()
                 .map(|name| {
                     let body = self.body(name).unwrap();
-                    (
-                        name.to_owned(),
-                        ShownNote::new(Place::Project, name.to_owned(), body, Vec::new()),
-                    )
+                    let mut shown =
+                        ShownNote::new(Place::Project, name.to_owned(), body, Vec::new());
+                    shown.cluster = (name != STALE).then(|| Cluster {
+                        head: KEPT.to_owned(),
+                        judged: None,
+                    });
+                    (name.to_owned(), shown)
                 })
                 .collect()
+        }
+
+        fn plan(
+            &self,
+            op: serde_json::Value,
+            shown: &HashMap<String, ShownNote>,
+            unresolved: &[&str],
+        ) -> DreamPlan {
+            let report = DreamReport {
+                ops: vec![op],
+                unresolved: unresolved
+                    .iter()
+                    .map(|name| Unresolved {
+                        name: (*name).to_owned(),
+                        reason: String::new(),
+                    })
+                    .collect(),
+                ..DreamReport::default()
+            };
+            let exists: HashSet<String> = shown.keys().cloned().collect();
+            validate(&report, shown, &exists, &self.evidence)
         }
 
         fn body(&self, name: &str) -> Option<String> {
@@ -498,6 +539,85 @@ mod tests {
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_merge_outside_one_duplicate_cluster_is_refused() {
+        let fixture = Fixture::new();
+        let shown = fixture.shown();
+
+        let plan = fixture.plan(
+            json!({"op": "merge", "from": [KEPT, STALE], "into": KEPT,
+                "content": MERGED_BODY, "evidence": fixture.cited}),
+            &shown,
+            &[],
+        );
+
+        assert_eq!(plan.dropped[0].reason, NOT_DUPLICATES);
+    }
+
+    #[test]
+    fn a_merge_of_notes_judged_distinct_is_refused() {
+        let fixture = Fixture::new();
+        let mut shown = fixture.shown();
+        shown.get_mut(DUPLICATE).unwrap().cluster = Some(Cluster {
+            head: KEPT.to_owned(),
+            judged: Some(false),
+        });
+        shown.remove(STALE);
+
+        let plan = fixture.plan(
+            json!({"op": "merge", "from": [KEPT, DUPLICATE], "into": KEPT, "content": MERGED_BODY}),
+            &shown,
+            &[],
+        );
+
+        assert_eq!(plan.dropped[0].reason, JUDGED_DISTINCT);
+    }
+
+    #[test]
+    fn a_merge_without_history_records_its_cluster() {
+        let fixture = Fixture::new();
+        let mut shown = fixture.shown();
+        shown.remove(STALE);
+
+        let plan = fixture.plan(
+            json!({"op": "merge", "from": [DUPLICATE], "into": KEPT, "content": MERGED_BODY}),
+            &shown,
+            &[],
+        );
+
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        assert_eq!(
+            plan.ops[0].evidence,
+            [format!("{CLUSTER_PREFIX}{KEPT}, {DUPLICATE}")]
+        );
+    }
+
+    #[test]
+    fn a_retire_on_a_failed_check_alone_is_refused() {
+        let fixture = Fixture::new();
+        let mut shown = fixture.shown();
+        shown.get_mut(STALE).unwrap().failed_check = true;
+
+        let plan = fixture.plan(json!({"op": "retire", "name": STALE}), &shown, &[]);
+
+        assert_eq!(plan.dropped[0].reason, UNSUPPORTED);
+    }
+
+    #[test]
+    fn an_operation_on_an_unresolved_note_is_refused() {
+        let fixture = Fixture::new();
+        let shown = fixture.shown();
+
+        let plan = fixture.plan(
+            json!({"op": "revise", "name": DUPLICATE, "content": REVISED_BODY,
+                "evidence": fixture.cited}),
+            &shown,
+            &[DUPLICATE],
+        );
+
+        assert_eq!(plan.dropped[0].reason, UNSETTLED);
     }
 
     #[test]
