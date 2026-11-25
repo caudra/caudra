@@ -745,6 +745,7 @@ impl MemoryJournal {
             transaction.execute("DELETE FROM memory_entries WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
         transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
+        transaction.execute("DELETE FROM memory_dream_days WHERE scope = ?1", [scope])?;
         for table in NOTE_SIDE_TABLES {
             transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
         }

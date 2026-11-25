@@ -26,6 +26,7 @@ const GROUP_OPERATION: &str = "memory group apply";
 const RECOVER_OPERATION: &str = "memory group recover";
 const CLAIM_OPERATION: &str = "memory note claim";
 const PROPOSE_OPERATION: &str = "memory group propose";
+const DREAM_DAY_OPERATION: &str = "memory dream day";
 const CUES_FIELD: &str = "note cues";
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
@@ -52,6 +53,10 @@ CREATE TABLE memory_claims (
     run_id   INTEGER NOT NULL,
     until_ms INTEGER NOT NULL,
     PRIMARY KEY(scope, name)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_dream_days (
+    scope      TEXT PRIMARY KEY,
+    dreamed_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE learning_edits ADD COLUMN op INTEGER;
 ALTER TABLE learning_edits ADD COLUMN proposal TEXT;
@@ -293,6 +298,36 @@ impl MemoryJournal {
             )?
             .query_and_then(params![scope, run_id, now_ms], |row| Ok(row.get(0)?))?
             .collect()
+    }
+
+    /// Whether a dream took `scope` at or after `since_ms`.
+    pub fn dreamed_since(&self, scope: &str, since_ms: i64) -> Result<bool, MemoryJournalError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM memory_dream_days WHERE scope = ?1 AND dreamed_ms >= ?2",
+                params![scope, since_ms],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Takes `scope` for a dream at `now_ms` unless one took it at or after
+    /// `since_ms`. False when one did.
+    pub fn take_dream_day(
+        &self,
+        scope: &str,
+        now_ms: i64,
+        since_ms: i64,
+    ) -> Result<bool, MemoryJournalError> {
+        Ok(self.write_one(
+            DREAM_DAY_OPERATION,
+            "INSERT INTO memory_dream_days (scope, dreamed_ms) VALUES (?1, ?2) \
+             ON CONFLICT(scope) DO UPDATE SET dreamed_ms = excluded.dreamed_ms \
+             WHERE dreamed_ms < ?3",
+            params![scope, now_ms, since_ms],
+        )? > 0)
     }
 
     /// Records `edits` as operation `op` of run `run_id`, proposed for the
@@ -726,6 +761,17 @@ mod tests {
             Some(LATER_MS)
         );
         assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));
+    }
+
+    #[test]
+    fn a_scope_dreams_once_a_day() {
+        let (_root, journal) = journal();
+
+        assert!(journal.take_dream_day(SCOPE, NOW_MS, 0).unwrap());
+        assert!(!journal.take_dream_day(SCOPE, LATER_MS, NOW_MS).unwrap());
+        assert!(journal.dreamed_since(SCOPE, NOW_MS).unwrap());
+        assert!(journal.take_dream_day(SCOPE, LATER_MS, LATER_MS).unwrap());
+        assert!(!journal.dreamed_since(SCOPE, LATER_MS + 1).unwrap());
     }
 
     #[test]

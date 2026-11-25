@@ -28,7 +28,7 @@ use crate::learning::apply::{Contradiction, Dropped, RunCounts};
 use crate::learning::dream::anchors::Anchors;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
-use crate::learning::dream::{self, Cluster, Place, ShownNote};
+use crate::learning::dream::{self, COLLECTION_DREAM_EVERY_MS, Cluster, Place, Reach, ShownNote};
 use crate::learning::runner::{self, RUN_TIMEOUT};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::search::{name_words, significant_words};
@@ -52,7 +52,7 @@ const HISTORY_KINDS: [HistoryKind; 1] = [HistoryKind::User];
 
 /// What a dream reads before it decides to run.
 struct Ground {
-    places: Vec<(Place, Arc<MemoryStore>)>,
+    reach: Reach,
     notes: Vec<Note>,
     contradicted: HashMap<String, String>,
     held: HashSet<String>,
@@ -101,16 +101,17 @@ impl Shared {
             return Ok(());
         }
         let ground = {
-            let (state, config, cwd) = (
+            let (state, config, no_global_memory, cwd) = (
                 self.deps.state.clone(),
-                self.host.config.memory.clone(),
+                self.deps.host.config.memory.clone(),
+                self.deps.host.config.no_global_memory,
                 self.deps.cwd.clone(),
             );
             smol::unblock(move || {
-                let places = dream::places(memory, &state, &config, &cwd);
-                let notes = worklist::notes(&places)?;
+                let reach = dream::reach(memory, &state, &config, no_global_memory, &cwd, now);
+                let notes = worklist::notes(&reach.places)?;
                 let mut held = HashSet::new();
-                for (place, store) in &places {
+                for (place, store) in &reach.places {
                     let claimed = store
                         .journal()
                         .claimed(store.scope(), 0, now)
@@ -118,7 +119,7 @@ impl Shared {
                     held.extend(claimed.iter().map(|name| place.address(name)));
                 }
                 Ok::<_, LearnError>(Ground {
-                    places,
+                    reach,
                     notes,
                     contradicted: contradicted_notes(&contradicted),
                     held,
@@ -194,7 +195,7 @@ impl Shared {
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
-        let claimed = claim(&ground.places, &picked, begun.id, now).await;
+        let claimed = claim(&ground.reach.places, &picked, begun.id, now).await;
         let finished = match claimed {
             Ok(shown) if !shown.is_empty() => {
                 self.dream_run(begun.id, &picked, shown, &ground).await
@@ -202,7 +203,7 @@ impl Shared {
             Ok(_) => idle_dream(),
             Err(error) => failed_dream(error.to_string(), String::new(), 0, None),
         };
-        let places = ground.places.clone();
+        let places = ground.reach.places.clone();
         let released = smol::unblock(move || {
             places
                 .iter()
@@ -298,7 +299,8 @@ impl Shared {
         };
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
         let plan = report::validate(&report, &shown, &exists, &evidence);
-        let stores: HashMap<Place, Arc<MemoryStore>> = ground.places.iter().cloned().collect();
+        let stores: HashMap<Place, Arc<MemoryStore>> =
+            ground.reach.places.iter().cloned().collect();
         let mut dropped = plan.dropped.clone();
         dropped.extend(report.unresolved.iter().map(|unresolved| Dropped {
             target: UNRESOLVED.to_owned(),
@@ -354,6 +356,7 @@ impl Shared {
             .iter()
             .filter(|note| note.access.last_read_ms.is_some_and(|read| read > since))
             .filter(|note| !ground.contradicted.contains_key(&note.address()))
+            .filter(|note| ground.reach.decides(&note.place))
             .collect();
         read.sort_by_key(|note| Reverse(note.access.last_read_ms));
         read.truncate(MAX_STILL_TRUE);
@@ -422,6 +425,11 @@ impl Shared {
         let volatile = candidates
             .iter()
             .filter(|candidate| candidate.source == Source::Volatile)
+            .filter(|candidate| {
+                notes
+                    .get(&candidate.address)
+                    .is_some_and(|note| ground.reach.decides(&note.place))
+            })
             .take(MAX_VOLATILITY);
         for candidate in volatile {
             let Some(note) = notes.get(&candidate.address) else {
@@ -461,7 +469,10 @@ impl Shared {
             .iter_mut()
             .filter(|candidate| candidate.source == Source::Duplicate)
         {
-            let Some(older) = notes.get(&candidate.address) else {
+            let Some(older) = notes
+                .get(&candidate.address)
+                .filter(|older| ground.reach.decides(&older.place))
+            else {
                 continue;
             };
             let mut judged = Vec::new();
@@ -558,6 +569,16 @@ async fn claim(
                 .filter_map(|(address, _)| place.name_in(address).map(str::to_owned))
                 .collect();
             if names.is_empty() {
+                continue;
+            }
+            let day_taken = match place {
+                Place::Project => true,
+                Place::Collection(_) => store
+                    .journal()
+                    .take_dream_day(store.scope(), now, now - COLLECTION_DREAM_EVERY_MS)
+                    .map_err(MemoryError::from)?,
+            };
+            if !day_taken {
                 continue;
             }
             let claimed: HashSet<String> = store

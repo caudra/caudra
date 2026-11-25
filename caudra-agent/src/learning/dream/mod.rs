@@ -25,7 +25,7 @@ use tracing::warn;
 use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp};
 use super::apply::{GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use crate::memory::global;
-use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
+use crate::memory::store::{MemoryError, MemoryStore, Source, journal_body, now_ms};
 
 pub const MARKDOWN_SUFFIX: &str = ".md";
 
@@ -128,30 +128,62 @@ pub struct Cluster {
     pub judged: Option<bool>,
 }
 
-/// The places a dream rereads: the project's memory, and the collections the
-/// project sees when they live on this machine only. Collections kept in
-/// `[memory] global_dir` may be shared with other machines, so no dream
-/// rewrites them.
-pub fn places(
+/// How long a collection waits between dreams, whichever project dreams it.
+pub const COLLECTION_DREAM_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What a dream may reread and rewrite, and which of it the decision engine
+/// may read. Every rule global memory sets for dreams is in [`reach`].
+pub struct Reach {
+    pub places: Vec<(Place, Arc<MemoryStore>)>,
+    collection_decisions: bool,
+}
+
+impl Reach {
+    /// Whether the decision engine may read notes in `place`.
+    pub fn decides(&self, place: &Place) -> bool {
+        match place {
+            Place::Project => true,
+            Place::Collection(_) => self.collection_decisions,
+        }
+    }
+}
+
+/// The places a dream of the project at `cwd` reaches: its own memory, and
+/// the collection it writes global notes to, when
+/// - the session reads global memory at all (`no_global_memory` is off),
+/// - the collection lives on this machine only, not in `[memory] global_dir`
+///   where other machines may share it,
+/// - the project's own notes are on this machine, not in a document store,
+/// - and no dream took the collection within a day, from any project.
+///
+/// The decision engine reads a collection's notes only with
+/// `[memory] global_decisions`.
+pub fn reach(
     project: Arc<MemoryStore>,
     state: &StateDir,
     config: &MemoryConfig,
+    no_global_memory: bool,
     cwd: &Path,
-) -> Vec<(Place, Arc<MemoryStore>)> {
+    now_ms: i64,
+) -> Reach {
+    let local = matches!(project.source(), Source::Local(_));
     let mut places = vec![(Place::Project, project)];
-    if config.global_dir.is_none() {
-        places.extend(
-            global::visible(config, cwd)
-                .into_iter()
-                .filter_map(|collection| {
-                    let store = MemoryStore::global(state, &collection, None).ok()?;
-                    store
-                        .available()
-                        .then_some((Place::Collection(collection), store))
-                }),
-        );
+    let target = global::visible(config, cwd)
+        .into_iter()
+        .next()
+        .filter(|_| !no_global_memory && config.global_dir.is_none() && local);
+    places.extend(target.and_then(|collection| {
+        let store = MemoryStore::global(state, &collection, None).ok()?;
+        let dreamed = store
+            .journal()
+            .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
+            .unwrap_or(true);
+        (store.available() && !dreamed).then_some((Place::Collection(collection), store))
+    }));
+    Reach {
+        places,
+        collection_decisions: config.global_decisions,
     }
-    places
 }
 
 /// Applies each planned operation as run `run`'s, written by `model`, in the
@@ -425,8 +457,11 @@ mod tests {
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::DREAM;
+    use caudra_storage::local_documents::LocalDocumentStore;
+    use caudra_workspace::ProjectKey;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::report::{
         CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, NOT_DUPLICATES, UNSETTLED, UNSUPPORTED,
@@ -434,7 +469,7 @@ mod tests {
     };
     use super::*;
     use crate::learning::apply::Evidence;
-    use crate::memory::store::Source;
+    use crate::memory::global::tests::rules;
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
@@ -451,6 +486,12 @@ mod tests {
     const CUE: &str = "compile";
     const MODEL: &str = "dreamer-model";
     const SESSION: &str = "ses_writer";
+    const TARGET: &str = "work";
+    const ALSO_SEEN: &str = "team";
+    const PROJECT_PATTERN: &str = "/work/**";
+    const SHARED_DIR: &str = "synced";
+    const DOCUMENT_PROJECT: &str = "remote-project";
+    const NOW_MS: i64 = 1_800_000_000_000;
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -876,6 +917,90 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(KEPT)).unwrap(), KEPT_BODY);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Session {
+        Local,
+        SharedCollections,
+        NoGlobalMemory,
+        DocumentStore,
+        DreamedToday,
+    }
+
+    #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
+    #[test_case(Session::SharedCollections => Vec::<String>::new() ; "collections_in_a_shared_dir")]
+    #[test_case(Session::NoGlobalMemory => Vec::<String>::new() ; "no_global_memory")]
+    #[test_case(Session::DocumentStore => Vec::<String>::new() ; "a_document_store_session")]
+    #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
+    fn a_dream_reaches_a_collection_only_from_a_plain_local_session(
+        session: Session,
+    ) -> Vec<String> {
+        let fixture = Fixture::new();
+        let mut config = rules(&[(TARGET, PROJECT_PATTERN), (ALSO_SEEN, PROJECT_PATTERN)]);
+        if let Session::SharedCollections = session {
+            config.global_dir = Some(fixture.state.path().join(SHARED_DIR));
+        }
+        if let Session::DreamedToday = session {
+            let target =
+                MemoryStore::global(&fixture.state, &Collection::new(TARGET).unwrap(), None)
+                    .unwrap();
+            target
+                .journal()
+                .take_dream_day(target.scope(), NOW_MS, 0)
+                .unwrap();
+        }
+        let project = match session {
+            Session::DocumentStore => {
+                MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(
+                    fixture.state.clone(),
+                    Path::new(PROJECT),
+                    ProjectKey::new(DOCUMENT_PROJECT).unwrap(),
+                )))
+                .unwrap()
+            }
+            _ => fixture.memory.clone(),
+        };
+        let no_global_memory = matches!(session, Session::NoGlobalMemory);
+
+        let reach = reach(
+            project,
+            &fixture.state,
+            &config,
+            no_global_memory,
+            Path::new(PROJECT),
+            NOW_MS,
+        );
+
+        reach
+            .places
+            .iter()
+            .filter_map(|(place, _)| match place {
+                Place::Project => None,
+                Place::Collection(collection) => Some(collection.to_string()),
+            })
+            .collect()
+    }
+
+    #[test_case(false => false ; "kept_from_the_engine_by_default")]
+    #[test_case(true => true ; "read_when_global_decisions_allows")]
+    fn a_collection_reaches_the_decision_engine_only_when_allowed(decisions: bool) -> bool {
+        let fixture = Fixture::new();
+        let mut config = rules(&[(TARGET, PROJECT_PATTERN)]);
+        config.global_decisions = decisions;
+
+        let reach = reach(
+            fixture.memory.clone(),
+            &fixture.state,
+            &config,
+            false,
+            Path::new(PROJECT),
+            NOW_MS,
+        );
+
+        assert!(reach.decides(&Place::Project));
+        let (collection, _) = reach.places.last().unwrap();
+        reach.decides(collection)
     }
 
     fn notes_dir(fixture: &Fixture) -> PathBuf {

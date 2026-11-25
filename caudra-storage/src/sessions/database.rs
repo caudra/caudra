@@ -165,7 +165,8 @@ CREATE TABLE workflow_run_events (
 #[cfg(test)]
 macro_rules! dream_downgrade {
     () => {
-        "DROP TABLE memory_claims; DROP TABLE memory_cues; DROP TABLE memory_pending; \
+        "DROP TABLE memory_dream_days; DROP TABLE memory_claims; DROP TABLE memory_cues; \
+         DROP TABLE memory_pending; \
          ALTER TABLE learning_edits DROP COLUMN op; ALTER TABLE learning_edits DROP COLUMN proposal;"
     };
 }
