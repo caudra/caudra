@@ -342,7 +342,7 @@ features! {
     memory_volatility: [Advise, Enforce] = Enforce,
         "Before a dream, judge whether the oldest notes that look like a status, a commit, a version or a plan really go stale on their own. `enforce` keeps the notes judged stable off the dream's worklist. `advise` only logs the judgement. Sends each note's name and a redacted excerpt.";
     memory_still_true: [Advise, Enforce] = Enforce,
-        "Before a dream, judge whether a later history item confirms or contradicts a note recalled since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item.";
+        "Before a dream, judge whether a later history item confirms or contradicts a note read since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

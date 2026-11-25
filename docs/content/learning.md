@@ -85,6 +85,45 @@ Caudra drops an item that breaks a rule, records the reason, and applies the rem
 
 Memory notes the learner writes are journaled with the origin `learner:<run>`, so the [`/memory` inspector](/docs/memory/#the-inspector) shows where they came from.
 
+## Dreams
+
+A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and the [global collections](/docs/memory/#global-memory) the project sees. When `[memory] global_dir` is set, the collections can be shared with other machines, so dreams leave them alone.
+
+### When a dream runs
+
+A project dreams at most once a day. Caudra looks for a dream after a learner run that changed memory, and otherwise at most every 2 hours while a session runs a learner. A dream counts toward the 8 runs a day, and it waits while learning is paused.
+
+Caudra first builds a worklist without a model. A note goes on it when one of these is true:
+
+- A learner run, or the `memory_still_true` check below, found later history that contradicts it.
+- It shares most of its name and words with other notes, which come with it as possible duplicates.
+- Something it names is gone: a path, a `make` target, a branch, or a commit it calls unpushed that is now on the main branch.
+- It records a status that goes stale, such as a commit, a version or a plan, and nobody confirmed it for 30 days.
+- Recall named it at least 5 times and nothing ever read it.
+- It is new since the last dream. The 2 older notes nearest it come with it.
+
+A dream rereads at most 6 notes, the most pressing first, and skips notes another dream is working on. When the worklist is empty, no dream runs and no model is called.
+
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, three [decision features](/docs/configuration/#reranking) refine the worklist. `memory_still_true` asks whether the newest history about each note read since the last dream contradicts it, and `memory_volatility` takes off the worklist the notes it judges stable. Both are in `enforce` by default. `memory_duplicates` tells the dreamer how two possible duplicates relate. `/usage` shows this spend under the `decision` purpose.
+
+### What a dream changes
+
+The dreamer runs on the **Dream** model job. It reports at most 12 operations, and Caudra checks each one before it applies it:
+
+| Operation | Effect |
+| --- | --- |
+| `revise` | Rewrites a note whole |
+| `merge` | Folds several notes into one and retires the others |
+| `retire` | Deletes a note that no longer holds or that another note covers |
+| `confirm` | Records that the note still holds, without changing it |
+| `keywords` | Gives a note up to 8 [cue words](/docs/memory/#dreams-and-cue-words) |
+
+`revise`, `merge`, `retire` and `confirm` cite history references from this project. A failed check of what the note names is enough for `revise` and `retire`. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, or you forgot it, Caudra leaves the operation out and counts it as conflicted. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items.
+
+Notes a dream writes or retires are journaled with the origin `dream:<run>`. A retired note is a delete in the journal, so `zoom` still reaches its earlier versions.
+
+A dream may make 18 calls, counting each `code` snippet and each `history` call inside one, and use 150,000 tokens. It has the same 20-minute limit as a learner run, and its spend is recorded under the `learning` purpose.
+
 ## Reviewing what it learned
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
@@ -97,10 +136,13 @@ When a run changes something, the status bar says so briefly. SDK clients receiv
 | `←` / `→` | Select a change in that run |
 | `t` / `Enter` | Open the selected run's transcript |
 | `n` | Run now, ignoring the message count and the spacing between runs |
-| `u` | Revert the selected change |
+| `u` | Revert the selected change, or the whole dream operation it belongs to |
+| `U` | Revert every operation of the selected dream run |
 | `p` | Pause or resume learning for this project |
 
-A revert restores a block or note only while it still holds what the run wrote. A note the run created is deleted. Changes to the committed project file also show in git and the [workbench](/docs/workbench/), so you can review them before you commit.
+The selected note change shows as a unified diff. A dream's changes carry the number of their operation, such as `op 2`, because a merge changes several notes at once.
+
+A revert restores a block or note only while it still holds what the run wrote. A note the run created is deleted, and a note a dream retired comes back. A dream operation reverts whole, as one journal step, or not at all. Changes to the committed project file also show in git and the [workbench](/docs/workbench/), so you can review them before you commit.
 
 The transcript shows the learner's conversation: the digest it was given, its `history` calls, and its report. A run in progress in this session updates live. Drag over the transcript to select a passage, and releasing the mouse button copies it. `Esc` goes back to the list. Caudra keeps the transcripts of each project's last 20 runs, compressed, so finished runs open from any session. Transcripts are never indexed for `history.search`.
 
@@ -116,4 +158,4 @@ learning_targets = ["local", "global", "memory"]
 
 A project's `.caudra/caudra.toml` can turn learning off for that project or narrow its targets. It cannot turn learning on. See [Configuration](/docs/configuration/) for every key.
 
-The learner runs on the **Learn** model job, which follows your chat model until you bind it to another in `/model`. Its spend is recorded under the `learning` purpose in `/usage`. See [Model jobs](/docs/providers/#model-jobs).
+The learner runs on the **Learn** model job, which follows your chat model until you bind it to another in `/model`. Dreams run on the **Dream** job, which follows Learn until you bind it. Their spend is recorded under the `learning` purpose in `/usage`. See [Model jobs](/docs/providers/#model-jobs).

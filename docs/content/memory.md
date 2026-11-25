@@ -112,6 +112,12 @@ Caudra also counts how each current note is used:
 
 A [move](#moving-a-note) keeps the note's writer, evidence and counts. Deleting or [forgetting](#forget) a note drops its counts, and forgetting also drops the writer and evidence of every version. The [inspector](#the-inspector) shows all of it.
 
+## Dreams and cue words
+
+A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire or confirm them. Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
+
+A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them, and deleting or forgetting the note drops them.
+
 ## When the view changes
 
 Caudra captures the view in the system prompt when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. Between rebuilds, the view stays unchanged. Writing a note never changes the system prompt mid-session, so the conversation the provider has cached stays valid.
