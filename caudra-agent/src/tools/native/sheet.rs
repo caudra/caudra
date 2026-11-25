@@ -73,6 +73,9 @@ const REMINDER_CLOSE: &str = "\n</system-reminder>";
 pub(crate) const CHANGED_HEADING: &str = "# Sheet changed: ";
 const CHANGED_SINCE: &str = " (since your last sheet call)";
 const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw can no longer be compared with it. Read it again with sheet.read before you edit it.";
+const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
+/// The changed workbooks one turn start reports, each in a reminder of its own.
+const MAX_CHANGED_WORKBOOKS: usize = 5;
 
 pub struct SheetTool;
 
@@ -861,7 +864,9 @@ fn refused_cell(book: &Book, refused: &Refused) -> SheetCell {
 /// a turn starts with. A workbook counts only while the rules let this agent read it without
 /// asking anyone, judged as a `sheet.read` of it would be; any other is skipped and keeps the
 /// version last seen. A reported file's version then counts as seen, so the next call merges
-/// against it and the next turn does not report the change again.
+/// against it and the next turn does not report the change again. Past
+/// [`MAX_CHANGED_WORKBOOKS`] reports, one more counts the other changed workbooks, which keep
+/// the version last seen for a later turn to report.
 pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<String> {
     let versions = ctx.code.sheets().clone();
     let mut readable = Vec::new();
@@ -880,10 +885,25 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
         cwd: ctx.permissions.project_cwd(),
     };
     smol::unblock(move || {
-        readable
-            .into_iter()
-            .filter_map(|(seen_as, path, seen)| session.changed(&seen_as, &path, &seen))
-            .collect()
+        let mut reminders = Vec::new();
+        let mut more = 0;
+        for (seen_as, path, seen) in readable {
+            if reminders.len() < MAX_CHANGED_WORKBOOKS {
+                reminders.extend(session.changed(&seen_as, &path, &seen));
+            } else if read_workbook(&path).is_ok_and(|current| MediaHash::of(&current) != seen) {
+                more += 1;
+            }
+        }
+        if more > 0 {
+            let workbooks = match more {
+                1 => "workbook",
+                _ => "workbooks",
+            };
+            reminders.push(format!(
+                "{REMINDER_OPEN}{CHANGED_HEADING}{more} more {workbooks}{CHANGED_SINCE}\n{MORE_CHANGED}{REMINDER_CLOSE}"
+            ));
+        }
+        reminders
     })
     .await
 }
@@ -942,6 +962,7 @@ mod tests {
     const COPY: &str = "budget.edited.xlsx";
     const STATE: &str = "state";
     const CALL_ID: &str = "sheet-call";
+    const MORE_WORKBOOKS: usize = 2;
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
     #[cfg(unix)]
     const MOVED_BOOK: &str = "moved.xlsx";
@@ -1027,7 +1048,12 @@ mod tests {
 
         /// Another program saves the workbook with `cells` changed.
         fn edit_elsewhere(&self, cells: Value) {
-            let path = self.path(BOOK);
+            self.edit_elsewhere_in(BOOK, cells);
+        }
+
+        /// Sets `cells` of the workbook `name` as another program would, with no sheet call.
+        fn edit_elsewhere_in(&self, name: &str, cells: Value) {
+            let path = self.path(name);
             let mut book = Book::load(&fs::read(&path).unwrap()).unwrap();
             edit::apply(
                 &mut book,
@@ -1364,6 +1390,28 @@ mod tests {
             "{}",
             reminders[0]
         );
+        assert!(project.changed().is_empty());
+    }
+
+    #[test]
+    fn a_turn_start_reports_a_few_changed_workbooks_and_counts_the_rest() {
+        let project = Project::new();
+        for index in 0..MAX_CHANGED_WORKBOOKS + MORE_WORKBOOKS {
+            let name = format!("book{index}.{XLSX_EXTENSION}");
+            project
+                .call(json!({"action": "create", "path": name, "sheets": ["Q1"]}))
+                .unwrap();
+            project.edit_elsewhere_in(&name, json!({"Q1!A1": 1}));
+        }
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), MAX_CHANGED_WORKBOOKS + 1);
+        assert_eq!(
+            reminders[MAX_CHANGED_WORKBOOKS],
+            format!(
+                "{REMINDER_OPEN}{CHANGED_HEADING}{MORE_WORKBOOKS} more workbooks{CHANGED_SINCE}\n{MORE_CHANGED}{REMINDER_CLOSE}"
+            )
+        );
+        assert_eq!(project.changed().len(), MORE_WORKBOOKS);
         assert!(project.changed().is_empty());
     }
 
