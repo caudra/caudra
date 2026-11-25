@@ -23,6 +23,7 @@ const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
 const BinaryFile = lazy(() => import("./binary-file"))
 const ImageNotes = lazy(() => import("./image-notes"))
 const PdfNotes = lazy(() => import("./pdf-notes"))
+const PlaybackNotes = lazy(() => import("./playback-notes"))
 const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
@@ -109,12 +110,14 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} /> : shown && (media.kind === "image"
         ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
         : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {shown && (takesNotes(media, "pdf")
         ? <PdfNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
         : <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={changedOnDisk} />)}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>

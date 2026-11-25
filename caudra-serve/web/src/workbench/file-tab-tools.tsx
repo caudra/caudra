@@ -36,9 +36,9 @@ export function hasTextPreview(media: MediaItem | null): media is MediaItem {
   return media !== null && TEXT_PREVIEWS.has(media.kind)
 }
 
-/** Whether `media` is of `kind` and its tab keeps notes on it. */
-export function takesNotes<Kind extends PreviewKind>(media: MediaItem, kind: Kind): media is Extract<MediaItem, { kind: Kind }> {
-  return media.kind === kind && MEDIA_CAPABILITIES[kind].annotate !== null
+/** Whether `media` is of one of `kinds` and its tab keeps notes on it. */
+export function takesNotes<Kind extends PreviewKind>(media: MediaItem, ...kinds: Kind[]): media is MediaItem & { kind: Kind } {
+  return kinds.some(kind => media.kind === kind) && MEDIA_CAPABILITIES[media.kind].annotate !== null
 }
 
 /** Saves the file a tab shows, and keeps the tab open. */
