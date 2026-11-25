@@ -1374,11 +1374,20 @@ impl MemoryInspector {
                     detail::authorship(meta, &self.session_id),
                     t.item_desc,
                 ));
+                if let Some(evidence) = detail::evidence(meta) {
+                    lines.push(Line::styled(evidence, t.item_desc));
+                }
                 if let Some(status) = snapshot
                     .statuses
                     .get(usize::try_from(meta.seq).unwrap_or(usize::MAX))
                 {
                     lines.push(Line::styled(detail::status_sentence(*status), t.item_desc));
+                    if *status == EntryStatus::Current && meta.kind == EntryKind::Note {
+                        lines.push(Line::styled(
+                            detail::usage(snapshot.accesses.get(&meta.name)),
+                            t.item_desc,
+                        ));
+                    }
                 }
                 lines.push(Line::default());
                 lines.extend(self.body_lines(snapshot, meta, width));

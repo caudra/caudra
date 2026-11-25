@@ -1,10 +1,10 @@
 //! What the memory inspector shows, loaded off the UI thread: every entry
-//! with what became of it, every node with its lease, the tree, and the live
-//! view folded from it.
+//! with what became of it, every node with its lease, the tree, the live view
+//! folded from it, and how often each note was recalled and read.
 
 use std::collections::HashMap;
 
-use caudra_storage::memory_journal::{EntryKind, EntryMeta, StoredNode};
+use caudra_storage::memory_journal::{Access, EntryKind, EntryMeta, StoredNode};
 
 use super::store::{MemoryError, MemoryState, MemoryStore};
 use super::tree::{Merge, Part, Tree, VIEW};
@@ -52,15 +52,22 @@ pub struct MemorySnapshot {
     /// Every pair of sibling lines in the view, most due first.
     pub merges: Vec<Merge>,
     nodes: HashMap<Part, StoredNode>,
+    /// How often each live note was recalled and read, and when it was last
+    /// read and confirmed, by name.
+    pub accesses: HashMap<String, Access>,
 }
 
 impl MemorySnapshot {
     /// The journal as it stands: reconciling is the caller's choice.
     pub fn load(store: &MemoryStore) -> Result<Self, MemoryError> {
-        Ok(Self::fold(store.load()?, VIEW))
+        Ok(Self {
+            accesses: store.accesses()?,
+            ..Self::fold(store.load()?, VIEW)
+        })
     }
 
-    /// `state` folded at `budget` bytes of lines instead of [`VIEW`].
+    /// `state` folded at `budget` bytes of lines instead of [`VIEW`], without
+    /// access counts.
     pub fn fold(state: MemoryState, budget: usize) -> Self {
         let MemoryState {
             entries,
@@ -84,6 +91,7 @@ impl MemorySnapshot {
             entries,
             tree,
             view,
+            accesses: HashMap::new(),
         }
     }
 
@@ -193,6 +201,8 @@ mod tests {
     const OWNER: &str = "owner";
     const MODEL: &str = "fast";
     const SHORT: &str = "x";
+    const FIRST: &str = "0.md";
+    const SECOND: &str = "1.md";
     /// Room for three short lines, so a fourth forces a merge.
     const BUDGET: usize = 60;
     const LEASE_MS: i64 = 1_000;
@@ -379,5 +389,19 @@ mod tests {
         );
         assert_eq!(snapshot.tree.line(&leaf), SHORT);
         assert!(snapshot.size() > SHORT.len());
+    }
+
+    #[test]
+    fn a_loaded_snapshot_counts_each_notes_recalls_and_reads() {
+        let fixture = fixture();
+        fixture.notes(2, SHORT);
+        fixture.store.count_recalls(&[FIRST]).unwrap();
+        fixture.store.count_read(FIRST, SESSION).unwrap();
+
+        let snapshot = MemorySnapshot::load(&fixture.store).unwrap();
+
+        let access = &snapshot.accesses[FIRST];
+        assert_eq!((access.recalled, access.read), (1, 1));
+        assert!(!snapshot.accesses.contains_key(SECOND));
     }
 }

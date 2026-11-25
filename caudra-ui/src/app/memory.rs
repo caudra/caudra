@@ -94,7 +94,7 @@ enum NoteAt {
 
 /// What the store answered.
 enum MemoryReply {
-    Snapshot(Result<MemorySnapshot, String>),
+    Snapshot(Result<Box<MemorySnapshot>, String>),
     Body(u64, Result<Option<String>, String>),
     Hits(String, Result<Vec<Hit>, String>),
     /// A delete, a forget or a move went to the journal; the words report how.
@@ -216,7 +216,11 @@ impl App {
             if let Err(error) = store.reconcile() {
                 warn!(scope = store.scope(), %error, "memory notes not reconciled for /memory");
             }
-            MemoryReply::Snapshot(MemorySnapshot::load(store).map_err(|error| error.to_string()))
+            MemoryReply::Snapshot(
+                MemorySnapshot::load(store)
+                    .map(Box::new)
+                    .map_err(|error| error.to_string()),
+            )
         });
     }
 
@@ -282,7 +286,7 @@ impl App {
             MemoryReply::Snapshot(snapshot) => {
                 let prompt = self.main_prompt();
                 self.memory_inspector.fill(
-                    snapshot,
+                    snapshot.map(|snapshot| *snapshot),
                     prompt.as_deref().map(|prompt| prompt.system.as_str()),
                 )
             }
