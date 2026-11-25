@@ -585,7 +585,7 @@ test("Save as copy offers a name its folder lacks, writes the edits there as a n
   expect(conflict()).toBeNull()
 })
 
-test("while edits wait or save, a prompt to any session waits for their save, and is refused when the file refuses it", async () => {
+test("while the view takes edits, a prompt to any session first saves them, even one the view has not seen yet, and is refused when the file refuses them", async () => {
   const held = new Map<string, { scope: GateScope; flush: Flush }>()
   store.setState({
     flushBeforeSend: (scope, key, flush) => {
@@ -593,24 +593,37 @@ test("while edits wait or save, a prompt to any session waits for their save, an
       return () => held.delete(key)
     },
   })
+  const flush = () => [...held.values()][0].flush()
   const disk = new Disk()
   const show = await opened(disk)
-  expect(held.size).toBe(0)
+  expect([...held.values()].map(({ scope }) => scope)).toEqual([EVERY_SESSION])
+  await act(flush)
+  expect(disk.saves).toEqual([])
 
-  await edit(7)
-  const [first] = [...held.values()]
-  expect(first.scope).toBe(EVERY_SESSION)
-  await act(() => first.flush())
+  shownModel()!.edit(7)
+  await act(flush)
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
-  await settle()
-  expect(held.size).toBe(0)
 
   await edit(8)
   show(disk.write(BOOK, OUTSIDE_EDIT))
-  const [second] = [...held.values()]
   let refusal: unknown = null
-  await act(() => second.flush().catch((error: unknown) => void (refusal = error)))
+  await act(() => flush().catch((error: unknown) => void (refusal = error)))
   expect(refusal).toEqual(new Error(`${BOOK} changed on disk since it was opened`))
+})
+
+test("a read-only view holds no prompt", async () => {
+  const held: string[] = []
+  store.setState({
+    flushBeforeSend: (_scope, key) => {
+      held.push(key)
+      return () => {}
+    },
+  })
+  serve(workbook()).release()
+  mount()
+  await settled(() => engine() !== null)
+
+  expect(held).toEqual([])
 })
 
 test("an agent turn that writes the workbook makes the view read-only with Stop, reloads it at each change, and lets it go at its end", async () => {
@@ -684,7 +697,7 @@ test("a save in one view of a file reloads the page's other views of it", async 
   expect(shownEngine.models.map((model) => [...model.toBytes()])).toEqual([[...LOADED, 7], LOADED, [...LOADED, 7]])
 })
 
-test("leaving the page while edits wait asks first, and saves them", async () => {
+test("leaving the page while edits wait asks first, even for one the view has not seen yet, and saves them", async () => {
   const disk = new Disk()
   await opened(disk)
   const leave = () => {
@@ -694,7 +707,7 @@ test("leaving the page while edits wait asks first, and saves them", async () =>
   }
   expect(leave()).toBe(false)
 
-  await edit(7)
+  shownModel()!.edit(7)
   expect(leave()).toBe(true)
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])

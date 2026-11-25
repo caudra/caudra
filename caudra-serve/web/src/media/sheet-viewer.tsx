@@ -238,28 +238,32 @@ export default function SheetViewer({
   }, [locked, reloadSoon])
 
   const holding = save.status !== "saved"
+  /** Whether the view may hold edits the file lacks, counting those made since the saver last
+   * asked the engine for them. */
+  const guarded = editing || holding
   useEffect(() => {
-    if (!holding) return
+    if (!guarded) return
     return flushBeforeSend(EVERY_SESSION, gateKey, () =>
       saver.save().catch((error: unknown) => {
         throw new Error(unsavedReason(item.title, error))
       })
     )
-  }, [holding, flushBeforeSend, gateKey, saver, item.title])
+  }, [guarded, flushBeforeSend, gateKey, saver, item.title])
 
   useEffect(() => {
     if (holding) onEdit?.()
   }, [holding, onEdit])
 
   useEffect(() => {
-    if (!holding) return
+    if (!guarded) return
     const warn = (event: BeforeUnloadEvent) => {
+      if (saver.clean()) return
       void saver.save().catch(() => {})
       event.preventDefault()
     }
     window.addEventListener("beforeunload", warn)
     return () => window.removeEventListener("beforeunload", warn)
-  }, [holding, saver])
+  }, [guarded, saver])
 
   useEffect(() => {
     if (root === null) return
