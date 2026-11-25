@@ -56,8 +56,9 @@ impl IntoResponse for Converted {
 #[derive(Deserialize)]
 pub(super) struct SaveQuery {
     path: String,
-    /// The hash of the `.xlsx` file the viewer loaded, which the save replaces.
-    expected_hash: String,
+    /// The hash of the `.xlsx` file the viewer loaded, which the save replaces. Without one, the
+    /// save makes a new file.
+    expected_hash: Option<String>,
     #[serde(default)]
     include_ignored: bool,
 }
@@ -110,9 +111,9 @@ pub(super) async fn sheet(
     .await
 }
 
-/// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`,
-/// over the file whose hash is `expected_hash`, unless the file has features the engine drops.
-/// Never makes a file.
+/// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
+/// over the file whose hash is `expected_hash`, unless the file has features the engine drops,
+/// or, without one, as a new file and the folders above it, never replacing an entry there.
 pub(super) async fn save(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -128,22 +129,32 @@ pub(super) async fn save(
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .map_err(refused)?;
     run(state, id, Access::Write, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
-        let original = root.read(&query.path)?;
-        if hash(&original) != query.expected_hash {
-            return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
-        }
-        let dropped = archive::inspect(&original).map_err(refused)?;
-        if !dropped.is_empty() {
-            let features = dropped.join(DROPPED_SEPARATOR);
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                format!("{LOSSY} {features}"),
-            ));
-        }
-        root.replace_bytes(&query.path, &xlsx, &original)?;
+        let status = match &query.expected_hash {
+            Some(expected) => {
+                require_file(root, &query.path, query.include_ignored)?;
+                let original = root.read(&query.path)?;
+                if hash(&original) != *expected {
+                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+                }
+                let dropped = archive::inspect(&original).map_err(refused)?;
+                if !dropped.is_empty() {
+                    let features = dropped.join(DROPPED_SEPARATOR);
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!("{LOSSY} {features}"),
+                    ));
+                }
+                root.replace_bytes(&query.path, &xlsx, &original)?;
+                StatusCode::OK
+            }
+            None => {
+                root.upload(&query.path, xlsx.as_slice(), false)?;
+                StatusCode::CREATED
+            }
+        };
         let hash = hash(&xlsx);
         Ok((
+            status,
             [(SHEET_HASH_HEADER, hash.clone())],
             Json(HashReply { hash }),
         ))
