@@ -686,7 +686,7 @@ A sidebar row's icon shows what its session does, including a session held by a 
 | **Secret** | The agent asks for a secret, such as an API token |
 | **Input** | A question or a form waits for your answer, or the TUI waits for you to sign in to a provider |
 | **Plan** | The agent finished a plan in Plan mode, and the plan waits for you to implement or refine it |
-| **Working**, with a spinner | A turn runs, or the agent works without a prompt, such as on a finished background task, or subagents or shell commands run. The status stays for two seconds after the work stops, so a pause between two runs does not move the row |
+| **Working**, with a spinner | A turn runs, or the agent works without a prompt, such as on a finished background task, or subagents or shell commands run. The status stays for two seconds after the work stops, so a pause between two runs does not move the row. The spinner is violet while the agent builds, and pink with **Planning** in place of **Working** while it works in Plan mode |
 | **Failed** | The last turn failed, and nobody has looked at it yet |
 | **Done** | A turn finished while the page showed another session, and you have not opened this one since. This browser remembers that across reloads. **Mark all as read** in the sidebar's **Done** section clears it |
 
