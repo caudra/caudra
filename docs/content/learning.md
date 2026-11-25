@@ -85,6 +85,22 @@ Caudra drops an item that breaks a rule, records the reason, and applies the rem
 
 Memory notes the learner writes are journaled with the origin `learner:<run>`, so the [`/memory` inspector](/docs/memory/#the-inspector) shows where they came from.
 
+### Problem records
+
+When the history shows a problem coming back after fixes that did not hold, the learner keeps it as one memory note, a problem record, so the next session starts from what was already tried:
+
+```text
+# Problem: upload_resumes resets its connection
+Current recommendation: bind each test server to port 0.
+Hypothesis: two tests share port 8080.
+
+## Attempts
+- 2026-11-01 · <reference> · retry loop · resets are transient · passes · still fails · CI
+- 2026-11-02 · <reference> · longer startup wait · server binds late · prediction not recorded · still fails · CI
+```
+
+Each attempt line has seven fields separated by ` · `: date, history reference, change, rationale, predicted result, observed result, and context. When the history never said what an attempt was expected to do, the line says `prediction not recorded`. Caudra drops a note that starts with `# Problem` unless the recommendation comes first, then the hypothesis, then at least one complete attempt under `## Attempts`. Plain lines under `## Attempts` summarize older attempts, which is how a record stays under the 4 KiB note limit. A [dream](#dreams) keeps the same shape when it rewrites a record, and merges two records about one root cause into one that keeps every attempt.
+
 ## Dreams
 
 A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off, when `[memory] global_dir` is set, because other machines may share the collection then, and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub), since only the hub dreams over it. The decision features below read a collection's notes only with `[memory] global_decisions`.
@@ -129,6 +145,23 @@ Notes a dream writes or retires are journaled with the origin `dream:<run>`. A r
 
 A dream may make 18 calls, counting each `code` snippet and each `history` call inside one, and use 150,000 tokens. It has the same 20-minute limit as a learner run, and its spend is recorded under the `learning` purpose.
 
+## Skill drafts
+
+When the learner or a dream finds a procedure that worked in at least three sessions, such as cutting a release or bringing up a dev database, it can draft a [skill](/docs/skills/) for it. A draft is only a proposal. `/learn` shows it as `proposed`, and nothing reaches a skills directory until you accept it with `a`. Accepting writes the draft to `<name>/SKILL.md` in the project's skills directory: the first of `.caudra/skills`, `.claude/skills`, `.opencode/skills` and `.agents/skills` that exists, or `.caudra/skills`. Rejecting it with `x` writes nothing, and a later run does not propose a new skill of that name again.
+
+Caudra drops a draft when:
+
+- It cites fewer than three sessions of this project.
+- Its name holds anything but lowercase letters, digits and dashes.
+- It has no one-line description, or is over 8 KiB.
+- It looks like it holds a secret.
+- It takes the name of a skill that no accepted draft wrote.
+- A draft of the same skill already waits for review.
+
+When later history shows a flaw in a skill an accepted draft wrote, a run may propose a corrected version under the same name. `/learn` shows this patch as `~ skill patched`. Accepting it applies only while the file still holds what the patch was made from. Reverting an accepted draft with `u` puts back the earlier version, or deletes a new skill, while the file still holds what the draft wrote. `U` leaves skills alone.
+
+While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the `skill_candidate` [decision feature](/docs/configuration/#reranking) judges each draft before it is proposed. In `enforce`, the default, Caudra drops a draft judged to hold a fact, a status or a one-off fix rather than steps to repeat. In `advise`, it only logs the judgement.
+
 ## Reviewing what it learned
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
@@ -143,7 +176,7 @@ When a run changes something, the status bar says so briefly. SDK clients receiv
 | `n` | Run now, ignoring the message count and the spacing between runs |
 | `u` | Revert the selected change, or the whole dream operation it belongs to |
 | `U` | Revert every operation of the selected dream run |
-| `a` / `x` | Accept or reject the selected proposed dream operation |
+| `a` / `x` | Accept or reject the selected proposed dream operation or skill draft |
 | `p` | Pause or resume learning for this project |
 
 The selected note change shows as a unified diff. A dream's changes carry the number of their operation, such as `op 2`, because a merge changes several notes at once.

@@ -120,6 +120,8 @@ A [move](#moving-a-note) keeps the note's writer, evidence and counts. A deleted
 
 A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire or confirm them. Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
 
+A note that starts with `# Problem` is a [problem record](/docs/learning/#problem-records): a recommendation, a hypothesis, and one line per attempt at a fix. Caudra checks that shape whenever the learner or a dream writes such a note.
+
 A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them. Deleting the note hides them like its counts, and forgetting it drops them.
 
 ## The topic index
