@@ -64,7 +64,7 @@ const EMPTY_SHEET: &str = "empty";
 const NO_STATE: &str = "the state directory is unavailable, so sheet cannot keep versions";
 const REMINDER_OPEN: &str = "<system-reminder>\n";
 const REMINDER_CLOSE: &str = "\n</system-reminder>";
-const CHANGED_HEADING: &str = "# Sheet changed: ";
+pub(crate) const CHANGED_HEADING: &str = "# Sheet changed: ";
 const CHANGED_SINCE: &str = " (since your last sheet call)";
 const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw can no longer be compared with it. Read it again with sheet.read before you edit it.";
 

@@ -19,7 +19,7 @@ use thiserror::Error;
 
 pub use book::Book;
 pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
-pub use versions::SheetVersions;
+pub use versions::{SheetVersions, retraced};
 
 const WORKBOOK: &str = "the workbook";
 pub const XLSX_EXTENSION: &str = "xlsx";
