@@ -114,7 +114,7 @@ const COMMANDS: &[&str] = &["view", "zoom", "search", "read", "write", "delete"]
 const SCOPES: &[&str] = &["project", "global"];
 const GLOBAL_SCOPE_PREFIX: &str = "global/";
 const GLOBAL_REMOTE: &str = "global memory is not available in a remote session";
-const GLOBAL_WITHHELD: &str =
+pub(crate) const GLOBAL_WITHHELD: &str =
     "global memory is not available to this run, which writes project instructions";
 const NOT_VISIBLE: &str = "is not a collection this project sees; visible:";
 const READ_ONLY_COLLECTION: &str = "takes no changes from this project; changes go to";

@@ -62,11 +62,13 @@ const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";
 
 /// A session's task host narrowed to what a learner may do: `code` and
-/// `memory` only, no recall or memory nudges, nobody to ask, history held to this project,
-/// and a task history of its own that nothing persists.
+/// `memory` only, no recall or memory nudges, no global notes it could copy
+/// into instructions, nobody to ask, history held to this project, and a task
+/// history of its own that nothing persists.
 pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
+    host.config.no_global_memory = true;
     host.config.memory_nudges = false;
     host.answers = None;
     host.subagent_history = SubagentHistoryStore::default();
@@ -306,5 +308,44 @@ impl<'a> Watched<'a> {
             Overrun::ToolCalls => TOO_MANY_CALLS,
             Overrun::Tokens => TOO_MANY_TOKENS,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::cancel::CancelMap;
+    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
+    use crate::tools::registry::Tool;
+    use crate::tools::test_support::stub_ctx;
+
+    const CALL_ID: &str = "learn:1";
+
+    #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
+    #[test_case(json!({ "command": "read", "path": "note.md", "scope": "global" }) ; "read")]
+    fn a_learner_reads_no_global_note(input: Value) {
+        let base = stub_ctx(&AgentMode::Build);
+        let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
+        let host = learner_host(TaskHostContext::from_tool_context(
+            &base,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        ));
+        let ctx = host.chat_context(
+            CancelToken::none(),
+            EventSender::new(flume::unbounded().0, 0),
+            CALL_ID,
+        );
+        let call = MemoryTool.parse(&input).unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(result.is_error);
+        let refused = result.output.unwrap_err();
+        assert!(refused.contains(GLOBAL_WITHHELD), "{refused}");
     }
 }
