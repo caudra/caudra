@@ -74,7 +74,7 @@ const CHECK_BUDGET: Duration = Duration::from_secs(5);
 /// How long `caudra serve restart` waits for the restarted server. A stop
 /// that finishes a worktree change may take longer.
 const RESTART_BUDGET: Duration = Duration::from_secs(60);
-const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
+const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, keep the server on loopback and reach it another way. The experimental caudra connect gives it an HTTPS address that works from anywhere. SSH forwarding with ssh -L, or a TLS proxy such as tailscale serve, also works. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
 /// the stop takes it. `stopping` is set before the stop takes it, so a
