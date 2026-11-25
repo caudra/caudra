@@ -574,10 +574,12 @@ async fn claim(
                     .iter()
                     .any(|(wanted, failed)| *wanted == address && *failed);
                 let note_cues = cues.get(&entry.meta.name).cloned().unwrap_or_default();
+                let origin = entry.meta.origin.clone();
                 let mut note =
                     ShownNote::new(place.clone(), entry.meta.name, entry.body, note_cues);
                 note.failed_check = failed;
                 note.cluster = clusters.get(&address).cloned();
+                note.origin = origin;
                 shown.insert(address, note);
             }
         }

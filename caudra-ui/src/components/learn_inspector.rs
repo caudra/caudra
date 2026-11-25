@@ -14,7 +14,7 @@ use caudra_config::LearningTarget;
 use caudra_diff::{DiffLine, compute_hunks, span_text};
 use caudra_grab::grab_scope;
 use caudra_providers::token_label;
-use caudra_storage::learning::{DREAM, LearningProject, LearningRun, StoredEdit};
+use caudra_storage::learning::{DREAM, LearningProject, LearningRun, Proposal, StoredEdit};
 use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
@@ -61,6 +61,8 @@ const READ_FAILED: &str = "Could not read learning runs: ";
 pub(crate) const NO_RUNS: &str = "No learning runs yet.";
 pub(crate) const NO_CHANGES: &str = "no changes";
 const REVERTED_MARK: &str = "  reverted";
+const PROPOSED_MARK: &str = "  proposed";
+const REJECTED_MARK: &str = "  rejected";
 const REFS: &str = " refs";
 const ONE_REF: &str = " ref";
 const ADDED: &str = "+ ";
@@ -78,14 +80,17 @@ const IDENTICAL: &str = "already written";
 const CONFLICTED: &str = "conflicted";
 const SCREENED_OUT: &str = "screened out";
 const FAILED_OPS: &str = "failed";
+const AWAITING: &str = "awaiting review";
 const DROPPED: &str = "dropped";
 const REASON_SEPARATOR: &str = ", ";
 pub(crate) const NOTHING_SELECTED: &str = "This run changed nothing to revert";
 pub(crate) const ALREADY_REVERTED: &str = "That change is already reverted";
 pub(crate) const RUN_ALREADY_REVERTED: &str = "Everything this run changed is already reverted";
 pub(crate) const NOT_A_DREAM: &str = "Only a dream run reverts whole; u reverts one change";
+pub(crate) const NOT_PROPOSED: &str = "Only a proposed change is accepted or rejected";
+pub(crate) const STILL_PROPOSED: &str = "That change is only proposed: a accepts it, x rejects it";
 pub(crate) const PAUSED_NO_RUN: &str = "Learning is paused for this project; press p to resume";
-const REVERT_TIP: &str = "Reverts the selected change, or the whole dream operation it belongs to. U reverts a whole dream run";
+const REVERT_TIP: &str = "Reverts the selected change, or the whole dream operation it belongs to. U reverts a whole dream run. On a proposed change, a accepts it and x rejects it";
 /// Fits the narrowest modal, so `Esc` is never the hint that is dropped.
 const HINTS: &[Hint] = &[
     Hint::inert("\u{2191}\u{2193}\u{2190}\u{2192}", "select"),
@@ -132,6 +137,16 @@ pub(crate) enum LearnAction {
     },
     /// Undo every operation of this dream run.
     RevertRun(i64),
+    /// Apply the dream operation this proposed change belongs to.
+    AcceptOp {
+        run_id: i64,
+        op: i64,
+    },
+    /// Drop the dream operation this proposed change belongs to.
+    RejectOp {
+        run_id: i64,
+        op: i64,
+    },
     SetPaused(bool),
     /// Open this run's conversation.
     Transcript(i64),
@@ -277,6 +292,8 @@ impl LearnInspector {
             }
             KeyCode::Char('u') => return self.revert(),
             KeyCode::Char('U') => return self.revert_run(),
+            KeyCode::Char('a') => return self.settle(true),
+            KeyCode::Char('x') => return self.settle(false),
             KeyCode::Enter | KeyCode::Char('t') => return self.transcript(),
             KeyCode::Char('p') => {
                 if let Some(Ok(snapshot)) = &self.snapshot {
@@ -290,10 +307,35 @@ impl LearnInspector {
         LearnAction::Consumed
     }
 
+    /// Accepts or rejects the proposal the selected change belongs to.
+    fn settle(&self, accept: bool) -> LearnAction {
+        match self.selected_edit() {
+            Some(StoredEdit {
+                run_id,
+                op: Some(op),
+                proposal: Some(Proposal::Open),
+                ..
+            }) => match accept {
+                true => LearnAction::AcceptOp {
+                    run_id: *run_id,
+                    op: *op,
+                },
+                false => LearnAction::RejectOp {
+                    run_id: *run_id,
+                    op: *op,
+                },
+            },
+            _ => LearnAction::Flash(NOT_PROPOSED),
+        }
+    }
+
     fn revert(&self) -> LearnAction {
         match self.selected_edit() {
             None => LearnAction::Flash(NOTHING_SELECTED),
-            Some(edit) if edit.reverted_ms.is_some() => LearnAction::Flash(ALREADY_REVERTED),
+            Some(edit) if edit.proposal == Some(Proposal::Open) => {
+                LearnAction::Flash(STILL_PROPOSED)
+            }
+            Some(edit) if !edit.standing() => LearnAction::Flash(ALREADY_REVERTED),
             Some(StoredEdit {
                 run_id,
                 op: Some(op),
@@ -310,7 +352,7 @@ impl LearnInspector {
         match self.selected_run() {
             None => LearnAction::Flash(NOTHING_SELECTED),
             Some(run) if run.run.kind != DREAM => LearnAction::Flash(NOT_A_DREAM),
-            Some(run) if run.edits.iter().all(|edit| edit.reverted_ms.is_some()) => {
+            Some(run) if !run.edits.iter().any(StoredEdit::standing) => {
                 LearnAction::Flash(RUN_ALREADY_REVERTED)
             }
             Some(run) => LearnAction::RevertRun(run.run.id),
@@ -629,6 +671,7 @@ fn count_line(run: &LearnRun) -> Option<String> {
         conflicted,
         skipped,
         failed,
+        awaiting,
     } = run.counts;
     let mut parts: Vec<String> = [
         (PROPOSED, proposed),
@@ -637,6 +680,7 @@ fn count_line(run: &LearnRun) -> Option<String> {
         (CONFLICTED, conflicted),
         (SCREENED_OUT, skipped),
         (FAILED_OPS, failed),
+        (AWAITING, awaiting),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)
@@ -735,8 +779,14 @@ fn edit_line(edit: &StoredEdit, selected: bool, theme: &Theme) -> Line<'static> 
             theme.status_dim,
         ));
     }
-    if edit.reverted_ms.is_some() {
-        spans.push(Span::styled(REVERTED_MARK, theme.tool_warning));
+    let mark = match edit.proposal {
+        Some(Proposal::Open) => Some((PROPOSED_MARK, theme.accent)),
+        Some(Proposal::Rejected) => Some((REJECTED_MARK, theme.tool_warning)),
+        _ if edit.reverted_ms.is_some() => Some((REVERTED_MARK, theme.tool_warning)),
+        _ => None,
+    };
+    if let Some((text, style)) = mark {
+        spans.push(Span::styled(text, style));
     }
     Line::from(spans)
 }
@@ -853,7 +903,10 @@ mod tests {
         NO_RUNS, NOTHING_SELECTED, PAUSED_NO_RUN, Position, REMOVED, REWROTE_NOTE, Rect, RowTarget,
         RunCounts, StoredEdit, WIDTH_PERCENT, count_line, diff_lines, run_line, theme,
     };
-    use super::{CUES_TARGET, DREAM, NOT_A_DREAM, RUN_ALREADY_REVERTED, UNCHANGED};
+    use super::{
+        CUES_TARGET, DREAM, NOT_A_DREAM, NOT_PROPOSED, Proposal, RUN_ALREADY_REVERTED,
+        STILL_PROPOSED, UNCHANGED,
+    };
     use crate::components::hint_hits;
 
     const RUN_ID: i64 = 7;
@@ -898,6 +951,7 @@ mod tests {
             },
             reverted_ms: None,
             op: None,
+            proposal: None,
         }
     }
 
@@ -1089,6 +1143,23 @@ mod tests {
     #[test_case(run(vec![edit(0, LearningTarget::Memory, None, KEPT)]), KeyCode::Char('U') => LearnAction::Flash(NOT_A_DREAM); "a_learning_run_does_not_revert_whole")]
     #[test_case(dream(Vec::new()), KeyCode::Char('U') => LearnAction::Flash(RUN_ALREADY_REVERTED); "a_dream_with_nothing_left_says_so")]
     fn a_dream_reverts_by_operation_or_whole(run: LearnRun, key: KeyCode) -> LearnAction {
+        press(&mut inspector(vec![run]), key)
+    }
+
+    fn proposed(proposal: Proposal) -> LearnRun {
+        dream(vec![StoredEdit {
+            proposal: Some(proposal),
+            ..edit(0, LearningTarget::Memory, None, KEPT)
+        }])
+    }
+
+    #[test_case(proposed(Proposal::Open), KeyCode::Char('a') => LearnAction::AcceptOp { run_id: RUN_ID, op: 0 }; "accept")]
+    #[test_case(proposed(Proposal::Open), KeyCode::Char('x') => LearnAction::RejectOp { run_id: RUN_ID, op: 0 }; "reject")]
+    #[test_case(proposed(Proposal::Open), KeyCode::Char('u') => LearnAction::Flash(STILL_PROPOSED); "a_proposal_is_not_reverted")]
+    #[test_case(proposed(Proposal::Open), KeyCode::Char('U') => LearnAction::Flash(RUN_ALREADY_REVERTED); "a_run_of_proposals_has_nothing_to_revert")]
+    #[test_case(proposed(Proposal::Rejected), KeyCode::Char('a') => LearnAction::Flash(NOT_PROPOSED); "a_rejected_proposal_stays_rejected")]
+    #[test_case(proposed(Proposal::Accepted), KeyCode::Char('u') => LearnAction::RevertOp { run_id: RUN_ID, op: 0 }; "an_accepted_proposal_reverts")]
+    fn a_proposal_is_accepted_or_rejected(run: LearnRun, key: KeyCode) -> LearnAction {
         press(&mut inspector(vec![run]), key)
     }
 

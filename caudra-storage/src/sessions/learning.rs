@@ -26,7 +26,9 @@ const INTERRUPTED: &str = "interrupted";
 pub const SKIPPED: &str = "skipped";
 const RUN_COLUMNS: &str = "id, started_ms, finished_ms, from_ms, through_ms, outcome, model, tokens, \
      summary, dropped, counts, contradicted, kind";
-const EDIT_COLUMNS: &str = "run_id, seq, target, path, before, after, evidence, reverted_ms, op";
+const EDIT_COLUMNS: &str =
+    "run_id, seq, target, path, before, after, evidence, reverted_ms, op, proposal";
+const REJECT_OPERATION: &str = "learning proposal reject";
 /// A run that learns from history into instructions and notes.
 pub const LEARN: &str = "learn";
 /// A run that consolidates the notes memory already holds.
@@ -168,6 +170,43 @@ pub struct StoredEdit {
     /// The operation of a dreaming run the edit belongs to, whose edits
     /// revert together.
     pub op: Option<i64>,
+    /// Set when the edit waited for the user rather than applying at once.
+    pub proposal: Option<Proposal>,
+}
+
+impl StoredEdit {
+    /// Whether the edit is in the notes now: applied, or proposed and
+    /// accepted, and not reverted since.
+    pub fn standing(&self) -> bool {
+        self.reverted_ms.is_none()
+            && self
+                .proposal
+                .is_none_or(|proposal| proposal == Proposal::Accepted)
+    }
+}
+
+/// What became of an edit a run proposed instead of applying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proposal {
+    Open,
+    Accepted,
+    Rejected,
+}
+
+impl Proposal {
+    pub(crate) fn storage_name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    fn from_storage_name(name: &str) -> Option<Self> {
+        [Self::Open, Self::Accepted, Self::Rejected]
+            .into_iter()
+            .find(|proposal| proposal.storage_name() == name)
+    }
 }
 
 pub struct LearningStore {
@@ -456,6 +495,23 @@ impl LearningStore {
         Ok(marked > 0)
     }
 
+    /// Drops the open proposal of operation `op` of run `run_id`. False when
+    /// it was no longer open.
+    pub fn reject(&self, run_id: i64, op: i64) -> Result<bool, SessionError> {
+        let transaction = self.begin_write(REJECT_OPERATION)?;
+        let rejected = transaction.execute(
+            "UPDATE learning_edits SET proposal = ?3 WHERE run_id = ?1 AND op = ?2 AND proposal = ?4",
+            params![
+                run_id,
+                op,
+                Proposal::Rejected.storage_name(),
+                Proposal::Open.storage_name()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(rejected > 0)
+    }
+
     fn connection(&self) -> &Connection {
         self.database.connection()
     }
@@ -524,6 +580,10 @@ fn edit_row(row: &Row<'_>) -> rusqlite::Result<StoredEdit> {
         },
         reverted_ms: row.get(7)?,
         op: row.get(8)?,
+        proposal: row
+            .get::<_, Option<String>>(9)?
+            .as_deref()
+            .and_then(Proposal::from_storage_name),
     })
 }
 

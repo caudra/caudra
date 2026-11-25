@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use caudra_config::LearningTarget;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
+use caudra_storage::memory_journal::EntryOrigin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -171,6 +172,9 @@ pub struct PlannedOp {
     pub changes: Vec<NoteChange>,
     pub edits: Vec<LearningEdit>,
     pub evidence: Vec<String>,
+    /// It changes a note a person wrote or brought in, so it waits for the
+    /// user to accept it rather than applying.
+    pub proposal: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,7 +223,17 @@ pub fn validate(
             }
         };
         match checked {
-            Ok(planned) => {
+            Ok(mut planned) => {
+                planned.proposal = matches!(
+                    planned.kind,
+                    OpKind::Revise | OpKind::Merge | OpKind::Retire
+                ) && planned.changes.iter().any(|change| {
+                    shown
+                        .get(&planned.place.address(&change.name))
+                        .is_some_and(|note| {
+                            matches!(note.origin, EntryOrigin::External | EntryOrigin::Import)
+                        })
+                });
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
                 touched.extend(
                     planned
@@ -275,6 +289,7 @@ fn check(
                 changes: vec![rewrite(note, content.clone())],
                 edits: vec![edit(note, Some(content), &cited)],
                 evidence: cited,
+                proposal: false,
             })
         }
         Op::Merge {
@@ -342,6 +357,7 @@ fn check(
                 changes,
                 edits,
                 evidence: cited,
+                proposal: false,
             })
         }
         Op::Retire { name, evidence } => {
@@ -356,6 +372,7 @@ fn check(
                 changes: vec![remove(note)],
                 edits: vec![edit(note, None, &cited)],
                 evidence: cited,
+                proposal: false,
             })
         }
         Op::Confirm { name, evidence } => {
@@ -378,6 +395,7 @@ fn check(
                 }],
                 edits: Vec::new(),
                 evidence: cited,
+                proposal: false,
             })
         }
         Op::Keywords { name, cues } => {
@@ -403,6 +421,7 @@ fn check(
                     evidence: evidence_json(&[]),
                 }],
                 evidence: Vec::new(),
+                proposal: false,
             })
         }
     }

@@ -282,6 +282,9 @@ pub struct RunCounts {
     pub skipped: usize,
     /// Operations that failed to apply, each left out whole.
     pub failed: usize,
+    /// Operations proposed for the user to accept, because they change
+    /// notes a person wrote.
+    pub awaiting: usize,
 }
 
 impl RunCounts {

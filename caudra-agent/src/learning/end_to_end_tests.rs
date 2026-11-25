@@ -674,6 +674,7 @@ const LEARNED_NOTHING: &str = "nothing new to keep";
 const DREAMED: &str = "merged the word cap notes and fixed three stale notes";
 const DREAM_OPS: usize = 4;
 const RUNS_WITH_A_DREAM: usize = 2;
+const WRITER_SESSION: &str = "ses_writer";
 
 /// The learner finds the port note contradicted; the dreamer then merges the twin notes, fixes
 /// the renamed path, retires the note whose unpushed commit is on main, and revises the port.
@@ -686,7 +687,7 @@ fn dream_script(evidence: &[String]) -> Script {
         "ops": [
             {"op": "merge", "from": [CAP_NOTE, CAP_TWIN], "into": CAP_NOTE, "content": CAP_MERGED},
             {"op": "revise", "name": WRITER_NOTE, "content": WRITER_REVISED},
-            {"op": "retire", "name": WIP_NOTE},
+            {"op": "retire", "name": WIP_NOTE, "evidence": &evidence[..1]},
             {"op": "revise", "name": PORT_NOTE, "content": PORT_REVISED, "evidence": &evidence[..1]},
         ],
         "summary": DREAMED,
@@ -778,7 +779,7 @@ fn a_dream_repairs_a_seeded_store_and_reverts() {
     ] {
         fixture
             .memory
-            .write(name, body, &EntryOrigin::External)
+            .write(name, body, &EntryOrigin::Session(WRITER_SESSION.to_owned()))
             .unwrap();
     }
     let before = |name: &str| fixture.body(name).unwrap();

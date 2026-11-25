@@ -39,6 +39,12 @@ const RUN_UNSAVED: &str = "Learning needs this session saved first: ";
 pub(crate) const REVERTED: &str = "Reverted ";
 pub(crate) const LEFT_ALONE: &str = " changed since the run wrote it, so it was left alone";
 const REVERT_FAILED: &str = "Revert failed: ";
+pub(crate) const ACCEPTED: &str = "Applied ";
+const REJECTED: &str = "Rejected ";
+const MOVED_SINCE: &str =
+    " was not applied: a note changed since the dream read it, or it is no longer proposed";
+const NOT_OPEN: &str = "That proposal was already settled";
+const SETTLE_FAILED: &str = "Could not reject the proposal: ";
 const OPERATION: &str = " operation";
 const OPERATIONS: &str = " operations";
 const RUN_LEFT_ALONE: &str = "; changed since the run and left alone: ";
@@ -324,6 +330,20 @@ impl App {
                     LearnReply::Changed(revert_run(place, &store, run_id, &origin))
                 });
             }
+            LearnAction::AcceptOp { run_id, op } => {
+                self.ask_learning(move |place, store| {
+                    LearnReply::Changed(accept_op(place, &store, run_id, op))
+                });
+            }
+            LearnAction::RejectOp { run_id, op } => {
+                self.ask_learning(move |_, store| {
+                    LearnReply::Changed(match store.reject(run_id, op) {
+                        Ok(true) => format!("{REJECTED}{OP_LABEL}{}", op + 1),
+                        Ok(false) => NOT_OPEN.to_owned(),
+                        Err(error) => format!("{SETTLE_FAILED}{error}"),
+                    })
+                });
+            }
             LearnAction::Transcript(run_id) => match self.learn_transcripts.has(run_id) {
                 true => self.learn_transcripts.show(run_id),
                 false => self.ask_learning(move |_, store| {
@@ -415,6 +435,17 @@ fn revert_op(
     }
 }
 
+/// Applies proposed dream operation `op` when its notes still hold what the
+/// dream read.
+fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
+    let label = format!("{OP_LABEL}{}", op + 1);
+    match place.local_notes(|| dream::accept_op(store, run_id, op, &|at| place.store(at))) {
+        Ok(true) => format!("{ACCEPTED}{label}"),
+        Ok(false) => format!("{label}{MOVED_SINCE}"),
+        Err(error) => error,
+    }
+}
+
 /// Undoes every operation of dream run `run_id` that still holds what it wrote.
 fn revert_run(
     place: &LearnPlace,
@@ -461,8 +492,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, OP_LABEL, OPERATION, REVERTED,
-        RUN_ENDED, RUN_STARTED, RunCounts,
+        ACCEPTED, LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, OP_LABEL, OPERATION,
+        REVERTED, RUN_ENDED, RUN_STARTED, RunCounts,
     };
     use crate::app::App;
     use crate::app::permission_editor::ConversationPermissions;
@@ -617,6 +648,51 @@ mod tests {
             .live(memory.scope(), name)
             .expect("journal")
             .map(|entry| entry.body)
+    }
+
+    #[test]
+    fn a_proposed_dream_operation_applies_once_accepted() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let memory = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
+        memory
+            .write(NOTE, ORIGINAL, &EntryOrigin::External)
+            .expect("note");
+        let project = HistoryProject::local(root.path()).label;
+        let learning = LearningStore::open(&state).expect("learning store");
+        let run = learning
+            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM)
+            .expect("begin")
+            .expect("lease")
+            .id;
+        let proposed = LearningEdit {
+            target: LearningTarget::Memory.as_str().to_owned(),
+            path: NOTE.to_owned(),
+            before: Some(ORIGINAL.to_owned()),
+            after: Some(LEARNED_NOTE.to_owned()),
+            evidence: NO_EVIDENCE.to_owned(),
+        };
+        memory
+            .journal()
+            .propose(run, 0, &[proposed])
+            .expect("proposal");
+        let mut app = test_app();
+        app.storage = state;
+        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
+        app.open_learn_inspector();
+        app.await_learn_reply();
+
+        let accept = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('a')));
+        app.handle_learn_action(accept);
+        app.await_learn_reply();
+
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{ACCEPTED}{OP_LABEL}1").as_str())
+        );
+        assert_eq!(live_body(&memory, NOTE).as_deref(), Some(LEARNED_NOTE));
     }
 
     #[test]

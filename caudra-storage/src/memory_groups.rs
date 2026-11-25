@@ -16,7 +16,7 @@ use std::io;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use crate::learning::LearningEdit;
+use crate::learning::{LearningEdit, Proposal};
 use crate::memory_journal::{
     EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
 };
@@ -25,6 +25,7 @@ const PENDING_OPERATION: &str = "memory group pending";
 const GROUP_OPERATION: &str = "memory group apply";
 const RECOVER_OPERATION: &str = "memory group recover";
 const CLAIM_OPERATION: &str = "memory note claim";
+const PROPOSE_OPERATION: &str = "memory group propose";
 const CUES_FIELD: &str = "note cues";
 
 /// Schema 63: the pending side of a group's file writes, each note's cue
@@ -53,6 +54,7 @@ CREATE TABLE memory_claims (
     PRIMARY KEY(scope, name)
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE learning_edits ADD COLUMN op INTEGER;
+ALTER TABLE learning_edits ADD COLUMN proposal TEXT;
 "#;
 
 /// What a note must hold for its group to apply: its body, and its cues
@@ -105,6 +107,10 @@ pub enum Ledger {
         edits: Vec<(i64, i64)>,
         at_ms: i64,
     },
+    /// These `(run_id, seq)` proposed edits are accepted and applied.
+    Accepted {
+        edits: Vec<(i64, i64)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +158,9 @@ impl MemoryJournal {
             .collect();
         changes.iter().try_for_each(JournalChange::validate)?;
         let transaction = self.begin_write(PENDING_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)? {
+        if !holds(&transaction, scope, &group.changes)?
+            || !ledger_holds(&transaction, &group.ledger)?
+        {
             return Ok(None);
         }
         for (name, after) in group.written() {
@@ -166,7 +174,9 @@ impl MemoryJournal {
         }
         transaction.commit()?;
         let transaction = self.begin_write(GROUP_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)? {
+        if !holds(&transaction, scope, &group.changes)?
+            || !ledger_holds(&transaction, &group.ledger)?
+        {
             clear_pending(&transaction, scope, group)?;
             transaction.commit()?;
             return Ok(None);
@@ -285,6 +295,20 @@ impl MemoryJournal {
             .collect()
     }
 
+    /// Records `edits` as operation `op` of run `run_id`, proposed for the
+    /// user to accept or reject rather than applied.
+    pub fn propose(
+        &self,
+        run_id: i64,
+        op: i64,
+        edits: &[LearningEdit],
+    ) -> Result<(), MemoryJournalError> {
+        let transaction = self.begin_write(PROPOSE_OPERATION)?;
+        insert_edits(&transaction, run_id, op, edits, Some(Proposal::Open))?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Lets go of every note run `run_id` holds.
     pub fn release_claims(&self, run_id: i64) -> Result<(), MemoryJournalError> {
         self.write_one(
@@ -387,25 +411,76 @@ fn clear_pending(
     Ok(())
 }
 
+/// Whether every ledger row the group settles is still as it found it: a
+/// revert's edits not reverted yet, an acceptance's still open.
+fn ledger_holds(
+    transaction: &Transaction<'_>,
+    ledger: &Ledger,
+) -> Result<bool, MemoryJournalError> {
+    let (edits, condition) = match ledger {
+        Ledger::Silent | Ledger::Applied { .. } => return Ok(true),
+        Ledger::Reverted { edits, .. } => (edits, "reverted_ms IS NULL".to_owned()),
+        Ledger::Accepted { edits } => (
+            edits,
+            format!("proposal = '{}'", Proposal::Open.storage_name()),
+        ),
+    };
+    for (run_id, seq) in edits {
+        let found = transaction
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM learning_edits WHERE run_id = ?1 AND seq = ?2 AND {condition}"
+                ),
+                params![run_id, seq],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if found.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn insert_edits(
+    transaction: &Transaction<'_>,
+    run_id: i64,
+    op: i64,
+    edits: &[LearningEdit],
+    proposal: Option<Proposal>,
+) -> Result<(), MemoryJournalError> {
+    for edit in edits {
+        transaction.execute(
+            "INSERT INTO learning_edits \
+             (run_id, seq, target, path, before, after, evidence, op, proposal) VALUES \
+             (?1, (SELECT coalesce(max(seq) + 1, 0) FROM learning_edits WHERE run_id = ?1), \
+             ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                run_id,
+                edit.target,
+                edit.path,
+                edit.before,
+                edit.after,
+                edit.evidence,
+                op,
+                proposal.map(Proposal::storage_name)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn write_ledger(transaction: &Transaction<'_>, ledger: &Ledger) -> Result<(), MemoryJournalError> {
     match ledger {
         Ledger::Silent => {}
         Ledger::Applied { run_id, op, edits } => {
-            for edit in edits {
+            insert_edits(transaction, *run_id, *op, edits, None)?
+        }
+        Ledger::Accepted { edits } => {
+            for (run_id, seq) in edits {
                 transaction.execute(
-                    "INSERT INTO learning_edits \
-                     (run_id, seq, target, path, before, after, evidence, op) VALUES \
-                     (?1, (SELECT coalesce(max(seq) + 1, 0) FROM learning_edits WHERE run_id = ?1), \
-                     ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        run_id,
-                        edit.target,
-                        edit.path,
-                        edit.before,
-                        edit.after,
-                        edit.evidence,
-                        op
-                    ],
+                    "UPDATE learning_edits SET proposal = ?3 WHERE run_id = ?1 AND seq = ?2",
+                    params![run_id, seq, Proposal::Accepted.storage_name()],
                 )?;
             }
         }

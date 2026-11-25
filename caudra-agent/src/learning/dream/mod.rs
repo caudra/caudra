@@ -8,13 +8,13 @@ pub mod prompt;
 pub mod report;
 pub mod worklist;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::{LearningTarget, MemoryConfig};
 use caudra_storage::StateDir;
-use caudra_storage::learning::{LearningStore, StoredEdit};
+use caudra_storage::learning::{LearningStore, Proposal, StoredEdit};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
 use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
@@ -98,6 +98,9 @@ pub struct ShownNote {
     pub failed_check: bool,
     /// The duplicate cluster it was shown in, the only notes it may merge with.
     pub cluster: Option<Cluster>,
+    /// Who wrote its live version: a change to a note a person wrote or
+    /// brought in waits for the user.
+    pub origin: EntryOrigin,
 }
 
 impl ShownNote {
@@ -110,6 +113,7 @@ impl ShownNote {
             cues,
             failed_check: false,
             cluster: None,
+            origin: EntryOrigin::External,
         }
     }
 }
@@ -169,6 +173,16 @@ pub fn apply(
             counts.conflicted += 1;
             continue;
         };
+        if op.proposal {
+            match store.journal().propose(run, op_index(index), &op.edits) {
+                Ok(()) => counts.awaiting += 1,
+                Err(error) => {
+                    warn!(run, op = index, %error, "dream proposal not recorded");
+                    counts.failed += 1;
+                }
+            }
+            continue;
+        }
         match apply_op(store, op, index, run, model) {
             Ok(true) => counts.applied += 1,
             Ok(false) => counts.conflicted += 1,
@@ -200,7 +214,7 @@ fn apply_op(
                 },
                 ledger: Ledger::Applied {
                     run_id: run,
-                    op: i64::try_from(index).unwrap_or(i64::MAX),
+                    op: op_index(index),
                     edits: op.edits.clone(),
                 },
                 now_ms: now_ms(),
@@ -208,6 +222,10 @@ fn apply_op(
             store.apply_group(&group)?.is_some()
         }
     })
+}
+
+fn op_index(index: usize) -> i64 {
+    i64::try_from(index).unwrap_or(i64::MAX)
 }
 
 /// Confirms every note that still holds the body the dream read.
@@ -237,18 +255,11 @@ pub fn revert_op(
     let edits: Vec<StoredEdit> = learning
         .edits(run_id)?
         .into_iter()
-        .filter(|edit| edit.op == Some(op) && edit.reverted_ms.is_none())
+        .filter(|edit| edit.op == Some(op) && edit.standing())
         .collect();
-    let Some(first) = edits.first() else {
+    let Some(place) = one_place(&edits, run_id, op)? else {
         return Ok(Reverted::Changed);
     };
-    let place = Place::locate(&first.edit.path).0;
-    if edits
-        .iter()
-        .any(|edit| Place::locate(&edit.edit.path).0 != place)
-    {
-        return Err(DreamError::MixedPlaces { run_id, op });
-    }
     let at_ms = now_ms();
     let group = ChangeGroup {
         changes: edits.iter().map(undo).collect(),
@@ -277,7 +288,7 @@ pub fn revert_run(
     let mut ops: Vec<i64> = learning
         .edits(run_id)?
         .into_iter()
-        .filter(|edit| edit.reverted_ms.is_none())
+        .filter(StoredEdit::standing)
         .filter_map(|edit| edit.op)
         .collect();
     ops.sort_unstable();
@@ -290,6 +301,80 @@ pub fn revert_run(
         }
     }
     Ok((reverted, changed))
+}
+
+/// Applies the open proposal of operation `op` of run `run_id`, provided every
+/// note it changes still holds what the dream read. False when one moved, or
+/// the proposal is no longer open.
+pub fn accept_op(
+    learning: &LearningStore,
+    run_id: i64,
+    op: i64,
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<bool, DreamError> {
+    let edits: Vec<StoredEdit> = learning
+        .edits(run_id)?
+        .into_iter()
+        .filter(|edit| edit.op == Some(op) && edit.proposal == Some(Proposal::Open))
+        .collect();
+    let Some(place) = one_place(&edits, run_id, op)? else {
+        return Ok(false);
+    };
+    let evidence = edits
+        .iter()
+        .flat_map(|edit| {
+            serde_json::from_str::<Vec<String>>(&edit.edit.evidence).unwrap_or_default()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let group = ChangeGroup {
+        changes: edits.iter().map(redo).collect(),
+        origin: EntryOrigin::Dream(run_id),
+        provenance: Provenance {
+            model: None,
+            evidence,
+        },
+        ledger: Ledger::Accepted {
+            edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
+        },
+        now_ms: now_ms(),
+    };
+    Ok(store_for(&place)?.apply_group(&group)?.is_some())
+}
+
+/// The one place `edits` change notes in, `None` when there are none.
+fn one_place(edits: &[StoredEdit], run_id: i64, op: i64) -> Result<Option<Place>, DreamError> {
+    let Some(first) = edits.first() else {
+        return Ok(None);
+    };
+    let place = Place::locate(&first.edit.path).0;
+    match edits
+        .iter()
+        .all(|edit| Place::locate(&edit.edit.path).0 == place)
+    {
+        true => Ok(Some(place)),
+        false => Err(DreamError::MixedPlaces { run_id, op }),
+    }
+}
+
+/// The change a proposed `edit` makes, expecting what the dream read.
+fn redo(stored: &StoredEdit) -> NoteChange {
+    let edit = &stored.edit;
+    NoteChange {
+        name: Place::locate(&edit.path).1.to_owned(),
+        expected: Expected {
+            body: edit.before.as_deref().map_or(Holds::Absent, |before| {
+                Holds::Body(body_hash(journal_body(before)))
+            }),
+            cues: None,
+        },
+        body: edit
+            .after
+            .clone()
+            .map_or(BodyChange::Remove, BodyChange::Write),
+        cues: None,
+    }
 }
 
 /// The change that puts back what `edit` replaced, expecting what it wrote.
@@ -365,6 +450,11 @@ mod tests {
     const REVISED_BODY: &str = "# Build\nRun make lint, then make check.";
     const CUE: &str = "compile";
     const MODEL: &str = "dreamer-model";
+    const SESSION: &str = "ses_writer";
+
+    fn session_origin() -> EntryOrigin {
+        EntryOrigin::Session(SESSION.to_owned())
+    }
 
     struct Fixture {
         _dir: TempDir,
@@ -385,7 +475,7 @@ mod tests {
                 (DUPLICATE, DUPLICATE_BODY),
                 (STALE, STALE_BODY),
             ] {
-                memory.write(name, body, &EntryOrigin::External).unwrap();
+                memory.write(name, body, &session_origin()).unwrap();
             }
             let reference = HistoryRef {
                 session: SessionId::generate(),
@@ -407,9 +497,15 @@ mod tests {
             [KEPT, DUPLICATE, STALE]
                 .into_iter()
                 .map(|name| {
-                    let body = self.body(name).unwrap();
+                    let entry = self
+                        .memory
+                        .journal()
+                        .live(self.memory.scope(), name)
+                        .unwrap()
+                        .unwrap();
                     let mut shown =
-                        ShownNote::new(Place::Project, name.to_owned(), body, Vec::new());
+                        ShownNote::new(Place::Project, name.to_owned(), entry.body, Vec::new());
+                    shown.origin = entry.meta.origin;
                     shown.cluster = (name != STALE).then(|| Cluster {
                         head: KEPT.to_owned(),
                         judged: None,
@@ -539,6 +635,69 @@ mod tests {
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_to_a_hand_written_note_waits_to_be_accepted() {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(STALE, STALE_BODY.trim_end(), &EntryOrigin::External)
+            .unwrap();
+
+        let (run, counts) = fixture.dream(vec![
+            json!({"op": "revise", "name": STALE, "content": REVISED_BODY, "evidence": fixture.cited}),
+            json!({"op": "retire", "name": DUPLICATE, "evidence": fixture.cited}),
+        ]);
+
+        assert_eq!((counts.applied, counts.awaiting), (1, 1));
+        assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY.trim_end()));
+        assert_eq!(fixture.body(DUPLICATE), None);
+        assert_eq!(
+            revert_run(
+                &fixture.learning,
+                run,
+                &fixture.store_for(),
+                &EntryOrigin::External
+            )
+            .unwrap(),
+            (1, 0)
+        );
+        assert!(accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
+        assert_eq!(fixture.body(STALE), Some(format!("{REVISED_BODY}\n")));
+        assert_eq!(
+            fixture
+                .memory
+                .journal()
+                .live(fixture.memory.scope(), STALE)
+                .unwrap()
+                .unwrap()
+                .meta
+                .origin,
+            EntryOrigin::Dream(run)
+        );
+        assert!(!accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
+    }
+
+    #[test]
+    fn a_proposal_whose_note_moved_or_was_rejected_never_applies() {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(STALE, STALE_BODY.trim_end(), &EntryOrigin::Import)
+            .unwrap();
+        let (run, _) = fixture.dream(vec![
+            json!({"op": "retire", "name": STALE, "evidence": fixture.cited}),
+        ]);
+        fixture
+            .memory
+            .write(STALE, REVISED_BODY, &EntryOrigin::External)
+            .unwrap();
+
+        assert!(!accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
+        assert!(fixture.learning.reject(run, 0).unwrap());
+        assert!(!fixture.learning.reject(run, 0).unwrap());
+        assert_eq!(fixture.body(STALE).as_deref(), Some(REVISED_BODY));
     }
 
     #[test]
