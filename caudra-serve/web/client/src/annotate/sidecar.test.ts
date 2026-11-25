@@ -7,6 +7,7 @@ import {
   SIDECAR_VERSION,
   annotated,
   describeSidecar,
+  isRange,
   isSidecar,
   originalPath,
   parseSidecar,
@@ -15,21 +16,25 @@ import {
   sidecarPath,
   withNoteText,
   withoutNote,
-  type Sidecar,
-  type SidecarSource
+  type ImageSource,
+  type Original,
+  type Sidecar
 } from "./sidecar"
 
 interface Case {
   name: string
+  original?: Original
   sidecar: unknown
   description: string[] | null
 }
 
 const SHARED_CASES = new URL("../../../../../caudra-workcell/testdata/annotation-sidecars.json", import.meta.url)
 const CASES: Case[] = JSON.parse(readFileSync(SHARED_CASES, "utf8"))
+const SHARED_RANGES = new URL("../../../../../caudra-workcell/testdata/annotation-ranges.json", import.meta.url)
+const RANGES: { valid: string[]; invalid: string[] } = JSON.parse(readFileSync(SHARED_RANGES, "utf8"))
 const CREATED = "2026-11-24T10:00:00.000Z"
 const LATER = "2026-11-25T08:30:00.000Z"
-const SOURCE: SidecarSource = { name: "photo.png", sha256: "a".repeat(64), media: "image", width: 640, height: 480 }
+const SOURCE: ImageSource = { name: "photo.png", sha256: "a".repeat(64), media: "image", width: 640, height: 480 }
 const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 30, height: 40 }
 const ARROW: Mark = { kind: "arrow", color: "blue", size: "small", from: { x: 0, y: 0 }, to: { x: 50, y: 60 } }
 const MARKER: Mark = { kind: "marker", color: "green", size: "large", at: { x: 5, y: 6 }, n: 1 }
@@ -48,10 +53,17 @@ function sidecar(extra: object = {}): Sidecar {
   }
 }
 
-test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s reads the same in both describers", (_name, { sidecar, description }) => {
+test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s reads the same in both describers", (_name, { sidecar, original, description }) => {
   const read = parseSidecar(JSON.stringify(sidecar))
-  expect(read && describeSidecar(read.sidecar).split("\n")).toEqual(description)
+  expect(read && describeSidecar(read.sidecar, original ?? "matches").split("\n")).toEqual(description)
 })
+
+test.each([...RANGES.valid.map((range) => [range, true] as const), ...RANGES.invalid.map((range) => [range, false] as const)])(
+  "%p reads as cells in both languages: %p",
+  (range, valid) => {
+    expect(isRange(range)).toBe(valid)
+  }
+)
 
 test.each([
   ["photo.png", "photo.png.caudra.json"],
@@ -81,6 +93,20 @@ test("fields this version does not know survive a read, an edit and a write", ()
   const written = JSON.parse(serializeSidecar(edited))
   expect(written.app).toEqual({ theme: "dark" })
   expect(written.notes[0].reviewer).toBe("ada")
+})
+
+test("fields this version does not know survive on notes about other media", () => {
+  const audio = {
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: { name: "talk.mp3", sha256: "a".repeat(64), media: "audio", codec: "mp3" },
+    notes: [{ id: "n1", created: CREATED, target: { type: "audio", start: 1, end: 2, speaker: "ada" }, marks: [] }]
+  }
+  const read = parseSidecar(JSON.stringify(audio))!
+  expect(JSON.parse(serializeSidecar(withNoteText(read.sidecar, "n1", "louder")))).toEqual({
+    ...audio,
+    notes: [{ ...audio.notes[0], text: "louder" }]
+  })
 })
 
 test("unchanged marks keep their notes as they were", () => {

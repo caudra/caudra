@@ -3,7 +3,7 @@ import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { MAX_NOTE_CHARS } from "@/annotate/sidecar"
-import { NOTES, NOTE_PLACEHOLDER, NotesList, deleteNoteLabel, noteLabel, type ListedNote } from "./notes-list"
+import { NOTES, NOTE_PLACEHOLDER, NotesList, deleteNoteLabel, goNoteLabel, noteLabel, type ListedNote, type NoteAction } from "./notes-list"
 
 const LISTED: ListedNote<string>[] = [
   { id: "n1", text: "logo too small", target: "120×40 at (10, 10)" },
@@ -11,6 +11,7 @@ const LISTED: ListedNote<string>[] = [
   { id: "n3", text: "footer overlaps", target: "640×60 at (0, 420)" },
 ]
 const EDITED_TEXT = "logo 2× larger"
+const SHOW = "Show"
 const roots: Root[] = []
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -21,11 +22,12 @@ afterEach(() => {
 })
 
 /** The list over notes that take every edit `save` and `remove` take, as the image tab keeps them. */
-function Listed({ save, remove, onActive, readOnly }: {
+function Listed({ save, remove, onActive, readOnly, go }: {
   save: (id: string, text: string) => Promise<boolean>
   remove: (id: string) => Promise<boolean>
   onActive: (id: string | null) => void
   readOnly: boolean
+  go?: NoteAction<string>
 }) {
   const [notes, setNotes] = useState(LISTED)
   return (
@@ -44,25 +46,28 @@ function Listed({ save, remove, onActive, readOnly }: {
         return removed
       }}
       onActive={onActive}
+      go={go}
     />
   )
 }
 
-async function mount({ saves = true, removes = true, readOnly = false } = {}) {
+async function mount({ saves = true, removes = true, readOnly = false, go = false } = {}) {
   const save = mock(async (_id: string, _text: string) => saves)
   const remove = mock(async (_id: string) => removes)
   const onActive = mock((_id: string | null) => {})
+  const run = mock((_note: ListedNote<string>) => {})
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   roots.push(root)
-  await act(async () => root.render(<Listed save={save} remove={remove} onActive={onActive} readOnly={readOnly} />))
-  return { save, remove, onActive }
+  await act(async () => root.render(<Listed save={save} remove={remove} onActive={onActive} readOnly={readOnly} go={go ? { label: SHOW, run } : undefined} />))
+  return { save, remove, onActive, run }
 }
 
 const field = (number: number) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(number)}"]`)!
 const fields = () => [...document.querySelectorAll("textarea")].map((element) => element.getAttribute("aria-label"))
 const deleteButton = (number: number) => document.querySelector<HTMLButtonElement>(`button[aria-label="${deleteNoteLabel(number)}"]`)
+const goButton = (number: number) => document.querySelector<HTMLButtonElement>(`button[aria-label="${goNoteLabel(SHOW, number)}"]`)
 const focused = () => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent
 async function type(number: number, text: string) {
   await act(async () => {
@@ -157,4 +162,20 @@ test("read-only notes keep their text readable, with no placeholder and nothing 
   await mount({ readOnly: true })
   expect(LISTED.map((_note, index) => [field(index + 1).readOnly, field(index + 1).placeholder])).toEqual(LISTED.map(() => [true, ""]))
   expect(deleteButton(1)).toBeNull()
+})
+
+test.each([
+  ["notes", false],
+  ["read-only notes", true],
+])("%s with a go action hand a note to it when its button is pressed, never when it is pointed at or focused", async (_case, readOnly) => {
+  const { run, onActive } = await mount({ readOnly, go: true })
+  expect(LISTED.map((_note, index) => goButton(index + 1)?.textContent)).toEqual(LISTED.map(() => SHOW))
+
+  await act(async () => void goButton(2)!.dispatchEvent(new PointerEvent("pointerover", { bubbles: true })))
+  await act(async () => goButton(2)!.focus())
+  expect([onActive.mock.calls.at(-1)?.[0], focused()]).toEqual(["n2", goNoteLabel(SHOW, 2)])
+  expect(run).not.toHaveBeenCalled()
+
+  await act(async () => goButton(2)!.click())
+  expect(run.mock.calls).toEqual([[LISTED[1]!]])
 })

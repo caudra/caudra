@@ -3,14 +3,15 @@ import { act } from "react"
 import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
-import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Sidecar } from "@/annotate/sidecar"
+import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Original, type Sidecar } from "@/annotate/sidecar"
 import { WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { WorkbenchError } from "@/workbench/client"
 import type { ImageMedia } from "@/media/model"
 import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes-list"
+import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import type { HostedWorkbench } from "./editors"
-import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, NOTES_NOT_SAVED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
+import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
 
@@ -75,12 +76,13 @@ function sidecar(extra: Partial<Sidecar> = {}): Sidecar {
   }
 }
 
-/** A worktree whose image is `PATH`, with `notes` beside it as the text of its notes file, or none. */
-function fakeClient(notes: string | null) {
+/** A worktree whose image is `PATH` with hash `image`, with `notes` beside it as the text of its
+ * notes file, or none. */
+function fakeClient(notes: string | null, image: string) {
   const bytes = (text: string) => new TextEncoder().encode(text).buffer
   return {
     read: mock(async (path: string) => {
-      if (path === PATH) return { status: 200, hash: IMAGE_HASH, etag: "", binary: true, contentType: "image/png", contentRange: null, bytes: PNG.slice().buffer }
+      if (path === PATH) return { status: 200, hash: image, etag: "", binary: true, contentType: "image/png", contentRange: null, bytes: PNG.slice().buffer }
       if (notes === null) throw new WorkbenchError(MISSING, "missing")
       return { status: 200, hash: NOTES_HASH, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes: bytes(notes) }
     }),
@@ -89,8 +91,9 @@ function fakeClient(notes: string | null) {
   }
 }
 
-async function mount(notes: string | null, { hash = IMAGE_HASH, session = false } = {}) {
-  const client = fakeClient(notes)
+/** `hash` is the image's hash as the tab was given it, and `image` its hash as a read finds it. */
+async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HASH, session = false } = {}) {
+  const client = fakeClient(notes, image)
   const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
   const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
@@ -135,6 +138,7 @@ test.each([
   ["the image changed after the notes", JSON.stringify(sidecar()), OTHER_HASH, ORIGINAL_CHANGED, false],
   ["a newer Caudra wrote the notes", JSON.stringify(sidecar({ version: SIDECAR_VERSION + 1 })), IMAGE_HASH, NEWER_NOTES, true],
   ["the notes file is not one Caudra reads", "{\"format\": \"other\"}", IMAGE_HASH, UNREADABLE_NOTES, true],
+  ["the notes are on another kind of file", JSON.stringify(sidecar({ source: { name: "photo.png", sha256: IMAGE_HASH, media: "pdf", pages: 3 }, notes: [] })), IMAGE_HASH, UNREADABLE_NOTES, true],
 ])("when %s, the tab says so", async (_case, notes, hash, message, locked) => {
   await mount(notes, { hash })
   expect(status()).toBe(message)
@@ -208,7 +212,23 @@ test("attaching notes with marks adds the original, a copy with the marks drawn 
   expect(original?.kind === "image" && original.data).toBe(toBase64(PNG))
   expect(marked?.kind === "image" && [marked.mimeType, marked.data, marked.size]).toEqual(["image/png", toBase64(MARKED_PNG), MARKED_PNG.length])
   expect(strokes).toEqual([rect(BOX)])
-  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar()))
+  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar(), "matches"))
+})
+
+test.each<[string, string, string, Original, string[]]>([
+  ["the image changed since the tab showed it", IMAGE_HASH, OTHER_HASH, "changed", []],
+  ["the tab showed an image older than the notes", OTHER_HASH, IMAGE_HASH, "matches", [`photo.png${WITH_MARKS}`]],
+])("attaching after %s draws the marks only on the image they were made on", async (_case, hash, image, original, marked) => {
+  const encode = spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done: BlobCallback, type?: string) => done(new Blob([MARKED_PNG], { type })))
+  restore.push(() => encode.mockRestore())
+  const { store } = await mount(JSON.stringify(sidecar()), { hash, image, session: true })
+  await click(ATTACH_TO_CHAT)
+  await until(() => !!store.getState().drafts[SESSION]?.attachments.length)
+
+  const attachments = store.getState().drafts[SESSION]?.attachments ?? []
+  expect(attachments.map(item => item.name)).toEqual(["photo.png", ...marked, notesName("photo.png")])
+  const words = attachments.at(-1)
+  expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar(), original))
 })
 
 test("a note's text saves over the hash the notes were read at once its field is left", async () => {

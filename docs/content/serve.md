@@ -655,7 +655,7 @@ The notes file records the image's hash. When the image changed after the notes 
 
 In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.
 
-**Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. The copy is left out when it is larger than an attachment can be. When the agent reads a notes file, it gets the notes in words below the file's text.
+**Attach to chat** adds the image, a copy with the marks drawn on it, and the notes in words to the composer. It needs an open session. The copy is left out when the image changed after the notes were made, or when it is larger than an attachment can be. When the agent reads a notes file, it gets the notes in words below the file's text.
 
 ### Workbench API (experimental)
 
