@@ -10,6 +10,7 @@ use caudra_agent::memory::sync::{self, HubSync, SyncError, tell_changed};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{Collection, CollectionError};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
+use caudra_storage::memory_sync::Membership;
 use jiff::Timestamp;
 
 use super::LinkStore;
@@ -175,14 +176,17 @@ pub fn accept_collection(
             }
         }
     };
-    journal.accept_collection(
+    let accepted = journal.accept_collection(
         collection.as_str(),
         &pin.id,
         Timestamp::now().as_millisecond(),
     )?;
+    if accepted == Membership::OtherRole {
+        return Err(SyncError::Shared(collection.to_string()).into());
+    }
     tell_changed();
     Ok(format!(
-        "Accepted {collection} from hub {}. Its notes sync into this machine's {collection} collection while it links there and the hub shares it.",
+        "Accepted {collection} from hub {}. While this machine links there and the hub shares {collection}, the hub's notes sync into this machine's {collection} collection, and the notes already in it go to the hub and its other nodes.",
         pin.label
     ))
 }
@@ -192,7 +196,9 @@ pub fn accept_collection(
 pub fn leave_collection(state: &StateDir, collection: &str) -> Result<String, CollectionsError> {
     let collection = Collection::new(collection)?;
     Ok(match sync::leave(state, &collection)? {
-        true => format!("Left {collection}. Its notes stay on this machine and no longer sync."),
+        true => format!(
+            "Left {collection}. Its notes stay on this machine and no longer sync until you accept it again."
+        ),
         false => format!("{collection} was not accepted from any hub."),
     })
 }

@@ -1631,7 +1631,8 @@ pub enum MemoryAction {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum CollectionsAction {
     /// On a node: sync a collection the hub shares into this machine's
-    /// collection of the same name
+    /// collection of the same name. Notes already in that collection go to
+    /// the hub and its other nodes
     Accept {
         collection: String,
         /// The hub's id or label, as caudra link list prints it. Needed

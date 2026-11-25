@@ -866,7 +866,7 @@ When a node's link ends, its sessions stay in the sidebar as offline, since they
 
 ### Node scopes
 
-Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants all seven scopes. A node paired by an earlier version keeps its other scopes and gains `mail`, `mail:wake`, and `memory` when it lacks them. The server's own sessions and the processes that share its state directory always have all of them.
+Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants all seven scopes. A node paired by an earlier version keeps its other scopes and gains `mail` and `mail:wake` when it lacks them. It gains `memory` only when it holds every other scope, so a node whose grants you narrowed stays narrowed. The server's own sessions and the processes that share its state directory always have all of them.
 
 | Scope | What the server may do on the node |
 |---|---|
@@ -882,7 +882,7 @@ Before the server forwards a request, a socket, or a channel to a node, it check
 
 A request that needs a scope the node lacks gets `403 Forbidden` with `{"kind": "not_granted", "scope": "terminal", "error": "This hub does not grant the node the terminal scope"}`. Without `mail`, the server refuses the node's mail channel. Without `memory`, it refuses the node's memory channel. Without `mail:wake`, mail for the node's persistent agents stays queued and the agents do not wake.
 
-Each kind of caller may ask for a fixed set of things. A browser and the command line reach a node's routes and chat sockets. A process on this machine attaches to a node's sessions and opens its own mail channel. A paired node opens only its own mail channel. The server's own work only reads the lists it keeps and wakes agents. Anything else gets `403 Forbidden` with `kind: "not_permitted"`.
+Each kind of caller may ask for a fixed set of things. A browser and the command line reach a node's routes and chat sockets. A process on this machine attaches to a node's sessions and opens its own mail channel. A paired node opens only its own mail and memory channels. The server's own work only reads the lists it keeps and wakes agents. Anything else gets `403 Forbidden` with `kind: "not_permitted"`.
 
 ### Run a node
 

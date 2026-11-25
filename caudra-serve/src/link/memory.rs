@@ -6,14 +6,14 @@
 //! to sync. Both sides wake on every change this process makes to a global
 //! collection, and look again every [`RESCAN`] for the rest.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_agent::memory::sync::{
-    self, ForgetNote, HubSync, MEMORY_SYNC_VERSION, NodeSync, SyncError, SyncFrame, collections,
-    read_frame, write_frame,
+    self, HubSync, MEMORY_SYNC_VERSION, NodeChange, NodeSync, Refusal, SyncError, SyncFrame,
+    collections, outgoing, read_frame, write_frame,
 };
 use caudra_config::LinkService;
 use caudra_link::control::{Control, MEMORY_FEATURE, Message};
@@ -21,6 +21,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_journal::MemoryJournal;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{mpsc, watch};
@@ -46,6 +47,9 @@ const NO_WELCOME: &str = "the hub did not welcome the memory channel";
 const OTHER_VERSION: &str = "the other side speaks another version of memory sync";
 const OUT_OF_TURN: &str = "a memory frame came out of turn";
 const NO_COLLECTION: &str = "the frame names no valid collection";
+const MANIFEST_TOO_LONG: &str = "a memory manifest named more notes than the hub takes";
+/// How many notes one manifest names at most, over all its pages.
+const MAX_MANIFEST_NOTES: usize = 1 << 20;
 
 /// The hub's sync, and the nodes with a memory channel open now.
 pub(super) struct HubMemory {
@@ -109,9 +113,13 @@ impl LinkHub {
     /// Forgets the memberships of node `id` and the Forgets it owes, as its
     /// revocation does.
     pub(super) fn drop_memory_node(&self, id: &str) {
-        if let Some(memory) = self.memory.get()
-            && let Err(error) = memory.sync.drop_node(id)
-        {
+        let dropped = match self.memory.get() {
+            Some(memory) => memory.sync.drop_node(id),
+            None => MemoryJournal::open(&self.store)
+                .and_then(|journal| journal.drop_sync_node(id))
+                .map_err(SyncError::from),
+        };
+        if let Err(error) = dropped {
             tracing::warn!(node = %id, %error, "a revoked node's memory memberships stay");
         }
     }
@@ -190,7 +198,8 @@ async fn off<S: Send + Sync + 'static, T: Send + 'static>(
 }
 
 /// The frames `reader` reads, each as it arrives, ending after the first
-/// error, and what reads them, which never resolves.
+/// error, and what reads them, which never resolves. A frame too large to
+/// read is skipped.
 fn incoming(
     mut reader: impl AsyncRead + Unpin,
 ) -> (
@@ -200,7 +209,13 @@ fn incoming(
     let (sender, frames) = mpsc::channel(FRAME_BACKLOG);
     let reading = async move {
         loop {
-            let read = read_frame(&mut reader).await.transpose();
+            let read = match read_frame(&mut reader).await.transpose() {
+                Some(Err(SyncError::Length(bytes))) => {
+                    tracing::warn!(bytes, "skipped a memory frame too large to read");
+                    continue;
+                }
+                read => read,
+            };
             let last = !matches!(read, Some(Ok(_)));
             if let Some(read) = read
                 && sender.send(read).await.is_err()
@@ -215,6 +230,34 @@ fn incoming(
         future::pending().await
     };
     (frames, reading)
+}
+
+/// Writes `frame`, or skips it with a warning when it does not fit one
+/// frame, so one oversized note never ends the channel. False when skipped.
+async fn send(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &SyncFrame,
+) -> Result<bool, SyncError> {
+    match write_frame(writer, frame).await {
+        Ok(()) => Ok(true),
+        Err(SyncError::Length(bytes)) => {
+            tracing::warn!(bytes, "skipped a memory frame too large to send");
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Keeps the channel open past an error that touches one note only, such
+/// as a note file reached through a symbolic link.
+fn per_note(done: Result<(), SyncError>) -> Result<(), SyncError> {
+    match done {
+        Err(SyncError::Memory(error)) => {
+            tracing::warn!(%error, "a memory note did not sync");
+            Ok(())
+        }
+        done => done,
+    }
 }
 
 fn rescans() -> Interval {
@@ -252,13 +295,20 @@ async fn serve_memory(syncing: &Syncing, label: String, channel: Channel, contro
         accepted: BTreeSet::new(),
         offered: BTreeSet::new(),
         heads: HashMap::new(),
-        told: HashSet::new(),
+        manifests: HashMap::new(),
     };
     ended(
         future::or(reading, hub.serve(frames, &mut writer)).await,
         id,
         &control,
     );
+}
+
+/// The pages of one manifest received so far.
+#[derive(Default)]
+struct Pages {
+    held: BTreeMap<String, u64>,
+    missing: BTreeSet<String>,
 }
 
 /// The hub's end of one node's memory channel.
@@ -271,8 +321,7 @@ struct HubChannel {
     /// The newest version of each collection the node was sent, once it
     /// sent its manifest.
     heads: HashMap<Collection, u64>,
-    /// The Forgets sent on this channel.
-    told: HashSet<u64>,
+    manifests: HashMap<Collection, Pages>,
 }
 
 impl HubChannel {
@@ -282,10 +331,10 @@ impl HubChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         let mut changed = sync::changed();
-        let Some(SyncFrame::Hello { v, accepted }) = frames.recv().await.transpose()? else {
+        let Some(SyncFrame::Hello { v, accepted, low }) = frames.recv().await.transpose()? else {
             return Err(SyncError::Protocol(NO_HELLO));
         };
-        self.hello(v, accepted, writer).await?;
+        self.hello(v, accepted, low, writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -310,60 +359,50 @@ impl HubChannel {
         &mut self,
         v: u64,
         accepted: BTreeSet<String>,
+        low: u64,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         if v != MEMORY_SYNC_VERSION {
             return Err(SyncError::Protocol(OTHER_VERSION));
         }
         self.accepted = accepted;
+        let node = self.node.clone();
+        off(&self.sync, move |sync| sync.prune(&node, low)).await?;
         self.welcome(writer).await
     }
 
     async fn welcome(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        let (node, accepted) = (self.node.clone(), self.accepted.clone());
-        let welcome = off(&self.sync, move |sync| sync.welcome(&node, &accepted)).await?;
-        if let SyncFrame::Welcome {
-            offered, forgets, ..
-        } = &welcome
-        {
+        let node = self.node.clone();
+        let welcome = off(&self.sync, move |sync| sync.welcome(&node)).await?;
+        if let SyncFrame::Welcome { offered, .. } = &welcome {
             self.offered.clone_from(offered);
-            self.told = forgets.iter().map(|forget| forget.id).collect();
         }
         let synced = self.synced();
         self.heads
+            .retain(|collection, _| synced.contains(collection));
+        self.manifests
             .retain(|collection, _| synced.contains(collection));
         write_frame(writer, &welcome).await
     }
 
     /// Sends what changed since the node was last sent anything: a new
-    /// welcome when its memberships changed, else the Forgets it owes, then
-    /// every note changed in the collections it synced.
+    /// welcome when its memberships changed, else every Forget, tombstone
+    /// and note above what each collection it synced was sent.
     async fn push(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
         let node = self.node.clone();
         let offered = off(&self.sync, move |sync| sync.offered(&node)).await?;
         if offered != self.offered {
             return self.welcome(writer).await;
         }
-        let (node, synced) = (self.node.clone(), self.synced());
-        let forgets = off(&self.sync, move |sync| {
-            for collection in &synced {
-                sync.refresh(collection)?;
-            }
-            let names = synced.iter().map(Collection::to_string).collect();
-            sync.forgets(&node, &names)
-        })
-        .await?;
-        for forget in forgets {
-            if self.told.insert(forget.id) {
-                write_frame(writer, &SyncFrame::Forget(forget)).await?;
-            }
-        }
         for (collection, head) in self.heads.clone() {
             let read = collection.clone();
-            let (newest, notes) =
-                off(&self.sync, move |sync| sync.notes_after(&read, head)).await?;
-            for note in &notes {
-                write_frame(writer, note).await?;
+            let (newest, frames) = off(&self.sync, move |sync| {
+                sync.refresh(&read)?;
+                sync.notes_after(&read, head)
+            })
+            .await?;
+            for frame in &frames {
+                send(writer, frame).await?;
             }
             self.heads.insert(collection, newest);
         }
@@ -375,34 +414,16 @@ impl HubChannel {
         frame: SyncFrame,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
-        let node = self.node.clone();
         match frame {
-            SyncFrame::Hello { v, accepted } => self.hello(v, accepted, writer).await,
+            SyncFrame::Hello { v, accepted, low } => self.hello(v, accepted, low, writer).await,
             SyncFrame::Manifest {
                 collection: name,
-                versions,
+                held,
+                missing,
+                done,
             } => {
-                let collection = collection(&name)?;
-                if !self.synced().contains(&collection) {
-                    return Ok(());
-                }
-                let read = collection.clone();
-                let answer = off(&self.sync, move |sync| {
-                    sync.manifest(&node, &read, &versions)
-                })
-                .await?;
-                match answer {
-                    Ok((head, notes)) => {
-                        for note in &notes {
-                            write_frame(writer, note).await?;
-                        }
-                        self.heads.insert(collection, head);
-                    }
-                    Err(reason) => {
-                        tracing::debug!(node = %self.node, %reason, "ignored a memory manifest");
-                    }
-                }
-                Ok(())
+                self.manifest(collection(&name)?, held, missing, done, writer)
+                    .await
             }
             SyncFrame::Change {
                 id,
@@ -411,45 +432,100 @@ impl HubChannel {
                 base,
                 body,
             } => {
-                let collection = collection(&name)?;
-                let label = self.label.clone();
-                let answer = off(&self.sync, move |sync| {
-                    sync.change(&node, &label, &collection, &note, base, body.as_deref())
-                })
-                .await?;
-                match answer {
-                    Ok(notes) => {
-                        for note in &notes {
-                            write_frame(writer, note).await?;
-                        }
-                        write_frame(writer, &SyncFrame::Applied { id }).await
-                    }
-                    Err(reason) => write_frame(writer, &SyncFrame::Refused { id, reason }).await,
-                }
+                let change = NodeChange {
+                    id,
+                    collection: collection(&name)?,
+                    name: note,
+                    base,
+                    body,
+                    forget: false,
+                };
+                self.change(change, writer).await
             }
-            SyncFrame::Forget(ForgetNote {
+            SyncFrame::Forget {
                 id,
                 collection: name,
                 name: note,
-            }) => {
-                let collection = collection(&name)?;
-                let answer = off(&self.sync, move |sync| {
-                    sync.forget(&node, &collection, &note)
-                })
-                .await?;
-                match answer {
-                    Ok(()) => write_frame(writer, &SyncFrame::Applied { id }).await,
-                    Err(reason) => write_frame(writer, &SyncFrame::Refused { id, reason }).await,
-                }
-            }
-            SyncFrame::Forgotten { id } => {
-                off(&self.sync, move |sync| sync.forgotten(&node, id)).await
+                base,
+            } => {
+                let change = NodeChange {
+                    id,
+                    collection: collection(&name)?,
+                    name: note,
+                    base,
+                    body: None,
+                    forget: true,
+                };
+                self.change(change, writer).await
             }
             _ => Err(SyncError::Protocol(OUT_OF_TURN)),
         }
     }
-}
 
+    /// Gathers a manifest's pages, and once the last came answers what the
+    /// node lacks. A collection the node does not sync gets nothing.
+    async fn manifest(
+        &mut self,
+        collection: Collection,
+        held: BTreeMap<String, u64>,
+        missing: BTreeSet<String>,
+        done: bool,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        if !self.synced().contains(&collection) {
+            return Ok(());
+        }
+        let pages = self.manifests.entry(collection.clone()).or_default();
+        pages.held.extend(held);
+        pages.missing.extend(missing);
+        if pages.held.len() > MAX_MANIFEST_NOTES {
+            return Err(SyncError::Protocol(MANIFEST_TOO_LONG));
+        }
+        if !done {
+            return Ok(());
+        }
+        let Pages { held, missing } = self.manifests.remove(&collection).unwrap_or_default();
+        let (node, read) = (self.node.clone(), collection.clone());
+        let answer = off(&self.sync, move |sync| {
+            sync.manifest(&node, &read, &held, &missing)
+        })
+        .await?;
+        match answer {
+            Ok((head, frames)) => {
+                for frame in &frames {
+                    send(writer, frame).await?;
+                }
+                self.heads.insert(collection, head);
+            }
+            Err(code) => {
+                tracing::debug!(node = %self.node, ?code, "ignored a memory manifest");
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a change or Forget from the node, refused for a collection it
+    /// does not both accept and get offered.
+    async fn change(
+        &mut self,
+        change: NodeChange,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        if !self.synced().contains(&change.collection) {
+            let refused = SyncFrame::Refused {
+                id: change.id,
+                code: Refusal::NotMember,
+            };
+            return write_frame(writer, &refused).await;
+        }
+        let (node, label) = (self.node.clone(), self.label.clone());
+        let frames = off(&self.sync, move |sync| sync.change(&node, &label, &change)).await?;
+        for frame in &frames {
+            send(writer, frame).await?;
+        }
+        Ok(())
+    }
+}
 /// A process's way to keep the collections its machine accepted in step
 /// with each paired hub that offers them.
 pub(crate) struct NodeMemory {
@@ -556,7 +632,7 @@ async fn sync_over(
         sync: Arc::clone(sync),
         accepted: BTreeSet::new(),
         synced: BTreeSet::new(),
-        sent: HashSet::new(),
+        in_flight: HashMap::new(),
     };
     let served = future::or(reading, async {
         tokio::select! {
@@ -569,14 +645,21 @@ async fn sync_over(
     served
 }
 
+/// A change sent on this channel and not yet answered.
+struct InFlight {
+    collection: Collection,
+    forget: bool,
+}
+
 /// A node's end of its memory channel.
 struct NodeChannel {
     sync: Arc<NodeSync>,
     accepted: BTreeSet<String>,
     /// The collections both accepted here and offered by the hub.
     synced: BTreeSet<Collection>,
-    /// The queued changes sent on this channel and not yet answered.
-    sent: HashSet<u64>,
+    /// The queued changes sent on this channel and not yet answered. Only
+    /// answers to these count.
+    in_flight: HashMap<u64, InFlight>,
 }
 
 impl NodeChannel {
@@ -587,15 +670,10 @@ impl NodeChannel {
     ) -> Result<(), SyncError> {
         let mut changed = sync::changed();
         self.hello(writer).await?;
-        let Some(SyncFrame::Welcome {
-            v,
-            offered,
-            forgets,
-        }) = frames.recv().await.transpose()?
-        else {
+        let Some(SyncFrame::Welcome { v, offered }) = frames.recv().await.transpose()? else {
             return Err(SyncError::Protocol(NO_WELCOME));
         };
-        self.welcome(v, offered, forgets, writer).await?;
+        self.welcome(v, offered, writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -613,21 +691,19 @@ impl NodeChannel {
     }
 
     async fn hello(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        self.accepted = off(&self.sync, NodeSync::accepted).await?;
-        let hello = SyncFrame::Hello {
-            v: MEMORY_SYNC_VERSION,
-            accepted: self.accepted.clone(),
-        };
+        let hello = off(&self.sync, NodeSync::hello).await?;
+        if let SyncFrame::Hello { accepted, .. } = &hello {
+            self.accepted.clone_from(accepted);
+        }
         write_frame(writer, &hello).await
     }
 
-    /// Takes the hub's welcome: applies the Forgets it owes before anything
-    /// else, then asks for what it lacks of each collection it syncs.
+    /// Takes the hub's welcome, then sends the manifest of each collection
+    /// it syncs, which the hub answers with what it lacks, Forgets first.
     async fn welcome(
         &mut self,
         v: u64,
         offered: BTreeSet<String>,
-        forgets: Vec<ForgetNote>,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         if v != MEMORY_SYNC_VERSION {
@@ -635,32 +711,22 @@ impl NodeChannel {
         }
         self.synced = collections(&offered.intersection(&self.accepted).cloned().collect());
         off(&self.sync, move |sync| sync.offered(&offered)).await?;
-        for forget in forgets {
-            self.forget(forget, writer).await?;
-        }
         self.manifests(writer).await
     }
 
-    async fn forget(
-        &mut self,
-        forget: ForgetNote,
-        writer: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(), SyncError> {
-        let id = forget.id;
-        off(&self.sync, move |sync| sync.forget(&forget)).await?;
-        write_frame(writer, &SyncFrame::Forgotten { id }).await
-    }
-
     /// Queues what changed here in each collection it syncs, and sends the
-    /// hub its manifest, which the hub answers with what it lacks.
+    /// hub its manifest. A collection whose folder is missing sends none,
+    /// so nothing is applied to it or sent from it until it is back.
     async fn manifests(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
         for collection in self.synced.clone() {
-            let manifest = off(&self.sync, move |sync| {
+            let pages = off(&self.sync, move |sync| {
                 sync.collect(&collection)?;
                 sync.manifest(&collection)
             })
             .await?;
-            write_frame(writer, &manifest).await?;
+            for page in pages.into_iter().flatten() {
+                write_frame(writer, &page).await?;
+            }
         }
         Ok(())
     }
@@ -679,11 +745,23 @@ impl NodeChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         match frame {
-            SyncFrame::Welcome {
-                v,
-                offered,
-                forgets,
-            } => self.welcome(v, offered, forgets, writer).await,
+            SyncFrame::Welcome { v, offered } => self.welcome(v, offered, writer).await,
+            SyncFrame::Forgotten {
+                collection: name,
+                name: note,
+                version,
+            } => {
+                let collection = collection(&name)?;
+                if !self.synced.contains(&collection) {
+                    return Ok(());
+                }
+                per_note(
+                    off(&self.sync, move |sync| {
+                        sync.forgotten(&collection, &note, version)
+                    })
+                    .await,
+                )
+            }
             SyncFrame::Note {
                 collection: name,
                 name: note,
@@ -694,35 +772,98 @@ impl NodeChannel {
                 if !self.synced.contains(&collection) {
                     return Ok(());
                 }
-                off(&self.sync, move |sync| {
-                    sync.apply(&collection, &note, version, body.as_deref())
-                })
-                .await
+                per_note(
+                    off(&self.sync, move |sync| {
+                        sync.apply(&collection, &note, version, body.as_deref())
+                    })
+                    .await,
+                )
             }
             SyncFrame::Synced { collection: name } => {
                 let collection = collection(&name)?;
                 if !self.synced.contains(&collection) {
                     return Ok(());
                 }
-                for (id, change) in off(&self.sync, move |sync| sync.outbox(&collection)).await? {
-                    if self.sent.insert(id) {
-                        write_frame(writer, &change).await?;
-                    }
-                }
-                Ok(())
+                self.send_outbox(collection, writer).await
             }
-            SyncFrame::Forget(forget) => self.forget(forget, writer).await,
-            SyncFrame::Applied { id } => self.answered(id).await,
-            SyncFrame::Refused { id, reason } => {
-                tracing::warn!(id, %reason, "the hub refused a memory change, which is dropped");
-                self.answered(id).await
-            }
+            SyncFrame::Applied { id, version } => self.answered(id, Ok(version), writer).await,
+            SyncFrame::Refused { id, code } => self.answered(id, Err(code), writer).await,
             _ => Err(SyncError::Protocol(OUT_OF_TURN)),
         }
     }
 
-    async fn answered(&mut self, id: u64) -> Result<(), SyncError> {
-        self.sent.remove(&id);
-        off(&self.sync, move |sync| sync.sent(id)).await
+    /// Sends the changes of `collection` not yet in flight, oldest first. A
+    /// Forget goes alone: once every change before it is answered, and
+    /// nothing after it until it is.
+    async fn send_outbox(
+        &mut self,
+        collection: Collection,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        let read = collection.clone();
+        let queued = off(&self.sync, move |sync| sync.outbox(&read)).await?;
+        let mut waiting = self
+            .in_flight
+            .values()
+            .any(|sent| sent.collection == collection);
+        for change in queued {
+            if let Some(sent) = self.in_flight.get(&change.id) {
+                if sent.forget {
+                    return Ok(());
+                }
+                continue;
+            }
+            if change.forget && waiting {
+                return Ok(());
+            }
+            let (id, forget) = (change.id, change.forget);
+            if !send(writer, &outgoing(&collection, change)).await? {
+                off(&self.sync, move |sync| sync.answer(id, false, None)).await?;
+                continue;
+            }
+            off(&self.sync, move |sync| sync.mark_sent(id)).await?;
+            self.in_flight.insert(
+                id,
+                InFlight {
+                    collection: collection.clone(),
+                    forget,
+                },
+            );
+            waiting = true;
+            if forget {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the answer to change `id`, when it is one this channel sent:
+    /// taken with the version it gave its note, or refused. A refusal that
+    /// passes keeps the change for the next wake.
+    async fn answered(
+        &mut self,
+        id: u64,
+        answer: Result<Option<u64>, Refusal>,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        let Some(sent) = self.in_flight.remove(&id) else {
+            return Ok(());
+        };
+        match answer {
+            Ok(version) => off(&self.sync, move |sync| sync.answer(id, true, version)).await?,
+            Err(code) if code.retryable() => {
+                tracing::info!(id, ?code, "the hub cannot take a memory change yet");
+                return Ok(());
+            }
+            Err(code) => {
+                tracing::warn!(
+                    id,
+                    ?code,
+                    "the hub refused a memory change, which is dropped"
+                );
+                off(&self.sync, move |sync| sync.answer(id, false, None)).await?;
+            }
+        }
+        self.send_outbox(sent.collection, writer).await
     }
 }

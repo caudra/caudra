@@ -14,10 +14,10 @@ mod headless;
 mod linked;
 mod lists;
 mod mail;
+mod mail_client;
 mod memory;
 mod memory_api;
 mod memory_command;
-mod mail_client;
 mod moves;
 mod policy;
 mod probe;
@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE,
-    Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
+    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -99,23 +99,23 @@ pub use controls::{
 };
 pub use dial::LinkStore;
 use directory::announced_name;
+pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
 };
-pub(crate) use headless::machine_name;
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 use mail::{HubRouter, mail_only};
 pub(crate) use mail_client::local_hub;
-pub use memory_command::{
-    CollectionsError, accept_collection, collection_lines, leave_collection, share_collection,
-};
 pub use mail_client::{
     MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB,
     change_mail_token, create_mail_subscription, create_mail_token, hub_reach, mail_command,
     mail_subscriptions, mail_tokens, pause_mail, remove_mail_subscription, revoke_mail_token,
+};
+pub use memory_command::{
+    CollectionsError, accept_collection, collection_lines, leave_collection, share_collection,
 };
 pub(crate) use policy::PAUSED;
 #[cfg(test)]

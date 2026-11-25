@@ -183,10 +183,7 @@ pub fn reach(
             .journal()
             .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
             .unwrap_or(true);
-        let mirrored = store
-            .journal()
-            .mirrors(collection.as_str())
-            .unwrap_or(true);
+        let mirrored = store.journal().mirrors(collection.as_str()).unwrap_or(true);
         (store.available() && !dreamed && !mirrored)
             .then_some((Place::Collection(collection), store))
     }));
@@ -1427,7 +1424,9 @@ mod tests {
         }
         let journal = fixture.memory.journal();
         match session {
-            Session::MirroredFromAHub => journal.accept_collection(TARGET, HUB, NOW_MS).unwrap(),
+            Session::MirroredFromAHub => {
+                journal.accept_collection(TARGET, HUB, NOW_MS).unwrap();
+            }
             Session::SharedFromThisHub => {
                 journal.add_sync_member(TARGET, NODE).unwrap();
             }
