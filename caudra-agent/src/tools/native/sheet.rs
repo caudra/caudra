@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+use caudra_storage::paths::incremental_canonicalize;
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
@@ -267,9 +268,7 @@ impl SheetCall {
             return Ok(target);
         }
         let cwd = ctx.permissions.project_cwd();
-        let path = resolve_path(&self.raw_path, &cwd)
-            .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
-        let target = settle(Path::new(&path), self.action()).map_err(tool_error)?;
+        let target = locate(&self.raw_path, &cwd, self.action()).map_err(tool_error)?;
         Ok(self.target.get_or_init(|| target))
     }
 
@@ -320,8 +319,22 @@ fn tool_error(error: SheetError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
-/// Where a call on `path` reads or writes: the file itself, or the copy an edit of a file with
-/// features IronCalc drops writes.
+/// Where a call naming `raw` from `cwd` reads or writes, each path resolved once to its canonical
+/// form, which permissions, locks, versions, reads and writes all use.
+fn locate(raw: &str, cwd: &Path, action: SheetAction) -> Result<Target, SheetError> {
+    let named = resolve_path(raw, cwd).map_err(SheetError::Invalid)?;
+    settle(&canonical(Path::new(&named))?, action)
+}
+
+/// `path` with every link and `..` resolved: an existing file's own path, or for a file still to
+/// be created, its folder's with the name appended.
+fn canonical(path: &Path) -> Result<PathBuf, SheetError> {
+    incremental_canonicalize(path)
+        .ok_or_else(|| SheetError::Invalid(format!("{} cannot be resolved", path.display())))
+}
+
+/// Where a call on the canonical `path` reads or writes: the file itself, or the copy an edit of
+/// a file with features IronCalc drops writes.
 fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
     require_xlsx(path)?;
     let shown = path.display().to_string();
@@ -345,7 +358,7 @@ fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
         });
     }
     Ok(Target {
-        path: copy_path(path),
+        path: canonical(&copy_path(path))?,
         copy_of: Some((path.to_path_buf(), dropped)),
     })
 }
@@ -600,8 +613,7 @@ impl Session {
         let Some(expected) = expected else {
             return write_new(path, bytes);
         };
-        let resolved = fs::canonicalize(path).map_err(|_| SheetError::Invalid(RACED.to_owned()))?;
-        replace_snapshot(&resolved, bytes, expected, MAX_FILE_BYTES, None)
+        replace_snapshot(path, bytes, expected, MAX_FILE_BYTES, None)
             .map(|_| ())
             .map_err(|error| match error {
                 SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
@@ -864,31 +876,35 @@ mod tests {
 
     const BOOK: &str = "budget.xlsx";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
+    #[cfg(unix)]
+    const MOVED_BOOK: &str = "moved.xlsx";
+    #[cfg(unix)]
+    const MKFIFO: &str = "mkfifo";
 
     struct Project {
-        dir: TempDir,
+        _dir: TempDir,
         session: Session,
     }
 
     impl Project {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
             let session = Session {
-                store: MediaStore::new(&StateDir::from_path(dir.path().join("state"))),
+                store: MediaStore::new(&StateDir::from_path(root.join("state"))),
                 versions: SheetVersions::default(),
-                cwd: dir.path().to_path_buf(),
+                cwd: root,
             };
-            Self { dir, session }
+            Self { _dir: dir, session }
         }
 
         fn path(&self, name: &str) -> PathBuf {
-            self.dir.path().join(name)
+            self.session.cwd.join(name)
         }
 
         fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
-            let path = self.path(&call.raw_path);
-            let target = settle(&path, call.action())?;
+            let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
             self.session.run(&call, &target)
         }
 
@@ -1203,9 +1219,12 @@ mod tests {
         "linked/budget.xlsx"
     }
 
-    #[cfg_attr(unix, test_case(linked ; "through_a_linked_folder"))]
-    #[test_case(climbing ; "through_a_parent_folder")]
-    fn a_workbook_named_by_a_roundabout_path_is_still_saved(reach: fn(&Project) -> &'static str) {
+    #[cfg_attr(unix, test_case(linked, "real/budget.xlsx" ; "through_a_linked_folder"))]
+    #[test_case(climbing, BOOK ; "through_a_parent_folder")]
+    fn a_workbook_named_by_a_roundabout_path_is_saved_and_kept_as_its_file(
+        reach: fn(&Project) -> &'static str,
+        file: &str,
+    ) {
         let project = Project::new();
         let book = reach(&project);
         project
@@ -1217,6 +1236,54 @@ mod tests {
         assert_eq!(output.changed.len(), 1, "{}", output.text);
         let saved = Book::load(&fs::read(project.path(book)).unwrap()).unwrap();
         assert_eq!(saved.shown(0, 1, 1), "7");
+        let file = project.path(file);
+        assert_eq!(output.path, file.display().to_string());
+        assert_eq!(
+            project.session.versions.all(),
+            [(file, output.media.sha256)]
+        );
+    }
+
+    #[cfg(unix)]
+    fn fifo(project: &Project) {
+        let made = std::process::Command::new(MKFIFO)
+            .arg(project.path(BOOK))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    fn folder(project: &Project) {
+        fs::create_dir(project.path(BOOK)).unwrap();
+    }
+
+    #[cfg_attr(unix, test_case(fifo ; "a_fifo"))]
+    #[test_case(folder ; "a_folder")]
+    fn a_path_that_names_no_regular_file_is_refused(make: fn(&Project)) {
+        let project = Project::new();
+        make(&project);
+        assert_eq!(
+            project
+                .call(json!({"action": "read", "book": BOOK}))
+                .unwrap_err(),
+            SheetError::NotAFile(project.path(BOOK).display().to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_after_the_path_was_resolved_is_not_followed() {
+        let project = Project::new();
+        project.created();
+        let call = SheetCall::parse(&json!({"action": "read", "book": BOOK})).unwrap();
+        let target = locate(BOOK, &project.session.cwd, call.action()).unwrap();
+        let moved = project.path(MOVED_BOOK);
+        fs::rename(project.path(BOOK), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, project.path(BOOK)).unwrap();
+        assert!(matches!(
+            project.session.run(&call, &target),
+            Err(SheetError::Io(_))
+        ));
     }
 
     #[test]

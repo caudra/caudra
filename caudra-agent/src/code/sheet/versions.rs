@@ -10,8 +10,8 @@ use caudra_storage::media::MediaHash;
 
 use crate::types::ToolOutput;
 
-/// Each version by its workbook's absolute path, spelled as a sheet output names it, which is the
-/// form a session's record keeps.
+/// Each version by its workbook's canonical path, as a sheet output names it, which is the form a
+/// session's record keeps.
 #[derive(Clone, Default)]
 pub struct SheetVersions(Arc<Mutex<BTreeMap<String, MediaHash>>>);
 

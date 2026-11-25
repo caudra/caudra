@@ -146,7 +146,7 @@ impl SheetCell {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetOutput {
     pub action: SheetAction,
-    /// The workbook's absolute path: the copy, when the call wrote one.
+    /// The workbook's canonical path: the copy, when the call wrote one.
     pub path: String,
     /// The version the call left or read, stored in the media store.
     pub media: StoredMedia,

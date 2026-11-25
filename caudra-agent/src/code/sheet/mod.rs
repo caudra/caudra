@@ -10,8 +10,7 @@ pub mod grid;
 pub mod output;
 pub mod versions;
 
-use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use caudra_files::fs::confined;
@@ -84,6 +83,8 @@ pub enum SheetError {
     Ods(String),
     #[error("{0} is not an .xlsx workbook")]
     NotXlsx(String),
+    #[error("{0} is not a regular file")]
+    NotAFile(String),
     #[error(
         "rows of sheet {0:?} were inserted or deleted since the version this call started from, so its addresses may name other cells now. Nothing was written; read the sheet again and retry"
     )]
@@ -104,10 +105,24 @@ impl From<io::Error> for SheetError {
     }
 }
 
-/// The workbook file's bytes, once it is within [`MAX_FILE_BYTES`].
+/// The bytes of the workbook at the absolute canonical `path`, opened once without following a
+/// link or waiting for a FIFO's writer, and read no further than one byte past
+/// [`MAX_FILE_BYTES`], so a file that grows while it is read is refused too.
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
-    within_bound(fs::metadata(path)?.len())?;
-    Ok(fs::read(path)?)
+    let shown = || path.display().to_string();
+    let file = confined::open_no_follow(path).map_err(|error| match error {
+        confined::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            SheetError::Missing(shown())
+        }
+        confined::Error::Io(error) => SheetError::Io(error.to_string()),
+        _ => SheetError::NotAFile(shown()),
+    })?;
+    let size = file.metadata()?.len();
+    within_bound(size)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    within_bound(bytes.len() as u64)?;
+    Ok(bytes)
 }
 
 /// Refuses a path that names no `.xlsx` workbook, telling an OpenDocument spreadsheet apart.
