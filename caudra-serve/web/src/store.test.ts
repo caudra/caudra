@@ -2,9 +2,10 @@ import { expect, test } from "bun:test"
 
 import { EVENTS_PATH } from "@/events/stream"
 import { CONNECTION_NOTES } from "@/connection/diagnosis"
-import { serverSummary, serverVersion } from "#web/lib/server-status"
+import { isSignedIn, serverSummary, serverVersion } from "#web/lib/server-status"
 import {
   createAppStore,
+  type Connection,
   DEVICE_TOKEN,
   INFO_PATH,
   LOGIN_PATH,
@@ -102,6 +103,16 @@ test("an unreachable server is only last seen, never running", async () => {
     `Last seen: Caudra ${INFO.version}, process ${INFO.pid}.`
   )
   expect(serverVersion(store.getState())).toBe(`Last seen: server ${INFO.version}`)
+})
+
+test.each<[Connection, ServerInfo | null, boolean]>([
+  ["online", INFO, true],
+  ["unreachable", INFO, true],
+  ["unreachable", null, false],
+  ["connecting", null, false],
+  ["signed-out", null, false],
+])("a page %s with the server last seen as %o shows what it gave: %p", (connection, info, shown) => {
+  expect(isSignedIn({ connection, info })).toBe(shown)
 })
 
 test("a refused link opened while signed out stays shown", async () => {

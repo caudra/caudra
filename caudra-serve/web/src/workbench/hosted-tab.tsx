@@ -2,6 +2,7 @@ import type { ReactNode } from "react"
 
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
 import { nodeOf } from "@/lib/node"
+import { isSignedIn } from "#web/lib/server-status"
 import { useApp } from "@/store"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { caudraKind, findWorktree, isLoose } from "./use-worktree"
@@ -16,6 +17,7 @@ export const CONFIG_AS_TYPED = "Caudra's own config. Saving writes the file exac
 /** A file or diff tab's body once its worktree's host has its files, or why it has not. */
 export function HostedTab({ id, tab, children }: { id: TabId; tab: WorktreeTab; children: (hosted: HostedWorkbench) => ReactNode }) {
   const online = useApp(state => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const hosted = useHostedWorkbench(worktreeKey(tab))
   const listed = useApp(state => findWorktree(state, tab) !== null)
   const loose = useApp(state => isLoose(state, tab))
@@ -24,7 +26,7 @@ export function HostedTab({ id, tab, children }: { id: TabId; tab: WorktreeTab; 
   return <div className="workbench flex min-h-0 min-w-0 flex-1 flex-col">
     {online && loose && <LooseBanner tab={tab} unserved={hosted?.workbench.unserved ?? false} />}
     {config && <p role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="config-banner">{CONFIG_AS_TYPED}</p>}
-    {!online ? <p className="wb-empty">Sign in to open files.</p>
+    {!signedIn ? <p className="wb-empty">Sign in to open files.</p>
       : hosted ? children(hosted)
       : listed ? <p className="wb-empty">Loading files…</p>
       : <div className="wb-empty space-y-3"><p>{WORKTREE_UNLISTED}</p><button className="wb-action border" onClick={() => drop(id)}>Close tab</button></div>}
