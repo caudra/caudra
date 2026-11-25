@@ -48,6 +48,10 @@ afterEach(() => {
   }
 })
 
+test("the element gets a stacking context, so what the page draws after it covers xterm's layers", () => {
+  expect(open({}).xterm.element?.parentElement?.style.isolation).toBe("isolate")
+})
+
 test("the key row and the keyboard consume the same Control latch", async () => {
   const input = mock<TerminalSessionHost["input"]>(() => null)
   const session = open({ input })

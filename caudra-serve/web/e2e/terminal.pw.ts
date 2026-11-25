@@ -40,6 +40,10 @@ const WHEEL_READ = "wheel"
 const WHEEL_REPORT_BYTES = 6
 const PINCH_FROM_PX = 80
 const PINCH_TO_PX = 200
+/** A phone GPU's name, which the page draws on with WebGL. */
+const PHONE_GPU = "Adreno (TM) 740"
+/** The full-size canvas xterm's WebGL renderer keeps over the screen for links. */
+const LINK_LAYER = "xterm-link-layer"
 const ASK_SCHEME = String.raw`printf '\033[?996n'; read -rs -d n r; printf '%q\n' "$r"`
 
 async function signIn(page: Page) {
@@ -267,4 +271,39 @@ test("a finger scrolls the scrollback or turns a program's wheel, and a pinch si
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
   expect(errors).toEqual([])
+})
+
+test("what the page draws over a WebGL screen takes the finger, not xterm's layers", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  // Headless Chromium draws WebGL with SwiftShader, which the page leaves to the DOM renderer, so it reads a phone's GPU.
+  await page.addInitScript((gpu) => {
+    const RENDERER = 0x1f01
+    const UNMASKED_RENDERER = 0x9246
+    for (const kind of [WebGLRenderingContext, WebGL2RenderingContext]) {
+      const getParameter = kind.prototype.getParameter
+      kind.prototype.getParameter = function (this: WebGLRenderingContext, name: number) {
+        return name === RENDERER || name === UNMASKED_RENDERER ? gpu : getParameter.call(this, name)
+      }
+    }
+    const getContext = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, attributes?: WebGLContextAttributes) {
+      return getContext.call(this, kind, attributes && { ...attributes, failIfMajorPerformanceCaveat: false })
+    } as typeof getContext
+  }, PHONE_GPU)
+  await signIn(page)
+  await openNewTab(page, "new-terminal")
+  await expect(page.locator(`canvas.${LINK_LAYER}`)).toHaveCount(1)
+
+  const hit = await page.getByTestId("terminal-screen").evaluate((screen) => {
+    const cover = screen.appendChild(document.createElement("div"))
+    cover.style.cssText = "position: absolute; inset: 0"
+    const box = cover.getBoundingClientRect()
+    const found = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+    cover.remove()
+    return found === cover ? null : `${found?.tagName}.${found?.className}`
+  })
+  expect(hit).toBeNull()
+
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
 })

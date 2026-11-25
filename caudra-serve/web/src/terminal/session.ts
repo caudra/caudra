@@ -22,6 +22,7 @@ const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono"
 const SCROLLBACK_LINES = 5000
 const STYLE_TAG = "style"
 const NONCE_ATTRIBUTE = "nonce"
+const ISOLATE = "isolate"
 /** Emoji take two cells, as they do in the shell's own idea of widths. */
 const UNICODE_VERSION = "11"
 /** The megabytes of decoded pictures each terminal keeps, oldest dropped
@@ -279,6 +280,9 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   xterm.loadAddon(new ImageAddon({ storageLimit: IMAGE_STORAGE_MB }))
   const fit = new FitAddon()
   xterm.loadAddon(fit)
+  // xterm's layers stack up to z-index 11, and WebGL's link layer is a full-size canvas that takes pointers, so
+  // without a stacking context of their own they would cover what the page draws after the element.
+  element.style.isolation = ISOLATE
   withStyleNonce(() => xterm.open(element))
   drawWithWebgl(xterm)
   element.style.setProperty("--terminal-font", fontFamily)
