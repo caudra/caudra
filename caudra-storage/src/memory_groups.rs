@@ -15,7 +15,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::slice;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -23,7 +22,7 @@ use serde_json::Value;
 use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
-    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, body_hash, record,
+    EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance, record,
 };
 
 const PENDING_OPERATION: &str = "memory group pending";
@@ -34,6 +33,12 @@ const PROPOSE_OPERATION: &str = "memory group propose";
 const DREAM_DAY_OPERATION: &str = "memory dream day";
 const DREAMED_OPERATION: &str = "memory note dreamed";
 const CUES_FIELD: &str = "note cues";
+/// The latest body of note `?2` in scope `?1`, when it is live.
+const LATEST_BODY: &str = "SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
+     FROM memory_entries WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1";
+/// The hash of the latest body of note `?2` in scope `?1`, when it is live.
+const LATEST_HASH: &str = "SELECT hash FROM memory_entries WHERE scope = ?1 AND name = ?2 \
+     ORDER BY seq DESC LIMIT 1";
 /// How long a group owns its pending rows before recovery may take them.
 pub const PENDING_LEASE_MS: i64 = 60_000;
 
@@ -45,6 +50,7 @@ CREATE TABLE memory_pending (
     scope      TEXT NOT NULL,
     name       TEXT NOT NULL,
     before     TEXT,
+    before_hash BLOB,
     after      TEXT,
     owner      TEXT NOT NULL,
     until_ms   INTEGER NOT NULL,
@@ -170,11 +176,14 @@ impl MemoryJournal {
     /// change and the cues, and the ledger, all in one transaction. `None`
     /// when a note moved, another group is rewriting one of its notes, or
     /// recovery took its pending rows, and nothing changed. A failed effect
-    /// leaves pending rows that [`Self::recover`] takes at once.
+    /// leaves pending rows that [`Self::recover`] takes at once. `images`
+    /// holds the exact text of each file before, which recovery writes back;
+    /// a note it leaves out gets its journal body.
     pub fn apply_group(
         &self,
         scope: &str,
         group: &ChangeGroup,
+        images: &HashMap<String, Option<String>>,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
         let changes: Vec<JournalChange> = group
@@ -183,7 +192,7 @@ impl MemoryJournal {
             .collect();
         changes.iter().try_for_each(JournalChange::validate)?;
         let owner = OwnerId::generate().to_string();
-        if !self.stage(scope, group, &owner)? {
+        if !self.stage(scope, group, images, &owner)? {
             return Ok(None);
         }
         self.commit_staged(scope, group, &changes, &owner, effect)
@@ -239,6 +248,7 @@ impl MemoryJournal {
         &self,
         scope: &str,
         group: &ChangeGroup,
+        images: &HashMap<String, Option<String>>,
         owner: &str,
     ) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(PENDING_OPERATION)?;
@@ -248,12 +258,23 @@ impl MemoryJournal {
             return Ok(false);
         }
         for (name, after) in group.written() {
+            let image = images.get(name);
             let staged = transaction.execute(
-                "INSERT INTO memory_pending (scope, name, before, after, owner, until_ms) \
-                 VALUES (?1, ?2, (SELECT CASE WHEN kind = 'note' AND forgotten = 0 THEN body END \
-                 FROM memory_entries WHERE scope = ?1 AND name = ?2 ORDER BY seq DESC LIMIT 1), \
-                 ?3, ?4, ?5) ON CONFLICT(scope, name) DO NOTHING",
-                params![scope, name, after, owner, group.now_ms + PENDING_LEASE_MS],
+                &format!(
+                    "INSERT INTO memory_pending \
+                     (scope, name, before, before_hash, after, owner, until_ms) \
+                     VALUES (?1, ?2, CASE WHEN ?6 THEN ?7 ELSE ({LATEST_BODY}) END, \
+                     ({LATEST_HASH}), ?3, ?4, ?5) ON CONFLICT(scope, name) DO NOTHING"
+                ),
+                params![
+                    scope,
+                    name,
+                    after,
+                    owner,
+                    group.now_ms + PENDING_LEASE_MS,
+                    image.is_some(),
+                    image.cloned().flatten(),
+                ],
             )?;
             if staged == 0 {
                 return Ok(false);
@@ -287,20 +308,18 @@ impl MemoryJournal {
             })?
             .collect::<Result<_, _>>()?;
         for note in &pending {
-            let found = Expected {
-                body: note
-                    .before
-                    .as_deref()
-                    .map_or(Holds::Absent, |before| Holds::Body(body_hash(before))),
-                cues: None,
-            };
-            let unmoved = NoteChange {
-                name: note.name.clone(),
-                expected: found,
-                body: BodyChange::Keep,
-                cues: None,
-            };
-            if holds(&transaction, scope, slice::from_ref(&unmoved))? {
+            let unmoved = transaction
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM memory_pending WHERE scope = ?1 AND name = ?2 \
+                         AND before_hash IS ({LATEST_HASH})"
+                    ),
+                    params![scope, note.name],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if unmoved {
                 restore(note)?;
             }
         }
@@ -727,6 +746,7 @@ mod tests {
     const MERGED_BODY: &str = "# Merged\nRun make check first.";
     const JOINED_BODY: &str = "# Kept\nRun make check first.";
     const EDITED_BODY: &str = "# Kept\nRun make lint.";
+    const KEPT_FILE: &str = "---\ndescription: kept\n---\n# Kept\nRun make check.";
     const CUE: &str = "lint";
     const RUN: i64 = 7;
     const OTHER_RUN: i64 = 8;
@@ -792,7 +812,9 @@ mod tests {
     fn a_group_applies_whole() {
         let (_root, journal) = journal();
 
-        let seqs = journal.apply_group(SCOPE, &merge(), || Ok(())).unwrap();
+        let seqs = journal
+            .apply_group(SCOPE, &merge(), &HashMap::new(), || Ok(()))
+            .unwrap();
 
         assert_eq!(seqs.map(|seqs| seqs.len()), Some(2));
         assert_eq!(live(&journal, KEPT).as_deref(), Some(JOINED_BODY));
@@ -807,7 +829,7 @@ mod tests {
         group.changes[1].expected.body = Holds::Body(body_hash(EDITED_BODY));
 
         let applied = journal
-            .apply_group(SCOPE, &group, || panic!("{MOVED}"))
+            .apply_group(SCOPE, &group, &HashMap::new(), || panic!("{MOVED}"))
             .unwrap();
 
         assert_eq!(applied, None, "{MOVED}");
@@ -819,7 +841,9 @@ mod tests {
     fn a_failed_effect_leaves_what_recovery_restores() {
         let (_root, journal) = journal();
 
-        let failed = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+        let images = HashMap::from([(KEPT.to_owned(), Some(KEPT_FILE.to_owned()))]);
+
+        let failed = journal.apply_group(SCOPE, &merge(), &images, || Err(io::Error::other(MOVED)));
 
         assert!(failed.is_err());
         let mut pending = Vec::new();
@@ -836,10 +860,11 @@ mod tests {
             pending[0],
             Pending {
                 name: KEPT.to_owned(),
-                before: Some(KEPT_BODY.to_owned()),
+                before: Some(KEPT_FILE.to_owned()),
                 after: Some(JOINED_BODY.to_owned()),
             }
         );
+        assert_eq!(pending[1].before.as_deref(), Some(MERGED_BODY));
         assert!(journal.pending(SCOPE).unwrap().is_empty());
         assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
     }
@@ -853,13 +878,21 @@ mod tests {
             .written()
             .map(|(name, body)| journal_change(name, body, &group))
             .collect();
-        assert!(journal.stage(SCOPE, &group, OWNER).unwrap());
+        assert!(
+            journal
+                .stage(SCOPE, &group, &HashMap::new(), OWNER)
+                .unwrap()
+        );
 
         let early = other
             .recover(SCOPE, NOW_MS, |_| panic!("{LIVE_GROUP}"))
             .unwrap();
         assert_eq!(early, 0, "{LIVE_GROUP}");
-        assert!(!other.stage(SCOPE, &group, OTHER_OWNER).unwrap());
+        assert!(
+            !other
+                .stage(SCOPE, &group, &HashMap::new(), OTHER_OWNER)
+                .unwrap()
+        );
         let lapsed = other
             .recover(SCOPE, NOW_MS + PENDING_LEASE_MS, |_| Ok(()))
             .unwrap();
@@ -875,7 +908,9 @@ mod tests {
     #[test]
     fn recording_a_note_drops_its_pending_row() {
         let (_root, journal) = journal();
-        let _ = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+        let _ = journal.apply_group(SCOPE, &merge(), &HashMap::new(), || {
+            Err(io::Error::other(MOVED))
+        });
 
         journal
             .append(
@@ -898,7 +933,9 @@ mod tests {
     #[test]
     fn forget_drops_a_pending_row() {
         let (_root, journal) = journal();
-        let _ = journal.apply_group(SCOPE, &merge(), || Err(io::Error::other(MOVED)));
+        let _ = journal.apply_group(SCOPE, &merge(), &HashMap::new(), || {
+            Err(io::Error::other(MOVED))
+        });
 
         journal.forget(SCOPE, MERGED, || Ok(())).unwrap();
 
@@ -929,7 +966,12 @@ mod tests {
             ..merge()
         };
 
-        assert_eq!(journal.apply_group(SCOPE, &group, || Ok(())).unwrap(), None);
+        assert_eq!(
+            journal
+                .apply_group(SCOPE, &group, &HashMap::new(), || Ok(()))
+                .unwrap(),
+            None
+        );
         assert_eq!(live(&journal, MERGED), None);
     }
 
@@ -941,11 +983,18 @@ mod tests {
         group.changes[0].body = BodyChange::Keep;
         group.changes[0].cues = Some(vec![CUE.to_owned()]);
 
-        journal.apply_group(SCOPE, &group, || Ok(())).unwrap();
+        journal
+            .apply_group(SCOPE, &group, &HashMap::new(), || Ok(()))
+            .unwrap();
 
         assert_eq!(journal.cues(SCOPE).unwrap()[KEPT], [CUE]);
         group.changes[0].expected.cues = Some(Vec::new());
-        assert_eq!(journal.apply_group(SCOPE, &group, || Ok(())).unwrap(), None);
+        assert_eq!(
+            journal
+                .apply_group(SCOPE, &group, &HashMap::new(), || Ok(()))
+                .unwrap(),
+            None
+        );
         journal.forget(SCOPE, KEPT, || Ok(())).unwrap();
         assert!(journal.cues(SCOPE).unwrap().is_empty());
     }
@@ -980,7 +1029,9 @@ mod tests {
             }],
         };
 
-        journal.apply_group(SCOPE, &group, || Ok(())).unwrap();
+        journal
+            .apply_group(SCOPE, &group, &HashMap::new(), || Ok(()))
+            .unwrap();
         let edits = learning.edits(run.id).unwrap();
         assert_eq!((edits.len(), edits[0].op), (1, Some(0)));
         let revert = ChangeGroup {
@@ -997,7 +1048,9 @@ mod tests {
             },
             now_ms: LATER_MS,
         };
-        journal.apply_group(SCOPE, &revert, || Ok(())).unwrap();
+        journal
+            .apply_group(SCOPE, &revert, &HashMap::new(), || Ok(()))
+            .unwrap();
 
         assert_eq!(
             learning.edits(run.id).unwrap()[0].reverted_ms,

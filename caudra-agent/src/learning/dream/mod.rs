@@ -947,13 +947,15 @@ mod tests {
             now_ms: now_ms(),
         };
         let dir = notes_dir(&fixture);
-        let crashed = fixture
-            .memory
-            .journal()
-            .apply_group(fixture.memory.scope(), &group, || {
+        let crashed = fixture.memory.journal().apply_group(
+            fixture.memory.scope(),
+            &group,
+            &HashMap::new(),
+            || {
                 fs::write(dir.join(KEPT), format!("{MERGED_BODY}\n"))?;
                 Err(io::Error::other("the process stopped mid-merge"))
-            });
+            },
+        );
         assert!(crashed.is_err());
 
         let reopened = MemoryStore::open(
@@ -1002,13 +1004,15 @@ mod tests {
         let fixture = Fixture::new();
         let dir = notes_dir(&fixture);
         let retire = one_note(&fixture, STALE, BodyChange::Remove);
-        let crashed = fixture
-            .memory
-            .journal()
-            .apply_group(fixture.memory.scope(), &retire, || {
+        let crashed = fixture.memory.journal().apply_group(
+            fixture.memory.scope(),
+            &retire,
+            &HashMap::new(),
+            || {
                 fs::remove_file(dir.join(STALE))?;
                 Err(io::Error::other(CRASHED))
-            });
+            },
+        );
         assert!(crashed.is_err());
 
         another_process(&fixture)
@@ -1027,12 +1031,13 @@ mod tests {
         let dir = notes_dir(&fixture);
         let revise = one_note(&fixture, KEPT, BodyChange::Write(REVISED_BODY.to_owned()));
         let elsewhere = another_process(&fixture);
-        let crashed = elsewhere
-            .journal()
-            .apply_group(elsewhere.scope(), &revise, || {
-                fs::write(dir.join(KEPT), REVISED_BODY)?;
-                Err(io::Error::other(CRASHED))
-            });
+        let crashed =
+            elsewhere
+                .journal()
+                .apply_group(elsewhere.scope(), &revise, &HashMap::new(), || {
+                    fs::write(dir.join(KEPT), REVISED_BODY)?;
+                    Err(io::Error::other(CRASHED))
+                });
         assert!(crashed.is_err());
 
         fixture.memory.reconcile().unwrap();

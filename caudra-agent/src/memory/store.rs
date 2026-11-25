@@ -7,6 +7,7 @@
 //! outside the memory tool into the journal, and on a scope's first use it is
 //! the import of the notes already there.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -15,13 +16,13 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
-use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Pending};
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Holds, NoteChange};
 use caudra_storage::memory_journal::{
     Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, JournalChange,
     MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
 };
 use caudra_storage::projects::project_subdir;
-use caudra_storage::{StateDir, StorageError};
+use caudra_storage::{StateDir, StorageError, atomic_write};
 use jiff::Timestamp;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -41,6 +42,8 @@ pub const NAME_TRAVERSAL: &str = "path traversal outside memories directory is n
 pub const NAME_HIDDEN: &str = "path parts must not start with a dot";
 pub const NAME_NOT_MARKDOWN: &str = "a remote session's notes must end in .md";
 pub const NAME_NOT_CANONICAL: &str = "a note in a group must be named as the journal names it";
+pub const NOTE_THROUGH_LINK: &str = "a group never changes a note reached through a symbolic link";
+const NOTE_MOVED: &str = "a note changed on disk while its group was applying";
 
 /// Every open store, by persistent state root and scope.
 type Registry = HashMap<(PathBuf, String), Arc<MemoryStore>>;
@@ -138,6 +141,70 @@ impl Source {
                 .map_err(document_io),
         }
     }
+
+    /// The exact text of note `name`, or `None` when it has no file.
+    fn image(&self, name: &str) -> io::Result<Option<String>> {
+        let read = match self {
+            Self::Local(dir) => fs::read_to_string(confined(dir, name)?),
+            Self::Documents(store) => match store.read_memory(store.project_key(), name) {
+                Err(LocalDocumentError::WrongOwner) => return Ok(None),
+                read => read.map_err(document_io),
+            },
+        };
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            read => read.map(Some),
+        }
+    }
+
+    /// Replaces note `name` whole, never through a symbolic link.
+    fn replace(&self, name: &str, content: &str) -> io::Result<()> {
+        match self {
+            Self::Local(dir) => {
+                let path = confined(dir, name)?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                atomic_write(&confined(dir, name)?, content.as_bytes()).map_err(io::Error::other)
+            }
+            Self::Documents(_) => self.write(name, content),
+        }
+    }
+
+    /// Removes note `name` when it has a file, never through a symbolic link.
+    fn unlink(&self, name: &str) -> io::Result<()> {
+        let removed = match self {
+            Self::Local(dir) => fs::remove_file(confined(dir, name)?),
+            Self::Documents(_) => self.remove(name),
+        };
+        match removed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+}
+
+/// Note `name` under `dir`, refused when a symbolic link stands anywhere
+/// between them.
+fn confined(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for part in Path::new(name).components() {
+        let Component::Normal(part) = part else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, NAME_TRAVERSAL));
+        };
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    NOTE_THROUGH_LINK,
+                ));
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(path)
 }
 
 /// What a notes directory that is gone means.
@@ -470,9 +537,11 @@ impl MemoryStore {
     }
 
     /// Applies `group` as one step once the files' own changes are recorded:
-    /// every note it names must still hold what the group expects, or
-    /// nothing changes and the answer is `None`. Files a failed write left
-    /// half done are put back before the error returns.
+    /// every note it names must still hold what the group expects, on disk
+    /// as in the journal, or nothing changes and the answer is `None`. Files
+    /// are replaced whole and never through a symbolic link, and files a
+    /// failed write left half done are put back, byte for byte, before the
+    /// error returns.
     pub fn apply_group(&self, group: &ChangeGroup) -> Result<Option<Vec<u64>>, MemoryError> {
         for change in &group.changes {
             let name = note_name(&change.name)?;
@@ -486,20 +555,50 @@ impl MemoryStore {
         }
         self.ensure_available()?;
         self.reconcile()?;
-        let applied = self.journal().apply_group(&self.scope, group, || {
-            group
-                .changes
-                .iter()
-                .try_for_each(|change| match &change.body {
-                    BodyChange::Keep => Ok(()),
-                    BodyChange::Write(body) => self.source.write(&change.name, body),
-                    BodyChange::Remove => self.remove_if_present(&change.name),
-                })
+        let written: Vec<&NoteChange> = group
+            .changes
+            .iter()
+            .filter(|change| change.body != BodyChange::Keep)
+            .collect();
+        let images = written
+            .iter()
+            .map(|change| Ok((change.name.clone(), self.source.image(&change.name)?)))
+            .collect::<io::Result<HashMap<_, _>>>()?;
+        let moved = Cell::new(false);
+        let applied = self.journal().apply_group(&self.scope, group, &images, || {
+            for change in &written {
+                if !self.holds_on_disk(change, &images[&change.name])? {
+                    moved.set(true);
+                    return Err(io::Error::other(NOTE_MOVED));
+                }
+            }
+            written.iter().try_for_each(|change| match &change.body {
+                BodyChange::Write(body) => self.source.replace(&change.name, body),
+                _ => self.source.unlink(&change.name),
+            })
         });
+        if moved.get() {
+            let untouched: HashSet<&str> = images.keys().map(String::as_str).collect();
+            self.recover_except(&untouched)?;
+            info!(scope = %self.scope, "memory group left alone: a note changed on disk as it applied");
+            return Ok(None);
+        }
         if applied.is_err() {
             self.recover()?;
         }
         Ok(applied?)
+    }
+
+    /// Whether note `change` names still has the file it had when its group
+    /// began, `image`, and that file holds what the group expects.
+    fn holds_on_disk(&self, change: &NoteChange, image: &Option<String>) -> io::Result<bool> {
+        let now = self.source.image(&change.name)?;
+        Ok(now == *image
+            && match change.expected.body {
+                Holds::Any => true,
+                Holds::Absent => now.is_none(),
+                Holds::Body(hash) => now.is_some_and(|now| body_hash(journal_body(&now)) == hash),
+            })
     }
 
     /// Puts back the files a group was rewriting when it stopped, once its
@@ -507,11 +606,18 @@ impl MemoryStore {
     /// it held before, and any other file, one that cannot be read included,
     /// is left as it is. Returns how many notes were pending.
     pub fn recover(&self) -> Result<usize, MemoryError> {
+        self.recover_except(&HashSet::new())
+    }
+
+    /// [`Self::recover`], leaving the files of `untouched` alone, as their
+    /// group stopped before it wrote any.
+    fn recover_except(&self, untouched: &HashSet<&str>) -> Result<usize, MemoryError> {
         let restored = self.journal().recover(&self.scope, now_ms(), |pending| {
-            let on_disk = match self.source.read(&pending.name) {
-                Ok(content) => Some(journal_body(&content).to_owned()),
-                Err(MemoryError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(MemoryError::Documents(_)) => None,
+            if untouched.contains(pending.name.as_str()) {
+                return Ok(());
+            }
+            let on_disk = match self.source.image(&pending.name) {
+                Ok(content) => content.map(|content| journal_body(&content).to_owned()),
                 Err(error) => {
                     warn!(scope = %self.scope, note = %pending.name, %error, "interrupted memory change left as it is");
                     return Ok(());
@@ -520,7 +626,10 @@ impl MemoryStore {
             if on_disk != pending.after {
                 return Ok(());
             }
-            restore(self, pending)
+            match &pending.before {
+                Some(before) => self.source.replace(&pending.name, before),
+                None => self.source.unlink(&pending.name),
+            }
         })?;
         if restored > 0 {
             info!(scope = %self.scope, notes = restored, "an interrupted memory change was put back");
@@ -722,13 +831,6 @@ pub fn journal_body(content: &str) -> &str {
     }
 }
 
-fn restore(store: &MemoryStore, pending: &Pending) -> io::Result<()> {
-    match &pending.before {
-        Some(before) => store.source.write(&pending.name, before),
-        None => store.remove_if_present(&pending.name),
-    }
-}
-
 pub fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
@@ -906,6 +1008,8 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_storage::memory_groups::{Expected, Ledger};
+
     use super::*;
 
     const SCOPE: &str = "projects/test";
@@ -923,6 +1027,10 @@ mod tests {
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const EVIDENCE_REF: &str = "session-a/item";
     const READ_ONCE: &str = "a session's rereads must count once";
+    const SAME_SIZE_EDIT: &str = "# Alpha\nfirst BODY\n";
+    const GROUP_BODY: &str = "# Alpha\nrevised\n";
+    const TARGET: &str = "target.md";
+    const CRASHED: &str = "the process stopped mid group";
     const CONFIRM_APPENDED: &str =
         "a confirmation must leave the journal and the view as they were";
 
@@ -1369,6 +1477,83 @@ mod tests {
         );
         assert!(view.lines[1].pending());
         assert_eq!(view.through(), 2);
+    }
+
+    fn revise(expected: &str) -> ChangeGroup {
+        ChangeGroup {
+            changes: vec![NoteChange {
+                name: NOTE.to_owned(),
+                expected: Expected {
+                    body: Holds::Body(body_hash(expected)),
+                    cues: None,
+                },
+                body: BodyChange::Write(GROUP_BODY.to_owned()),
+                cues: None,
+            }],
+            origin: EntryOrigin::Dream(1),
+            provenance: Provenance::default(),
+            ledger: Ledger::Silent,
+            now_ms: now_ms(),
+        }
+    }
+
+    #[test]
+    fn a_group_leaves_a_note_edited_on_disk_behind_the_journal_s_back() {
+        let fixture = fixture();
+        fixture.put(NOTE, BODY, 60);
+        fixture.store.reconcile().unwrap();
+        let path = fixture.dir.join(NOTE);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, SAME_SIZE_EDIT).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let applied = fixture.store.apply_group(&revise(BODY)).unwrap();
+
+        assert_eq!(applied, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), SAME_SIZE_EDIT);
+        assert!(fixture.store.journal().pending(SCOPE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_puts_back_a_note_s_file_byte_for_byte() {
+        let fixture = fixture();
+        fixture.put(NOTE, TAGGED, 60);
+        fixture.store.reconcile().unwrap();
+        let path = fixture.dir.join(NOTE);
+        let images = HashMap::from([(NOTE.to_owned(), Some(TAGGED.to_owned()))]);
+
+        let failed = fixture
+            .store
+            .journal()
+            .apply_group(SCOPE, &revise(BODY), &images, || {
+                fs::write(&path, GROUP_BODY)?;
+                Err(io::Error::other(CRASHED))
+            });
+
+        assert!(failed.is_err());
+        assert_eq!(fixture.store.recover().unwrap(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), TAGGED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_never_writes_through_a_symbolic_link() {
+        let fixture = fixture();
+        fixture.put(TARGET, BODY, 60);
+        std::os::unix::fs::symlink(fixture.dir.join(TARGET), fixture.dir.join(NOTE)).unwrap();
+        fixture.store.reconcile().unwrap();
+
+        let refused = fixture.store.apply_group(&revise(BODY));
+
+        assert!(
+            matches!(refused, Err(MemoryError::Io(error)) if error.to_string() == NOTE_THROUGH_LINK)
+        );
+        assert_eq!(fs::read_to_string(fixture.dir.join(TARGET)).unwrap(), BODY);
     }
 
     #[test_case("a.md", Ok("a.md") ; "plain")]
