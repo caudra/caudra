@@ -151,6 +151,12 @@ export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
 export const ARTIFACTS_REPLY = "The release dashboard has two versions."
 export const ARTIFACTS_TITLE = "Release dashboard"
 export const artifactPage = (version: number) => `<!doctype html><html><body><h1 id="version">Dashboard version ${version}</h1></body></html>`
+export const SHEET_PROMPT = "Start the budget workbook, then raise the rent."
+export const SHEET_REPLY = "The budget workbook has the new rent."
+export const SHEET_BOOK = "budget.xlsx"
+export const SHEET_RENT = 1200
+export const SHEET_RAISED_RENT = 1300
+const SHEET_GRID = `Item,Cost\nRent,${SHEET_RENT}\nTotal,=SUM(B2:B2)`
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -443,6 +449,11 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     ...[1, 2].map((version) => ({ tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })` } } })),
     { text: ARTIFACTS_REPLY },
+  ] },
+  { prompt: SHEET_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },
+    { tool: { name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, { "Q1!B2": ${SHEET_RAISED_RENT} })` } } },
+    { text: SHEET_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,
