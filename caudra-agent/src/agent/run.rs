@@ -1652,9 +1652,7 @@ impl<'h> Agent<'h> {
     /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
     /// user edited it between turns.
     async fn changed_sheets(&self, store: MediaStore) -> Vec<Message> {
-        let versions = self.code.sheets().clone();
-        let cwd = self.permissions.project_cwd();
-        smol::unblock(move || sheet::changed_since_seen(&versions, &store, &cwd))
+        sheet::changed_since_seen(&self.tool_context(), store)
             .await
             .into_iter()
             .map(Message::observation)

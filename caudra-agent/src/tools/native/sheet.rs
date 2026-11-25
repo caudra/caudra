@@ -15,9 +15,11 @@ use std::sync::OnceLock;
 
 use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+use caudra_storage::paths::incremental_canonicalize;
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
+use crate::agent::tool_dispatch::unasked_read_target;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
 use crate::code::sheet::diff::{BookDiff, ChangeKind, changes, diff};
@@ -267,9 +269,7 @@ impl SheetCall {
             return Ok(target);
         }
         let cwd = ctx.permissions.project_cwd();
-        let path = resolve_path(&self.raw_path, &cwd)
-            .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
-        let target = settle(Path::new(&path), self.action()).map_err(tool_error)?;
+        let target = locate(&self.raw_path, &cwd, self.action()).map_err(tool_error)?;
         Ok(self.target.get_or_init(|| target))
     }
 
@@ -320,32 +320,42 @@ fn tool_error(error: SheetError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
-/// Where a call on `path` reads or writes: the file itself, or the copy an edit of a file with
-/// features IronCalc drops writes.
+/// Where a call naming `raw` from `cwd` reads or writes, each path resolved once to its canonical
+/// form, which permissions, locks, versions, reads and writes all use.
+fn locate(raw: &str, cwd: &Path, action: SheetAction) -> Result<Target, SheetError> {
+    let named = resolve_path(raw, cwd).map_err(SheetError::Invalid)?;
+    settle(&canonical(Path::new(&named))?, action)
+}
+
+/// `path` with every link and `..` resolved: an existing file's own path, or for a file still to
+/// be created, its folder's with the name appended.
+fn canonical(path: &Path) -> Result<PathBuf, SheetError> {
+    incremental_canonicalize(path)
+        .ok_or_else(|| SheetError::Invalid(format!("{} cannot be resolved", path.display())))
+}
+
+/// Where a call on the canonical `path` reads or writes: the file itself, or the copy an edit of
+/// a file with features IronCalc drops writes.
 fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
     require_xlsx(path)?;
     let shown = path.display().to_string();
-    let exists = path.exists();
-    match (action, exists) {
+    let in_place = || Target {
+        path: path.to_path_buf(),
+        copy_of: None,
+    };
+    match (action, path.exists()) {
         (SheetAction::Create, true) => return Err(SheetError::Exists(shown)),
-        (SheetAction::Create, false) => {
-            return Ok(Target {
-                path: path.to_path_buf(),
-                copy_of: None,
-            });
-        }
+        (SheetAction::Create, false) => return Ok(in_place()),
         (_, false) => return Err(SheetError::Missing(shown)),
+        (action, true) if !action.writes() => return Ok(in_place()),
         _ => {}
     }
     let dropped = archive::inspect(&read_workbook(path)?)?;
-    if !action.writes() || dropped.is_empty() {
-        return Ok(Target {
-            path: path.to_path_buf(),
-            copy_of: None,
-        });
+    if dropped.is_empty() {
+        return Ok(in_place());
     }
     Ok(Target {
-        path: copy_path(path),
+        path: canonical(&copy_path(path))?,
         copy_of: Some((path.to_path_buf(), dropped)),
     })
 }
@@ -588,6 +598,30 @@ impl Session {
         Ok(self.finish(call, target, &book, media, applied, text))
     }
 
+    /// The reminder for the workbook at `path` when its file no longer holds `seen`, the version
+    /// kept under `seen_as`, which then keeps the file's version instead.
+    fn changed(&self, seen_as: &Path, path: &Path, seen: &MediaHash) -> Option<String> {
+        let current = read_workbook(path).ok()?;
+        if MediaHash::of(&current) == *seen {
+            return None;
+        }
+        let shown = self.shown(path);
+        let changes = self.stored(seen).and_then(|base| {
+            Some(diff(
+                &Book::load(&base).ok()?.snapshot(),
+                &Book::load(&current).ok()?.snapshot(),
+            ))
+        });
+        self.keep(seen_as, &current).ok()?;
+        let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
+        let body = match changes {
+            Some(changes) if changes.is_empty() => return None,
+            Some(changes) => changes.render(&heading, &shown),
+            None => format!("{heading}\n{UNREADABLE_CHANGE}"),
+        };
+        Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
+    }
+
     /// Writes `bytes` to `path` atomically while the file still holds `expected`, the bytes the
     /// call read, checked again right before the rename, or as a new file when it read none.
     fn replace(
@@ -600,8 +634,7 @@ impl Session {
         let Some(expected) = expected else {
             return write_new(path, bytes);
         };
-        let resolved = fs::canonicalize(path).map_err(|_| SheetError::Invalid(RACED.to_owned()))?;
-        replace_snapshot(&resolved, bytes, expected, MAX_FILE_BYTES, None)
+        replace_snapshot(path, bytes, expected, MAX_FILE_BYTES, None)
             .map(|_| ())
             .map_err(|error| match error {
                 SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
@@ -794,40 +827,34 @@ fn refused_cell(book: &Book, refused: &Refused) -> SheetCell {
 }
 
 /// The cell diff of each workbook this agent has seen whose file changed since, for the reminder
-/// a turn starts with. The file's version then counts as seen, so the next call merges against
-/// it and the next turn does not report the change again.
-pub fn changed_since_seen(versions: &SheetVersions, store: &MediaStore, cwd: &Path) -> Vec<String> {
+/// a turn starts with. A workbook counts only while the rules let this agent read it without
+/// asking anyone, judged as a `sheet.read` of it would be; any other is skipped and keeps the
+/// version last seen. A reported file's version then counts as seen, so the next call merges
+/// against it and the next turn does not report the change again.
+pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<String> {
+    let versions = ctx.code.sheets().clone();
+    let mut readable = Vec::new();
+    for (seen_as, seen) in versions.all() {
+        let read = json!({
+            ACTION_FIELD: SheetAction::Read.name(),
+            BOOK_FIELD: seen_as.to_string_lossy(),
+        });
+        if let Some(path) = unasked_read_target(ctx, NAME, &read).await {
+            readable.push((seen_as, path, seen));
+        }
+    }
     let session = Session {
-        store: store.clone(),
-        versions: versions.clone(),
-        cwd: cwd.to_path_buf(),
+        store,
+        versions,
+        cwd: ctx.permissions.project_cwd(),
     };
-    versions
-        .all()
-        .into_iter()
-        .filter_map(|(path, seen)| {
-            let current = read_workbook(&path).ok()?;
-            let version = MediaHash::of(&current);
-            if version == seen {
-                return None;
-            }
-            let shown = session.shown(&path);
-            let changes = session.stored(&seen).and_then(|base| {
-                Some(diff(
-                    &Book::load(&base).ok()?.snapshot(),
-                    &Book::load(&current).ok()?.snapshot(),
-                ))
-            });
-            session.keep(&path, &current).ok()?;
-            let heading = format!("{CHANGED_HEADING}{shown}{CHANGED_SINCE}");
-            let body = match changes {
-                Some(changes) if changes.is_empty() => return None,
-                Some(changes) => changes.render(&heading, &shown),
-                None => format!("{heading}\n{UNREADABLE_CHANGE}"),
-            };
-            Some(format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
-        })
-        .collect()
+    smol::unblock(move || {
+        readable
+            .into_iter()
+            .filter_map(|(seen_as, path, seen)| session.changed(&seen_as, &path, &seen))
+            .collect()
+    })
+    .await
 }
 
 /// Writes a file that must not exist yet, atomically.
@@ -852,8 +879,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), SheetError> {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read};
+    use std::sync::Arc;
 
+    use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use tempfile::TempDir;
     use test_case::test_case;
     use zip::write::SimpleFileOptions;
@@ -861,34 +891,59 @@ mod tests {
 
     use super::*;
     use crate::code::sheet::output::{CellBefore, PREVIEW_COLUMNS, PREVIEW_ROWS};
+    use crate::tools::test_support::stub_ctx_in;
 
     const BOOK: &str = "budget.xlsx";
+    const STATE: &str = "state";
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
+    #[cfg(unix)]
+    const MOVED_BOOK: &str = "moved.xlsx";
+    #[cfg(unix)]
+    const MKFIFO: &str = "mkfifo";
 
     struct Project {
-        dir: TempDir,
+        _dir: TempDir,
+        ctx: ToolContext,
         session: Session,
     }
 
     impl Project {
         fn new() -> Self {
+            Self::under(Vec::new())
+        }
+
+        /// A project whose agent works under the configured `rules`, with what a session gives
+        /// the `sheet` tool: its registry, its versions and a state directory.
+        fn under(rules: Vec<PermissionRule>) -> Self {
             let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let state = StateDir::from_path(root.join(STATE));
+            let mut ctx = stub_ctx_in(&root, rules);
+            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state.clone())));
             let session = Session {
-                store: MediaStore::new(&StateDir::from_path(dir.path().join("state"))),
-                versions: SheetVersions::default(),
-                cwd: dir.path().to_path_buf(),
+                store: MediaStore::new(&state),
+                versions: ctx.code.sheets().clone(),
+                cwd: root,
             };
-            Self { dir, session }
+            Self {
+                _dir: dir,
+                ctx,
+                session,
+            }
+        }
+
+        fn changed(&self) -> Vec<String> {
+            smol::block_on(changed_since_seen(&self.ctx, self.session.store.clone()))
         }
 
         fn path(&self, name: &str) -> PathBuf {
-            self.dir.path().join(name)
+            self.session.cwd.join(name)
         }
 
         fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
-            let path = self.path(&call.raw_path);
-            let target = settle(&path, call.action())?;
+            let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
             self.session.run(&call, &target)
         }
 
@@ -1129,13 +1184,12 @@ mod tests {
     #[test]
     fn a_file_past_the_size_bound_is_refused() {
         let project = Project::new();
-        let path = project.path(BOOK);
-        fs::File::create(&path)
+        fs::File::create(project.path(BOOK))
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
         assert!(matches!(
-            settle(&path, SheetAction::Read),
+            project.call(json!({"action": "read", "book": BOOK})),
             Err(SheetError::TooLarge { .. })
         ));
     }
@@ -1155,14 +1209,7 @@ mod tests {
         let project = Project::new();
         project.created();
         project.edit_elsewhere(json!({"Q1!B2": 1350}));
-        let changed = || {
-            changed_since_seen(
-                &project.session.versions,
-                &project.session.store,
-                &project.session.cwd,
-            )
-        };
-        let reminders = changed();
+        let reminders = project.changed();
         assert_eq!(reminders.len(), 1);
         assert!(reminders[0].starts_with(REMINDER_OPEN), "{}", reminders[0]);
         assert!(
@@ -1170,7 +1217,22 @@ mod tests {
             "{}",
             reminders[0]
         );
-        assert!(changed().is_empty());
+        assert!(project.changed().is_empty());
+    }
+
+    #[test_case(Effect::Ask ; "one_the_rules_ask_about")]
+    #[test_case(Effect::Deny ; "one_the_rules_deny")]
+    fn a_turn_start_skips_a_workbook_the_agent_may_not_read_unasked(effect: Effect) {
+        let project = Project::under(vec![PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: Some(BOOK.to_owned()),
+            effect,
+        }]);
+        project.created();
+        let seen = project.session.versions.all();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        assert_eq!(project.changed(), Vec::<String>::new());
+        assert_eq!(project.session.versions.all(), seen);
     }
 
     #[test]
@@ -1203,9 +1265,12 @@ mod tests {
         "linked/budget.xlsx"
     }
 
-    #[cfg_attr(unix, test_case(linked ; "through_a_linked_folder"))]
-    #[test_case(climbing ; "through_a_parent_folder")]
-    fn a_workbook_named_by_a_roundabout_path_is_still_saved(reach: fn(&Project) -> &'static str) {
+    #[cfg_attr(unix, test_case(linked, "real/budget.xlsx" ; "through_a_linked_folder"))]
+    #[test_case(climbing, BOOK ; "through_a_parent_folder")]
+    fn a_workbook_named_by_a_roundabout_path_is_saved_and_kept_as_its_file(
+        reach: fn(&Project) -> &'static str,
+        file: &str,
+    ) {
         let project = Project::new();
         let book = reach(&project);
         project
@@ -1217,6 +1282,54 @@ mod tests {
         assert_eq!(output.changed.len(), 1, "{}", output.text);
         let saved = Book::load(&fs::read(project.path(book)).unwrap()).unwrap();
         assert_eq!(saved.shown(0, 1, 1), "7");
+        let file = project.path(file);
+        assert_eq!(output.path, file.display().to_string());
+        assert_eq!(
+            project.session.versions.all(),
+            [(file, output.media.sha256)]
+        );
+    }
+
+    #[cfg(unix)]
+    fn fifo(project: &Project) {
+        let made = std::process::Command::new(MKFIFO)
+            .arg(project.path(BOOK))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    fn folder(project: &Project) {
+        fs::create_dir(project.path(BOOK)).unwrap();
+    }
+
+    #[cfg_attr(unix, test_case(fifo ; "a_fifo"))]
+    #[test_case(folder ; "a_folder")]
+    fn a_path_that_names_no_regular_file_is_refused(make: fn(&Project)) {
+        let project = Project::new();
+        make(&project);
+        assert_eq!(
+            project
+                .call(json!({"action": "read", "book": BOOK}))
+                .unwrap_err(),
+            SheetError::NotAFile(project.path(BOOK).display().to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_after_the_path_was_resolved_is_not_followed() {
+        let project = Project::new();
+        project.created();
+        let call = SheetCall::parse(&json!({"action": "read", "book": BOOK})).unwrap();
+        let target = locate(BOOK, &project.session.cwd, call.action()).unwrap();
+        let moved = project.path(MOVED_BOOK);
+        fs::rename(project.path(BOOK), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, project.path(BOOK)).unwrap();
+        assert!(matches!(
+            project.session.run(&call, &target),
+            Err(SheetError::Io(_))
+        ));
     }
 
     #[test]

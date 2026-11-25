@@ -11850,17 +11850,50 @@ mod tests {
     const PHOTO: &str = "a photo";
     const PHOTO_SHA256: &str = "d4e24d749a4fe2f161af2de913c0402b04e3ae287dafd0f9dbfa4a5c56c69285";
     const EDITED_PHOTO: &str = "an edited photo";
+    const LARGE_PHOTO_BYTES: u64 = 8 * 1024 * 1024 + 1;
+    /// `PHOTO` padded with zeros to `LARGE_PHOTO_BYTES`.
+    const LARGE_PHOTO_SHA256: &str =
+        "532dd9112117176100852bdf8a4a491f7a15ae7bc1f8955311126a225bc531b9";
+
+    /// The file a sidecar's notes are on.
+    enum Photo {
+        Missing,
+        Holding(&'static str),
+        /// The text, then zeros up to `LARGE_PHOTO_BYTES`.
+        Padded(&'static str),
+    }
+
+    impl Photo {
+        fn write(&self, path: &Path) {
+            match self {
+                Self::Missing => {}
+                Self::Holding(text) => fs::write(path, text).unwrap(),
+                Self::Padded(text) => {
+                    fs::write(path, text).unwrap();
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_len(LARGE_PHOTO_BYTES)
+                        .unwrap();
+                }
+            }
+        }
+    }
 
     /// The notes say whether the file they are on changed only when this agent
     /// could read that file without asking, so the check never answers for a
     /// file the agent may not read.
-    #[test_case(Some(PHOTO), None, Original::Matches ; "the_file_they_were_made_on")]
-    #[test_case(Some(EDITED_PHOTO), None, Original::Changed ; "a_file_edited_since")]
-    #[test_case(None, None, Original::Unchecked ; "no_file")]
-    #[test_case(Some(PHOTO), Some(Effect::Deny), Original::Unchecked ; "a_file_reads_are_denied")]
-    #[test_case(Some(PHOTO), Some(Effect::Ask), Original::Unchecked ; "a_file_reads_ask_about")]
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, None, Original::Matches ; "the_file_they_were_made_on")]
+    #[test_case(Photo::Holding(EDITED_PHOTO), PHOTO_SHA256, None, Original::Changed ; "a_file_edited_since")]
+    #[test_case(Photo::Missing, PHOTO_SHA256, None, Original::Unchecked ; "no_file")]
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, Some(Effect::Deny), Original::Unchecked ; "a_file_reads_are_denied")]
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, Some(Effect::Ask), Original::Unchecked ; "a_file_reads_ask_about")]
+    #[test_case(Photo::Padded(PHOTO), LARGE_PHOTO_SHA256, None, Original::Matches ; "a_file_past_8_mib_they_were_made_on")]
+    #[test_case(Photo::Padded(EDITED_PHOTO), LARGE_PHOTO_SHA256, None, Original::Changed ; "a_file_past_8_mib_edited_since")]
     fn reading_a_sidecar_tells_the_model_its_notes_and_whether_their_file_changed(
-        photo: Option<&str>,
+        photo: Photo,
+        recorded: &str,
         photo_rule: Option<Effect>,
         expected: Original,
     ) {
@@ -11886,16 +11919,14 @@ mod tests {
         ));
         let sidecar = json!({
             "format": "caudra-annotations", "version": 1,
-            "source": { "name": PHOTO_FILE, "sha256": PHOTO_SHA256, "media": "image", "width": 1920, "height": 1080 },
+            "source": { "name": PHOTO_FILE, "sha256": recorded, "media": "image", "width": 1920, "height": 1080 },
             "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
                 "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
                 "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
         })
         .to_string();
         fs::write(project.join(SIDECAR_FILE), &sidecar).unwrap();
-        if let Some(photo) = photo {
-            fs::write(project.join(PHOTO_FILE), photo).unwrap();
-        }
+        photo.write(&project.join(PHOTO_FILE));
 
         let done = smol::block_on(tool_dispatch::run(
             &registry,

@@ -135,6 +135,7 @@ export type NoteTarget = (
   Loose
 export type Note = { id: string; text?: string; created: string; target: NoteTarget; marks: Mark[] } & Loose
 export type ImageSource = Named & { media: "image"; width: number; height: number }
+export type SheetSource = Named & { media: "sheet" }
 /** The file the notes are on, as it was when they were last edited. A duration the file did not
  * report is left out. */
 export type SidecarSource = (
@@ -142,7 +143,7 @@ export type SidecarSource = (
   | (Named & { media: "pdf"; pages: number })
   | (Named & { media: "audio"; duration?: number })
   | (Named & { media: "video"; duration?: number; width: number; height: number })
-  | (Named & { media: "sheet" })
+  | SheetSource
 ) &
   Loose
 export type Sidecar = { format: typeof SIDECAR_FORMAT; version: number; source: SidecarSource; notes: Note[] } & Loose
@@ -240,7 +241,7 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSo
     if (!note.marks.length) return [note]
     return marks ? [{ ...note, target: { ...note.target, box: around(marks) }, marks }] : []
   })
-  let next = Math.max(0, ...kept.map((note) => Number(NUMBERED_ID.exec(note.id)?.[1] ?? 0))) + 1
+  let next = firstFreeNumber(kept)
   const added = fresh.map(
     (mark): Note => ({ id: `${NOTE_ID_PREFIX}${next++}`, created, target: { type: "image", box: around([mark]) }, marks: [mark] })
   )
@@ -249,6 +250,22 @@ export function annotated(sidecar: Sidecar | null, list: Mark[], source: ImageSo
     source: { ...sidecar?.source, ...source },
     notes: [...kept, ...added]
   }
+}
+
+/** `sidecar`, or a new one, on the workbook `source` as it is now, with a note without text on the
+ * cells `range` names, stamped `created`. */
+export function withSheetNote(sidecar: Sidecar | null, range: string, source: SheetSource, created: string): Sidecar {
+  const notes = sidecar?.notes ?? []
+  return {
+    ...(sidecar ?? { format: SIDECAR_FORMAT, version: SIDECAR_VERSION }),
+    source: { ...sidecar?.source, ...source },
+    notes: [...notes, { id: `${NOTE_ID_PREFIX}${firstFreeNumber(notes)}`, created, target: { type: "sheet", range }, marks: [] }]
+  }
+}
+
+/** The number after the highest that numbers a note of `notes`. */
+function firstFreeNumber(notes: readonly Note[]): number {
+  return Math.max(0, ...notes.map((note) => Number(NUMBERED_ID.exec(note.id)?.[1] ?? 0))) + 1
 }
 
 /** `sidecar` with the note `id` holding `text`. */

@@ -277,14 +277,7 @@ impl Root {
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        #[cfg(unix)]
-        let file = unix::read(&path)?;
-        #[cfg(not(unix))]
-        let file = File::open(&path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Path);
-        }
-        Ok(file)
+        open_no_follow(&path)
     }
 
     pub fn read(&self, relative: &str) -> Result<Vec<u8>, Error> {
@@ -600,6 +593,28 @@ pub fn validate(relative: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Opens the regular file at the absolute canonical `path` without following a
+/// link in any of its components, and without waiting for a FIFO's writer. Off
+/// Unix, only a link in the last component is refused.
+pub fn open_no_follow(path: &Path) -> Result<File, Error> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::Path);
+    }
+    #[cfg(unix)]
+    let file = unix::read(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(Error::Path);
+        }
+        File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::Path);
+    }
+    Ok(file)
+}
+
 /// A walk of `path` that shows what the tree shows: ignored and hidden
 /// entries only with `include_ignored`, whether or not git is there.
 fn shown(path: &Path, include_ignored: bool) -> WalkBuilder {
@@ -799,15 +814,23 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use rustix::fs::{CWD, Mode, mkfifoat};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError, TEMPORARY_PREFIX,
-        Target, WalkedKind,
+        Target, WalkedKind, open_no_follow,
     };
 
     const FILE: &str = "new.txt";
+    #[cfg(unix)]
+    const FOLDER: &str = "folder";
+    #[cfg(unix)]
+    const LINKED_FILE: &str = "linked.txt";
+    #[cfg(unix)]
+    const LINKED_FOLDER: &str = "linked";
     const MISSING: &str = "missing.png";
     const PICTURE: &[u8] = b"\x89PNG\0\xff";
     const EARLIER: &[u8] = b"what the file held earlier";
@@ -1125,5 +1148,37 @@ mod tests {
         let (entries, _) = root.tree("", true).unwrap();
         let listed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(listed, [FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test_case("folder/new.txt" => matches Ok(_); "a_file")]
+    #[test_case("linked.txt" => matches Err(Error::Io(_)); "a_link_to_a_file")]
+    #[test_case("linked/new.txt" => matches Err(Error::Io(_)); "a_file_in_a_linked_folder")]
+    #[test_case("folder" => matches Err(Error::Path); "a_folder")]
+    #[test_case("folder/../folder/new.txt" => matches Err(Error::Path); "a_parent_component")]
+    fn open_no_follow_opens_only_a_file_reached_without_links(
+        relative: &str,
+    ) -> Result<fs::File, Error> {
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        fs::create_dir(base.join(FOLDER)).unwrap();
+        fs::write(base.join(FOLDER).join(FILE), CONTENTS).unwrap();
+        symlink(base.join(FOLDER).join(FILE), base.join(LINKED_FILE)).unwrap();
+        symlink(base.join(FOLDER), base.join(LINKED_FOLDER)).unwrap();
+        open_no_follow(&base.join(relative))
+    }
+
+    #[test]
+    fn open_no_follow_refuses_a_relative_path() {
+        assert!(matches!(open_no_follow(Path::new(FILE)), Err(Error::Path)));
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn open_no_follow_refuses_a_fifo_without_waiting_for_a_writer() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().canonicalize().unwrap().join(FILE);
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(matches!(open_no_follow(&path), Err(Error::Path)));
     }
 }

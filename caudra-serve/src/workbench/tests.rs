@@ -72,6 +72,7 @@ mod conflict;
 mod hunk;
 mod intel;
 mod overview;
+mod preview;
 mod sheets;
 mod upload;
 mod write_bytes;

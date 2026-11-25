@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 
-import { mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
+import { changedSince, mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "@/media/model"
@@ -94,7 +94,9 @@ export function playbackSession(
   }
 }
 
-export default function PlaybackPreview({ item }: { item: FileMedia }) {
+/** Plays `item`. A worktree file whose source names a version plays at that version alone, and
+ * `changed` hears when the file has left it. */
+export default function PlaybackPreview({ item, changed }: { item: FileMedia; changed?: () => void }) {
   const player = useRef<HTMLMediaElement | null>(null)
   const session = useRef<ReturnType<typeof playbackSession> | null>(null)
   const worktree = useMediaWorktree()
@@ -103,6 +105,8 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
   const key = mediaKey(item)
   const source = useRef(item.source)
   source.current = item.source
+  const heard = useRef(changed)
+  heard.current = changed
   const attachPlayer = (node: HTMLMediaElement | null) => {
     player.current = node
   }
@@ -131,7 +135,11 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
     }
     const playback = playbackSession(
       element,
-      (signal) => playTicket(source.current, signal, worktree(), mediaRequest, node, instance),
+      (signal) =>
+        playTicket(source.current, signal, worktree(), mediaRequest, node, instance).catch((error: unknown) => {
+          if (changedSince(error)) heard.current?.()
+          throw error
+        }),
       setError
     )
     session.current = playback

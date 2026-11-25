@@ -1,12 +1,19 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 import { SignedOut } from "@/store/shell"
-import { frameTicket, mediaError, UNAVAILABLE } from "./client"
+import { changedSince, downloadFile, frameTicket, mediaError, rangedUrl, UNAVAILABLE } from "./client"
 import { framePath } from "@/lib/node"
+import type { FileSource } from "@/media/model"
 import { frameTicketUrl, mediaUrl } from "@/media/schema"
 
 const HASH = "a".repeat(64)
+const VERSION = "c".repeat(32)
+const STREAMED: FileSource = { type: "file", path: "big report.pdf", worktreeId: "tree" }
+const PREVIEW = "/api/n/self/worktrees/tree/preview?path=big+report.pdf"
+const DOWNLOAD = `/f/self/worktrees/tree/download?path=big+report.pdf&ticket=${"x".repeat(43)}`
+
+afterEach(() => mock.restore())
 
 test("every frame mount and reload obtains a new ticket", async () => {
   const requests: RequestInit[] = []
@@ -45,4 +52,37 @@ test.each([404, 410])("missing media status %s has a stable placeholder", (statu
 test("expired sign-in and failed reads are not called missing media", () => {
   expect(mediaError(new SignedOut())).toBe("Sign in to view this media.")
   expect(mediaError(new Error("Network unavailable"))).toBe("Network unavailable")
+})
+
+test.each<[string, unknown, boolean]>([
+  ["a refused request", new Refused("Changed", 412), true],
+  ["a PDF range", Object.assign(new Error("Unexpected server response (412)"), { status: 412 }), true],
+  ["a missing file", new Refused("Not found", 404), false],
+  ["a network failure", new Error("Network unavailable"), false],
+])("%s tells whether the file left the version it was read at", (_, error, changed) => {
+  expect(changedSince(error)).toBe(changed)
+})
+
+test("a viewer reads a worktree file in ranges at the version its source names, or else at the one a probe finds", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { headers: { ETag: `"${VERSION}"` } }))
+  const signal = new AbortController().signal
+  expect(await rangedUrl({ ...STREAMED, version: VERSION }, signal)).toBe(`${PREVIEW}&v=${VERSION}`)
+  expect(fetch).not.toHaveBeenCalled()
+  expect(await rangedUrl(STREAMED, signal)).toBe(`${PREVIEW}&v=${VERSION}`)
+  expect(fetch.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([[PREVIEW, "HEAD"]])
+})
+
+test("a worktree file the server does not stream is read as it is", async () => {
+  spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 415 }))
+  expect(await rangedUrl(STREAMED, new AbortController().signal)).toBe(PREVIEW.replace("/preview?", "/read?"))
+})
+
+test("a worktree file downloads through a ticket for the file as it is, whatever version a viewer streams", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ url: DOWNLOAD, expiresAt: new Date().toISOString() }))
+  const click = spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {})
+  await downloadFile({ ...STREAMED, version: VERSION }, null)
+  const [path, init] = fetch.mock.calls[0]
+  expect(path).toBe("/api/n/self/worktrees/tree/download-ticket")
+  expect(JSON.parse(init!.body as string)).toEqual({ path: STREAMED.path, include_ignored: false })
+  expect(click.mock.contexts[0]).toMatchObject({ href: expect.stringContaining(DOWNLOAD) })
 })

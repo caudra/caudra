@@ -7,6 +7,7 @@ mod files;
 mod git;
 pub(crate) mod intel;
 mod overview;
+mod preview;
 mod replace;
 pub(crate) mod sheets;
 mod streams;
@@ -44,6 +45,8 @@ use crate::websocket;
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
+#[cfg(test)]
+pub(crate) use files::play_scope;
 pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
 #[cfg(test)]
@@ -332,6 +335,11 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
+        .route(
+            "/worktrees/{id}/preview",
+            get(preview::preview).head(preview::probe),
+        )
+        .route("/worktrees/{id}/hash", get(preview::hash))
         .route(
             "/worktrees/{id}/sheet",
             get(sheets::sheet)

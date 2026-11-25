@@ -16,8 +16,10 @@ import {
   sidecarPath,
   withNoteText,
   withoutNote,
+  withSheetNote,
   type ImageSource,
   type Original,
+  type SheetSource,
   type Sidecar
 } from "./sidecar"
 
@@ -35,6 +37,7 @@ const RANGES: { valid: string[]; invalid: string[] } = JSON.parse(readFileSync(S
 const CREATED = "2026-11-24T10:00:00.000Z"
 const LATER = "2026-11-25T08:30:00.000Z"
 const SOURCE: ImageSource = { name: "photo.png", sha256: "a".repeat(64), media: "image", width: 640, height: 480 }
+const BOOK: SheetSource = { name: "budget.xlsx", sha256: "a".repeat(64), media: "sheet" }
 const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 30, height: 40 }
 const ARROW: Mark = { kind: "arrow", color: "blue", size: "small", from: { x: 0, y: 0 }, to: { x: 50, y: 60 } }
 const MARKER: Mark = { kind: "marker", color: "green", size: "large", at: { x: 5, y: 6 }, n: 1 }
@@ -165,4 +168,28 @@ test("the tags that tie marks to notes never reach the file", () => {
   const original = sidecar()
   expect(JSON.parse(serializeSidecar(annotated(original, sidecarMarks(original), SOURCE, LATER)))).toEqual(JSON.parse(serializeSidecar(original)))
   expect(Object.getOwnPropertySymbols(annotated(original, sidecarMarks(original), SOURCE, LATER).notes[0].marks[0])).toEqual([])
+})
+
+test("a first note on cells starts a sidecar for the workbook, which reads back as written", () => {
+  const written = withSheetNote(null, "'Q1 2026'!B2:C4", BOOK, CREATED)
+  expect(written).toEqual({
+    format: SIDECAR_FORMAT,
+    version: SIDECAR_VERSION,
+    source: BOOK,
+    notes: [{ id: "n1", created: CREATED, target: { type: "sheet", range: "'Q1 2026'!B2:C4" }, marks: [] }]
+  })
+  expect(parseSidecar(serializeSidecar(written))?.sidecar).toEqual(written)
+})
+
+test("another note on cells is numbered after the others, and records the workbook as it is now", () => {
+  const changed = { ...BOOK, sha256: "b".repeat(64) }
+  const first = { ...withSheetNote(null, "B2", BOOK, CREATED), reviewer: "ada" }
+  const next = withSheetNote({ ...first, notes: [...first.notes, { ...first.notes[0], id: "n4" }] }, "Q2!A1", changed, LATER)
+  expect(next.source).toEqual(changed)
+  expect(next.reviewer).toBe("ada")
+  expect(next.notes.map((note) => [note.id, note.target])).toEqual([
+    ["n1", { type: "sheet", range: "B2" }],
+    ["n4", { type: "sheet", range: "B2" }],
+    ["n5", { type: "sheet", range: "Q2!A1" }]
+  ])
 })

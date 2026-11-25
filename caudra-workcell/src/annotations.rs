@@ -6,21 +6,24 @@
 //! keep the two in step.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use caudra_agent::agent::tool_dispatch::unasked_read_target;
+use caudra_agent::cancel::CancelToken;
 use caudra_agent::tools::{FILE_READ_TOOL_NAME, ToolContext};
+use caudra_files::fs::confined::open_no_follow;
+use caudra_files::fs::digest::sha256;
 use caudra_storage::paths::canonicalize_clean;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 const SIDECAR_SUFFIX: &str = ".caudra.json";
 const READ_PATH_FIELD: &str = "filePath";
 /// The largest file a sidecar read hashes to tell whether its notes were made
 /// on the file as it is now.
-const MAX_HASHED_ORIGINAL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HASHED_ORIGINAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// How long a sidecar read may spend hashing that file.
+const HASH_DEADLINE: Duration = Duration::from_secs(10);
 const SIDECAR_FORMAT: &str = "caudra-annotations";
 const MAX_NOTE_CHARS: usize = 2000;
 const MAX_NAME_CHARS: usize = 120;
@@ -177,8 +180,8 @@ pub(crate) fn describe_sidecar(text: &str, original: Original) -> Option<String>
 
 /// How the file the sidecar at `path` holding `text` is on compares with the
 /// one its notes were made on. Caudra hashes that file only when this agent
-/// could read it now without anyone being asked, and only when it is small, so
-/// the answer never tells more about a file than reading it would.
+/// could read it now without anyone being asked, so the answer never tells
+/// more about a file than reading it would.
 pub(crate) async fn original_state(ctx: &ToolContext, path: &str, text: &str) -> Original {
     let Some(original) = path
         .strip_suffix(SIDECAR_SUFFIX)
@@ -196,7 +199,8 @@ pub(crate) async fn original_state(ctx: &ToolContext, path: &str, text: &str) ->
     let Some(target) = unasked_read_target(ctx, FILE_READ_TOOL_NAME, &input).await else {
         return Original::Unchecked;
     };
-    match smol::unblock(move || small_file_sha256(&target)).await {
+    let cancel = ctx.cancel.clone();
+    match smol::unblock(move || original_sha256(&target, &cancel)).await {
         Some(hash) if hash == recorded => Original::Matches,
         Some(_) => Original::Changed,
         None => Original::Unchecked,
@@ -204,27 +208,24 @@ pub(crate) async fn original_state(ctx: &ToolContext, path: &str, text: &str) ->
 }
 
 /// The file at `path` hashed as a sidecar's `sha256` records it, or `None`
-/// when it holds more than `MAX_HASHED_ORIGINAL_BYTES` or `path` is no longer
-/// its canonical path, so a link swapped in after the read was prepared is
-/// never followed.
-fn small_file_sha256(path: &Path) -> Option<String> {
+/// when it is no regular file, holds more than `MAX_HASHED_ORIGINAL_BYTES`,
+/// takes longer than `HASH_DEADLINE`, or the turn is cancelled first. `path`
+/// must still be its canonical path and is opened without following links, so
+/// a link swapped in after the read was prepared is never followed.
+fn original_sha256(path: &Path, cancel: &CancelToken) -> Option<String> {
     if canonicalize_clean(path) != path {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let file = open_no_follow(path).ok()?;
     if file.metadata().ok()?.len() > MAX_HASHED_ORIGINAL_BYTES {
         return None;
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_HASHED_ORIGINAL_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_HASHED_ORIGINAL_BYTES).then(|| {
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+    let deadline = Instant::now() + HASH_DEADLINE;
+    sha256(file, MAX_HASHED_ORIGINAL_BYTES, deadline, || {
+        cancel.is_cancelled()
     })
+    .ok()
+    .map(|hashed| hashed.sha256)
 }
 
 fn sidecar(value: &Value) -> Option<Sidecar<'_>> {
@@ -783,10 +784,26 @@ fn one_line(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use caudra_agent::cancel::CancelToken;
+    use caudra_storage::paths::canonicalize_clean;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use rustix::fs::{CWD, Mode, mkfifoat};
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Original, describe_sidecar, is_range, is_sidecar, one_line};
+    use super::{Original, describe_sidecar, is_range, is_sidecar, one_line, original_sha256};
+
+    const PHOTO: &str = "photo.png";
+    const PHOTO_CONTENT: &str = "a photo";
+    const PHOTO_SHA256: &str = "d4e24d749a4fe2f161af2de913c0402b04e3ae287dafd0f9dbfa4a5c56c69285";
+    #[cfg(unix)]
+    const LINK_TARGET: &str = "elsewhere.png";
 
     /// Shared with the web's describer in `caudra-serve/web`, so the two cannot
     /// drift on what an agent and a prompt read about the same notes.
@@ -848,5 +865,43 @@ mod tests {
     #[test_case("ab😀", 4, "ab😀" ; "text_at_the_limit_is_kept")]
     fn text_is_flattened_like_the_web_does(text: &str, max: usize, expected: &str) {
         assert_eq!(one_line(text, max), expected);
+    }
+
+    fn written(path: &Path) {
+        fs::write(path, PHOTO_CONTENT).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn linked(path: &Path) {
+        let target = path.with_file_name(LINK_TARGET);
+        written(&target);
+        symlink(target, path).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn fifo(path: &Path) {
+        mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+    }
+
+    /// A link swapped in for the file after the read was prepared is never
+    /// followed, and a FIFO is never waited on.
+    #[test_case(written => Some(PHOTO_SHA256.to_owned()) ; "a_file")]
+    #[cfg_attr(unix, test_case(linked => None ; "a_link_in_place_of_the_file"))]
+    #[cfg_attr(all(unix, not(target_vendor = "apple")), test_case(fifo => None ; "a_fifo"))]
+    fn only_a_file_reached_without_a_link_is_hashed(place: fn(&Path)) -> Option<String> {
+        let directory = TempDir::new().unwrap();
+        let path = canonicalize_clean(directory.path()).join(PHOTO);
+        place(&path);
+        original_sha256(&path, &CancelToken::none())
+    }
+
+    #[test]
+    fn a_cancelled_turn_leaves_the_file_unhashed() {
+        let directory = TempDir::new().unwrap();
+        let path = canonicalize_clean(directory.path()).join(PHOTO);
+        written(&path);
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+        assert_eq!(original_sha256(&path, &cancel), None);
     }
 }

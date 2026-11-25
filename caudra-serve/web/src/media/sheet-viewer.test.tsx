@@ -1,36 +1,62 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test"
 import { darkThemeVariables } from "@ironcalc/workbook"
-import { act } from "react"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { toast } from "sonner"
 
+import { goNoteLabel, noteLabel, NO_NOTES } from "#web/annotate/notes-list"
+import { UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { setTheme } from "#web/components/theme"
 import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
-import { shownEngine, type StandInModel } from "#web/test/ironcalc"
+import { appRouter } from "#web/router"
+import { shownEngine, STAND_IN_SHEETS, type StandInModel } from "#web/test/ironcalc"
+import type { HostedWorkbench } from "#web/workbench/editors"
+import { ATTACH_TO_CHAT, notesName } from "#web/workbench/image-notes"
+import { parseSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
+import { formatTime } from "@/devices/text"
 import type { FileSource, SheetMedia } from "@/media/model"
+import type { SheetCell, SheetOutput } from "@/media/schema"
 import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, type LiveSheet } from "@/media/sheet"
+import { DATA_NOTE } from "@/sheet/ask"
+import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
+import { WorkbenchError } from "@/workbench/client"
+import type { NotesHost } from "./sheet-notes"
 import { EDIT_POLL_MS, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
+  ADD_NOTE,
   AGENT_EDITING,
+  ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
+  CHANGES,
   LOADING_WORKBOOK,
+  NOT_ATTACHED,
   NOT_SAVED,
+  NOTES_STALE,
   ON_A_PHONE,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
+  REVERT,
+  REVERT_BLOCKS,
+  REVERT_CHANGES,
+  REVERT_REFUSED,
+  REVERT_TITLE,
   SAVE_AS_COPY,
   SAVE_COPY,
   SAVED,
+  SELECT,
   SHOWN_WITHOUT,
   STOP,
   STORED_VERSION,
   UNSAVED,
   WOULD_LOSE,
+  cellsName,
 } from "./sheet-words"
 
 const HASH = "a".repeat(64)
@@ -49,6 +75,8 @@ const SECOND_COPY = "budget (copy 2).xlsx"
 const WORKTREE = "w1"
 const LOADED = [1]
 const OUTSIDE_EDIT = [5]
+const MEDIA_ROUTE = "/media/"
+const WRITE_ROUTE = "/write-bytes"
 const ITEM: SheetMedia = {
   kind: "sheet",
   title: BOOK,
@@ -59,30 +87,32 @@ const ITEM: SheetMedia = {
 const FILE: FileSource = { type: "file", path: BOOK, worktreeId: WORKTREE }
 const FILE_ITEM: SheetMedia = { kind: "sheet", title: BOOK, source: FILE }
 const PICKED_VIEW = { sheet: 1, row: 4, column: 3, range: [4, 3, 6, 5] as [number, number, number, number], top_row: 2, left_column: 2 }
+const PICKED_RANGE = "Q2!C4:E6"
+/** The versions a turn's two writes went through: the one it started from, then the one each left. */
+const [STARTED, HALFWAY, LEFT] = ["0", "1", "2"].map((digit) => digit.repeat(64))
+const STARTED_BYTES = [9]
+const TURN_END = 1_764_000_000_000
+const NOTES_PATH = sidecarPath(BOOK)
+const NOTE_TEXT = "Check the rent against the lease"
+const MISSING = 404
+const RAISED_RENT = cellChange("B2", "content", "1300", 1300, { input: "1200", shown: "1,200" })
+const FOOD = cellChange("A3", "content", "Food", "Food")
+const TOTAL = cellChange("B4", "value", "=SUM(B2:B3)", 1600, { input: "=SUM(B2:B3)", shown: "1,500" })
+const BOLD_HEADING = cellChange("A1", "format", "Item", "Item", { input: "Item", shown: "Item" })
+const RUNNING_WRITE = { server: "sheet", tool: "write", called_as: "sheet.write", input: { book: BOOK }, status: "running", hosted: { tool: "sheet", effect: "mutating" } }
 
 const started: ChatEvent = { type: "turn-started", promptId: PROMPT }
 const ended: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
 const code: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: CALL, title: "", status: "in_progress", _meta: { caudra: { toolName: "code" } } } }
-const write: ChatEvent = {
-  type: "structured",
-  notification: {
-    sessionId: SESSION,
-    runId: 1,
-    event: {
-      type: "code_progress",
-      id: CALL,
-      index: 0,
-      call: { server: "sheet", tool: "write", called_as: "sheet.write", input: { book: BOOK }, status: "running", hosted: { tool: "sheet", effect: "mutating" } },
-    } as never,
-  },
-}
+const write = progress(0, RUNNING_WRITE)
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
 let store: AppStore
+let router: ReturnType<typeof appRouter>
 
-beforeEach(() => {
+beforeEach(async () => {
   store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -92,6 +122,8 @@ beforeEach(() => {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
+  await router.load()
 })
 
 afterEach(async () => {
@@ -103,8 +135,18 @@ afterEach(async () => {
   shownEngine.draws.length = 0
   shownEngine.models.length = 0
   shownEngine.freed = 0
+  shownEngine.escapes = 0
   setTheme("system")
 })
+
+/** `node` in the page's router and store, as the app shows it. */
+function inApp(node: ReactNode) {
+  return (
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>{node}</StoreContext.Provider>
+    </RouterContextProvider>
+  )
+}
 
 function workbook(dropped = ""): Response {
   return new Response(new Uint8Array(LOADED), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_DROPPED_HEADER]: dropped } })
@@ -125,11 +167,17 @@ function serve(...replies: Response[]) {
 type Saved = { path: string; base: string | null; bytes: number[] }
 
 /** The worktree's files, served as the workbook routes serve them: a save over a version the file
- * no longer holds is refused, and one without a version makes a new file. */
+ * no longer holds is refused, and one without a version makes a new file. A write of bytes as they
+ * are goes over the version it names, and the media store serves the stored versions a test puts
+ * in it. A file whose bytes a test hashed takes that hash. */
 class Disk {
   readonly files = new Map<string, { bytes: number[]; hash: string }>([[BOOK, { bytes: LOADED, hash: "h1" }]])
   readonly reads: string[] = []
   readonly saves: Saved[] = []
+  readonly writes: Saved[] = []
+  readonly stored = new Map<string, number[]>()
+  readonly fetched: string[] = []
+  readonly hashes = new Map<string, string>()
   dropped = ""
   private versions = 1
 
@@ -140,7 +188,7 @@ class Disk {
 
   /** Writes the file `path` as another program would, answering its new hash. */
   write(path: string, bytes: number[]): string {
-    const hash = `h${++this.versions}`
+    const hash = this.hashes.get(String(bytes)) ?? `h${++this.versions}`
     this.files.set(path, { bytes, hash })
     return hash
   }
@@ -152,8 +200,19 @@ class Disk {
   private async serve(input: string, init: RequestInit = {}): Promise<Response> {
     const url = new URL(input, location.origin)
     const path = url.searchParams.get("path") ?? ""
+    const base = url.searchParams.get(EXPECTED_HASH_FIELD)
     if (url.pathname.endsWith("/tree"))
       return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1 })), truncated: false })
+    if (url.pathname.includes(MEDIA_ROUTE)) {
+      this.fetched.push(`${url.pathname}${url.search}`)
+      const stored = this.stored.get(url.pathname.slice(url.pathname.lastIndexOf("/") + 1))
+      return stored ? new Response(new Uint8Array(stored)) : new Response(SERVER_ERROR, { status: 404 })
+    }
+    if (url.pathname.endsWith(WRITE_ROUTE)) {
+      const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
+      this.writes.push({ path, base, bytes })
+      return this.files.get(path)?.hash === base ? Response.json({ hash: this.write(path, bytes) }) : new Response(STALE, { status: 412 })
+    }
     if (!url.pathname.endsWith("/sheet")) return new Promise(() => undefined)
     const file = this.files.get(path)
     if (init.method !== "PUT") {
@@ -162,7 +221,6 @@ class Disk {
         ? new Response(new Uint8Array(file.bytes), { headers: { [SHEET_HASH_HEADER]: file.hash, [SHEET_DROPPED_HEADER]: this.dropped } })
         : new Response(SERVER_ERROR, { status: 404 })
     }
-    const base = url.searchParams.get(EXPECTED_HASH_FIELD)
     const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
     this.saves.push({ path, base, bytes })
     if (base === null) return file ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
@@ -174,29 +232,18 @@ class Disk {
 function mount(item: SheetMedia = ITEM) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  act(() =>
-    root.render(
-      <StoreContext.Provider value={store}>
-        <SheetViewer item={item} />
-      </StoreContext.Provider>
-    )
-  )
+  act(() => root.render(inApp(<SheetViewer item={item} />)))
 }
 
-/** Shows the worktree's workbook as the Files tab does, telling `onEdit` of edits, and answers how
- * to tell the view the file changed to the version `hash`, or to hide it. */
-function mountLive(hash: string, onEdit?: () => void) {
+/** Shows the worktree's workbook as the Files tab does, telling `onEdit` of edits, with the notes
+ * `notes` keeps, and answers how to tell the view the file changed to the version `hash`, or to
+ * hide it. */
+function mountLive(hash: string, onEdit?: () => void, notes?: NotesHost) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   const show = (version: string, shown = true) => {
     const live: LiveSheet = { file: FILE, path: `${ROOT}/${BOOK}`, hash: version }
-    act(() =>
-      root.render(
-        <StoreContext.Provider value={store}>
-          <SheetViewer item={FILE_ITEM} live={live} shown={shown} onEdit={onEdit} />
-        </StoreContext.Provider>
-      )
-    )
+    act(() => root.render(inApp(<SheetViewer item={FILE_ITEM} live={live} shown={shown} onEdit={onEdit} notes={notes} />)))
   }
   show(hash)
   return show
@@ -236,9 +283,9 @@ async function elapse(ms: number) {
 }
 
 /** Opens the worktree's workbook, and waits until the engine shows it. */
-async function opened(disk: Disk, onEdit?: () => void) {
+async function opened(disk: Disk, onEdit?: () => void, notes?: NotesHost) {
   jest.useFakeTimers()
-  const show = mountLive(disk.hash(), onEdit)
+  const show = mountLive(disk.hash(), onEdit, notes)
   await settled(() => engine() !== null)
   return show
 }
@@ -251,6 +298,92 @@ async function edit(...values: number[]) {
 
 function runningTurn(...events: ChatEvent[]) {
   act(() => store.setState({ sessions: { [SESSION]: reduce(emptySession(SESSION, ROOT), [started, code, write, ...events]) } }))
+}
+
+/** What the turn's `code` call reported of its call `index`. */
+function progress(index: number, call: object): ChatEvent {
+  return { type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "code_progress", id: CALL, index, call } as never } }
+}
+
+function cellChange(cell: string, kind: SheetCell["kind"], input: string, value: SheetCell["value"], before?: SheetCell["before"]): SheetCell {
+  return { sheet: STAND_IN_SHEETS[0], cell, kind, input, value, ...(before ? { before } : {}) }
+}
+
+/** The call `index` of the turn, which took the workbook from the version `from` to `to`. */
+function sheetWrite(index: number, from: string, to: string, changed: SheetCell[]): ChatEvent {
+  const made: SheetOutput = { action: "set", path: `${ROOT}/${BOOK}`, media: { sha256: to, bytes: 1 }, before_media: { sha256: from, bytes: STARTED_BYTES.length }, sheets: STAND_IN_SHEETS, changed, text: "" }
+  return progress(index, { server: "sheet", tool: made.action, input: {}, status: "success", hosted: { tool: "sheet", effect: "mutating", output: { Sheet: made } } })
+}
+
+/** Has the session's turn raise the rent in one write and add food in a second, then `next`, which
+ * by default ends it at `TURN_END`. */
+function turnWroteBook(next = ended) {
+  const events = [started, code, sheetWrite(0, STARTED, HALFWAY, [RAISED_RENT, BOLD_HEADING]), sheetWrite(1, HALFWAY, LEFT, [FOOD, TOTAL]), next]
+  act(() => store.setState({ sessions: { [SESSION]: reduce(emptySession(SESSION, ROOT), events, TURN_END) } }))
+}
+
+/** The worktree with the workbook as the turn left it, and the version the turn started from in the
+ * media store. */
+function leftByTurn(): Disk {
+  const disk = new Disk()
+  disk.files.set(BOOK, { bytes: LOADED, hash: LEFT })
+  disk.stored.set(STARTED, STARTED_BYTES)
+  disk.hashes.set(String(STARTED_BYTES), STARTED)
+  return disk
+}
+
+/** Has the page lay out as on a phone. */
+function onAPhone() {
+  const phone = maxWidthQuery(PHONE_LAYOUT_PX)
+  const media = spyOn(window, "matchMedia").mockImplementation(
+    (query) => ({ matches: query === phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList
+  )
+  spies.push(media)
+}
+
+/** The notes file beside the workbook, absent until a view writes it, and the notes it holds. */
+function notesFile() {
+  const kept: { text: string | null; writes: number } = { text: null, writes: 0 }
+  const keep = async (_path: string, text: string) => {
+    kept.text = text
+    return { hash: `notes-${++kept.writes}` }
+  }
+  const client = {
+    read: async (path: string) => {
+      if (path !== NOTES_PATH || kept.text === null) throw new WorkbenchError(MISSING, "missing")
+      const bytes = new TextEncoder().encode(kept.text).buffer
+      return { status: 200, hash: `notes-${kept.writes}`, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes }
+    },
+    write: keep,
+    createFile: keep,
+  }
+  const workbench = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false }
+  const host = { client: client as unknown as HostedWorkbench["client"], workbench } as NotesHost
+  return { host, sidecar: (): Sidecar | null => (kept.text === null ? null : (parseSidecar(kept.text)?.sidecar ?? null)) }
+}
+
+const changes = () => document.querySelector('[data-testid="sheet-changes"]')
+const sheetNotes = () => document.querySelector('[data-testid="sheet-notes"]')
+const dialog = () => document.querySelector('[role="dialog"]')
+const attached = () => store.getState().drafts[SESSION]?.attachments ?? []
+const noteField = (number: number) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(number)}"]`)
+
+/** Why the view offers no revert, as the list says it, or null while it offers one. */
+function revertReason(): string | null {
+  const revert = button(REVERT_CHANGES)
+  return revert.disabled ? (document.getElementById(revert.getAttribute("aria-describedby") ?? "")?.textContent ?? null) : null
+}
+
+/** Types `text` into the note `number`, and leaves its field, which saves it. */
+async function writeNote(number: number, text: string) {
+  const field = noteField(number)!
+  await act(async () => {
+    field.focus()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => field.blur())
+  await settle()
 }
 
 test("the call's cells show until the engine has the stored version, then the workbook shows read-only", async () => {
@@ -337,6 +470,33 @@ test("a save and a redraw of the view's host leave the engine as drawn, so the c
   await elapse(RELOAD_DELAY_MS)
   expect(disk.saves).toHaveLength(1)
   expect(shownEngine.draws).toHaveLength(draws)
+})
+
+test("a change in the room the grid has makes IronCalc fit the grid to it as at a window resize, which keeps the cell being typed in open", async () => {
+  const original = globalThis.ResizeObserver
+  let resized = () => {}
+  globalThis.ResizeObserver = class {
+    constructor(callback: ResizeObserverCallback) {
+      resized = () => callback([], this)
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  const resizes: Event[] = []
+  const hear = (event: Event) => void resizes.push(event)
+  window.addEventListener("resize", hear)
+  spies.push({
+    mockRestore: () => {
+      globalThis.ResizeObserver = original
+      window.removeEventListener("resize", hear)
+    },
+  })
+  await opened(new Disk())
+
+  act(() => resized())
+  expect(resizes).toHaveLength(1)
+  expect(shownEngine.escapes).toBe(0)
 })
 
 test("the change the view's own save made leaves the view as it is, and another change reloads it on the cell it had", async () => {
@@ -478,17 +638,7 @@ test("an agent turn that writes the workbook makes the view read-only with Stop,
 
 test.each<[string, (disk: Disk) => void, string]>([
   ["a workbook with features a save would drop", (disk) => void (disk.dropped = DROPPED), `${SHOWN_WITHOUT} ${DROPPED}. ${WOULD_LOSE}`],
-  [
-    "a workbook on a phone",
-    () => {
-      const phone = maxWidthQuery(PHONE_LAYOUT_PX)
-      const media = spyOn(window, "matchMedia").mockImplementation(
-        (query) => ({ matches: query === phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList
-      )
-      spies.push(media)
-    },
-    ON_A_PHONE,
-  ],
+  ["a workbook on a phone", onAPhone, ON_A_PHONE],
 ])("%s stays read-only and says why", async (_name, arrange, reason) => {
   const disk = new Disk()
   arrange(disk)
@@ -559,4 +709,179 @@ test("a view that goes saves the edits it holds", async () => {
   act(() => mounted.pop()!.unmount())
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+test("the latest turn that wrote the workbook lists its changes beside the grid, under its session and when it ran, and a row selects its cell without drawing the grid anew", async () => {
+  const disk = leftByTurn()
+  turnWroteBook()
+  await opened(disk)
+  const list = changes()!
+  expect(list.querySelector("h3")?.textContent).toBe(`${CHANGES} (4)`)
+  expect(list.textContent).toContain(`${UNTITLED_SESSION} · ${formatTime(TURN_END)}`)
+
+  const model = shownModel()!
+  model.view = PICKED_VIEW
+  const [draws, escapes] = [shownEngine.draws.length, shownEngine.escapes]
+  await act(async () => list.querySelector<HTMLButtonElement>("li button")!.click())
+
+  expect(model.view).toMatchObject({ sheet: 0, row: 2, column: 2, range: [2, 2, 2, 2] })
+  expect(shownEngine.escapes).toBe(escapes + 1)
+  expect(shownEngine.draws).toHaveLength(draws)
+})
+
+test("a stored version lists the changes of its turn's calls up to the one that left it, with no revert", async () => {
+  serve(workbook()).release()
+  turnWroteBook()
+  mount({ ...ITEM, source: { type: "media", sha256: HALFWAY, bytes: 1 } })
+  await settled(() => engine() !== null)
+
+  expect(changes()?.querySelector("h3")?.textContent).toBe(`${CHANGES} (2)`)
+  expect(changes()?.textContent).not.toContain(REVERT_CHANGES)
+})
+
+test("Revert these changes asks first, then writes the version the turn started from over the one it left, and the view loads it", async () => {
+  const disk = leftByTurn()
+  turnWroteBook()
+  await opened(disk)
+  expect(revertReason()).toBeNull()
+
+  await act(async () => button(REVERT_CHANGES).click())
+  expect(dialog()?.textContent).toContain(REVERT_TITLE)
+  await confirm(REVERT)
+
+  expect(disk.fetched).toEqual([`/api/n/self/media/${STARTED}?in_session=${SESSION}`])
+  expect(disk.writes).toEqual([{ path: BOOK, base: LEFT, bytes: STARTED_BYTES }])
+  expect(dialog()).toBeNull()
+  await elapse(RELOAD_DELAY_MS)
+  expect([...shownModel()!.bytes]).toEqual(STARTED_BYTES)
+  expect(revertReason()).toBe(REVERT_BLOCKS.reverted)
+})
+
+test("a revert the file refuses, as it changed meanwhile, writes nothing and says so", async () => {
+  const disk = leftByTurn()
+  turnWroteBook()
+  await opened(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+
+  await act(async () => button(REVERT_CHANGES).click())
+  await confirm(REVERT)
+
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe(REVERT_REFUSED)
+  expect(disk.files.get(BOOK)?.bytes).toEqual(OUTSIDE_EDIT)
+})
+
+test.each<[string, (disk: Disk, show: (version: string) => void) => Promise<void>, RevertBlock]>([
+  [
+    "the file changed after the turn",
+    async (disk, show) => {
+      show(disk.write(BOOK, OUTSIDE_EDIT))
+      await elapse(RELOAD_DELAY_MS)
+    },
+    "changed",
+  ],
+  ["edits wait for their save", () => edit(7), "unsaved"],
+  ["the turn writes the workbook still", async () => turnWroteBook(progress(2, RUNNING_WRITE)), "agent"],
+])("while %s, the view offers no revert and says why", async (_name, arrange, blocked) => {
+  const disk = leftByTurn()
+  turnWroteBook()
+  const show = await opened(disk)
+  await arrange(disk, show)
+
+  expect(revertReason()).toBe(REVERT_BLOCKS[blocked])
+})
+
+test("on a phone, a turn's changes show with no revert, and notes still take new ones", async () => {
+  onAPhone()
+  const disk = leftByTurn()
+  turnWroteBook()
+  await opened(disk, undefined, notesFile().host)
+  await settle()
+
+  expect(changes()).not.toBeNull()
+  expect(revertReason()).toBe(REVERT_BLOCKS.phone)
+  expect(button(ADD_NOTE).disabled).toBe(false)
+})
+
+test("Ask about selection attaches the selected cells to the chat, each with what is typed in it and what it shows", async () => {
+  await opened(new Disk())
+  const model = shownModel()!
+  model.fill(1, 4, 3, "Rent")
+  model.fill(1, 5, 4, "=C5*12", "14,400")
+  model.fill(1, 9, 9, "Outside")
+  model.view = PICKED_VIEW
+  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await settle()
+
+  const block = [`Cells ${PICKED_RANGE} of "${ROOT}/${BOOK}". ${DATA_NOTE}:`, '- C4: "Rent"', "- D5: =C5*12 → 14,400"].join("\n")
+  expect(attached()).toMatchObject([{ kind: "text", name: cellsName(BOOK, PICKED_RANGE), text: block }])
+})
+
+test("Ask about selection saves the view's edits before it attaches the cells", async () => {
+  const disk = new Disk()
+  const savesWhenAttached: number[] = []
+  const { addAttachments } = store.getState()
+  store.setState({ addAttachments: (session, list) => (savesWhenAttached.push(disk.saves.length), addAttachments(session, list)) })
+  await opened(disk)
+  await edit(7)
+  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await settle()
+
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+  expect(savesWhenAttached).toEqual([1])
+  expect(attached()).toHaveLength(1)
+})
+
+test("Ask about selection attaches nothing while the file refuses the view's edits, and says why", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  const before = toast.getHistory().length
+  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await settle()
+
+  expect(attached()).toEqual([])
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${BOOK} changed on disk since it was opened` }])
+})
+
+test("Add note keeps a note on the selected cells beside the workbook, which a later view reads back and selects", async () => {
+  const notes = notesFile()
+  const disk = new Disk()
+  disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
+  await opened(disk, undefined, notes.host)
+  await settled(() => sheetNotes()?.textContent?.includes(NO_NOTES) === true)
+  shownModel()!.view = PICKED_VIEW
+  await act(async () => button(ADD_NOTE).click())
+  await settle()
+  await writeNote(1, NOTE_TEXT)
+
+  expect(notes.sidecar()).toMatchObject({
+    source: { name: BOOK, sha256: HASH, media: "sheet" },
+    notes: [{ id: "n1", text: NOTE_TEXT, target: { type: "sheet", range: PICKED_RANGE }, marks: [] }],
+  })
+
+  act(() => mounted.pop()!.unmount())
+  await opened(disk, undefined, notes.host)
+  await settled(() => noteField(1)?.value === NOTE_TEXT)
+  await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${goNoteLabel(SELECT, 1)}"]`)!.click())
+  expect(shownModel()!.view).toMatchObject({ sheet: 1, row: 4, column: 3, range: [4, 3, 6, 5] })
+})
+
+test("once the workbook changes after its notes, they say so in a quiet line, and Attach to chat tells the model", async () => {
+  const notes = notesFile()
+  const disk = new Disk()
+  disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
+  const show = await opened(disk, undefined, notes.host)
+  await settled(() => sheetNotes()?.textContent?.includes(NO_NOTES) === true)
+  await act(async () => button(ADD_NOTE).click())
+  await settle()
+  expect(sheetNotes()?.textContent).not.toContain(NOTES_STALE)
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  expect(sheetNotes()?.textContent).toContain(NOTES_STALE)
+  await act(async () => button(ATTACH_TO_CHAT).click())
+  await settle()
+
+  const [words] = attached()
+  expect(words?.name).toBe(notesName(BOOK))
+  expect(words?.kind === "text" && words.text).toContain("changed after these notes were made")
 })

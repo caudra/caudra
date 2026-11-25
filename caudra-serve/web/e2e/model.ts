@@ -161,6 +161,17 @@ export const SHEET_AGENT_PROMPT = "Raise the rent once more in the open budget."
 export const SHEET_AGENT_RENT = 1400
 export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits to be stopped."
 const SHEET_AGENT_REPLY = "The turn finished without a stop."
+export const SHEET_BATCHES_PROMPT = "Raise the budget's rent, then add when each cost is due."
+export const SHEET_BATCHES_REPLY = "The budget has the higher rent and a column for when each cost is due."
+export const SHEET_BATCH_RENT = 1350
+export const SHEET_DUE = "Due"
+export const SHEET_RENT_DUE = "Monthly"
+export const SHEET_AGAIN_PROMPT = "Raise the budget's rent again, and keep what I typed."
+export const SHEET_AGAIN_WAIT = "The budget is read again, and the raise waits."
+export const SHEET_AGAIN_RENT = 1450
+export const SHEET_AGAIN_REPLY = "The rent is raised again, beside your edit."
+/** A `code` call that sets `cells` of the budget workbook. */
+const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -456,13 +467,22 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: SHEET_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },
-    { tool: { name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, { "Q1!B2": ${SHEET_RAISED_RENT} })` } } },
+    { tool: setBudget({ "Q1!B2": SHEET_RAISED_RENT }) },
     { text: SHEET_REPLY },
   ] },
   { prompt: SHEET_AGENT_PROMPT, turns: [
-    { tool: { name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, { "Q1!B2": ${SHEET_AGENT_RENT} })` } } },
+    { tool: setBudget({ "Q1!B2": SHEET_AGENT_RENT }) },
     { text: SHEET_AGENT_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: SHEET_AGENT_REPLY },
+  ] },
+  { prompt: SHEET_BATCHES_PROMPT, turns: [
+    { tool: setBudget({ "Q1!B2": SHEET_BATCH_RENT }) },
+    { tool: setBudget({ "Q1!C1": SHEET_DUE, "Q1!C2": SHEET_RENT_DUE }) },
+    { text: SHEET_BATCHES_REPLY },
+  ] },
+  { prompt: SHEET_AGAIN_PROMPT, turns: [
+    { text: SHEET_AGAIN_WAIT, hold: true, tool: setBudget({ "Q1!B2": SHEET_AGAIN_RENT }) },
+    { text: SHEET_AGAIN_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,

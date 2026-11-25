@@ -23,6 +23,7 @@ memchr.workspace = true
 notify.workspace = true
 nucleo.workspace = true
 serde.workspace = true
+sha2.workspace = true
 smol.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -5,15 +5,18 @@ import type { IronCalc } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
 
 type EngineProps = ComponentProps<typeof IronCalc>
+type Cell = { input: string; shown: string }
 
-const SHEETS = 2
+/** The sheets every stand-in workbook has, by name. */
+export const STAND_IN_SHEETS = ["Q1", "Q2"]
 const FIRST_CELL: SelectedView = { sheet: 0, row: 1, column: 1, range: [1, 1, 1, 1], top_row: 1, left_column: 1 }
 
-/** A model the stand-in engine made: the bytes it came from, the edits made in it after, and the
- * cell selected. Its bytes are those it came from, then one per edit. */
+/** A model the stand-in engine made: the bytes it came from, the edits made in it after, the cells
+ * a test filled, and the cell selected. Its bytes are those it came from, then one per edit. */
 export class StandInModel {
   readonly bytes: Uint8Array
   readonly edits: number[] = []
+  readonly cells = new Map<string, Cell>()
   view = FIRST_CELL
   private queued = 0
 
@@ -37,12 +40,33 @@ export class StandInModel {
     return new Uint8Array([...this.bytes, ...this.edits])
   }
 
+  /** Fills the cell at `row` and `column` of the sheet `sheet`, as a workbook loaded with it would hold it. */
+  fill(sheet: number, row: number, column: number, input: string, shown = input) {
+    this.cells.set(`${sheet}:${row}:${column}`, { input, shown })
+  }
+
+  getCellContent(sheet: number, row: number, column: number) {
+    return this.cells.get(`${sheet}:${row}:${column}`)?.input ?? ""
+  }
+
+  getFormattedCellValue(sheet: number, row: number, column: number) {
+    return this.cells.get(`${sheet}:${row}:${column}`)?.shown ?? ""
+  }
+
+  getRowsWithData(sheet: number, column: number) {
+    return Int32Array.from(this.filled(sheet).filter(([, , at]) => at === column).map(([, row]) => row))
+  }
+
+  getColumnsWithData(sheet: number, row: number) {
+    return Int32Array.from(this.filled(sheet).filter(([, at]) => at === row).map(([, , column]) => column))
+  }
+
   getSelectedView() {
     return this.view
   }
 
   getWorksheetsProperties() {
-    return Array.from({ length: SHEETS }, () => ({}))
+    return STAND_IN_SHEETS.map((name) => ({ name }))
   }
 
   setSelectedSheet(sheet: number) {
@@ -64,14 +88,19 @@ export class StandInModel {
   free() {
     shownEngine.freed++
   }
+
+  private filled(sheet: number): number[][] {
+    return [...this.cells.keys()].map((key) => key.split(":").map(Number)).filter(([at]) => at === sheet)
+  }
 }
 
-/** What the engine was given: the props of each draw, in order, the models it made, and how many
- * it freed. */
-export const shownEngine: { draws: EngineProps[]; models: StandInModel[]; freed: number } = { draws: [], models: [], freed: 0 }
+/** What the engine was given: the props of each draw, in order, the models it made, how many it
+ * freed, and how many times its own Escape had it draw its grid again. */
+export const shownEngine: { draws: EngineProps[]; models: StandInModel[]; freed: number; escapes: number } = { draws: [], models: [], freed: 0, escapes: 0 }
 
-/** Stands in for IronCalc, whose wasm the test DOM cannot load: the engine
- * starts at once, a model keeps only its bytes, edits and selection, and a draw is only recorded. */
+/** Stands in for IronCalc, whose wasm the test DOM cannot load: the engine starts at once, a model
+ * keeps only its bytes, edits, cells and selection, and a draw is only recorded. Its grid takes
+ * keys on the element IronCalc's does. */
 void mock.module("@ironcalc/workbook", () => ({
   init: async () => undefined,
   darkThemeVariables: {},
@@ -84,6 +113,14 @@ void mock.module("@ironcalc/workbook", () => ({
   },
   IronCalc: (props: EngineProps) => {
     shownEngine.draws.push(props)
-    return <div data-testid="engine" />
+    return (
+      <div
+        data-testid="engine"
+        className="ic-workbook-container"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") shownEngine.escapes++
+        }}
+      />
+    )
   },
 }))

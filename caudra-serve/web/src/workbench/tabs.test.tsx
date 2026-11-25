@@ -18,7 +18,9 @@ import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./edit
 import FileTab from "./file-tab"
 import { BINARY_FILE, VIEW_AS_TEXT } from "./binary-file"
 import { ADD_AS_PROJECT, CONFIG_AS_TYPED, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
+import { WorkbenchError } from "@/workbench/client"
 import type { Document } from "@/workbench/model"
+import { NO_NOTES } from "#web/annotate/notes-list"
 import type { GitStatus } from "@/workbench/schema"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -215,6 +217,7 @@ const IMAGE_PATH = "picture.png"
 const BOOK_PATH = "budget.xlsx"
 const XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 const SETTLE_TIMEOUT_MS = 5000
+const NOT_FOUND = 404
 
 /** Lets reads answer and lazy modules load until `check` holds. */
 async function settled(check: () => unknown) {
@@ -270,7 +273,7 @@ test.each([[false, false], [true, true]])("a binary file with a preview shows it
   expect(grid(IMAGE_PATH) !== null).toBe(shown)
 })
 
-test.each([true, false])("a workbook opens as it is on disk to edit, and draws its grid only while its tab shows: %p", async (shown) => {
+test.each([true, false])("a workbook opens as it is on disk to edit, with notes beside it, and draws its grid only while its tab shows: %p", async (shown) => {
   const requests: string[] = []
   spies.push(spyOn(globalThis, "fetch").mockImplementation((async (input: string) => {
     requests.push(input)
@@ -281,10 +284,17 @@ test.each([true, false])("a workbook opens as it is on disk to edit, and draws i
   store.getState().openFile(WORKTREE, BOOK_PATH)
   const file: Document = { path: BOOK_PATH, snapshot: { kind: "binary", bytes: LATIN1.length, contentType: XLSX_TYPE, hash: "h1" }, draft: "", revision: 0, saving: false, issue: null, error: null }
   const workbench = { documents: { [BOOK_PATH]: file }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, update: () => undefined }
-  publishWorkbench(KEY, { worktree: { root: "/repo" }, client: { worktreeId: WORKTREE.worktree }, workbench } as unknown as HostedWorkbench)
+  const client = {
+    worktreeId: WORKTREE.worktree,
+    read: async () => {
+      throw new WorkbenchError(NOT_FOUND, "missing")
+    },
+  }
+  publishWorkbench(KEY, { worktree: { root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   await mount(store, <FileTab id={tabId(tab)} tab={tab} shown={shown} focused={false} />)
   await settled(() => document.querySelector('[data-testid="sheet-viewer"] [role="status"]')?.textContent === SAVED)
 
   expect(requests).toEqual([`/api/n/self/worktrees/${WORKTREE.worktree}/sheet?path=${BOOK_PATH}`])
   expect(document.querySelector('[data-testid="engine"]') !== null).toBe(shown)
+  expect(document.querySelector('[data-testid="sheet-notes"]')?.textContent).toContain(NO_NOTES)
 })

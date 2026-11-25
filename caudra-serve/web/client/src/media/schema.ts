@@ -5,6 +5,8 @@ import { instancePath } from "@/nodes/routing"
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
 const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_-]+\\/"
 const FILE_QUERY = "\\?path=[^&#]+(&include_ignored=true)?&"
+/** The version of a worktree file a play ticket plays alone, when it names one. */
+const VERSION_QUERY = "(v=[a-f0-9]{32}&)?"
 /** A worktree path a download names, which is empty for the whole worktree. */
 const DOWNLOAD_QUERY = "\\?path=[^&#]*(&include_ignored=true)?&"
 
@@ -55,7 +57,7 @@ export const frameTicketSchema = z.strictObject({
   url: z.string().regex(ticketUrl(`${MEDIA}frame\\?`)),
 })
 export const playTicketSchema = z.strictObject({
-  url: z.string().regex(ticketUrl(`(${MEDIA}play\\?|${WORKTREE_FILE}play${FILE_QUERY})`)),
+  url: z.string().regex(ticketUrl(`(${MEDIA}play\\?|${WORKTREE_FILE}play${FILE_QUERY}${VERSION_QUERY})`)),
   expiresAt: z.iso.datetime(),
 })
 export const downloadTicketSchema = z.strictObject({
@@ -77,3 +79,5 @@ export function frameTicketUrl(hash: string, node?: NodeId, instance?: string): 
 export type StoredMedia = z.infer<typeof storedMediaSchema>
 export type HtmlRender = z.infer<typeof htmlRenderSchema>
 export type SheetPreview = z.infer<typeof sheetPreviewSchema>
+export type SheetCell = z.infer<typeof sheetCellSchema>
+export type SheetOutput = z.infer<typeof sheetOutputSchema>

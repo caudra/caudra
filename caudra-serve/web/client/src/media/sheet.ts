@@ -20,6 +20,7 @@ export const SAVE_CONFLICTS: ReadonlySet<number> = new Set([412, 409])
 const PATH_FIELD = "path"
 const SHEET_ROUTE = "/sheet"
 const TREE_ROUTE = "/tree"
+const WRITE_ROUTE = "/write-bytes"
 const READ_ROUTE = /\/read$/
 const ENGINE_TYPE = "application/octet-stream"
 const PUT = "PUT"
@@ -32,7 +33,9 @@ const NO_REVISION_SHEET = "A workbook in a revision does not open in the viewer.
 const LETTERS = 26
 const FIRST_LETTER = "A".charCodeAt(0)
 const FIRST_CELL = /^\$?([A-Za-z]+)\$?(\d+)/
+const ONE_CELL = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/
 const PLAIN_SHEET_NAME = /^[A-Za-z_][\w.]*$/
+const SHEET_RANGE = /^(?:(?:([A-Za-z_][\w.]*)|'((?:[^']|'')+)')!)?([^:]+)(?::([^:]+))?$/
 const CELL_BREAKS = /[\t\r\n]+/g
 
 /** Where a workbook is read from: the worktree its file paths resolve in, the node and instance,
@@ -109,6 +112,13 @@ export async function saveWorkbook(file: FileSource, target: SheetTarget, bytes:
   return savedSchema.parse(await response.json()).hash
 }
 
+/** Writes `bytes` as they are over `file` while it holds the version whose hash is `expected`.
+ * Answers the hash of the file it wrote. */
+export async function writeFileBytes(file: FileSource, target: SheetTarget, bytes: Uint8Array<ArrayBuffer>, expected: string, send: Send): Promise<{ hash: string }> {
+  const response = await send(fileRoute(file, target, WRITE_ROUTE, { [EXPECTED_HASH_FIELD]: expected }), { method: PUT, body: bytes })
+  return savedSchema.parse(await response.json())
+}
+
 /** Whether a save failed because of what the file holds now, so a later save would fail too. */
 export function saveConflict(error: unknown): boolean {
   return error instanceof Refused && SAVE_CONFLICTS.has(error.status)
@@ -166,10 +176,53 @@ export function columnName(column: number): string {
   return name
 }
 
+function columnNumber(letters: string): number {
+  return [...letters.toUpperCase()].reduce((total, letter) => total * LETTERS + letter.charCodeAt(0) - FIRST_LETTER + 1, 0)
+}
+
+/** The 1-based row and column of a cell's A1 address, such as `B3` or `$B$3`, or null for any other
+ * text. */
+export function cellAt(address: string): { row: number; column: number } | null {
+  const [, letters, row] = ONE_CELL.exec(address) ?? []
+  return letters === undefined ? null : { row: Number(row), column: columnNumber(letters) }
+}
+
+/** A block of cells by its 1-based edges, each edge inside it. */
+export interface CellRect {
+  top: number
+  left: number
+  bottom: number
+  right: number
+}
+
+/** `rect` in A1 notation: `B3` for one cell, else `B3:D9`. */
+export function rectAddress({ top, left, bottom, right }: CellRect): string {
+  const first = `${columnName(left)}${top}`
+  return top === bottom && left === right ? first : `${first}:${columnName(right)}${bottom}`
+}
+
+/** `range` on the sheet `sheet`, such as `Q1!A1:H20` or `'Q1 2026'!A1:C4`. */
+export function sheetAddress(sheet: string, range: string): string {
+  return `${PLAIN_SHEET_NAME.test(sheet) ? sheet : `'${sheet.replaceAll("'", "''")}'`}!${range}`
+}
+
+/** The sheet and the block of cells an A1 range names, such as `Q1!B2:D9`, `'Q1 2026'!A1` or `B2`,
+ * with the sheet null when the range names none. Null for any other text. */
+export function rangeAt(range: string): { sheet: string | null; rect: CellRect } | null {
+  const [, bare, quoted, first = "", last = first] = SHEET_RANGE.exec(range) ?? []
+  const start = cellAt(first)
+  const end = cellAt(last)
+  if (start === null || end === null) return null
+  return {
+    sheet: bare ?? quoted?.replaceAll("''", "'") ?? null,
+    rect: { top: Math.min(start.row, end.row), left: Math.min(start.column, end.column), bottom: Math.max(start.row, end.row), right: Math.max(start.column, end.column) },
+  }
+}
+
 /** The column letters and row numbers of the cells `preview` holds, counted from its top left. */
 export function previewAxes({ range, rows }: SheetPreview): { columns: string[]; rows: number[] } {
   const [, letters = "A", row = "1"] = FIRST_CELL.exec(range) ?? []
-  const first = [...letters.toUpperCase()].reduce((total, letter) => total * LETTERS + letter.charCodeAt(0) - FIRST_LETTER + 1, 0)
+  const first = columnNumber(letters)
   const width = Math.max(0, ...rows.map((cells) => cells.length))
   return {
     columns: Array.from({ length: width }, (_, offset) => columnName(first + offset)),
@@ -179,7 +232,7 @@ export function previewAxes({ range, rows }: SheetPreview): { columns: string[];
 
 /** `preview`'s cells as an address, such as `Q1!A1:H20` or `'Q1 2026'!A1:C4`. */
 export function previewRange({ sheet, range }: SheetPreview): string {
-  return `${PLAIN_SHEET_NAME.test(sheet) ? sheet : `'${sheet.replaceAll("'", "''")}'`}!${range}`
+  return sheetAddress(sheet, range)
 }
 
 /** The cells `item` shows, as tab-separated rows under a line naming the workbook and range, or
