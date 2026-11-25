@@ -15,6 +15,8 @@ import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
+/** Only the desktop's chat lane is wide enough for a diff's sides next to each other. */
+const SIDE_BY_SIDE = "Side by side"
 const KEYBOARD_HEIGHT_RATIO = 0.55
 /** How far a finger drags the transcript, well past the slop that tells a drag from a tap. */
 const DISMISS_DRAG_PX = 40
@@ -96,7 +98,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await shot("timeline")
   const diff = page.getByTestId("change-diff").first()
   await diff.scrollIntoViewIfNeeded()
-  await expect.soft(diff.getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
+  await expect.soft(diff.getByRole("button", { name: SIDE_BY_SIDE, exact: true })).toHaveCount(info.project.name === "desktop" ? 1 : 0)
   await shot("diff")
   const openImage = page.getByRole("button", { name: /^Open image/ }).first()
   await openImage.scrollIntoViewIfNeeded()
@@ -228,7 +230,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await tabs.getByRole("button", { name: "Files", exact: true }).click()
   }
   await tabs.getByRole("button", { name: "Changes", exact: true }).click()
-  await page.getByRole("button", { name: /wide\.ts/ }).first().click()
+  await page.getByRole("region", { name: "Changes", exact: true }).getByRole("button", { name: "Git status M wide.ts", exact: true }).click()
   await expect(page.getByLabel("Diff for wide.ts").filter({ visible: true })).toBeVisible()
   await expect.soft(page.getByTestId("center-pane").getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
