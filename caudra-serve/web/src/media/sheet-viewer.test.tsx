@@ -810,7 +810,7 @@ test("a prompt sent while a going view's save is on its way is refused when the 
 
 /** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
  * from another source, as Show ignored files does, until the engine shows what it loaded. Answers
- * how to let the held save answer. */
+ * how to let the held saves answer, and how to tell the view the file changed to a version. */
 async function reopenedDuringSave(disk: Disk) {
   const show = await opened(disk)
   const answer = disk.holdSaves()
@@ -818,14 +818,15 @@ async function reopenedDuringSave(disk: Disk) {
   await elapse(SAVE_DELAY_MS)
   await edit(8)
   const edited = shownModel()
-  show(disk.hash(), true, { ...FILE, includeIgnored: true })
+  const ignoredShown = { ...FILE, includeIgnored: true }
+  show(disk.hash(), true, ignoredShown)
   await settled(() => shownModel() !== edited)
-  return answer
+  return { answer, changed: (version: string) => show(version, true, ignoredShown) }
 }
 
 test("a view shown from another source while its save is on its way saves the edits made since over the version that save wrote", async () => {
   const disk = new Disk()
-  const answer = await reopenedDuringSave(disk)
+  const { answer } = await reopenedDuringSave(disk)
 
   answer()
   await settle()
@@ -835,9 +836,20 @@ test("a view shown from another source while its save is on its way saves the ed
   ])
 })
 
+test("a view shown from another source while its save is on its way loads the version its last save wrote once the file has it", async () => {
+  const disk = new Disk()
+  const { answer, changed } = await reopenedDuringSave(disk)
+
+  answer()
+  await settle()
+  changed(disk.hash())
+  await elapse(RELOAD_DELAY_MS)
+  expect([...shownModel()!.bytes]).toEqual([...LOADED, 7, 8])
+})
+
 test("a view shown from another source while its save is on its way keeps every edit in the page when the file refuses that save", async () => {
   const disk = new Disk()
-  const answer = await reopenedDuringSave(disk)
+  const { answer } = await reopenedDuringSave(disk)
   disk.write(BOOK, OUTSIDE_EDIT)
   const shown = toastsFromNow()
 

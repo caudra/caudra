@@ -131,9 +131,9 @@ export class SheetSaver {
 
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
    * edits it holds are saved first, once the save on its way ends, unless the file refused them.
-   * What it saves is settled as it lets go, so an engine the view shows next changes none of it.
-   * Answers null when it leaves no save to wait for, or else a promise of the edits the file did
-   * not take, or of null once it holds them all. */
+   * What it saves is settled as it lets go, so an engine the view shows next changes none of it,
+   * and the version it writes is news to that engine. Answers null when it leaves no save to wait
+   * for, or else a promise of the edits the file did not take, or of null once it holds them all. */
   release(engine: SheetEngine): Promise<Unsaved | null> | null {
     if (engine !== this.engine) return null
     this.poll()
@@ -145,15 +145,17 @@ export class SheetSaver {
     if (write === null || (!edited && flight === null)) return null
     const bytes = new Uint8Array(engine.toBytes())
     const saved = flight ?? (failure === null ? Promise.resolve(base) : Promise.reject(failure))
-    this.last = saved.then(
-      async (hash) => {
-        if (edited) await write(bytes, hash)
-      },
-      async (error: unknown) => {
-        if (saveConflict(error)) throw error
-        await write(bytes, base)
-      }
-    )
+    this.last = saved
+      .then(
+        (hash) => (edited ? hash : null),
+        (error: unknown) => {
+          if (saveConflict(error)) throw error
+          return base
+        }
+      )
+      .then(async (over) => {
+        if (over !== null) this.landing.delete(await write(bytes, over))
+      })
     return this.last.then(
       () => null,
       (error: unknown) => ({ bytes, error })

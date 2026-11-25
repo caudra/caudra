@@ -266,6 +266,20 @@ test("a view that goes while its save is on its way, then shows another engine, 
   saver.release(next)
 })
 
+test("the version a view's last save wrote as it went is news to the engine the view shows next", async () => {
+  engine.edit(1)
+  const released = saver.release(engine)
+  await settle()
+  const next = new Engine()
+  saver.adopt(next, RELOADED, write)
+  saver.know(FIRST_SAVE)
+  calls[0].answer(FIRST_SAVE)
+
+  expect(await released).toBeNull()
+  expect([saver.version, saver.knows(FIRST_SAVE)]).toEqual([RELOADED, false])
+  saver.release(next)
+})
+
 test("a reload drops the edits the earlier engine held, and the answer of its save, whose version is then news to the view", async () => {
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
