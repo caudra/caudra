@@ -24,11 +24,11 @@ use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
 
-/// Admits only `native` and `mail` channels from a linked process.
+/// Admits only `native`, `mail` and `memory` channels from a linked process.
 /// [`LinkHub`] then checks who opened a native one and its address, and the
-/// service a mail one needs.
+/// grant a mail or memory one needs.
 pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
-    if [ChannelKind::Native, ChannelKind::Mail]
+    if [ChannelKind::Native, ChannelKind::Mail, ChannelKind::Memory]
         .iter()
         .any(|kind| header.kind == kind.as_str())
     {
@@ -81,6 +81,15 @@ impl LinkHub {
                     responder,
                     link.link.control(),
                     Arc::clone(&mail),
+                ));
+                continue;
+            }
+            if header.kind == ChannelKind::Memory.as_str() {
+                channels.spawn(Arc::clone(self).open_memory(
+                    id.to_owned(),
+                    kind,
+                    responder,
+                    link.link.control(),
                 ));
                 continue;
             }

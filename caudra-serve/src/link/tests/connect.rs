@@ -313,6 +313,7 @@ fn serving(node: &TestNode, store: LinkStore, stop: CancellationToken) -> Arc<Di
             },
         }),
         mail: None,
+        memory: None,
         stop,
     })
 }

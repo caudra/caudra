@@ -30,6 +30,7 @@ use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::mail::NodeMail;
+use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
 use super::registry::node_id;
@@ -183,7 +184,7 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 }
 
 /// The pin `name` names, by id or else by its one label.
-fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
+pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
     if let Some(pin) = pins.iter().find(|pin| pin.id == name) {
         return Ok(pin);
     }
@@ -244,6 +245,10 @@ pub struct NodeParts {
     pub peer_host: Option<PeerHost>,
     /// The hub that holds this machine's mail, by id or label.
     pub mail_hub: Option<String>,
+    /// Keeps the global memory collections this machine accepted in step
+    /// with the hubs that offer them: off while `[memory] global_dir`
+    /// holds the collections.
+    pub memory: bool,
 }
 
 /// A process serving its host to hubs on a runtime of its own. Disconnecting
@@ -281,6 +286,7 @@ impl LinkedProcess {
             label,
             peer_host,
             mail_hub,
+            memory,
         } = parts;
         let selected = hubs;
         let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
@@ -370,6 +376,7 @@ impl LinkedProcess {
             mail: peer_host
                 .filter(PeerHost::messaging)
                 .map(|host| NodeMail::new(host, mail_hub)),
+            memory: memory.then(|| NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });
         #[cfg(unix)]

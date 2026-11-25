@@ -164,14 +164,14 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
-    AttachError, HeadlessNode, LinkPath, LinkPhase, LinkStore, LinkTransport, LinkWatch,
+    AttachError, CollectionsError, HeadlessNode, LinkPath, LinkPhase, LinkStore, LinkTransport, LinkWatch,
     LinkedControl, LinkedHubStatus, LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError,
     MailLink, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE,
     NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN, NOT_ON_HUB, NOT_THE_HUB, NodeError, NodeLabel,
     NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
-    change_mail_token, create_mail_subscription, create_mail_token, grant_node, hub_lines,
+    accept_collection, change_mail_token, collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens, node_lines,
-    pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node,
+    leave_collection, pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -544,6 +544,9 @@ pub struct Access {
     pub connect_network: Option<RelayNetwork>,
     pub messaging: Option<Messaging>,
     pub push: Option<PushConfig>,
+    /// Keeps the global memory collections the server shares in step with
+    /// its nodes: off while `[memory] global_dir` holds the collections.
+    pub memory: bool,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
@@ -654,6 +657,11 @@ impl Server {
             if let Some(host) = &messaging.host {
                 links.host_mail(host);
             }
+        }
+        if let Ok(links) = &links
+            && access.memory
+        {
+            links.share_memory();
         }
         let links_at_stop = links.as_ref().ok().cloned();
         #[cfg(test)]

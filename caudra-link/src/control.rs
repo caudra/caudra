@@ -38,6 +38,9 @@ pub const MAX_DIRECT_CANDIDATES: usize = 16;
 /// Offered by a process that takes [`Message::PunchRequest`] and
 /// [`Message::PunchOffer`].
 pub const PUNCH_FEATURE: &str = "punch";
+/// Offered by a process that opens or takes a `memory` channel, which a
+/// process that predates it would close the link over.
+pub const MEMORY_FEATURE: &str = "memory";
 /// The most [`Message::PunchRequest`]s a hub answers over one link.
 pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].

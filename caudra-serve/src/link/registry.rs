@@ -16,9 +16,12 @@ use serde_json::Value;
 use crate::access::Scope;
 
 /// v2 types each node's scopes and grants `mail` and `mail:wake`, which a
-/// node paired under v1 gets on upgrade, as it messaged and woke then.
-pub(crate) const NODES_VERSION: u32 = 2;
+/// node paired under v1 gets on upgrade, as it messaged and woke then. v3
+/// adds `memory`, which every node paired before gets, as a node paired now
+/// does.
+pub(crate) const NODES_VERSION: u32 = 3;
 const UNSCOPED_NODES_VERSION: u32 = 1;
+const PRE_MEMORY_NODES_VERSION: u32 = 2;
 const NODES_FILE: &str = "nodes.json";
 const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
@@ -291,6 +294,9 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
         .ok_or_else(|| corrupt(()))?;
     if version == UNSCOPED_NODES_VERSION {
         upgrade_unscoped(&mut stored).ok_or_else(|| corrupt(()))?;
+    }
+    if (UNSCOPED_NODES_VERSION..=PRE_MEMORY_NODES_VERSION).contains(&version) {
+        grant(&mut stored, &[Scope::Memory]).ok_or_else(|| corrupt(()))?;
     } else if version != NODES_VERSION {
         return Err(LinkError::StoreVersion {
             file: NODES_FILE_NAME,
@@ -314,7 +320,15 @@ fn upgrade_unscoped(stored: &mut Value) -> Option<()> {
     for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
         let scopes = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
         scopes.retain(|scope| scope != RETIRED_TUI_SCOPE);
-        scopes.extend(UNSCOPED_GRANTS.map(|scope| Value::from(scope.name())));
+    }
+    grant(stored, &UNSCOPED_GRANTS)
+}
+
+/// Grants every node `scopes` too, and marks the registry current.
+fn grant(stored: &mut Value, scopes: &[Scope]) -> Option<()> {
+    for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
+        let held = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
+        held.extend(scopes.iter().map(|scope| Value::from(scope.name())));
     }
     stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     Some(())
@@ -337,7 +351,15 @@ mod tests {
     const SELF_NAMED: &str = "gpu-01";
     const OTHER_NAME: &str = "gpu-02";
     const PRIVATE_MODE: u32 = 0o700;
-    const V1_SCOPES: [&str; 5] = ["sessions", "workbench", "terminal", "browser", "tui"];
+    const V1_SCOPES: &[&str] = &["sessions", "workbench", "terminal", "browser", "tui"];
+    const V2_SCOPES: &[&str] = &[
+        "sessions",
+        "workbench",
+        "terminal",
+        "browser",
+        "mail",
+        "mail:wake",
+    ];
 
     fn private_directory() -> TempDir {
         Builder::new()
@@ -444,14 +466,15 @@ mod tests {
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
 
-    #[test]
-    fn a_v1_node_keeps_its_mail_and_drops_its_tui_grant() {
+    #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
+    #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES ; "a_v2_node_gains_memory")]
+    fn an_older_registry_grants_what_its_nodes_held_then(version: u32, scopes: &[&str]) {
         let (_directory, registry) = registry();
         registry.trust(&identity(), PAIRED_AT).unwrap();
         let snapshot = registry.load().unwrap();
         let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
-        stored[VERSION_FIELD] = Value::from(UNSCOPED_NODES_VERSION);
-        stored[NODES_FIELD][0][SCOPES_FIELD] = Value::from(V1_SCOPES.to_vec());
+        stored[VERSION_FIELD] = Value::from(version);
+        stored[NODES_FIELD][0][SCOPES_FIELD] = Value::from(scopes.to_vec());
         registry
             .file
             .compare_exchange(

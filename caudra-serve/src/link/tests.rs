@@ -2234,6 +2234,7 @@ fn dialer_holding(
             moves: moves.clone(),
         }),
         mail: None,
+        memory: None,
         stop,
     })
 }
@@ -2417,8 +2418,7 @@ mod over_the_socket {
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
     const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
-    const LISTED_LINKED: &str =
-        "linked, 0 sessions; grants: sessions, workbench, terminal, browser, mail, mail:wake";
+    const LISTED_LINKED: &str = "linked, 0 sessions; grants: sessions, workbench, terminal, browser, mail, mail:wake, memory";
     const LISTED_REVOKED: &str = "  revoked ";
     const GRANTED_NAMES: [&str; 2] = ["mail", "sessions"];
     const LISTED_GRANTED: &str = "linked, 0 sessions; grants: sessions, mail";

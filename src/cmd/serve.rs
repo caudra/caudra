@@ -462,6 +462,7 @@ pub fn run(
         forks,
         peer_host,
         messaging,
+        memory_sync,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
@@ -496,6 +497,7 @@ pub fn run(
                 config: messaging,
             }),
         push,
+        memory: memory_sync,
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

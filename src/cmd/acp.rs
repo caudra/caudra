@@ -333,6 +333,9 @@ pub(super) struct Served {
     /// started.
     pub peer_host: Option<Arc<PeerHost>>,
     pub messaging: MessagingConfig,
+    /// Keeps the global memory collections in step through the hub: off
+    /// while `[memory] global_dir` holds them.
+    pub memory_sync: bool,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -474,6 +477,7 @@ pub(super) fn prepare(
         forks,
         peer_host,
         messaging: config.agent.messaging,
+        memory_sync: config.agent.memory.global_dir.is_none(),
     })
 }
 

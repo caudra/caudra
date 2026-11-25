@@ -47,6 +47,7 @@ use super::channels::serve_control;
 use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
+use super::memory::NodeMemory;
 use super::policy::LiveNodePolicy;
 use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Target};
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
@@ -364,6 +365,9 @@ pub(crate) struct Dialer {
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
     /// How its messaging sessions reach the hub that holds their mail.
     pub mail: Option<NodeMail>,
+    /// How it keeps the global memory collections its machine accepted in
+    /// step with each paired hub.
+    pub memory: Option<NodeMemory>,
     pub stop: CancellationToken,
 }
 
@@ -568,6 +572,9 @@ impl Dialer {
                     .contains(&LinkService::Mail)
             })
             .and_then(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
+        let syncing = self.memory.as_ref().and_then(|memory| {
+            memory.open(hub, &link, self.hello.instance.to_string(), &self.policy)
+        });
         let mut served = (self.served)();
         if !hub.shares_state() {
             served.moves.releases = None;
@@ -643,8 +650,8 @@ impl Dialer {
             let _ = driven.await;
         }
         serving.abort();
-        if let Some(mailing) = mailing {
-            mailing.abort();
+        for task in [mailing, syncing].into_iter().flatten() {
+            task.abort();
         }
         end
     }
