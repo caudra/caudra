@@ -551,8 +551,8 @@ impl Session {
         Ok(media)
     }
 
-    /// The stored version `version` names, read under a workbook file's bound, since a handle can
-    /// name any media the store holds.
+    /// The stored version `version` names, read under a workbook file's bound, since the store
+    /// holds other media too.
     fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
         read_workbook(&self.store.path(version))
             .ok()
@@ -644,8 +644,9 @@ impl Session {
         Ok(self.finish(call, target, media, applied, text))
     }
 
-    /// The stored version an edit merges with: the one this agent last saw of the file, when the
-    /// file holds another now.
+    /// The stored version an edit merges with: the one this agent last saw of the file, else the
+    /// one its handle names, when the file holds another now. A merge shows the cells of that
+    /// version, so it must be one this agent saw of the same file.
     fn base(
         &self,
         call: &SheetCall,
@@ -658,9 +659,13 @@ impl Session {
             .or_else(|| call.handle_version.clone())
             .filter(|_| target.in_place());
         match seen {
-            Some(seen) if seen != MediaHash::of(current) => {
-                self.stored(&seen).map(Some).ok_or(SheetError::UnknownBase)
-            }
+            Some(seen) if seen != MediaHash::of(current) => self
+                .versions
+                .saw(&target.path, &seen)
+                .then(|| self.stored(&seen))
+                .flatten()
+                .map(Some)
+                .ok_or(SheetError::UnknownBase),
             _ => Ok(None),
         }
     }
@@ -948,6 +953,7 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{Cursor, Read};
     use std::sync::Arc;
 
@@ -964,7 +970,7 @@ mod tests {
     use crate::code::hosted::HostedCall;
     use crate::code::sheet::diff::ChangeKind;
     use crate::code::sheet::engine::testing::{
-        SHORT, SLOW, SMALL, SMALL_MEBIBYTES, doubling, slow,
+        SHORT, SLOW, SMALL, SMALL_MEBIBYTES, created, doubling, slow,
     };
     use crate::code::sheet::engine::{Limits, OTHER_SIDE};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
@@ -985,6 +991,9 @@ mod tests {
     const MAX_CALL_OUTPUT_BYTES: usize = 1024 * 1024;
     const BOOK: &str = "budget.xlsx";
     const COPY: &str = "budget.edited.xlsx";
+    /// A workbook the agent has not seen.
+    const PROBE: &str = "probe.xlsx";
+    const SECRET: &str = "secret";
     const STATE: &str = "state";
     const CALL_ID: &str = "sheet-call";
     const MORE_WORKBOOKS: usize = 2;
@@ -1673,6 +1682,52 @@ mod tests {
         );
     }
 
+    /// A merge shows the cells of the version a handle names, so a version this agent never saw
+    /// of the file it edits is refused, whether the store holds it for another session or for
+    /// another file.
+    #[test_case(false ; "stored_for_another_session")]
+    #[test_case(true ; "seen_of_another_file")]
+    fn a_handle_naming_a_version_unseen_of_its_file_is_refused(seen_of_another_file: bool) {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!A2": SECRET}));
+        let secret = fs::read(project.path(BOOK)).unwrap();
+        let version = match seen_of_another_file {
+            true => {
+                let (opened, _) = project
+                    .call(json!({"action": "open", "path": BOOK}))
+                    .unwrap();
+                opened.media.sha256
+            }
+            false => project.session.put(&secret).unwrap().sha256,
+        };
+        let probe = created();
+        fs::write(project.path(PROBE), &probe).unwrap();
+        let handle = json!({"path": PROBE, "version": version.to_string()});
+        assert_eq!(
+            project
+                .call(json!({"action": "set", "book": handle, "cells": {"Q1!Z1": 1}}))
+                .unwrap_err(),
+            SheetError::UnknownBase
+        );
+        assert_eq!(fs::read(project.path(PROBE)).unwrap(), probe);
+    }
+
+    /// A conversation taken back to before its calls on a workbook keeps no version of it, and a
+    /// handle naming one this agent saw of the file still merges.
+    #[test]
+    fn a_handle_naming_a_version_seen_of_its_file_merges() {
+        let project = Project::new();
+        let (created, _) = project.created();
+        project.session.versions.replace(BTreeMap::new());
+        project.edit_elsewhere(json!({"Q1!A5": THEIR_TEXT}));
+        let handle = json!({"path": BOOK, "version": created.media.sha256.to_string()});
+        let (output, _) = project
+            .call(json!({"action": "set", "book": handle, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        assert!(output.text.contains(OTHER_SIDE), "{}", output.text);
+    }
+
     #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": format!("={}", "(".repeat(MAX_FORMULA_NESTING + 1))}}), SheetError::FormulaTooDeep(REFUSED_CELL.to_owned()) ; "too_deep_in_a_set")]
     #[test_case(json!({"action": "write", "book": BOOK, "at": "Q1!A3", "grid": format!("Food,={}", "1".repeat(MAX_FORMULA_CHARS + 1))}), SheetError::FormulaTooLong(REFUSED_CELL.to_owned()) ; "too_long_in_a_write")]
     fn a_formula_past_excel_limits_is_refused_naming_its_cell(input: Value, expected: SheetError) {
@@ -1707,8 +1762,8 @@ mod tests {
         assert_eq!(project.session.versions.all(), seen);
     }
 
-    /// A handle may name any version the store holds, a video say: one past a workbook's bound
-    /// reads as none, as a version the store lost does.
+    /// The store holds other media too, a video say: a version past a workbook's bound reads as
+    /// none, as a version the store lost does.
     #[test]
     fn a_stored_version_past_the_workbook_bound_reads_as_none() {
         let project = Project::new();

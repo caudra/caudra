@@ -1,7 +1,7 @@
 //! The version of each workbook an agent last saw: what its next `sheet` call merges against, and
 //! what the turn-start check compares the file with. A session's record keeps its main agent's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -10,43 +10,80 @@ use caudra_storage::media::MediaHash;
 
 use crate::types::ToolOutput;
 
-/// Each version by its workbook's canonical path, as a sheet output names it, which is the form a
-/// session's record keeps.
+/// The last version of each workbook by its canonical path, as a sheet output names it, which is
+/// the form a session's record keeps, and every version seen of each, the only ones a handle may
+/// name.
 #[derive(Clone, Default)]
-pub struct SheetVersions(Arc<Mutex<BTreeMap<String, MediaHash>>>);
+pub struct SheetVersions(Arc<Mutex<Versions>>);
+
+#[derive(Default)]
+struct Versions {
+    last: BTreeMap<String, MediaHash>,
+    every: BTreeMap<String, BTreeSet<MediaHash>>,
+}
+
+impl Versions {
+    fn note(&mut self, path: &str, version: &MediaHash) {
+        self.every
+            .entry(path.to_owned())
+            .or_default()
+            .insert(version.clone());
+    }
+}
 
 impl SheetVersions {
     pub fn restored(stored: BTreeMap<String, MediaHash>) -> Self {
-        Self(Arc::new(Mutex::new(stored)))
+        let versions = Self::default();
+        versions.replace(stored);
+        versions
     }
 
     pub fn seen(&self, path: &Path) -> Option<MediaHash> {
-        self.lock().get(path.to_string_lossy().as_ref()).cloned()
+        self.lock()
+            .last
+            .get(path.to_string_lossy().as_ref())
+            .cloned()
+    }
+
+    /// Whether `version` of the workbook at `path` was seen, last or before.
+    pub fn saw(&self, path: &Path, version: &MediaHash) -> bool {
+        self.lock()
+            .every
+            .get(path.to_string_lossy().as_ref())
+            .is_some_and(|every| every.contains(version))
     }
 
     pub fn see(&self, path: &Path, version: MediaHash) {
-        self.lock()
-            .insert(path.to_string_lossy().into_owned(), version);
+        let path = path.to_string_lossy();
+        let mut versions = self.lock();
+        versions.note(&path, &version);
+        versions.last.insert(path.into_owned(), version);
     }
 
     /// Every workbook seen, with its version.
     pub fn all(&self) -> Vec<(PathBuf, MediaHash)> {
         self.lock()
+            .last
             .iter()
             .map(|(path, version)| (PathBuf::from(path), version.clone()))
             .collect()
     }
 
     pub fn stored(&self) -> BTreeMap<String, MediaHash> {
-        self.lock().clone()
+        self.lock().last.clone()
     }
 
-    /// Takes `versions` in place of every version seen, for each holder of this handle.
+    /// Takes `versions` in place of the last version of each workbook, for each holder of this
+    /// handle. The versions seen before still count as seen.
     pub fn replace(&self, versions: BTreeMap<String, MediaHash>) {
-        *self.lock() = versions;
+        let mut held = self.lock();
+        for (path, version) in &versions {
+            held.note(path, version);
+        }
+        held.last = versions;
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, MediaHash>> {
+    fn lock(&self) -> MutexGuard<'_, Versions> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
