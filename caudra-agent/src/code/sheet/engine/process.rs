@@ -68,6 +68,9 @@ const ARENA: &str = "MIMALLOC_RESERVE_OS_MEMORY";
 /// through it.
 #[cfg(windows)]
 const KEPT_VARIABLES: &[&str] = &["SystemRoot"];
+/// Why a Windows engine stops before it computes when it cannot hold itself to its memory cap.
+#[cfg(windows)]
+const UNCAPPED: &str = "it could not cap its memory through a job of its own";
 /// What Rust's allocator writes to standard error before it aborts on a failed allocation, as
 /// one past the memory cap fails.
 const ALLOCATION_FAILED: &[u8] = b"memory allocation of ";
@@ -207,7 +210,8 @@ fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, SheetEr
         cap(Resource::Data, limits.memory)?;
     }
     #[cfg(windows)]
-    bounded_process::cap_memory(limits.memory).map_err(failed)?;
+    bounded_process::cap_memory(limits.memory)
+        .map_err(|error| failed(format!("{UNCAPPED}: {error}")))?;
     #[cfg(unix)]
     {
         cap(
