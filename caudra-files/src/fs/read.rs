@@ -616,19 +616,30 @@ mod anchored {
             .map(File::from)
         }
 
+        /// Stages `contents` beside `path` and renames them over it once `validate`, the
+        /// folders above it and then `stop` pass the checks before staging and after the lock,
+        /// so nothing but the rename follows the last time `stop` is asked.
         fn write(
             &self,
             path: &Path,
             contents: &[u8],
             permissions: Option<Permissions>,
             validate: impl Fn() -> Result<(), SaveError>,
+            stop: impl Fn() -> bool,
         ) -> Result<(File, Metadata), SaveError> {
             let io = |source| SaveError::Io {
                 path: path.to_path_buf(),
                 source,
             };
-            validate()?;
-            self.validate().map_err(io)?;
+            let check = || {
+                validate()?;
+                self.validate().map_err(io)?;
+                match stop() {
+                    true => Err(SaveError::Stopped(path.to_path_buf())),
+                    false => Ok(()),
+                }
+            };
+            check()?;
             let (mut file, mut temporary) = self.temporary().map_err(io)?;
             file.write_all(contents).map_err(io)?;
             if let Some(permissions) = permissions {
@@ -650,8 +661,7 @@ mod anchored {
                 }
                 locked => locked.map_err(io)?,
             };
-            validate()?;
-            self.validate().map_err(io)?;
+            check()?;
             renameat(
                 self.directory(),
                 &temporary.name,
@@ -733,16 +743,16 @@ mod anchored {
             contents: &[u8],
             stop: impl Fn() -> bool,
         ) -> Result<Option<SystemTime>, SaveError> {
-            let (file, metadata) =
-                self.parent
-                    .write(path, contents, Some(self.metadata.permissions()), || {
-                        self.validate(path)
-                            .map_err(|_| SaveError::Stale(path.to_path_buf()))?;
-                        match stop() {
-                            true => Err(SaveError::Stopped(path.to_path_buf())),
-                            false => Ok(()),
-                        }
-                    })?;
+            let (file, metadata) = self.parent.write(
+                path,
+                contents,
+                Some(self.metadata.permissions()),
+                || {
+                    self.validate(path)
+                        .map_err(|_| SaveError::Stale(path.to_path_buf()))
+                },
+                stop,
+            )?;
             self.file = file;
             self.metadata = metadata;
             self.bytes = contents.to_vec();
@@ -803,6 +813,7 @@ mod anchored {
                     Err(SaveError::Stale(path.to_path_buf()))
                 }
             },
+            || false,
         )?;
         Ok(metadata.modified().ok())
     }
@@ -894,20 +905,60 @@ mod anchored {
             fs::write(outside.join(FILE), SENTINEL).unwrap();
             let parent = Parent::open(&path).unwrap();
             let staged = Cell::new(false);
-            let result = parent.write(&path.join(FILE), EDITED.as_bytes(), None, || {
-                if staged.replace(true) {
-                    fs::rename(&path, &moved).unwrap();
-                    if link {
-                        symlink(&outside, &path).unwrap();
+            let result = parent.write(
+                &path.join(FILE),
+                EDITED.as_bytes(),
+                None,
+                || {
+                    if staged.replace(true) {
+                        fs::rename(&path, &moved).unwrap();
+                        if link {
+                            symlink(&outside, &path).unwrap();
+                        }
                     }
-                }
-                Ok::<(), SaveError>(())
-            });
+                    Ok::<(), SaveError>(())
+                },
+                || false,
+            );
             assert!(result.is_err());
             assert_eq!(fs::read_to_string(moved.join(FILE)).unwrap(), ORIGINAL);
             assert_eq!(fs::read_to_string(outside.join(FILE)).unwrap(), SENTINEL);
             assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+
+        /// `stop` is the last thing a save asks before its rename: once the folder above the
+        /// file moved during the file's last check, the save is refused without asking `stop`
+        /// again.
+        #[test]
+        fn a_save_asks_stop_after_it_checked_the_folders_again() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(PARENT);
+            let moved = root.join(MOVED);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(FILE), ORIGINAL).unwrap();
+            let parent = Parent::open(&path).unwrap();
+            let (checked, asked) = (Cell::new(false), Cell::new(0));
+            let result = parent.write(
+                &path.join(FILE),
+                EDITED.as_bytes(),
+                None,
+                || {
+                    if checked.replace(true) {
+                        fs::rename(&path, &moved).unwrap();
+                    }
+                    Ok::<(), SaveError>(())
+                },
+                || {
+                    asked.set(asked.get() + 1);
+                    false
+                },
+            );
+            assert!(matches!(result, Err(SaveError::Io { .. })), "{result:?}");
+            assert_eq!(asked.get(), 1);
+            assert_eq!(fs::read_to_string(moved.join(FILE)).unwrap(), ORIGINAL);
+            assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
         }
 
         /// The last check and the rename run with the file locked, so another
@@ -922,13 +973,19 @@ mod anchored {
             let locked = RefCell::new(Vec::new());
 
             parent
-                .write(&path, EDITED.as_bytes(), None, || {
-                    let probe = File::open(&path).unwrap().try_lock();
-                    locked
-                        .borrow_mut()
-                        .push(matches!(probe, Err(TryLockError::WouldBlock)));
-                    Ok::<(), SaveError>(())
-                })
+                .write(
+                    &path,
+                    EDITED.as_bytes(),
+                    None,
+                    || {
+                        let probe = File::open(&path).unwrap().try_lock();
+                        locked
+                            .borrow_mut()
+                            .push(matches!(probe, Err(TryLockError::WouldBlock)));
+                        Ok::<(), SaveError>(())
+                    },
+                    || false,
+                )
                 .unwrap();
 
             assert_eq!(locked.into_inner(), [false, true]);
@@ -951,13 +1008,19 @@ mod anchored {
             let parent = Parent::open(&root).unwrap();
             let checks = Cell::new(0);
 
-            let result = parent.write(&path, EDITED.as_bytes(), None, || {
-                checks.set(checks.get() + 1);
-                match changed && checks.get() > 1 {
-                    true => Err(SaveError::Stale(path.clone())),
-                    false => Ok(()),
-                }
-            });
+            let result = parent.write(
+                &path,
+                EDITED.as_bytes(),
+                None,
+                || {
+                    checks.set(checks.get() + 1);
+                    match changed && checks.get() > 1 {
+                        true => Err(SaveError::Stale(path.clone())),
+                        false => Ok(()),
+                    }
+                },
+                || false,
+            );
 
             assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
