@@ -169,17 +169,30 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
 /// The index of the sheet `name` names, else of the first sheet: with `theirs`, what the other
 /// side changed since the version the call started from, the sheet that version's first sheet
 /// is now, so an address without a sheet name keeps to the sheet the call's author saw first.
+/// Refuses a sheet that cannot be followed from that version, since what changed in it is
+/// unknown.
 pub fn sheet_of(
     book: &Book,
     name: Option<&str>,
     theirs: Option<&BookDiff>,
 ) -> Result<u32, SheetError> {
-    match (name, theirs) {
-        (None, Some(theirs)) => theirs
+    let Some(theirs) = theirs else {
+        return book.sheet(name);
+    };
+    let Some(name) = name else {
+        return theirs
             .first
             .and_then(|index| u32::try_from(index).ok())
-            .ok_or(SheetError::FirstSheetLost),
-        (name, _) => book.sheet(name),
+            .ok_or(SheetError::FirstSheetLost);
+    };
+    let sheet = book.sheet(Some(name))?;
+    match theirs
+        .unfollowed_now
+        .iter()
+        .find(|(index, _)| *index == sheet as usize)
+    {
+        Some((_, unfollowed)) => Err(SheetError::Unfollowed(shown_sheet(unfollowed).into_owned())),
+        None => Ok(sheet),
     }
 }
 

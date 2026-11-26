@@ -1235,7 +1235,7 @@ mod tests {
     use crate::code::output::{CodeCallStatus, CodeOutcome};
     use crate::code::runner::install;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
-    use crate::code::sheet::diff::{ChangeKind, FIRST_NOW};
+    use crate::code::sheet::diff::{ChangeKind, FIRST_NOW, UNFOLLOWED};
     use crate::code::sheet::engine::testing::{
         KEPT_TERMS, PROMPTLY, SHORT, SLOW, created, endless, holding, slow, summed,
         written_past_the_limit,
@@ -1329,6 +1329,9 @@ try {
     const A1: &str = "A1";
     const MINE: &str = "mine";
     const THEIRS: &str = "theirs";
+    const SWAPPING: &str = "Swapping";
+    const RENAMED: &str = r#"Sheet "Q1" renamed to "Notes""#;
+    const RENAMED_CHANGE: &str = "Notes!B2 1200 → 1350";
     const BOOK_END: &str = "</workbook>";
     const BOOK_RELATIONSHIPS_PART: &str = "xl/_rels/workbook.xml.rels";
     const RELATIONSHIPS_END: &str = "</Relationships>";
@@ -2292,6 +2295,92 @@ try {
             .unwrap();
         assert_eq!(output.refused.len(), 1, "{}", output.text);
         assert_eq!(project.values(NOTES_A1_A2), json!([[THEIRS], [MINE]]));
+    }
+
+    /// Swaps the names of [`Q1`] and [`NOTES`], as a user who renames both does.
+    fn swap_names(model: &mut Model<'static>) {
+        model.rename_sheet(Q1, SWAPPING).unwrap();
+        model.rename_sheet(NOTES, Q1).unwrap();
+        model.rename_sheet(SWAPPING, NOTES).unwrap();
+    }
+
+    /// Removes the first sheet and numbers the rest by position, as openpyxl saves them.
+    fn removed_first_and_numbered_anew(model: &mut Model<'static>) {
+        model.delete_sheet(0).unwrap();
+        for (sheet, id) in model.workbook.worksheets.iter_mut().zip(1..) {
+            sheet.sheet_id = id;
+        }
+    }
+
+    /// The user swapped the names of the two sheets and set `A1` of the one now named `Q1` to
+    /// what the old `Q1` held, which the cells of the sheets paired by name alone would hide:
+    /// names and `sheetId`s pair the sheets differently, so an edit of the sheet seen first, or
+    /// of either sheet by name, is refused with nothing written.
+    #[test_case(A1, SheetError::FirstSheetLost ; "without_a_sheet_name")]
+    #[test_case(Q1_A1, SheetError::Unfollowed(Q1.to_owned()) ; "of_a_sheet_named")]
+    fn an_edit_after_two_sheets_swapped_names_is_refused(cell: &str, error: SheetError) {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": [Q1, NOTES]}))
+            .unwrap();
+        project
+            .call(json!({"action": "set", "book": BOOK, "cells": {Q1_A1: THEIRS}}))
+            .unwrap();
+        project.rearrange_elsewhere(swap_names, json!({Q1_A1: THEIRS}));
+        let before = fs::read(project.path(BOOK)).unwrap();
+        let refused = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {cell: MINE}}))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.starts_with(&error.to_string()), "{refused}");
+        assert!(refused.contains(UNFOLLOWED), "{refused}");
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+    }
+
+    /// A program that numbers the sheets by position removed the first, so the sheet left took
+    /// the removed one's `sheetId`: an edit of it is refused, with nothing written, until the
+    /// agent reads the workbook, and lands then.
+    #[test]
+    fn an_edit_after_a_program_numbered_the_sheets_anew_is_refused_until_a_read() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": [Q1, NOTES]}))
+            .unwrap();
+        project.rearrange_elsewhere(removed_first_and_numbered_anew, json!({}));
+        let before = fs::read(project.path(BOOK)).unwrap();
+        let edit = json!({"action": "set", "book": BOOK, "cells": {NOTES_A1: MINE}});
+        let refused = project.call(edit.clone()).unwrap_err().to_string();
+        assert!(
+            refused.starts_with(&SheetError::Unfollowed(NOTES.to_owned()).to_string()),
+            "{refused}"
+        );
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+        project
+            .call(json!({"action": "read", "book": BOOK}))
+            .unwrap();
+        project.call(edit).unwrap();
+        assert_eq!(project.values(NOTES_A1), json!([[MINE]]));
+    }
+
+    /// The user renamed the sheet, which keeps its `sheetId`, and changed a cell: the call tells
+    /// the rename with the cell, and the edit of the renamed sheet lands.
+    #[test]
+    fn a_renamed_sheet_is_told_with_its_changes_and_takes_edits() {
+        let project = Project::new();
+        project.created();
+        project.rearrange_elsewhere(
+            |model| model.rename_sheet(Q1, NOTES).unwrap(),
+            json!({"Notes!B2": 1350}),
+        );
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {NOTES_A1: MINE}}))
+            .unwrap();
+        assert!(
+            output.text.contains(RENAMED) && output.text.contains(RENAMED_CHANGE),
+            "{}",
+            output.text
+        );
+        assert_eq!(project.values(NOTES_A1), json!([[MINE]]));
     }
 
     /// A save whose rename went through but whose check after it failed answers as a save does,

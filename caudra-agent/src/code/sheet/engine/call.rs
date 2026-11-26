@@ -179,7 +179,9 @@ fn edit_book(
         .and_then(|theirs| rendered(theirs, &job.path));
     let sheet = edit::sheet_of(&book, job.sheet.as_deref(), theirs.as_ref()).unwrap_or_default();
     let refused = match edit::apply(&mut book, edits, theirs.as_ref()) {
-        Err(error @ (SheetError::Moved(_) | SheetError::FirstSheetLost)) => {
+        Err(
+            error @ (SheetError::Moved(_) | SheetError::FirstSheetLost | SheetError::Unfollowed(_)),
+        ) => {
             let message = match told {
                 Some(told) => format!("{error}\n\n{told}"),
                 None => error.to_string(),

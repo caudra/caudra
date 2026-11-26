@@ -185,9 +185,14 @@ pub enum SheetError {
     )]
     Moved(String),
     #[error(
-        "the first sheet of the version this call started from was removed since, so an address without a sheet name may mean another sheet now. Nothing was written; read the workbook again and retry"
+        "the first sheet of the version this call started from was removed since, or renamed or reordered in a way that does not show which sheet it became. An address without a sheet name may mean another sheet now. Nothing was written; read the workbook again and retry"
     )]
     FirstSheetLost,
+    #[error(
+        "sheet {} was renamed or reordered since the version this call started from, in a way that does not show which sheet it was then, so the call cannot tell what changed in it. Nothing was written; read the workbook again and retry",
+        named(.0)
+    )]
+    Unfollowed(String),
     #[error(
         "the file changed since the version this call started from, and that version is no longer stored. Nothing was written; open the file again with sheet.open and retry"
     )]
