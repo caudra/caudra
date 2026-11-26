@@ -12,7 +12,11 @@
 mod call;
 mod frame;
 mod process;
+#[cfg(debug_assertions)]
+pub mod testing;
 
+#[cfg(debug_assertions)]
+use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -46,6 +50,10 @@ pub enum Engine {
     /// This process, for tests. Debug builds only.
     #[cfg(debug_assertions)]
     InProcess,
+    /// A process of the [`ENGINE_COMMAND`] of the `caudra` binary at the path given, held to the
+    /// limits given, for tests of the binary with its own allocator. Debug builds only.
+    #[cfg(debug_assertions)]
+    Binary(PathBuf, Limits),
     /// A process of this test binary's entry test, held to the limits given.
     #[cfg(test)]
     Entry(Limits),
@@ -167,6 +175,10 @@ impl Engine {
             Self::Own => process::run(process::own_command()?, &LIMITS, job, workbooks),
             #[cfg(debug_assertions)]
             Self::InProcess => answer(job, workbooks),
+            #[cfg(debug_assertions)]
+            Self::Binary(binary, limits) => {
+                process::run(process::engine_command(binary), limits, job, workbooks)
+            }
             #[cfg(test)]
             Self::Entry(limits) => process::run(tests::entry_command(), limits, job, workbooks),
         }
@@ -230,4 +242,4 @@ fn reopenable(xlsx: Vec<u8>) -> Result<Vec<u8>, SheetError> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

@@ -1,19 +1,19 @@
 use std::env;
 #[cfg(target_os = "linux")]
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::process::{Command, ExitCode, Stdio, exit};
-use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use test_case::test_case;
-use zip::write::SimpleFileOptions;
-use zip::{ZipArchive, ZipWriter};
 
+use super::testing::{
+    PATH, SHEET, SHORT, SMALL, SMALL_MEBIBYTES, created, doubling, set, slow, with_sheet,
+};
 use super::*;
-use crate::code::sheet::edit;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
-use process::MEBIBYTE;
 
 /// The environment variable that has [`the_engine_process`] run the engine.
 const ENTRY_MARKER: &str = "CAUDRA_TEST_SHEET_ENGINE";
@@ -22,32 +22,13 @@ const RUN: &str = "run";
 /// Has [`the_engine_process`] end before it answers, as an engine that crashed.
 const CRASH: &str = "crash";
 const CRASHED: i32 = 3;
-const SHEET: &str = "Q1";
-const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
 const CHART_PART: &str = "xl/charts/chart1.xml";
 const CHARTS: &str = "charts";
-const PATH: &str = "budget.xlsx";
 const HEADING: &str = "# Sheet changed";
 const OTHER_BUILD: &str = "caudra/0.0.1 (linux; x86_64; 0000000)";
 /// What IronCalc prints for a cell of a type it does not read.
 const PRINTED: &[u8] = b"Invalid type (d) in Q1!A1";
 const DATED_CELL: &str = "<c r=\"A1\" t=\"d\"><v>2024-01-31T00:00:00</v></c>";
-/// A formula IronCalc computes by visiting every cell of a sheet but one column, one at a time.
-pub(crate) const SLOW: &str = "=COUNTBLANK(B1:XFD1048576)";
-pub(crate) const SHORT: Limits = Limits {
-    time: Duration::from_secs(1),
-    memory: LIMITS.memory,
-};
-pub(crate) const SMALL_MEBIBYTES: u64 = 256;
-/// A memory cap a test reaches in a moment.
-pub(crate) const SMALL: Limits = Limits {
-    time: LIMITS.time,
-    memory: SMALL_MEBIBYTES * MEBIBYTE,
-};
-/// The characters `REPT` starts a text that doubles each row with.
-const REPEATED: usize = 30_000;
-/// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
-const DOUBLINGS: usize = 15;
 /// More than a pipe holds unless its reader enlarged it.
 #[cfg(target_os = "linux")]
 const PAST_A_PIPE: usize = 4 * 1024 * 1024;
@@ -80,62 +61,6 @@ fn the_engine_process() {
         Ok(_) => exit(i32::from(process::main() != ExitCode::SUCCESS)),
         Err(_) => {}
     }
-}
-
-fn created() -> Vec<u8> {
-    Book::create(&[SHEET.to_owned()]).unwrap().save().unwrap()
-}
-
-fn set(cells: Value) -> CallJob {
-    CallJob {
-        act: Act::Edit(edit::set(cells.as_object().unwrap()).unwrap()),
-        sheet: None,
-        path: PATH.to_owned(),
-        in_place: true,
-    }
-}
-
-/// The cells of a `set` whose text doubles each row, from [`REPEATED`] characters in `Q1!A1`.
-pub(crate) fn doubling() -> Value {
-    let mut cells = Map::new();
-    cells.insert(
-        "Q1!A1".to_owned(),
-        json!(format!("=REPT(\"x\",{REPEATED})")),
-    );
-    for row in 2..=DOUBLINGS {
-        cells.insert(format!("Q1!A{row}"), json!(format!("=A{0}&A{0}", row - 1)));
-    }
-    Value::Object(cells)
-}
-
-/// `xlsx` with its first sheet holding [`SLOW`] in A1, as another program saved it.
-pub(crate) fn slow(xlsx: &[u8]) -> Vec<u8> {
-    let formula = SLOW.trim_start_matches('=');
-    with_sheet(xlsx, &format!("<c r=\"A1\"><f>{formula}</f></c>"))
-}
-
-/// `xlsx` with its first sheet's part replaced by one holding `cells`, a row of `<c>` elements.
-fn with_sheet(xlsx: &[u8], cells: &str) -> Vec<u8> {
-    let markup = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>"
-    );
-    let mut source = ZipArchive::new(Cursor::new(xlsx)).unwrap();
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..source.len() {
-        let mut part = source.by_index(index).unwrap();
-        let name = part.name().unwrap().into_owned();
-        let mut contents = Vec::new();
-        part.read_to_end(&mut contents).unwrap();
-        let contents = match name == SHEET_PART {
-            true => markup.as_bytes(),
-            false => &contents,
-        };
-        writer
-            .start_file(name, SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(contents).unwrap();
-    }
-    writer.finish().unwrap().into_inner()
 }
 
 /// Everything the engine's process writes to standard output for a request stamped `stamp`.

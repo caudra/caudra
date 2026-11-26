@@ -326,9 +326,14 @@ fn failed(error: impl ToString) -> SheetError {
 /// The command that starts this binary's engine. On Linux it names the running binary itself,
 /// which still works once the file on disk was replaced or deleted.
 pub(super) fn own_command() -> Result<Command, SheetError> {
-    let mut command = command(executable()?);
+    Ok(engine_command(executable()?))
+}
+
+/// The command that starts the engine of the `caudra` binary at `binary`.
+pub(super) fn engine_command(binary: impl AsRef<OsStr>) -> Command {
+    let mut command = command(binary);
     command.arg(ENGINE_COMMAND);
-    Ok(command)
+    command
 }
 
 /// A command that starts `program` with no environment but what an engine needs.
