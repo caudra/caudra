@@ -707,6 +707,11 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/exit", "Exit the application", LEAF),
     BuiltinCommand::new("/reload", "Reload plugins and config", LEAF),
     BuiltinCommand::new(
+        "/restart",
+        "Start Caudra again on these sessions with the same flags, such as on a new build",
+        LEAF,
+    ),
+    BuiltinCommand::new(
         "/workbench",
         "Open the file explorer, editor and source control view",
         LEAF,

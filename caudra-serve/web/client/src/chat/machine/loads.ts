@@ -400,7 +400,7 @@ export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlaceme
   }
   ctx.m.tooBig = without(ctx.m.tooBig, listed.id)
   const session = shown ?? { ...emptySession(listed.id, listed.cwd, node), title: listed.title }
-  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, ...target, cwd: listed.cwd, missing: false } }
+  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, ...target, instance: target.instance, cwd: listed.cwd, missing: false } }
   restore(ctx, target, listed.id, shown !== undefined)
 }
 
@@ -475,11 +475,33 @@ function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
   if (sessionId !== null) emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
 }
 
-/** Shows a session as the app saved it, then loads it, which replaces what it shows. */
+/** Where the status says `sessionId` is served now: by the process that
+ * holds it, else by the server itself once no process of its machine does. */
+function servedAt(ctx: Ctx, sessionId: string): InstanceTarget | null {
+  const status = ctx.world.statuses[sessionId]
+  if (status === undefined || status.offline) return null
+  if (status.held_by) return { node: status.held_by.node, instance: status.held_by.instance }
+  return status.node === SELF_NODE ? { node: SELF_NODE } : null
+}
+
+/** Loads `sessionId` where the status says it is served, when the page
+ * shows it elsewhere, as on an instance that quit or restarted under
+ * another id. Says whether it did. */
+export function followServer(ctx: Ctx, sessionId: string): boolean {
+  const session = ctx.m.sessions[sessionId]
+  const at = servedAt(ctx, sessionId)
+  if (session === undefined || at === null || session.readiness === "closed") return false
+  if (session.node === at.node && session.instance === at.instance) return false
+  openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, ...at }, shownPlacement(ctx, session.id))
+  return true
+}
+
+/** Shows a session as the app saved it, then loads it where it is served
+ * now, which replaces what it shows. */
 function openSaved(ctx: Ctx, saved: ChatSession) {
   if (ctx.m.sessions[saved.id] !== undefined) return
   ctx.m.sessions = { ...ctx.m.sessions, [saved.id]: { ...saved, readiness: "loading" } }
-  restore(ctx, sessionTarget(ctx.m, saved.id), saved.id, true)
+  if (!followServer(ctx, saved.id)) restore(ctx, sessionTarget(ctx.m, saved.id), saved.id, true)
 }
 
 export function handleLoad(ctx: Ctx, msg: Msg): boolean {

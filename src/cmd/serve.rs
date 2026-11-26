@@ -1,11 +1,10 @@
 use std::any::Any;
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{self, Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,12 +37,11 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 use futures_lite::future::Boxed;
 use smol::{Timer, future};
-use wait_timeout::ChildExt;
 
 use super::acp::{self, HostForks, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
-use super::restart::Restart;
+use super::restart::{Restart, binary_runs, invoked_binary};
 use super::{Finish, HeldToExit, prompt};
 use crate::cli::{Cli, NodesAction};
 use crate::docs;
@@ -68,9 +66,6 @@ const PAIR_CANCELLED: &str =
 const RESTART_QUESTION: &str = "Restart the server once it stops? [Y/n] ";
 const RESTARTING_LINE: &str = "Caudra server stopped, restarting";
 const NOT_RUNNING: &str = "No Caudra server runs. Start one with caudra serve.";
-const VERSION_FLAG: &str = "--version";
-/// How long the binary a restart starts has to print its version.
-const CHECK_BUDGET: Duration = Duration::from_secs(5);
 /// How long `caudra serve restart` waits for the restarted server. A stop
 /// that finishes a worktree change may take longer.
 const RESTART_BUDGET: Duration = Duration::from_secs(60);
@@ -567,16 +562,9 @@ struct Relaunch {
 
 impl Relaunch {
     fn of_this_process() -> Option<Self> {
-        let mut argv = env::args_os();
-        let invoked = PathBuf::from(argv.next()?);
-        let binary = if invoked.components().count() > 1 {
-            path::absolute(&invoked).ok()?
-        } else {
-            invoked
-        };
         Some(Self {
-            binary,
-            args: argv.collect(),
+            binary: invoked_binary()?,
+            args: env::args_os().skip(1).collect(),
         })
     }
 
@@ -599,34 +587,6 @@ impl Relaunch {
 
     fn into_restart(self) -> Restart {
         Restart::serving(&self.binary, &self.args)
-    }
-}
-
-/// Whether `binary` prints its version within [`CHECK_BUDGET`], and if not,
-/// why the server does not restart on it.
-fn binary_runs(binary: &Path) -> Result<(), String> {
-    let refused = |why: &dyn Display| {
-        format!(
-            "Not restarting: {} {VERSION_FLAG} failed ({why}).",
-            binary.display()
-        )
-    };
-    let mut child = Command::new(binary)
-        .arg(VERSION_FLAG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| refused(&error))?;
-    match child.wait_timeout(CHECK_BUDGET) {
-        Ok(Some(status)) if status.success() => Ok(()),
-        Ok(Some(status)) => Err(refused(&status)),
-        Ok(None) => {
-            child.kill().ok();
-            child.wait().ok();
-            Err(refused(&format_args!("no answer within {CHECK_BUDGET:?}")))
-        }
-        Err(error) => Err(refused(&error)),
     }
 }
 

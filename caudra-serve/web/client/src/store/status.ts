@@ -168,15 +168,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       void get().refreshNodes()
     }
 
-    function routeOwners(statuses: SessionStatus[]) {
-      for (const status of statuses) {
-        const session = get().sessions[status.session]
-        const owner = status.held_by
-        if (!session || !owner || status.offline || session.instance !== undefined || status.session !== get().activeSessionId) continue
-        get().open({ id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance }, "route")
-      }
-    }
-
     function unseen(sessions: Record<string, true>) {
       deps.storage.setItem(UNSEEN_KEY, JSON.stringify(Object.keys(sessions)))
       set({ unseenSessions: sessions })
@@ -192,7 +183,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         !shownSessions(state.center).includes(status.session)
       set({ statuses: applied(state.statuses, status) })
       if (finished) unseen({ ...state.unseenSessions, [status.session]: true })
-      routeOwners([status])
     }
 
     function endHold(id: string, hold: Hold) {
@@ -219,7 +209,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         })
         get().reached("online")
         nameNodes(event.sessions)
-        routeOwners(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
         nameNodes([event.status])
         const id = event.status.session
