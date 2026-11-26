@@ -1280,10 +1280,9 @@ version = 8
 # Before a learning run or a dream proposes a skill draft in `/learn`, judge
 # whether it holds a reusable procedure rather than a fact, a one-off fix or a
 # status. `enforce` leaves out a draft judged no procedure at
-# `routing_confidence`. `advise` only logs the judgement. Without an engine, a
-# draft needs evidence from three sessions, as it always does. Sends the
-# draft's name, description, a redacted excerpt of its steps, and how many
-# sessions it cites. Modes: off, shadow, advise, enforce.
+# `routing_confidence`. `advise` only logs the judgement. Sends the draft's
+# name, description, a redacted excerpt of its steps, and how many sessions it
+# cites. Modes: off, shadow, advise, enforce.
 # Type: string.
 # skill_candidate = "enforce"
 
