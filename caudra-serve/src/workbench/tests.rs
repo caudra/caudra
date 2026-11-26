@@ -54,6 +54,8 @@ use super::git::{
     ORIGINS_RANGE, OriginsReply, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef,
     StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
 };
+#[cfg(unix)]
+use super::replace::BUSY;
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
@@ -2284,6 +2286,30 @@ fn a_save_over_a_file_another_program_holds_is_one_to_retry(bytes: bool) {
         reply.body
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+}
+
+/// A replacement in a file another save or program holds locked leaves the file as it was and
+/// says it is busy and to try again, rather than that it changed.
+#[cfg(unix)]
+#[test]
+fn a_replacement_in_a_file_another_program_holds_says_to_try_again() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(FILE);
+    fs::write(&path, REPLACE_TEXT).unwrap();
+    let held = fs::File::open(&path).unwrap();
+    held.lock().unwrap();
+
+    let reply = fixture.post(
+        "replace/apply",
+        json!({"query": "hello", "replacement": "edited", "files": [{"path": FILE, "expected_hash": hash(REPLACE_TEXT.as_bytes())}]}),
+    );
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap()["files"],
+        json!([{ "path": FILE, "status": "failed", "error": BUSY }])
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), REPLACE_TEXT);
 }
 
 #[test_case(false; "literal_replacement")]

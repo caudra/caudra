@@ -21,6 +21,9 @@ const MAX_QUERY_BYTES: usize = 4096;
 const MAX_APPLY_FILES: usize = 1_000;
 const INVALID_QUERY: &str = "Provide a nonempty query and filters and replacement of at most 4096 bytes each, without NUL bytes";
 const INVALID_FILES: &str = "Provide 1 to 1000 distinct files with SHA-256 expected_hash values";
+/// Why a replacement left a file that another save or program held locked.
+#[cfg(unix)]
+pub(super) const BUSY: &str = "The file is busy. Another save or program holds a lock on it, and nothing was replaced. Try again in a moment.";
 
 #[derive(Deserialize)]
 pub(super) struct ReplaceRequest {
@@ -294,6 +297,10 @@ fn apply_file(
             count,
         },
         Err(confined::Error::Save(SaveError::Stale(_))) => Outcome::Stale,
+        #[cfg(unix)]
+        Err(confined::Error::Save(SaveError::Busy(_))) => Outcome::Failed {
+            error: BUSY.to_owned(),
+        },
         Err(error) => Outcome::Failed {
             error: error.to_string(),
         },
