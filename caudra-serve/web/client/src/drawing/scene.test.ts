@@ -318,10 +318,11 @@ test.each([
   expect(opened(drawing([{ ...LABEL, containerId: null, ...fields }]))).toEqual({ refused: `element "label" ${reason}` })
 })
 
-test("a text's legacy font sets the size it draws at", () => {
-  const big = { ...LABEL, containerId: null, text: "W".repeat(50) }
+test("a text's legacy font sets the size it draws at and the family it draws in", () => {
+  const big = { ...LABEL, containerId: null, text: "Ж".repeat(50) }
   const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), DRAWING_LIMITS.pixels).total
-  expect(work({ font: "300px Virgil", fontSize: 1 })).toBe(work({ fontSize: 300 }))
+  expect(work({ font: "300px Virgil", fontSize: 1, fontFamily: 2 })).toBe(work({ fontSize: 300, fontFamily: 1 }))
+  expect(work({ font: "300px Lilita One", fontFamily: 7 })).toBe(work({ fontSize: 300, fontFamily: 5 }))
   expect(work({ fontSize: 300 })).toBeGreaterThan(work({ fontSize: 1 }))
 })
 

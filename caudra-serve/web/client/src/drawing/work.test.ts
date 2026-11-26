@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { ImageSize } from "./image-size"
-import { DRAWING_LIMITS } from "./limits"
+import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { openDrawing, overBudget, TOO_COMPLEX } from "./scene"
 import { drawingWork, pictureScale } from "./work"
 
@@ -54,6 +54,59 @@ test("text is priced at the size it draws at, whatever its box", () => {
   expect(refusal(glyphs)).toBe(`${TOO_COMPLEX} text`)
 })
 
+/** A text of one served code point in a font so small that each glyph cost is at its least. */
+const LETTER = { type: "text", x: 0, y: 0, width: 10, height: 25, text: "a", fontSize: 1, fontFamily: 5 }
+const letters = (fields: object[]) => fields.map((field, index) => ({ ...LETTER, id: `${index}`, ...field }))
+const lettersWork = (fields: object[]) => drawingWork(letters(fields), new Map(), DRAWING_LIMITS.pixels).total
+const { newFont, servedGlyph, unservedGlyph, servedCharacter, unservedCharacter } = DRAWING_COSTS
+const UNSERVED_FIRST = unservedGlyph.least - servedGlyph.least
+const UNSERVED_DRAW = unservedCharacter.least - servedCharacter.least
+
+test("a font, a family at a size, is priced the first time a text draws in it, with its first glyph", () => {
+  expect(lettersWork([{}, { fontFamily: 6 }, { fontFamily: 6 }]) - lettersWork([{}, {}, {}])).toBeCloseTo(newFont + servedGlyph.least)
+})
+
+test("a text with a legacy font draws in the font of the family its font names", () => {
+  expect(lettersWork([{ fontFamily: 1 }, { font: "1px Virgil", fontFamily: 7 }])).toBe(lettersWork([{ fontFamily: 1 }, { fontFamily: 1 }]))
+})
+
+test("a served code point costs each draw, and more the first time a font draws it", () => {
+  expect(lettersWork([{ text: "aa" }]) - lettersWork([{}])).toBeCloseTo(DRAWING_COSTS.character + servedCharacter.least, 1)
+  expect(lettersWork([{ text: "ab" }]) - lettersWork([{ text: "aa" }])).toBeCloseTo(servedGlyph.least)
+})
+
+test.each([
+  ["once", [{}], 1],
+  ["twice in one font", [{}, {}], 2]
+])("a code point the served fonts do not hold costs more each draw and the first time a font draws it, drawn %s", (_, fields, draws) => {
+  const glyphs = (text: string) => lettersWork(fields.map((field) => ({ ...field, text })))
+  expect(glyphs("中") - glyphs("a")).toBeCloseTo(UNSERVED_FIRST + draws * UNSERVED_DRAW)
+})
+
+test.each([
+  ["a family the web UI serves no fonts for", { fontFamily: 2 }],
+  ["no family", { fontFamily: null }],
+  ["a family the pinned version does not name", { fontFamily: 4 }]
+])("a text in %s holds no served code point", (_, fields) => {
+  expect(lettersWork([fields]) - lettersWork([{}])).toBeCloseTo(UNSERVED_FIRST + UNSERVED_DRAW)
+})
+
+test("a text without a family draws in the font of a text whose family is null", () => {
+  expect(lettersWork([{ fontFamily: null }, { fontFamily: undefined }])).toBe(lettersWork([{ fontFamily: null }, { fontFamily: null }]))
+})
+
+test("a frame's name draws in a family the web UI serves no fonts for", () => {
+  const named = (name: string) => drawingWork([{ ...FRAME, name }], new Map(), DRAWING_LIMITS.pixels).total
+  expect(named("a")).toBe(named("中"))
+})
+
+test("a glyph costs at most its most, however large its font", () => {
+  const costs = [servedGlyph, unservedGlyph, servedCharacter, unservedCharacter]
+  const fontSize = Math.max(...costs.map(({ most, pixel }) => most / pixel))
+  const glyphs = (text: string) => lettersWork([{ text, fontSize }])
+  expect(glyphs("中") - glyphs("a")).toBeCloseTo(unservedGlyph.most - servedGlyph.most + unservedCharacter.most - servedCharacter.most)
+})
+
 test("a picture is priced on the area the export frames, which leaves out what a drawn frame clips", () => {
   const children = Array.from({ length: 160 }, (_, index) => ({ ...SQUARE, id: `${index}`, frameId: "frame" }))
   const far = { ...SQUARE, id: "far", x: 99_000, y: 99_000, width: 10, height: 10, fillStyle: "solid", frameId: "frame" }
@@ -65,8 +118,7 @@ test("a text another element lists as its label is priced each time a picture dr
   const label = { id: "label", type: "text", x: 0, y: 0, width: 100, height: 25, text: "W".repeat(100), fontSize: 20 }
   const box = { ...SQUARE, fillStyle: "solid" }
   const work = (elements: unknown[]) => drawingWork(elements as Record<string, unknown>[], new Map(), DRAWING_LIMITS.pixels).total
-  const once = work([box, label])
-  expect(work([{ ...box, boundElements: [{ type: "text", id: "label" }] }, label]) - once).toBeCloseTo(once - work([box]))
+  expect(work([{ ...box, boundElements: [{ type: "text", id: "label" }] }, label])).toBe(work([box, label, { ...label, id: "copy" }]))
 })
 
 test("a picture whose estimate is no number is too complex, never within the limit", () => {

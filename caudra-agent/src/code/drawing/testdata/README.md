@@ -9,6 +9,7 @@ The web code is the reference:
 - `work.ts`: the work estimate.
 - `image-size.ts`: how the gate reads an image's type and size.
 - `limits.ts`: every bound and cost.
+- `fonts.ts`: the code points the fonts the web UI serves hold, by font family. `drawing-fonts.json` here holds the same runs, first and last code point, and `caudra-serve/web/src/media/drawing-fonts.test.ts` checks both against the pinned package and the font files.
 
 This file lists what a second implementation must match to reach the same verdict on every file.
 
@@ -123,6 +124,12 @@ The checks and the estimate read each element as the pinned restore leaves it:
 
 - **Numbers:** compute in IEEE 754 binary64, in the order `work.ts` does.
 - **Parts:** each part sums its costs element by element, in file order over drawn elements. Each element's cost is multiplied by its draws before it is added. An image's file is priced once per file id, by its type, `bytes`, pixels, `inflated`, `scans`, `frames`, and `interlaced`.
+- **Font family:** a text with a legacy `font` takes the family its second word names, split at each space: `Virgil` 1, `Helvetica` 2, `Cascadia` 3, `Excalifont` 5, `Nunito` 6, `Assistant` 10, and 5 for any other word or none. Any other text takes its `fontFamily`, and null when it has none. Frame names and web embeds' labels draw in family 2.
+- **Fonts and glyphs:** after the elements, the `text` part adds what fonts and glyphs cost. Walk the draws in the order `drawCounts` makes them, and take each text, frame name, and web embed's label with the family and size `drawnText` gives it. `px` is that size times the picture's scale, and a cost at `px` is `min(most, max(least, px * pixel))`.
+  - A font is a family at a size. Null and each number are different families, and numbers compare by value. The first draw in each font adds `newFont`.
+  - A code point is served when `drawing-fonts.json` lists it for the family. A family the file does not list, such as 2, serves none. CR and LF are skipped.
+  - Each draw of a code point adds `servedCharacter` or `unservedCharacter` at `px`, by whether it is served.
+  - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
 - **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.

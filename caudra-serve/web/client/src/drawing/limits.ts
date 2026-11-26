@@ -90,13 +90,24 @@ export const DRAWING_COSTS = {
   /** One line of text, which the pinned version draws with a call of its own. */
   textLine: 3,
   /** One pixel of a character's glyph, a square of its font size at the picture's scale. */
-  glyphPixel: 0.0005,
+  glyphPixel: 0.0027,
+  /** The first text a font, a family at a size, draws. */
+  newFont: 270,
+  /** The first draw of a code point in a font, by the font's size in pixels at the picture's scale: a
+   * least, then a cost per pixel, up to a most. One the fonts the web UI serves for the family hold,
+   * and one they do not, which the browser looks for in the system's fonts. */
+  servedGlyph: { least: 13, pixel: 1.2, most: 300 },
+  unservedGlyph: { least: 110, pixel: 3.3, most: 240 },
+  /** Each draw of a code point, by the font's size in pixels as above, which costs the most when the
+   * engine no longer keeps the glyph. One the served fonts hold, and one they do not. */
+  servedCharacter: { least: 4, pixel: 0.25, most: 30 },
+  unservedCharacter: { least: 13, pixel: 0.65, most: 30 },
   /** Rewriting one arrow binding of the schema 0.18.1 and older write. */
   bindingRepair: 30,
   /** One point of the element such a binding names, which the rewrite tests one by one. */
   bindingPoint: 6,
   /** The square of a frame name's length, which the pinned version measures prefix by prefix. */
-  frameNameSquared: 0.08,
+  frameNameSquared: 0.8,
   /** One scene unit a fill pattern scans across, per pass: the pinned rough.js steps one unit at a time. */
   fillScan: 0.11,
   /** One fill line, per pass. */

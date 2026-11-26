@@ -145,11 +145,11 @@ export function boxOf(element: Fields): Box {
 }
 
 /** How a picture draws the elements it draws: each element's count of times, in the order of
- * `elements`, and which ids name which drawn element. The renderer skips a text whose container it
- * draws, then draws each element and the element its first `text` entry in `boundElements` names,
- * but for web embeds, which draw a placeholder instead. Restore renames every later element that
- * reuses an id, so an id names its first element. */
-export function drawCounts(elements: readonly Fields[]): { counts: Map<Fields, number>; byId: ReadonlyMap<string, Fields> } {
+ * `elements`, each draw in turn, and which ids name which drawn element. The renderer skips a text
+ * whose container it draws, then draws each element and the element its first `text` entry in
+ * `boundElements` names, but for web embeds, which it draws last, as a placeholder instead.
+ * Restore renames every later element that reuses an id, so an id names its first element. */
+export function drawCounts(elements: readonly Fields[]): { counts: Map<Fields, number>; order: Fields[]; byId: ReadonlyMap<string, Fields> } {
   const live = elements.filter((element) => !element.isDeleted)
   const seen = new Set<unknown>()
   const byId = new Map<string, Fields>()
@@ -160,13 +160,15 @@ export function drawCounts(elements: readonly Fields[]): { counts: Map<Fields, n
   }
   const counts = new Map<Fields, number>()
   for (const element of live) if (drawn(element)) counts.set(element, 0)
+  const order: Fields[] = []
   for (const element of counts.keys()) {
     if (skipped(element, byId)) continue
-    counts.set(element, (counts.get(element) ?? 0) + 1)
+    order.push(element)
     const label = PAGES.has(kindOf(element)) ? undefined : byId.get(firstLabelId(element) ?? "")
-    if (label) counts.set(label, (counts.get(label) ?? 0) + 1)
+    if (label) order.push(label)
   }
-  return { counts, byId }
+  for (const element of order) counts.set(element, (counts.get(element) ?? 0) + 1)
+  return { counts, order, byId }
 }
 
 /** Whether the renderer skips `element` as a label of an element it draws. */

@@ -1,3 +1,4 @@
+import { fontFamilyOf, HELVETICA, visitCodePoints } from "./fonts"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { boxOf, drawCounts, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
@@ -40,6 +41,8 @@ const EMPTY_EMBED_LABEL = "Empty Web-Embed"
 /** An embed's label is at least its box's width over this in font size. */
 const EMBED_LABEL_SHRINK = 30
 const FRAME_NAME_SIZE = 14
+/** More than every code point, so a font's index times it plus a code point names one glyph. */
+const CODE_POINTS = 0x110000
 /** A segment of an elbow arrow within this of level or upright counts as at right angles. */
 const ELBOW_TOLERANCE = 1
 /** How often a picture restores its drawn elements: once to see what restore keeps, once in the
@@ -73,7 +76,7 @@ type Add = (part: WorkPart, cost: number) => void
  * picture draws the elements restore keeps, each as often as the renderer draws it, and an editor
  * restores the deleted ones too. The elements must have passed `openDrawing`'s checks. */
 export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, pixels: number, frame?: Frame): Work {
-  const { counts, byId } = drawCounts(elements)
+  const { counts, order, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
   const scale = pictureScale(area.width, area.height, pixels)
   const parts = new Map<WorkPart, number>([["elements", 0]])
@@ -86,6 +89,7 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
     const image = images.get(fileId)
     if (image) parts.set("images", (parts.get("images") ?? 0) + imageWork(image.size))
   }
+  parts.set("text", (parts.get("text") ?? 0) + glyphWork(order, scale))
   const opening = restoreWork(elements)
   const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
   parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
@@ -114,16 +118,8 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
   }
-  if (type === TEXT) add("text", textWork(textOf(element), fontSizeOf(element), scale, pixels))
-  if ((type === IFRAME || type === EMBEDDABLE) && width > 0 && height > 0) {
-    const label = type === IFRAME ? IFRAME_LABEL : typeof element.link === "string" && element.link !== "" ? element.link : EMPTY_EMBED_LABEL
-    add("text", textWork(label, Math.max(Math.min(width / 2, width / label.length), width / EMBED_LABEL_SHRINK), scale, pixels))
-  }
-  const frameName = FRAME_NAMES.get(type)
-  if (frameName !== undefined) {
-    const name = typeof element.name === "string" ? element.name : frameName
-    add("text", name.length ** 2 * DRAWING_COSTS.frameNameSquared + textWork(name, FRAME_NAME_SIZE, scale, pixels))
-  }
+  const drawn = drawnText(element)
+  if (drawn !== null) add("text", textWork(drawn.text, drawn.size, scale, pixels) + (FRAME_NAMES.has(type) ? drawn.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
   if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
   if (filled(type, element, points)) {
     add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
@@ -142,11 +138,66 @@ function imageWork({ type, width, height, bytes, frames, scans, inflated, interl
   return file + bytes * byte + pixels * (interlaced ? DRAWING_COSTS.interlacedPixel : pixel) + inflated * DRAWING_COSTS.inflatedByte + scans * (DRAWING_COSTS.scan + pixels * DRAWING_COSTS.scanPixel) + frames * DRAWING_COSTS.frame + walk
 }
 
+/** The text `element` draws, with the family and size of its font: a text's own, a frame's name, or
+ * the label the box of an iframe or embed draws. */
+function drawnText(element: Fields): { text: string; family: unknown; size: number } | null {
+  const type = kindOf(element)
+  if (type === TEXT) return { text: textOf(element), family: fontFamilyOf(element), size: fontSizeOf(element) }
+  const frameName = FRAME_NAMES.get(type)
+  if (frameName !== undefined) return { text: typeof element.name === "string" ? element.name : frameName, family: HELVETICA, size: FRAME_NAME_SIZE }
+  const { width, height } = boxOf(element)
+  if ((type !== IFRAME && type !== EMBEDDABLE) || !(width > 0 && height > 0)) return null
+  const label = type === IFRAME ? IFRAME_LABEL : typeof element.link === "string" && element.link !== "" ? element.link : EMPTY_EMBED_LABEL
+  return { text: label, family: HELVETICA, size: Math.max(Math.min(width / 2, width / label.length), width / EMBED_LABEL_SHRINK) }
+}
+
 /** What drawing `text` at `fontSize` costs: each line is drawn on its own, and each character is
  * priced as a glyph covering its font size squared, up to the whole picture. */
 function textWork(text: string, fontSize: number, scale: number, pixels: number): number {
   const glyph = Math.min((fontSize * scale) ** 2, pixels)
   return lineCount(text) * DRAWING_COSTS.textLine + text.length * (DRAWING_COSTS.character + glyph * DRAWING_COSTS.glyphPixel)
+}
+
+/** What the fonts and glyphs of the texts `order` draws cost. A font, a family at a size, costs
+ * `newFont` the first time a text draws in it. A code point costs each time a text draws it, and more
+ * the first time each font draws it, by whether the fonts the web UI serves for the family hold it.
+ * Each of these grows with the font's size in pixels. */
+function glyphWork(order: readonly Fields[], scale: number): number {
+  const fonts = new Map<unknown, Map<number, number>>()
+  const drawn = new Set<number>()
+  let fontCount = 0
+  let work = 0
+  for (const element of order) {
+    const text = drawnText(element)
+    if (text === null) continue
+    const sizes = fonts.get(text.family) ?? new Map<number, number>()
+    fonts.set(text.family, sizes)
+    const known = sizes.get(text.size)
+    const font = known ?? fontCount++
+    if (known === undefined) {
+      sizes.set(text.size, font)
+      work += DRAWING_COSTS.newFont
+    }
+    const px = text.size * scale
+    const servedFirst = atPixels(DRAWING_COSTS.servedGlyph, px)
+    const unservedFirst = atPixels(DRAWING_COSTS.unservedGlyph, px)
+    const servedDraw = atPixels(DRAWING_COSTS.servedCharacter, px)
+    const unservedDraw = atPixels(DRAWING_COSTS.unservedCharacter, px)
+    visitCodePoints(text.text, text.family, (code, served) => {
+      work += served ? servedDraw : unservedDraw
+      const glyph = font * CODE_POINTS + code
+      if (drawn.has(glyph)) return
+      drawn.add(glyph)
+      work += served ? servedFirst : unservedFirst
+    })
+  }
+  return work
+}
+
+/** What a cost that grows with a font's size comes to at `px` pixels: a least, and above it a cost
+ * per pixel, up to a most. */
+function atPixels({ least, pixel, most }: { least: number; pixel: number; most: number }, px: number): number {
+  return Math.min(most, Math.max(least, px * pixel))
 }
 
 /** What restoring `elements` once costs: each binding of the schema 0.18.1 and older writes is
