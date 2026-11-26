@@ -641,8 +641,8 @@ mod tests {
     use test_case::test_case;
 
     use super::report::{
-        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, NOT_DUPLICATES, UNSETTLED, UNSUPPORTED,
-        Unresolved, validate,
+        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, LOSSY, NOT_DUPLICATES, UNSETTLED,
+        UNSUPPORTED, Unresolved, validate,
     };
     use super::*;
     use crate::learning::apply::{Evidence, NO_EVIDENCE};
@@ -678,6 +678,9 @@ mod tests {
     const INDEX_TOPIC: &str = "build";
     const INDEX_CUE: &str = "compile before a commit";
     const BROKEN_PROBLEM: &str = "# Problem: the build is slow\nNobody knows why.";
+    const DETAILED_BODY: &str = "# Build\nRun make check before every commit because the guest wasm must rebuild first.\nWhy: the linker rejects stale wasm artifacts after switching between worktrees.\nGotcha: sccache hides the failure until a second clean build reruns everything.\n";
+    const STATUS_LINE: &str = "The release pipeline rework sits unpushed awaiting reviewers, approvals, benchmarks, signatures and packaging fixes.\n";
+    const REWORDED_BODY: &str = "# Build\nBecause the guest wasm must rebuild first, run make check before every commit.\nWhy: after switching between worktrees the linker rejects stale wasm artifacts.\nGotcha: until a second clean build reruns everything, sccache hides the failure.\n";
     const READ_FILE: &str = "file:src/build.rs:3";
     const UNREAD_FILE: &str = "file:src/gone.rs";
 
@@ -1057,6 +1060,46 @@ mod tests {
         ]);
 
         (counts.applied, counts.awaiting)
+    }
+
+    #[test_case(MERGED_BODY => (0, 1) ; "a_summary_that_drops_the_why")]
+    #[test_case(REWORDED_BODY => (1, 0) ; "a_rewording")]
+    #[test_case(DETAILED_BODY => (1, 0) ; "dropping_only_a_status_line")]
+    fn which_revisions_drop_too_much_to_apply(content: &str) -> (usize, usize) {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(
+                KEPT,
+                &format!("{DETAILED_BODY}{STATUS_LINE}"),
+                &session_origin(),
+            )
+            .unwrap();
+        let revise = json!({"op": "revise", "name": KEPT, "content": content,
+            "evidence": fixture.cited});
+        let planned = &fixture.plan(revise.clone(), &fixture.shown(), &[]).ops[0];
+        assert_eq!(
+            planned.proposal,
+            planned.evidence.contains(&LOSSY.to_owned())
+        );
+
+        let (_, counts) = fixture.dream(vec![revise]);
+
+        (counts.applied, counts.awaiting)
+    }
+
+    #[test]
+    fn a_merge_that_drops_one_notes_detail_waits_to_be_accepted() {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(DUPLICATE, DETAILED_BODY, &session_origin())
+            .unwrap();
+
+        let (_, counts) = fixture.dream(vec![fixture.merge()]);
+
+        assert_eq!((counts.applied, counts.awaiting), (0, 1));
+        assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DETAILED_BODY));
     }
 
     #[test]

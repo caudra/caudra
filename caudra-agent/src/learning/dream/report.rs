@@ -10,10 +10,11 @@ use caudra_config::LearningTarget;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
 use caudra_storage::memory_journal::EntryOrigin;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::anchors::LINE_SUFFIX;
+use super::anchors::{LINE_SUFFIX, volatile};
 use super::index::{PlannedIndex, is_index};
 use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
@@ -21,6 +22,7 @@ use crate::learning::apply::{
 };
 use crate::learning::problem;
 use crate::learning::skills::{self, SkillItem, SkillRemoval};
+use crate::memory::search::{significant_words, stems};
 use crate::memory::store::note_name;
 use crate::permissions::review::redact_text;
 
@@ -51,6 +53,18 @@ pub const CLUSTER_PREFIX: &str = "duplicates: ";
 /// `file:<path>:<line>`, which supports a revision or a confirmation but
 /// never a retirement.
 pub const FILE_PREFIX: &str = "file:";
+/// Why a revision or merge waits for the user instead of applying.
+pub const LOSSY: &str = "held for review: drops much of what the notes said";
+/// The share of what a note said, in significant word stems, that a
+/// revision or merge may drop and still apply on its own.
+const LOSSY_SHARE: f64 = 0.25;
+/// Fewer stems dropped than this never make a change lossy, so a small
+/// note may lose a line.
+const MIN_DROPPED_STEMS: usize = 12;
+
+/// Where one sentence of a note ends and the next starts.
+static SENTENCE_BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.;]\s+|\n").expect("sentence break regex"));
 
 /// The shape a dreaming run reports in, given to it as its `output_schema`.
 pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -283,7 +297,12 @@ pub fn validate(
             };
         match checked {
             Ok(mut planned) => {
-                planned.proposal = matches!(
+                let lossy = matches!(planned.kind, OpKind::Revise | OpKind::Merge)
+                    && drops_much(&planned.edits);
+                if lossy {
+                    planned.evidence.push(LOSSY.to_owned());
+                }
+                let foreign = matches!(
                     planned.kind,
                     OpKind::Revise | OpKind::Merge | OpKind::Retire
                 ) && planned.changes.iter().any(|change| {
@@ -298,6 +317,7 @@ pub fn validate(
                             )
                         })
                 });
+                planned.proposal = lossy || foreign;
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
                 touched.extend(
                     planned
@@ -311,6 +331,26 @@ pub fn validate(
         }
     }
     plan
+}
+
+/// Whether the note `edits` write drops much of what the notes they replace
+/// said: more than [`LOSSY_SHARE`] of their significant word stems, and at
+/// least [`MIN_DROPPED_STEMS`]. Rewording keeps most stems. A sentence that
+/// records a status, which a dream is asked to drop, never counts.
+fn drops_much(edits: &[LearningEdit]) -> bool {
+    let Some(written) = edits.first().and_then(|edit| edit.after.as_deref()) else {
+        return false;
+    };
+    let kept = stems(&significant_words(written));
+    let said: BTreeSet<String> = edits
+        .iter()
+        .filter_map(|edit| edit.before.as_deref())
+        .flat_map(|before| SENTENCE_BREAK.split(before))
+        .filter(|sentence| !volatile(sentence))
+        .flat_map(|sentence| stems(&significant_words(sentence)))
+        .collect();
+    let dropped = said.difference(&kept).count();
+    dropped >= MIN_DROPPED_STEMS && dropped as f64 > LOSSY_SHARE * said.len() as f64
 }
 
 fn dropped(item: &str, reason: &str) -> Dropped {

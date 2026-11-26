@@ -44,10 +44,12 @@ Report at most 12. Each names notes by the address shown in its heading. `revise
 `confirm` cite in `evidence` the history references that support them; a failed check shown with
 the note is enough for `revise`, never for `retire`. A file you read supports `revise` and
 `confirm` too, cited as `file:<path>` or `file:<path>:<line>` from the project root, never
-`retire`. Caudra drops any operation on a note you list
-under `unresolved`.
+`retire`. Caudra drops any operation on a note you list under `unresolved`.
 
-- `revise {name, content}`: rewrite one note whole. Keep everything that still holds.
+- `revise {name, content}`: rewrite one note whole. Change only the lines that no longer hold and
+  keep every other line as it was, above all the reasons and gotchas. Never shorten or summarize a
+  note while revising it. A revision or merge that drops much of what its notes said waits for the
+  user instead of applying.
 - `merge {from, into, content}`: fold the notes in `from` into `into`, which may be one of them or
   a new name in the same place. Merge only notes shown together as possible duplicates. Keep every
   distinct caveat, example and exception of each note; merging loses nothing but repetition. The
