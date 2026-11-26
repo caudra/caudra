@@ -170,7 +170,8 @@ impl RunBudget {
 
 /// Which tool calls a run may still make, shared between whoever counts them
 /// and the dispatch that refuses calls once they are spent. The calls of its
-/// read tools are spent apart from the rest. A fresh one refuses nothing.
+/// read tools are spent apart from the rest. One may also hold every call to
+/// the session's read roots. A fresh one refuses nothing.
 #[derive(Clone, Debug)]
 pub struct CallAllowance(Arc<Allowance>);
 
@@ -181,22 +182,27 @@ struct Allowance {
     reads: &'static [&'static str],
     refusal: &'static str,
     reads_refusal: &'static str,
+    /// Refuses, whatever the permission rules or mode say, a call that
+    /// reaches a file outside the session's read roots.
+    outside_refusal: Option<&'static str>,
     refused: AtomicUsize,
 }
 
 impl Default for CallAllowance {
     fn default() -> Self {
-        Self::new(ASIDE_TOOLS_SPENT, &[], ASIDE_TOOLS_SPENT)
+        Self::new(ASIDE_TOOLS_SPENT, &[], ASIDE_TOOLS_SPENT, None)
     }
 }
 
 impl CallAllowance {
-    /// An allowance that refuses a call with `refusal` once spent, and a call
-    /// of one of `reads` with `reads_refusal` once those are spent.
+    /// An allowance that refuses a call with `refusal` once spent, a call of
+    /// one of `reads` with `reads_refusal` once those are spent, and, with
+    /// `outside_refusal`, any call reaching outside the read roots.
     pub fn new(
         refusal: &'static str,
         reads: &'static [&'static str],
         reads_refusal: &'static str,
+        outside_refusal: Option<&'static str>,
     ) -> Self {
         Self(Arc::new(Allowance {
             spent: AtomicBool::new(false),
@@ -204,8 +210,14 @@ impl CallAllowance {
             reads,
             refusal,
             reads_refusal,
+            outside_refusal,
             refused: AtomicUsize::new(0),
         }))
+    }
+
+    /// Why a call reaching outside the read roots is refused, when it is.
+    pub fn outside_refusal(&self) -> Option<&'static str> {
+        self.0.outside_refusal
     }
 
     pub fn spend(&self) {
@@ -466,7 +478,7 @@ mod tests {
         read: Option<&str>,
         other: Option<&str>,
     ) {
-        let allowance = CallAllowance::new(REFUSAL, READS, READS_REFUSAL);
+        let allowance = CallAllowance::new(REFUSAL, READS, READS_REFUSAL, None);
         if spend {
             allowance.spend();
         }

@@ -2150,6 +2150,9 @@ async fn enforce_permission(
         (intent, _) => intent,
     };
     if let Some(intent) = intent {
+        if let Some(refusal) = ctx.outside_read_roots(intent) {
+            return Err(ToolError::new(ToolFailure::Denied, refusal));
+        }
         if inv.active_plan_access().is_some()
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
         {

@@ -55,7 +55,7 @@ use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
-use crate::permissions::PermissionManager;
+use crate::permissions::{PermissionManager, PermissionResourceKind};
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -688,6 +688,24 @@ impl ToolContext {
         } else {
             ToolFailure::Other
         }
+    }
+
+    /// Why a call is refused because one of the files or directories it
+    /// names lies outside the session's read roots, when its run is held to
+    /// them. A link counts by where it resolves.
+    pub fn outside_read_roots(&self, intent: &PermissionIntent) -> Option<&'static str> {
+        let refusal = self.call_allowance.outside_refusal()?;
+        let roots = self.permissions.read_roots();
+        intent
+            .resources
+            .iter()
+            .any(|resource| {
+                matches!(
+                    resource.kind,
+                    PermissionResourceKind::File | PermissionResourceKind::Directory
+                ) && !roots.admits(Path::new(&resource.value))
+            })
+            .then_some(refusal)
     }
 
     pub fn job_scope(&self) -> Option<JobScope> {

@@ -1229,6 +1229,9 @@ async fn authorize(
         identity,
         context,
     } = *enforcement;
+    if let Some(refusal) = ctx.outside_read_roots(&intent) {
+        return Err(refuse(refusal.to_owned()));
+    }
     if matches!(key, ToolKey::Native(_)) {
         intent = intent.with_action(prompt_action(name, input, context.as_deref()));
     }

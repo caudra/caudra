@@ -106,6 +106,9 @@ pub const CALLS_SPENT: &str = "This run has used its history calls. Report now t
 `structured_output` from what you have read.";
 pub const FILE_READS_SPENT: &str = "This run has used its file and code reads. Report now through \
 `structured_output`, or settle the rest from history.";
+pub const OUTSIDE_READ_ROOTS: &str = "This run reads only the project, its other checkouts, \
+scratch, and the project's plans and notes. Settle this from history or from files inside the \
+project.";
 const REPORT_CALL_SUFFIX: &str = ":report";
 pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
 Report now through `structured_output` only what the references you already read support, and \
@@ -148,14 +151,18 @@ pub const DREAM: Job = Job {
 };
 
 /// A session's task host narrowed to what a learner or dreamer may do: the
-/// reads of [`BACKGROUND_TOOLS`] only, no recall or memory nudges, no global
-/// notes it could copy into instructions, nobody to ask, history held to this
-/// project, and a task history of its own that nothing persists.
+/// reads of [`BACKGROUND_TOOLS`] only, held to the session's read roots
+/// whatever the permission mode or rules allow, no MCP server, no recall or
+/// memory nudges, no global notes it could copy into instructions, nobody to
+/// ask, history held to this project, and a task history of its own that
+/// nothing persists.
 pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
     host.config.no_global_memory = true;
     host.config.memory_nudges = false;
+    host.call_allowance = allowance();
+    host.mcp = None;
     host.answers = None;
     host.subagent_history = SubagentHistoryStore::default();
     host.jobs = None;
@@ -163,6 +170,17 @@ pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.mode = Arc::new(|| AgentMode::Build);
     host.tool_ceiling = ToolFilter::reads_among(BACKGROUND_TOOLS, &host.tool_ceiling);
     host
+}
+
+/// A fresh allowance for one learner or dreamer turn, its reads held to the
+/// read roots.
+fn allowance() -> CallAllowance {
+    CallAllowance::new(
+        CALLS_SPENT,
+        READ_TOOLS,
+        FILE_READS_SPENT,
+        Some(OUTSIDE_READ_ROOTS),
+    )
 }
 
 /// What the learner is shown besides its instructions.
@@ -339,7 +357,7 @@ impl<'a> Watched<'a> {
             spend,
             run_id,
             budget,
-            allowance: CallAllowance::new(CALLS_SPENT, READ_TOOLS, FILE_READS_SPENT),
+            allowance: allowance(),
             transcript: None,
         }
     }
@@ -512,11 +530,8 @@ mod tests {
             None,
             Arc::clone(&registry),
         );
-        let allowance = CallAllowance::new(CALLS_SPENT, READ_TOOLS, FILE_READS_SPENT);
-        let host = TaskHostContext {
-            call_allowance: allowance.clone(),
-            ..host_of(&base)
-        };
+        let host = host_of(&base);
+        let allowance = host.call_allowance.clone();
         let mut ctx = host.chat_context(
             CancelToken::none(),
             EventSender::new(flume::unbounded().0, 0),
