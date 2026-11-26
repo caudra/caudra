@@ -79,7 +79,7 @@ const REMINDER_OPEN: &str = "<system-reminder>\n";
 const REMINDER_CLOSE: &str = "\n</system-reminder>";
 pub(crate) const CHANGED_HEADING: &str = "# Sheet changed: ";
 const CHANGED_SINCE: &str = " (since your last sheet call)";
-const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw can no longer be compared with it. Read it again with sheet.read before you edit it.";
+const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw could not be compared with it. Read it again with sheet.read before you edit it.";
 const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
 const ERRORS_SEPARATOR: &str = ", ";
 const REFUSED_SEPARATOR: &str = "; ";
@@ -515,12 +515,7 @@ impl ToolInvocation for SheetCall {
             let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
             };
-            let session = Session {
-                store,
-                versions: ctx.code.sheets().clone(),
-                cwd: ctx.permissions.project_cwd(),
-                engine: Engine::current(),
-            };
+            let session = Session::new(ctx, store);
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
             let cancel = ctx.cancel.clone();
@@ -547,6 +542,7 @@ impl ToolInvocation for SheetCall {
 }
 
 /// What a call works with besides its own input.
+#[cfg_attr(test, derive(Clone))]
 struct Session {
     store: MediaStore,
     versions: SheetVersions,
@@ -555,6 +551,16 @@ struct Session {
 }
 
 impl Session {
+    /// What a call or a turn start in `ctx` works with, keeping versions in `store`.
+    fn new(ctx: &ToolContext, store: MediaStore) -> Self {
+        Self {
+            store,
+            versions: ctx.code.sheets().clone(),
+            cwd: ctx.permissions.project_cwd(),
+            engine: Engine::current(),
+        }
+    }
+
     fn shown(&self, path: &Path) -> String {
         relative_path(&path.to_string_lossy(), &self.cwd)
     }
@@ -702,27 +708,30 @@ impl Session {
         }
     }
 
-    /// The bytes of the workbook at `path` when they are no longer `seen`, the version kept under
-    /// `seen_as`. A file a check opened after `at` and found holding `seen` is not read again
-    /// while it keeps its size and modification time.
+    /// The bytes of the workbook at `path` and their version, unless it holds `seen`, the version
+    /// kept under `seen_as`, or another [`SheetVersions::told`] has nothing to tell of. A file a
+    /// check opened after `at` and found holding one of those is not read again while it keeps
+    /// its size and modification time.
     fn unseen(
         &self,
         seen_as: &Path,
         path: &Path,
         seen: &MediaHash,
         at: SystemTime,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, MediaHash)> {
         let file = open_workbook(path).ok()?;
         let metadata = file.metadata().ok()?;
         if self.versions.unchanged(seen_as, seen, &metadata) {
             return None;
         }
         let current = read_opened(file, metadata.len()).ok()?;
-        if MediaHash::of(&current) != *seen {
-            return Some(current);
+        let version = MediaHash::of(&current);
+        self.versions
+            .checked(seen_as, version.clone(), &metadata, at);
+        match self.versions.told(seen_as, seen, &version) {
+            true => None,
+            false => Some((current, version)),
         }
-        self.versions.checked(seen_as, seen.clone(), &metadata, at);
-        None
     }
 
     /// What changed in the workbook at `path`, whose file holds `current` rather than `seen`. None
@@ -730,19 +739,22 @@ impl Session {
     fn changed(&self, path: &Path, seen: &MediaHash, current: &[u8]) -> Option<Comparison> {
         let shown = self.shown(path);
         let heading = format!("{CHANGED_HEADING}{}{CHANGED_SINCE}", quoted(&shown));
-        let Some(changes) = self
-            .stored(seen)
-            .and_then(|base| self.engine.changed(&base, current, &heading, &shown).ok())
-        else {
-            return Some(Comparison::Failed(format!(
-                "{REMINDER_OPEN}{heading}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
-            )));
+        let failed = |refused| Comparison::Failed {
+            reminder: format!("{REMINDER_OPEN}{heading}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"),
+            refused,
         };
-        let media = self.put(current).ok()?;
-        Some(Comparison::Compared(
-            changes.map(|body| format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}")),
-            media.sha256,
-        ))
+        let Some(base) = self.stored(seen) else {
+            return Some(failed(false));
+        };
+        let changes = match self.engine.changed(&base, current, &heading, &shown) {
+            Ok(changes) => changes,
+            Err(SheetError::Busy | SheetError::Restart) => return Some(failed(false)),
+            Err(_) => return Some(failed(true)),
+        };
+        self.put(current).ok()?;
+        Some(Comparison::Compared(changes.map(|body| {
+            format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}")
+        })))
     }
 
     /// Writes `bytes` to the target atomically: over the file it loaded while that still holds
@@ -965,28 +977,41 @@ struct Applied {
 /// What a turn start found in the file of a workbook that no longer holds the version seen.
 #[derive(Debug, PartialEq)]
 enum Comparison {
-    /// The reminder of the cells that changed, none when no cell did, and the file's version,
+    /// The reminder of the cells that changed, none when no cell did. The file's version is
     /// stored for the next edit to merge with.
-    Compared(Option<String>, MediaHash),
-    /// The reminder that the change could not be computed.
-    Failed(String),
+    Compared(Option<String>),
+    /// The reminder that the change could not be computed, and whether the engine refused the
+    /// versions for what they hold, which another try refuses alike, rather than answering busy
+    /// or out of date, or never getting the version seen, which the store lost.
+    Failed { reminder: String, refused: bool },
 }
 
-/// The versions a turn start compared, which count as seen once its reminders are delivered.
+/// What a turn start compared, which counts once its reminders are delivered.
 #[must_use]
 pub struct ComparedSheets {
     versions: SheetVersions,
+    /// The version each compared file holds.
     seen: Vec<(PathBuf, MediaHash)>,
+    /// The version each file holds whose comparison the engine refused.
+    refused: Vec<(PathBuf, MediaHash)>,
+    /// The first workbook it left to compare.
+    next: Option<PathBuf>,
 }
 
 impl ComparedSheets {
     /// Counts each compared file's version as seen, so the next call merges against it and the
-    /// next turn does not report the change again. Call it once the reminders are in the
-    /// conversation: a turn that stopped before reports the change again.
+    /// next turn does not report the change again; has later turns skip a file while it holds a
+    /// version the engine refused; and has the next turn compare first the workbooks this one
+    /// left. Call it once the reminders are in the conversation: a turn that stopped before
+    /// reports the change again.
     pub fn delivered(self) {
         for (path, version) in self.seen {
             self.versions.see(&path, version);
         }
+        for (path, version) in self.refused {
+            self.versions.refused(&path, version);
+        }
+        self.versions.resume(self.next.as_deref());
     }
 }
 
@@ -994,16 +1019,24 @@ impl ComparedSheets {
 /// a turn starts with, and the versions they compared. A workbook counts only while the rules let
 /// this agent read it without asking anyone, judged as a `sheet.read` of it would be; any other
 /// is skipped and keeps the version last seen. A failed comparison keeps it too, so the next edit
-/// still merges with the change, or refuses. Past [`MAX_CHANGED_WORKBOOKS`] comparisons, whether
-/// or not they found a changed cell, one more reminder counts the other changed workbooks, which
-/// keep the version last seen for a later turn to compare.
+/// still merges with the change, or refuses; one the engine refused is not tried again while the
+/// file holds that version. Past [`MAX_CHANGED_WORKBOOKS`] comparisons, whether or not they found
+/// a changed cell, one more reminder counts the other changed workbooks, which keep the version
+/// last seen, and the next turn compares them first.
 pub async fn changed_since_seen(
     ctx: &ToolContext,
     store: MediaStore,
 ) -> (Vec<String>, ComparedSheets) {
-    let versions = ctx.code.sheets().clone();
+    changed_since_seen_with(ctx, Session::new(ctx, store)).await
+}
+
+/// [`changed_since_seen`] with the versions, store and engine of `session`.
+async fn changed_since_seen_with(
+    ctx: &ToolContext,
+    session: Session,
+) -> (Vec<String>, ComparedSheets) {
     let mut readable = Vec::new();
-    for (seen_as, seen) in versions.all() {
+    for (seen_as, seen) in session.versions.all() {
         let read = json!({
             ACTION_FIELD: SheetAction::Read.name(),
             BOOK_FIELD: seen_as.to_string_lossy(),
@@ -1012,33 +1045,35 @@ pub async fn changed_since_seen(
             readable.push((seen_as, path, seen));
         }
     }
-    let session = Session {
-        store,
-        versions: versions.clone(),
-        cwd: ctx.permissions.project_cwd(),
-        engine: Engine::current(),
-    };
-    let (reminders, seen) = smol::unblock(move || {
+    smol::unblock(move || {
         let started = SystemTime::now();
         let mut reminders = Vec::new();
         let mut seen = Vec::new();
+        let mut refused = Vec::new();
+        let mut next = None;
         let mut compared = 0;
         let mut more = 0;
         for (seen_as, path, version) in readable {
-            let Some(current) = session.unseen(&seen_as, &path, &version, started) else {
+            let Some((current, found)) = session.unseen(&seen_as, &path, &version, started) else {
                 continue;
             };
             if compared == MAX_CHANGED_WORKBOOKS {
                 more += 1;
+                next.get_or_insert(seen_as);
                 continue;
             }
             compared += 1;
             match session.changed(&path, &version, &current) {
-                Some(Comparison::Compared(reminder, found)) => {
+                Some(Comparison::Compared(reminder)) => {
                     reminders.extend(reminder);
                     seen.push((seen_as, found));
                 }
-                Some(Comparison::Failed(reminder)) => reminders.push(reminder),
+                Some(Comparison::Failed { reminder, refused: by_engine }) => {
+                    reminders.push(reminder);
+                    if by_engine {
+                        refused.push((seen_as, found));
+                    }
+                }
                 None => {}
             }
         }
@@ -1051,10 +1086,15 @@ pub async fn changed_since_seen(
                 "{REMINDER_OPEN}{CHANGED_HEADING}{more} more {workbooks}{CHANGED_SINCE}\n{MORE_CHANGED}{REMINDER_CLOSE}"
             ));
         }
-        (reminders, seen)
+        let compared = ComparedSheets {
+            versions: session.versions,
+            seen,
+            refused,
+            next,
+        };
+        (reminders, compared)
     })
-    .await;
-    (reminders, ComparedSheets { versions, seen })
+    .await
 }
 
 /// Writes a file that must not exist yet, atomically, with the permissions of `like`, the file it
@@ -1141,6 +1181,11 @@ mod tests {
     /// it, as a file server whose clock runs ahead would say.
     const SETTLED: i64 = -3_600;
     const UNSETTLED: i64 = 3_600;
+    /// The line a reminder shows for the other side's change of `Q1!B2` to 1350.
+    const THEIR_CHANGE: &str = "Q1!B2    1200 → 1350";
+    /// Bytes the engine refuses to compare with a workbook, and others as long.
+    const REFUSED_BYTES: &[u8] = b"no workbook";
+    const OTHER_REFUSED_BYTES: &[u8] = b"no notebook";
     /// A part IronCalc neither reads nor drops.
     const UNREAD_PART: &str = "docProps/custom.xml";
     const WORKBOOK_PART: &str = "xl/workbook.xml";
@@ -1215,8 +1260,10 @@ mod tests {
             reminders
         }
 
+        /// The reminders a turn starts with, and what they compared, with the engine its calls
+        /// run on.
         fn undelivered(&self) -> (Vec<String>, ComparedSheets) {
-            smol::block_on(changed_since_seen(&self.ctx, self.session.store.clone()))
+            smol::block_on(changed_since_seen_with(&self.ctx, self.session.clone()))
         }
 
         /// Runs `input` as dispatch runs a snippet's module call, permissions and all.
@@ -1721,11 +1768,7 @@ mod tests {
         let reminders = project.changed();
         assert_eq!(reminders.len(), 1);
         assert!(reminders[0].starts_with(REMINDER_OPEN), "{}", reminders[0]);
-        assert!(
-            reminders[0].contains("Q1!B2    1200 → 1350"),
-            "{}",
-            reminders[0]
-        );
+        assert!(reminders[0].contains(THEIR_CHANGE), "{}", reminders[0]);
         assert!(project.changed().is_empty());
     }
 
@@ -2343,7 +2386,10 @@ mod tests {
         let seen = project.session.versions.all();
         assert_eq!(
             project.session.changed(&path, &seen[0].1, &current),
-            Some(Comparison::Failed(unreadable_change()))
+            Some(Comparison::Failed {
+                reminder: unreadable_change(),
+                refused: true
+            })
         );
     }
 
@@ -2364,6 +2410,128 @@ mod tests {
             SheetError::UnknownBase
         );
         assert_eq!(project.values("Q1!B2"), json!([[1350.0]]));
+    }
+
+    /// A file the engine refuses to compare with the version seen is told once, then skipped
+    /// while it holds those bytes, whatever its modification time says, and the version seen
+    /// stays the one the next edit merges with.
+    #[test_case(false ; "untouched")]
+    #[test_case(true ; "touched")]
+    fn a_workbook_the_engine_refused_is_told_once_while_its_file_holds_that_version(touched: bool) {
+        let project = Project::new();
+        project.created();
+        let seen = project.session.versions.all();
+        let path = project.path(BOOK);
+        fs::write(&path, REFUSED_BYTES).unwrap();
+        assert_eq!(project.changed(), [unreadable_change()]);
+        if touched {
+            touch(&path, SystemTime::now(), SETTLED);
+        }
+        assert_eq!(project.changed(), Vec::<String>::new());
+        assert_eq!(project.session.versions.all(), seen);
+    }
+
+    /// A refusal holds against the version seen when it was told, in the conversation it was told
+    /// in: once a call saw another version, or the conversation was taken back, the next turn
+    /// start tells it again.
+    #[test_case(true ; "a_call_saw_another_version")]
+    #[test_case(false ; "the_conversation_was_taken_back")]
+    fn a_refusal_is_told_again_once_the_version_seen_or_the_conversation_changed(called: bool) {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let seen = fs::read(&path).unwrap();
+        fs::write(&path, REFUSED_BYTES).unwrap();
+        assert_eq!(project.changed(), [unreadable_change()]);
+        match called {
+            true => {
+                fs::write(&path, seen).unwrap();
+                project
+                    .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}))
+                    .unwrap();
+                fs::write(&path, REFUSED_BYTES).unwrap();
+            }
+            false => project
+                .session
+                .versions
+                .replace(project.session.versions.stored()),
+        }
+        assert_eq!(project.changed(), [unreadable_change()]);
+    }
+
+    /// A turn start that told the engine refused a workbook's file leaves it unread while it keeps
+    /// its size and modification time, and compares it again once either changes. Here other
+    /// bytes the engine refuses too take the place of the refused ones behind its size.
+    #[test_case(SETTLED, false ; "kept_its_size_and_time")]
+    #[test_case(SETTLED + 1, true ; "kept_its_size_only")]
+    fn a_workbook_the_engine_refused_is_compared_again_once_its_file_changed_size_or_time(
+        found: i64,
+        compared_again: bool,
+    ) {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let now = SystemTime::now();
+        fs::write(&path, REFUSED_BYTES).unwrap();
+        touch(&path, now, SETTLED);
+        assert_eq!(project.changed(), [unreadable_change()]);
+        fs::write(&path, OTHER_REFUSED_BYTES).unwrap();
+        touch(&path, now, found);
+        let expected = match compared_again {
+            true => vec![unreadable_change()],
+            false => Vec::new(),
+        };
+        assert_eq!(project.changed(), expected);
+    }
+
+    /// A comparison that failed for a reason the file's bytes do not give, an engine busy with
+    /// other workbooks or a version seen that the store lost, is tried again by the next turn,
+    /// which reports the change once the engine is free or the version is back.
+    #[test_case(true ; "an_engine_busy_with_other_workbooks")]
+    #[test_case(false ; "a_version_seen_the_store_lost")]
+    fn a_comparison_that_failed_for_no_reason_of_the_files_is_tried_again_next_turn(busy: bool) {
+        let mut project = Project::new();
+        project.created();
+        let (_, seen) = project.session.versions.all().remove(0);
+        let stored = project.session.store.path(&seen);
+        let base = fs::read(&stored).unwrap();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        match busy {
+            true => project.session.engine = Engine::Busy,
+            false => fs::remove_file(&stored).unwrap(),
+        }
+        assert_eq!(project.changed(), [unreadable_change()]);
+        project.session.engine = Engine::current();
+        project.session.put(&base).unwrap();
+        let reminders = project.changed();
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].contains(THEIR_CHANGE), "{}", reminders[0]);
+    }
+
+    /// Comparisons that keep failing for a reason the next turn may not have, here versions seen
+    /// that the store lost, take every comparison of a turn start: the next one compares first
+    /// the workbook this one left.
+    #[test]
+    fn a_turn_start_compares_first_the_workbooks_the_last_one_left() {
+        let project = Project::new();
+        for index in 0..=MAX_CHANGED_WORKBOOKS {
+            let name = format!("book{index}.{XLSX_EXTENSION}");
+            project
+                .call(json!({"action": "create", "path": name, "sheets": ["Q1"]}))
+                .unwrap();
+            let (output, _) = project
+                .call(json!({"action": "set", "book": name, "cells": {"Q1!A2": index}}))
+                .unwrap();
+            if index < MAX_CHANGED_WORKBOOKS {
+                fs::remove_file(project.session.store.path(&output.media.sha256)).unwrap();
+            }
+            project.edit_elsewhere_in(&name, json!({"Q1!A1": 1}));
+        }
+        let left = format!("{CHANGED_HEADING}\"book{MAX_CHANGED_WORKBOOKS}.{XLSX_EXTENSION}\"");
+        let told = |reminders: &[String]| reminders.iter().any(|reminder| reminder.contains(&left));
+        assert!(!told(&project.changed()));
+        let reminders = project.changed();
+        assert!(told(&reminders), "{reminders:?}");
     }
 
     /// A workbook whose bytes changed but none of its cells costs a comparison all the same.

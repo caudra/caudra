@@ -57,6 +57,9 @@ pub enum Engine {
     /// A process of this test binary's entry test, held to the limits given.
     #[cfg(test)]
     Entry(Limits),
+    /// None: every job is refused as when no place for an engine frees up in time, for tests.
+    #[cfg(test)]
+    Busy,
 }
 
 /// What the engine does with the workbooks a request carries.
@@ -181,6 +184,8 @@ impl Engine {
             }
             #[cfg(test)]
             Self::Entry(limits) => process::run(tests::entry_command(), limits, job, workbooks),
+            #[cfg(test)]
+            Self::Busy => Err(SheetError::Busy),
         }
     }
 }
