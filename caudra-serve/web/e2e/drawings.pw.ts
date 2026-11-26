@@ -43,8 +43,14 @@ const PNG_WIDTH_AT = 16
 const PNG_HEIGHT_AT = 20
 /** How much wider for its height the first version is than the second, whose mark sits under the check. */
 const WIDER = 1.2
+/** The grid of points an attached picture's colours are compared with the photo's at. */
+const PHOTO_SAMPLES = { across: 8, down: 6 }
+/** How far a channel of a sampled colour may stray from the photo's. Neighbouring pixels of the
+ * photo differ by up to 32 in noise, so a picture shifted by a pixel strays further at most points. */
+const COLOUR_TOLERANCE = 2
 
 type Size = { width: number; height: number }
+type Mismatch = { x: number; y: number; photo: number[]; picture: number[] }
 
 function drawingFile(elements: unknown[], files: Record<string, unknown> = {}): string {
   return JSON.stringify({ type: "excalidraw", version: 2, source: "e2e", elements, appState: {}, files })
@@ -146,6 +152,31 @@ function photoUrl({ width, height }: Size): string {
   return canvas.toDataURL("image/png")
 }
 
+/** The points of a grid over the photo where the picture draws a colour other than the photo's own,
+ * as the page decodes both PNGs from their base64. The picture holds the photo at its own size,
+ * centred. */
+async function photoMismatches({ photo, picture, across, down, tolerance }: { photo: string; picture: string; across: number; down: number; tolerance: number }): Promise<Mismatch[]> {
+  const decoded = async (base64: string) => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))], { type: "image/png" }))
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+    context.drawImage(bitmap, 0, 0)
+    return context.getImageData(0, 0, bitmap.width, bitmap.height)
+  }
+  const colour = (image: ImageData, x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)]
+  const [source, drawn] = await Promise.all([decoded(photo), decoded(picture)])
+  const left = Math.round((drawn.width - source.width) / 2)
+  const top = Math.round((drawn.height - source.height) / 2)
+  const mismatches: Mismatch[] = []
+  for (let row = 0; row < down; row++)
+    for (let column = 0; column < across; column++) {
+      const x = Math.floor(((column + 0.5) * source.width) / across)
+      const y = Math.floor(((row + 0.5) * source.height) / down)
+      const [expected, shown] = [colour(source, x, y), colour(drawn, x + left, y + top)]
+      if (expected.some((value, channel) => Math.abs(value - shown[channel]) > tolerance)) mismatches.push({ x, y, photo: expected, picture: shown })
+    }
+  return mismatches
+}
+
 /** Loads the open session's page with `path` in a Files tab, and answers its drawing viewer. */
 async function openInFiles(page: Page, path: string): Promise<Locator> {
   await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
@@ -209,6 +240,8 @@ test("a drawing holding a photo shows on its card and attaches at the photo's ow
   expect(width / PHOTO.width, "the photo is never enlarged").toBeCloseTo(1, 1)
   expect(height / PHOTO.height).toBeCloseTo(1, 1)
   expect(Buffer.from(images[0]!.data!, "base64").byteLength).toBeLessThanOrEqual(MAX_IMAGE_BYTES)
+  const mismatches = await page.evaluate(photoMismatches, { photo: photo.slice(photo.indexOf(",") + 1), picture: images[0]!.data!, ...PHOTO_SAMPLES, tolerance: COLOUR_TOLERANCE })
+  expect(mismatches, "the picture draws the photo's own pixels").toEqual([])
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
