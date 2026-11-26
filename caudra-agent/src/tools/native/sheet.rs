@@ -1207,7 +1207,7 @@ mod tests {
     use crate::code::sheet::engine::testing::{SHORT, SLOW, created, slow};
     #[cfg(target_os = "linux")]
     use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
-    use crate::code::sheet::engine::{Limits, OTHER_SIDE};
+    use crate::code::sheet::engine::{Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
@@ -2055,6 +2055,23 @@ try {
         assert!(output.tells);
         assert!(output.text.contains(FAR_CHANGE), "{}", output.text);
         assert_eq!(value[NOTE_FIELD], json!(output.text));
+    }
+
+    /// A read or an open whose last seen version cannot be compared with the file still answers,
+    /// and tells that the file changed and why the two versions could not be compared.
+    #[test_case(json!({"action": "read", "book": BOOK, "range": "Q1!A1"}) ; "a_read")]
+    #[test_case(json!({"action": "open", "path": BOOK}) ; "an_open")]
+    fn a_read_whose_last_seen_version_cannot_be_compared_still_answers(input: Value) {
+        let project = Project::new();
+        project.created();
+        project.session.put(REFUSED_BYTES).unwrap();
+        project
+            .session
+            .versions
+            .see(&project.path(BOOK), MediaHash::of(REFUSED_BYTES));
+        let (output, _) = project.call(input).unwrap();
+        assert!(output.tells);
+        assert!(output.text.contains(UNCOMPARED), "{}", output.text);
     }
 
     /// A snippet that writes, reads back and fixes its own cells merges each call with what the

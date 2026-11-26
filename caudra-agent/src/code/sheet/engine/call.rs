@@ -14,6 +14,8 @@ use crate::code::sheet::{SheetCell, SheetError, SheetPreview, named, quoted};
 /// The heading under which a call tells what the other side changed since the version it
 /// started from.
 pub const OTHER_SIDE: &str = "The file changed since the version you last saw";
+/// What a read or an open tells after [`OTHER_SIDE`] when it cannot compare the two versions.
+pub const UNCOMPARED: &str = "and the two versions could not be compared";
 /// The cells one line of a call's note names before it counts the rest.
 pub const MAX_NOTED_CELLS: usize = 5;
 
@@ -93,12 +95,12 @@ pub(super) fn run(
         Act::Open => (
             Outcome::Opened(used(&book)),
             None,
-            told(&book, base, &job.path)?,
+            told(&book, base, &job.path),
         ),
         Act::Read(range) => (
             Outcome::Read(edit::read(&book, range.as_deref())?),
             None,
-            told(&book, base, &job.path)?,
+            told(&book, base, &job.path),
         ),
         Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None, None),
         Act::Edit(edits) => edit_book(&mut book, &edits, base, &job.path, job.in_place)?,
@@ -126,15 +128,15 @@ fn used(book: &Book) -> Vec<Option<String>> {
 }
 
 /// What the other side changed in `book` since `base`, told for the model: none without a base
-/// or when nothing changed.
-fn told(book: &Book, base: Option<&[u8]>, path: &str) -> Result<Option<String>, SheetError> {
-    let Some(base) = base else {
-        return Ok(None);
-    };
-    Ok(rendered(
-        &diff(&Book::load(base)?.snapshot()?, &book.snapshot()?),
-        path,
-    ))
+/// or when nothing changed, and why not when the two versions cannot be compared, so a read
+/// still answers.
+fn told(book: &Book, base: Option<&[u8]>, path: &str) -> Option<String> {
+    let compared =
+        Book::load(base?).and_then(|base| Ok(diff(&base.snapshot()?, &book.snapshot()?)));
+    match compared {
+        Ok(theirs) => rendered(&theirs, path),
+        Err(error) => Some(format!("{OTHER_SIDE}, {UNCOMPARED}: {error}.")),
+    }
 }
 
 fn rendered(theirs: &BookDiff, path: &str) -> Option<String> {
