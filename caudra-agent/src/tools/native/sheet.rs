@@ -1019,9 +1019,9 @@ mod tests {
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::hosted::HostedCall;
     use crate::code::sheet::diff::ChangeKind;
-    use crate::code::sheet::engine::testing::{
-        SHORT, SLOW, SMALL, SMALL_MEBIBYTES, created, doubling, slow,
-    };
+    use crate::code::sheet::engine::testing::{SHORT, SLOW, created, slow};
+    #[cfg(target_os = "linux")]
+    use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
     use crate::code::sheet::engine::{Limits, OTHER_SIDE};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};

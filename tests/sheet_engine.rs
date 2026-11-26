@@ -1,11 +1,12 @@
 //! The sheet engine as the `caudra` binary runs it, with the allocator a release ships, where the
 //! engine's own tests run it in their test binary.
+#![cfg(debug_assertions)]
 
 use std::path::PathBuf;
 
-use caudra_agent::code::sheet::engine::testing::{
-    SHORT, SMALL, SMALL_MEBIBYTES, created, doubling, set, slow,
-};
+use caudra_agent::code::sheet::engine::testing::{SHORT, created, set, slow};
+#[cfg(target_os = "linux")]
+use caudra_agent::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use caudra_agent::code::sheet::engine::{Engine, LIMITS, Limits, Outcome};
 use caudra_agent::code::sheet::{Book, SheetError};
 use serde_json::json;

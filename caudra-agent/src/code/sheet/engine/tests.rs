@@ -9,9 +9,9 @@ use std::process::{Command, ExitCode, Stdio, exit};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::testing::{
-    PATH, SHEET, SHORT, SMALL, SMALL_MEBIBYTES, created, doubling, set, slow, with_sheet,
-};
+use super::testing::{PATH, SHEET, SHORT, created, set, slow, with_sheet};
+#[cfg(target_os = "linux")]
+use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
