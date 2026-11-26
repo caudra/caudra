@@ -1,10 +1,11 @@
 //! When a dream runs, and the run itself. A project looks for a dream after a
-//! learner run that changed memory, and otherwise at most every
-//! [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
+//! learner run that changed memory, when the user asks, and otherwise at most
+//! every [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
 //! rereads, dreams follow each other until it is empty, a dream fails,
 //! rereads nothing or cannot record what it reread, or the day's dreams are
 //! spent. An empty worklist makes no run and no model call unless the index
-//! alone is due, at most once a day.
+//! alone is due, at most once a day. Asked for, it records a run that made no
+//! model call.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +58,7 @@ const MAX_VOLATILITY: usize = 12;
 /// What a dream files a question it could not settle under.
 const UNRESOLVED: &str = "unresolved";
 const DREAMS_SPENT: &str = "the day's dreams are spent";
+pub const NOTHING_TO_DREAM: &str = "the worklist is empty";
 /// Only what a person said bears on whether a note still holds: a tool result
 /// may hold text fetched from anywhere.
 const HISTORY_KINDS: [HistoryKind; 1] = [HistoryKind::User];
@@ -76,16 +78,27 @@ struct Ground {
     index_room: usize,
 }
 
+/// What prompts the pump to look for a dream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DreamCue {
+    /// Only once [`MIN_INTERVAL`] passed since the last look.
+    Spaced,
+    /// The learner run before changed memory, or the dream before left notes
+    /// on the worklist.
+    AtOnce,
+    /// The user asked. An empty worklist still records a run, so `/learn`
+    /// shows the answer.
+    Asked,
+}
+
 impl Shared {
-    /// Dreams when one is due and the worklist has notes on it. `at_once`
-    /// says the learner run before it changed memory, or the dream before it
-    /// left notes on the worklist, which makes a dream worth checking for at
-    /// once. True when the next dream should follow right away.
-    pub(super) async fn dream(&self, at_once: bool) -> Result<bool, LearnError> {
+    /// Dreams when one is due and the worklist has notes on it. True when the
+    /// next dream should follow right away.
+    pub(super) async fn dream(&self, cue: DreamCue) -> Result<bool, LearnError> {
         let Some(memory) = self.memory() else {
             return Ok(false);
         };
-        if !at_once && !self.dream_check_due() {
+        if cue == DreamCue::Spaced && !self.dream_check_due() {
             return Ok(false);
         }
         let project = self.project.label.clone();
@@ -152,7 +165,7 @@ impl Shared {
             })
             .await?
         };
-        self.pick_and_dream(ground).await
+        self.pick_and_dream(ground, cue).await
     }
 
     /// Whether enough time passed since a dream last ran or the worklist was
@@ -173,7 +186,7 @@ impl Shared {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    async fn pick_and_dream(&self, mut ground: Ground) -> Result<bool, LearnError> {
+    async fn pick_and_dream(&self, mut ground: Ground, cue: DreamCue) -> Result<bool, LearnError> {
         let project = self.project.label.clone();
         let decisions = self.dream_decisions();
         let since = ground.last_dream.as_ref().map(|run| run.started_ms);
@@ -207,9 +220,16 @@ impl Shared {
         }
         let now = now_ms();
         let index_due = index_alone_due(ground.index.as_ref(), since, now);
-        if picked.is_empty() && !index_due {
-            debug!(%project, notes = ground.notes.len(), "dream worklist empty");
-            return Ok(false);
+        let empty = picked.is_empty() && !index_due;
+        match (empty, cue) {
+            (true, DreamCue::Asked) => {
+                info!(%project, notes = ground.notes.len(), "dream asked for with an empty worklist");
+            }
+            (true, _) => {
+                debug!(%project, notes = ground.notes.len(), "dream worklist empty");
+                return Ok(false);
+            }
+            (false, _) => {}
         }
         let left = candidates.len() > picked.len();
         let store = self.store().await?;
@@ -236,9 +256,12 @@ impl Shared {
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
-        let claimed = match enter(&ground, &picked, begun.id).await {
-            Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
-            Err(error) => Err(error),
+        let claimed = match empty {
+            true => Ok(HashMap::new()),
+            false => match enter(&ground, &picked, begun.id).await {
+                Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
+                Err(error) => Err(error),
+            },
         };
         let (notes_shown, ran) = match claimed {
             Ok(shown) if !shown.is_empty() || index_due => {
@@ -249,7 +272,8 @@ impl Shared {
                     .await;
                 (notes_shown, ran)
             }
-            Ok(_) => (0, DreamRan::ended(idle_dream())),
+            Ok(_) if empty => (0, DreamRan::ended(idle_dream(NOTHING_TO_DREAM))),
+            Ok(_) => (0, DreamRan::ended(idle_dream(""))),
             Err(error) => (
                 0,
                 DreamRan::ended(failed_dream(error.to_string(), String::new(), 0, None)),
@@ -949,8 +973,8 @@ impl DreamRan {
     }
 }
 
-fn idle_dream() -> FinishedRun {
-    finished(SKIPPED, String::new(), String::new(), 0, None)
+fn idle_dream(summary: &str) -> FinishedRun {
+    finished(SKIPPED, summary.to_owned(), String::new(), 0, None)
 }
 
 fn failed_dream(

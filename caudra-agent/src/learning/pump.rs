@@ -46,7 +46,8 @@ use crate::types::AgentEvent;
 
 mod dreaming;
 
-pub use dreaming::MAX_DREAMS_PER_DAY;
+use dreaming::DreamCue;
+pub use dreaming::{MAX_DREAMS_PER_DAY, NOTHING_TO_DREAM};
 
 pub const MIN_USER_MESSAGES: usize = 10;
 pub const MIN_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -156,6 +157,8 @@ enum Wake {
     Busy,
     /// Run now, whatever the spacing between runs.
     Now,
+    /// Dream now, without a learner run first.
+    Dream,
 }
 
 /// A project's learner. Dropping it stops a run in flight, which then
@@ -207,6 +210,10 @@ impl LearnerControl for LearnerHandle {
     fn run_now(&self) -> bool {
         self.wake.try_send(Wake::Now).is_ok()
     }
+
+    fn dream_now(&self) -> bool {
+        self.wake.try_send(Wake::Dream).is_ok()
+    }
 }
 
 impl LearnerHandle {
@@ -234,6 +241,10 @@ pub struct LearnerProbe(Receiver<Wake>);
 impl LearnerProbe {
     pub fn asked_to_run_now(&self) -> bool {
         self.0.try_iter().any(|wake| matches!(wake, Wake::Now))
+    }
+
+    pub fn asked_to_dream_now(&self) -> bool {
+        self.0.try_iter().any(|wake| matches!(wake, Wake::Dream))
     }
 }
 
@@ -274,7 +285,8 @@ impl Shared {
     /// Runs the learner, then a dream, once the session stays idle for
     /// [`IDLE_GRACE`] after a turn. While dreams catch up, the next runs as
     /// soon as no wake is waiting, and a started turn holds it until the
-    /// session is idle again. The learner always gets its turn first.
+    /// session is idle again. The learner always gets its turn first, except
+    /// when the user asks for a dream.
     async fn run(self: Arc<Self>, woken: Receiver<Wake>) {
         let mut grace = None;
         let mut catching_up = false;
@@ -289,7 +301,7 @@ impl Shared {
                 }
                 None => Some(woken.recv_async().await),
             };
-            let forced = match wake {
+            let cue = match wake {
                 Some(Err(_)) => return,
                 Some(Ok(Wake::Settled)) => {
                     grace = Some(IDLE_GRACE);
@@ -299,20 +311,29 @@ impl Shared {
                     grace = None;
                     continue;
                 }
-                Some(Ok(Wake::Now)) => true,
-                None => false,
+                Some(Ok(Wake::Dream)) => DreamCue::Asked,
+                Some(Ok(Wake::Now)) => self.learn_first(true, catching_up).await,
+                None => self.learn_first(false, catching_up).await,
             };
-            let learned = self
-                .attempt(forced)
-                .await
-                .inspect_err(|error| warn!(project = %self.project.label, %error, "continual learning run failed"))
-                .unwrap_or(false);
             catching_up = self
-                .dream(learned || catching_up)
+                .dream(cue)
                 .await
                 .inspect_err(|error| warn!(project = %self.project.label, %error, "dream failed"))
                 .unwrap_or(false);
             grace = catching_up.then_some(Duration::ZERO);
+        }
+    }
+
+    /// Runs the learner when it is due, and says how soon a dream may follow.
+    async fn learn_first(&self, forced: bool, catching_up: bool) -> DreamCue {
+        let learned = self
+            .attempt(forced)
+            .await
+            .inspect_err(|error| warn!(project = %self.project.label, %error, "continual learning run failed"))
+            .unwrap_or(false);
+        match learned || catching_up {
+            true => DreamCue::AtOnce,
+            false => DreamCue::Spaced,
         }
     }
 

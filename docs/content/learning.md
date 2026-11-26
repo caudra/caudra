@@ -107,7 +107,7 @@ A dream is a learning run that rereads a few existing memory notes beside the hi
 
 ### When a dream runs
 
-Caudra looks for a dream after a learner run that changed memory, and otherwise at most every 2 hours while a session runs a learner. Dreams wait while learning is paused.
+Caudra looks for a dream after a learner run that changed memory, and otherwise at most every 2 hours while a session runs a learner. Both checks wait until the session has been idle for a minute. Press `d` in `/learn` to start a dream at once, without a learner run first. Dreams wait while learning is paused.
 
 Caudra first builds a worklist without a model. A note goes on it when one of these is true:
 
@@ -118,7 +118,7 @@ Caudra first builds a worklist without a model. A note goes on it when one of th
 - Recall named it at least 5 times and nothing ever read it.
 - It is new and no dream has reread it yet. The 2 older notes nearest it come with it.
 
-A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A new note that a dream had no room for stays on the worklist until a dream rereads it. A contradicted one stays until a dream rereads it or the note changes, for up to 30 days. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When one fails, Caudra also searches the files git tracks for the code names the note gives, such as `report_session_growth`, and tells the dreamer where each is defined now, where it appears, or that it appears nowhere. When the worklist is empty, no dream runs and no model is called, unless the [topic index](/docs/memory/#the-topic-index) needs writing. A dream for the index alone runs at most once a day.
+A dream rereads at most 6 notes and skips notes another dream is working on. Contradicted notes come first, and the other reasons take turns. A new note that a dream had no room for stays on the worklist until a dream rereads it. A contradicted one stays until a dream rereads it or the note changes, for up to 30 days. A note a dream reread rests for 2 weeks unless it changes or is contradicted. The checks of what a note names read the local git repository and never fetch. When one fails, Caudra also searches the files git tracks for the code names the note gives, such as `report_session_growth`, and tells the dreamer where each is defined now, where it appears, or that it appears nowhere. When the worklist is empty, no dream runs and no model is called, unless the [topic index](/docs/memory/#the-topic-index) needs writing. A dream you start with `d` on an empty worklist calls no model either, and `/learn` lists it as `skipped`. A dream for the index alone runs at most once a day.
 
 When a dream leaves notes on the worklist, the next one starts right away, until the worklist is empty. A due learner run goes first, and a turn you start holds the next dream until the session has been idle for a minute. Dreams stop following each other when one fails, rereads no note or cannot record which notes it reread, and after 128 dreams in a day. Caudra then looks again 2 hours later, or sooner after a learner run that changed memory.
 
@@ -178,6 +178,7 @@ When a run changes something, the status bar says so briefly. SDK clients receiv
 | `←` / `→` | Select a change in that run |
 | `t` / `Enter` | Open the selected run's transcript |
 | `n` | Run now, ignoring the message count and the spacing between runs |
+| `d` | Dream now, without waiting for the session to go idle |
 | `u` | Revert the selected change, or the whole dream operation it belongs to |
 | `U` | Revert every operation of the selected dream run, leaving skills alone |
 | `a` / `x` | Accept or reject the selected proposed dream operation, skill draft or skill removal |

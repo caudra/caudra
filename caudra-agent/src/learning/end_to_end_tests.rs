@@ -19,7 +19,7 @@ use caudra_providers::{
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::learning::{DREAM, LearningRun, LearningStore, Proposal};
+use caudra_storage::learning::{DREAM, LEARN, LearningRun, LearningStore, Proposal};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
@@ -33,11 +33,11 @@ use super::digest::KINDS;
 use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
 use super::problem;
-use super::pump::{FAILED, LEARNED, NOTHING_SALIENT, PARTIAL, SKIPPED};
+use super::pump::{FAILED, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED};
 use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
 use super::skills::{SKILL_SESSIONS, SKILL_TARGET};
 use super::targets::{BLOCK_OPEN, bullets};
-use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerStep};
+use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerHandle, LearnerStep};
 use crate::AgentMode;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use crate::agent::task_runner::{ModelResolver, TaskHostContext};
@@ -726,7 +726,12 @@ fn quiet_script(_: &[String]) -> Script {
 impl Fixture {
     /// Forces a run and waits until `count` runs finished, the learner's and any dream after it.
     fn finish(&self, count: usize) -> Vec<LedgerPurpose> {
-        assert!(self.learner.handle().run_now());
+        self.finish_after(LearnerHandle::run_now, count)
+    }
+
+    /// Asks the learner through `ask` and waits until `count` runs finished.
+    fn finish_after(&self, ask: fn(&LearnerHandle) -> bool, count: usize) -> Vec<LedgerPurpose> {
+        assert!(ask(&self.learner.handle()));
         let mut usage = Vec::new();
         let mut finished = 0;
         while finished < count {
@@ -1000,6 +1005,52 @@ fn a_failed_dream_stops_the_catch_up() {
     let (dreams, quiet) = fixture.dreams_once_quiet();
     assert_eq!(dreams, [FAILED]);
     assert!(quiet, "a dream followed a failed one");
+}
+
+/// [`CATCH_UP_DREAMS`] dreams that change nothing, and no learner report.
+fn dreams_only_script(_: &[String]) -> Script {
+    Script {
+        responses: (0..CATCH_UP_DREAMS)
+            .flat_map(|_| reported(json!({"summary": CHECKED})))
+            .collect(),
+        ..Script::default()
+    }
+}
+
+/// A dream asked for runs without a learner run first. On an empty worklist it records a run
+/// that says so; on more notes than one dream rereads, the dreams catch up back to back.
+#[test]
+fn a_dream_asked_for_skips_the_learner() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_dream_asked_for_skips_the_learner",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::seeded(dreams_only_script, None, 1);
+
+    fixture.finish_after(LearnerHandle::dream_now, 1);
+    let idle = fixture.last_run();
+    assert_eq!(
+        (
+            idle.kind.as_str(),
+            idle.outcome.as_str(),
+            idle.summary.as_str()
+        ),
+        (DREAM, SKIPPED, NOTHING_TO_DREAM)
+    );
+    assert!(fixture.requests.lock().unwrap().is_empty());
+
+    fixture.plant_gone_notes();
+    fixture.finish_after(LearnerHandle::dream_now, CATCH_UP_DREAMS);
+
+    let (dreams, quiet) = fixture.dreams_once_quiet();
+    assert_eq!(dreams, [SKIPPED, LEARNED, LEARNED]);
+    assert!(quiet, "a dream ran after the worklist emptied");
+    let store = LearningStore::open(&fixture.state).unwrap();
+    let project = fixture.learner.handle().project().to_owned();
+    assert_eq!(store.last_run(&project, LEARN).unwrap(), None);
 }
 
 const PROBLEM_NOTE: &str = "flaky-upload.md";

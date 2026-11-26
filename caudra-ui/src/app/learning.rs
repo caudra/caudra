@@ -35,6 +35,7 @@ use crate::repaint::{Cadence, Dirty};
 const RUN_LIMIT: usize = 50;
 pub(crate) const OFF_HERE: &str = "Learning is off in this session";
 pub(crate) const RUN_STARTED: &str = "Learning run requested";
+pub(crate) const DREAM_STARTED: &str = "Dream requested";
 const RUN_UNSAVED: &str = "Learning needs this session saved first: ";
 pub(crate) const REVERTED: &str = "Reverted ";
 pub(crate) const LEFT_ALONE: &str = " changed since the run wrote it, so it was left alone";
@@ -286,9 +287,17 @@ impl App {
         }
     }
 
-    pub(crate) fn run_learner(&mut self) -> Result<bool, String> {
-        self.prepare_learner_run()?;
-        Ok(self.learner_handle().is_some_and(|handle| handle.run_now()))
+    /// Asks the learner for a run through `ask`, and flashes `requested` once
+    /// it took the request.
+    fn ask_learner(&mut self, requested: &str, ask: fn(&LearnerHandle) -> bool) {
+        let flash = match self.prepare_learner_run() {
+            Err(error) => format!("{RUN_UNSAVED}{error}"),
+            Ok(()) if self.learner_handle().is_some_and(|handle| ask(&handle)) => {
+                requested.to_owned()
+            }
+            Ok(()) => OFF_HERE.to_owned(),
+        };
+        self.flash(flash);
     }
 
     /// Publishes the conversation's permissions, which a learner run reads, while the session
@@ -305,14 +314,8 @@ impl App {
             LearnAction::Consumed => {}
             LearnAction::Close => self.learn_inspector.close(),
             LearnAction::Flash(message) => self.flash(message.into()),
-            LearnAction::RunNow => {
-                let flash = match self.run_learner() {
-                    Err(error) => format!("{RUN_UNSAVED}{error}"),
-                    Ok(true) => RUN_STARTED.to_owned(),
-                    Ok(false) => OFF_HERE.to_owned(),
-                };
-                self.flash(flash);
-            }
+            LearnAction::RunNow => self.ask_learner(RUN_STARTED, LearnerHandle::run_now),
+            LearnAction::DreamNow => self.ask_learner(DREAM_STARTED, LearnerHandle::dream_now),
             LearnAction::Revert(edit) => {
                 let session = self.state.session.id.to_string();
                 self.ask_learning(move |place, store| {
@@ -462,7 +465,7 @@ mod tests {
     use caudra_agent::history::HistoryProject;
     use caudra_agent::learning::pump::LEARNED;
     use caudra_agent::learning::targets::{InstructionFile, bullets};
-    use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
+    use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerProbe, LearnerStep};
     use caudra_agent::memory::store::{MemoryStore, collection_dir};
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::{AgentEvent, StoredSession};
@@ -479,8 +482,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ACCEPTED, LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, OP_LABEL, OPERATION,
-        REVERTED, RUN_ENDED, RUN_STARTED, RunCounts,
+        ACCEPTED, DREAM_STARTED, LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, OP_LABEL,
+        OPERATION, REVERTED, RUN_ENDED, RUN_STARTED, RunCounts,
     };
     use crate::app::App;
     use crate::app::permission_editor::ConversationPermissions;
@@ -774,15 +777,21 @@ mod tests {
         assert_eq!(live_body(&memory, OTHER_NOTE).as_deref(), Some(ORIGINAL));
     }
 
-    #[test]
-    fn run_now_without_a_learner_says_learning_is_off() {
+    #[test_case(LearnAction::RunNow; "run")]
+    #[test_case(LearnAction::DreamNow; "dream")]
+    fn asking_without_a_learner_says_learning_is_off(action: LearnAction) {
         let mut app = test_app();
-        app.handle_learn_action(LearnAction::RunNow);
+        app.handle_learn_action(action);
         assert_eq!(app.status_bar.flash_text(), Some(OFF_HERE));
     }
 
-    #[test]
-    fn run_now_in_a_fresh_tab_saves_the_session_first() {
+    #[test_case(LearnAction::RunNow, RUN_STARTED, LearnerProbe::asked_to_run_now; "run")]
+    #[test_case(LearnAction::DreamNow, DREAM_STARTED, LearnerProbe::asked_to_dream_now; "dream")]
+    fn asking_in_a_fresh_tab_saves_the_session_first(
+        action: LearnAction,
+        requested: &str,
+        asked: fn(&LearnerProbe) -> bool,
+    ) {
         let mut app = test_app();
         app.permissions = Arc::new(PermissionManager::new_persistent_in(
             PermissionsConfig::default(),
@@ -794,10 +803,10 @@ mod tests {
         let (handle, probe) = LearnerHandle::detached(OWNER);
         app.learner = Some(Arc::new(ArcSwapOption::from_pointee(handle)));
 
-        app.handle_learn_action(LearnAction::RunNow);
+        app.handle_learn_action(action);
 
-        assert_eq!(app.status_bar.flash_text(), Some(RUN_STARTED));
-        assert!(probe.asked_to_run_now());
+        assert_eq!(app.status_bar.flash_text(), Some(requested));
+        assert!(asked(&probe));
         assert!(StoredSession::load(app.state.session.id, &app.storage).is_ok());
     }
 

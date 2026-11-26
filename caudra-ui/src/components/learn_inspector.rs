@@ -99,9 +99,9 @@ pub(crate) const PAUSED_NO_RUN: &str = "Learning is paused for this project; pre
 const REVERT_TIP: &str = "Reverts the selected change, or the whole dream operation it belongs to. U reverts a whole dream run. On a proposed change, a accepts it and x rejects it";
 /// Fits the narrowest modal, so `Esc` is never the hint that is dropped.
 const HINTS: &[Hint] = &[
-    Hint::inert("\u{2191}\u{2193}\u{2190}\u{2192}", "select"),
     Hint::char("t", "transcript"),
     Hint::char("n", "run now"),
+    Hint::char("d", "dream"),
     Hint::char("u", "revert").tip(REVERT_TIP),
     Hint::char("p", "pause"),
     Hint::key("Esc", KeyCode::Esc, "close"),
@@ -135,6 +135,8 @@ pub(crate) enum LearnAction {
     Consumed,
     Close,
     RunNow,
+    /// Dream without a learner run first.
+    DreamNow,
     Revert(StoredEdit),
     /// Undo the dream operation this change belongs to, whole.
     RevertOp {
@@ -290,12 +292,8 @@ impl LearnInspector {
             KeyCode::Down | KeyCode::Char('j') => self.select_run(1),
             KeyCode::Left | KeyCode::Char('h') => self.select_edit(-1),
             KeyCode::Right | KeyCode::Char('l') => self.select_edit(1),
-            KeyCode::Char('n') => {
-                return match &self.snapshot {
-                    Some(Ok(snapshot)) if snapshot.paused() => LearnAction::Flash(PAUSED_NO_RUN),
-                    _ => LearnAction::RunNow,
-                };
-            }
+            KeyCode::Char('n') => return self.unless_paused(LearnAction::RunNow),
+            KeyCode::Char('d') => return self.unless_paused(LearnAction::DreamNow),
             KeyCode::Char('u') => return self.revert(),
             KeyCode::Char('U') => return self.revert_run(),
             KeyCode::Char('a') => return self.settle(true),
@@ -311,6 +309,13 @@ impl LearnInspector {
             }
         }
         LearnAction::Consumed
+    }
+
+    fn unless_paused(&self, action: LearnAction) -> LearnAction {
+        match &self.snapshot {
+            Some(Ok(snapshot)) if snapshot.paused() => LearnAction::Flash(PAUSED_NO_RUN),
+            _ => action,
+        }
     }
 
     /// Accepts or rejects the proposal the selected change belongs to.
@@ -943,10 +948,9 @@ mod tests {
     const REVERTED_AT: i64 = 5;
     const SCREEN_WIDTH: u16 = 100;
     const SCREEN_HEIGHT: u16 = 40;
-    const TRANSCRIPT_HINT: usize = 1;
+    const TRANSCRIPT_HINT: usize = 0;
     const CLOSE_HINT: usize = 5;
     const NARROW_TERMINAL: u16 = 80;
-    const GROUP_HINT: usize = 0;
     const NOT_DRAWN: &str = "the row was drawn";
     const TOO_LONG_REASON: &str = "too long";
     const NO_EVIDENCE_REASON: &str = "cites no history";
@@ -1219,10 +1223,12 @@ mod tests {
         press(&mut inspector_paused(paused), KeyCode::Char('p'))
     }
 
-    #[test_case(false => LearnAction::RunNow; "running_runs")]
-    #[test_case(true => LearnAction::Flash(PAUSED_NO_RUN); "paused_says_so")]
-    fn run_now_respects_a_pause(paused: bool) -> LearnAction {
-        press(&mut inspector_paused(paused), KeyCode::Char('n'))
+    #[test_case(false, 'n' => LearnAction::RunNow; "running_runs")]
+    #[test_case(true, 'n' => LearnAction::Flash(PAUSED_NO_RUN); "paused_says_so")]
+    #[test_case(false, 'd' => LearnAction::DreamNow; "running_dreams")]
+    #[test_case(true, 'd' => LearnAction::Flash(PAUSED_NO_RUN); "paused_refuses_a_dream")]
+    fn run_and_dream_now_respect_a_pause(paused: bool, key: char) -> LearnAction {
+        press(&mut inspector_paused(paused), KeyCode::Char(key))
     }
 
     fn inspector_paused(paused: bool) -> LearnInspector {
@@ -1400,7 +1406,6 @@ mod tests {
 
     #[test_case(TRANSCRIPT_HINT => LearnAction::Transcript(RUN_ID + 1); "transcript")]
     #[test_case(CLOSE_HINT => LearnAction::Close; "close")]
-    #[test_case(GROUP_HINT => LearnAction::Consumed; "group_hint_is_inert")]
     fn a_footer_hint_presses_its_key(hint: usize) -> LearnAction {
         let mut inspector = two_runs();
         draw(&mut inspector);

@@ -291,6 +291,9 @@ pub trait LiveControl: Send + Sync {
 pub trait LearnerControl: Send + Sync {
     /// Bypasses the spacing between runs. False once the learner is gone.
     fn run_now(&self) -> bool;
+    /// Dreams without a learner run first, bypassing the spacing between
+    /// dreams. False once the learner is gone.
+    fn dream_now(&self) -> bool;
 }
 
 impl LiveControl for ConversationControl {

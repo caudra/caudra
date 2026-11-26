@@ -403,7 +403,7 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/learn`**: open the learning inspector: the project's [continual learning](/docs/learning/) runs, newest first, with what each changed and dropped. `↑`/`↓` pick a run and `←`/`→` a change in it. `n` runs now, `u` reverts the selected change, and `p` pauses or resumes learning for the project. See [Reviewing what it learned](/docs/learning/#reviewing-what-it-learned)."
+        "- **`/learn`**: open the learning inspector: the project's [continual learning](/docs/learning/) runs, newest first, with what each changed and dropped. `↑`/`↓` pick a run and `←`/`→` a change in it. `n` runs now, `d` dreams now, `u` reverts the selected change, and `p` pauses or resumes learning for the project. See [Reviewing what it learned](/docs/learning/#reviewing-what-it-learned)."
     )
     .unwrap();
 
