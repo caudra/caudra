@@ -3,8 +3,18 @@
   to { opacity: 1; }
 }
 
-.markdown[data-streaming] > * {
+@keyframes stream-word-reveal {
+  from { opacity: 0; filter: blur(2px); }
+  to { opacity: 1; filter: none; }
+}
+
+/* Prose reveals word by word; a block drawn whole, such as code or a table, fades in at once. */
+.markdown[data-streaming] > :not(p, ul, ol, blockquote, dl, h1, h2, h3, h4, h5, h6) {
   animation: stream-reveal 150ms ease-out;
+}
+
+.markdown[data-streaming] [data-stream-word] {
+  animation: stream-word-reveal 200ms ease-out both;
 }
 
 @keyframes thought-activity {
@@ -16,8 +26,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .markdown[data-streaming] > *, [data-streaming] > .thought-activity { animation: none; }
+  .markdown[data-streaming] > *, .markdown[data-streaming] [data-stream-word], [data-streaming] > .thought-activity { animation: none; }
 }
 
 [data-reduced-effects] .markdown[data-streaming] > *,
 [data-reduced-effects] [data-streaming] > .thought-activity { animation: none; }
+
+[data-reduced-effects] .markdown[data-streaming] [data-stream-word] {
+  animation-name: stream-reveal;
+}

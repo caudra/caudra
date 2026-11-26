@@ -8,6 +8,7 @@ import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-bl
 import { mathDelimiters } from "@/chat/math-syntax"
 import { thoughtHeader } from "@/chat/reasoning-summary"
 import { ConversationRunning } from "@/chat/streaming"
+import { STREAM_WORD } from "@/chat/stream-reveal"
 import { LIVE_REASONING, Thinking } from "#web/chat/thinking"
 import { FOLLOWING, PAUSED, RESUME } from "#web/chat/tools/window"
 import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
@@ -28,6 +29,7 @@ const CASES = [
   "$$\nx\n\n= y\n$$\n\nDone.",
   "first\r\n\r\nsecond\r\n\r\nDone.",
 ]
+const STREAM_WORD_SELECTOR = `[${STREAM_WORD}]`
 /** Enough paragraphs to pass a thought window's budget several times over. */
 const LONG_THOUGHT_PARAGRAPHS = 300
 /** How many paragraphs, at least, arrive between moves of the window's start. */
@@ -122,12 +124,36 @@ describe("safe streaming boundaries", () => {
     expect(commits - before).toBe(20)
   })
 
+  test("words reveal one by one: an appended word mounts alone and a growing word keeps its node", () => {
+    const host = document.createElement("div")
+    document.body.append(host)
+    root = createRoot(host)
+    const draw = (text: string) => act(() => root!.render(<Markdown streaming text={text} />))
+    draw("Ship the fi")
+    const [ship, the, growing] = host.querySelectorAll(STREAM_WORD_SELECTOR)
+    draw("Ship the fix now")
+    const words = [...host.querySelectorAll(STREAM_WORD_SELECTOR)]
+    expect(words.map((word) => word.textContent)).toEqual(["Ship", "the", "fix", "now"])
+    expect(words.slice(0, 3)).toEqual([ship, the, growing])
+    act(() => root!.render(<Markdown text="Ship the fix now" />))
+    expect(host.querySelector(STREAM_WORD_SELECTOR)).toBeNull()
+    expect(host.textContent).toBe("Ship the fix now")
+  })
+
+  test("a streaming link and inline code keep their text whole", () => {
+    const html = renderToStaticMarkup(<Markdown streaming text="Open https://example.com/a and run `cargo test` now" />)
+    expect(html).toContain(">https://example.com/a</a>")
+    expect(html).toContain(">cargo test</code>")
+    expect(html).toContain('<span data-stream-word="true">now</span>')
+  })
+
   test("reveal is live-only and both reduced-effects gates disable it", async () => {
     expect(renderToStaticMarkup(<Markdown text="Saved." />)).not.toContain("data-streaming")
     expect(renderToStaticMarkup(<Markdown streaming text="Live." />)).toContain("data-streaming")
     const css = await Bun.file(new URL("./streaming.css", import.meta.url)).text()
     expect(css).toContain("prefers-reduced-motion: reduce")
     expect(css).toContain("[data-reduced-effects] .markdown[data-streaming]")
+    expect(css).toContain(`[data-reduced-effects] .markdown[data-streaming] ${STREAM_WORD_SELECTOR}`)
     expect(css).not.toMatch(/transform:|height:|width:/)
   })
 })
