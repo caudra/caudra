@@ -84,6 +84,8 @@ const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw 
 const UNSHOWN_CHANGE: &str = "The file changed since the version you last saw. Caudra no longer stores that version, so it cannot show what changed.";
 const TOLD_EARLIER: &str = "an earlier call in this snippet found that the file changed since the version you last saw, and its answer tells what changed. Nothing was written. Read that answer, then make this edit in a new code call";
 const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
+/// What an open or a read says, before the reason, of a workbook a save would refuse.
+const SAVE_REFUSED: &str = "No edit saves while";
 const ERRORS_SEPARATOR: &str = ", ";
 const REFUSED_SEPARATOR: &str = "; ";
 /// The changed workbooks one turn start compares, each reported in a reminder of its own when
@@ -669,25 +671,24 @@ impl Session {
             sheets: called.sheets,
             preview: called.preview,
             tells: theirs.is_some(),
+            unsavable: called.save_refused.is_some(),
             ..Applied::default()
         };
         let edited = match called.outcome {
             Outcome::Opened(used) => {
                 let media = self.put(&current)?;
                 let opened = self.describe(target, &applied.sheets, &used, &called.dropped);
-                let text = told(opened, theirs);
+                let text = told(with_save_refusal(opened, called.save_refused), theirs);
                 return Ok(self.finish(call, target, media, applied, text));
             }
             Outcome::Read(read) => {
                 let media = self.put(&current)?;
-                let text = told(
-                    format!(
-                        "Read {} of {}.",
-                        named(read[RANGE_FIELD].as_str().unwrap_or_default()),
-                        quoted(&self.shown(&target.path))
-                    ),
-                    theirs,
+                let read_text = format!(
+                    "Read {} of {}.",
+                    named(read[RANGE_FIELD].as_str().unwrap_or_default()),
+                    quoted(&self.shown(&target.path))
                 );
+                let text = told(with_save_refusal(read_text, called.save_refused), theirs);
                 applied.read = Some(read);
                 return Ok(self.finish(call, target, media, applied, text));
             }
@@ -923,7 +924,7 @@ impl Session {
             Some(mut read) => {
                 read[PATH_FIELD] = json!(shown);
                 read[VERSION_FIELD] = json!(version);
-                if applied.tells {
+                if applied.tells || applied.unsavable {
                     read[NOTE_FIELD] = json!(text);
                 }
                 read
@@ -963,6 +964,14 @@ impl Session {
 fn told(text: String, theirs: Option<String>) -> String {
     match theirs {
         Some(theirs) => format!("{text}\n{theirs}"),
+        None => text,
+    }
+}
+
+/// `text`, then why a save of the workbook would be refused, when it would.
+fn with_save_refusal(text: String, refused: Option<SheetError>) -> String {
+    match refused {
+        Some(refused) => format!("{text} {SAVE_REFUSED} {refused}."),
         None => text,
     }
 }
@@ -1030,6 +1039,8 @@ struct Applied {
     /// Whether the text tells what the other side changed, or cells an edit left as they changed
     /// them.
     tells: bool,
+    /// Whether the text says why a save of the workbook would be refused.
+    unsavable: bool,
 }
 
 /// What a turn start found in the file of a workbook that no longer holds the version seen.
@@ -1225,7 +1236,10 @@ mod tests {
     use crate::code::runner::install;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::diff::{ChangeKind, FIRST_NOW};
-    use crate::code::sheet::engine::testing::{PROMPTLY, SHORT, SLOW, created, endless, slow};
+    use crate::code::sheet::engine::testing::{
+        KEPT_TERMS, PROMPTLY, SHORT, SLOW, created, endless, holding, slow, summed,
+        written_past_the_limit,
+    };
     #[cfg(target_os = "linux")]
     use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
     use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
@@ -2885,6 +2899,32 @@ try {
         let before = fs::read(project.path(BOOK)).unwrap();
         assert_eq!(project.call(input).unwrap_err(), expected);
         assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+    }
+
+    /// A workbook another program saved holding a formula a save writes past Excel's limits opens
+    /// and reads, each saying why no edit saves. An edit of another cell is refused naming that
+    /// formula's cell and writes nothing, and one that shortens the formula saves.
+    #[test_case(json!({"action": "open", "path": BOOK}) ; "an_open")]
+    #[test_case(json!({"action": "read", "book": BOOK, "range": "Q1!A1"}) ; "a_read")]
+    fn a_workbook_a_save_would_refuse_says_why_and_saves_once_an_edit_makes_it_fit(input: Value) {
+        let project = Project::new();
+        fs::write(project.path(BOOK), holding(&summed(KEPT_TERMS))).unwrap();
+        let (output, value) = project.call(input).unwrap();
+        let reason = format!("{SAVE_REFUSED} {}.", written_past_the_limit());
+        assert!(output.text.contains(&reason), "{}", output.text);
+        assert_eq!(value[NOTE_FIELD], json!(output.text));
+        let before = fs::read(project.path(BOOK)).unwrap();
+        assert_eq!(
+            project
+                .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!C1": 5}}))
+                .unwrap_err(),
+            written_past_the_limit()
+        );
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+        project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!A1": "=Q1!B3"}}))
+            .unwrap();
+        assert_ne!(fs::read(project.path(BOOK)).unwrap(), before);
     }
 
     #[cfg_attr(target_os = "linux", test_case(doubling(), SMALL, SheetError::MemoryLimit(SMALL_MEBIBYTES) ; "past_the_memory_cap"))]

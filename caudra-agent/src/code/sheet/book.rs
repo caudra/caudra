@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use super::address::{Rect, qualified, same_sheet, shown_sheet};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
-use super::formula::{self, Excess, Form};
+use super::formula::{self, Excess, Form, in_conditional_format, in_defined_name};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
-    MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named,
+    MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named, written,
 };
 
 const BOOK_NAME: &str = "workbook";
@@ -253,6 +253,12 @@ impl Book {
             .map_err(engine)
     }
 
+    /// Refuses the workbook while a save would write one of its formulas past Excel's limits,
+    /// naming where that formula is. A workbook that holds one still opens, reads and edits.
+    pub fn savable(&self) -> Result<(), SheetError> {
+        written::check(&self.model)
+    }
+
     /// Recalculates every formula, once the workbook is within the cell bound.
     pub fn evaluate(&mut self) -> Result<(), SheetError> {
         if self.model.get_all_cells().len() > MAX_CELLS {
@@ -294,8 +300,8 @@ impl Book {
             .unwrap_or_default()
     }
 
-    /// Writes `input` into a cell, refusing a formula past Excel's limits as typed or as IronCalc
-    /// keeps it, which a save writes and an open checks.
+    /// Writes `input` into a cell, refusing a formula past Excel's limits as typed, as IronCalc
+    /// keeps it, which an open checks, or as a save writes it.
     pub fn set(
         &mut self,
         sheet: u32,
@@ -316,12 +322,10 @@ impl Book {
             CellInput::Clear => self.model.set_user_input(sheet, row, column, String::new()),
         }
         .map_err(engine)?;
-        match self.kept_formula(sheet, row, column) {
-            Some(kept) => {
-                formula::check(kept, Form::Engine).map_err(|excess| excess.at(named(&at(self))))
-            }
-            None => Ok(()),
+        if let Some(kept) = self.kept_formula(sheet, row, column) {
+            formula::check(kept, Form::Engine).map_err(|excess| excess.at(named(&at(self))))?;
         }
+        written::check_cell(&self.model, sheet, row, column)
     }
 
     /// Writes typed `text` into a cell unchecked, as the web viewer's engine does, so tests can
@@ -483,11 +487,12 @@ fn style_key(style: &Style) -> String {
 
 /// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any: those
 /// its cells share, in the form IronCalc keeps them, its defined names', and its conditional
-/// formats', both as the file holds them. A workbook that loads thus saves unchanged.
+/// formats', both as the file holds them. A save may write them longer, which [`Book::savable`]
+/// checks.
 fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
     for name in &workbook.defined_names {
         formula::check(&name.formula, Form::A1)
-            .map_err(|excess| excess.at(format!("the defined name {}", named(&name.name))))?;
+            .map_err(|excess| excess.at(in_defined_name(&name.name)))?;
     }
     for sheet in &workbook.worksheets {
         for (index, shared) in sheet.shared_formulas.iter().enumerate() {
@@ -496,12 +501,8 @@ fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
         }
         for format in &sheet.conditional_formatting {
             for text in rule_formulas(&format.cf_rule) {
-                formula::check(text, Form::A1).map_err(|excess| {
-                    excess.at(format!(
-                        "a conditional format of sheet {}",
-                        named(&sheet.name)
-                    ))
-                })?;
+                formula::check(text, Form::A1)
+                    .map_err(|excess| excess.at(in_conditional_format(&sheet.name)))?;
             }
         }
     }
@@ -526,7 +527,7 @@ fn refused_cell(sheet: &Worksheet, index: usize, excess: Excess) -> SheetError {
 }
 
 /// The formulas IronCalc parses for a conditional format's rule.
-fn rule_formulas(rule: &CfRule) -> Vec<&str> {
+pub(super) fn rule_formulas(rule: &CfRule) -> Vec<&str> {
     fn formula(value: &Cfvo) -> Option<&str> {
         match value {
             Cfvo::Formula(text) => Some(text),

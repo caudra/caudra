@@ -16,6 +16,7 @@ use caudra_files::fs::confined::{self, Root};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
+use url::form_urlencoded;
 
 use super::files::{EMPTY_PATH, FileQuery, HashReply, STALE, hash, require_file};
 use super::{Access, ApiError, run, run_busy_as};
@@ -29,6 +30,10 @@ pub(crate) const SHEET_HASH_HEADER: HeaderName = HeaderName::from_static("x-caud
 /// The workbook's features the engine leaves out, such as `charts, pivot tables`, empty for none.
 pub(crate) const SHEET_DROPPED_HEADER: HeaderName =
     HeaderName::from_static("x-caudra-sheet-dropped");
+/// Why a save of the workbook would be refused, form-encoded, empty when it would not: a formula
+/// a save would write past Excel's limits.
+pub(crate) const SHEET_SAVE_REFUSED_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-save-refused");
 const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
@@ -41,6 +46,7 @@ pub(crate) struct Converted {
     bytes: Vec<u8>,
     hash: String,
     dropped: String,
+    save_refused: String,
 }
 
 impl IntoResponse for Converted {
@@ -51,6 +57,7 @@ impl IntoResponse for Converted {
                 (CACHE_CONTROL, NO_STORE.to_owned()),
                 (SHEET_HASH_HEADER, self.hash),
                 (SHEET_DROPPED_HEADER, self.dropped),
+                (SHEET_SAVE_REFUSED_HEADER, self.save_refused),
             ],
             self.bytes,
         )
@@ -75,6 +82,12 @@ pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
         bytes: opened.encoded,
         hash: hash(xlsx),
         dropped: opened.dropped.join(DROPPED_SEPARATOR),
+        save_refused: opened
+            .save_refused
+            .map(|refusal| {
+                form_urlencoded::byte_serialize(refusal.to_string().as_bytes()).collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -88,6 +101,7 @@ pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
         | SheetError::TooManyParts
         | SheetError::TooManyCells
         | SheetError::FormulaTooLong(_)
+        | SheetError::FormulaWrittenTooLong { .. }
         | SheetError::FormulaTooDeep(_)
         | SheetError::TimeLimit(_)
         | SheetError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,

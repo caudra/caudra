@@ -20,6 +20,7 @@ import {
   saveWorkbook,
   SHEET_DROPPED_HEADER,
   SHEET_HASH_HEADER,
+  SHEET_SAVE_REFUSED_HEADER,
   sheetUrl,
   writeFileBytes,
   type SheetTarget
@@ -39,6 +40,9 @@ const FILE: FileSource = { type: "file", path: RELATIVE_PATH, worktreeId: TREE.i
 const FILE_SHEET = `/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx`
 const BYTES = [1, 2, 3]
 const DROPPED = "charts, pivot tables"
+/** Why a save of the workbook would be refused, and the same text form-encoded as the server sends it. */
+const SAVE_REFUSAL = "the formula in 'Q+1'!A1 is 9359 characters as a save writes it"
+const SAVE_REFUSAL_FORM = "the+formula+in+%27Q%2B1%27%21A1+is+9359+characters+as+a+save+writes+it"
 const NOT_FOUND = "No such media"
 const DENIED = "Not this session's media"
 const PREVIEW = { sheet: "Q1", range: "A1:B2", rows: [["Item", "Cost"], ["Rent\nmonthly", "1200"]] }
@@ -88,7 +92,15 @@ describe("loadWorkbook", () => {
     expect([...loaded.bytes]).toEqual(BYTES)
     expect(loaded.hash).toBe(HASH)
     expect(loaded.dropped).toBe(DROPPED)
+    expect(loaded.saveRefused).toBe("")
     expect(paths).toEqual([sheetUrl(STORED.source, TARGET)])
+  })
+
+  test("a workbook whose save the server would refuse loads with why, decoded from the form the server sends", async () => {
+    const { send } = server(new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_SAVE_REFUSED_HEADER]: SAVE_REFUSAL_FORM } }))
+    const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
+
+    expect(loaded.saveRefused).toBe(SAVE_REFUSAL)
   })
 
   test("a version no saved session names yet loads from its file while the file holds it", async () => {

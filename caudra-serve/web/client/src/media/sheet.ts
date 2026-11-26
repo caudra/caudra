@@ -12,6 +12,8 @@ import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
 export const SHEET_HASH_HEADER = "x-caudra-sheet-hash"
 /** The workbook's features the engine leaves out, such as `charts, pivot tables`, empty for none. */
 export const SHEET_DROPPED_HEADER = "x-caudra-sheet-dropped"
+/** Why a save of the workbook would be refused, form-encoded, empty when it would not. */
+export const SHEET_SAVE_REFUSED_HEADER = "x-caudra-sheet-save-refused"
 /** The query field naming the version a save replaces. Without it, a save makes a new file. */
 export const EXPECTED_HASH_FIELD = "expected_hash"
 /** A save refused because the file is no longer the version it replaces, or because the file holds
@@ -38,6 +40,8 @@ const ONE_CELL = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/
 const PLAIN_SHEET_NAME = /^[A-Za-z_][\w.]*$/
 const SHEET_RANGE = /^(?:(?:([A-Za-z_][\w.]*)|'((?:[^']|'')+)')!)?([^:]+)(?::([^:]+))?$/
 const CELL_BREAKS = /[\t\r\n]+/g
+/** What a form-encoded value writes for a space. */
+const FORM_SPACE = "+"
 
 /** Where a workbook is read from: the worktree its file paths resolve in, the node and instance,
  * and the root session that shows a stored version. */
@@ -48,12 +52,13 @@ export interface SheetTarget {
   session?: string
 }
 
-/** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, and the
- * features the engine left out of it. */
+/** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, the features
+ * the engine left out of it, and why a save of it would be refused, empty when it would not. */
 export interface Workbook {
   bytes: Uint8Array
   hash: string
   dropped: string
+  saveRefused: string
 }
 
 /** A workbook file a view shows as it is on disk, which the view may save over. */
@@ -166,7 +171,12 @@ async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, se
 
 async function workbookOf(response: Response): Promise<Workbook> {
   const { headers } = response
-  return { bytes: new Uint8Array(await response.arrayBuffer()), hash: headers.get(SHEET_HASH_HEADER) ?? "", dropped: headers.get(SHEET_DROPPED_HEADER) ?? "" }
+  return {
+    bytes: new Uint8Array(await response.arrayBuffer()),
+    hash: headers.get(SHEET_HASH_HEADER) ?? "",
+    dropped: headers.get(SHEET_DROPPED_HEADER) ?? "",
+    saveRefused: decodeURIComponent((headers.get(SHEET_SAVE_REFUSED_HEADER) ?? "").replaceAll(FORM_SPACE, " ")),
+  }
 }
 
 /** The letters of the 1-based `column`: `A`, `Z`, `AA`. */

@@ -4,6 +4,9 @@ use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::symlink;
 
 use caudra_agent::code::sheet::book::{Book, CellInput};
+use caudra_agent::code::sheet::engine::testing::{
+    KEPT_TERMS, holding, summed, written_past_the_limit,
+};
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
 use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
 use http::header::CACHE_CONTROL;
@@ -19,7 +22,9 @@ use super::super::files::{STALE, hash};
 use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
 use crate::test_server::Reply;
-use crate::workbench::sheets::{LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, TAKEN};
+use crate::workbench::sheets::{
+    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN,
+};
 
 const BOOK: &str = "budget.xlsx";
 const COPY_BOOK: &str = "budget (copy).xlsx";
@@ -260,6 +265,32 @@ fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
         reply.body
     );
     let refusal = SheetError::FormulaTooDeep(TOTAL_IN_ENGINE.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+/// A workbook holding a formula a save writes past Excel's limits reaches the engine with why a
+/// save is refused, and a save that still holds the formula is refused for that reason.
+#[test]
+fn a_workbook_a_save_would_refuse_reaches_the_engine_with_why() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = holding(&summed(KEPT_TERMS));
+    fs::write(&file, &xlsx).unwrap();
+    let refusal = written_past_the_limit().to_string();
+
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+
+    assert_eq!(opened.status, StatusCode::OK);
+    let carried: String = form_urlencoded::byte_serialize(refusal.as_bytes()).collect();
+    assert_eq!(opened.headers[SHEET_SAVE_REFUSED_HEADER], carried.as_str());
+    let reply = save(&fixture, BOOK, &hash(&xlsx), opened.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
     assert!(reply.body.contains(&refusal), "{}", reply.body);
     assert_eq!(fs::read(&file).unwrap(), xlsx);
 }

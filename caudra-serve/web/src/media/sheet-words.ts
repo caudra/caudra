@@ -6,6 +6,8 @@ export const STORED_VERSION = "Read-only: a stored version"
 export const ON_A_PHONE = "Read-only on a phone"
 export const SHOWN_WITHOUT = "Shown without"
 export const WOULD_LOSE = "Read-only, since a save would lose them"
+/** What the view says, before the server's reason, of a workbook whose save the server refuses. */
+export const SAVE_REFUSED = "No edit saves while"
 export const AGENT_EDITING = "Agent is editing"
 export const STOP = "Stop"
 export const SAVED = "Saved"

@@ -44,6 +44,8 @@ pub enum Act {
 pub struct Called {
     /// The workbook's features a save would drop.
     pub dropped: Vec<String>,
+    /// Why a save of the workbook as an open or a read found it would be refused.
+    pub save_refused: Option<SheetError>,
     pub sheets: Vec<String>,
     pub preview: Option<SheetPreview>,
     /// What the other side changed since the version the call started from, told for the model:
@@ -91,17 +93,26 @@ pub(super) fn run(
 ) -> Result<(Called, Option<Vec<u8>>), SheetError> {
     let book = Book::load(current)?;
     let dropped: Vec<String> = book.dropped().iter().map(ToString::to_string).collect();
-    let (outcome, theirs) = match &job.act {
-        Act::Open => (Outcome::Opened(used(&book)), told(&book, base, &job.path)),
+    let (outcome, theirs, save_refused) = match &job.act {
+        Act::Open => (
+            Outcome::Opened(used(&book)),
+            told(&book, base, &job.path),
+            book.savable().err(),
+        ),
         Act::Read(range) => (
             Outcome::Read(edit::read(&book, range.as_deref())?),
             told(&book, base, &job.path),
+            book.savable().err(),
         ),
-        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None),
+        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None, None),
         Act::Edit(edits) => return edit_book(book, edits, base, &job, dropped),
     };
     let sheet = book.sheet(job.sheet.as_deref()).unwrap_or_default();
-    Ok((called(&book, sheet, dropped, theirs, outcome), None))
+    let called = Called {
+        save_refused,
+        ..called(&book, sheet, dropped, theirs, outcome)
+    };
+    Ok((called, None))
 }
 
 /// What a call found, with the preview of `sheet`.
@@ -114,6 +125,7 @@ fn called(
 ) -> Called {
     Called {
         dropped,
+        save_refused: None,
         sheets: book
             .sheet_names()
             .iter()
@@ -180,7 +192,7 @@ fn edit_book(
     let ours = changes(&before, &book.snapshot()?);
     let saved = match ours.is_empty() && job.in_place {
         true => None,
-        false => Some(super::reopenable(book.save()?)?),
+        false => Some(super::reopenable(&book)?),
     };
     let outcome = Outcome::Edited(edited(&book, &ours, &refused));
     Ok((called(&book, sheet, dropped, told, outcome), saved))

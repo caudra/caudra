@@ -61,6 +61,7 @@ import {
   REVERT_TITLE,
   SAVE_AS_COPY,
   SAVE_COPY,
+  SAVE_REFUSED,
   SAVED,
   SAVING,
   SHOWN_WITHOUT,
@@ -82,7 +83,7 @@ const NO_PATHS: ReadonlySet<string> = new Set()
  * state, which closes the cell a person is typing in and drops what they typed. */
 const Engine = memo(IronCalc)
 
-type Shown = { key: string; serial: number; model: Model; dropped: string }
+type Shown = { key: string; serial: number; model: Model; hash: string; dropped: string; saveRefused: string }
 type Loaded = Shown | { key: string; error: string }
 
 let engine: Promise<unknown> | null = null
@@ -105,7 +106,8 @@ function startEngine(): Promise<unknown> {
 
 /** A workbook in IronCalc, with the cells the call left shown while it loads. A `live` workbook is
  * the file as it is on disk: the view saves the person's edits to it, tells `onEdit` once it holds
- * edits the file lacks, and reloads the file when it changes. Any other workbook is read-only.
+ * edits the file lacks, and reloads the file when it changes. Until a save goes through, it also
+ * says why the server would refuse to save the workbook it loaded. Any other workbook is read-only.
  * While not `shown`, the view keeps the workbook and its edits but draws no grid.
  *
  * Beside the grid, the view lists the changes of the latest turn that wrote the workbook, or, for a
@@ -175,14 +177,14 @@ export default function SheetViewer({
     const previous = last.current?.key === key ? last.current : null
     const where = target()
     Promise.all([startEngine(), loadWorkbook(opened, where, mediaRequest, controller.signal)])
-      .then(([, { bytes, hash, dropped }]) => {
+      .then(([, { bytes, hash, dropped, saveRefused }]) => {
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
         const next = Model.fromBytes(bytes, LANGUAGE)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
         if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
-        setLoaded({ key, serial: ++loads, model: next, dropped })
+        setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused })
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
@@ -405,6 +407,7 @@ export default function SheetViewer({
                 ? AGENT_EDITING
                 : savedText(save)
   const revert = writes === null || live === null || model === null ? null : revertCheck(writes.outputs, { phone, agent: locked, unsaved: holding, disk: saver.version || null })
+  const saveRefused = workbook !== null && saver.version === workbook.hash ? workbook.saveRefused : ""
   const noted = notes !== undefined && live !== null
   return (
     <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
@@ -434,6 +437,11 @@ export default function SheetViewer({
           </button>
         )}
       </div>
+      {saveRefused && (
+        <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-save-refused">
+          {`${SAVE_REFUSED} ${saveRefused}.`}
+        </p>
+      )}
       {save.status === "conflict" && (
         <HeldEdits
           testId="sheet-conflict"

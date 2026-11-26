@@ -9,11 +9,15 @@ use std::process::{Command, ExitCode, Stdio, exit};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::testing::{PATH, SHEET, SHEET_PART, SHORT, created, set, slow, with_rows, with_sheet};
+use super::testing::{
+    KEPT_TERMS, PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, set, slow, summed,
+    with_rows, with_sheet, written_past_the_limit,
+};
 #[cfg(target_os = "linux")]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
 use crate::code::sheet::MAX_CELLS;
+use crate::code::sheet::book::CellInput;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
 /// The environment variable that has [`the_engine_process`] run the engine.
@@ -30,9 +34,6 @@ const OTHER_BUILD: &str = "caudra/0.0.1 (linux; x86_64; 0000000)";
 /// What IronCalc prints for a cell of a type it does not read.
 const PRINTED: &[u8] = b"Invalid type (d) in Q1!A1";
 const DATED_CELL: &str = "<c r=\"A1\" t=\"d\"><v>2024-01-31T00:00:00</v></c>";
-/// What `Q1!B3` and a `+` count as IronCalc keeps them in cell A1: `'Q1'!R[2]C[1]+`, the
-/// reference as one character.
-const KEPT_TERM_CHARS: usize = 7;
 /// More than a pipe holds unless its reader enlarged it.
 #[cfg(target_os = "linux")]
 const PAST_A_PIPE: usize = 4 * 1024 * 1024;
@@ -143,17 +144,60 @@ fn a_formula_kept_deeper_than_the_limits_is_refused() {
 }
 
 /// `Q1!B3` as often as the limits let in as typed and as IronCalc keeps it. A save writes each as
-/// `'Q1'!B3`, since `Q1` also names a cell, so the formula it writes is past the limit.
+/// `'Q1'!B3`, since `Q1` also names a cell, so the formula it writes is past the limit, and typing
+/// it is refused.
 #[test]
-fn a_formula_past_the_limits_as_a_save_writes_it_is_refused() {
-    let terms = vec![format!("{SHEET}!B3"); MAX_FORMULA_CHARS / KEPT_TERM_CHARS];
-    let typed = format!("={}", terms.join("+"));
+fn a_formula_past_the_limits_as_a_save_writes_it_is_refused_where_it_is_typed() {
+    let typed = summed(KEPT_TERMS);
+    let mut book = Book::load(&created()).unwrap();
+    assert_eq!(
+        book.set(0, 1, 1, &CellInput::Typed(typed.clone())),
+        Err(written_past_the_limit())
+    );
     assert_eq!(
         Engine::Entry(LIMITS)
             .call(set(json!({"Q1!A1": typed})), &created(), None, &never)
             .unwrap_err(),
-        SheetError::FormulaTooLong(format!("cell A1 of {SHEET_PART}"))
+        written_past_the_limit()
     );
+}
+
+/// A workbook another program saved holding in A1 a formula within the limits as the file holds
+/// it and as IronCalc keeps it, which a save writes past them. It opens and says why no save goes
+/// through, an edit of another cell is refused naming A1, and one that shortens A1's formula saves.
+#[test]
+fn a_workbook_holding_a_formula_a_save_writes_past_the_limits_opens_and_saves_once_it_fits() {
+    let xlsx = holding(&summed(KEPT_TERMS));
+    let engine = Engine::Entry(LIMITS);
+    assert_eq!(
+        engine.open(&xlsx).unwrap().save_refused,
+        Some(written_past_the_limit())
+    );
+    assert_eq!(
+        engine
+            .call(set(json!({"Q1!C1": 5})), &xlsx, None, &never)
+            .unwrap_err(),
+        written_past_the_limit()
+    );
+    let (_, saved) = engine
+        .call(set(json!({"Q1!A1": "=Q1!B3"})), &xlsx, None, &never)
+        .unwrap();
+    assert_eq!(engine.open(&saved.unwrap()).unwrap().save_refused, None);
+}
+
+/// A formula a save writes in exactly as many characters as the limit lets in opens, takes an edit
+/// of another cell and saves.
+#[test]
+fn a_formula_a_save_writes_at_the_limit_opens_and_saves() {
+    let terms = MAX_FORMULA_CHARS / WRITTEN_TERM_CHARS - 1;
+    let rest = MAX_FORMULA_CHARS - (terms * WRITTEN_TERM_CHARS - 1);
+    let xlsx = holding(&format!("{}+{}", summed(terms), "1".repeat(rest - 1)));
+    let engine = Engine::Entry(LIMITS);
+    assert_eq!(engine.open(&xlsx).unwrap().save_refused, None);
+    let (_, saved) = engine
+        .call(set(json!({"Q1!C1": 5})), &xlsx, None, &never)
+        .unwrap();
+    assert_eq!(engine.open(&saved.unwrap()).unwrap().save_refused, None);
 }
 
 /// A workbook with a cell fewer than the bound lets in, nearly all of them in one array formula
@@ -219,7 +263,7 @@ fn what_the_engine_prints_stays_before_its_answer() {
         "{}",
         String::from_utf8_lossy(&output)
     );
-    assert!(matches!(answer_of(&output), Ok(Answer::Opened(_))));
+    assert!(matches!(answer_of(&output), Ok(Answer::Opened { .. })));
     Engine::Entry(LIMITS).open(&dated).unwrap();
 }
 

@@ -10,7 +10,8 @@ use zip::{ZipArchive, ZipWriter};
 
 use super::process::MEBIBYTE;
 use super::{Act, CallJob, LIMITS, Limits};
-use crate::code::sheet::{Book, edit};
+use crate::code::sheet::formula::MAX_FORMULA_CHARS;
+use crate::code::sheet::{Book, SheetError, edit};
 
 pub const SHEET: &str = "Q1";
 pub const PATH: &str = "budget.xlsx";
@@ -41,6 +42,14 @@ const ENDLESS_ROWS: usize = 200;
 const REPEATED: usize = 30_000;
 /// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
 const DOUBLINGS: usize = 15;
+/// What `Q1!B3` and a `+` count as IronCalc keeps them in cell A1: `'Q1'!R[2]C[1]+`, the
+/// reference as one character.
+const KEPT_TERM_CHARS: usize = 7;
+/// The terms of `Q1!B3` that fit within the limit as IronCalc keeps them: 7,019 characters as
+/// typed, 9,359 as a save writes them.
+pub const KEPT_TERMS: usize = MAX_FORMULA_CHARS / KEPT_TERM_CHARS;
+/// What `Q1!B3` and a `+` count as a save writes them: `'Q1'!B3+`, since `Q1` also names a cell.
+pub const WRITTEN_TERM_CHARS: usize = 8;
 
 /// A new workbook of one empty sheet, [`SHEET`].
 pub fn created() -> Vec<u8> {
@@ -85,6 +94,25 @@ pub fn endless(xlsx: &[u8]) -> Vec<u8> {
         .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><f>{formula}</f></c></row>"))
         .collect();
     with_rows(xlsx, &rows)
+}
+
+/// `=Q1!B3+Q1!B3…`, `terms` of them.
+pub fn summed(terms: usize) -> String {
+    format!("={}", vec![format!("{SHEET}!B3"); terms].join("+"))
+}
+
+/// [`created`] with A1 holding `formula`, as another program saved it.
+pub fn holding(formula: &str) -> Vec<u8> {
+    let held = formula.trim_start_matches('=');
+    with_sheet(&created(), &format!("<c r=\"A1\"><f>{held}</f></c>"))
+}
+
+/// Why a save is refused while A1 holds [`summed`] [`KEPT_TERMS`].
+pub fn written_past_the_limit() -> SheetError {
+    SheetError::FormulaWrittenTooLong {
+        at: format!("{SHEET}!A1"),
+        chars: KEPT_TERMS * WRITTEN_TERM_CHARS - 1,
+    }
 }
 
 /// `xlsx` with its first sheet's part replaced by one holding `cells`, a row of `<c>` elements.

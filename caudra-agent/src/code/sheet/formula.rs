@@ -22,7 +22,9 @@ use super::{SheetError, named};
 pub const MAX_FORMULA_CHARS: usize = 8_192;
 /// The most levels of parentheses and braces a formula may nest, as in Excel.
 pub const MAX_FORMULA_NESTING: usize = 64;
-const FORMULA_START: char = '=';
+pub const FORMULA_START: char = '=';
+const IN_DEFINED_NAME: &str = "the defined name";
+const IN_CONDITIONAL_FORMAT: &str = "a conditional format of sheet";
 /// The signs IronCalc reads typed text after as a formula, sign included, unless it is a number.
 const SIGNS: [char; 2] = ['+', '-'];
 const STRING_QUOTE: char = '"';
@@ -273,6 +275,16 @@ fn reference(word: &str) -> bool {
         .is_some_and(str::is_empty)
 }
 
+/// Where the formula of the defined name `name` is, as prose shows it.
+pub fn in_defined_name(name: &str) -> String {
+    format!("{IN_DEFINED_NAME} {}", named(name))
+}
+
+/// Where the formula of a conditional format of the sheet `sheet` is, as prose shows it.
+pub fn in_conditional_format(sheet: &str) -> String {
+    format!("{IN_CONDITIONAL_FORMAT} {}", named(sheet))
+}
+
 /// Refuses a formula in `form`, without its leading `=`, past either limit.
 pub fn check(formula: &str, form: Form) -> Result<(), Excess> {
     let mut scan = FormulaScan::new(form);
@@ -416,7 +428,7 @@ impl PartScan<'_> {
         };
         held.scan.feed(text).map_err(|excess| {
             excess.at(match (&held.name, &self.cell) {
-                (Some(name), _) => format!("the defined name {}", named(name)),
+                (Some(name), _) => in_defined_name(name),
                 (None, Some(cell)) => format!("cell {} of {}", named(cell), named(self.part)),
                 (None, None) => named(self.part),
             })

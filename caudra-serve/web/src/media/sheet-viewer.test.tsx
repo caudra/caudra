@@ -21,7 +21,7 @@ import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
-import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, type LiveSheet } from "@/media/sheet"
+import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
 import { DATA_NOTE } from "@/sheet/ask"
 import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -57,6 +57,7 @@ import {
   REVERT_TITLE,
   SAVE_AS_COPY,
   SAVE_COPY,
+  SAVE_REFUSED,
   SAVED,
   SELECT,
   SHOWN_WITHOUT,
@@ -73,6 +74,9 @@ const DROPPED = "charts, pivot tables"
 const SERVER_ERROR = "The workbook did not convert."
 const STALE = "The file changed since it was read; reload it before saving"
 const EXISTS = "A file is already there."
+/** Why the server refuses to save the workbook while it holds a formula too long to save. */
+const SAVE_REFUSAL = "the formula in Q1!A1 is 9359 characters as a save writes it, longer than 8192, Excel's limit for one formula"
+const PAYLOAD_TOO_LARGE = 413
 const SETTLE_ROUNDS = 50
 const SESSION = "s"
 const PROMPT = "p"
@@ -180,9 +184,10 @@ function serve(...replies: Response[]) {
 type Saved = { path: string; base: string | null; bytes: number[] }
 
 /** The worktree's files, served as the workbook routes serve them: a save over a version the file
- * no longer holds is refused, and one without a version makes a new file. A write of bytes as they
- * are goes over the version it names, and the media store serves the stored versions a test puts
- * in it. A file whose bytes a test hashed takes that hash. */
+ * no longer holds is refused, and one without a version makes a new file. While `saveRefused`
+ * says why, a read carries it and a save is refused for it. A write of bytes as they are goes over
+ * the version it names, and the media store serves the stored versions a test puts in it. A file
+ * whose bytes a test hashed takes that hash. */
 class Disk {
   readonly files = new Map<string, { bytes: number[]; hash: string }>([[BOOK, { bytes: LOADED, hash: "h1" }]])
   readonly reads: string[] = []
@@ -192,6 +197,7 @@ class Disk {
   readonly fetched: string[] = []
   readonly hashes = new Map<string, string>()
   dropped = ""
+  saveRefused = ""
   private versions = 1
   private held: Promise<void> | null = null
 
@@ -240,7 +246,9 @@ class Disk {
     if (init.method !== "PUT") {
       this.reads.push(`${url.pathname}${url.search}`)
       return file
-        ? new Response(new Uint8Array(file.bytes), { headers: { [SHEET_HASH_HEADER]: file.hash, [SHEET_DROPPED_HEADER]: this.dropped } })
+        ? new Response(new Uint8Array(file.bytes), {
+            headers: { [SHEET_HASH_HEADER]: file.hash, [SHEET_DROPPED_HEADER]: this.dropped, [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(this.saveRefused) },
+          })
         : new Response(SERVER_ERROR, { status: 404 })
     }
     const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
@@ -249,6 +257,7 @@ class Disk {
     const saved = this.files.get(path)
     if (base === null) return saved ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
     if (saved?.hash !== base) return new Response(STALE, { status: 412 })
+    if (this.saveRefused) return new Response(this.saveRefused, { status: PAYLOAD_TOO_LARGE })
     return Response.json({ hash: this.write(path, bytes) })
   }
 }
@@ -278,6 +287,7 @@ const engine = () => document.querySelector('[data-testid="engine"]')
 const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
 const kept = () => document.querySelector('[data-testid="sheet-kept"]')
+const refusedSave = () => document.querySelector('[data-testid="sheet-save-refused"]')?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
 
@@ -702,6 +712,24 @@ test("an edit made just before an agent turn makes the view read-only is saved",
   await elapse(SAVE_DELAY_MS)
   expect(canEdit()).toBe(false)
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+test("a workbook the server would refuse to save says why and stays editable, a save that still holds the formula is not saved, and the notice goes once one is", async () => {
+  const disk = new Disk()
+  disk.saveRefused = SAVE_REFUSAL
+  await opened(disk)
+  expect([refusedSave(), status(), canEdit()]).toEqual([`${SAVE_REFUSED} ${SAVE_REFUSAL}.`, SAVED, true])
+
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect(status()).toBe(`${NOT_SAVED}: ${SAVE_REFUSAL}`)
+  expect(disk.files.get(BOOK)?.bytes).toEqual(LOADED)
+
+  disk.saveRefused = ""
+  await act(async () => button(RETRY).click())
+  await settle()
+  expect([refusedSave(), status()]).toEqual([undefined, SAVED])
+  expect(disk.files.get(BOOK)?.bytes).toEqual([...LOADED, 7])
 })
 
 test.each<[string, (disk: Disk) => void, string]>([

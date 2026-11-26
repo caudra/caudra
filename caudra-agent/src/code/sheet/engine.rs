@@ -83,8 +83,12 @@ enum Job {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Answer {
-    /// The features the encoding leaves out. Gives the encoding.
-    Opened(Vec<String>),
+    /// The features the encoding leaves out, and why a save of the workbook would be refused.
+    /// Gives the encoding.
+    Opened {
+        dropped: Vec<String>,
+        save_refused: Option<SheetError>,
+    },
     /// The features a save would drop.
     Inspected(Vec<String>),
     /// Gives the `.xlsx` file.
@@ -103,6 +107,9 @@ pub struct Opened {
     pub encoded: Vec<u8>,
     /// Its features the encoding leaves out.
     pub dropped: Vec<String>,
+    /// Why a save of the workbook as it is would be refused: a formula a save would write past
+    /// Excel's limits.
+    pub save_refused: Option<SheetError>,
 }
 
 impl Engine {
@@ -118,7 +125,17 @@ impl Engine {
     /// `xlsx` in the engine's encoding, once it passed the bounds.
     pub fn open(&self, xlsx: &[u8]) -> Result<Opened, SheetError> {
         match self.run(Job::Open, &[xlsx], &never)? {
-            (Answer::Opened(dropped), Some(encoded)) => Ok(Opened { encoded, dropped }),
+            (
+                Answer::Opened {
+                    dropped,
+                    save_refused,
+                },
+                Some(encoded),
+            ) => Ok(Opened {
+                encoded,
+                dropped,
+                save_refused,
+            }),
             _ => Err(mismatched()),
         }
     }
@@ -224,7 +241,14 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
                 });
             }
             let dropped = book.dropped().iter().map(ToString::to_string).collect();
-            Ok((Answer::Opened(dropped), Some(encoded)))
+            let save_refused = book.savable().err();
+            Ok((
+                Answer::Opened {
+                    dropped,
+                    save_refused,
+                },
+                Some(encoded),
+            ))
         }
         (Job::Inspect, [xlsx]) => {
             let dropped = archive::inspect(xlsx)?
@@ -234,7 +258,7 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
             Ok((Answer::Inspected(dropped), None))
         }
         (Job::Save, [encoded]) => {
-            let xlsx = reopenable(Book::from_bytes(encoded)?.save()?)?;
+            let xlsx = reopenable(&Book::from_bytes(encoded)?)?;
             Ok((Answer::Saved, Some(xlsx)))
         }
         (Job::Call(job), [current, base @ ..]) if base.len() <= 1 => {
@@ -253,9 +277,11 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
     }
 }
 
-/// `xlsx` once it is a file the bounds let open again: IronCalc may write a formula back longer
-/// or deeper than the one it read.
-fn reopenable(xlsx: Vec<u8>) -> Result<Vec<u8>, SheetError> {
+/// `book` as an `.xlsx` file the bounds let open again, refused first, naming the formula, while a
+/// save would write one past Excel's limits. The file is checked too, as the last guard.
+fn reopenable(book: &Book) -> Result<Vec<u8>, SheetError> {
+    book.savable()?;
+    let xlsx = book.save()?;
     within_bound(xlsx.len() as u64)?;
     archive::inspect(&xlsx)?;
     Ok(xlsx)

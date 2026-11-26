@@ -11,6 +11,7 @@ pub mod formula;
 pub mod grid;
 pub mod output;
 pub mod versions;
+mod written;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -132,6 +133,11 @@ pub enum SheetError {
         "the formula in {0} is longer than {MAX_FORMULA_CHARS} characters, Excel's limit for one formula"
     )]
     FormulaTooLong(String),
+    /// Where the formula is, as prose shows it, and its characters as a save writes it.
+    #[error(
+        "the formula in {at} is {chars} characters as a save writes it, longer than {MAX_FORMULA_CHARS}, Excel's limit for one formula"
+    )]
+    FormulaWrittenTooLong { at: String, chars: usize },
     /// Where the formula is, as prose shows it.
     #[error(
         "the formula in {0} nests parentheses and braces more than {MAX_FORMULA_NESTING} levels deep, Excel's limit for one formula"
