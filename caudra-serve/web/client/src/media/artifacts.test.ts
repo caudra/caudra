@@ -8,11 +8,13 @@ import {
   autoOpens,
   selectArtifact,
   sessionArtifacts,
+  shownChoice,
+  versionChoice,
   watchArtifacts,
   type ArtifactWatch,
   type AutoOpen
 } from "./artifacts"
-import type { MediaItem } from "./model"
+import { itemMedia, type MediaItem } from "./model"
 
 const SESSION = "session"
 const OTHER_SESSION = "other"
@@ -66,7 +68,7 @@ describe("sessionArtifacts", () => {
   })
 
   test("a page rendered again unchanged adds no version", () => {
-    expect(sessionArtifacts([page("1", FIRST), page("2", FIRST)])[0].versions.map((version) => version.origin)).toEqual(["1"])
+    expect(sessionArtifacts([page("1", FIRST), page("2", FIRST)])[0].versions.map((version) => version.origins)).toEqual([["1", "2"]])
   })
 
   test("untitled pages and stored images each stand alone", () => {
@@ -96,7 +98,7 @@ describe("sessionArtifacts", () => {
   test("a project file is one artifact without a hash", () => {
     const write = tool("1", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)
     const [artifact] = sessionArtifacts([write, tool("2", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)])
-    expect(artifact).toMatchObject({ kind: "csv", versions: [{ hash: null, origin: "1" }] })
+    expect(artifact).toMatchObject({ kind: "csv", versions: [{ hash: null, origins: ["1", "2"] }] })
   })
 })
 
@@ -116,8 +118,35 @@ describe("selectArtifact", () => {
     expect(selectArtifact(artifacts, {})).toMatchObject({ artifact: { title: REPORT }, version: 1 })
   })
 
-  test.each([{ media: FOURTH }, { artifact: "page:Missing" }])("an unknown choice selects nothing", (choice) => {
+  test.each([{ media: FOURTH }, { artifact: "page:Missing" }, { artifact: `media:${SECOND}`, media: FIRST }])("an unknown choice selects nothing", (choice) => {
     expect(selectArtifact(artifacts, choice)).toBeNull()
+  })
+
+  describe("a version a call showed", () => {
+    const back = [drawing("1", FIRST), drawing("2", SECOND), drawing("3", FIRST), drawing("4", FIRST, FLOW_PATH, "read")]
+    const history = sessionArtifacts(back)
+
+    test.each([
+      ["the first of two alike", "1", 0],
+      ["the one between", "2", 1],
+      ["the second of two alike", "3", 2],
+      ["one read again unchanged", "4", 2]
+    ])("opens at its own place in the history: %s", (_, key, version) => {
+      const entry = back.find((item) => item.key === key)!
+      expect(selectArtifact(history, shownChoice(itemMedia(entry)[0], key))).toMatchObject({ version, pinned: true })
+    })
+
+    test("opens in its own artifact when another holds the same bytes", () => {
+      const twins = [drawing("1", FIRST), drawing("2", FIRST, MAP_PATH)]
+      const choice = shownChoice(itemMedia(twins[0])[0], "1")
+      expect(selectArtifact(sessionArtifacts(twins), choice)).toMatchObject({ artifact: { id: `drawing:${FLOW_PATH}` }, version: 0 })
+    })
+
+    test("each version chosen in the panel opens again as itself", () => {
+      const [artifact] = history
+      expect(artifact.versions.map((_, version) => selectArtifact(history, versionChoice(artifact, version))?.version)).toEqual([0, 1, 2])
+      expect(versionChoice(artifact, 2)).toEqual({ artifact: artifact.id, media: undefined, origin: undefined })
+    })
   })
 })
 

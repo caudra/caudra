@@ -8,8 +8,9 @@ export interface ArtifactVersion {
   /** The stored media's content hash, which a link pins the version by. Null for a project file,
    * which shows the file as it is now. */
   hash: string | null
-  /** The transcript item that showed it. */
-  origin: string
+  /** The keys of the transcript items that showed it while it was the latest, the one that made it
+   * first. */
+  origins: string[]
 }
 
 /** What a session made or was given, once however often it was shown, with its versions oldest
@@ -24,11 +25,13 @@ export interface Artifact {
   versions: ArtifactVersion[]
 }
 
-/** Which artifact and version a panel shows: a `media` hash pins a version, an `artifact` id
- * follows that artifact's latest version, and neither follows the artifact changed last. */
+/** Which artifact and version a panel shows: a `media` hash pins a version, of `artifact` when it
+ * names one, and among versions alike the one the transcript item `origin` showed. An `artifact` id
+ * alone follows that artifact's latest version, and neither follows the artifact changed last. */
 export interface ArtifactChoice {
   artifact?: string
   media?: string
+  origin?: string
 }
 
 export interface ArtifactSelection {
@@ -58,6 +61,8 @@ export interface AutoOpen {
 }
 
 export const ARTIFACTS_PANEL = "preview"
+/** Spread under a new choice, so that nothing of the address's choice before it stays. */
+export const CLEARED_ARTIFACT_CHOICE: Record<keyof ArtifactChoice, undefined> = { artifact: undefined, media: undefined, origin: undefined }
 const CLOSED_PANEL = "chat"
 const PAGE_PREFIX = "page:"
 const SHEET_PREFIX = "sheet:"
@@ -112,26 +117,44 @@ export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
       const id = artifactId(item)
       if (id === null) continue
       const hash = item.source?.type === "media" ? item.source.sha256 : null
-      const version = { item, hash, origin: entry.key }
+      const version = { item, hash, origins: [entry.key] }
       const known = byId.get(id)
+      const latest = known?.versions.at(-1)
       if (!known) byId.set(id, { id, kind: item.kind, title: item.title, versions: [version] })
-      else if (hash !== null && known.versions.at(-1)?.hash !== hash) known.versions.push(version)
+      else if (hash !== null && latest?.hash !== hash) known.versions.push(version)
+      else if (latest?.origins.at(-1) !== entry.key) latest?.origins.push(entry.key)
       changed.set(id, position)
     }
   })
   return [...byId.values()].sort((first, second) => changed.get(second.id)! - changed.get(first.id)!)
 }
 
-export function selectArtifact(artifacts: readonly Artifact[], { artifact, media }: ArtifactChoice): ArtifactSelection | null {
-  if (media !== undefined) {
-    for (const candidate of artifacts) {
-      const version = candidate.versions.findLastIndex((entry) => entry.hash === media)
-      if (version >= 0) return { artifact: candidate, version, pinned: true }
-    }
-    return null
+export function selectArtifact(artifacts: readonly Artifact[], { artifact, media, origin }: ArtifactChoice): ArtifactSelection | null {
+  const candidates = artifact === undefined ? artifacts : artifacts.filter((candidate) => candidate.id === artifact)
+  if (media === undefined) {
+    const chosen = candidates[0]
+    return chosen ? { artifact: chosen, version: chosen.versions.length - 1, pinned: false } : null
   }
-  const chosen = artifact === undefined ? artifacts[0] : artifacts.find((candidate) => candidate.id === artifact)
-  return chosen ? { artifact: chosen, version: chosen.versions.length - 1, pinned: false } : null
+  for (const candidate of candidates) {
+    const shown = candidate.versions.findLastIndex((entry) => entry.hash === media && origin !== undefined && entry.origins.includes(origin))
+    const version = shown >= 0 ? shown : candidate.versions.findLastIndex((entry) => entry.hash === media)
+    if (version >= 0) return { artifact: candidate, version, pinned: true }
+  }
+  return null
+}
+
+/** The choice that shows the version of `item` that the transcript item `origin` showed. */
+export function shownChoice(item: MediaItem, origin: string): ArtifactChoice {
+  return { artifact: artifactId(item) ?? undefined, media: item.source?.type === "media" ? item.source.sha256 : undefined, origin }
+}
+
+/** The choice that shows `artifact` at its `version`th version: the latest follows the artifact, and
+ * an earlier one stays pinned. */
+export function versionChoice({ id, versions }: Artifact, version: number): ArtifactChoice {
+  const { hash, origins } = versions[version]
+  return version === versions.length - 1 || hash === null
+    ? { ...CLEARED_ARTIFACT_CHOICE, artifact: id }
+    : { artifact: id, media: hash, origin: origins[0] }
 }
 
 /** The watch after the session's last turn reads as `turn`, and the media its tool calls showed

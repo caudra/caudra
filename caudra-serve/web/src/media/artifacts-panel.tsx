@@ -8,7 +8,7 @@ import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { randomId } from "@/lib/random-id"
-import { ARTIFACTS_PANEL, artifactFileName, selectArtifact, sessionArtifacts, type Artifact } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtifact, sessionArtifacts, versionChoice, type Artifact } from "@/media/artifacts"
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { liveSheet, previewText } from "@/media/sheet"
@@ -65,7 +65,7 @@ export default function ArtifactsPanel() {
   const live = selection?.pinned === false ? onDisk : null
   const show = (artifact: Artifact) => {
     setListing(false)
-    setPanel(ARTIFACTS_PANEL, { artifact: artifact.id, media: undefined })
+    setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: artifact.id })
   }
   const body = (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel" {...{ [ARTIFACTS_PANEL_ATTRIBUTE]: "" }}>
@@ -81,14 +81,10 @@ export default function ArtifactsPanel() {
                 aria-label="Version"
                 className="h-8 rounded-md border bg-background px-2 text-xs"
                 value={selection.version}
-                onChange={(event) => {
-                  const chosen = Number(event.target.value)
-                  const latest = chosen === selection.artifact.versions.length - 1
-                  setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
-                }}
+                onChange={(event) => setPanel(ARTIFACTS_PANEL, versionChoice(selection.artifact, Number(event.target.value)))}
               >
-                {selection.artifact.versions.map((entry, index) => (
-                  <option key={entry.origin} value={index}>
+                {selection.artifact.versions.map((_, index) => (
+                  <option key={index} value={index}>
                     {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
                   </option>
                 ))}
@@ -105,7 +101,7 @@ export default function ArtifactsPanel() {
         <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
       ) : item ? (
         <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
-          <Preview key={live ? selection?.artifact.id : version ? `${selection?.artifact.id}:${version.origin}` : search.media} item={item} live={live} />
+          <Preview key={live ? selection?.artifact.id : version ? `${selection?.artifact.id}:${selection?.version}:${version.origins[0]}` : search.media} item={item} live={live} />
         </Suspense>
       ) : (
         <p className="media-placeholder" role="status">

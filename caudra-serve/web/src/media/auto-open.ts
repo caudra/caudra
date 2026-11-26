@@ -3,7 +3,7 @@ import { useContext, useEffect, useEffectEvent, useRef } from "react"
 import { usePanel } from "#web/router"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
-import { ARTIFACTS_PANEL, artifactId, autoOpens, watchArtifacts, type ArtifactWatch } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactId, autoOpens, watchArtifacts, type ArtifactWatch } from "@/media/artifacts"
 import type { MediaItem } from "@/media/model"
 import { StoreContext } from "@/store"
 import { useArtifactsAutoOpen } from "./auto-open-setting"
@@ -32,7 +32,7 @@ export function useArtifactAutoOpen(phone: boolean) {
     const id = artifactId(fresh.at(-1)!)
     const busy = search.media !== undefined || document.querySelector(BUSY) !== null
     if (id && autoOpens({ enabled, phone, panel, busy, dismissed: turn !== null && dismissed.current === turn }))
-      setPanel(ARTIFACTS_PANEL, { artifact: id, media: undefined })
+      setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: id })
   })
 
   useEffect(() => {

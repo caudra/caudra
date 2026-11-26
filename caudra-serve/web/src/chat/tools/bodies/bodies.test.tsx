@@ -26,6 +26,7 @@ import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, REDUCTION_LABELS
 import { PRINTED, RETURNED } from "@/chat/tools/nested"
 import { MAX_NESTING, PAGE_ENTRIES, TOO_DEEP, type OutputOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
+import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { EDIT } from "#web/diff/fixtures"
@@ -319,7 +320,24 @@ describe("bodies", () => {
     expect([...grid.querySelectorAll("tbody th")].map((cell) => cell.textContent)).toEqual(["1", "2", "3"])
     expect(container.querySelector("figcaption span")?.textContent).toBe("budget.xlsx · Q1!A1:C3")
     await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
-    expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Sheet.media.sha256 })
+    expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `sheet:${output.Sheet.path}`, media: output.Sheet.media.sha256, origin: "sheet" })
+  })
+
+  test("a sheet call inside a batch opens the version that the batch's row showed", async () => {
+    const output: ToolOutput = JSON.parse(readFileSync(new URL("Sheet.json", fixtures), "utf8")).output
+    const row = "tool:batch"
+    const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+    await router.load()
+    const container = mount(
+      <RouterContextProvider router={router}>
+        <CallDecisionContext value={{ key: row, id: "batch", decisions: [] }}>
+          <OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, tool: "sheet", output }], text: "" } }} scope={row} />
+        </CallDecisionContext>
+      </RouterContextProvider>
+    )
+    await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
+
+    expect(router.state.location.search).toMatchObject({ origin: row })
   })
 
   describe("a drawing call", () => {
@@ -373,7 +391,7 @@ describe("bodies", () => {
       expect(width * height * config.scale(width, height) ** 2).toBeCloseTo(CARD_PIXELS)
       expect(container.querySelector("figcaption span")?.textContent).toBe("flow.excalidraw")
       await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
-      expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Drawing.media.sha256 })
+      expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `drawing:${output.Drawing.path}`, media: output.Drawing.media.sha256, origin: "drawing" })
     })
 
     test("says why in place of a picture of a version that does not draw", async () => {

@@ -1,3 +1,4 @@
+import type { ArtifactChoice } from "@/media/artifacts"
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
 
@@ -20,17 +21,13 @@ export const CLEARED_SEARCH_LINK: Record<keyof SearchLink, undefined> = {
   word: undefined,
   ignored: undefined,
 }
-export interface PanelSearch extends SearchLink {
+export interface PanelSearch extends SearchLink, ArtifactChoice {
   panel?: PanelSelection
   /** A file to open in a tab, with an optional `:line`. */
   file?: string
   /** A changed file whose diff opens in a tab, staged with `staged`. */
   diff?: string
   staged?: true
-  /** The media hash of the artifact version the Artifacts panel shows, pinned. */
-  media?: string
-  /** The artifact whose latest version the Artifacts panel shows. */
-  artifact?: string
   task?: string
   /** The docs page and section the Docs panel shows. Never the fragment,
    * which carries sign-in codes. */
@@ -58,7 +55,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   if (isPanel(search.panel)) result.panel = search.panel
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["task", "doc", "section", "artifact"] as const) {
+  for (const key of ["task", "doc", "section", "artifact", "origin"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }

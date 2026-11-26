@@ -152,6 +152,18 @@ test("a chat card's hash pins its version until Show latest", async () => {
   expect(router.state.location.search).not.toHaveProperty("media")
 })
 
+test("a version picked from the menu stays picked when a later version holds the same bytes", async () => {
+  const { router } = await mount("", [sheetCall("1", FIRST), sheetCall("2", SECOND), sheetCall("3", FIRST)])
+  await act(async () => {
+    version()!.value = "0"
+    version()!.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  await settled(() => router.state.location.search.media === FIRST)
+
+  expect(version()?.value).toBe("0")
+  expect(router.state.location.search).toMatchObject({ artifact: `sheet:${BOOK.path}`, origin: "1" })
+})
+
 test("the list names each artifact once and opens the one picked", async () => {
   const { router } = await mount("")
   await click(`${ARTIFACTS} (2)`)

@@ -3,9 +3,10 @@ import { PanelRightIcon } from "lucide-react"
 
 import { FileLink } from "#web/chat/file-link"
 import { Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import type { Runner } from "@/chat/tools/nested"
 import { Button } from "#web/components/ui/button"
 import { useShowPanel } from "#web/router"
-import { ARTIFACTS_PANEL } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, shownChoice } from "@/media/artifacts"
 import { captionLine, savedImageNote } from "#web/media/caption"
 import { useMedia } from "#web/media/context"
 import { drawingMedia, outputMedia, type MediaItem } from "@/media/model"
@@ -17,8 +18,9 @@ const DrawingThumbnail = lazy(() => import("#web/media/drawing-thumbnail"))
 
 export const OPEN_IN_ARTIFACTS = "Open in Artifacts"
 
-/** A button that shows the stored version whose hash is `media` in the Artifacts panel. */
-function OpenInArtifacts({ media }: { media: string }) {
+/** A button that shows, in the Artifacts panel, the version of `item` that the call drawn under
+ * `scope` showed: as its own transcript item, or within the outermost call `runner` names. */
+function OpenInArtifacts({ item, scope, runner }: { item: MediaItem; scope: string; runner?: Runner }) {
   const showPanel = useShowPanel()
   return (
     <Button
@@ -26,7 +28,7 @@ function OpenInArtifacts({ media }: { media: string }) {
       size="xs"
       variant="outline"
       className="pointer-coarse:min-h-11"
-      onClick={() => showPanel(ARTIFACTS_PANEL, { media, artifact: undefined })}
+      onClick={() => showPanel(ARTIFACTS_PANEL, shownChoice(item, runner?.key ?? scope))}
     >
       <PanelRightIcon aria-hidden />
       {OPEN_IN_ARTIFACTS}
@@ -102,7 +104,7 @@ export function HtmlBody({ value }: BodyProps<OutputOf<"HtmlRender">>) {
 
 /** A workbook as a `sheet` call left it: the top left of the sheet it named, the call's note, and
  * a button that shows that version in the Artifacts panel. */
-export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
+export function SheetBody({ value, scope, runner }: BodyProps<OutputOf<"Sheet">>) {
   const [item] = outputMedia({ Sheet: value })
   return (
     <>
@@ -112,7 +114,7 @@ export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
           <span className="min-w-0 truncate" title={value.path}>
             {value.preview ? `${item.title} · ${previewRange(value.preview)}` : item.title}
           </span>
-          <OpenInArtifacts media={value.media.sha256} />
+          <OpenInArtifacts item={item} scope={scope} runner={runner} />
         </figcaption>
       </figure>
       {value.text && <Text text={value.text} />}
@@ -123,7 +125,7 @@ export function SheetBody({ value }: BodyProps<OutputOf<"Sheet">>) {
 /** A drawing as a `drawing` call read or left it: a picture of that version, framed on the area the
  * call asked to show, its note, and a button that shows that version in the Artifacts panel. The
  * card's header counts the elements the call touched. */
-export function DrawingBody({ value }: BodyProps<OutputOf<"Drawing">>) {
+export function DrawingBody({ value, scope, runner }: BodyProps<OutputOf<"Drawing">>) {
   const item = drawingMedia(value)
   return (
     <>
@@ -135,7 +137,7 @@ export function DrawingBody({ value }: BodyProps<OutputOf<"Drawing">>) {
           <span className="min-w-0 truncate" title={value.path}>
             {item.title}
           </span>
-          <OpenInArtifacts media={value.media.sha256} />
+          <OpenInArtifacts item={item} scope={scope} runner={runner} />
         </figcaption>
       </figure>
       {value.text && <Text text={value.text} />}
