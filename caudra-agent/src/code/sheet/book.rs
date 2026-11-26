@@ -213,15 +213,7 @@ impl Book {
         }
         let workbook: Workbook =
             bitcode::decode(bytes).map_err(|error| engine(format!("{UNDECODABLE}: {error}")))?;
-        let cells = workbook
-            .worksheets
-            .iter()
-            .flat_map(|sheet| sheet.sheet_data.cells())
-            .take(MAX_CELLS + 1)
-            .count();
-        if cells > MAX_CELLS {
-            return Err(SheetError::TooManyCells);
-        }
+        within_cell_bound(&workbook)?;
         check_formulas(&workbook)?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, Vec::new());
@@ -259,13 +251,13 @@ impl Book {
         written::check(&self.model)
     }
 
-    /// Recalculates every formula, once the workbook is within the cell bound.
+    /// Recalculates every formula, once the workbook is within the cell bound, and refuses it
+    /// when the cells its array formulas fill as they compute take it past the bound, as the next
+    /// evaluation, an edit's or a save's, would.
     pub fn evaluate(&mut self) -> Result<(), SheetError> {
-        if self.model.get_all_cells().len() > MAX_CELLS {
-            return Err(SheetError::TooManyCells);
-        }
+        within_cell_bound(&self.model.workbook)?;
         self.model.evaluate();
-        Ok(())
+        within_cell_bound(&self.model.workbook)
     }
 
     pub fn sheet_names(&self) -> Vec<String> {
@@ -483,6 +475,21 @@ fn style_key(style: &Style) -> String {
         .unwrap_or_default()
         .hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// Refuses `workbook` when it holds more than [`MAX_CELLS`] cells, counting none past the first
+/// one over.
+fn within_cell_bound(workbook: &Workbook) -> Result<(), SheetError> {
+    let cells = workbook
+        .worksheets
+        .iter()
+        .flat_map(|sheet| sheet.sheet_data.cells())
+        .take(MAX_CELLS + 1)
+        .count();
+    match cells > MAX_CELLS {
+        true => Err(SheetError::TooManyCells),
+        false => Ok(()),
+    }
 }
 
 /// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any: those

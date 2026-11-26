@@ -230,6 +230,25 @@ fn a_workbook_within_the_cell_bound_with_a_large_array_formula_opens_and_saves(e
     assert!(saved.is_some());
 }
 
+/// A workbook whose cells and array formula each stay within the cell bound, a cell past half of
+/// it down column A and a formula over as many down column B, holds more than the bound once the
+/// formula fills its range as it computes: it is refused as it opens, as its next edit or save
+/// would be.
+#[test]
+fn a_workbook_an_array_formula_takes_past_the_cell_bound_is_refused_as_it_opens() {
+    let last = MAX_CELLS / 2 + 1;
+    let plain: String = (2..=last)
+        .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c></row>"))
+        .collect();
+    let rows = format!(
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B{last}\">ROW(C1:C{last})</f><v>1</v></c></row>{plain}"
+    );
+    assert_eq!(
+        Engine::InProcess.open(&with_rows(&created(), &rows)).err(),
+        Some(SheetError::TooManyCells)
+    );
+}
+
 #[test]
 fn a_workbook_computing_past_the_time_limit_is_refused() {
     assert_eq!(
