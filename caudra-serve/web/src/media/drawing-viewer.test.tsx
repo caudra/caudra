@@ -170,6 +170,16 @@ test("a drawing the package's restore would cut shows its file's text and names 
   expect(shownDrawings.pictures).toEqual([])
 })
 
+test("a drawing whose text the package's restore would delete shows its file's text and names the text", async () => {
+  shownDrawings.deletes = "label"
+  const contents = drawing([BOX, { ...BOX, id: "label", type: "text", text: "hi" }])
+  mount(FILE_ITEM, snapshot(contents))
+  await settled(() => fileText() !== undefined)
+
+  expect(status()).toBe(shownAsText(`${RESTORE_CUTS} 1 element: "label"`))
+  expect(shownDrawings.pictures).toEqual([])
+})
+
 test("a drawing whose export fails shows its file's text and why, with no Retry", async () => {
   shownDrawings.exportError = "couldn't export to blob"
   const contents = drawing([BOX])

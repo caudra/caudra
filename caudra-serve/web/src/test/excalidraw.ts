@@ -34,17 +34,20 @@ const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${f
  * of each restore, and the font families it registers as the package registers its own, one each of
  * a family this page serves, a local one, one whose files this page lacks, and one from another
  * origin. While `exportError` is set, every export fails with it; while `unreadable` is set, restore
- * drops the element of that id as one it cannot read; while `pixelBytes` is set, each picture holds
- * that many bytes more for each pixel of its canvas, as a photo's would; while `area` is set, every
- * element's bounds are that area of the scene; while `paintErrors` is set, each export fails to
- * paint that many elements, as the patched package counts them; and while `unloadable` is set, the
- * export fails to load the image file of that id, as a browser may fail one that decoded before. */
+ * drops the element of that id as one it cannot read; while `deletes` is set, restore deletes the
+ * element of that id, as the pinned one deletes one too small to see; while `pixelBytes` is set,
+ * each picture holds that many bytes more for each pixel of its canvas, as a photo's would; while
+ * `area` is set, every element's bounds are that area of the scene; while `paintErrors` is set, each
+ * export fails to paint that many elements, as the patched package counts them; and while
+ * `unloadable` is set, the export fails to load the image file of that id, as a browser may fail one
+ * that decoded before. */
 export const shownDrawings: {
   pictures: Picture[]
   restores: Restore[]
   fonts: Map<string, Family>
   exportError?: string
   unreadable?: string
+  deletes?: string
   pixelBytes?: number
   area?: { width: number; height: number }
   paintErrors?: number
@@ -64,7 +67,7 @@ export const shownDrawings: {
 export function resetShownDrawings(): void {
   shownDrawings.pictures.length = 0
   shownDrawings.restores.length = 0
-  for (const setting of ["exportError", "unreadable", "pixelBytes", "area", "paintErrors", "unloadable"] as const) delete shownDrawings[setting]
+  for (const setting of ["exportError", "unreadable", "deletes", "pixelBytes", "area", "paintErrors", "unloadable"] as const) delete shownDrawings[setting]
 }
 
 Object.assign(globalThis, {
@@ -119,7 +122,7 @@ void mock.module("@excalidraw/excalidraw", () => ({
     shownDrawings.restores.push({ ids: elements.map(({ id }) => id), options })
     return elements
       .filter(({ id }) => id !== shownDrawings.unreadable)
-      .map((element) => ({ x: 0, y: 0, angle: 0, ...element, ...(options?.deleteInvisibleElements && invisible(element) ? { isDeleted: true } : {}) }))
+      .map((element) => ({ x: 0, y: 0, angle: 0, ...element, ...(options?.deleteInvisibleElements && (invisible(element) || element.id === shownDrawings.deletes) ? { isDeleted: true } : {}) }))
   },
   exportScene: async (picture: Picture) => {
     if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)
