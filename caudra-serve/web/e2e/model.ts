@@ -185,6 +185,9 @@ const DRAWING_MARK = [
   { type: "text", id: "mark", x: 300, y: 100, text: "Checked" },
   { type: "cameraUpdate", x: -100, y: -180, width: 640, height: 480 },
 ]
+export const DRAWING_PHOTO_PROMPT = "Read the drawing with the photo."
+export const DRAWING_PHOTO_REPLY = "The drawing holds one photo."
+export const DRAWING_PHOTO_FILE = "photo.excalidraw"
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -501,6 +504,10 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: `return await drawing.create(${JSON.stringify(DRAWING_FILE)}, { elements: ${JSON.stringify(DRAWING_FLOW)} })` } } },
     { tool: { name: "code", arguments: { code: `return await drawing.add(${JSON.stringify(DRAWING_FILE)}, ${JSON.stringify(DRAWING_MARK)})` } } },
     { text: DRAWING_REPLY },
+  ] },
+  { prompt: DRAWING_PHOTO_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await drawing.read(${JSON.stringify(DRAWING_PHOTO_FILE)})` } } },
+    { text: DRAWING_PHOTO_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,

@@ -2,6 +2,9 @@ export const LOADING_DRAWING = "Loading drawing…"
 export const EMPTY_DRAWING = "This drawing is empty."
 export const STORED_VERSION = "a stored version"
 export const RETRY = "Retry"
+export const BUSY = "Too many drawings are waiting to be drawn."
+export const RESTORE_CUTS = "this Excalidraw version would leave out"
+export const NO_EXPORT = "this Excalidraw version could not draw it"
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {

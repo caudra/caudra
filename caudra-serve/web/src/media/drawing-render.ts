@@ -10,7 +10,7 @@ import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
 import { mediaRequest } from "./client"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
-import { EMPTY_DRAWING } from "./drawing-words"
+import { BUSY, EMPTY_DRAWING, NO_EXPORT, RESTORE_CUTS } from "./drawing-words"
 import { images } from "./image-store"
 
 declare const __DRAWING_ASSETS__: string
@@ -41,9 +41,6 @@ const MAX_NAMED_ELEMENTS = 5
 const KEY_PREFIX = "drawing:"
 const NO_UNSUBSCRIBE = () => {}
 const NO_OMISSIONS: readonly string[] = []
-export const BUSY = "Too many drawings are waiting to be drawn."
-export const RESTORE_CUTS = "this Excalidraw version would leave out"
-export const NO_EXPORT = "this Excalidraw version could not draw it"
 
 type Excalidraw = typeof import("@excalidraw/excalidraw")
 

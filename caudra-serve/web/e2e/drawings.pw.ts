@@ -4,10 +4,13 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { OTHER_BINDINGS, UNKNOWN_TYPES } from "../client/src/drawing/scene"
-import { readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
+import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNKNOWN_TYPES } from "../client/src/drawing/scene"
+import type { WorkPart } from "../client/src/drawing/work"
+import { readOnlyText, RESTORE_CUTS, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
 import { startSession } from "./actions"
-import { DRAWING_FILE, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
+import { recordPrompts, type Block } from "./annotate"
+import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
 import { latestDrawing, shoot } from "./timeline"
 
 const exec = promisify(execFile)
@@ -16,29 +19,51 @@ const OK = 200
 const CSP_VIOLATION = "CSP violation"
 /** Where the page serves the fonts Excalidraw draws text in. */
 const FONT_PATH = /^\/assets\/excalidraw-[0-9a-f]+\/fonts\//
-const PICTURE_NAME = `${DRAWING_FILE}.png`
+const PICTURE_EXTENSION = ".png"
+const ATTACHED_PROMPT = "What does the attached picture show?"
 const BOUND_FILE = "bound.excalidraw"
 const UNKNOWN_FILE = "unknown.excalidraw"
+const COMPLEX_FILE = "complex.excalidraw"
+const CUT_FILE = "cut.excalidraw"
+const EMBED_FILE = "embed.excalidraw"
 const UNKNOWN_TYPE = "hexagon"
+const FILL_PATTERNS: WorkPart = "fill patterns"
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
 /** An arrow bound to `BOX` with the binding fields Excalidraw 0.18.1 writes. */
 const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
+/** A filled square hatched with lines too thin and close together to draw in time. */
+const FINE_HATCH = { ...BOX, id: "hatch", width: 1000, height: 1000, backgroundColor: "#000000", fillStyle: "hachure", strokeWidth: 0.025 }
+/** A text whose font the pinned Excalidraw cannot read, so restoring the drawing leaves it out. */
+const UNREAD_FONT = { id: "label", type: "text", x: 0, y: 120, text: "Old", font: 20 }
+const EMBED = { ...BOX, id: "site", type: "embeddable", x: 240, link: "https://example.com/" }
+const PHOTO = { id: "photo", type: "image", x: 0, y: 0, width: 1024, height: 768, fileId: "photo-file" }
+/** How many base64 characters hold a PNG's signature and the width and height in its header. */
+const PNG_HEADER_CHARS = 32
+const PNG_WIDTH_AT = 16
+const PNG_HEIGHT_AT = 20
+/** How much wider for its height the first version is than the second, whose mark sits under the check. */
+const WIDER = 1.2
 
-function drawingFile(elements: unknown[]): string {
-  return JSON.stringify({ type: "excalidraw", version: 2, source: "e2e", elements, appState: {}, files: {} })
+type Size = { width: number; height: number }
+
+function drawingFile(elements: unknown[], files: Record<string, unknown> = {}): string {
+  return JSON.stringify({ type: "excalidraw", version: 2, source: "e2e", elements, appState: {}, files })
 }
 
-/** Signs in with every request to another origin refused, runs the drawing scenario in a new
- * repository named for `name`, and answers the repository, the page errors and policy violations,
- * the refused requests, and the status of each font file the page fetched. */
-async function drawFlow(page: Page, context: BrowserContext, info: TestInfo, name: string) {
+/** Signs in with every request to another origin refused, writes `files` into a new repository
+ * named for `name`, sends `prompt` there and waits for `reply`, and answers the repository, the page
+ * errors and policy violations, the refused requests, the status of each font file the page fetched,
+ * and the prompts it sends. */
+async function drawFlow(page: Page, context: BrowserContext, info: TestInfo, name: string, { prompt = DRAWING_PROMPT, reply = DRAWING_REPLY, files = {} }: { prompt?: string; reply?: string; files?: Record<string, string> } = {}) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `${name}-${info.project.name}-${info.repeatEachIndex}`)
   await mkdir(root)
   await exec("git", ["init", "-b", name], { cwd: root, env: runtime.env })
+  for (const [path, text] of Object.entries(files)) await writeFile(join(root, path), text)
   const errors: string[] = []
   const external: string[] = []
   const fonts: { path: string; status: number }[] = []
+  const prompts = recordPrompts(page)
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.text().startsWith(CSP_VIOLATION) || /Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
@@ -59,17 +84,66 @@ async function drawFlow(page: Page, context: BrowserContext, info: TestInfo, nam
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
-  await page.getByTestId("prompt").fill(DRAWING_PROMPT)
+  await page.getByTestId("prompt").fill(prompt)
   await page.getByTestId("send").click()
-  await expect(page.getByText(DRAWING_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByText(reply, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-  return { root, errors, external, fonts }
+  return { root, errors, external, fonts, prompts }
 }
 
 /** Expects `picture` to show an image the page decoded. */
 async function expectDrawn(picture: Locator) {
   await expect(picture).toBeVisible()
   await expect.poll(() => picture.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true)
+}
+
+function naturalSize(picture: Locator): Promise<Size> {
+  return picture.evaluate((image: HTMLImageElement) => ({ width: image.naturalWidth, height: image.naturalHeight }))
+}
+
+function aspect({ width, height }: Size): number {
+  return width / height
+}
+
+/** The width and height the header of the PNG in `block` declares. */
+function pngSize({ data }: Block): Size {
+  const header = Buffer.from(data!.slice(0, PNG_HEADER_CHARS), "base64")
+  return { width: header.readUInt32BE(PNG_WIDTH_AT), height: header.readUInt32BE(PNG_HEIGHT_AT) }
+}
+
+/** Attaches the drawing the Artifacts panel shows, sends `ATTACHED_PROMPT` with it, and answers the
+ * images that prompt carried among the `prompts` the page sent. */
+async function attachAndSend(page: Page, prompts: Block[][], panel: Locator, name: string): Promise<Block[]> {
+  await panel.getByRole("button", { name: "Attach to chat", exact: true }).click()
+  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added ${name}${PICTURE_EXTENSION} to the chat` })
+  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(page.getByTestId("attachment-chip").filter({ visible: true }).filter({ hasText: `${name}${PICTURE_EXTENSION}` })).toHaveCount(1)
+  const input = page.getByTestId("prompt")
+  await input.fill(ATTACHED_PROMPT)
+  await input.press("Enter")
+  const sent = () => prompts.find((prompt) => prompt.some((block) => block.text === ATTACHED_PROMPT))
+  await expect.poll(sent).toBeTruthy()
+  return sent()!.filter((block) => block.type === "image")
+}
+
+/** A PNG of `width` by `height` pixels that varies the way a photo does, so it compresses no better
+ * than one: the review's 1,024 by 768 photo made a 2.8 MB drawing. */
+function photoUrl({ width, height }: Size): string {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height })
+  const context = canvas.getContext("2d")!
+  const pixels = context.createImageData(width, height)
+  let seed = 1
+  const noise = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) % 33) - 16
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4
+      pixels.data[at] = 120 + 100 * Math.sin(x / 90) + noise()
+      pixels.data[at + 1] = 110 + 80 * Math.cos(y / 70) + noise()
+      pixels.data[at + 2] = 140 + 60 * Math.sin((x + y) / 120) + noise()
+      pixels.data[at + 3] = 255
+    }
+  context.putImageData(pixels, 0, 0)
+  return canvas.toDataURL("image/png")
 }
 
 /** Loads the open session's page with `path` in a Files tab, and answers its drawing viewer. */
@@ -85,7 +159,7 @@ function expectFontsServed(fonts: { path: string; status: number }[]) {
 }
 
 test("a drawing the agent draws shows on its chat card, and its stored versions open read-only in Artifacts and attach as a picture", async ({ page, context }, info) => {
-  const { errors, external, fonts } = await drawFlow(page, context, info, "drawings")
+  const { errors, external, fonts, prompts } = await drawFlow(page, context, info, "drawings")
 
   const card = await latestDrawing(page)
   await expectDrawn(card.getByTestId("drawing-thumbnail").getByRole("img", { name: DRAWING_FILE, exact: true }))
@@ -95,29 +169,57 @@ test("a drawing the agent draws shows on its chat card, and its stored versions 
   await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()
   const panel = page.getByTestId("media-panel")
   const viewer = panel.getByTestId("drawing-viewer")
+  const picture = viewer.getByRole("img", { name: DRAWING_FILE, exact: true })
   await expect(viewer.getByRole("status"), "a chat card opens the version it shows").toHaveText(readOnlyText([STORED_VERSION]))
-  await expectDrawn(viewer.getByRole("img", { name: DRAWING_FILE, exact: true }))
+  await expectDrawn(picture)
+  const latest = await naturalSize(picture)
   const version = panel.getByRole("combobox", { name: "Version" })
   await expect(version, "create and add each left a version").toHaveValue("1")
   await shoot(page, info, SHOTS, "artifacts")
 
   await version.selectOption({ label: "Version 1" })
   await expect(viewer.getByRole("status")).toHaveText(readOnlyText([STORED_VERSION]))
-  await expectDrawn(viewer.getByRole("img", { name: DRAWING_FILE, exact: true }))
+  await expectDrawn(picture)
+  await expect.poll(async () => aspect(await naturalSize(picture)), "the first version has no mark under its check").toBeGreaterThan(aspect(latest) * WIDER)
+  const first = await naturalSize(picture)
 
-  await panel.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added ${PICTURE_NAME} to the chat` })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
-  await expect(page.getByTestId("attachment-chip").filter({ visible: true }).filter({ hasText: PICTURE_NAME })).toHaveCount(1)
+  const images = await attachAndSend(page, prompts, panel, DRAWING_FILE)
+  expect(images).toHaveLength(1)
+  expect(aspect(pngSize(images[0]!)), "Attach sends the version the panel shows").toBeCloseTo(aspect(first), 1)
   expectFontsServed(fonts)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
 
-test("a drawing in the project draws in a Files tab, read-only where another version wrote it, and as text with why when it cannot draw", async ({ page, context }, info) => {
+test("a drawing holding a photo shows on its card and attaches at the photo's own size", async ({ page, context }, info) => {
+  const photo = await page.evaluate(photoUrl, { width: PHOTO.width, height: PHOTO.height })
+  const files = { [DRAWING_PHOTO_FILE]: drawingFile([PHOTO], { [PHOTO.fileId]: { id: PHOTO.fileId, mimeType: "image/png", dataURL: photo, created: 1 } }) }
+  const { errors, external, prompts } = await drawFlow(page, context, info, "drawing-photo", { prompt: DRAWING_PHOTO_PROMPT, reply: DRAWING_PHOTO_REPLY, files })
+  await page.locator('[data-testid="nested-call"][data-tool="drawing"] .tool-toggle').click()
+
+  const card = await latestDrawing(page)
+  await expectDrawn(card.getByTestId("drawing-thumbnail").getByRole("img", { name: DRAWING_PHOTO_FILE, exact: true }))
+  await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()
+  const panel = page.getByTestId("media-panel")
+  await expectDrawn(panel.getByTestId("drawing-viewer").getByRole("img", { name: DRAWING_PHOTO_FILE, exact: true }))
+
+  const images = await attachAndSend(page, prompts, panel, DRAWING_PHOTO_FILE)
+  expect(images).toHaveLength(1)
+  const { width, height } = pngSize(images[0]!)
+  expect(width / PHOTO.width, "the photo is never enlarged").toBeCloseTo(1, 1)
+  expect(height / PHOTO.height).toBeCloseTo(1, 1)
+  expect(Buffer.from(images[0]!.data!, "base64").byteLength).toBeLessThanOrEqual(MAX_IMAGE_BYTES)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a drawing in the project draws in a Files tab, read-only with why, and as text with why when it cannot draw whole", async ({ page, context }, info) => {
   const { root, errors, external, fonts } = await drawFlow(page, context, info, "drawing-files")
   await writeFile(join(root, BOUND_FILE), drawingFile([BOX, OLDER_ARROW]))
   await writeFile(join(root, UNKNOWN_FILE), drawingFile([BOX, { ...BOX, id: "shape", type: UNKNOWN_TYPE }]))
+  await writeFile(join(root, COMPLEX_FILE), drawingFile([FINE_HATCH]))
+  await writeFile(join(root, CUT_FILE), drawingFile([BOX, UNREAD_FONT]))
+  await writeFile(join(root, EMBED_FILE), drawingFile([BOX, EMBED]))
   const pane = page.getByTestId("center-pane")
 
   const viewer = await openInFiles(page, DRAWING_FILE)
@@ -133,12 +235,26 @@ test("a drawing in the project draws in a Files tab, read-only where another ver
   await expect(viewer.getByRole("status")).toHaveText(readOnlyText([OTHER_BINDINGS]))
   await expectDrawn(viewer.getByRole("img"))
 
+  await openInFiles(page, EMBED_FILE)
+  await expect(viewer.getByRole("status"), "an embed draws as an empty box, and the viewer says so").toHaveText(readOnlyText([leftOutText("embeds", 1)]))
+  await expectDrawn(viewer.getByRole("img"))
+
   await openInFiles(page, UNKNOWN_FILE)
   await expect(viewer.getByRole("status")).toHaveText(shownAsText(`${UNKNOWN_TYPES}: "${UNKNOWN_TYPE}"`))
   await expect(viewer.getByTestId("drawing-text")).toContainText(`"type":"${UNKNOWN_TYPE}"`)
   await expect(viewer.getByRole("img"), "a drawing that cannot draw whole never draws in part").toHaveCount(0)
   await shoot(page, info, SHOTS, "as-text")
+
+  await openInFiles(page, COMPLEX_FILE)
+  await expect(viewer.getByRole("status")).toHaveText(shownAsText(`${TOO_COMPLEX} ${FILL_PATTERNS}`))
+  await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${FINE_HATCH.id}"`)
+  await expect(viewer.getByRole("img")).toHaveCount(0)
+
+  await openInFiles(page, CUT_FILE)
+  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`${RESTORE_CUTS} 1 element: "${UNREAD_FONT.id}"`))
+  await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${UNREAD_FONT.id}"`)
+  await expect(viewer.getByRole("img")).toHaveCount(0)
   expectFontsServed(fonts)
   expect(errors).toEqual([])
-  expect(external).toEqual([])
+  expect(external, "an embed never loads its page").toEqual([])
 })

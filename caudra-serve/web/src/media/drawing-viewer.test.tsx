@@ -7,9 +7,9 @@ import { DRAWING_ASSETS, shownDrawings } from "#web/test/excalidraw"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import type { TextSnapshot } from "@/workbench/model"
-import { NO_EXPORT, RESTORE_CUTS, VIEW_PIXELS } from "./drawing-render"
+import { VIEW_PIXELS } from "./drawing-render"
 import DrawingViewer from "./drawing-viewer"
-import { EMPTY_DRAWING, LOADING_DRAWING, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { EMPTY_DRAWING, LOADING_DRAWING, NO_EXPORT, readOnlyText, RESTORE_CUTS, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
 import { images } from "./image-store"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
