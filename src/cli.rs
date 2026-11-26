@@ -860,7 +860,7 @@ pub enum Command {
         #[command(subcommand)]
         action: CommissionAction,
     },
-    /// Share global memory collections between this machine and its hub or nodes
+    /// Share global memory collections between this machine and its hub or nodes (experimental)
     Memory {
         #[command(subcommand)]
         action: MemoryAction,

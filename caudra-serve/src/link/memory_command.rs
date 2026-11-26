@@ -149,12 +149,15 @@ pub fn share_collection(
 
 /// Accepts `collection` from hub `hub`, by id or label, else from the one
 /// hub that offers it or the only hub paired, and answers what `caudra
-/// memory collections accept` prints.
+/// memory collections accept` prints. Refused off Linux and macOS.
 pub fn accept_collection(
     state: &StateDir,
     collection: &str,
     hub: Option<&str>,
 ) -> Result<String, CollectionsError> {
+    if !cfg!(unix) {
+        return Err(SyncError::Unsupported.into());
+    }
     let collection = Collection::new(collection)?;
     let store = LinkStore::open(state.persistent_path())?;
     let pins = store.pins()?;

@@ -46,6 +46,8 @@ const LEFT: &str = "Left ";
 const NOTES_STAY: &str = ". Its notes stay";
 const NOT_ACCEPTED: &str = " was not accepted from a hub";
 const MEMBERSHIP_FAILED: &str = "Collection not changed: ";
+const KEPT_ELSEWHERE: &str =
+    "Global memory lives in [memory] global_dir, which never syncs through a hub";
 const SURFACE_KEY: &str = "surface";
 const SURFACE: &str = "memory_inspector";
 #[cfg(test)]
@@ -196,6 +198,10 @@ impl App {
         collection: &str,
         accept: bool,
     ) -> Vec<Action> {
+        if accept && self.memory_config.global_dir.is_some() {
+            self.flash(KEPT_ELSEWHERE.to_owned());
+            return Vec::new();
+        }
         let state = self.storage.clone();
         let collection = collection.to_owned();
         let replies = self.memory_reads.tx.clone();
@@ -568,9 +574,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ACCEPTED_FROM_HUB, Collection, DELETED, EntryOrigin, LEFT, LocalDocumentStore, MOVED,
-        MemoryAction, MemoryStore, NOT_OFFERED, NOTE_GONE, NoteAt, OFFERED_BY_MANY, UNRESOLVED,
-        collection_dir, membership,
+        ACCEPTED_FROM_HUB, Collection, DELETED, EntryOrigin, KEPT_ELSEWHERE, LEFT,
+        LocalDocumentStore, MOVED, MemoryAction, MemoryStore, NOT_OFFERED, NOTE_GONE, NoteAt,
+        OFFERED_BY_MANY, UNRESOLVED, collection_dir, membership,
     };
     use crate::app::tests::test_app;
 
@@ -743,5 +749,23 @@ mod tests {
         let moved = collection_dir(&state, &Collection::fallback(), None).join(NOTE);
         assert_eq!(app.locate_note(NOTE), Ok(NoteAt::File(moved.clone())));
         assert_eq!(fs::read_to_string(moved).expect("moved"), MOVED_CONTENT);
+    }
+
+    #[test]
+    fn a_machine_with_a_global_dir_accepts_no_collection() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let journal = MemoryJournal::open(&state).expect("journal");
+        journal
+            .set_offers(HUBS[0], &BTreeSet::from([SHARED.to_owned()]))
+            .expect("offer");
+        let mut app = test_app();
+        app.storage = state;
+        app.memory_config.global_dir = Some(root.path().join("global"));
+
+        app.change_memory_membership(SHARED, true);
+
+        assert_eq!(app.status_bar.flash_text(), Some(KEPT_ELSEWHERE));
+        assert!(journal.accepted_collections().expect("accepted").is_empty());
     }
 }

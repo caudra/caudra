@@ -169,7 +169,8 @@ macro_rules! memory_sync_downgrade {
          DROP TABLE memory_sync_notes; DROP TABLE memory_sync_applied; \
          DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
          DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
-         DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten;"
+         DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten; \
+         DROP TABLE memory_sync_floors;"
     };
 }
 
@@ -338,7 +339,7 @@ macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
             memory_sync_downgrade!(),
-        watermarks_downgrade!(),
+            watermarks_downgrade!(),
             index_downgrade!(),
             dream_downgrade!(),
             provenance_downgrade!(),

@@ -103,7 +103,7 @@ Each attempt line has seven fields separated by ` · `: date, history reference,
 
 ## Dreams
 
-A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off, when `[memory] global_dir` is set, because other machines may share the collection then, and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub), since only the hub dreams over it. The decision features below read a collection's notes only with `[memory] global_decisions`.
+A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off, when `[memory] global_dir` is set, because other machines may share the collection then, and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub-experimental), since only the hub dreams over it. The decision features below read a collection's notes only with `[memory] global_decisions`.
 
 ### When a dream runs
 

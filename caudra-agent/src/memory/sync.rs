@@ -7,11 +7,21 @@
 //! there, with the version each was based on, in an outbox in its state
 //! directory. Notes are matched by name. The files stay the truth on both
 //! sides, and each side keeps its own journal and summary tree; a write the
-//! sync makes is journaled as [`EntryOrigin::Synced`].
+//! sync makes is journaled as
+//! [`EntryOrigin::Synced`](caudra_storage::memory_journal::EntryOrigin::Synced).
 //!
-//! On every link a node collects its changes, then sends the version of each
-//! note it holds. The hub answers with the Forgets the node has yet to apply,
-//! then tombstones, then notes, and the node sends its outbox last. A Forget
+//! Every write the sync makes to a note file is one memory group: its intent
+//! is committed first, and the file, the journal and the sync's own rows
+//! change in one transaction that checks, at the moment of the write, that
+//! the file still holds what the sync expects and that the hub or the
+//! membership still allows it. A write cut short is put back before the
+//! folder is read again; a write whose file or authority moved changes
+//! nothing and waits for the next round.
+//!
+//! On every link a node collects its changes, then sends the version and
+//! the latest applied Forget of each note it knows. The hub answers with
+//! every Forget the node has not applied, then tombstones, then notes, and
+//! the node sends its outbox last, one change of a note at a time. A Forget
 //! erases every version of a note up to its own; a later version is a new
 //! note that no earlier Forget touches. A file missing from a mirror, or a
 //! mirror folder that is not there at all, deletes nothing: only a delete
@@ -20,22 +30,28 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
+use caudra_storage::fault::{self, Fault};
 use caudra_storage::memory_collections::{Collection, GLOBAL_DIR};
+use caudra_storage::memory_groups::{BodyChange, Holds};
 use caudra_storage::memory_journal::{
-    MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
+    Forgot, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
 };
-use caudra_storage::memory_sync::{AppliedOp, Membership, Mirrored, Outgoing, SyncedNote};
+use caudra_storage::memory_sync::{
+    Answer, AppliedOp, Collected, Erasure, Membership, Mirrored, NoteMeta, Outgoing, Queued,
+    Settle, Sibling, SyncLedger, SyncedNote,
+};
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use super::store::{MemoryError, MemoryStore, collection_dir, note_name};
+use super::store::{MemoryError, MemoryStore, NoteFile, Source, journal_body, note_name};
 
 /// What a `memory` channel's frames speak. Either side closes a channel
 /// whose hello or welcome names another.
@@ -44,16 +60,25 @@ pub const MEMORY_SYNC_VERSION: u64 = 1;
 pub const MAX_MEMORY_FRAME: usize = 8 * 1024 * 1024;
 /// How many notes one manifest frame names at most.
 pub const MANIFEST_PAGE: usize = 1024;
+/// About how many bytes of names one manifest frame carries at most, as
+/// the frame encodes them.
+const MANIFEST_PAGE_BYTES: usize = 1024 * 1024;
+/// What one manifest entry costs beyond its name, its two versions written
+/// out in full.
+const MANIFEST_ENTRY_BYTES: usize = 64;
 /// How many bytes of text a node queues for one collection before it waits
 /// for the hub to take some.
 const MAX_OUTBOX_BYTES: u64 = 64 * 1024 * 1024;
-/// How much of a note's name and of a node's label a conflict sibling's
-/// name keeps.
+/// How much of a note's file name and of a node's label a conflict
+/// sibling's name keeps.
 const MAX_SIBLING_STEM: usize = 96;
 const MAX_SIBLING_LABEL: usize = 32;
+/// How many names a conflict sibling tries before the change waits.
+const MAX_SIBLING_ATTEMPTS: usize = 64;
 const LENGTH_BYTES: usize = 4;
 const CONFLICT_MARK: &str = ".conflict-";
 const MARKDOWN_SUFFIX: &str = ".md";
+const FOLDER_SEPARATOR: char = '/';
 const CONFLICT_TIME: &str = "%Y%m%dT%H%M%SZ";
 const LABEL_FALLBACK: &str = "node";
 const CLOSED_INSIDE: &str = "the memory channel closed inside a frame";
@@ -76,6 +101,9 @@ pub fn tell_changed() {
 /// hubs that offer it: nothing is accepted unless exactly one does, or when
 /// this machine shares the collection itself.
 pub fn accept_offered(state: &StateDir, collection: &Collection) -> Result<Vec<String>, SyncError> {
+    if !cfg!(unix) {
+        return Err(SyncError::Unsupported);
+    }
     let journal = MemoryJournal::open(state)?;
     let hubs: Vec<String> = journal
         .offers()?
@@ -123,10 +151,15 @@ pub enum SyncError {
     Shared(String),
     #[error("this machine accepted {0} from a hub, so it cannot also share it with nodes")]
     Accepted(String),
+    #[error("no free name for a conflict sibling of {0}")]
+    NoSibling(String),
+    #[error("memory sync runs on Linux and macOS only")]
+    Unsupported,
 }
 
-/// Why the hub refused a change. Only `unavailable` passes: the node keeps
-/// the change and sends it again later. It drops the others.
+/// Why the hub refused a change. A node keeps a refused change to try
+/// again when the refusal is `unavailable`, and a refused Forget unless the
+/// refusal is `invalid`; it drops the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -135,40 +168,53 @@ pub enum Refusal {
     NotMember,
     /// The change was made over a version a Forget erased.
     Forgotten,
-    /// The collection's folder on the hub is missing or reached through a
-    /// symbolic link.
+    /// The collection's folder on the hub is missing, reached through a
+    /// symbolic link, or its note is changing there right now.
     Unavailable,
-    /// The note's name or size is not one the hub takes.
+    /// The note's name or size is not one the hub takes, or the change's id
+    /// names another change or one the hub let go of.
     Invalid,
     #[serde(other)]
     Unknown,
 }
 
 impl Refusal {
-    pub fn retryable(self) -> bool {
-        self == Self::Unavailable
+    /// Whether a change refused so is kept to send again later: a Forget
+    /// always is, unless it can never be taken.
+    pub fn kept(self, forget: bool) -> bool {
+        match self {
+            Self::Unavailable => true,
+            Self::Invalid => false,
+            _ => forget,
+        }
     }
+}
+
+/// What a node knows of one note: the hub version it holds, and the latest
+/// hub Forget of the name it applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased: Option<u64>,
 }
 
 /// One frame of a `memory` channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SyncFrame {
-    /// Node: the collections it accepted from this hub, and its oldest
-    /// change still queued. Sent again when they change.
-    Hello {
-        v: u64,
-        accepted: BTreeSet<String>,
-        low: u64,
-    },
+    /// Node: the collections it accepted from this hub. Sent again when they
+    /// change.
+    Hello { v: u64, accepted: BTreeSet<String> },
     /// Hub: the collections it shares with the node.
     Welcome { v: u64, offered: BTreeSet<String> },
-    /// Node: one page of the version of each note it holds of a collection,
-    /// with the ones whose file went, which the hub sends again. The last
-    /// page is `done`.
+    /// Node: one page of what it knows of each note of a collection, with
+    /// the notes whose file went, which the hub sends again. The last page
+    /// is `done`.
     Manifest {
         collection: String,
-        held: BTreeMap<String, u64>,
+        held: BTreeMap<String, Held>,
         missing: BTreeSet<String>,
         done: bool,
     },
@@ -179,18 +225,22 @@ pub enum SyncFrame {
         version: u64,
     },
     /// Hub: a note as it stands, a tombstone when `body` is `None`.
+    /// `erased` is the note's latest Forget, which a node applies first.
     Note {
         collection: String,
         name: String,
         version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erased: Option<u64>,
         body: Option<String>,
     },
     /// Hub: every note the manifest of `collection` lacked was sent.
     Synced { collection: String },
     /// Node: an edit made over version `base`, or a delete when `body` is
-    /// `None`.
+    /// `None`. `low` is its oldest change still waiting for an answer.
     Change {
         id: u64,
+        low: u64,
         collection: String,
         name: String,
         base: Option<u64>,
@@ -199,13 +249,20 @@ pub enum SyncFrame {
     /// Node: a note forgotten here, which it held at version `base`.
     Forget {
         id: u64,
+        low: u64,
         collection: String,
         name: String,
         base: Option<u64>,
     },
     /// Hub: it took change `id`, which gave its note `version`; `None` when
-    /// the change made no version of its own note.
-    Applied { id: u64, version: Option<u64> },
+    /// the change made no version of its own note, as when it was kept as
+    /// conflict sibling `sibling`.
+    Applied {
+        id: u64,
+        version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sibling: Option<Sibling>,
+    },
     /// Hub: it refused change `id`.
     Refused { id: u64, code: Refusal },
 }
@@ -268,76 +325,45 @@ pub fn collections(names: &BTreeSet<String>) -> BTreeSet<Collection> {
         .collect()
 }
 
-fn store(state: &StateDir, collection: &Collection) -> Result<Arc<MemoryStore>, MemoryError> {
-    MemoryStore::global(state, collection, None)
-}
-
-/// Whether no symbolic link stands between the state directory and
-/// `collection`'s notes, so a write another machine drives stays inside.
-fn rooted(state: &StateDir, collection: &Collection) -> bool {
-    let global = state.persistent_path().join(GLOBAL_DIR);
-    let folder = global.join(collection.as_str());
-    let confined = [global, folder, collection_dir(state, collection, None)]
-        .iter()
-        .all(|path| {
-            !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-        });
-    if !confined {
-        warn!(%collection, "a memory collection reached through a symbolic link does not sync");
+/// `collection`'s store, when the sync may touch it: a folder in the state
+/// directory, reached through no symbolic link, that is there.
+fn synced_store(
+    state: &StateDir,
+    collection: &Collection,
+) -> Result<Option<Arc<MemoryStore>>, MemoryError> {
+    let store = MemoryStore::global(state, collection, None)?;
+    let usable = cfg!(unix) && matches!(store.source(), Source::Anchored(_)) && store.available();
+    if !usable {
+        debug!(%collection, "a memory collection whose folder is missing or reached through a link does not sync now");
     }
-    confined
+    Ok(usable.then_some(store))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn note(collection: &Collection, synced: SyncedNote) -> SyncFrame {
-    SyncFrame::Note {
-        collection: collection.to_string(),
-        name: synced.name,
-        version: synced.version,
-        body: synced.body,
+/// `done`, the sync of note `name` alone, with an error that touches that
+/// note only, such as a file the sync cannot read or write, logged and
+/// passed over, so one note never holds up the rest.
+fn one_note(name: &str, done: Result<bool, SyncError>) -> Result<bool, SyncError> {
+    match done {
+        Err(SyncError::Memory(
+            error @ (MemoryError::Io(_)
+            | MemoryError::InvalidName { .. }
+            | MemoryError::TooLarge { .. }),
+        )) => {
+            warn!(note = %name, %error, "a memory note did not sync and waits for the next round");
+            Ok(false)
+        }
+        done => done,
     }
 }
 
-fn forgotten(collection: &Collection, synced: &SyncedNote, version: u64) -> SyncFrame {
-    SyncFrame::Forgotten {
-        collection: collection.to_string(),
-        name: synced.name.clone(),
-        version,
-    }
-}
-
-/// `rows` as frames in the order a node applies them: Forgets, then
-/// tombstones, then notes. `forget` picks the rows whose Forget the node
-/// lacks, `wanted` the rows whose current version it lacks.
-fn ordered(
-    collection: &Collection,
-    rows: Vec<SyncedNote>,
-    forget: impl Fn(&SyncedNote) -> bool,
-    wanted: impl Fn(&SyncedNote) -> bool,
-) -> Vec<SyncFrame> {
-    let mut frames: Vec<SyncFrame> = rows
-        .iter()
-        .filter_map(|row| {
-            row.erased
-                .filter(|_| forget(row))
-                .map(|erased| (row, erased))
-        })
-        .map(|(row, erased)| forgotten(collection, row, erased))
-        .collect();
-    let (tombstones, notes): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .filter(|row| !row.forgotten() && wanted(row))
-        .partition(|row| row.body.is_none());
-    frames.extend(
-        tombstones
-            .into_iter()
-            .chain(notes)
-            .map(|row| note(collection, row)),
-    );
-    frames
+/// The hash both sides compare a note's text by: that of the text as the
+/// journal keeps it.
+pub fn text_hash(text: &str) -> [u8; 32] {
+    body_hash(journal_body(text))
 }
 
 /// What a replay of a change must match to get the recorded answer.
@@ -356,8 +382,12 @@ fn refused(id: u64, code: Refusal) -> Vec<SyncFrame> {
     vec![SyncFrame::Refused { id, code }]
 }
 
-fn applied(id: u64, version: Option<u64>) -> Vec<SyncFrame> {
-    vec![SyncFrame::Applied { id, version }]
+fn answered(id: u64, answer: Answer) -> Vec<SyncFrame> {
+    vec![SyncFrame::Applied {
+        id,
+        version: answer.version,
+        sibling: answer.sibling,
+    }]
 }
 
 /// The longest prefix of `text` within `bytes`, cut at a character.
@@ -370,12 +400,15 @@ fn clipped(text: &str, bytes: usize) -> &str {
 }
 
 /// The stem every conflict sibling of `name` made by node `label` at `time`
-/// starts with: `<stem>.conflict-<node>-<time>`, each part clipped.
+/// starts with: `<folder>/<stem>.conflict-<node>-<time>`. Only the file name
+/// is clipped, so the sibling stays in the note's folder and its name never
+/// starts with a dot.
 fn sibling_stem(name: &str, label: &str, time: &str) -> String {
-    let stem = clipped(
-        name.strip_suffix(MARKDOWN_SUFFIX).unwrap_or(name),
-        MAX_SIBLING_STEM,
-    );
+    let stem = name.strip_suffix(MARKDOWN_SUFFIX).unwrap_or(name);
+    let (folder, file) = match stem.rsplit_once(FOLDER_SEPARATOR) {
+        Some((folder, file)) => (Some(folder), file),
+        None => (None, stem),
+    };
     let node: String = label
         .chars()
         .map(|char| match char.is_ascii_alphanumeric() {
@@ -387,23 +420,50 @@ fn sibling_stem(name: &str, label: &str, time: &str) -> String {
         "" => LABEL_FALLBACK,
         node => node,
     };
-    format!("{stem}{CONFLICT_MARK}{node}-{time}")
+    let file = clipped(file, MAX_SIBLING_STEM);
+    let sibling = format!("{file}{CONFLICT_MARK}{node}-{time}");
+    match folder {
+        Some(folder) => format!("{folder}{FOLDER_SEPARATOR}{sibling}"),
+        None => sibling,
+    }
 }
 
-/// The first of `<stem>.md`, `<stem>-2.md`, ... that `taken` holds not.
-fn first_free(stem: &str, taken: impl Fn(&str) -> bool) -> String {
-    let mut sibling = format!("{stem}{MARKDOWN_SUFFIX}");
-    let mut count = 1;
-    while taken(&sibling) {
-        count += 1;
-        sibling = format!("{stem}-{count}{MARKDOWN_SUFFIX}");
+/// `<stem>.md`, `<stem>-2.md`, ... up to [`MAX_SIBLING_ATTEMPTS`] names.
+fn sibling_names(stem: &str) -> impl Iterator<Item = String> + '_ {
+    (1..=MAX_SIBLING_ATTEMPTS).map(move |count| match count {
+        1 => format!("{stem}{MARKDOWN_SUFFIX}"),
+        count => format!("{stem}-{count}{MARKDOWN_SUFFIX}"),
+    })
+}
+
+/// One manifest page as a node fills it, and the bytes it carries.
+#[derive(Default)]
+struct ManifestPage {
+    held: BTreeMap<String, Held>,
+    missing: BTreeSet<String>,
+    bytes: usize,
+}
+
+impl ManifestPage {
+    fn frame(self, collection: &Collection, done: bool) -> SyncFrame {
+        SyncFrame::Manifest {
+            collection: collection.to_string(),
+            held: self.held,
+            missing: self.missing,
+            done,
+        }
     }
-    sibling
+}
+
+/// How many bytes `name` takes in a frame, escapes included.
+fn encoded_len(name: &str) -> usize {
+    serde_json::to_string(name).map_or(name.len(), |encoded| encoded.len())
 }
 
 /// A change a node sent, as the hub takes it.
 pub struct NodeChange {
     pub id: u64,
+    pub low: u64,
     pub collection: Collection,
     pub name: String,
     pub base: Option<u64>,
@@ -412,9 +472,54 @@ pub struct NodeChange {
     pub forget: bool,
 }
 
+/// What a manifest is answered with: the collection's head, the epoch of
+/// the node's membership the answer goes out under, and the frames planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub head: u64,
+    pub epoch: u64,
+    pub planned: Vec<Planned>,
+}
+
+/// A frame the hub plans to send, its text read only as it goes out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Planned {
+    Forgotten { name: String, version: u64 },
+    Note(String),
+}
+
+/// `rows` in the order a node applies them: every Forget `forget` picks,
+/// then the tombstones and notes `wanted` picks.
+fn plan(
+    rows: Vec<NoteMeta>,
+    forget: impl Fn(&NoteMeta) -> Option<u64>,
+    wanted: impl Fn(&NoteMeta) -> bool,
+) -> Vec<Planned> {
+    let mut planned: Vec<Planned> = rows
+        .iter()
+        .filter_map(|row| {
+            forget(row).map(|version| Planned::Forgotten {
+                name: row.name.clone(),
+                version,
+            })
+        })
+        .collect();
+    let (tombstones, notes): (Vec<NoteMeta>, Vec<NoteMeta>) = rows
+        .into_iter()
+        .filter(|row| !row.forgotten() && wanted(row))
+        .partition(|row| !row.live());
+    planned.extend(
+        tombstones
+            .into_iter()
+            .chain(notes)
+            .map(|row| Planned::Note(row.name)),
+    );
+    planned
+}
+
 /// The hub's side: the collections it shares, which it keeps in step with
 /// its files. Every call reads and writes the disk and the database; one
-/// runs at a time.
+/// runs at a time in this process.
 pub struct HubSync {
     state: StateDir,
     journal: Mutex<MemoryJournal>,
@@ -451,11 +556,6 @@ impl HubSync {
         })
     }
 
-    /// Drops the answers kept for the changes of `node` below `low`.
-    pub fn prune(&self, node: &str, low: u64) -> Result<(), SyncError> {
-        Ok(self.journal().prune_applied(node, low)?)
-    }
-
     /// Every collection this machine holds a folder of or shares, with the
     /// nodes it is shared with.
     pub fn collections(&self) -> Result<BTreeMap<Collection, BTreeSet<String>>, SyncError> {
@@ -468,7 +568,7 @@ impl HubSync {
                         .file_name()
                         .to_str()
                         .and_then(|name| Collection::new(name).ok())
-                        .filter(|_| entry.path().is_dir())
+                        .filter(|_| entry.file_type().is_ok_and(|kind| kind.is_dir()))
                     {
                         collections.entry(collection).or_default();
                     }
@@ -485,24 +585,41 @@ impl HubSync {
         Ok(collections)
     }
 
-    /// Every note of `collection` as its file holds it, `None` while its
+    /// Every note file of `collection` with its size, `None` while its
     /// folder is missing.
-    pub fn notes(
-        &self,
-        collection: &Collection,
-    ) -> Result<Option<BTreeMap<String, String>>, SyncError> {
-        Ok(store(&self.state, collection)?.files()?)
+    pub fn notes(&self, collection: &Collection) -> Result<Option<Vec<(String, u64)>>, SyncError> {
+        let Some(store) = synced_store(&self.state, collection)? else {
+            return Ok(None);
+        };
+        Ok(store.listing()?.map(|listing| {
+            listing
+                .into_iter()
+                .map(|stat| (stat.name, stat.size))
+                .collect()
+        }))
     }
 
-    /// Note `name` of `collection` as its file holds it.
+    /// Note `name` of `collection` as its file holds it, after finishing
+    /// any Forget cut short. `None` while it has no file the sync reads, or
+    /// a change cut short is rewriting it.
     pub fn note(&self, collection: &Collection, name: &str) -> Result<Option<String>, SyncError> {
-        Ok(store(&self.state, collection)?.file(name)?)
+        let Some(store) = synced_store(&self.state, collection)? else {
+            return Ok(None);
+        };
+        store.finish_forgets()?;
+        Ok(match store.note_file(name)? {
+            NoteFile::Text(text) => Some(text),
+            NoteFile::Absent | NoteFile::Skipped => None,
+        })
     }
 
     /// Shares `collection` with `node`, which syncs it once it accepts it
     /// too. False when it was already. Refused for a collection this
     /// machine accepted from a hub.
     pub fn share(&self, collection: &Collection, node: &str) -> Result<bool, SyncError> {
+        if !cfg!(unix) {
+            return Err(SyncError::Unsupported);
+        }
         let added = match self.journal().add_sync_member(collection.as_str(), node)? {
             Membership::OtherRole => return Err(SyncError::Accepted(collection.to_string())),
             membership => membership == Membership::Changed,
@@ -533,66 +650,67 @@ impl HubSync {
     }
 
     /// Takes the changes made to `collection`'s files on this machine into
-    /// its versions: new and edited notes, deletes made on purpose, and
-    /// Forgets. A note whose file went otherwise comes back. Nothing happens
-    /// while its folder is missing.
+    /// its versions: new and edited notes and deletes made on purpose,
+    /// after finishing any Forget cut short. A note whose file the folder
+    /// shows gone otherwise comes back; a file the sync cannot read is left
+    /// alone. Nothing happens while the collection is shared with no node
+    /// or its folder is missing.
     pub fn refresh(&self, collection: &Collection) -> Result<(), SyncError> {
         let _running = self.run();
-        self.refresh_held(collection, &*store(&self.state, collection)?)
+        self.refresh_held(collection)
     }
 
-    fn refresh_held(&self, collection: &Collection, store: &MemoryStore) -> Result<(), SyncError> {
-        let name = collection.as_str();
-        let members = store.journal().sync_members(name)?;
-        if members.is_empty() || !store.available() || !rooted(&self.state, collection) {
+    fn refresh_held(&self, collection: &Collection) -> Result<(), SyncError> {
+        let Some(store) = synced_store(&self.state, collection)? else {
+            return Ok(());
+        };
+        store.finish_forgets()?;
+        if store
+            .journal()
+            .sync_members(collection.as_str())?
+            .is_empty()
+        {
             return Ok(());
         }
         store.reconcile()?;
-        let marks = store.journal().forgotten(store.scope())?;
-        let mut changed = !marks.is_empty();
-        for forgotten in marks {
-            store
-                .journal()
-                .erase_synced_note(name, store.scope(), &forgotten, None)?;
-        }
-        let Some(files) = store.files()? else {
+        let Some(listing) = store.listing()? else {
             return Ok(());
         };
-        let racing: HashSet<String> = store
-            .journal()
-            .forgotten(store.scope())?
-            .into_iter()
-            .collect();
-        let rows: HashMap<String, SyncedNote> = store
-            .journal()
-            .synced_notes(name, 0)?
+        let journal = store.journal();
+        let pending = journal.pending(store.scope())?;
+        let hashes = journal.current_hashes(store.scope())?;
+        let deleted = journal.deleted_on_purpose(store.scope())?;
+        let rows: HashMap<String, NoteMeta> = journal
+            .synced_meta(collection.as_str(), 0)?
             .into_iter()
             .map(|row| (row.name.clone(), row))
             .collect();
-        for (file, content) in files.iter().filter(|(file, _)| !racing.contains(*file)) {
-            if rows.get(file).and_then(|row| row.body.as_ref()) != Some(content) {
-                store
-                    .journal()
-                    .set_synced_note(name, file, Some(content), None)?;
-                changed = true;
-            }
-        }
-        let deleted = store.journal().deleted_on_purpose(store.scope())?;
-        for row in rows
-            .values()
-            .filter(|row| !files.contains_key(&row.name) && !racing.contains(&row.name))
-        {
-            let Some(body) = &row.body else {
+        drop(journal);
+        let present: HashSet<&str> = listing.iter().map(|stat| stat.name.as_str()).collect();
+        let mut changed = false;
+        for stat in &listing {
+            let row = rows.get(&stat.name);
+            let recorded = hashes.get(&stat.name);
+            if pending.contains(&stat.name)
+                || !note_name(&stat.name).is_ok_and(|name| name == stat.name)
+                || recorded.is_none()
+                || recorded == row.and_then(|row| row.hash.as_ref())
+            {
                 continue;
-            };
-            if deleted.contains(&row.name) {
-                store
-                    .journal()
-                    .set_synced_note(name, &row.name, None, None)?;
-                changed = true;
-            } else {
-                store.write_synced(&row.name, body)?;
             }
+            changed |= one_note(
+                &stat.name,
+                self.record_file(&store, collection, &stat.name, row),
+            )?;
+        }
+        for row in rows.values().filter(|row| {
+            row.live() && !present.contains(row.name.as_str()) && !pending.contains(&row.name)
+        }) {
+            let done = match deleted.contains(&row.name) {
+                true => self.record_tombstone(&store, collection, row),
+                false => self.restore(&store, collection, row).map(|()| false),
+            };
+            changed |= one_note(&row.name, done)?;
         }
         if changed {
             tell_changed();
@@ -600,62 +718,219 @@ impl HubSync {
         Ok(())
     }
 
-    /// Every note of `collection` changed after version `after`, as frames:
-    /// Forgets, then tombstones, then notes. Answers the collection's head
-    /// with them.
+    /// Records the text note `name`'s file holds as its next version, when
+    /// it differs from what `row` holds. True when it did.
+    fn record_file(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        name: &str,
+        row: Option<&NoteMeta>,
+    ) -> Result<bool, SyncError> {
+        let NoteFile::Text(text) = store.note_file(name)? else {
+            return Ok(false);
+        };
+        let hash = text_hash(&text);
+        if row.and_then(|row| row.hash) == Some(hash) {
+            return Ok(false);
+        }
+        fault::reached(Fault::RefreshRead)?;
+        Ok(store.journal().record_sync(
+            store.scope(),
+            &SyncLedger::Note {
+                collection: collection.to_string(),
+                name: name.to_owned(),
+                body: Some(text),
+                hash: Some(hash),
+                seen: row.map(|row| row.version),
+                op: None,
+                sibling: false,
+            },
+        )?)
+    }
+
+    fn record_tombstone(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        row: &NoteMeta,
+    ) -> Result<bool, SyncError> {
+        Ok(store.journal().record_sync(
+            store.scope(),
+            &SyncLedger::Note {
+                collection: collection.to_string(),
+                name: row.name.clone(),
+                body: None,
+                hash: None,
+                seen: Some(row.version),
+                op: None,
+                sibling: false,
+            },
+        )?)
+    }
+
+    /// Writes back the file of live note `row`, which the folder's listing
+    /// left out without a delete made on purpose, once its file is
+    /// confirmed gone: never over a link, a folder or a file the sync
+    /// cannot read, and not when it came back or its row moved meanwhile.
+    fn restore(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        row: &NoteMeta,
+    ) -> Result<(), SyncError> {
+        if store.note_file(&row.name)? != NoteFile::Absent {
+            return Ok(());
+        }
+        let (Some(body), Some(hash)) = (
+            store
+                .journal()
+                .synced_note(collection.as_str(), &row.name)?
+                .and_then(|note| note.body),
+            row.hash,
+        ) else {
+            return Ok(());
+        };
+        store.apply_synced(
+            &row.name,
+            Holds::Lost(hash),
+            BodyChange::Write(body),
+            SyncLedger::Restore {
+                collection: collection.to_string(),
+                name: row.name.clone(),
+                version: row.version,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Takes the changes made on this machine to note `name` alone, and
+    /// answers what its file holds now.
+    fn refresh_note(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        name: &str,
+    ) -> Result<NoteFile, SyncError> {
+        store.finish_forgets()?;
+        let row = store.journal().synced_meta_of(collection.as_str(), name)?;
+        let file = store.note_file(name)?;
+        match &file {
+            NoteFile::Text(_) => {
+                self.record_file(store, collection, name, row.as_ref())?;
+            }
+            NoteFile::Absent => {
+                if let Some(row) = row.filter(NoteMeta::live)
+                    && store
+                        .journal()
+                        .deleted_on_purpose(store.scope())?
+                        .contains(name)
+                {
+                    self.record_tombstone(store, collection, &row)?;
+                }
+            }
+            NoteFile::Skipped => {}
+        }
+        Ok(file)
+    }
+
+    /// Every note of `collection` changed after version `after`, planned
+    /// as frames: Forgets, then tombstones, then notes. Answers the
+    /// collection's head with them.
     pub fn notes_after(
         &self,
         collection: &Collection,
         after: u64,
-    ) -> Result<(u64, Vec<SyncFrame>), SyncError> {
+    ) -> Result<(u64, Vec<Planned>), SyncError> {
         let journal = self.journal();
         let head = journal.sync_head(collection.as_str())?;
-        let rows = journal.synced_notes(collection.as_str(), after)?;
+        let rows = journal.synced_meta(collection.as_str(), after)?;
         drop(journal);
-        let frames = ordered(
-            collection,
+        let planned = plan(
             rows,
-            |row| row.erased.is_some_and(|erased| erased > after),
+            |row| row.erased.filter(|erased| *erased > after),
             |_| true,
         );
-        Ok((head, frames))
+        Ok((head, planned))
     }
 
-    /// What `node`, holding `held` of `collection` and missing the files of
-    /// `missing`, lacks: the Forgets of what it holds, the tombstones of what
-    /// went, every note it holds no current version of, then
-    /// [`SyncFrame::Synced`]. Answers the collection's head with them.
+    /// What `node`, knowing `held` of `collection` and missing the files of
+    /// `missing`, lacks, planned as frames: every Forget it has not applied,
+    /// whether it holds the note or not, the tombstones of what it holds,
+    /// and every note it holds no current version of. Answers the
+    /// collection's head and the epoch of the node's membership with them.
     pub fn manifest(
         &self,
         node: &str,
         collection: &Collection,
-        held: &BTreeMap<String, u64>,
+        held: &BTreeMap<String, Held>,
         missing: &BTreeSet<String>,
-    ) -> Result<Result<(u64, Vec<SyncFrame>), Refusal>, SyncError> {
-        if !self.member(node, collection)? {
+    ) -> Result<Result<Plan, Refusal>, SyncError> {
+        let Some(epoch) = self.journal().member_epoch(collection.as_str(), node)? else {
             return Ok(Err(Refusal::NotMember));
-        }
+        };
         let _running = self.run();
-        let store = store(&self.state, collection)?;
-        self.refresh_held(collection, &store)?;
-        let head = store.journal().sync_head(collection.as_str())?;
-        let rows = store.journal().synced_notes(collection.as_str(), 0)?;
-        let mut frames = ordered(
-            collection,
+        self.refresh_held(collection)?;
+        let journal = self.journal();
+        let head = journal.sync_head(collection.as_str())?;
+        let rows = journal.synced_meta(collection.as_str(), 0)?;
+        drop(journal);
+        let known = |name: &str| held.get(name).copied().unwrap_or_default();
+        let planned = plan(
             rows,
             |row| {
-                row.erased
-                    .is_some_and(|erased| held.get(&row.name).is_some_and(|held| *held < erased))
+                row.erased.filter(|erased| {
+                    known(&row.name)
+                        .erased
+                        .is_none_or(|applied| applied < *erased)
+                })
             },
-            |row| match &row.body {
-                None => held.get(&row.name).is_some_and(|held| *held < row.version),
-                Some(_) => held.get(&row.name) != Some(&row.version) || missing.contains(&row.name),
+            |row| {
+                let held = known(&row.name).version;
+                match row.live() {
+                    false => held.is_some_and(|held| held < row.version),
+                    true => held != Some(row.version) || missing.contains(&row.name),
+                }
             },
         );
-        frames.push(SyncFrame::Synced {
-            collection: collection.to_string(),
-        });
-        Ok(Ok((head, frames)))
+        Ok(Ok(Plan {
+            head,
+            epoch,
+            planned,
+        }))
+    }
+
+    /// `planned` of `collection` as the frames that send them to `node`,
+    /// each note read as it stands now, with the latest Forget a node must
+    /// apply before it. `None` once the node's membership is no longer the
+    /// one of epoch `epoch`, which ends what it may be sent.
+    pub fn frames(
+        &self,
+        node: &str,
+        epoch: u64,
+        collection: &Collection,
+        planned: &[Planned],
+    ) -> Result<Option<Vec<SyncFrame>>, SyncError> {
+        let journal = self.journal();
+        if journal.member_epoch(collection.as_str(), node)? != Some(epoch) {
+            return Ok(None);
+        }
+        let mut frames = Vec::with_capacity(planned.len());
+        for planned in planned {
+            match planned {
+                Planned::Forgotten { name, version } => frames.push(SyncFrame::Forgotten {
+                    collection: collection.to_string(),
+                    name: name.clone(),
+                    version: *version,
+                }),
+                Planned::Note(name) => {
+                    if let Some(note) = journal.synced_note(collection.as_str(), name)? {
+                        frames.push(note_frame(collection, note));
+                    }
+                }
+            }
+        }
+        Ok(Some(frames))
     }
 
     /// Takes change `change` node `node`, labelled `label`, sent, and answers
@@ -686,13 +961,11 @@ impl HubSync {
             return Ok(refused(id, Refusal::Invalid));
         };
         let _running = self.run();
-        let store = store(&self.state, collection)?;
-        if !store.available() || !rooted(&self.state, collection) {
+        let Some(store) = synced_store(&self.state, collection)? else {
             return Ok(refused(id, Refusal::Unavailable));
-        }
-        self.refresh_held(collection, &store)?;
+        };
         let op = AppliedOp {
-            node,
+            node: node.to_owned(),
             op: id,
             digest: digest(
                 collection,
@@ -702,17 +975,28 @@ impl HubSync {
                 change.forget,
             ),
         };
-        if let Some(version) = store.journal().applied_answer(node, id, &op.digest)? {
-            return Ok(applied(id, version));
+        let floor = store.journal().advance_floor(node, change.low)?;
+        if let Some(receipt) = store.journal().receipt(node, id)? {
+            return Ok(match receipt.digest == op.digest {
+                true => answered(id, receipt.answer),
+                false => refused(id, Refusal::Invalid),
+            });
         }
-        let current = store.journal().synced_note(collection.as_str(), &name)?;
-        let taken = match change.forget {
-            true => self.take_forget(&store, collection, &name, change.base, current, &op),
-            false => self.take_change(&store, collection, &name, label, change, current, &op),
-        };
+        if id < floor {
+            return Ok(refused(id, Refusal::Invalid));
+        }
+        let taken = self
+            .refresh_note(&store, collection, &name)
+            .and_then(|file| match change.forget {
+                true => {
+                    let current = store.journal().synced_note(collection.as_str(), &name)?;
+                    self.take_forget(&store, collection, &name, change.base, current, &op)
+                }
+                false => self.take_change(&store, &name, label, change, file, &op),
+            });
         match taken {
             Ok(frames) => Ok(frames),
-            Err(SyncError::Memory(MemoryError::Unavailable(_))) => {
+            Err(SyncError::Memory(MemoryError::Unavailable(_)) | SyncError::NoSibling(_)) => {
                 Ok(refused(id, Refusal::Unavailable))
             }
             Err(SyncError::Memory(
@@ -722,84 +1006,167 @@ impl HubSync {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn take_change(
+    /// The answer recorded for `op`, or `unavailable` when a write moved
+    /// under it and none was: the node sends the change again later.
+    fn written(&self, store: &MemoryStore, op: &AppliedOp) -> Result<Vec<SyncFrame>, SyncError> {
+        Ok(match store.journal().receipt(&op.node, op.op)? {
+            Some(receipt) => answered(op.op, receipt.answer),
+            None => refused(op.op, Refusal::Unavailable),
+        })
+    }
+
+    fn record(
         &self,
         store: &MemoryStore,
         collection: &Collection,
+        op: &AppliedOp,
+        answer: Answer,
+    ) -> Result<Vec<SyncFrame>, SyncError> {
+        Ok(
+            match store
+                .journal()
+                .record_answer(collection.as_str(), op, &answer)?
+            {
+                true => answered(op.op, answer),
+                false => refused(op.op, Refusal::NotMember),
+            },
+        )
+    }
+
+    fn take_change(
+        &self,
+        store: &MemoryStore,
         name: &str,
         label: &str,
         change: &NodeChange,
-        current: Option<SyncedNote>,
-        op: &AppliedOp<'_>,
+        file: NoteFile,
+        op: &AppliedOp,
     ) -> Result<Vec<SyncFrame>, SyncError> {
-        let id = change.id;
-        let journal_name = collection.as_str();
+        let collection = &change.collection;
+        let current = store.journal().synced_note(collection.as_str(), name)?;
         if let Some(row) = &current
             && let Some(erased) = row.erased
             && change.base.is_none_or(|base| base < erased)
         {
             return Ok(vec![
-                forgotten(collection, row, erased),
+                SyncFrame::Forgotten {
+                    collection: collection.to_string(),
+                    name: name.to_owned(),
+                    version: erased,
+                },
                 SyncFrame::Refused {
-                    id,
+                    id: op.op,
                     code: Refusal::Forgotten,
                 },
             ]);
         }
         let version = current.as_ref().map(|row| row.version);
         let live = current.as_ref().and_then(|row| row.body.as_deref());
+        let expected = match &file {
+            NoteFile::Text(text) => Holds::Body(text_hash(text)),
+            NoteFile::Absent => Holds::NoLive,
+            NoteFile::Skipped => return Ok(refused(op.op, Refusal::Unavailable)),
+        };
+        let note = |body: Option<&str>| SyncLedger::Note {
+            collection: collection.to_string(),
+            name: name.to_owned(),
+            body: body.map(str::to_owned),
+            hash: body.map(text_hash),
+            seen: version,
+            op: Some(op.clone()),
+            sibling: false,
+        };
         match (change.body.as_deref(), live) {
-            (Some(body), Some(live)) if body == live => {
-                store.journal().record_applied(op, version)?;
-                Ok(applied(id, version))
-            }
+            (Some(body), Some(live)) if body == live => self.record(
+                store,
+                collection,
+                op,
+                Answer {
+                    version,
+                    sibling: None,
+                },
+            ),
             (Some(body), Some(_)) if change.base != version => {
-                let sibling = self.sibling(store, name, label)?;
-                store.write_synced(&sibling, body)?;
-                store.journal().set_synced_note(
-                    journal_name,
-                    &sibling,
-                    Some(body),
-                    Some((op, false)),
-                )?;
-                tell_changed();
-                Ok(applied(id, None))
+                self.sibling(store, collection, name, label, body, op)
             }
             (Some(body), _) => {
-                store.write_synced(name, body)?;
-                let version = store.journal().set_synced_note(
-                    journal_name,
+                store.apply_synced(
                     name,
-                    Some(body),
-                    Some((op, true)),
+                    expected,
+                    BodyChange::Write(body.to_owned()),
+                    note(Some(body)),
                 )?;
                 tell_changed();
-                Ok(applied(id, Some(version)))
+                self.written(store, op)
             }
             (None, Some(_)) if change.base == version => {
-                store.delete_synced(name)?;
-                let version =
-                    store
-                        .journal()
-                        .set_synced_note(journal_name, name, None, Some((op, true)))?;
+                store.apply_synced(name, expected, BodyChange::Remove, note(None))?;
                 tell_changed();
-                Ok(applied(id, Some(version)))
+                self.written(store, op)
             }
-            (None, Some(_)) => {
-                store.journal().record_applied(op, None)?;
-                Ok(applied(id, None))
-            }
-            (None, None) => {
-                store.journal().record_applied(op, version)?;
-                Ok(applied(id, version))
-            }
+            (None, Some(_)) => self.record(store, collection, op, Answer::default()),
+            (None, None) => self.record(
+                store,
+                collection,
+                op,
+                Answer {
+                    version,
+                    sibling: None,
+                },
+            ),
         }
     }
 
+    /// Keeps `body`, an edit of `name` over a replaced version, as a new
+    /// note beside it, under the first free of a bounded run of names. The
+    /// change's answer names the sibling.
+    fn sibling(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        name: &str,
+        label: &str,
+        body: &str,
+        op: &AppliedOp,
+    ) -> Result<Vec<SyncFrame>, SyncError> {
+        let time = Timestamp::now().strftime(CONFLICT_TIME).to_string();
+        let stem = sibling_stem(name, label, &time);
+        for sibling in sibling_names(&stem) {
+            let taken = store.journal().live(store.scope(), &sibling)?.is_some()
+                || store
+                    .journal()
+                    .synced_note(collection.as_str(), &sibling)?
+                    .is_some()
+                || store.note_file(&sibling)? != NoteFile::Absent;
+            if taken {
+                continue;
+            }
+            let written = store.apply_synced(
+                &sibling,
+                Holds::NoLive,
+                BodyChange::Write(body.to_owned()),
+                SyncLedger::Note {
+                    collection: collection.to_string(),
+                    name: sibling.clone(),
+                    body: Some(body.to_owned()),
+                    hash: Some(text_hash(body)),
+                    seen: None,
+                    op: Some(op.clone()),
+                    sibling: true,
+                },
+            )?;
+            if written || store.journal().receipt(&op.node, op.op)?.is_some() {
+                tell_changed();
+                return self.written(store, op);
+            }
+        }
+        Err(SyncError::NoSibling(name.to_owned()))
+    }
+
     /// Takes a node's Forget of note `name`, which it held at `base`. A
-    /// Forget of a version an earlier Forget erased, or of a note the node
-    /// never held a version of, is already done: nothing newer goes.
+    /// Forget of a version an earlier Forget erased is already done, as the
+    /// transaction that would erase it decides; one that names no version
+    /// the node held erases nothing here.
     fn take_forget(
         &self,
         store: &MemoryStore,
@@ -807,37 +1174,45 @@ impl HubSync {
         name: &str,
         base: Option<u64>,
         current: Option<SyncedNote>,
-        op: &AppliedOp<'_>,
+        op: &AppliedOp,
     ) -> Result<Vec<SyncFrame>, SyncError> {
-        let erased = current.as_ref().and_then(|row| row.erased);
-        let covered = match (base, erased) {
-            (None, _) => true,
-            (Some(base), Some(erased)) => base <= erased,
-            (Some(_), None) => current.is_none(),
+        let (Some(base), Some(_)) = (base, &current) else {
+            return self.record(store, collection, op, Answer::default());
         };
-        if covered {
-            store.journal().record_applied(op, erased)?;
-            return Ok(applied(op.op, erased));
+        let erasure = Erasure::FromNode {
+            op: op.clone(),
+            base,
+        };
+        match store.forget_synced(name, &erasure)? {
+            Forgot::Erased { version, .. } => {
+                tell_changed();
+                Ok(answered(
+                    op.op,
+                    Answer {
+                        version,
+                        sibling: None,
+                    },
+                ))
+            }
+            Forgot::Recorded | Forgot::Refused => self.written(store, op),
         }
-        store.forget_synced(name)?;
-        let version = store.journal().erase_synced_note(
-            collection.as_str(),
-            store.scope(),
-            name,
-            Some(op),
-        )?;
-        tell_changed();
-        Ok(applied(op.op, Some(version)))
     }
+}
 
-    /// A name for the sibling that keeps an edit made over a replaced
-    /// version of `name`, free in both the journal and the folder.
-    fn sibling(&self, store: &MemoryStore, name: &str, label: &str) -> Result<String, SyncError> {
-        let time = Timestamp::now().strftime(CONFLICT_TIME).to_string();
-        let journaled = store.journal().current_hashes(store.scope())?;
-        Ok(first_free(&sibling_stem(name, label, &time), |sibling| {
-            journaled.contains_key(sibling) || !matches!(store.file(sibling), Ok(None))
-        }))
+fn note_frame(collection: &Collection, note: SyncedNote) -> SyncFrame {
+    match note.erased.filter(|erased| *erased == note.version) {
+        Some(version) => SyncFrame::Forgotten {
+            collection: collection.to_string(),
+            name: note.name,
+            version,
+        },
+        None => SyncFrame::Note {
+            collection: collection.to_string(),
+            name: note.name,
+            version: note.version,
+            erased: note.erased,
+            body: note.body,
+        },
     }
 }
 
@@ -884,7 +1259,6 @@ impl NodeSync {
         Ok(SyncFrame::Hello {
             v: MEMORY_SYNC_VERSION,
             accepted: self.accepted()?,
-            low: self.journal().outbox_low()?,
         })
     }
 
@@ -893,139 +1267,206 @@ impl NodeSync {
         Ok(self.journal().set_offers(&self.hub, offered)?)
     }
 
+    /// `collection`'s store, while it is accepted from this hub and the
+    /// sync may touch its folder.
+    fn store(&self, collection: &Collection) -> Result<Option<Arc<MemoryStore>>, SyncError> {
+        if !self.accepted()?.contains(collection.as_str()) {
+            return Ok(None);
+        }
+        Ok(synced_store(&self.state, collection)?)
+    }
+
     /// Queues every change made to `collection`'s mirror since it last
-    /// synced: Forgets, edited and new notes, and deletes made on purpose.
-    /// Nothing is collected while its folder is missing, and nothing more
-    /// once the queued text passes its cap.
-    pub fn collect(&self, collection: &Collection) -> Result<(), SyncError> {
+    /// synced: edited and new notes, and deletes made on purpose, after
+    /// finishing any Forget cut short. Only the files whose text the journal
+    /// shows changed are read. False when the outbox is full and some
+    /// change waits.
+    pub fn collect(&self, collection: &Collection) -> Result<bool, SyncError> {
         let _running = self.run();
-        let store = store(&self.state, collection)?;
-        if !store.available() || !rooted(&self.state, collection) {
-            return Ok(());
-        }
-        store.reconcile()?;
-        let name = collection.as_str();
-        let marks = store.journal().forgotten(store.scope())?;
-        for forgotten in marks {
-            store
-                .journal()
-                .queue_forget(name, store.scope(), &forgotten)?;
-        }
-        let Some(files) = store.files()? else {
-            return Ok(());
+        let Some(store) = self.store(collection)? else {
+            return Ok(true);
         };
+        self.collect_in(&store, collection)
+    }
+
+    fn collect_in(&self, store: &MemoryStore, collection: &Collection) -> Result<bool, SyncError> {
+        store.reconcile()?;
+        let Some(listing) = store.listing()? else {
+            return Ok(true);
+        };
+        let name = collection.as_str();
         let journal = store.journal();
+        let Some(acceptance) = journal
+            .acceptance(name)?
+            .filter(|acceptance| acceptance.hub == self.hub)
+        else {
+            return Ok(true);
+        };
+        let pending = journal.pending(store.scope())?;
+        let live = journal.live_stamps(store.scope())?;
+        let deleted = journal.deleted_on_purpose(store.scope())?;
         let mirrored = journal.mirrored(name)?;
-        let mut newest: HashMap<String, Outgoing> = HashMap::new();
-        for change in journal.outbox(name)? {
-            newest.insert(change.name.clone(), change);
+        let mut newest: HashMap<String, Queued> = HashMap::new();
+        for queued in journal.outbox(name)? {
+            newest.insert(queued.name.clone(), queued);
         }
         let mut bytes = journal.outbox_bytes(name)?;
-        for (file, content) in &files {
-            let mirror = mirrored.get(file);
-            let unsent = mirror.is_none_or(|mirror| mirror.hash != Some(body_hash(content)))
-                && newest
-                    .get(file)
-                    .is_none_or(|change| change.forget || change.body.as_ref() != Some(content));
-            if !unsent || note_name(file).is_err() {
+        drop(journal);
+        let queue = |file: &str, seq: Option<u64>, change: Outgoing| -> Result<(), SyncError> {
+            let source = Collected {
+                acceptance: &acceptance,
+                scope: store.scope(),
+                seq,
+            };
+            if store
+                .journal()
+                .queue_change(name, &source, &change)?
+                .is_none()
+            {
+                debug!(%collection, note = %file, "a note changed as it was collected; the next round reads it again");
+            }
+            Ok(())
+        };
+        let present: HashSet<&str> = listing.iter().map(|stat| stat.name.as_str()).collect();
+        for stat in &listing {
+            let file = stat.name.as_str();
+            let Some((seq, recorded)) = live.get(file) else {
+                continue;
+            };
+            let mirror = mirrored.get(file).cloned().unwrap_or_default();
+            let queued = newest
+                .get(file)
+                .is_some_and(|change| !change.forget && change.hash.as_ref() == Some(recorded));
+            if pending.contains(file)
+                || !note_name(file).is_ok_and(|name| name == file)
+                || mirror.hash.as_ref() == Some(recorded)
+                || queued
+            {
                 continue;
             }
-            bytes += content.len() as u64;
+            let NoteFile::Text(text) = store.note_file(file)? else {
+                continue;
+            };
+            let hash = text_hash(&text);
+            if hash != *recorded {
+                continue;
+            }
+            bytes += text.len() as u64;
             if bytes > MAX_OUTBOX_BYTES {
                 warn!(%collection, note = %file, "memory sync outbox is full; the note waits");
-                break;
+                return Ok(false);
             }
-            journal.queue_change(
-                name,
-                &Outgoing {
+            fault::reached(Fault::CollectRead)?;
+            queue(
+                file,
+                Some(*seq),
+                Outgoing {
                     id: 0,
-                    name: file.clone(),
-                    base: mirror.map(|mirror| mirror.version),
-                    body: Some(content.clone()),
+                    name: file.to_owned(),
+                    base: mirror.version.or(mirror.erased),
+                    body: Some(text),
+                    hash: Some(hash),
                     forget: false,
                 },
             )?;
         }
-        let deleted = journal.deleted_on_purpose(store.scope())?;
         for (file, mirror) in &mirrored {
             let queued = newest
                 .get(file)
-                .is_some_and(|change| change.forget || change.body.is_none());
-            if mirror.hash.is_some()
-                && !files.contains_key(file)
+                .is_some_and(|change| change.forget || change.hash.is_none());
+            if let (Some(version), Some(_)) = (mirror.version, mirror.hash)
+                && !present.contains(file.as_str())
                 && deleted.contains(file)
                 && !queued
             {
-                journal.queue_change(
-                    name,
-                    &Outgoing {
+                queue(
+                    file,
+                    None,
+                    Outgoing {
                         id: 0,
                         name: file.clone(),
-                        base: Some(mirror.version),
+                        base: Some(version),
                         body: None,
+                        hash: None,
                         forget: false,
                     },
                 )?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// The manifest of `collection` in pages of [`MANIFEST_PAGE`] notes: the
-    /// version of each note this node holds, and which of them lost their
-    /// file without a delete made on purpose, so the hub sends them again.
-    /// `None` while its folder is missing.
+    /// The manifest of `collection` in pages of at most [`MANIFEST_PAGE`]
+    /// notes and about [`MANIFEST_PAGE_BYTES`] of names as the frame
+    /// encodes them: what this node knows of each note, and which of the
+    /// notes it holds lost their file without a delete or a Forget made on
+    /// purpose, so the hub sends them again. A note whose name holds a link,
+    /// a folder, or a file the sync cannot read is not missing. `None` while
+    /// it may not sync the collection.
     pub fn manifest(&self, collection: &Collection) -> Result<Option<Vec<SyncFrame>>, SyncError> {
         let _running = self.run();
-        let store = store(&self.state, collection)?;
-        if !store.available() || !rooted(&self.state, collection) {
+        let Some(store) = self.store(collection)? else {
             return Ok(None);
-        }
-        let files = store.files()?.unwrap_or_default();
+        };
+        store.finish_forgets()?;
+        let present: HashSet<String> = store
+            .listing()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stat| stat.name)
+            .collect();
         let journal = store.journal();
         let deleted = journal.deleted_on_purpose(store.scope())?;
+        let pending = journal.pending(store.scope())?;
         let mirrored: BTreeMap<String, Mirrored> =
             journal.mirrored(collection.as_str())?.into_iter().collect();
-        drop(journal);
-        let entries: Vec<(String, Mirrored)> = mirrored.into_iter().collect();
-        let mut pages: Vec<SyncFrame> = entries
-            .chunks(MANIFEST_PAGE)
-            .map(|page| SyncFrame::Manifest {
-                collection: collection.to_string(),
-                held: page
-                    .iter()
-                    .map(|(name, mirror)| (name.clone(), mirror.version))
-                    .collect(),
-                missing: page
-                    .iter()
-                    .filter(|(name, mirror)| {
-                        mirror.hash.is_some()
-                            && !files.contains_key(name)
-                            && !deleted.contains(name)
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect(),
-                done: false,
-            })
+        let forgetting: HashSet<String> = journal
+            .outbox(collection.as_str())?
+            .into_iter()
+            .filter(|queued| queued.forget)
+            .map(|queued| queued.name)
             .collect();
-        match pages.last_mut() {
-            Some(SyncFrame::Manifest { done, .. }) => *done = true,
-            _ => pages.push(SyncFrame::Manifest {
-                collection: collection.to_string(),
-                held: BTreeMap::new(),
-                missing: BTreeSet::new(),
-                done: true,
-            }),
+        drop(journal);
+        let mut pages = Vec::new();
+        let mut page = ManifestPage::default();
+        for (name, mirror) in mirrored {
+            let gone = mirror.version.is_some()
+                && mirror.hash.is_some()
+                && !present.contains(&name)
+                && !deleted.contains(&name)
+                && !pending.contains(&name)
+                && !forgetting.contains(&name)
+                && store.note_file(&name)? == NoteFile::Absent;
+            let name_bytes = encoded_len(&name);
+            let bytes = MANIFEST_ENTRY_BYTES + name_bytes + if gone { name_bytes } else { 0 };
+            if page.held.len() == MANIFEST_PAGE || page.bytes + bytes > MANIFEST_PAGE_BYTES {
+                pages.push(mem::take(&mut page).frame(collection, false));
+            }
+            page.bytes += bytes;
+            if gone {
+                page.missing.insert(name.clone());
+            }
+            page.held.insert(
+                name,
+                Held {
+                    version: mirror.version,
+                    erased: mirror.erased,
+                },
+            );
         }
+        pages.push(page.frame(collection, true));
         Ok(Some(pages))
     }
 
     /// Applies the hub's Forget of every version of note `name` up to
-    /// `version`: its file, every version and summary that read it, and any
-    /// edit of it still queued go. Nothing happens while the folder is
-    /// missing, so the next manifest asks again, nor once this node holds
-    /// that version or a newer one, nor while its own Forget of the note
-    /// waits, as what follows that is a new note.
+    /// `version`. When this node holds a hub version of the note below it,
+    /// its file, every version and summary that read it, and every change
+    /// of it still queued go. A note this node never had from the hub is
+    /// its own and stays: only the Forget is recorded, and the note uploads
+    /// as a new version over it. Nothing happens while the folder or the
+    /// hub's authority is missing, while this node's own Forget of the note
+    /// waits, or while a change of the note is on its way, so the next
+    /// manifest asks again.
     pub fn forgotten(
         &self,
         collection: &Collection,
@@ -1036,172 +1477,289 @@ impl NodeSync {
             return Ok(());
         };
         let _running = self.run();
-        let store = store(&self.state, collection)?;
-        if !store.available() || !rooted(&self.state, collection) {
+        let Some(store) = self.store(collection)? else {
             return Ok(());
-        }
-        let journal = store.journal();
-        let held = journal
-            .mirrored(collection.as_str())?
-            .get(&name)
-            .is_some_and(|mirror| mirror.version >= version);
-        let forgetting = journal.forgetting(collection.as_str(), store.scope(), &name)?;
-        drop(journal);
-        if held || forgetting {
-            return Ok(());
-        }
-        store.forget_synced(&name)?;
-        store
-            .journal()
-            .erased_here(collection.as_str(), store.scope(), &name, version)?;
+        };
+        store.finish_forgets()?;
+        self.forgotten_in(&store, collection, &name, version)
+    }
+
+    fn forgotten_in(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        name: &str,
+        version: u64,
+    ) -> Result<(), SyncError> {
+        let forgot = store.forget_synced(
+            name,
+            &Erasure::FromHub {
+                hub: self.hub.clone(),
+                version,
+            },
+        )?;
+        debug!(%collection, note = %name, version, ?forgot, "applied a hub Forget");
         Ok(())
     }
 
     /// Applies the hub's version `version` of note `name`, a tombstone when
-    /// `body` is `None`, unless this node holds that version or a newer one.
-    /// A held version whose file went without a delete made on purpose is
-    /// written again.
-    /// A change made here and not yet queued is queued first, so the hub
-    /// keeps both, and a change made while this applies leaves the file to
-    /// it. Nothing is applied while the folder is missing.
+    /// `body` is `None`, unless this node holds that version or a newer one
+    /// or a Forget erased it. The note's latest Forget, `erased`, is applied
+    /// first, and the version waits while it cannot be, so no text a Forget
+    /// erased stays behind it. A held version whose file went without a
+    /// delete made on purpose is written again. The file is replaced only
+    /// while what it holds is kept: the version this node holds, or a change
+    /// queued for the hub, which then keeps both. A change made here and not
+    /// yet queued is queued first; when it cannot be, the version waits.
+    /// Nothing is applied while the folder or the hub's authority is
+    /// missing, or while a Forget or a change of the note waits for the
+    /// hub's answer.
     pub fn apply(
         &self,
         collection: &Collection,
         name: &str,
         version: u64,
+        erased: Option<u64>,
         body: Option<&str>,
     ) -> Result<(), SyncError> {
         let Ok(name) = note_name(name) else {
             return Ok(());
         };
-        let store = store(&self.state, collection)?;
-        if !store.available() || !rooted(&self.state, collection) {
+        let _running = self.run();
+        let Some(store) = self.store(collection)? else {
             return Ok(());
+        };
+        store.finish_forgets()?;
+        let unapplied = |mirror: &Mirrored| {
+            erased.is_some_and(|required| mirror.erased.is_none_or(|applied| applied < required))
+        };
+        if let Some(required) = erased
+            && unapplied(&store.journal().mirrored_of(collection.as_str(), &name)?)
+        {
+            self.forgotten_in(&store, collection, &name, required)?;
         }
         let journal = store.journal();
-        let mirror = journal.mirrored(collection.as_str())?.remove(&name);
-        let forgetting = journal.forgetting(collection.as_str(), store.scope(), &name)?;
+        let mirror = journal.mirrored_of(collection.as_str(), &name)?;
+        let waits = journal.waits_for_answer(collection.as_str(), store.scope(), &name)?;
         let deleted = journal.deleted_on_purpose(store.scope())?.contains(&name);
         drop(journal);
-        let file = store.file(&name)?;
-        let lost = file.is_none() && !deleted && body.is_some();
-        let held = mirror.as_ref().is_some_and(|mirror| {
-            mirror.version > version
-                || (mirror.version == version && !(lost && mirror.hash.is_some()))
-        });
-        if forgetting || held {
+        if waits || unapplied(&mirror) || mirror.erased.is_some_and(|erased| erased >= version) {
             return Ok(());
         }
-        if let Some(file) = &file
-            && Some(file.as_str()) != body
-            && mirror
-                .as_ref()
-                .is_none_or(|mirror| mirror.hash != Some(body_hash(file)))
+        let file = store.note_file(&name)?;
+        let restore = mirror.version == Some(version)
+            && mirror.hash.is_some()
+            && body.is_some()
+            && file == NoteFile::Absent
+            && !deleted;
+        if mirror
+            .version
+            .is_some_and(|held| held > version || (held == version && !restore))
         {
-            self.collect(collection)?;
-        }
-        let _running = self.run();
-        if store.file(&name)? != file {
             return Ok(());
         }
-        match body {
-            Some(body) => {
-                if file.as_deref() != Some(body) {
-                    store.write_synced(&name, body)?;
-                }
+        let hash = body.map(text_hash);
+        let ledger = SyncLedger::Mirror {
+            collection: collection.to_string(),
+            hub: self.hub.clone(),
+            name: name.clone(),
+            version,
+            hash,
+            restore,
+            erased,
+        };
+        let expected = match (&file, body) {
+            (NoteFile::Skipped, _) => return Ok(()),
+            (NoteFile::Text(text), Some(body)) if text == body => {
+                store.journal().record_sync(store.scope(), &ledger)?;
+                return Ok(());
             }
-            None => {
-                if file.is_some() {
-                    store.delete_synced(&name)?;
-                }
+            (NoteFile::Absent, None) => {
+                store.journal().record_sync(store.scope(), &ledger)?;
+                return Ok(());
             }
-        }
-        store.journal().set_mirrored(
-            collection.as_str(),
-            &name,
-            &Mirrored {
-                version,
-                hash: body.map(body_hash),
+            (NoteFile::Absent, Some(_)) => match mirror.hash.filter(|_| restore) {
+                Some(held) => Holds::Lost(held),
+                None => Holds::NoLive,
             },
-        )?;
+            (NoteFile::Text(text), _) => {
+                let here = text_hash(text);
+                if !self.kept(&store, collection, &name, &mirror, here)? {
+                    let queued = self.collect_in(&store, collection)?;
+                    if !self.kept(&store, collection, &name, &mirror, here)? {
+                        warn!(%collection, note = %name, queued, "a hub version waits until the edit made here is queued");
+                        return Ok(());
+                    }
+                }
+                Holds::Body(here)
+            }
+        };
+        let change = match body {
+            Some(body) => BodyChange::Write(body.to_owned()),
+            None => BodyChange::Remove,
+        };
+        if !store.apply_synced(&name, expected, change, ledger)? {
+            debug!(%collection, note = %name, version, "a hub version waits: the note moved as it applied");
+        }
         Ok(())
     }
 
-    /// The changes of `collection` queued to send, oldest first.
-    pub fn outbox(&self, collection: &Collection) -> Result<Vec<Outgoing>, SyncError> {
+    /// Whether text hashing to `here`, note `name`'s file now, is kept
+    /// should the file be replaced: it is the version held, or a change
+    /// queued for the hub holds it.
+    fn kept(
+        &self,
+        store: &MemoryStore,
+        collection: &Collection,
+        name: &str,
+        mirror: &Mirrored,
+        here: [u8; 32],
+    ) -> Result<bool, SyncError> {
+        Ok(mirror.hash == Some(here)
+            || store
+                .journal()
+                .outbox(collection.as_str())?
+                .iter()
+                .any(|queued| queued.name == name && queued.hash == Some(here)))
+    }
+
+    /// The changes of `collection` waiting for an answer, oldest first.
+    pub fn outbox(&self, collection: &Collection) -> Result<Vec<Queued>, SyncError> {
         Ok(self.journal().outbox(collection.as_str())?)
     }
 
-    /// Notes that change `id` went out.
-    pub fn mark_sent(&self, id: u64) -> Result<(), SyncError> {
-        Ok(self.journal().mark_sent(id)?)
+    /// Change `id` of `collection` as the frame that sends it, frozen first
+    /// so whatever reaches the hub under its id is the same. `None` when it
+    /// may not go: its collection is no longer accepted from this hub or
+    /// offered by it, its folder is missing, or an older change of its note
+    /// waits for an answer.
+    pub fn freeze(&self, collection: &Collection, id: u64) -> Result<Option<SyncFrame>, SyncError> {
+        if self.store(collection)?.is_none() {
+            return Ok(None);
+        }
+        let journal = self.journal();
+        let low = journal.outbox_low(&self.hub)?;
+        let Some((collection, change)) = journal.freeze(&self.hub, id)? else {
+            return Ok(None);
+        };
+        Ok(Some(match change.forget {
+            true => SyncFrame::Forget {
+                id: change.id,
+                low,
+                collection,
+                name: change.name,
+                base: change.base,
+            },
+            false => SyncFrame::Change {
+                id: change.id,
+                low,
+                collection,
+                name: change.name,
+                base: change.base,
+                body: change.body,
+            },
+        }))
     }
 
-    /// Takes the hub's answer to change `id`: taken, with the version it
-    /// gave its note, or refused for good.
-    pub fn answer(&self, id: u64, taken: bool, version: Option<u64>) -> Result<(), SyncError> {
+    /// Settles change `id` of `collection` as the hub answered it, then
+    /// erases here the conflict sibling the answer named when a Forget of
+    /// its note waits: the Forget covers what the node sent of the note
+    /// before it. A sibling under a name no note can have is passed over.
+    /// False when its collection is no longer accepted from this hub, which
+    /// leaves it.
+    pub fn settle(
+        &self,
+        collection: &Collection,
+        id: u64,
+        settle: &Settle,
+    ) -> Result<bool, SyncError> {
         let _running = self.run();
-        Ok(self.journal().answer(id, taken, version)?)
+        let settle = match settle {
+            Settle::Taken(answer)
+                if answer.sibling.as_ref().is_some_and(|sibling| {
+                    !note_name(&sibling.name).is_ok_and(|name| name == sibling.name)
+                }) =>
+            {
+                warn!(%collection, id, "the hub named a conflict sibling no note can be called");
+                Settle::Taken(Answer {
+                    sibling: None,
+                    ..answer.clone()
+                })
+            }
+            settle => settle.clone(),
+        };
+        let settled = self.journal().settle(&self.hub, id, &settle)?;
+        if let Some(store) = self.store(collection)? {
+            store.finish_forgets()?;
+        }
+        Ok(settled)
     }
 }
 
-/// Queued change `change` of `collection` as the frame that sends it.
-pub fn outgoing(collection: &Collection, change: Outgoing) -> SyncFrame {
-    match change.forget {
-        true => SyncFrame::Forget {
-            id: change.id,
-            collection: collection.to_string(),
-            name: change.name,
-            base: change.base,
-        },
-        false => SyncFrame::Change {
-            id: change.id,
-            collection: collection.to_string(),
-            name: change.name,
-            base: change.base,
-            body: change.body,
-        },
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
     use std::sync::Arc;
 
     use caudra_storage::StateDir;
     use caudra_storage::memory_collections::Collection;
     use caudra_storage::memory_journal::{EntryOrigin, MAX_ENTRY_BODY_BYTES};
+    use caudra_storage::memory_sync::{
+        Answer, Mirrored, Queued, Settle, Sibling, SyncLedger, SyncedNote,
+    };
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::{
-        HubSync, LENGTH_BYTES, MAX_MEMORY_FRAME, MAX_SIBLING_LABEL, MAX_SIBLING_STEM, NodeChange,
-        NodeSync, Refusal, SyncError, SyncFrame, collection_dir, first_free, read_frame,
-        sibling_stem, store, write_frame,
+        Held, HubSync, LENGTH_BYTES, MANIFEST_PAGE, MAX_MEMORY_FRAME, MAX_SIBLING_ATTEMPTS,
+        MAX_SIBLING_LABEL, MAX_SIBLING_STEM, NodeChange, NodeSync, Plan, Planned, Refusal,
+        SyncError, SyncFrame, read_frame, sibling_names, sibling_stem, text_hash, write_frame,
     };
-    use crate::memory::store::MemoryStore;
+    use crate::memory::store::{MemoryStore, collection_dir};
 
     const COLLECTION: &str = "team";
     const NODE: &str = "node-a";
     const LABEL: &str = "Laptop";
     const HUB: &str = "hub-a";
+    const OTHER_HUB: &str = "hub-b";
     const NAME: &str = "release.md";
     const BODY: &str = "# Release\nTag from main.";
     const EDIT: &str = "# Release\nTag from a release branch.";
     const OTHER_EDIT: &str = "# Release\nTag from a fork.";
     const TIME: &str = "20261125T120000Z";
+    const SIBLING: &str = "release.conflict-laptop-20261125T120000Z.md";
     const OP: u64 = 11;
-
+    const ERASED: u64 = 3;
+    const OTHER_NAME: &str = "deploy.md";
     fn collection() -> Collection {
         Collection::new(COLLECTION).unwrap()
     }
 
+    fn store(state: &StateDir) -> Arc<MemoryStore> {
+        MemoryStore::global(state, &collection(), None).unwrap()
+    }
+
+    fn files(store: &MemoryStore) -> BTreeMap<String, String> {
+        store
+            .listing()
+            .unwrap()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|stat| Some((stat.name.clone(), store.file(&stat.name).unwrap()?)))
+            .collect()
+    }
+
+    fn answer(frames: &[SyncFrame]) -> SyncFrame {
+        frames.last().unwrap().clone()
+    }
+
     struct Hub {
-        _root: TempDir,
+        root: TempDir,
         state: StateDir,
         sync: HubSync,
     }
@@ -1212,15 +1770,11 @@ mod tests {
             let state = StateDir::from_path(root.path().to_path_buf());
             let sync = HubSync::open(state.clone()).unwrap();
             sync.share(&collection(), NODE).unwrap();
-            Self {
-                _root: root,
-                state,
-                sync,
-            }
+            Self { root, state, sync }
         }
 
         fn store(&self) -> Arc<MemoryStore> {
-            store(&self.state, &collection()).unwrap()
+            store(&self.state)
         }
 
         fn written(&self, body: &str) -> u64 {
@@ -1231,13 +1785,21 @@ mod tests {
             self.version()
         }
 
-        fn version(&self) -> u64 {
+        fn row(&self) -> SyncedNote {
             self.store()
                 .journal()
                 .synced_note(COLLECTION, NAME)
                 .unwrap()
                 .unwrap()
-                .version
+        }
+
+        fn version(&self) -> u64 {
+            self.row().version
+        }
+
+        fn forgotten(&self) -> u64 {
+            self.store().forget(NAME).unwrap();
+            self.row().erased.unwrap()
         }
 
         fn send(
@@ -1248,28 +1810,32 @@ mod tests {
             forget: bool,
         ) -> Vec<SyncFrame> {
             self.sync
-                .change(
-                    NODE,
-                    LABEL,
-                    &NodeChange {
-                        id,
-                        collection: collection(),
-                        name: NAME.to_owned(),
-                        base,
-                        body: body.map(str::to_owned),
-                        forget,
-                    },
-                )
+                .change(NODE, LABEL, &change(id, base, body, forget))
                 .unwrap()
         }
 
         fn files(&self) -> BTreeMap<String, String> {
-            self.sync.notes(&collection()).unwrap().unwrap()
+            files(&self.store())
+        }
+
+        fn planned(&self, held: &[(&str, Held)]) -> Vec<Planned> {
+            let held = held
+                .iter()
+                .map(|(name, held)| ((*name).to_owned(), *held))
+                .collect();
+            self.sync
+                .manifest(NODE, &collection(), &held, &BTreeSet::new())
+                .unwrap()
+                .unwrap()
+                .planned
         }
     }
 
-    fn answer(frames: &[SyncFrame]) -> SyncFrame {
-        frames.last().unwrap().clone()
+    fn holding(version: u64) -> Held {
+        Held {
+            version: Some(version),
+            erased: None,
+        }
     }
 
     #[test_case(NAME, LABEL, "release.conflict-laptop-20261125T120000Z" ; "a_plain_label")]
@@ -1291,10 +1857,11 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_sibling_name_is_numbered_on() {
-        let taken = ["a.md", "a-2.md"];
+    fn a_sibling_tries_a_bounded_run_of_numbered_names() {
+        let names: Vec<String> = sibling_names("a").collect();
 
-        assert_eq!(first_free("a", |name| taken.contains(&name)), "a-3.md");
+        assert_eq!(names.len(), MAX_SIBLING_ATTEMPTS);
+        assert_eq!(names[..3], ["a.md", "a-2.md", "a-3.md"]);
     }
 
     #[test]
@@ -1304,6 +1871,7 @@ mod tests {
             collection: COLLECTION.to_owned(),
             name: NAME.to_owned(),
             version: 1,
+            erased: None,
             body: Some("x".repeat(MAX_MEMORY_FRAME)),
         };
 
@@ -1343,7 +1911,8 @@ mod tests {
             answer(&frames),
             SyncFrame::Applied {
                 id: OP,
-                version: Some(version)
+                version: Some(version),
+                sibling: None,
             }
         );
         assert!(version > base);
@@ -1360,15 +1929,17 @@ mod tests {
         let replayed = hub.send(OP, Some(base), Some(EDIT), false);
 
         let files = hub.files();
-        assert_eq!(
-            answer(&first),
-            SyncFrame::Applied {
-                id: OP,
-                version: None
-            }
-        );
+        let SyncFrame::Applied {
+            version: None,
+            sibling: Some(sibling),
+            ..
+        } = answer(&first)
+        else {
+            panic!("{first:?}");
+        };
         assert_eq!(answer(&replayed), answer(&first));
         assert_eq!(files[NAME], OTHER_EDIT);
+        assert_eq!(files[&sibling.name], EDIT);
         assert_eq!(files.values().filter(|body| *body == EDIT).count(), 1);
     }
 
@@ -1377,16 +1948,12 @@ mod tests {
     fn a_delete(current: bool, kept: Option<&str>) {
         let hub = Hub::new();
         let first = hub.written(BODY);
-        let base = match current {
-            true => first,
-            false => {
-                hub.written(EDIT);
-                hub.written(BODY);
-                first
-            }
-        };
+        if !current {
+            hub.written(EDIT);
+            hub.written(BODY);
+        }
 
-        hub.send(OP, Some(base), None, false);
+        hub.send(OP, Some(first), None, false);
 
         assert_eq!(hub.files().get(NAME).map(String::as_str), kept);
     }
@@ -1396,9 +1963,7 @@ mod tests {
     fn an_edit_of_a_forgotten_note_is_refused_and_told_the_forget(base: Option<u64>) {
         let hub = Hub::new();
         hub.written(BODY);
-        hub.store().forget(NAME).unwrap();
-        hub.sync.refresh(&collection()).unwrap();
-        let erased = hub.version();
+        let erased = hub.forgotten();
 
         let frames = hub.send(OP, base, Some(EDIT), false);
 
@@ -1423,9 +1988,7 @@ mod tests {
     fn a_note_written_after_its_forget_is_a_new_note_a_stale_forget_spares() {
         let hub = Hub::new();
         let old = hub.written(BODY);
-        hub.store().forget(NAME).unwrap();
-        hub.sync.refresh(&collection()).unwrap();
-        let erased = hub.version();
+        let erased = hub.forgotten();
 
         let recreated = hub.send(OP, Some(erased), Some(EDIT), false);
         let stale_forget = hub.send(OP + 1, Some(old), None, true);
@@ -1441,7 +2004,8 @@ mod tests {
             answer(&stale_forget),
             SyncFrame::Applied {
                 id: OP + 1,
-                version: Some(erased)
+                version: Some(erased),
+                sibling: None,
             }
         );
         assert_eq!(hub.files()[NAME], EDIT);
@@ -1454,18 +2018,15 @@ mod tests {
 
         let frames = hub.send(OP, Some(base), None, true);
 
-        let row = hub
-            .store()
-            .journal()
-            .synced_note(COLLECTION, NAME)
-            .unwrap()
-            .unwrap();
-        assert!(row.forgotten() && row.body.is_none());
+        let row = hub.row();
+        assert_eq!(row.erased, Some(row.version));
+        assert_eq!(row.body, None);
         assert_eq!(
             answer(&frames),
             SyncFrame::Applied {
                 id: OP,
-                version: Some(row.version)
+                version: Some(row.version),
+                sibling: None,
             }
         );
         assert!(!hub.files().contains_key(NAME));
@@ -1473,34 +2034,16 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_forget_while_shared_never_locks_up_the_refresh() {
+    fn a_forget_on_a_hub_sharing_with_no_node_leaves_no_text_in_the_sync() {
         let hub = Hub::new();
         hub.written(BODY);
+        hub.sync.unshare(&collection(), NODE).unwrap();
 
         hub.store().forget(NAME).unwrap();
-        hub.sync.refresh(&collection()).unwrap();
 
-        let (_, frames) = hub.sync.notes_after(&collection(), 0).unwrap();
-        assert!(matches!(frames[0], SyncFrame::Forgotten { .. }));
-    }
-
-    #[test]
-    fn a_hub_forget_cut_short_before_its_refresh_finishes_after_a_restart() {
-        let hub = Hub::new();
-        hub.written(BODY);
-        hub.store().forget(NAME).unwrap();
-
-        let restarted = HubSync::open(hub.state.clone()).unwrap();
-        restarted.refresh(&collection()).unwrap();
-
-        let row = hub
-            .store()
-            .journal()
-            .synced_note(COLLECTION, NAME)
-            .unwrap()
-            .unwrap();
-        assert!(row.forgotten());
-        assert!(!hub.files().contains_key(NAME));
+        let row = hub.row();
+        assert_eq!(row.body, None);
+        assert_eq!(row.erased, Some(row.version));
     }
 
     #[test]
@@ -1536,39 +2079,76 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_a_note_the_hub_cannot_read_waits_and_leaves_the_file() {
+        let hub = Hub::new();
+        let base = hub.written(BODY);
+        let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+        let unreadable = "x".repeat(MAX_ENTRY_BODY_BYTES + 1);
+        fs::write(&file, &unreadable).unwrap();
+
+        let frames = hub.send(OP, Some(base), Some(EDIT), false);
+
+        assert_eq!(
+            frames,
+            [SyncFrame::Refused {
+                id: OP,
+                code: Refusal::Unavailable
+            }]
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), unreadable);
+    }
+
+    #[test_case(None, true ; "to_a_node_that_never_held_the_note")]
+    #[test_case(Some(ERASED - 1), true ; "to_a_node_that_applied_an_older_forget")]
+    #[test_case(Some(ERASED), false ; "never_to_a_node_that_applied_it")]
+    fn a_manifest_sends_a_forget(applied: Option<u64>, sent: bool) {
+        let hub = Hub::new();
+        for body in [BODY, EDIT] {
+            hub.written(body);
+        }
+        let erased = hub.forgotten();
+        assert_eq!(erased, ERASED);
+        let held = Held {
+            version: None,
+            erased: applied,
+        };
+
+        let planned = hub.planned(&[(NAME, held)]);
+
+        let forget = Planned::Forgotten {
+            name: NAME.to_owned(),
+            version: erased,
+        };
+        assert_eq!(planned.contains(&forget), sent, "{planned:?}");
+    }
+
+    #[test]
     fn a_manifest_sends_forgets_before_notes_and_skips_what_the_node_holds() {
         let hub = Hub::new();
         let held = hub.written(BODY);
-        hub.store().forget(NAME).unwrap();
-        hub.sync.refresh(&collection()).unwrap();
-        let erased = hub.version();
+        let erased = hub.forgotten();
         let recreated = hub.written(EDIT);
 
-        let (_, frames) = hub
-            .sync
-            .manifest(
-                NODE,
-                &collection(),
-                &BTreeMap::from([(NAME.to_owned(), held)]),
-                &BTreeSet::new(),
-            )
-            .unwrap()
-            .unwrap();
-        let (_, current) = hub
-            .sync
-            .manifest(
-                NODE,
-                &collection(),
-                &BTreeMap::from([(NAME.to_owned(), recreated)]),
-                &BTreeSet::new(),
-            )
-            .unwrap()
-            .unwrap();
+        let stale = hub.planned(&[(NAME, holding(held))]);
+        let current = hub.planned(&[(
+            NAME,
+            Held {
+                version: Some(recreated),
+                erased: Some(erased),
+            },
+        )]);
 
-        assert!(matches!(&frames[0], SyncFrame::Forgotten { version, .. } if *version == erased));
-        assert!(matches!(&frames[1], SyncFrame::Note { version, .. } if *version == recreated));
-        assert!(matches!(&frames[2], SyncFrame::Synced { .. }));
-        assert_eq!(current.len(), 1);
+        assert_eq!(
+            stale,
+            [
+                Planned::Forgotten {
+                    name: NAME.to_owned(),
+                    version: erased
+                },
+                Planned::Note(NAME.to_owned()),
+            ]
+        );
+        assert!(current.is_empty(), "{current:?}");
     }
 
     struct Node {
@@ -1587,28 +2167,67 @@ mod tests {
                 state,
                 sync,
             };
-            node.store()
-                .journal()
-                .accept_collection(COLLECTION, HUB, 0)
-                .unwrap();
+            node.accept(HUB);
             node
         }
 
+        fn accept(&self, hub: &str) {
+            let store = self.store();
+            let journal = store.journal();
+            journal.accept_collection(COLLECTION, hub, 0).unwrap();
+            journal
+                .set_offers(hub, &[COLLECTION.to_owned()].into())
+                .unwrap();
+        }
+
         fn store(&self) -> Arc<MemoryStore> {
-            store(&self.state, &collection()).unwrap()
+            store(&self.state)
         }
 
         fn file(&self) -> Option<String> {
             self.store().file(NAME).unwrap()
+        }
+
+        fn write(&self, body: &str) {
+            self.store()
+                .write(NAME, body, &EntryOrigin::External)
+                .unwrap();
+        }
+
+        fn outbox(&self) -> Vec<Queued> {
+            self.sync.outbox(&collection()).unwrap()
+        }
+
+        fn mirror(&self) -> Mirrored {
+            self.store()
+                .journal()
+                .mirrored(COLLECTION)
+                .unwrap()
+                .remove(NAME)
+                .unwrap_or_default()
+        }
+
+        /// Queues what changed and freezes the oldest change, answering its
+        /// frame.
+        fn sent(&self) -> SyncFrame {
+            self.sync.collect(&collection()).unwrap();
+            self.sync
+                .freeze(&collection(), self.outbox()[0].id)
+                .unwrap()
+                .unwrap()
         }
     }
 
     #[test]
     fn a_node_never_applies_an_older_version_than_it_holds() {
         let node = Node::new();
-        node.sync.apply(&collection(), NAME, 5, Some(EDIT)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 5, None, Some(EDIT))
+            .unwrap();
 
-        node.sync.apply(&collection(), NAME, 3, Some(BODY)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 3, None, Some(BODY))
+            .unwrap();
         node.sync.forgotten(&collection(), NAME, 4).unwrap();
 
         assert_eq!(node.file().as_deref(), Some(EDIT));
@@ -1618,71 +2237,295 @@ mod tests {
     #[test_case(true, None ; "a_delete_made_on_purpose_stays")]
     fn a_held_version_sent_again(on_purpose: bool, kept: Option<&str>) {
         let node = Node::new();
-        node.sync.apply(&collection(), NAME, 2, Some(BODY)).unwrap();
-        if on_purpose {
-            node.store().delete(NAME, &EntryOrigin::External).unwrap();
-        } else {
-            fs::remove_file(collection_dir(&node.state, &collection(), None).join(NAME)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(BODY))
+            .unwrap();
+        match on_purpose {
+            true => {
+                node.store().delete(NAME, &EntryOrigin::External).unwrap();
+            }
+            false => {
+                fs::remove_file(collection_dir(&node.state, &collection(), None).join(NAME))
+                    .unwrap();
+            }
         }
 
-        node.sync.apply(&collection(), NAME, 2, Some(BODY)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(BODY))
+            .unwrap();
 
         assert_eq!(node.file().as_deref(), kept);
     }
 
     #[test]
+    fn a_manifest_names_a_file_that_went_as_missing() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(BODY))
+            .unwrap();
+        fs::remove_file(collection_dir(&node.state, &collection(), None).join(NAME)).unwrap();
+
+        let pages = node.sync.manifest(&collection()).unwrap().unwrap();
+
+        assert!(
+            matches!(&pages[..], [SyncFrame::Manifest { missing, done: true, .. }] if missing.contains(NAME)),
+            "{pages:?}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_over_a_page_goes_in_pages() {
+        let node = Node::new();
+        let store = node.store();
+        for index in 0..=MANIFEST_PAGE {
+            let mirrored = SyncLedger::Mirror {
+                collection: COLLECTION.to_owned(),
+                hub: HUB.to_owned(),
+                name: format!("{index}.md"),
+                version: 1,
+                hash: None,
+                restore: false,
+                erased: None,
+            };
+            store
+                .journal()
+                .record_sync(store.scope(), &mirrored)
+                .unwrap();
+        }
+
+        let pages = node.sync.manifest(&collection()).unwrap().unwrap();
+
+        let sizes: Vec<(usize, bool)> = pages
+            .iter()
+            .map(|page| match page {
+                SyncFrame::Manifest { held, done, .. } => (held.len(), *done),
+                page => panic!("{page:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, [(MANIFEST_PAGE, false), (1, true)]);
+    }
+
+    #[test]
     fn a_forget_applied_twice_erases_once_and_a_newer_version_comes_after() {
         let node = Node::new();
-        node.sync.apply(&collection(), NAME, 1, Some(BODY)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
 
         node.sync.forgotten(&collection(), NAME, 2).unwrap();
         node.sync.forgotten(&collection(), NAME, 2).unwrap();
-        node.sync.apply(&collection(), NAME, 3, Some(EDIT)).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 3, None, Some(EDIT))
+            .unwrap();
 
         assert_eq!(node.file().as_deref(), Some(EDIT));
+        assert_eq!(node.mirror().erased, Some(2));
         assert!(
             node.store()
                 .journal()
-                .forgotten(node.store().scope())
+                .forget_intents(node.store().scope())
                 .unwrap()
                 .is_empty()
         );
     }
 
     #[test]
+    fn a_hub_forget_of_a_note_this_node_never_had_keeps_it_as_a_new_one() {
+        let node = Node::new();
+        node.write(BODY);
+        node.sync.collect(&collection()).unwrap();
+
+        node.sync.forgotten(&collection(), NAME, ERASED).unwrap();
+
+        assert_eq!(node.file().as_deref(), Some(BODY));
+        assert_eq!(node.mirror().erased, Some(ERASED));
+        let frame = node
+            .sync
+            .freeze(&collection(), node.outbox()[0].id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&frame, SyncFrame::Change { base: Some(ERASED), body: Some(body), .. } if body == BODY),
+            "{frame:?}"
+        );
+    }
+
+    #[test]
+    fn a_hub_forget_waits_while_a_change_of_the_note_is_on_its_way() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        node.sent();
+
+        node.sync.forgotten(&collection(), NAME, 2).unwrap();
+
+        assert_eq!(node.file().as_deref(), Some(EDIT));
+        assert_eq!(node.mirror().erased, None);
+    }
+
+    #[test]
     fn a_node_forget_waiting_for_the_hub_keeps_the_note_written_after_it() {
         let node = Node::new();
-        node.sync.apply(&collection(), NAME, 1, Some(BODY)).unwrap();
-        node.store().forget(NAME).unwrap();
-        node.store()
-            .write(NAME, EDIT, &EntryOrigin::External)
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
             .unwrap();
+        node.store().forget(NAME).unwrap();
+        node.write(EDIT);
         node.sync.collect(&collection()).unwrap();
 
         node.sync.forgotten(&collection(), NAME, 2).unwrap();
 
-        let outbox = node.sync.outbox(&collection()).unwrap();
+        let outbox = node.outbox();
         assert_eq!(node.file().as_deref(), Some(EDIT));
         assert!(outbox[0].forget);
-        assert_eq!(outbox[1].body.as_deref(), Some(EDIT));
+        assert_eq!(outbox[1].hash, Some(text_hash(EDIT)));
+    }
+
+    #[test]
+    fn a_forget_made_here_drops_the_edits_of_the_note_not_yet_sent() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        node.sync.collect(&collection()).unwrap();
+
+        node.store().forget(NAME).unwrap();
+
+        let outbox = node.outbox();
+        assert_eq!(outbox.len(), 1, "{outbox:?}");
+        assert!(outbox[0].forget);
+    }
+
+    #[test]
+    fn an_edit_kept_beside_as_a_sibling_is_forgotten_too_when_its_note_is() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+        node.store().forget(NAME).unwrap();
+        let kept = Answer {
+            version: None,
+            sibling: Some(Sibling {
+                name: SIBLING.to_owned(),
+                version: ERASED,
+            }),
+        };
+
+        node.sync
+            .settle(&collection(), id, &Settle::Taken(kept))
+            .unwrap();
+
+        let forgets: Vec<String> = node
+            .outbox()
+            .into_iter()
+            .filter(|change| change.forget)
+            .map(|change| change.name)
+            .collect();
+        assert_eq!(forgets, [NAME, SIBLING]);
+    }
+
+    #[test]
+    fn a_second_edit_of_a_note_waits_until_the_first_is_answered() {
+        let node = Node::new();
+        node.write(BODY);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+        node.write(EDIT);
+        node.sync.collect(&collection()).unwrap();
+        let second = node.outbox()[1].id;
+
+        let held_back = node.sync.freeze(&collection(), second).unwrap();
+        let taken = Answer {
+            version: Some(1),
+            sibling: None,
+        };
+        node.sync
+            .settle(&collection(), id, &Settle::Taken(taken))
+            .unwrap();
+        let released = node.sync.freeze(&collection(), second).unwrap();
+
+        assert_eq!(held_back, None);
+        assert!(
+            matches!(&released, Some(SyncFrame::Change { base: Some(1), .. })),
+            "{released:?}"
+        );
+    }
+
+    #[test]
+    fn accepting_from_another_hub_ends_what_the_first_hub_may_change() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        node.sync.collect(&collection()).unwrap();
+        let queued = node.outbox()[0].id;
+
+        node.accept(OTHER_HUB);
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(OTHER_EDIT))
+            .unwrap();
+        node.sync.forgotten(&collection(), NAME, ERASED).unwrap();
+
+        assert_eq!(node.file().as_deref(), Some(EDIT));
+        assert!(node.outbox().is_empty());
+        assert_eq!(node.mirror(), Mirrored::default());
+        assert_eq!(node.sync.freeze(&collection(), queued).unwrap(), None);
+        assert!(
+            !node
+                .sync
+                .settle(&collection(), queued, &Settle::Dropped)
+                .unwrap()
+        );
     }
 
     #[test]
     fn an_edit_made_here_is_queued_before_the_hub_version_replaces_it() {
         let node = Node::new();
-        node.sync.apply(&collection(), NAME, 1, Some(BODY)).unwrap();
-        node.store()
-            .write(NAME, EDIT, &EntryOrigin::External)
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
             .unwrap();
+        node.write(EDIT);
 
         node.sync
-            .apply(&collection(), NAME, 2, Some(OTHER_EDIT))
+            .apply(&collection(), NAME, 2, None, Some(OTHER_EDIT))
             .unwrap();
 
-        let outbox = node.sync.outbox(&collection()).unwrap();
         assert_eq!(node.file().as_deref(), Some(OTHER_EDIT));
-        assert_eq!(outbox[0].base, Some(1));
-        assert_eq!(outbox[0].body.as_deref(), Some(EDIT));
+        let frame = node
+            .sync
+            .freeze(&collection(), node.outbox()[0].id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&frame, SyncFrame::Change { base: Some(1), body: Some(body), .. } if body == EDIT),
+            "{frame:?}"
+        );
+    }
+
+    #[test]
+    fn a_hub_version_leaves_a_file_the_node_cannot_read() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        let file = collection_dir(&node.state, &collection(), None).join(NAME);
+        let unreadable = "x".repeat(MAX_ENTRY_BODY_BYTES + 1);
+        fs::write(&file, &unreadable).unwrap();
+
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(EDIT))
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), unreadable);
     }
 
     #[cfg(unix)]
@@ -1690,17 +2533,558 @@ mod tests {
     fn a_note_reached_through_a_link_is_never_written_through() {
         let node = Node::new();
         node.sync
-            .apply(&collection(), "seed.md", 1, Some(BODY))
+            .apply(&collection(), "seed.md", 1, None, Some(BODY))
             .unwrap();
         let outside = tempdir().unwrap();
         let target = outside.path().join("target.md");
-        std::fs::write(&target, BODY).unwrap();
-        let dir = super::collection_dir(&node.state, &collection(), None);
+        fs::write(&target, BODY).unwrap();
+        let dir = collection_dir(&node.state, &collection(), None);
         std::os::unix::fs::symlink(&target, dir.join(NAME)).unwrap();
 
-        let applied = node.sync.apply(&collection(), NAME, 2, Some(EDIT));
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(EDIT))
+            .unwrap();
 
-        assert!(applied.is_err());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), BODY);
+        assert_eq!(fs::read_to_string(&target).unwrap(), BODY);
+    }
+
+    fn change(id: u64, base: Option<u64>, body: Option<&str>, forget: bool) -> NodeChange {
+        NodeChange {
+            id,
+            low: id,
+            collection: collection(),
+            name: NAME.to_owned(),
+            base,
+            body: body.map(str::to_owned),
+            forget,
+        }
+    }
+
+    /// Every body note `name` of `store` ever had in its journal, blanked
+    /// ones included.
+    fn bodies(store: &MemoryStore, name: &str) -> Vec<String> {
+        let journal = store.journal();
+        let seqs: Vec<u64> = journal
+            .entries(store.scope(), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.name == name)
+            .map(|entry| entry.seq)
+            .collect();
+        journal
+            .bodies(store.scope(), &seqs)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect()
+    }
+
+    #[test_case(false ; "left")]
+    #[test_case(true ; "left_and_shared_again")]
+    fn a_send_planned_before_the_node_left_stops_at_its_next_batch(shared_again: bool) {
+        let hub = Hub::new();
+        hub.written(BODY);
+        let Plan { epoch, planned, .. } = hub
+            .sync
+            .manifest(NODE, &collection(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        let first = hub
+            .sync
+            .frames(NODE, epoch, &collection(), &planned)
+            .unwrap();
+
+        hub.sync.unshare(&collection(), NODE).unwrap();
+        if shared_again {
+            hub.sync.share(&collection(), NODE).unwrap();
+        }
+        let next = hub
+            .sync
+            .frames(NODE, epoch, &collection(), &planned)
+            .unwrap();
+
+        assert!(first.is_some_and(|frames| !frames.is_empty()));
+        assert_eq!(next, None);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Occupant {
+        Link,
+        Folder,
+    }
+
+    /// Puts `occupant` where note file `path` was: a link to `outside`, or
+    /// a folder.
+    fn occupy(path: &Path, occupant: Occupant, outside: &Path) {
+        fs::remove_file(path).unwrap();
+        match occupant {
+            Occupant::Link => {
+                fs::write(outside, OTHER_EDIT).unwrap();
+                symlink(outside, path).unwrap();
+            }
+            Occupant::Folder => fs::create_dir(path).unwrap(),
+        }
+    }
+
+    /// Whether `occupant` is still at `path` as [`occupy`] left it.
+    fn still_occupied(path: &Path, occupant: Occupant, outside: &Path) -> bool {
+        let kind = fs::symlink_metadata(path).unwrap().file_type();
+        match occupant {
+            Occupant::Link => {
+                kind.is_symlink() && fs::read_to_string(outside).unwrap() == OTHER_EDIT
+            }
+            Occupant::Folder => kind.is_dir(),
+        }
+    }
+
+    #[test_case(Occupant::Link ; "a_link")]
+    #[test_case(Occupant::Folder ; "a_folder")]
+    fn a_hub_leaves_a_note_name_holding_what_it_cannot_read_and_syncs_the_rest(occupant: Occupant) {
+        let hub = Hub::new();
+        let held = hub.written(BODY);
+        let store = hub.store();
+        store
+            .write(OTHER_NAME, BODY, &EntryOrigin::External)
+            .unwrap();
+        hub.sync.refresh(&collection()).unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join(NAME);
+        let path = collection_dir(&hub.state, &collection(), None).join(NAME);
+        occupy(&path, occupant, &target);
+
+        store
+            .write(OTHER_NAME, EDIT, &EntryOrigin::External)
+            .unwrap();
+        hub.sync.refresh(&collection()).unwrap();
+
+        assert!(still_occupied(&path, occupant, &target));
+        let row = hub.row();
+        assert_eq!((row.version, row.body.as_deref()), (held, Some(BODY)));
+        let other = store
+            .journal()
+            .synced_note(COLLECTION, OTHER_NAME)
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.body.as_deref(), Some(EDIT));
+    }
+
+    #[test_case(Occupant::Link ; "a_link")]
+    #[test_case(Occupant::Folder ; "a_folder")]
+    fn a_node_never_counts_a_note_name_holding_what_it_cannot_read_as_missing(occupant: Occupant) {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(BODY))
+            .unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join(NAME);
+        let path = collection_dir(&node.state, &collection(), None).join(NAME);
+        occupy(&path, occupant, &target);
+
+        let pages = node.sync.manifest(&collection()).unwrap().unwrap();
+        node.sync
+            .apply(&collection(), NAME, 2, None, Some(BODY))
+            .unwrap();
+
+        assert!(
+            matches!(&pages[..], [SyncFrame::Manifest { missing, done: true, .. }] if missing.is_empty()),
+            "{pages:?}"
+        );
+        assert!(still_occupied(&path, occupant, &target));
+    }
+
+    /// A change of the note was on its way when the hub's Forget came, the
+    /// hub made the note anew, then refused the change, and sent the new
+    /// note again after the next manifest.
+    #[test]
+    fn a_note_made_anew_after_a_forget_held_back_keeps_no_forgotten_text() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+
+        node.sync.forgotten(&collection(), NAME, 2).unwrap();
+        node.sync
+            .apply(&collection(), NAME, 3, Some(2), Some(OTHER_EDIT))
+            .unwrap();
+        node.sync
+            .settle(&collection(), id, &Settle::Dropped)
+            .unwrap();
+        node.sync
+            .apply(&collection(), NAME, 3, Some(2), Some(OTHER_EDIT))
+            .unwrap();
+
+        assert_eq!(node.file().as_deref(), Some(OTHER_EDIT));
+        let bodies = bodies(&node.store(), NAME);
+        assert!(
+            !bodies.iter().any(|body| body == BODY || body == EDIT),
+            "{bodies:?}"
+        );
+    }
+
+    #[test]
+    fn a_sibling_of_a_forgotten_note_that_reached_this_node_is_erased_here_too() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+        node.store().forget(NAME).unwrap();
+        node.sync
+            .apply(&collection(), SIBLING, ERASED, None, Some(EDIT))
+            .unwrap();
+        let kept = Answer {
+            version: None,
+            sibling: Some(Sibling {
+                name: SIBLING.to_owned(),
+                version: ERASED,
+            }),
+        };
+
+        node.sync
+            .settle(&collection(), id, &Settle::Taken(kept))
+            .unwrap();
+
+        let store = node.store();
+        assert_eq!(store.file(SIBLING).unwrap(), None);
+        let bodies = bodies(&store, SIBLING);
+        assert!(!bodies.iter().any(|body| body == EDIT), "{bodies:?}");
+        assert!(
+            node.outbox()
+                .iter()
+                .any(|queued| queued.forget && queued.name == SIBLING)
+        );
+    }
+
+    /// The node's edit sent before its note was forgotten here, kept by the
+    /// hub as conflict sibling `sibling`, as the answer `settle` names it.
+    fn sibling_answered(node: &Node, sibling: &str) {
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+        node.store().forget(NAME).unwrap();
+        let kept = Answer {
+            version: None,
+            sibling: Some(Sibling {
+                name: sibling.to_owned(),
+                version: ERASED,
+            }),
+        };
+        node.sync
+            .settle(&collection(), id, &Settle::Taken(kept))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_late_answer_spares_a_newer_version_of_the_sibling_it_names() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), SIBLING, ERASED, None, Some(EDIT))
+            .unwrap();
+        node.sync
+            .apply(&collection(), SIBLING, ERASED + 1, None, Some(OTHER_EDIT))
+            .unwrap();
+
+        sibling_answered(&node, SIBLING);
+
+        assert_eq!(
+            node.store().file(SIBLING).unwrap().as_deref(),
+            Some(OTHER_EDIT)
+        );
+    }
+
+    #[test_case("../escape.md" ; "outside_the_collection")]
+    #[test_case("./release.md" ; "not_canonical")]
+    fn an_answer_naming_a_sibling_no_note_can_be_called_forgets_nothing_more(sibling: &str) {
+        let node = Node::new();
+
+        sibling_answered(&node, sibling);
+
+        let forgets: Vec<String> = node
+            .outbox()
+            .into_iter()
+            .filter(|change| change.forget)
+            .map(|change| change.name)
+            .collect();
+        assert_eq!(forgets, [NAME]);
+    }
+
+    /// What a debug build's fault points show: steps another writer races,
+    /// a step that fails, and processes that die.
+    #[cfg(debug_assertions)]
+    mod faults {
+        use std::env;
+        use std::fs;
+        use std::io;
+        use std::os::unix::process::ExitStatusExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{self, Command};
+
+        use caudra_storage::StateDir;
+        use caudra_storage::fault::{self, Fault};
+        use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
+        use caudra_storage::memory_sync::Queued;
+        use test_case::test_case;
+
+        use super::super::{HubSync, SyncFrame, text_hash};
+        use super::{
+            BODY, COLLECTION, EDIT, HUB, Hub, LABEL, NAME, NODE, Node, OP, OTHER_EDIT, OTHER_HUB,
+            answer, change, collection,
+        };
+        use crate::memory::store::collection_dir;
+
+        const STOPPED: &str = "a test stopped the step there";
+        const FRONTED_BODY: &str =
+            "---\ndescription: How we release\n---\n# Release\nTag from main.";
+        const FRONTED_EDIT: &str =
+            "---\ndescription: How we release\n---\n# Release\nTag from a release branch.";
+        const DYING_ROOT_ENV: &str = "CAUDRA_MEMORY_SYNC_DYING_ROOT";
+        const TEST_PREFIX: &str = "memory::sync::tests::faults::";
+        /// Runs the command its arguments name with core dumps off, so a child
+        /// that aborts leaves no core behind.
+        const WITHOUT_CORE: &str = "ulimit -c 0; exec \"$0\" \"$@\"";
+        const DIED_WRITING: &str = "a_hub_that_died_writing_a_change_puts_the_exact_note_back";
+        const DIED_FORGETTING: &str =
+            "a_forget_finished_late_spares_the_note_written_after_another_finished_it";
+
+        #[test]
+        fn a_sibling_cut_short_before_its_answer_is_put_back_and_made_once() {
+            let hub = Hub::new();
+            let base = hub.written(BODY);
+            hub.written(OTHER_EDIT);
+            fault::at(Fault::GroupWritten, || Err(io::Error::other(STOPPED)));
+
+            let stopped = hub
+                .sync
+                .change(NODE, LABEL, &change(OP, Some(base), Some(EDIT), false));
+            let between = hub.files();
+            let replayed = hub.send(OP, Some(base), Some(EDIT), false);
+
+            assert!(stopped.is_err(), "{stopped:?}");
+            assert_eq!(between.len(), 1, "{between:?}");
+            assert!(matches!(
+                answer(&replayed),
+                SyncFrame::Applied {
+                    sibling: Some(_),
+                    ..
+                }
+            ));
+            assert_eq!(hub.files().values().filter(|body| *body == EDIT).count(), 1);
+        }
+
+        /// The root of the state directory this process works in until it dies,
+        /// when it is the child [`died_in`] started.
+        fn dying_root() -> Option<PathBuf> {
+            env::var_os(DYING_ROOT_ENV).map(PathBuf::from)
+        }
+
+        /// Runs `test` again in a child process that works in the state
+        /// directory at `root` and dies where the test makes it abort.
+        fn died_in(test: &str, root: &Path) {
+            let status = Command::new("sh")
+                .args(["-c", WITHOUT_CORE])
+                .arg(env::current_exe().unwrap())
+                .args(["--exact", &format!("{TEST_PREFIX}{test}"), "--nocapture"])
+                .env(DYING_ROOT_ENV, root)
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGABRT), "{status:?}");
+        }
+
+        /// The hub's sync of the state directory at `root`, with the version
+        /// it holds of [`NAME`], in the child that dies.
+        fn dying_hub(root: PathBuf) -> (HubSync, u64) {
+            let state = StateDir::from_path(root);
+            let version = MemoryJournal::open(&state)
+                .unwrap()
+                .synced_note(COLLECTION, NAME)
+                .unwrap()
+                .unwrap()
+                .version;
+            (HubSync::open(state).unwrap(), version)
+        }
+
+        #[test]
+        fn a_hub_that_died_writing_a_change_puts_the_exact_note_back() {
+            if let Some(root) = dying_root() {
+                let (sync, base) = dying_hub(root);
+                fault::at(Fault::GroupWritten, || process::abort());
+                sync.change(
+                    NODE,
+                    LABEL,
+                    &change(OP, Some(base), Some(FRONTED_EDIT), false),
+                )
+                .unwrap();
+                return;
+            }
+            let hub = Hub::new();
+            let base = hub.written(FRONTED_BODY);
+
+            died_in(DIED_WRITING, hub.root.path());
+            let read_meanwhile = hub.sync.note(&collection(), NAME).unwrap();
+            let store = hub.store();
+            store.journal().lapse_pending(store.scope()).unwrap();
+            store.recover().unwrap();
+
+            assert_eq!(read_meanwhile, None);
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            assert_eq!(fs::read_to_string(file).unwrap(), FRONTED_BODY);
+            assert_eq!(hub.version(), base);
+        }
+
+        /// Takes a node's Forget of [`NAME`] on the hub at `root` and dies once
+        /// its intent is committed.
+        fn die_forgetting(root: PathBuf) {
+            let (sync, base) = dying_hub(root);
+            fault::at(Fault::ForgetIntended, || process::abort());
+            sync.change(NODE, LABEL, &change(OP, Some(base), None, true))
+                .unwrap();
+        }
+
+        #[test_case(false, None ; "is_finished_once_the_hub_runs_again")]
+        #[test_case(true, Some(BODY) ; "erases_nothing_once_the_node_left")]
+        fn a_node_forget_cut_short_by_a_dying_hub(left: bool, kept: Option<&str>) {
+            if let Some(root) = dying_root() {
+                return die_forgetting(root);
+            }
+            let hub = Hub::new();
+            hub.written(BODY);
+
+            died_in(DIED_FORGETTING, hub.root.path());
+            if left {
+                hub.sync.unshare(&collection(), NODE).unwrap();
+            }
+            hub.sync.refresh(&collection()).unwrap();
+
+            assert_eq!(hub.store().file(NAME).unwrap().as_deref(), kept);
+        }
+
+        #[test]
+        fn a_forget_finished_late_spares_the_note_written_after_another_finished_it() {
+            if let Some(root) = dying_root() {
+                return die_forgetting(root);
+            }
+            let hub = Hub::new();
+            hub.written(BODY);
+            died_in(DIED_FORGETTING, hub.root.path());
+            let store = hub.store();
+            let late = store.journal().forget_intents(store.scope()).unwrap();
+
+            store.finish_forgets().unwrap();
+            hub.written(EDIT);
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            for intent in &late {
+                store
+                    .journal()
+                    .finish_forget(store.scope(), intent, || fs::remove_file(&file))
+                    .unwrap();
+            }
+
+            assert_eq!(late.len(), 1, "{late:?}");
+            assert_eq!(store.file(NAME).unwrap().as_deref(), Some(EDIT));
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Meanwhile {
+            Forget,
+            OtherHub,
+            AcceptedAgain,
+        }
+
+        /// Another connection to the journal changes what a node's sync read
+        /// before it queues it.
+        #[test_case(Meanwhile::Forget ; "a_forget")]
+        #[test_case(Meanwhile::OtherHub ; "an_acceptance_from_another_hub")]
+        #[test_case(Meanwhile::AcceptedAgain ; "an_acceptance_from_the_same_hub_again")]
+        fn a_note_read_for_the_hub_as_it_changes_is_never_queued(meanwhile: Meanwhile) {
+            let node = Node::new();
+            node.sync
+                .apply(&collection(), NAME, 1, None, Some(BODY))
+                .unwrap();
+            node.write(EDIT);
+            let (state, scope) = (node.state.clone(), node.store().scope().to_owned());
+            let file = collection_dir(&node.state, &collection(), None).join(NAME);
+            fault::at(Fault::CollectRead, move || {
+                let journal = MemoryJournal::open(&state).map_err(io::Error::other)?;
+                match meanwhile {
+                    Meanwhile::Forget => journal
+                        .forget(&scope, NAME, || fs::remove_file(&file))
+                        .map(drop),
+                    Meanwhile::OtherHub => journal
+                        .accept_collection(COLLECTION, OTHER_HUB, 0)
+                        .map(drop),
+                    Meanwhile::AcceptedAgain => journal
+                        .leave_collection(COLLECTION)
+                        .and_then(|_| journal.accept_collection(COLLECTION, HUB, 0))
+                        .map(drop),
+                }
+                .map_err(io::Error::other)
+            });
+
+            node.sync.collect(&collection()).unwrap();
+
+            let edits: Vec<Queued> = node
+                .outbox()
+                .into_iter()
+                .filter(|queued| queued.hash == Some(text_hash(EDIT)))
+                .collect();
+            assert!(edits.is_empty(), "{edits:?}");
+        }
+
+        #[test]
+        fn a_node_forget_of_a_version_erased_meanwhile_spares_the_note_written_since() {
+            let hub = Hub::new();
+            let base = hub.written(BODY);
+            let (state, scope) = (hub.state.clone(), hub.store().scope().to_owned());
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            fault::at(Fault::ForgetIntended, move || {
+                MemoryJournal::open(&state)
+                    .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))
+                    .map_err(io::Error::other)?;
+                fs::write(&file, EDIT)
+            });
+
+            let frames = hub.send(OP, Some(base), None, true);
+
+            assert_eq!(hub.files().get(NAME).map(String::as_str), Some(EDIT));
+            assert_eq!(
+                answer(&frames),
+                SyncFrame::Applied {
+                    id: OP,
+                    version: hub.row().erased,
+                    sibling: None,
+                }
+            );
+        }
+
+        #[test]
+        fn a_note_forgotten_as_the_hub_first_reads_it_is_never_published() {
+            let hub = Hub::new();
+            let store = hub.store();
+            store.write(NAME, BODY, &EntryOrigin::External).unwrap();
+            let (state, scope) = (hub.state.clone(), store.scope().to_owned());
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            fault::at(Fault::RefreshRead, move || {
+                MemoryJournal::open(&state)
+                    .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))
+                    .map(drop)
+                    .map_err(io::Error::other)
+            });
+
+            hub.sync.refresh(&collection()).unwrap();
+
+            let row = store.journal().synced_note(COLLECTION, NAME).unwrap();
+            assert!(row.as_ref().is_none_or(|row| row.body.is_none()), "{row:?}");
+        }
     }
 }

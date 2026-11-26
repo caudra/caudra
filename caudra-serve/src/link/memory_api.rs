@@ -28,6 +28,7 @@ const NO_NOTE: &str = "The collection has no note of this name\n";
 const NO_NODE: &str = "No node with this id is paired with this server\n";
 const ACCEPTED_HERE: &str =
     "This server accepted the collection from another hub, so it cannot share it\n";
+const UNSUPPORTED: &str = "Memory sync runs on Linux and macOS only\n";
 const NOT_READ: &str = "The server could not read its memory; see the server's log\n";
 
 /// A collection as `GET /api/memory/collections` lists it.
@@ -49,7 +50,7 @@ pub(crate) struct CollectionNotes {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NoteView {
     pub name: String,
-    pub bytes: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,10 +142,7 @@ async fn notes(
         notes: notes.map(|notes| {
             notes
                 .into_iter()
-                .map(|(name, body)| NoteView {
-                    name,
-                    bytes: body.len(),
-                })
+                .map(|(name, bytes)| NoteView { name, bytes })
                 .collect()
         }),
     }))
@@ -204,6 +202,9 @@ async fn change(
         };
         match changed {
             Err(SyncError::Accepted(_)) => Ok(Err(refusal(StatusCode::CONFLICT, ACCEPTED_HERE))),
+            Err(SyncError::Unsupported) => {
+                Ok(Err(refusal(StatusCode::NOT_IMPLEMENTED, UNSUPPORTED)))
+            }
             changed => changed.map(|_| Ok(StatusCode::NO_CONTENT)),
         }
     })

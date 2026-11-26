@@ -25,6 +25,7 @@ use crate::memory_journal::{
     EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
     live_note, record_deliberate,
 };
+use crate::memory_sync::{self, SyncLedger};
 
 const PENDING_OPERATION: &str = "memory group pending";
 const GROUP_OPERATION: &str = "memory group apply";
@@ -124,6 +125,13 @@ pub enum Holds {
     Absent,
     /// A live body with this hash.
     Body([u8; 32]),
+    /// No live note, a forgotten one included, as the sync writes a note
+    /// another machine made.
+    NoLive,
+    /// A note whose file went: its latest entry is a live body with this
+    /// hash, or a delete that no Forget made, as the sync writes back a
+    /// note it holds.
+    Lost([u8; 32]),
     /// The deletion dreaming run `run` made, still the note's latest entry:
     /// never a later one, and never a note forgotten since.
     RemovedBy(i64),
@@ -186,6 +194,8 @@ pub enum Ledger {
     Accepted {
         edits: Vec<(i64, i64)>,
     },
+    /// The memory sync's rows for a note it writes.
+    Sync(SyncLedger),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,13 +379,15 @@ impl MemoryJournal {
 
     /// Hands every pending note of `scope` whose owner's lease lapsed by
     /// `now_ms` to `restore` while holding the write lock, then drops those
-    /// rows. A note whose journal moved past what its group found is never
-    /// handed over. Returns how many rows recovery took.
+    /// rows, but for the notes `restore` answers false for, which stay
+    /// pending for a later try. A note whose journal moved past what its
+    /// group found is never handed over. Returns how many rows recovery
+    /// took.
     pub fn recover(
         &self,
         scope: &str,
         now_ms: i64,
-        mut restore: impl FnMut(&Pending) -> io::Result<()>,
+        mut restore: impl FnMut(&Pending) -> io::Result<bool>,
     ) -> Result<usize, MemoryJournalError> {
         let transaction = self.begin_write(RECOVER_OPERATION)?;
         let pending: Vec<Pending> = transaction
@@ -390,6 +402,7 @@ impl MemoryJournal {
                 })
             })?
             .collect::<Result<_, _>>()?;
+        let mut kept = Vec::new();
         for note in &pending {
             let unmoved = transaction
                 .query_row(
@@ -402,16 +415,30 @@ impl MemoryJournal {
                 )
                 .optional()?
                 .is_some();
-            if unmoved {
-                restore(note)?;
+            if unmoved && !restore(note)? {
+                kept.push(note.name.as_str());
             }
         }
+        let taken = pending.len() - kept.len();
         transaction.execute(
-            "DELETE FROM memory_pending WHERE scope = ?1 AND until_ms <= ?2",
-            params![scope, now_ms],
+            "DELETE FROM memory_pending WHERE scope = ?1 AND until_ms <= ?2 \
+             AND name NOT IN (SELECT value FROM json_each(?3))",
+            params![scope, now_ms, Value::from(kept).to_string()],
         )?;
         transaction.commit()?;
-        Ok(pending.len())
+        Ok(taken)
+    }
+
+    /// Lets the lease of every pending note of `scope` lapse, as time does
+    /// once the process that took it died.
+    #[cfg(debug_assertions)]
+    pub fn lapse_pending(&self, scope: &str) -> Result<(), MemoryJournalError> {
+        self.write_one(
+            RECOVER_OPERATION,
+            "UPDATE memory_pending SET until_ms = 0 WHERE scope = ?1",
+            [scope],
+        )?;
+        Ok(())
     }
 
     /// The notes of `scope` a group has pending, which reconcile leaves to
@@ -654,6 +681,10 @@ fn holds(
         let held = match (change.expected.body, latest) {
             (Holds::Any, _) | (Holds::Absent, None | Some((None, false, _, _))) => true,
             (Holds::Absent, Some(_)) => false,
+            (Holds::NoLive, latest) => latest.is_none_or(|(hash, ..)| hash.is_none()),
+            (Holds::Lost(expected), latest) => latest.is_some_and(|(hash, forgotten, ..)| {
+                hash == Some(expected) || (hash.is_none() && !forgotten)
+            }),
             (Holds::Body(expected), latest) => latest.and_then(|(hash, ..)| hash) == Some(expected),
             (Holds::RemovedBy(run), latest) => {
                 latest.is_some_and(|(_, forgotten, kind, origin)| {
@@ -809,6 +840,7 @@ fn ledger_holds(
 ) -> Result<bool, MemoryJournalError> {
     let (edits, condition) = match &group.ledger {
         Ledger::Silent => return Ok(true),
+        Ledger::Sync(sync) => return memory_sync::ledger_holds(transaction, scope, sync),
         Ledger::Applied { run_id, owner, .. } => {
             return run_holds(transaction, scope, group, *run_id, owner);
         }
@@ -866,6 +898,7 @@ fn insert_edits(
 fn write_ledger(transaction: &Transaction<'_>, ledger: &Ledger) -> Result<(), MemoryJournalError> {
     match ledger {
         Ledger::Silent => {}
+        Ledger::Sync(sync) => memory_sync::write_ledger(transaction, sync)?,
         Ledger::Applied {
             run_id, op, edits, ..
         } => insert_edits(transaction, *run_id, *op, edits, None)?,
@@ -1017,7 +1050,7 @@ mod tests {
             journal
                 .recover(SCOPE, NOW_MS, |note| {
                     pending.push(note.clone());
-                    Ok(())
+                    Ok(true)
                 })
                 .unwrap(),
             2
@@ -1033,6 +1066,24 @@ mod tests {
         assert_eq!(pending[1].before.as_deref(), Some(MERGED_BODY));
         assert!(journal.pending(SCOPE).unwrap().is_empty());
         assert_eq!(live(&journal, MERGED).as_deref(), Some(MERGED_BODY));
+    }
+
+    #[test]
+    fn a_note_recovery_cannot_read_yet_stays_pending_for_the_next_try() {
+        let (_root, journal) = journal();
+        let images = HashMap::from([(KEPT.to_owned(), Some(KEPT_FILE.to_owned()))]);
+        let failed = journal.apply_group(SCOPE, &merge(), &images, || Err(io::Error::other(MOVED)));
+
+        let taken = journal
+            .recover(SCOPE, NOW_MS, |note| Ok(note.name != KEPT))
+            .unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!(taken, 1);
+        assert_eq!(
+            journal.pending(SCOPE).unwrap(),
+            HashSet::from([KEPT.to_owned()])
+        );
     }
 
     #[test]
@@ -1058,7 +1109,7 @@ mod tests {
         assert_eq!(early, 0, "{LIVE_GROUP}");
         assert!(!other.stage(&parts, OTHER_OWNER).unwrap());
         let lapsed = other
-            .recover(SCOPE, NOW_MS + PENDING_LEASE_MS, |_| Ok(()))
+            .recover(SCOPE, NOW_MS + PENDING_LEASE_MS, |_| Ok(true))
             .unwrap();
 
         assert_eq!(lapsed, 2);
@@ -1107,7 +1158,7 @@ mod tests {
         journal
             .recover(SCOPE, NOW_MS, |note| {
                 names.push(note.name.clone());
-                Ok(())
+                Ok(true)
             })
             .unwrap();
         assert_eq!(names, [KEPT]);

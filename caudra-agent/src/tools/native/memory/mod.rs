@@ -1108,17 +1108,11 @@ fn not_found(error: &MemoryError) -> bool {
 /// The notes directory, which a reader can edit notes in. A remote session's
 /// notes have no path to name.
 fn directory(store: &MemoryStore) -> Option<String> {
-    match store.source() {
-        Source::Local(dir) => Some(dir.display().to_string()),
-        Source::Documents(_) => None,
-    }
+    store.source().dir().map(|dir| dir.display().to_string())
 }
 
 fn local_file(store: &MemoryStore, name: &str) -> Option<PathBuf> {
-    match store.source() {
-        Source::Local(dir) => Some(dir.join(name)),
-        Source::Documents(_) => None,
-    }
+    store.source().dir().map(|dir| dir.join(name))
 }
 
 /// A note as the card and the model both read it. A note on this host is
@@ -1128,6 +1122,9 @@ fn memory_note(store: &MemoryStore, name: &str, body: String) -> Result<MemoryNo
     let origin = match store.source() {
         Source::Local(dir) => MemoryOrigin::File {
             path: dir.join(name).to_string_lossy().into_owned(),
+        },
+        Source::Anchored(dir) => MemoryOrigin::File {
+            path: dir.path().join(name).to_string_lossy().into_owned(),
         },
         Source::Documents(documents) => MemoryOrigin::Document {
             reference: documents
