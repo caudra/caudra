@@ -163,7 +163,7 @@ impl LinkConfig {
             max: None,
             env: None,
             choices: SERVICES,
-            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` to sync the global memory collections this machine accepts from the hub. Services left out are refused",
+            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` for experimental sync of the global memory collections this machine accepts from the hub. Services left out are refused",
         },
         ConfigField {
             name: "auto_local",

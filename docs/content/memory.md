@@ -194,7 +194,7 @@ Only you move a note between the project and a collection, or between two collec
 
 When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. It judges a global note only while `global_decisions` is on. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
 
-### Sync through a hub
+### Sync through a hub (experimental)
 
 A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). On Windows, `share` and `accept` refuse to run. A collection syncs to a node only once both sides agree. On the hub, share it with the node. On the node, accept it.
 

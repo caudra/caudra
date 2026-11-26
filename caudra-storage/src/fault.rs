@@ -15,6 +15,10 @@ pub enum Fault {
     GroupWritten,
     /// The node's sync read a note it is about to queue for its hub.
     CollectRead,
+    /// The hub's sync read a note it is about to record as a version.
+    RefreshRead,
+    /// A reconcile read the notes it is about to record in the journal.
+    ReconcileRead,
 }
 
 #[cfg(debug_assertions)]

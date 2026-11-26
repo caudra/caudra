@@ -734,6 +734,7 @@ impl HubSync {
         if row.and_then(|row| row.hash) == Some(hash) {
             return Ok(false);
         }
+        fault::reached(Fault::RefreshRead)?;
         Ok(store.journal().record_sync(
             store.scope(),
             &SyncLedger::Note {
@@ -1163,8 +1164,9 @@ impl HubSync {
     }
 
     /// Takes a node's Forget of note `name`, which it held at `base`. A
-    /// Forget of a version an earlier Forget erased is already done; one
-    /// that names no version the node held erases nothing here.
+    /// Forget of a version an earlier Forget erased is already done, as the
+    /// transaction that would erase it decides; one that names no version
+    /// the node held erases nothing here.
     fn take_forget(
         &self,
         store: &MemoryStore,
@@ -1174,22 +1176,14 @@ impl HubSync {
         current: Option<SyncedNote>,
         op: &AppliedOp,
     ) -> Result<Vec<SyncFrame>, SyncError> {
-        let erased = current.as_ref().and_then(|row| row.erased);
         let (Some(base), Some(_)) = (base, &current) else {
             return self.record(store, collection, op, Answer::default());
         };
-        if erased.is_some_and(|erased| erased >= base) {
-            return self.record(
-                store,
-                collection,
-                op,
-                Answer {
-                    version: erased,
-                    sibling: None,
-                },
-            );
-        }
-        match store.forget_synced(name, &Erasure::FromNode(op.clone()))? {
+        let erasure = Erasure::FromNode {
+            op: op.clone(),
+            base,
+        };
+        match store.forget_synced(name, &erasure)? {
             Forgot::Erased { version, .. } => {
                 tell_changed();
                 Ok(answered(
@@ -1670,8 +1664,9 @@ impl NodeSync {
     /// Settles change `id` of `collection` as the hub answered it, then
     /// erases here the conflict sibling the answer named when a Forget of
     /// its note waits: the Forget covers what the node sent of the note
-    /// before it. False when its collection is no longer accepted from this
-    /// hub, which leaves it.
+    /// before it. A sibling under a name no note can have is passed over.
+    /// False when its collection is no longer accepted from this hub, which
+    /// leaves it.
     pub fn settle(
         &self,
         collection: &Collection,
@@ -1679,7 +1674,21 @@ impl NodeSync {
         settle: &Settle,
     ) -> Result<bool, SyncError> {
         let _running = self.run();
-        let settled = self.journal().settle(&self.hub, id, settle)?;
+        let settle = match settle {
+            Settle::Taken(answer)
+                if answer.sibling.as_ref().is_some_and(|sibling| {
+                    !note_name(&sibling.name).is_ok_and(|name| name == sibling.name)
+                }) =>
+            {
+                warn!(%collection, id, "the hub named a conflict sibling no note can be called");
+                Settle::Taken(Answer {
+                    sibling: None,
+                    ..answer.clone()
+                })
+            }
+            settle => settle.clone(),
+        };
+        let settled = self.journal().settle(&self.hub, id, &settle)?;
         if let Some(store) = self.store(collection)? {
             store.finish_forgets()?;
         }
@@ -2753,6 +2762,63 @@ mod tests {
         );
     }
 
+    /// The node's edit sent before its note was forgotten here, kept by the
+    /// hub as conflict sibling `sibling`, as the answer `settle` names it.
+    fn sibling_answered(node: &Node, sibling: &str) {
+        node.sync
+            .apply(&collection(), NAME, 1, None, Some(BODY))
+            .unwrap();
+        node.write(EDIT);
+        let SyncFrame::Change { id, .. } = node.sent() else {
+            panic!("a change");
+        };
+        node.store().forget(NAME).unwrap();
+        let kept = Answer {
+            version: None,
+            sibling: Some(Sibling {
+                name: sibling.to_owned(),
+                version: ERASED,
+            }),
+        };
+        node.sync
+            .settle(&collection(), id, &Settle::Taken(kept))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_late_answer_spares_a_newer_version_of_the_sibling_it_names() {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), SIBLING, ERASED, None, Some(EDIT))
+            .unwrap();
+        node.sync
+            .apply(&collection(), SIBLING, ERASED + 1, None, Some(OTHER_EDIT))
+            .unwrap();
+
+        sibling_answered(&node, SIBLING);
+
+        assert_eq!(
+            node.store().file(SIBLING).unwrap().as_deref(),
+            Some(OTHER_EDIT)
+        );
+    }
+
+    #[test_case("../escape.md" ; "outside_the_collection")]
+    #[test_case("./release.md" ; "not_canonical")]
+    fn an_answer_naming_a_sibling_no_note_can_be_called_forgets_nothing_more(sibling: &str) {
+        let node = Node::new();
+
+        sibling_answered(&node, sibling);
+
+        let forgets: Vec<String> = node
+            .outbox()
+            .into_iter()
+            .filter(|change| change.forget)
+            .map(|change| change.name)
+            .collect();
+        assert_eq!(forgets, [NAME]);
+    }
+
     /// What a debug build's fault points show: steps another writer races,
     /// a step that fails, and processes that die.
     #[cfg(debug_assertions)]
@@ -2766,7 +2832,7 @@ mod tests {
 
         use caudra_storage::StateDir;
         use caudra_storage::fault::{self, Fault};
-        use caudra_storage::memory_journal::MemoryJournal;
+        use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
         use caudra_storage::memory_sync::Queued;
         use test_case::test_case;
 
@@ -2973,6 +3039,52 @@ mod tests {
                 .filter(|queued| queued.hash == Some(text_hash(EDIT)))
                 .collect();
             assert!(edits.is_empty(), "{edits:?}");
+        }
+
+        #[test]
+        fn a_node_forget_of_a_version_erased_meanwhile_spares_the_note_written_since() {
+            let hub = Hub::new();
+            let base = hub.written(BODY);
+            let (state, scope) = (hub.state.clone(), hub.store().scope().to_owned());
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            fault::at(Fault::ForgetIntended, move || {
+                MemoryJournal::open(&state)
+                    .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))
+                    .map_err(io::Error::other)?;
+                fs::write(&file, EDIT)
+            });
+
+            let frames = hub.send(OP, Some(base), None, true);
+
+            assert_eq!(hub.files().get(NAME).map(String::as_str), Some(EDIT));
+            assert_eq!(
+                answer(&frames),
+                SyncFrame::Applied {
+                    id: OP,
+                    version: hub.row().erased,
+                    sibling: None,
+                }
+            );
+        }
+
+        #[test]
+        fn a_note_forgotten_as_the_hub_first_reads_it_is_never_published() {
+            let hub = Hub::new();
+            let store = hub.store();
+            store.write(NAME, BODY, &EntryOrigin::External).unwrap();
+            let (state, scope) = (hub.state.clone(), store.scope().to_owned());
+            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            fault::at(Fault::RefreshRead, move || {
+                MemoryJournal::open(&state)
+                    .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))
+                    .map(drop)
+                    .map_err(io::Error::other)
+            });
+
+            hub.sync.refresh(&collection()).unwrap();
+
+            let row = store.journal().synced_note(COLLECTION, NAME).unwrap();
+            assert!(row.as_ref().is_none_or(|row| row.body.is_none()), "{row:?}");
         }
     }
 }

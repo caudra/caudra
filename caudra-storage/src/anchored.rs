@@ -121,7 +121,7 @@ mod imp {
     use std::path::Component;
 
     use rustix::fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, Stat, mkdirat, open, openat, renameat, statat,
+        AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, renameat, statat,
         unlinkat,
     };
     use rustix::io::Errno;
@@ -144,7 +144,7 @@ mod imp {
         .union(OFlags::CLOEXEC);
     const FOLDER_MODE: Mode = Mode::RWXU;
     const FILE_MODE: u32 = 0o666;
-    const STAGE_PREFIX: &str = ".caudra-sync-";
+    pub(super) const STAGE_PREFIX: &str = ".caudra-sync-";
     /// How long after its last write a staged file counts as left behind:
     /// far longer than a replace takes.
     const STALE_STAGE_MS: i64 = 60_000;
@@ -223,7 +223,8 @@ mod imp {
             Mode::from_raw_mode(FILE_MODE),
         )?);
         let written = file
-            .write_all(contents)
+            .lock()
+            .and_then(|()| file.write_all(contents))
             .and_then(|()| file.sync_all())
             .and_then(|()| {
                 renameat(&parent, stage.as_str(), &parent, name).map_err(io::Error::from)
@@ -256,16 +257,32 @@ mod imp {
             .saturating_add(stat.st_mtime_nsec as i64 / NANOS_PER_MILLI)
     }
 
-    /// Removes `name` from `folder` when it is a file a replace staged and
-    /// left behind as its process died.
+    /// Whether `name` is one a replace stages under: the prefix, then an id
+    /// exactly as [`OwnerId`] writes it.
+    fn staged_name(name: &str) -> bool {
+        name.strip_prefix(STAGE_PREFIX).is_some_and(|id| {
+            id.parse::<OwnerId>()
+                .is_ok_and(|parsed| parsed.to_string() == id)
+        })
+    }
+
+    /// Removes stage `name` from `folder` when a replace left it behind as
+    /// its process died: untouched for a while, and no longer locked by the
+    /// replace that wrote it.
     fn sweep_stage(folder: &File, name: &OsStr, path: &str) {
-        let Ok(stat) = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        let Ok(file) = openat(folder, name, READ, Mode::empty()).map(File::from) else {
+            return;
+        };
+        let Ok(stat) = fstat(&file) else {
             return;
         };
         let stale = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
             && modified_ms(&stat).saturating_add(STALE_STAGE_MS)
                 < jiff::Timestamp::now().as_millisecond();
-        if stale && let Err(error) = unlinkat(folder, name, AtFlags::empty()) {
+        if !stale || file.try_lock().is_err() {
+            return;
+        }
+        if let Err(error) = unlinkat(folder, name, AtFlags::empty()) {
             tracing::warn!(file = %path, %error, "a staged memory note left behind stays");
         }
     }
@@ -289,7 +306,7 @@ mod imp {
                     continue;
                 };
                 if hidden(name) {
-                    if name.starts_with(STAGE_PREFIX) {
+                    if staged_name(name) {
                         sweep_stage(&folder, OsStr::from_bytes(bytes), name);
                     }
                     continue;
@@ -433,6 +450,8 @@ mod tests {
     use test_case::test_case;
 
     use super::AnchoredDir;
+    use super::imp::STAGE_PREFIX;
+    use crate::id::OwnerId;
 
     const BELOW: &str = "global/team/memories";
     const NAME: &str = "deploy.md";
@@ -440,7 +459,7 @@ mod tests {
     const BODY: &str = "# Deploy\nFrom main.";
     const SECRET: &str = "secret";
     const LIMIT: u64 = 1024;
-    const STAGED: &str = ".caudra-sync-left";
+    const FOREIGN_STAGE: &str = ".caudra-sync-foo";
     const LONG_AGO: Duration = Duration::from_secs(3_600);
 
     fn anchored() -> (TempDir, AnchoredDir) {
@@ -537,19 +556,40 @@ mod tests {
         assert!(!dir.exists().expect("exists"));
     }
 
-    #[test_case(LONG_AGO, false ; "a_stage_left_behind_goes")]
-    #[test_case(Duration::ZERO, true ; "a_stage_being_written_stays")]
-    fn a_listing_sweeps_only_a_stage_left_behind(age: Duration, kept: bool) {
+    #[derive(Debug, Clone, Copy)]
+    enum Stage {
+        LeftBehind,
+        BeingWritten,
+        StillLocked,
+        Foreign,
+    }
+
+    #[test_case(Stage::LeftBehind, false ; "a_stage_left_behind_goes")]
+    #[test_case(Stage::BeingWritten, true ; "a_stage_being_written_stays")]
+    #[test_case(Stage::StillLocked, true ; "a_stage_its_writer_still_locks_stays")]
+    #[test_case(Stage::Foreign, true ; "a_file_caudra_never_staged_stays")]
+    fn a_listing_sweeps_only_a_stage_left_behind(stage: Stage, kept: bool) {
         let (_root, dir) = anchored();
         dir.replace(NAME, BODY.as_bytes()).expect("replace");
-        let stage = dir.path().join(STAGED);
-        File::create(&stage)
-            .and_then(|file| file.set_modified(SystemTime::now() - age))
-            .expect("stage");
+        let name = match stage {
+            Stage::Foreign => FOREIGN_STAGE.to_owned(),
+            _ => format!("{STAGE_PREFIX}{}", OwnerId::generate()),
+        };
+        let age = match stage {
+            Stage::BeingWritten => Duration::ZERO,
+            _ => LONG_AGO,
+        };
+        let path = dir.path().join(name);
+        let file = File::create(&path).expect("stage");
+        file.set_modified(SystemTime::now() - age).expect("age");
+        let writer = File::open(&path).expect("writer");
+        if let Stage::StillLocked = stage {
+            writer.lock().expect("lock");
+        }
 
         let listed = dir.list().expect("list").expect("folder");
 
         assert_eq!(listed.len(), 1, "{listed:?}");
-        assert_eq!(stage.exists(), kept);
+        assert_eq!(path.exists(), kept);
     }
 }

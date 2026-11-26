@@ -25,7 +25,7 @@ use caudra_storage::memory_journal::{
     Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, Forgot, JournalChange,
     MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance, StoredNode, body_hash,
 };
-use caudra_storage::memory_sync::{Erasure, SyncLedger};
+use caudra_storage::memory_sync::{Erasure, Intent, SyncLedger};
 use caudra_storage::projects::project_subdir;
 use caudra_storage::{StateDir, StorageError, atomic_write};
 use jiff::Timestamp;
@@ -50,6 +50,7 @@ pub const NAME_HIDDEN: &str = "path parts must not start with a dot";
 pub const NAME_NOT_MARKDOWN: &str = "a remote session's notes must end in .md";
 pub const NAME_NOT_CANONICAL: &str = "a note in a group must be named as the journal names it";
 pub const NOTE_THROUGH_LINK: &str = "a group never changes a note reached through a symbolic link";
+const FOLDER_GONE: &str = "the collection's folder went while a Forget ran";
 const NOTE_MOVED: &str = "a note changed on disk while its group was applying";
 /// A size and modification time no file has, which a reconcile never takes
 /// as unchanged.
@@ -431,20 +432,36 @@ impl MemoryStore {
         let Absence::Keep { mount } = &self.absence else {
             return true;
         };
-        let present = match &self.source {
-            Source::Local(dir) => dir.is_dir(),
-            Source::Anchored(dir) => dir.exists().unwrap_or(false),
-            Source::Documents(_) => return true,
-        };
-        present
+        self.folder_present()
             || (mount.as_deref().is_none_or(Path::is_dir)
                 && matches!(self.journal().len(&self.scope), Ok(0)))
+    }
+
+    /// Whether the notes' folder is there, reached through no link where
+    /// the sync reaches it.
+    fn folder_present(&self) -> bool {
+        match &self.source {
+            Source::Local(dir) => dir.is_dir(),
+            Source::Anchored(dir) => dir.exists().unwrap_or(false),
+            Source::Documents(_) => true,
+        }
+    }
+
+    /// The folder outside the state directory a collection's Forgets name,
+    /// as [`Intent::folder`] keeps it.
+    fn intent_folder(&self) -> Option<String> {
+        match &self.source {
+            Source::Local(dir) => Some(dir.to_string_lossy().into_owned()),
+            Source::Anchored(_) | Source::Documents(_) => None,
+        }
     }
 
     /// Records the changes made to the files since the last look: new and
     /// edited notes, oldest first, and notes whose file is gone. When the
     /// notes directory itself is gone, a project's journal goes too, and a
-    /// collection's stays. Returns the entries appended.
+    /// collection's stays. A note whose file changed or went while it was
+    /// read, as a Forget meanwhile leaves it, is left for the next look.
+    /// Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
         self.finish_forgets()?;
         let mut seen = lock(&self.seen);
@@ -507,15 +524,30 @@ impl MemoryStore {
                 None => JournalChange::Delete { name, created_ms },
             })
             .collect();
+        fault::reached(Fault::ReconcileRead)?;
+        let mut moved = HashSet::new();
         let appended = match changes.is_empty() {
             true => Vec::new(),
-            false => journal.reconcile(&self.scope, &changes, &origin)?,
+            false => journal.reconcile(&self.scope, &changes, &origin, |change| {
+                let JournalChange::Note { name, body, .. } = change else {
+                    return true;
+                };
+                let stands = self
+                    .source
+                    .read(name)
+                    .is_ok_and(|text| journal_body(&text) == body);
+                if !stands {
+                    moved.insert(name.clone());
+                }
+                stands
+            })?,
         };
         if !appended.is_empty() {
             self.tell();
         }
         *seen = listing
             .iter()
+            .filter(|stat| !moved.contains(&stat.name))
             .map(|stat| (stat.name.clone(), stamp(stat)))
             .collect();
         Ok(appended)
@@ -669,42 +701,91 @@ impl MemoryStore {
     /// could have read it. Only the user does this, to take a secret out.
     pub fn forget(&self, name: &str) -> Result<ForgetReport, MemoryError> {
         let name = note_name(name)?;
-        let report = self
-            .journal()
-            .forget(&self.scope, &name, || self.remove_if_present(&name))?;
+        let folder = self.intent_folder();
+        let forgot = self.journal().forget_as(
+            &self.scope,
+            folder.as_deref(),
+            &name,
+            &Erasure::Local,
+            || self.left_standing(&name, self.remove_if_present(&name)),
+        )?;
         self.tell();
-        Ok(report)
+        Ok(match forgot {
+            Forgot::Erased { report, .. } => report,
+            Forgot::Recorded | Forgot::Refused => ForgetReport::default(),
+        })
     }
 
     /// [`Self::forget`] as `erasure` asks, for a Forget another machine
     /// made: the file goes only when it is reached through no symbolic link.
     pub fn forget_synced(&self, name: &str, erasure: &Erasure) -> Result<Forgot, MemoryError> {
         let name = note_name(name)?;
-        let forgot = self
-            .journal()
-            .forget_as(&self.scope, &name, erasure, || self.source.unlink(&name))?;
+        let folder = self.intent_folder();
+        let forgot =
+            self.journal()
+                .forget_as(&self.scope, folder.as_deref(), &name, erasure, || {
+                    self.left_standing(&name, self.source.unlink(&name))
+                })?;
         self.tell();
         Ok(forgot)
     }
 
-    /// Finishes every Forget of this collection cut short between its
-    /// intent and its erasure, each as its intent asked and only while the
-    /// authority it was asked under stands, so nothing reads a file a
-    /// Forget meant to erase. A project keeps no intents.
+    /// `removed`, a Forget's removal of note `name`'s file, with a folder at
+    /// the name or a link on the way to it taken as no note file: it stays,
+    /// and the Forget still blanks the journal.
+    fn left_standing(&self, name: &str, removed: io::Result<()>) -> io::Result<()> {
+        match removed {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                warn!(scope = %self.scope, note = %name, %error, "a Forget leaves what stands at the note's name");
+                Ok(())
+            }
+            unlinked => unlinked,
+        }
+    }
+
+    /// Finishes every Forget of this collection's folder cut short between
+    /// its intent and its erasure, each as its intent asked and only while
+    /// the authority it was asked under stands, so nothing reads a file a
+    /// Forget meant to erase. A Forget of another folder waits for a store
+    /// of that folder, and every Forget waits while the folder is missing,
+    /// as a file that is not there then may come back. A project keeps no
+    /// intents.
     pub fn finish_forgets(&self) -> Result<(), MemoryError> {
         if Collection::from_scope(&self.scope).is_none() {
             return Ok(());
         }
-        let intents = self.journal().forget_intents(&self.scope)?;
+        let folder = self.intent_folder();
+        let intents: Vec<Intent> = self
+            .journal()
+            .forget_intents(&self.scope)?
+            .into_iter()
+            .filter(|intent| intent.folder == folder)
+            .collect();
+        if intents.is_empty() {
+            return Ok(());
+        }
+        if !self.folder_present() {
+            info!(scope = %self.scope, intents = intents.len(), "Forgets cut short wait for the collection's folder");
+            return Ok(());
+        }
         for intent in &intents {
-            let forgot = self
-                .journal()
-                .finish_forget(&self.scope, intent, || self.source.unlink(&intent.name))?;
+            let forgot = self.journal().finish_forget(&self.scope, intent, || {
+                self.left_standing(&intent.name, self.source.unlink(&intent.name))?;
+                match self.folder_present() {
+                    true => Ok(()),
+                    false => Err(io::Error::new(io::ErrorKind::NotFound, FOLDER_GONE)),
+                }
+            })?;
             info!(scope = %self.scope, note = %intent.name, ?forgot, "finished a Forget cut short");
         }
-        if !intents.is_empty() {
-            self.tell();
-        }
+        self.tell();
         Ok(())
     }
 
@@ -1902,5 +1983,129 @@ mod tests {
     #[test_case("---\r\ntags: [a]\r\n---\r\nbody", "body" ; "crlf")]
     fn journal_bodies(content: &str, expected: &str) {
         assert_eq!(journal_body(content), expected);
+    }
+
+    /// Forgets cut short, as a debug build's fault points stop them.
+    #[cfg(all(debug_assertions, unix))]
+    mod faults {
+        use std::os::unix::fs::symlink;
+
+        use test_case::test_case;
+
+        use super::*;
+
+        const PEER: &str = "node-a";
+        const ELSEWHERE: &str = "elsewhere";
+        const LINKED: &str = "linked";
+        const LINKED_NOTE: &str = "linked/a.md";
+
+        #[test]
+        fn a_note_forgotten_as_reconcile_reads_it_leaves_no_text_in_the_journal() {
+            let fixture = fixture();
+            fs::create_dir_all(&fixture.dir).unwrap();
+            let file = fixture.dir.join(NOTE);
+            fs::write(&file, BODY).unwrap();
+            let state = StateDir::from_path(fixture._state.path().to_path_buf());
+            fault::at(Fault::ReconcileRead, move || {
+                MemoryJournal::open(&state)
+                    .and_then(|journal| journal.forget(SCOPE, NOTE, || fs::remove_file(&file)))
+                    .map(drop)
+                    .map_err(io::Error::other)
+            });
+
+            fixture.store.reconcile().unwrap();
+
+            assert_eq!(fixture.store.journal().len(SCOPE).unwrap(), 0);
+        }
+
+        /// A collection with sync state whose Forget of `name` stopped once
+        /// its intent was committed.
+        fn forget_cut_short(store: &MemoryStore, name: &str) {
+            store.write(name, BODY, &session()).unwrap();
+            store.journal().add_sync_member(COLLECTION, PEER).unwrap();
+            fault::at(Fault::ForgetIntended, || Err(io::Error::other(CRASHED)));
+            assert!(store.forget(name).is_err());
+        }
+
+        fn intents(store: &MemoryStore) -> usize {
+            store.journal().forget_intents(store.scope()).unwrap().len()
+        }
+
+        #[test]
+        fn a_forget_cut_short_in_one_folder_never_erases_a_note_of_another() {
+            let global = global();
+            let mirror = global.open(None);
+            forget_cut_short(&mirror, NOTE);
+            let elsewhere = global.open(Some(&global.state.path().join(ELSEWHERE)));
+            let other = global.dir(&elsewhere).join(NOTE);
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, EDITED).unwrap();
+
+            elsewhere.finish_forgets().unwrap();
+            let kept = fs::read_to_string(&other).unwrap();
+            mirror.finish_forgets().unwrap();
+
+            assert_eq!(kept, EDITED);
+            assert!(!global.dir(&mirror).join(NOTE).exists());
+            assert_eq!(intents(&mirror), 0);
+        }
+
+        #[test]
+        fn a_forget_cut_short_waits_while_the_collection_folder_is_missing() {
+            let global = global();
+            let store = global.open(None);
+            forget_cut_short(&store, NOTE);
+            let dir = global.dir(&store);
+            let parked = global.state.path().join(ELSEWHERE);
+            fs::rename(&dir, &parked).unwrap();
+
+            store.finish_forgets().unwrap();
+            let waiting = intents(&store);
+            fs::rename(&parked, &dir).unwrap();
+            store.finish_forgets().unwrap();
+
+            assert_eq!(waiting, 1);
+            assert!(!dir.join(NOTE).exists());
+            assert_eq!(intents(&store), 0);
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Occupant {
+            Folder,
+            LinkedFolder,
+        }
+
+        #[test_case(Occupant::Folder ; "a_folder_at_the_name")]
+        #[test_case(Occupant::LinkedFolder ; "a_link_on_the_way")]
+        fn a_forget_cut_short_finishes_past_what_stands_at_the_note(occupant: Occupant) {
+            let global = global();
+            let store = global.open(None);
+            let dir = global.dir(&store);
+            let outside = global.state.path().join(ELSEWHERE);
+            let name = match occupant {
+                Occupant::Folder => NOTE,
+                Occupant::LinkedFolder => LINKED_NOTE,
+            };
+            forget_cut_short(&store, name);
+            match occupant {
+                Occupant::Folder => {
+                    fs::remove_file(dir.join(NOTE)).unwrap();
+                    fs::create_dir(dir.join(NOTE)).unwrap();
+                }
+                Occupant::LinkedFolder => {
+                    fs::rename(dir.join(LINKED), &outside).unwrap();
+                    symlink(&outside, dir.join(LINKED)).unwrap();
+                }
+            }
+
+            store.finish_forgets().unwrap();
+
+            assert_eq!(intents(&store), 0);
+            assert!(store.journal().live(store.scope(), name).unwrap().is_none());
+            if let Occupant::LinkedFolder = occupant {
+                assert_eq!(fs::read_to_string(outside.join(NOTE)).unwrap(), BODY);
+            }
+            store.write(OTHER, BODY, &session()).unwrap();
+        }
     }
 }

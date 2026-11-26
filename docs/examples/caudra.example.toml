@@ -1442,8 +1442,8 @@ version = 8
 
 # What a hub reaches besides sessions: `workbench` for files, changes, and
 # search, `terminal`, `browser`, `mail` for experimental agent messaging, and
-# `memory` to sync the global memory collections this machine accepts from the
-# hub. Services left out are refused.
+# `memory` for experimental sync of the global memory collections this machine
+# accepts from the hub. Services left out are refused.
 # Type: string[].
 # services = ["workbench", "terminal", "browser", "mail", "memory"]
 

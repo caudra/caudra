@@ -39,6 +39,7 @@ const SETTLE_OPERATION: &str = "memory sync settle";
 const DELETED_TABLE: &str = "memory_sync_deleted";
 const FORGOTTEN_TABLE: &str = "memory_sync_forgotten";
 const LOCAL_SOURCE: &str = "local";
+const SIBLING_SOURCE: &str = "sibling";
 const HUB_SOURCE: &str = "hub";
 const NODE_SOURCE: &str = "node";
 const VERSION_FIELD: &str = "synced version";
@@ -136,9 +137,10 @@ CREATE TABLE memory_sync_deleted (
 CREATE TABLE memory_sync_forgotten (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     scope     TEXT NOT NULL,
+    folder    TEXT,
     name      TEXT NOT NULL,
-    source    TEXT NOT NULL CHECK(source IN ('local', 'hub', 'node')),
-    peer      TEXT CHECK((source = 'local') = (peer IS NULL)),
+    source    TEXT NOT NULL CHECK(source IN ('local', 'sibling', 'hub', 'node')),
+    peer      TEXT CHECK((source IN ('local', 'sibling')) = (peer IS NULL)),
     op        INTEGER,
     digest    BLOB CHECK(length(digest) = 32),
     version   INTEGER,
@@ -277,18 +279,22 @@ pub enum Erasure {
     /// Someone on this machine: a hub erases its row, a node queues the
     /// Forget for its hub.
     Local,
+    /// A node's Forget of a note whose edit the hub kept as conflict
+    /// sibling `version`: it covers that version here, never a newer one.
+    Sibling { version: u64 },
     /// Hub `hub`, which erased every version up to `version`.
     FromHub { hub: String, version: u64 },
-    /// A node, whose change `op` it is.
-    FromNode(AppliedOp),
+    /// A node, whose change `op` it is, made over version `base`.
+    FromNode { op: AppliedOp, base: u64 },
 }
 
 impl Erasure {
     fn source(&self) -> &'static str {
         match self {
             Self::Local => LOCAL_SOURCE,
+            Self::Sibling { .. } => SIBLING_SOURCE,
             Self::FromHub { .. } => HUB_SOURCE,
-            Self::FromNode(_) => NODE_SOURCE,
+            Self::FromNode { .. } => NODE_SOURCE,
         }
     }
 }
@@ -301,6 +307,10 @@ pub struct Intent {
     pub id: u64,
     pub name: String,
     pub erasure: Erasure,
+    /// The folder outside the state directory the note's file lives in, as
+    /// `[memory] global_dir` keeps it, `None` for the collection's folder in
+    /// the state directory: only a store of the same folder finishes it.
+    pub folder: Option<String>,
     /// The generation of the acceptance a hub's Forget came under, or the
     /// epoch of the membership a node's came under.
     authority: Option<u64>,
@@ -339,7 +349,9 @@ pub enum SyncLedger {
     /// Hub: note `name` takes the collection's next version with `body`,
     /// a tombstone when `None`, provided its row still stands at `seen`.
     /// `op` is the node change this answers; `sibling` when the note is the
-    /// conflict sibling that change made.
+    /// conflict sibling that change made. Text read from the hub's own file,
+    /// with no `op`, must still be the note's live journal entry, so a
+    /// Forget since the read leaves nothing to record.
     Note {
         collection: String,
         name: String,
@@ -398,14 +410,15 @@ pub(crate) fn unmark_deleted(
     Ok(())
 }
 
-/// Commits the intent of the Forget of note `name` of `scope` that
-/// `erasure` asks for, when `scope` is a collection this machine syncs,
-/// with the authority it comes under: a hub's only while this node accepts
-/// the collection from it, a node's only while it is a member. `None` when
-/// no intent was written.
+/// Commits the intent of the Forget of note `name` of `scope`, whose file
+/// lives in `folder`, that `erasure` asks for, when `scope` is a collection
+/// this machine syncs, with the authority it comes under: a hub's only
+/// while this node accepts the collection from it, a node's only while it
+/// is a member. `None` when no intent was written.
 pub(crate) fn intend(
     transaction: &Transaction<'_>,
     scope: &str,
+    folder: Option<&str>,
     name: &str,
     erasure: &Erasure,
 ) -> Result<Option<Intent>, MemoryJournalError> {
@@ -415,6 +428,13 @@ pub(crate) fn intend(
     let collection = collection.as_str();
     let (peer, op, digest, version, authority) = match erasure {
         Erasure::Local => (None, None, None, None, format!("SELECT NULL AS authority WHERE {SYNCED}")),
+        Erasure::Sibling { version } => (
+            None,
+            None,
+            None,
+            Some(sql_u64(*version)?),
+            format!("SELECT NULL AS authority WHERE {SYNCED}"),
+        ),
         Erasure::FromHub { hub, version } => (
             Some(hub.as_str()),
             None,
@@ -424,11 +444,11 @@ pub(crate) fn intend(
              WHERE collection = ?1 AND hub = ?4 AND active = 1"
                 .to_owned(),
         ),
-        Erasure::FromNode(applied) => (
+        Erasure::FromNode { op: applied, base } => (
             Some(applied.node.as_str()),
             Some(sql_u64(applied.op)?),
             Some(applied.digest),
-            None,
+            Some(sql_u64(*base)?),
             "SELECT epoch AS authority FROM memory_sync_members WHERE collection = ?1 AND node = ?4"
                 .to_owned(),
         ),
@@ -437,8 +457,8 @@ pub(crate) fn intend(
         .query_row(
             &format!(
                 "INSERT INTO memory_sync_forgotten \
-                 (scope, name, source, peer, op, digest, version, authority) \
-                 SELECT ?2, ?3, ?5, ?4, ?6, ?7, ?8, authority FROM ({authority}) \
+                 (scope, folder, name, source, peer, op, digest, version, authority) \
+                 SELECT ?2, ?9, ?3, ?5, ?4, ?6, ?7, ?8, authority FROM ({authority}) \
                  RETURNING id, authority"
             ),
             params![
@@ -449,7 +469,8 @@ pub(crate) fn intend(
                 erasure.source(),
                 op,
                 digest,
-                version
+                version,
+                folder
             ],
             |row| Ok((row.get::<_, i64>(0)?, optional_u64(row, 1))),
         )
@@ -461,6 +482,7 @@ pub(crate) fn intend(
         id: row_id(id)?,
         name: name.to_owned(),
         erasure: erasure.clone(),
+        folder: folder.map(str::to_owned),
         authority: authority?,
     }))
 }
@@ -492,7 +514,25 @@ pub(crate) fn erasing(
     let authority = intent.authority.map(sql_u64).transpose()?;
     match &intent.erasure {
         Erasure::Local => Ok(Erasing::Erase),
-        Erasure::FromNode(op) => {
+        Erasure::Sibling { version } => {
+            let mirror = mirror_row(transaction, collection, name)?.unwrap_or_default();
+            let live: Option<Option<[u8; 32]>> = transaction
+                .query_row(
+                    &format!(
+                        "SELECT hash FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}"
+                    ),
+                    params![scope, name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let answered = mirror.version.is_some_and(|held| held <= *version)
+                && live.is_none_or(|hash| hash == mirror.hash);
+            Ok(match answered {
+                true => Erasing::Erase,
+                false => Erasing::Record,
+            })
+        }
+        Erasure::FromNode { op, base } => {
             let member = transaction
                 .query_row(
                     "SELECT 1 FROM memory_sync_members \
@@ -502,9 +542,13 @@ pub(crate) fn erasing(
                 )
                 .optional()?
                 .is_some();
-            Ok(match member && receipt(transaction, op)?.is_none() {
-                true => Erasing::Erase,
-                false => Erasing::Refuse,
+            if !member || receipt(transaction, op)?.is_some() {
+                return Ok(Erasing::Refuse);
+            }
+            let erased = note_meta(transaction, collection, name)?.and_then(|row| row.erased);
+            Ok(match erased.is_some_and(|erased| erased >= *base) {
+                true => Erasing::Record,
+                false => Erasing::Erase,
             })
         }
         Erasure::FromHub { hub, version } => {
@@ -534,7 +578,8 @@ pub(crate) fn erasing(
 
 /// The sync side of a Forget `erasing` decided, in its transaction: the
 /// rows change as `intent` asks. Answers the hub version the erasure took,
-/// on the hub.
+/// on the hub, and a node's Forget of a version erased already gets the
+/// latest erasure as its answer.
 pub(crate) fn erased(
     transaction: &Transaction<'_>,
     scope: &str,
@@ -548,8 +593,8 @@ pub(crate) fn erased(
     let collection = collection.as_str();
     let erasure = intent.map_or(&Erasure::Local, |intent| &intent.erasure);
     match (erasure, erasing) {
-        (_, Erasing::Refuse) => Ok(None),
-        (Erasure::Local, _) => {
+        (_, Erasing::Refuse) | (Erasure::Sibling { .. }, Erasing::Record) => Ok(None),
+        (Erasure::Local | Erasure::Sibling { .. }, _) => {
             transaction.execute(
                 "DELETE FROM memory_sync_outbox WHERE collection = ?1 AND name = ?2 \
                  AND sent = 0 AND forget = 0",
@@ -566,8 +611,11 @@ pub(crate) fn erased(
             )?;
             erase_note(transaction, collection, name)
         }
-        (Erasure::FromNode(op), _) => {
-            let version = erase_note(transaction, collection, name)?;
+        (Erasure::FromNode { op, .. }, erasing) => {
+            let version = match erasing {
+                Erasing::Erase => erase_note(transaction, collection, name)?,
+                _ => note_meta(transaction, collection, name)?.and_then(|row| row.erased),
+            };
             insert_receipt(
                 transaction,
                 op,
@@ -676,6 +724,8 @@ pub(crate) fn ledger_holds(
         SyncLedger::Note {
             collection,
             name,
+            body,
+            hash,
             seen,
             op,
             ..
@@ -683,6 +733,12 @@ pub(crate) fn ledger_holds(
             if let Some(op) = op
                 && (!is_member(transaction, collection, &op.node)?
                     || receipt(transaction, op)?.is_some())
+            {
+                return Ok(false);
+            }
+            if op.is_none()
+                && body.is_some()
+                && !live_with(transaction, scope, name, hash.as_ref())?
             {
                 return Ok(false);
             }
@@ -768,6 +824,27 @@ fn marked(
         .query_row(
             &format!("SELECT 1 FROM {table} WHERE scope = ?1 AND name = ?2"),
             params![scope, name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Whether note `name` of `scope`'s live journal entry has text hashing to
+/// `hash`: none does once a Forget blanked the note.
+fn live_with(
+    connection: &Connection,
+    scope: &str,
+    name: &str,
+    hash: Option<&[u8; 32]>,
+) -> Result<bool, MemoryJournalError> {
+    Ok(connection
+        .query_row(
+            &format!(
+                "SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND hash IS ?3 \
+                 AND {LIVE}"
+            ),
+            params![scope, name, hash],
             |_| Ok(()),
         )
         .optional()?
@@ -1543,22 +1620,24 @@ impl MemoryJournal {
     /// run, oldest first.
     pub fn forget_intents(&self, scope: &str) -> Result<Vec<Intent>, MemoryJournalError> {
         self.sync_rows(
-            "SELECT id, name, source, peer, op, digest, version, authority \
+            "SELECT id, name, source, peer, op, digest, version, authority, folder \
              FROM memory_sync_forgotten WHERE scope = ?1 ORDER BY id",
             [scope],
             |row| {
                 let source: String = row.get(2)?;
                 let peer: Option<String> = row.get(3)?;
+                let version = optional_u64(row, 6)?.unwrap_or_default();
                 let erasure = match (source.as_str(), peer) {
-                    (HUB_SOURCE, Some(hub)) => Erasure::FromHub {
-                        hub,
-                        version: optional_u64(row, 6)?.unwrap_or_default(),
+                    (HUB_SOURCE, Some(hub)) => Erasure::FromHub { hub, version },
+                    (NODE_SOURCE, Some(node)) => Erasure::FromNode {
+                        op: AppliedOp {
+                            node,
+                            op: optional_u64(row, 4)?.unwrap_or_default(),
+                            digest: row.get::<_, Option<[u8; 32]>>(5)?.unwrap_or_default(),
+                        },
+                        base: version,
                     },
-                    (NODE_SOURCE, Some(node)) => Erasure::FromNode(AppliedOp {
-                        node,
-                        op: optional_u64(row, 4)?.unwrap_or_default(),
-                        digest: row.get::<_, Option<[u8; 32]>>(5)?.unwrap_or_default(),
-                    }),
+                    (SIBLING_SOURCE, None) => Erasure::Sibling { version },
                     (LOCAL_SOURCE, None) => Erasure::Local,
                     _ => {
                         return Err(MemoryJournalError::Invalid {
@@ -1571,6 +1650,7 @@ impl MemoryJournal {
                     id: row_u64(row, 0, ID_FIELD)?,
                     name: row.get(1)?,
                     erasure,
+                    folder: row.get(8)?,
                     authority: optional_u64(row, 7)?,
                 })
             },
@@ -1641,8 +1721,11 @@ fn settle_taken(
                 intend(
                     transaction,
                     &collection.scope(),
+                    None,
                     &sibling.name,
-                    &Erasure::Local,
+                    &Erasure::Sibling {
+                        version: sibling.version,
+                    },
                 )?;
             }
         }

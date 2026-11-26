@@ -684,18 +684,22 @@ impl MemoryJournal {
 
     /// Records changes found on disk under the rules [`Self::append`] skips
     /// by, so the same changes reconciled again, through this journal or
-    /// another, append nothing.
+    /// another, append nothing. `on_disk` tells, while the write lock is
+    /// held, whether a change still stands on disk, so text that a Forget
+    /// erased after it was read is never recorded; a change that no longer
+    /// stands is left out.
     pub fn reconcile(
         &self,
         scope: &str,
         changes: &[JournalChange],
         origin: &EntryOrigin,
+        mut on_disk: impl FnMut(&JournalChange) -> bool,
     ) -> Result<Vec<u64>, MemoryJournalError> {
         changes.iter().try_for_each(JournalChange::validate)?;
         let origin = origin.storage_name();
         let transaction = self.begin_write(RECONCILE_OPERATION)?;
         let mut appended = Vec::new();
-        for change in changes {
+        for change in changes.iter().filter(|change| on_disk(change)) {
             appended.extend(record(&transaction, scope, change, &origin)?);
         }
         transaction.commit()?;
@@ -827,14 +831,15 @@ impl MemoryJournal {
         name: &str,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<ForgetReport, MemoryJournalError> {
-        match self.forget_as(scope, name, &Erasure::Local, effect)? {
+        match self.forget_as(scope, None, name, &Erasure::Local, effect)? {
             Forgot::Erased { report, .. } => Ok(report),
             Forgot::Recorded | Forgot::Refused => Ok(ForgetReport::default()),
         }
     }
 
     /// [`Self::forget`] as `erasure` asks, which the sync uses for the
-    /// Forgets another machine made. In a collection with sync state, the
+    /// Forgets another machine made, of a note whose file lives in `folder`
+    /// as [`Intent::folder`] names it. In a collection with sync state, the
     /// Forget's intent is committed first with the authority it comes under,
     /// so a Forget cut short is finished, by [`Self::finish_forget`], before
     /// the sync reads the folder again, and the sync's own rows change in
@@ -843,6 +848,7 @@ impl MemoryJournal {
     pub fn forget_as(
         &self,
         scope: &str,
+        folder: Option<&str>,
         name: &str,
         erasure: &Erasure,
         effect: impl FnOnce() -> io::Result<()>,
@@ -850,7 +856,7 @@ impl MemoryJournal {
         let intent = match Collection::from_scope(scope) {
             Some(_) => {
                 let transaction = self.begin_write(FORGET_INTENT_OPERATION)?;
-                let intent = memory_sync::intend(&transaction, scope, name, erasure)?;
+                let intent = memory_sync::intend(&transaction, scope, folder, name, erasure)?;
                 transaction.commit()?;
                 intent
             }
@@ -1539,6 +1545,7 @@ mod tests {
             SCOPE,
             &[note(OTHER_NAME, BODY), note(NAME, &body)],
             &EntryOrigin::External,
+            |_| true,
         );
         assert!(matches!(
             reconciled,
@@ -1778,14 +1785,14 @@ mod tests {
         ];
         assert_eq!(
             journal
-                .reconcile(SCOPE, &changes, &EntryOrigin::External)
+                .reconcile(SCOPE, &changes, &EntryOrigin::External, |_| true)
                 .unwrap(),
             [2, 3]
         );
         let other = MemoryJournal::open(&state).unwrap();
         assert!(
             other
-                .reconcile(SCOPE, &changes, &EntryOrigin::External)
+                .reconcile(SCOPE, &changes, &EntryOrigin::External, |_| true)
                 .unwrap()
                 .is_empty()
         );
