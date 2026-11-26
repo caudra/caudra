@@ -81,8 +81,8 @@ say why in `summary`. Removing a skill is only proposed too, and only a skill li
    the context of a correction or a discovery with `history.read(ref, around=2)`.
 3. Batch your lookups. One `code` snippet can run several `history.search` and `history.read`
    calls and return only what you need, so prefer one snippet with many calls over many snippets.
-   Your tool calls and tokens are limited, and a run that reaches its limit is asked to report at
-   once with no tools.
+   When a candidate needs history or the code to settle, make a targeted lookup before you leave
+   it out. Do not guess how much of your budget is left: Caudra tells you when to stop.
 4. Check what is already known with the `memory` tool (`search`, `read`) and the blocks below.
 5. When a candidate names a file, a path or a code name, check the project as it is now with
    `file_grep`, `file_glob`, `file_read`, `source_code_context` or `source_code_refs`, and write

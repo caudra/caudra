@@ -94,12 +94,14 @@ no operation for them.
 
 1. Call `help("history")` in `code`, then read the notes below and why each is here.
 2. Look up what bears on each note with `history.search` and `history.read`. Batch your lookups:
-   one `code` snippet can run several calls and return only what you need. Your tool calls and
-   tokens are limited, and a run that reaches its limit is asked to report at once with no tools.
+   one `code` snippet can run several calls and return only what you need. A merge that the notes
+   shown already support needs no lookup.
 3. Check what a note names in the code with `file_grep`, `file_glob`, `file_read`,
    `source_code_context` and `source_code_refs`, mainly for a failed check or a note that names a
    path or a code name. Read only the lines you need.
-4. Report through `structured_output`. `summary` says in one line what you changed, or that every
+4. When a note needs history or the code to settle, make a targeted lookup before you list it
+   under `unresolved`. Do not guess how much of your budget is left: Caudra tells you when to stop.
+5. Report through `structured_output`. `summary` says in one line what you changed, or that every
    note still holds.
 
 Be brief in your own messages; spend your effort on reading the history.

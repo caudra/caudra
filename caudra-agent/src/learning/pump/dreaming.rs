@@ -37,7 +37,7 @@ use crate::learning::dream::{
     self, COLLECTION_DREAM_EVERY_MS, Cluster, Dreamer, Place, Reach, ShownNote,
 };
 use crate::learning::problem;
-use crate::learning::runner::{self, RUN_TIMEOUT};
+use crate::learning::runner::{self, RUN_TIMEOUT, Tally};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::baseline::project_room;
 use crate::memory::global::GlobalMemory;
@@ -240,24 +240,29 @@ impl Shared {
             Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
             Err(error) => Err(error),
         };
-        let (reread, rested, finished) = match claimed {
+        let (notes_shown, ran) = match claimed {
             Ok(shown) if !shown.is_empty() || index_due => {
                 let index = self.shown_index(&ground, &shown).await;
-                let reread = shown.len();
-                let (finished, rested) = self
+                let notes_shown = shown.len();
+                let ran = self
                     .dream_run(begun.id, &picked, shown, &ground, index.as_ref())
                     .await;
-                (reread, rested, finished)
+                (notes_shown, ran)
             }
-            Ok(_) => (0, false, idle_dream()),
+            Ok(_) => (0, DreamRan::ended(idle_dream())),
             Err(error) => (
                 0,
-                false,
-                failed_dream(error.to_string(), String::new(), 0, None),
+                DreamRan::ended(failed_dream(error.to_string(), String::new(), 0, None)),
             ),
         };
+        let DreamRan {
+            finished,
+            rested,
+            tally,
+            stopped,
+        } = ran;
         *self.dream_checked() = Some(Instant::now());
-        let more = rested && catches_up(&finished.outcome, reread, left);
+        let more = rested && catches_up(&finished.outcome, notes_shown, left);
         let places = ground.reach.places.clone();
         let released = smol::unblock(move || {
             places
@@ -279,7 +284,21 @@ impl Shared {
         let (project_key, owner) = (project.clone(), self.owner.clone());
         smol::unblock(move || store.finish(&project_key, &owner, begun.id, now_ms(), &finished))
             .await?;
-        info!(%project, run = begun.id, outcome, applied, reread, more, "dream finished");
+        info!(
+            %project,
+            run = begun.id,
+            outcome,
+            applied,
+            notes_shown,
+            more,
+            fresh_tokens = tally.fresh_tokens,
+            tool_calls = tally.calls,
+            history_calls = tally.host_calls,
+            file_reads = tally.file_reads,
+            refused_calls = tally.refused,
+            stopped,
+            "dream finished"
+        );
         self.announce(begun.id, LearnerStep::Finished { outcome });
         if applied > 0 {
             self.deps
@@ -389,7 +408,7 @@ impl Shared {
         shown: HashMap<String, ShownNote>,
         ground: &Ground,
         index: Option<&IndexGround>,
-    ) -> (FinishedRun, bool) {
+    ) -> DreamRan {
         let nonce = dream::prompt::nonce();
         let mut prompt = dream::prompt::prompt(picked, &shown, &nonce);
         if let Some(index) = index {
@@ -429,33 +448,29 @@ impl Shared {
             model,
             tokens,
             transcript,
-            ..
+            stopped,
+            tally,
         }) = ran
         else {
-            return (
-                failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None),
-                false,
-            );
+            return DreamRan::ended(failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None));
+        };
+        let failed = |summary: String, model: String, transcript: Option<String>| DreamRan {
+            finished: failed_dream(summary, model, tokens, transcript),
+            rested: false,
+            tally,
+            stopped,
         };
         let report = match report {
             Ok(report) => report,
-            Err(error) => return (failed_dream(error, model, tokens, transcript), false),
+            Err(error) => return failed(error, model, transcript),
         };
         if !self.holds_lease().await {
-            return (
-                failed_dream(LEASE_LOST.to_owned(), model, tokens, transcript),
-                false,
-            );
+            return failed(LEASE_LOST.to_owned(), model, transcript);
         }
         let scope = HistoryScope::Project(self.project.scope.clone());
         let evidence = match self.evidence(report.cited(), &scope).await {
             Ok(evidence) => evidence,
-            Err(error) => {
-                return (
-                    failed_dream(error.to_string(), model, tokens, transcript),
-                    false,
-                );
-            }
+            Err(error) => return failed(error.to_string(), model, transcript),
         };
         let files = self.cited_files(&report).await;
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
@@ -520,7 +535,12 @@ impl Shared {
             edits: Vec::new(),
             transcript,
         };
-        (finished, rested)
+        DreamRan {
+            finished,
+            rested,
+            tally,
+            stopped,
+        }
     }
 
     /// The decision service apart from the session's, when any dream
@@ -906,6 +926,27 @@ async fn claim(
         Ok(shown)
     })
     .await
+}
+
+/// How a dream went: the run to record, whether the notes it reread now
+/// rest, what its child run spent, and the cap that stopped it, if any.
+struct DreamRan {
+    finished: FinishedRun,
+    rested: bool,
+    tally: Tally,
+    stopped: Option<&'static str>,
+}
+
+impl DreamRan {
+    /// A dream that ended before its child run reported.
+    fn ended(finished: FinishedRun) -> Self {
+        Self {
+            finished,
+            rested: false,
+            tally: Tally::default(),
+            stopped: None,
+        }
+    }
 }
 
 fn idle_dream() -> FinishedRun {
