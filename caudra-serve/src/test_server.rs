@@ -482,8 +482,8 @@ impl TestServer {
         Self::around(server, state, state_dir)
     }
 
-    /// The test binary is no `caudra` binary to start the sheet engine from, so in debug builds,
-    /// which alone hold the sheet tests, the server runs its workbook jobs itself.
+    /// The test binary is no `caudra` binary to start the sheet engine from, so the server runs
+    /// its workbook jobs itself, in the debug builds that offer that hook.
     fn around(server: Server, state: TempDir, state_dir: StateDir) -> Self {
         #[cfg(debug_assertions)]
         engine::run_in_process();
