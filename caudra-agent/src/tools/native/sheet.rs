@@ -48,6 +48,8 @@ pub const DESCRIPTION: &str =
     "Creates, edits and reads .xlsx workbooks for the `sheet` module of the `code` tool.";
 pub const UNAVAILABLE: &str = "sheet is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
 const COPY_INFIX: &str = "edited";
+const UNRESOLVED: &str = " cannot be resolved";
+const NOT_UTF8_PATH: &str = " resolves to a path that is not UTF-8, and sheet works only on workbooks with UTF-8 paths. Rename the file or copy it to a UTF-8 path";
 #[cfg(unix)]
 const NEW_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
@@ -365,14 +367,16 @@ fn locate(raw: &str, cwd: &Path, action: SheetAction) -> Result<Target, SheetErr
 }
 
 /// `path` with every link and `..` resolved: an existing file's own path, or for a file still to
-/// be created, its folder's with the name appended.
+/// be created, its folder's with the name appended. Refused when that is not UTF-8, since the
+/// versions a call merges with are kept by the path as text, which would be lossy.
 fn canonical(path: &Path) -> Result<PathBuf, SheetError> {
-    incremental_canonicalize(path).ok_or_else(|| {
-        SheetError::Invalid(format!(
-            "{} cannot be resolved",
-            quoted(&path.display().to_string())
-        ))
-    })
+    let refused =
+        |why: &str| SheetError::Invalid(format!("{}{why}", quoted(&path.display().to_string())));
+    match incremental_canonicalize(path) {
+        Some(canonical) if canonical.to_str().is_some() => Ok(canonical),
+        Some(_) => Err(refused(NOT_UTF8_PATH)),
+        None => Err(refused(UNRESOLVED)),
+    }
 }
 
 /// Where a call on the canonical `path` reads or writes: the file itself, or the copy an edit of
@@ -1128,10 +1132,14 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsStr;
     use std::fs::File;
     #[cfg(unix)]
     use std::io;
     use std::io::{Cursor, Read};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1219,6 +1227,13 @@ mod tests {
     const SHARED_MODE: u32 = 0o640;
     #[cfg(unix)]
     const UNCONFIRMED_WHY: &str = "Input/output error";
+    /// File names that are not UTF-8 and read the same as text, and links to them.
+    #[cfg(target_os = "linux")]
+    const NOT_UTF8_NAMES: [&[u8]; 2] = [b"\xff.xlsx", b"\xfe.xlsx"];
+    #[cfg(target_os = "linux")]
+    const USER_LINK: &str = "user.xlsx";
+    #[cfg(target_os = "linux")]
+    const OTHER_LINK: &str = "other.xlsx";
 
     struct Project {
         _dir: TempDir,
@@ -2150,6 +2165,37 @@ mod tests {
             project.session.run(&call, &target, &CancelToken::none()),
             Err(SheetError::Io(_))
         ));
+    }
+
+    /// Two workbooks whose file names are not UTF-8 but read the same as text, here each reached
+    /// through a link whose name is UTF-8, would share the version a call merges with: an edit
+    /// of one after the agent read the other merged with the other's version and overwrote the
+    /// user's change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_workbook_whose_path_is_not_utf8_is_refused() {
+        let project = Project::new();
+        project.created();
+        let [user, other] =
+            NOT_UTF8_NAMES.map(|name| project.session.cwd.join(OsStr::from_bytes(name)));
+        fs::copy(project.path(BOOK), &user).unwrap();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        fs::copy(project.path(BOOK), &other).unwrap();
+        for (link, file) in [(USER_LINK, &user), (OTHER_LINK, &other)] {
+            std::os::unix::fs::symlink(file, project.path(link)).unwrap();
+            let _ = project.call(json!({"action": "read", "book": link}));
+        }
+        project.edit_elsewhere_in(USER_LINK, json!({"Q1!B2": 1350}));
+        let edit = json!({"action": "set", "book": USER_LINK, "cells": {"Q1!B2": 999}});
+        assert_eq!(
+            project.call(edit).unwrap_err(),
+            SheetError::Invalid(format!(
+                "{}{NOT_UTF8_PATH}",
+                quoted(&project.path(USER_LINK).display().to_string())
+            ))
+        );
+        let saved = Book::load(&fs::read(&user).unwrap()).unwrap();
+        assert_eq!(saved.shown(0, 2, 2), "1350");
     }
 
     /// A call cancelled before its write, as when its turn stops during the engine job, writes
