@@ -123,7 +123,7 @@ pub enum SheetError {
     Archive(String),
     #[error("the spreadsheet engine refused: {}", quoted(.0))]
     Engine(String),
-    #[error("`{text}` is not a cell or range: {reason}")]
+    #[error("{} is not a cell or range: {reason}", named(text))]
     Address {
         text: String,
         reason: Cow<'static, str>,
@@ -199,7 +199,8 @@ pub enum SheetError {
     UnknownBase,
     #[error("{0}")]
     Invalid(String),
-    #[error("{0}")]
+    /// What the system said, which may name a path.
+    #[error("a file operation failed: {}", quoted(.0))]
     Io(String),
 }
 

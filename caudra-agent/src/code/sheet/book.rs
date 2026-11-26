@@ -18,7 +18,7 @@ use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, Form, in_conditional_format, in_defined_name};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
-    MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named, written,
+    MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named, quoted, written,
 };
 
 const BOOK_NAME: &str = "workbook";
@@ -131,7 +131,7 @@ fn rgb(color: &str) -> Result<Color, SheetError> {
         .strip_prefix(COLOR_PREFIX)
         .filter(|hex| hex.len() == HEX_DIGITS && hex.chars().all(|char| char.is_ascii_hexdigit()))
         .map(|hex| Color::Rgb(format!("{COLOR_PREFIX}{}", hex.to_ascii_uppercase())))
-        .ok_or_else(|| SheetError::Invalid(format!("{color:?} is not a #RRGGBB color")))
+        .ok_or_else(|| SheetError::Invalid(format!("{} is not a #RRGGBB color", quoted(color))))
 }
 
 pub struct Book {

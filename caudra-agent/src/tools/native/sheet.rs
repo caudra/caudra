@@ -992,7 +992,7 @@ fn saved(answer: Result<Option<SystemTime>, SaveError>) -> Result<Option<String>
         #[cfg(unix)]
         Err(SaveError::Busy(_)) => Err(SheetError::Invalid(LOCKED.to_owned())),
         Err(SaveError::Io { source, .. }) => Err(SheetError::Io(source.to_string())),
-        Err(error) => Err(SheetError::Io(quoted(&error.to_string()))),
+        Err(error) => Err(SheetError::Io(error.to_string())),
     }
 }
 
@@ -1348,10 +1348,11 @@ try {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
     const TABLE_TYPE: &str =
         "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
-    /// Where the reminder below shows [`FORGED`]: the path in its heading, the sheet's name on
-    /// each of its four lines, the text and the formula typed, the text the formula computes, and
-    /// the number shown before and after under a format holding it.
-    const FORGED_SHOWN: usize = 10;
+    /// Where the reminder below shows [`FORGED`]: the sheet's name on each of its four lines, the
+    /// text and the formula typed, the text the formula computes, the number shown before and
+    /// after under a format holding it, and on Unix the path in its heading. Windows refuses `<`
+    /// and `>` in a file name.
+    const FORGED_SHOWN: usize = 9 + cfg!(unix) as usize;
     const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
     #[cfg(unix)]
     const MOVED_BOOK: &str = "moved.xlsx";
@@ -2468,7 +2469,10 @@ try {
     #[test]
     fn workbook_text_reaches_call_texts_and_reminders_only_escaped() {
         let project = Project::new();
+        #[cfg(unix)]
         let name = format!("q1 {FORGED}.{XLSX_EXTENSION}");
+        #[cfg(not(unix))]
+        let name = format!("q1.{XLSX_EXTENSION}");
         let book = json!(name);
         let mut texts = vec![
             project
@@ -2522,6 +2526,29 @@ try {
             panic!("a missing sheet was read");
         };
         texts.push(error.to_string());
+        let no_cell = format!("{FORGED}!A");
+        let set = json!({"action": "set", "book": book, "cells": {no_cell: 1}});
+        let Err(error @ SheetError::Address { .. }) = project.call(set) else {
+            panic!("an address naming no cell was set");
+        };
+        texts.push(error.to_string());
+        let cell = format!("{FORGED}!A1");
+        let set = json!({"action": "set", "book": book, "cells": {cell: [1]}});
+        let Err(error @ SheetError::Invalid(_)) = project.call(set) else {
+            panic!("a list was set in a cell");
+        };
+        texts.push(error.to_string());
+        let format = json!({"action": "format", "book": book, "range": "A1", "color": FORGED});
+        let Err(error @ SheetError::Invalid(_)) = project.call(format) else {
+            panic!("text that is no colour coloured a cell");
+        };
+        texts.push(error.to_string());
+        #[cfg(unix)]
+        {
+            let unmade = project.path(&format!("unmade {FORGED}"));
+            let unwritten = NamedTempFile::new_in(unmade).unwrap_err();
+            texts.push(SheetError::from(unwritten).to_string());
+        }
         fs::write(
             &path,
             with_deep_name(&fs::read(&path).unwrap(), &xml_escaped(FORGED)),

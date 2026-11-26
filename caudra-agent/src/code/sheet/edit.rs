@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::address::{Address, Rect, qualified, shown_sheet};
 use super::book::{Book, CellInput, Format};
 use super::diff::{BookDiff, Computed};
-use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, formula, grid};
+use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, formula, grid, named};
 
 const FORMULA: char = '=';
 const NOT_A_CELL: &str = "name one cell, such as Q1!C2; use sheet.write for a block";
@@ -123,7 +123,8 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 Value::Null => CellInput::Clear,
                 Value::Array(_) | Value::Object(_) => {
                     return Err(SheetError::Invalid(format!(
-                        "{at} takes a string, a number, a boolean or null"
+                        "{} takes a string, a number, a boolean or null",
+                        named(at)
                     )));
                 }
             };
