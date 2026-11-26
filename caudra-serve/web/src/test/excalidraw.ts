@@ -5,7 +5,7 @@ export const DRAWING_ASSETS = "/assets/excalidraw-test/"
 /** The bytes of every picture the stand-in draws. */
 export const STAND_IN_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
 
-type Element = { id: string; isDeleted?: boolean }
+type Element = { id: string; isDeleted?: boolean; width?: number; height?: number; font?: unknown }
 type Picture = { type: string; data: { elements: readonly Element[] }; config: Record<string, unknown> & { scale: (width: number, height: number) => number } }
 type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)[] }[] }
 
@@ -13,8 +13,9 @@ const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${f
 
 /** What the stand-in was asked: the options of each picture it drew, in order, and the font families
  * it registers as the package registers its own, one each of a family this page serves, a local
- * one, one whose files this page lacks, and one from another origin. */
-export const shownDrawings: { pictures: Picture[]; fonts: Map<string, Family> } = {
+ * one, one whose files this page lacks, and one from another origin. While `exportError` is set,
+ * every export fails with it. */
+export const shownDrawings: { pictures: Picture[]; fonts: Map<string, Family>; exportError?: string } = {
   pictures: [],
   fonts: new Map([
     ["Virgil", { metadata: {}, fontFaces: [{ urls: [served("Virgil")] }] }],
@@ -27,12 +28,15 @@ export const shownDrawings: { pictures: Picture[]; fonts: Map<string, Family> } 
 Object.assign(globalThis, { __DRAWING_ASSETS__: DRAWING_ASSETS })
 
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring keeps the
- * elements as they are, and a picture is recorded and always holds the same bytes. */
+ * elements as they are, but for one with a `font` that is not text, which the pinned version drops,
+ * and a picture is recorded and always holds the same bytes. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: { registered: shownDrawings.fonts },
-  restoreElements: (elements: readonly Element[]) => elements,
+  restoreElements: (elements: readonly Element[]) => elements.filter((element) => !("font" in element) || typeof element.font === "string"),
   getNonDeletedElements: (elements: readonly Element[]) => elements.filter((element) => !element.isDeleted),
+  isInvisiblySmallElement: (element: Element) => !element.width && !element.height,
   exportScene: async (picture: Picture) => {
+    if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)
     shownDrawings.pictures.push(picture)
     return new Blob([STAND_IN_PNG], { type: "image/png" })
   },

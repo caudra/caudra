@@ -3,12 +3,14 @@ import type { BinaryFiles } from "@excalidraw/excalidraw/types"
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react"
 
 import { readDrawing, type DrawingTarget } from "@/drawing/file"
-import { emptyScene, openDrawing, type DrawingScene } from "@/drawing/scene"
+import { DRAWING_LIMITS } from "@/drawing/limits"
+import { capped, openDrawing, overBudget, type OpenedDrawing } from "@/drawing/scene"
+import { pictureScale } from "@/drawing/work"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
 import { mediaRequest } from "./client"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
-import { EMPTY_DRAWING, notDrawn } from "./drawing-words"
+import { EMPTY_DRAWING } from "./drawing-words"
 import { images } from "./image-store"
 
 declare const __DRAWING_ASSETS__: string
@@ -20,28 +22,53 @@ declare global {
   }
 }
 
-/** The pixels a viewer's picture of a drawing holds at most: a large drawing stays sharp zoomed
- * in, and draws in about a second. */
-export const VIEW_PIXELS = 4_000_000
+/** The pixels a viewer's picture of a drawing holds at most, which drawing it within the limits a
+ * drawing opens within keeps under 2 s. */
+export const VIEW_PIXELS = DRAWING_LIMITS.pixels
 /** The pixels a card's picture of a drawing holds at most. */
 export const CARD_PIXELS = 500_000
-/** The most a picture enlarges a drawing, so a small one stays sharp on a dense screen. */
-const MAX_SCALE = 2
+/** The most drawings that wait their turn to be drawn. */
+const MAX_WAITING = 8
+/** The elements a reason names before it counts the rest. */
+const MAX_NAMED_ELEMENTS = 5
 const KEY_PREFIX = "drawing:"
 const NO_UNSUBSCRIBE = () => {}
+const NO_OMISSIONS: readonly string[] = []
+export const BUSY = "Too many drawings are waiting to be drawn."
+export const RESTORE_CUTS = "this Excalidraw version would leave out"
+export const NO_EXPORT = "this Excalidraw version could not draw it"
 
 type Excalidraw = typeof import("@excalidraw/excalidraw")
 
-/** How a drawing is pictured: in which theme, in at most how many pixels, and framing only
- * `camera`, an area of the scene, when given rather than the whole drawing. */
+/** How a drawing is pictured: in which theme, in at most how many pixels, with each side at most
+ * `side` pixels, enlarged at most `enlarge` times, and framing only `camera`, an area of the scene,
+ * when given rather than the whole drawing. */
 export interface PictureOptions {
   theme: "light" | "dark"
   pixels: number
+  side?: number
+  enlarge?: number
   camera?: DrawingCamera
+}
+
+/** A drawing that opened to draw. */
+export type DrawableDrawing = Extract<OpenedDrawing, { scene: unknown }>
+
+/** Why a drawing that opened draws no picture after all, as a reason a sentence ends with. */
+export class NotDrawn extends Error {}
+
+/** A drawing with nothing to draw once the package restores it. */
+export class EmptyDrawing extends Error {
+  constructor() {
+    super(EMPTY_DRAWING)
+  }
 }
 
 let excalidraw: Promise<Excalidraw> | null = null
 let queue: Promise<unknown> = Promise.resolve()
+let waiting = 0
+/** What each picture shows as empty boxes, kept as long as the page keeps the picture. */
+const omissions = new WeakMap<Blob, readonly string[]>()
 
 /** The Excalidraw package, loaded once, which reads its fonts from this page's assets. It forgets
  * every family whose files this page does not serve, Xiaolai among them, so it never asks for one
@@ -69,40 +96,98 @@ function servedHere(url: URL | string): boolean {
   )
 }
 
-async function picture({ elements, background, files }: DrawingScene, { theme, pixels, camera }: PictureOptions): Promise<Blob> {
-  const { exportScene, getNonDeletedElements, restoreElements } = await loadExcalidraw()
-  const shown = getNonDeletedElements(restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings: true }))
-  const scale = (width: number, height: number) => Math.min(MAX_SCALE, Math.sqrt(pixels / (width * height)))
-  return exportScene({
-    type: "png",
-    data: { elements: shown, appState: { viewBackgroundColor: background }, files: files as BinaryFiles },
-    config: camera ? { theme, scale, padding: 0, x: camera.x, y: camera.y, width: camera.width, height: camera.height } : { theme, scale },
+/** A PNG of `scene` as the package restores it. Throws `NotDrawn` when restore would leave out an
+ * element the file draws or the package fails, and `EmptyDrawing` when nothing is left to draw. */
+async function picture({ scene: { elements, background, files } }: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Blob> {
+  const { exportScene, getNonDeletedElements, isInvisiblySmallElement, restoreElements } = await loadExcalidraw()
+  const kept = await inPackage(() => getNonDeletedElements(restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings: true })))
+  const lost = lostElements(elements, kept)
+  if (lost) throw new NotDrawn(lost)
+  if (kept.every(isInvisiblySmallElement)) throw new EmptyDrawing()
+  const scale = (width: number, height: number) => pictureScale(width, height, pixels, side, enlarge)
+  return inPackage(() =>
+    exportScene({
+      type: "png",
+      data: { elements: kept, appState: { viewBackgroundColor: background }, files: files as BinaryFiles },
+      config: camera ? { theme, scale, padding: 0, x: camera.x, y: camera.y, width: camera.width, height: camera.height } : { theme, scale },
+    })
+  )
+}
+
+/** What `step` gives, or `NotDrawn` with why the package failed it, which drawing again would not change. */
+async function inPackage<T>(step: () => T | Promise<T>): Promise<T> {
+  try {
+    return await step()
+  } catch (error) {
+    throw new NotDrawn(`${NO_EXPORT}: ${capped(error instanceof Error ? error.message : String(error))}`)
+  }
+}
+
+/** Why restore leaving `kept` of `elements` loses some the file draws, naming a few, or null. */
+function lostElements(elements: DrawableDrawing["scene"]["elements"], kept: readonly ExcalidrawElement[]): string | null {
+  const drawn = elements.filter((element) => !element.isDeleted)
+  const lost = drawn.length - kept.length
+  if (lost <= 0) return null
+  const keptIds = new Set(kept.map(({ id }) => id))
+  const named = drawn.flatMap(({ id }) => (typeof id === "string" && !keptIds.has(id) ? [JSON.stringify(capped(id))] : [])).slice(0, MAX_NAMED_ELEMENTS)
+  const rest = lost - named.length
+  return `${RESTORE_CUTS} ${lost === 1 ? "1 element" : `${lost} elements`}${named.length > 0 ? `: ${named.join(", ")}` : ""}${named.length > 0 && rest > 0 ? `, and ${rest} more` : ""}`
+}
+
+/** `draw` once every drawing queued before it has drawn, so the page answers between them, or never
+ * once `callers` aborts first. At most `MAX_WAITING` drawings wait at once. */
+function inTurn(draw: () => Promise<Blob>, callers: AbortSignal): Promise<Blob> {
+  if (waiting >= MAX_WAITING) return Promise.reject(new Error(BUSY))
+  waiting++
+  let counted = true
+  const leave = () => {
+    if (counted) waiting--
+    counted = false
+  }
+  callers.addEventListener("abort", leave, { once: true })
+  const drawn = queue.then(() => {
+    leave()
+    callers.removeEventListener("abort", leave)
+    callers.throwIfAborted()
+    return draw()
   })
+  queue = drawn.catch(() => undefined)
+  return drawn
 }
 
 /** The key the page keeps the picture of the drawing whose file hashes to `hash` under. */
-export function pictureKey(hash: string, { theme, pixels, camera }: PictureOptions): string {
+export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera }: PictureOptions): string {
   const frame = camera ? `:${camera.x},${camera.y},${camera.width},${camera.height}` : ""
-  return `${KEY_PREFIX}${hash}:${theme}:${pixels}${frame}`
+  return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${frame}`
 }
 
-/** A PNG of `scene`, the drawing whose file hashes to `hash`, drawn once and kept with the page's
- * images. Drawings draw one at a time, so the page answers between them. */
-export function drawingPicture(hash: string, scene: DrawingScene, options: PictureOptions): Promise<Blob> {
-  return images.read(pictureKey(hash, options), () => {
-    const drawn = queue.then(() => picture(scene, options))
-    queue = drawn.catch(() => undefined)
-    return drawn.then((blob) => ({ blob, etag: null }))
-  })
+/** A PNG of `drawing`, whose file hashes to `hash`, drawn once and kept with the page's images.
+ * Drawings draw one at a time, and one whose callers all abort before its turn never draws. */
+export function drawingPicture(hash: string, drawing: DrawableDrawing, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
+  return images.read(
+    pictureKey(hash, options),
+    async (callers) => {
+      const blob = await inTurn(() => picture(drawing, options), callers)
+      omissions.set(blob, drawing.omitted)
+      return { blob, etag: null }
+    },
+    { signal }
+  )
 }
 
-/** A PNG of the drawing `item` shows. Throws why, for a drawing that does not draw. */
+/** What the picture `blob` shows as empty boxes. */
+export function pictureOmissions(blob: Blob | undefined): readonly string[] {
+  return (blob && omissions.get(blob)) ?? NO_OMISSIONS
+}
+
+/** A PNG of the drawing `item` shows. Throws `NotDrawn` for a drawing that does not draw. */
 export async function itemPicture(item: DrawingMedia, target: DrawingTarget, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
   const file = await readDrawing(item, target, mediaRequest, signal)
   const opened = openDrawing(file.text, file.bytes)
-  if ("refused" in opened) throw new Error(notDrawn(opened.refused))
-  if (emptyScene(opened.scene)) throw new Error(EMPTY_DRAWING)
-  return drawingPicture(file.hash, opened.scene, options)
+  if ("refused" in opened) throw new NotDrawn(opened.refused)
+  const framed = options.camera && overBudget(opened.scene, options.pixels, options.camera)
+  if (framed) throw new NotDrawn(framed)
+  return drawingPicture(file.hash, opened, options, signal)
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */

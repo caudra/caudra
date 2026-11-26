@@ -175,7 +175,7 @@ test("a drawing attaches a picture of the version shown in its own colours, as a
   const drawn = tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
   const { store } = await mount("", [drawn])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
-  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "box", type: "rectangle" }] })) as unknown as typeof fetch
+  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "box", type: "rectangle", width: 100, height: 60 }] })) as unknown as typeof fetch
   await click(ATTACH_TO_CHAT)
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
   await settled(() => attachments().length > 0)

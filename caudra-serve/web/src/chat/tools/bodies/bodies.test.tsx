@@ -34,7 +34,7 @@ import { liveTranscript } from "@/test/transcript"
 import { couldNotCopy } from "#web/lib/clipboard"
 import { ARTIFACTS_PANEL } from "@/media/artifacts"
 import { appRouter } from "#web/router"
-import { IMAGE_ELSEWHERE } from "@/drawing/scene"
+import { leftOutText, OTHER_FILL } from "@/drawing/scene"
 import { CARD_PIXELS } from "#web/media/drawing-render"
 import { notDrawn } from "#web/media/drawing-words"
 import { images } from "#web/media/image-store"
@@ -377,11 +377,18 @@ describe("bodies", () => {
     })
 
     test("says why in place of a picture of a version that does not draw", async () => {
-      const elsewhere = { photo: { id: "photo", dataURL: "https://example.com/photo.png" } }
-      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, type: "image", fileId: "photo" }], files: elsewhere })
-      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(IMAGE_ELSEWHERE))
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, fillStyle: "dots" }] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(`element "box" ${OTHER_FILL}`))
 
       expect(shownDrawings.pictures).toEqual([])
+    })
+
+    test("names what its picture shows as empty boxes", async () => {
+      const elsewhere = { photo: { id: "photo", dataURL: "https://example.com/photo.png" } }
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, { ...box, id: "picture", type: "image", fileId: "photo" }], files: elsewhere })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
+
+      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(leftOutText("elsewhere", 1))
     })
   })
 

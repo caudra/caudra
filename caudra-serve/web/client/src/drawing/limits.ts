@@ -1,0 +1,92 @@
+/** Every bound a drawing keeps to open as a picture. `openDrawing` refuses a file past any of them,
+ * and `testdata/drawing-limits.json` in the `drawing` module holds the inputs both sides test them
+ * with. A file within them draws in under 2 s in headless Chromium at `pixels`. */
+export const DRAWING_LIMITS = {
+  /** The largest file, the bound the `drawing` module and the workbench read files within. */
+  bytes: 8 * 1024 * 1024,
+  /** The most elements, as the `drawing` module bounds them. */
+  elements: 20_000,
+  /** The largest position, size, angle, font size, or point, in scene units either way. */
+  coordinate: 100_000,
+  /** The longest line or arrow, in scene units across or down: the pinned restore deletes a longer one. */
+  linearSpan: 75_000,
+  /** The widest stroke, which also sets the gap between fill lines. */
+  strokeWidth: 100,
+  roughness: 10,
+  /** The most points one line, arrow, or freehand stroke holds. */
+  points: 10_000,
+  /** The longest text or link, in UTF-8 bytes, as the `drawing` module bounds texts. */
+  textBytes: 64 * 1024,
+  /** The longest frame name, in UTF-16 units: the pinned version shortens a name to fit its frame in
+   * time that grows with the square of its length. */
+  frameName: 1_000,
+  /** The most elements bound to one element, or texts that name one container: restore looks each
+   * text up in its container's list. */
+  bindings: 1_000,
+  /** The most pixels one embedded image decodes to. */
+  imagePixels: 16_000_000,
+  /** The most pixels a drawing's images decode to together. */
+  drawingImagePixels: 32_000_000,
+  /** The most a drawing may cost to draw, in microseconds as `DRAWING_COSTS` prices it. */
+  work: 1_500_000,
+  /** The most pixels a picture of a drawing holds, which the work estimate assumes. */
+  pixels: 4_000_000,
+  /** The longest side of a picture in pixels, within what every supported browser's canvas holds. */
+  pictureSide: 16_384,
+  /** The most a picture enlarges a drawing. */
+  pictureScale: 2,
+} as const
+
+/** What drawing costs the pinned Excalidraw in microseconds, measured in headless Chromium at
+ * `DRAWING_LIMITS.pixels` and rounded up. Scene units are the drawing's own; pixels are the
+ * picture's, at the scale it draws at. */
+export const DRAWING_COSTS = {
+  /** Restoring and exporting any drawing: a canvas, fonts, and the PNG. */
+  picture: 100_000,
+  /** One element of each type in its costliest everyday form: rounded, filled, rotated, linked, in a frame. */
+  element: {
+    rectangle: 220,
+    diamond: 245,
+    ellipse: 130,
+    text: 70,
+    arrow: 140,
+    line: 90,
+    draw: 90,
+    freedraw: 120,
+    frame: 70,
+    magicframe: 80,
+    image: 70,
+    embeddable: 300,
+    iframe: 300,
+    stickynote: 150,
+  } as Readonly<Record<string, number>>,
+  /** One point of a line or arrow, drawn as two rough curves. */
+  linearPoint: 25,
+  /** One point of a freehand stroke. */
+  freedrawPoint: 3,
+  /** One point of a line or arrow times one pixel of its length: a row of pixels that many of one
+   * path's segments cross draws in time that grows with how many do. */
+  linearCrossing: 0.0009,
+  /** One point of a freehand stroke times one pixel of its length, as for a line. */
+  freedrawCrossing: 0.00015,
+  /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
+  elbowRoute: 120,
+  /** One character of text, or of an embed's link, which labels its box. */
+  character: 1,
+  /** The square of a frame name's length, which the pinned version measures prefix by prefix. */
+  frameNameSquared: 0.08,
+  /** One scene unit a fill pattern scans across, per pass: the pinned rough.js steps one unit at a time. */
+  fillScan: 0.11,
+  /** One fill line, per pass. */
+  fillLine: 1.5,
+  /** One dash or dot of a dashed or dotted outline. */
+  dash: 0.41,
+  /** One pixel of an outline's or fill line's length. */
+  strokePixel: 0.05,
+  /** One pixel of a freehand stroke's outline, which fills with many crossing edges. */
+  freedrawPixel: 0.11,
+  /** One pixel a fill or stroke covers. */
+  coverPixel: 0.0005,
+  /** One pixel an embedded image decodes to. */
+  imagePixel: 0.012,
+} as const

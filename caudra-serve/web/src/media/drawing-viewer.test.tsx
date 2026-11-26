@@ -4,10 +4,10 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
 import { DRAWING_ASSETS, shownDrawings } from "#web/test/excalidraw"
-import { IMAGE_ELSEWHERE, OTHER_BINDINGS } from "@/drawing/scene"
+import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import type { TextSnapshot } from "@/workbench/model"
-import { VIEW_PIXELS } from "./drawing-render"
+import { NO_EXPORT, RESTORE_CUTS, VIEW_PIXELS } from "./drawing-render"
 import DrawingViewer from "./drawing-viewer"
 import { EMPTY_DRAWING, LOADING_DRAWING, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
 import { images } from "./image-store"
@@ -33,6 +33,7 @@ afterEach(async () => {
   for (const spy of spies.splice(0)) spy.mockRestore()
   document.body.replaceChildren()
   shownDrawings.pictures.length = 0
+  shownDrawings.exportError = undefined
   images.clear()
   setTheme("system")
 })
@@ -135,14 +136,43 @@ test("a stored version that did not load says why, and Retry reads it again", as
 })
 
 test("a drawing that does not draw shows its file's text and why, and no picture", async () => {
-  const contents = drawing([{ ...BOX, type: "image", fileId: "photo" }], { files: { photo: { id: "photo", dataURL: "https://example.com/photo.png" } } })
+  const contents = drawing([{ ...BOX, fillStyle: "dots", backgroundColor: "#000000" }])
   mount(FILE_ITEM, snapshot(contents))
   await settled(() => fileText() !== undefined)
 
-  expect(status()).toBe(shownAsText(IMAGE_ELSEWHERE))
+  expect(status()).toBe(shownAsText(`element "box" ${OTHER_FILL}`))
   expect(fileText()).toBe(contents)
   expect(pictures()).toHaveLength(0)
   expect(shownDrawings.pictures).toEqual([])
+})
+
+test("a drawing the package's restore would cut shows its file's text and names what it would lose", async () => {
+  const contents = drawing([BOX, { ...BOX, id: "label", type: "text", text: "hi", font: 1 }])
+  mount(FILE_ITEM, snapshot(contents))
+  await settled(() => fileText() !== undefined)
+
+  expect(status()).toBe(shownAsText(`${RESTORE_CUTS} 1 element: "label"`))
+  expect(fileText()).toBe(contents)
+  expect(shownDrawings.pictures).toEqual([])
+})
+
+test("a drawing whose export fails shows its file's text and why, with no Retry", async () => {
+  shownDrawings.exportError = "couldn't export to blob"
+  const contents = drawing([BOX])
+  mount(FILE_ITEM, snapshot(contents))
+  await settled(() => fileText() !== undefined)
+
+  expect(status()).toBe(shownAsText(`${NO_EXPORT}: couldn't export to blob`))
+  expect(fileText()).toBe(contents)
+  expect([...document.querySelectorAll("button")].map((found) => found.textContent)).not.toContain(RETRY)
+})
+
+test("a picture that shows images as empty boxes says which, and keeps the drawing read-only", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX, { ...BOX, id: "photo", type: "image", fileId: "missing" }])))
+  await settled(() => pictures().length === 1)
+
+  expect(status()).toBe(readOnlyText([leftOutText("elsewhere", 1)]))
+  expect(shownDrawings.pictures[0].data.elements.map(({ id }) => id)).toEqual([BOX.id, "photo"])
 })
 
 test("a drawing with nothing left to draw says so", async () => {
