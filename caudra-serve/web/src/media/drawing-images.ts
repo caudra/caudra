@@ -10,7 +10,7 @@ const ZLIB = "deflate"
  * image decodes at a time. */
 export async function undecodedImages({ files, images }: Pick<DrawingScene, "files" | "images">): Promise<Set<string>> {
   const failed = new Set<string>()
-  for (const [id, { pixels }] of images) if (!(await decodes(files[id], pixels))) failed.add(id)
+  for (const [id, { size }] of images) if (!(await decodes(files[id], size.width * size.height))) failed.add(id)
   return failed
 }
 
@@ -32,9 +32,16 @@ async function decodes(file: ImageFile | undefined, pixels: number): Promise<boo
   }
 }
 
-/** Whether `stream` inflates to exactly the bytes it must. */
+/** Whether `stream` inflates to exactly the bytes it must. Its parts join first: a blob of many
+ * small parts builds slowly in Firefox. */
 async function inflatesWhole({ parts, inflated }: PngStream): Promise<boolean> {
-  const reader = new Blob(parts).stream().pipeThrough(new DecompressionStream(ZLIB)).getReader()
+  const joined = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
+  let offset = 0
+  for (const part of parts) {
+    joined.set(part, offset)
+    offset += part.length
+  }
+  const reader = new Blob([joined]).stream().pipeThrough(new DecompressionStream(ZLIB)).getReader()
   let length = 0
   try {
     for (let read = await reader.read(); !read.done; read = await reader.read()) {

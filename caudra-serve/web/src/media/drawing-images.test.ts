@@ -28,21 +28,36 @@ function chunk(type: string, body: Uint8Array): Buffer {
 
 /** A PNG of 2 by 1 RGBA pixels whose image data inflates to `rows`, followed by `frames`. */
 function png(rows: Uint8Array, ...frames: Buffer[]): string {
+  return pngOf([chunk("IDAT", deflateSync(rows)), ...frames])
+}
+
+/** An APNG of 2 by 1 RGBA pixels whose image is its first frame, with data that inflates to
+ * `rows`, followed by `frames`. */
+function animated(rows: Uint8Array, ...frames: Buffer[]): string {
+  return pngOf([chunk("fcTL", frameControl(0)), chunk("IDAT", deflateSync(rows)), ...frames])
+}
+
+function pngOf(chunks: Buffer[]): string {
   const header = Buffer.concat([u32(2), u32(1), Buffer.from([8, 6, 0, 0, 0])])
-  const bytes = Buffer.concat([SIGNATURE, chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), ...frames, chunk("IEND", Buffer.alloc(0))])
+  const bytes = Buffer.concat([SIGNATURE, chunk("IHDR", header), ...chunks, chunk("IEND", Buffer.alloc(0))])
   return `data:image/png;base64,${bytes.toString("base64")}`
 }
 
 /** An APNG frame of 2 by 1 pixels whose data inflates to `rows`. */
 function frame(rows: Uint8Array): Buffer {
-  const control = Buffer.concat([u32(1), u32(2), u32(1), u32(0), u32(0), Buffer.alloc(6)])
-  return Buffer.concat([chunk("fcTL", control), chunk("fdAT", Buffer.concat([u32(2), deflateSync(rows)]))])
+  return Buffer.concat([chunk("fcTL", frameControl(1)), chunk("fdAT", Buffer.concat([u32(2), deflateSync(rows)]))])
+}
+
+/** The control of an APNG frame of 2 by 1 pixels numbered `sequence`. */
+function frameControl(sequence: number): Buffer {
+  return Buffer.concat([u32(sequence), u32(2), u32(1), u32(0), u32(0), Buffer.alloc(6)])
 }
 
 /** The ids of the images of `urls` that do not decode, each priced at `pixels`. */
 function undecoded(urls: Record<string, string>, pixels = 2): Promise<Set<string>> {
   const files = Object.fromEntries(Object.entries(urls).map(([id, dataURL]) => [id, { id, mimeType: mimeType(dataURL), dataURL }]))
-  return undecodedImages({ files, images: new Map(Object.keys(urls).map((id) => [id, { pixels, elements: 1 }])) })
+  const size = (dataURL: string) => ({ type: mimeType(dataURL), width: pixels, height: 1, bytes: 0, frames: 1, scans: 0, inflated: 0, interlaced: false })
+  return undecodedImages({ files, images: new Map(Object.entries(urls).map(([id, dataURL]) => [id, { size: size(dataURL), elements: 1 }])) })
 }
 
 function mimeType(dataURL: string): ImageType {
@@ -57,9 +72,14 @@ test.each([
   ["image data that does not inflate", BROKEN_PNG_URL],
   ["image data short of its rows", png(Buffer.alloc(ROW_BYTES - 1))],
   ["image data past its rows", png(Buffer.alloc(ROW_BYTES + 1))],
-  ["an animation frame short of its rows", png(Buffer.alloc(ROW_BYTES), frame(Buffer.alloc(ROW_BYTES - 1)))]
+  ["a first frame short of its rows, shown in place of its image", png(Buffer.alloc(ROW_BYTES), frame(Buffer.alloc(ROW_BYTES - 1)))],
+  ["a first frame short of its rows, held in its image data", animated(Buffer.alloc(ROW_BYTES - 1), frame(Buffer.alloc(ROW_BYTES)))]
 ])("a PNG with %s does not decode, which some browsers draw blank without failing", async (_, url) => {
   expect(await undecoded({ broken: url, whole: PNG_URL })).toEqual(new Set(["broken"]))
+})
+
+test("an APNG whose image is its first frame decodes though a later frame is broken: browsers draw the first frame alone", async () => {
+  expect(await undecoded({ animated: animated(Buffer.alloc(ROW_BYTES), frame(Buffer.alloc(ROW_BYTES - 1))) })).toEqual(new Set())
 })
 
 test("an image the browser refuses does not decode", async () => {

@@ -1,4 +1,4 @@
-import { imageSize, type ImageType } from "./image-size"
+import { imageSize, type ImageSize, type ImageType } from "./image-size"
 import { DRAWING_LIMITS } from "./limits"
 import { drawCounts, drawn, fontSizeOf, isFields, kindOf, labelIds, legacyFontSize, lineHeightOf, pointsOf, textOf, type Fields } from "./restore"
 import { drawingWork, type Frame } from "./work"
@@ -160,9 +160,9 @@ export interface ImageFile {
   dataURL: string
 }
 
-/** An image a picture draws: the pixels it decodes to, and how many elements show it. */
+/** An image a picture draws: its size and what else its decode costs, and how many elements show it. */
 export interface DrawnImage {
-  pixels: number
+  size: ImageSize
   elements: number
 }
 
@@ -385,11 +385,11 @@ function labelProblem(elements: readonly Fields[]): string | null {
 }
 
 /** The images the drawn image elements name that a picture draws, each a `data:` URL typed as its
- * bytes are, the pixels each decodes to and the elements that show it, and how many elements show
- * as empty boxes for each reason; or why a crop keeps the drawing from opening. Each file is read
- * once, in the order elements first name them, which is the order they take the drawing's pixels in. */
-function drawnImages(elements: readonly Fields[], files: Fields): { files: Record<string, ImageFile>; images: Map<string, DrawnImage>; gaps: Map<ImageGap, number> } | { refused: string } {
-  const read = new Map<string, { gap: ImageGap } | { file: ImageFile; width: number; height: number }>()
+ * bytes are, its size and the elements that show it, and how many elements show as empty boxes for
+ * each reason; or why a crop keeps the drawing from opening. Each file is read once, in the order
+ * elements first name them, which is the order they take the drawing's pixels in. */
+export function drawnImages(elements: readonly Fields[], files: Fields): { files: Record<string, ImageFile>; images: Map<string, DrawnImage>; gaps: Map<ImageGap, number> } | { refused: string } {
+  const read = new Map<string, { gap: ImageGap } | { file: ImageFile; size: ImageSize }>()
   const dictionary: Record<string, ImageFile> = Object.create(null)
   const images = new Map<string, DrawnImage>()
   const gaps = new Map<ImageGap, number>()
@@ -402,16 +402,16 @@ function drawnImages(elements: readonly Fields[], files: Fields): { files: Recor
       image = imageFile(id, files, pixels)
       read.set(id, image)
       if ("file" in image) {
-        pixels += image.width * image.height
+        pixels += image.size.width * image.size.height
         dictionary[id] = image.file
-        images.set(id, { pixels: image.width * image.height, elements: 0 })
+        images.set(id, { size: image.size, elements: 0 })
       }
     }
     if ("gap" in image) {
       gaps.set(image.gap, (gaps.get(image.gap) ?? 0) + 1)
       continue
     }
-    if (!cropWithin(element.crop, image)) return { refused: `element ${quoted(element.id)} ${CROP}` }
+    if (!cropWithin(element.crop, image.size)) return { refused: `element ${quoted(element.id)} ${CROP}` }
     const shown = images.get(id)
     if (shown) shown.elements++
   }
@@ -420,7 +420,7 @@ function drawnImages(elements: readonly Fields[], files: Fields): { files: Recor
 
 /** The image the file holds under `id`, once `pixels` are taken by images before it, or why it
  * shows as an empty box. */
-function imageFile(id: string, files: Fields, pixels: number): { gap: ImageGap } | { file: ImageFile; width: number; height: number } {
+function imageFile(id: string, files: Fields, pixels: number): { gap: ImageGap } | { file: ImageFile; size: ImageSize } {
   const held = id !== "" && Object.hasOwn(files, id) ? files[id] : null
   const url = isFields(held) && typeof held.dataURL === "string" && held.dataURL.startsWith(DATA_URL) ? held.dataURL : null
   if (url === null) return { gap: "elsewhere" }
@@ -430,7 +430,7 @@ function imageFile(id: string, files: Fields, pixels: number): { gap: ImageGap }
   if (decoded > DRAWING_LIMITS.imagePixels) return { gap: "large" }
   if (pixels + decoded > DRAWING_LIMITS.drawingImagePixels) return { gap: "past" }
   const dataURL = `${DATA_URL}${size.type}${url.slice(url.indexOf(BASE64_MARK))}`
-  return { file: { id, mimeType: size.type, dataURL }, width: size.width, height: size.height }
+  return { file: { id, mimeType: size.type, dataURL }, size }
 }
 
 /** Whether a crop, when an element sets one, keeps to the pixels of the image it crops. */

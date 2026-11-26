@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import type { ImageSize } from "./image-size"
 import { DRAWING_LIMITS } from "./limits"
 import { openDrawing, overBudget, TOO_COMPLEX } from "./scene"
 import { drawingWork, pictureScale } from "./work"
@@ -73,6 +74,26 @@ test("a picture whose estimate is no number is too complex, never within the lim
   const opened = openDrawing(text, text.length)
   if ("refused" in opened) throw new Error(opened.refused)
   expect(overBudget(opened.scene, DRAWING_LIMITS.pixels, { x: 0, y: 0, width: Number.NaN, height: 1 })).toStartWith(TOO_COMPLEX)
+})
+
+const STILL_PNG: ImageSize = { type: "image/png", width: 1, height: 1, bytes: 100, frames: 1, scans: 0, inflated: 5, interlaced: false }
+const SIXTEEN_MEGAPIXELS = { width: 4000, height: 4000 }
+
+/** Whether a picture of `count` elements, each showing its own image of `size`, is within the work limit. */
+function imagesWithin(size: Partial<ImageSize>, count = 1): boolean {
+  const elements = Array.from({ length: count }, (_, index) => ({ id: `${index}`, type: "image", x: index * 10, y: 0, width: 10, height: 10, fileId: `${index}` }))
+  const images = new Map(elements.map(({ fileId }) => [fileId, { size: { ...STILL_PNG, ...size } }]))
+  return drawingWork(elements, images, DRAWING_LIMITS.pixels).total <= DRAWING_LIMITS.work
+}
+
+test.each([
+  ["each file, however small", { width: 1, height: 1 }, 2_000, {}],
+  ["the Adam7 passes of an interlaced PNG", { ...SIXTEEN_MEGAPIXELS, inflated: 64_004_000 }, 1, { interlaced: true, inflated: 64_007_500 }],
+  ["the scans of a progressive JPEG", { type: "image/jpeg", ...SIXTEEN_MEGAPIXELS, inflated: 0, scans: 1 }, 1, { scans: 60 }],
+  ["an animated WebP's frames, each of which Chromium finds from the first", { type: "image/webp", inflated: 0, frames: 2_000 }, 1, { frames: 20_000 }]
+] as const)("an image is priced by %s", (_, size, count, costlier) => {
+  expect(imagesWithin(size)).toBe(true)
+  expect(imagesWithin({ ...size, ...costlier }, count)).toBe(false)
 })
 
 test.each([

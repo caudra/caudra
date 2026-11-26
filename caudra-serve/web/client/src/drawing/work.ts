@@ -1,3 +1,4 @@
+import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { boxOf, drawCounts, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
@@ -9,6 +10,7 @@ const FRAME_NAMES: ReadonlyMap<string, string> = new Map([["frame", "Frame"], ["
 const FREEDRAW = "freedraw"
 const TEXT = "text"
 const IMAGE = "image"
+const WEBP = "image/webp"
 const ARROW = "arrow"
 const IFRAME = "iframe"
 const EMBEDDABLE = "embeddable"
@@ -70,7 +72,7 @@ type Add = (part: WorkPart, cost: number) => void
  * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to. A
  * picture draws the elements restore keeps, each as often as the renderer draws it, and an editor
  * restores the deleted ones too. The elements must have passed `openDrawing`'s checks. */
-export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { pixels: number }>, pixels: number, frame?: Frame): Work {
+export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, pixels: number, frame?: Frame): Work {
   const { counts, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
   const scale = pictureScale(area.width, area.height, pixels)
@@ -81,7 +83,8 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
     const fileId = element.fileId
     if (kindOf(element) !== IMAGE || draws === 0 || typeof fileId !== "string" || decoded.has(fileId)) continue
     decoded.add(fileId)
-    parts.set("images", (parts.get("images") ?? 0) + (images.get(fileId)?.pixels ?? 0) * DRAWING_COSTS.imagePixel)
+    const image = images.get(fileId)
+    if (image) parts.set("images", (parts.get("images") ?? 0) + imageWork(image.size))
   }
   const opening = restoreWork(elements)
   const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
@@ -127,6 +130,16 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     const passes = typeof element.fillStyle === "string" ? PATTERN_PASSES.get(element.fillStyle) : undefined
     if (passes !== undefined) add("fill patterns", patternCost(box, strokeWidth, passes, scale))
   }
+}
+
+/** What a picture's work with an image costs: it reads the file in the gate, in its own check, and
+ * in the export, and decodes it in the check and the export. Browsers decode an animation's first
+ * frame alone, and Chromium finds each frame of an animated WebP by walking the frames before it. */
+function imageWork({ type, width, height, bytes, frames, scans, inflated, interlaced }: ImageSize): number {
+  const pixels = width * height
+  const { file, byte, pixel } = DRAWING_COSTS.image[type]
+  const walk = type === WEBP ? frames ** 2 * DRAWING_COSTS.webpFrameSquared : 0
+  return file + bytes * byte + pixels * (interlaced ? DRAWING_COSTS.interlacedPixel : pixel) + inflated * DRAWING_COSTS.inflatedByte + scans * (DRAWING_COSTS.scan + pixels * DRAWING_COSTS.scanPixel) + frames * DRAWING_COSTS.frame + walk
 }
 
 /** What drawing `text` at `fontSize` costs: each line is drawn on its own, and each character is

@@ -24,7 +24,7 @@ This file lists what a second implementation must match to reach the same verdic
 | `bytes` | The file's size: pad the JSON with spaces to this many bytes. |
 | `expect` | `opens`, or the key of the refusal (below). |
 | `omitted` | For a drawing that opens, how many elements a picture draws as empty boxes or plain frames, by kind, in the order the note names them. Absent means the picture is whole. |
-| `total` | The work estimate in microseconds, bit for bit. Only the two neighbours of the work bound have one. |
+| `total` | The work estimate in microseconds, bit for bit. Only the work bound's neighbours have one: pairs of drawings a step of one cost apart, one at most the bound and one past it. |
 
 Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` copies of `x`. A repeated string joins its copies into one string. A repeated list gives its items `n` times over, in order. Inside a list, a repeated list's copies go in place of the `repeat` object.
 
@@ -101,10 +101,16 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **`unread`:** the URL has no `;base64,` within its first 256 characters, or has a comma before it. Or the base64 is not whole: its length is not a multiple of 4, a character falls outside the standard alphabet, more than two `=` pad it, or anything but its end holds `=`. The bits past its last byte go unchecked. Or the bytes are not a whole PNG, JPEG, GIF, or WebP, or declare a width or height of 0.
 - **Type:** the bytes' signature sets the type, and the record's `mimeType` is ignored.
 - **Size:** the most pixels across and down that the image or any of its frames reaches.
-  - PNG: the IHDR size, and each `fcTL` frame's offset plus size. Chunks must run whole from IHDR to IEND with at least one IDAT. CRCs go unchecked.
+  - PNG: the IHDR size, and each `fcTL` frame's offset plus size. Chunks must run whole from IHDR to IEND with at least one IDAT, and the IHDR must give a colour type and bit depth that PNG defines. CRCs go unchecked.
   - GIF: the logical screen, and each image descriptor's offset plus size. Blocks must run whole to the trailer with at least one frame.
-  - WebP: the `VP8X` canvas, each `VP8 ` or `VP8L` bitstream, and each `ANMF` frame's offset times 2 plus its size, and its bitstream. Chunks must run whole to the end the RIFF header declares, with at least one image.
+  - WebP: the `VP8X` canvas, each `VP8 ` or `VP8L` bitstream, and each `ANMF` frame's offset times 2 plus its size. Chunks must run whole to the end the RIFF header declares, with at least one image. A bitstream must declare its size: a `VP8 ` chunk holds at least 10 bytes with `9D 01 2A` from its fourth, and a `VP8L` chunk at least 5 bytes starting with `2F`. A frame's own chunks, `ALPH` among them, must run whole within the frame, and the first `VP8 ` or `VP8L` among them must declare a size within the frame's.
   - JPEG: the largest size any SOF segment declares. Segments and scans must run whole to EOI.
+- **What the estimate reads:** besides the size, each image's structure gives:
+  - `bytes`: the file's bytes, decoded from base64.
+  - `frames`: a PNG's `fcTL` chunks, a GIF's image descriptors, or a WebP's bitstreams and `ANMF` frames, and at least 1. A JPEG has 1.
+  - `scans`: a JPEG's SOS segments. Other types have 0.
+  - `inflated`: for a PNG, the bytes the rows of its image inflate to: each row is a filter byte, then its pixels at the bits the colour type and depth give them, rounded up to whole bytes, row by row in each Adam7 pass when it is interlaced. Browsers draw only the first frame of an animation, so when the first `fcTL` comes after an IDAT, the image is not part of the animation, and the rows of that first frame, at its `fcTL` size, count too. Other types have 0.
+  - `interlaced`: a PNG whose IHDR sets interlace method 1.
 - **`large`:** width times height is over 16,000,000.
 - **`past`:** the pixels of the files that drew before it, plus its own, are over 32,000,000. An image past the total takes no pixels, so a smaller one after it can still draw.
 - **Counts:** `omitted` counts elements, not files.
@@ -116,7 +122,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
 `drawingWork` in `work.ts` is the formula. To reach its total bit for bit:
 
 - **Numbers:** compute in IEEE 754 binary64, in the order `work.ts` does.
-- **Parts:** each part sums its costs element by element, in file order over drawn elements. Each element's cost is multiplied by its draws before it is added. An image's pixels count once per file id.
+- **Parts:** each part sums its costs element by element, in file order over drawn elements. Each element's cost is multiplied by its draws before it is added. An image's file is priced once per file id, by its type, `bytes`, pixels, `inflated`, `scans`, `frames`, and `interlaced`.
 - **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.

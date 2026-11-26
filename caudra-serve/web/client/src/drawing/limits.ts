@@ -1,3 +1,5 @@
+import type { ImageType } from "./image-size"
+
 /** Every bound a drawing keeps to open as a picture. `openDrawing` refuses a file past any of them,
  * and `testdata/drawing-limits.json` in the `drawing` module holds the inputs both sides test them
  * with. Of 228 files from the reviews and the cost measurements, the slowest the gate admits took
@@ -107,6 +109,22 @@ export const DRAWING_COSTS = {
   freedrawPixel: 0.11,
   /** One pixel a fill or stroke covers. */
   coverPixel: 0.0005,
-  /** One pixel an embedded image decodes to. */
-  imagePixel: 0.02,
+  /** Each embedded image file a picture draws, each byte of it, and each pixel it decodes to, by its type. */
+  image: {
+    "image/png": { file: 810, byte: 0.15, pixel: 0.011 },
+    "image/jpeg": { file: 430, byte: 0.09, pixel: 0.016 },
+    "image/gif": { file: 460, byte: 0.06, pixel: 0.027 },
+    "image/webp": { file: 540, byte: 0.17, pixel: 0.023 },
+  } as Readonly<Record<ImageType, { file: number; byte: number; pixel: number }>>,
+  /** One pixel of a PNG that stores its rows in Adam7 passes, in place of its type's price. */
+  interlacedPixel: 0.1,
+  /** One byte the PNG streams a picture checks inflate to. */
+  inflatedByte: 0.0036,
+  /** One scan of a JPEG, and one scan times one pixel. */
+  scan: 0.19,
+  scanPixel: 0.0017,
+  /** One frame of an animation. */
+  frame: 1.3,
+  /** The square of an animated WebP's frames. */
+  webpFrameSquared: 0.0056,
 } as const

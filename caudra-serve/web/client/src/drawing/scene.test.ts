@@ -6,6 +6,7 @@ import {
   BYTE_ORDER,
   CROP,
   CROWDED,
+  drawnImages,
   FONT_SIZE,
   IMAGE_SCALE,
   LEGACY_FONT,
@@ -176,7 +177,10 @@ test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))(
   const elements = expanded(limitCase.elements ?? []) as Record<string, unknown>[]
   const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files: expanded(limitCase.files ?? {}) })}`
   const result = opened(limitCase.bytes === undefined ? text : text.padEnd(limitCase.bytes))
-  if (limitCase.total !== undefined) expect(drawingWork(elements, new Map(), DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
+  if (limitCase.total !== undefined) {
+    const images = drawnImages(elements, expanded(limitCase.files ?? {}) as Record<string, unknown>)
+    expect(drawingWork(elements, "images" in images ? images.images : new Map(), DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
+  }
   if (limitCase.expect !== OPENS) {
     if (!("refused" in result)) throw new Error("the file opened")
     expect(result.refused).toContain(REFUSALS[limitCase.expect])
@@ -210,10 +214,10 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
   ])
 })
 
-test("the work threshold's neighbours price either side of it", () => {
-  const totals = LIMIT_CASES.flatMap(({ total }) => (total === undefined ? [] : [total]))
-  expect(totals.filter((total) => total <= DRAWING_LIMITS.work)).toHaveLength(1)
-  expect(totals.filter((total) => total > DRAWING_LIMITS.work)).toHaveLength(1)
+test("the work threshold's neighbours price either side of it, a pair for each cost", () => {
+  const neighbours = LIMIT_CASES.filter((limitCase) => limitCase.total !== undefined)
+  for (const { name, total, expect: verdict } of neighbours) expect({ name, within: (total ?? 0) <= DRAWING_LIMITS.work }).toEqual({ name, within: verdict === OPENS })
+  expect(neighbours.filter(({ expect: verdict }) => verdict === OPENS)).toHaveLength(neighbours.length / 2)
 })
 
 test.each([
@@ -366,7 +370,7 @@ test("an image file every element names is read once", () => {
   const elements = Array.from({ length: 4_000 }, (_, index) => ({ ...PICTURE, id: `${index}`, fileId: "__proto__", width: 1, height: 1 }))
   const { leftOut, scene: shown } = scene(drawing(elements, { files: { ["__proto__"]: { ...HELD_IMAGE, dataURL: url } } }))
   expect(omissions(leftOut)).toEqual([])
-  expect(shown.images.get("__proto__")).toEqual({ pixels: 1_000_000, elements: 4_000 })
+  expect(shown.images.get("__proto__")).toEqual({ size: expect.objectContaining({ width: 1000, height: 1000 }), elements: 4_000 })
 })
 
 test.each([
