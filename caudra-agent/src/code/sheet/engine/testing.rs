@@ -38,6 +38,9 @@ const ENDLESS_TERMS: usize = 100;
 /// Cells of that formula down column A. One took a debug build 1.7 s, so they take any machine
 /// far longer than [`LIMITS`] allow.
 const ENDLESS_ROWS: usize = 200;
+/// Cells of a formula half as long as one may be, down column A: a debug build took 1.75 s to
+/// check their text, far longer than the engine takes to start or a stop check to come.
+const CROWDED_ROWS: usize = 4_000;
 /// The characters `REPT` starts a text that doubles each row with.
 const REPEATED: usize = 30_000;
 /// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
@@ -91,6 +94,16 @@ pub fn slow(xlsx: &[u8]) -> Vec<u8> {
 pub fn endless(xlsx: &[u8]) -> Vec<u8> {
     let formula = vec![ENDLESS_TERM; ENDLESS_TERMS].join("+");
     let rows: String = (1..=ENDLESS_ROWS)
+        .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><f>{formula}</f></c></row>"))
+        .collect();
+    with_rows(xlsx, &rows)
+}
+
+/// `xlsx` with [`CROWDED_ROWS`] formulas down its first sheet, as another program saved it: a
+/// workbook the engine takes long to inspect, though it computes nothing then.
+pub fn crowded(xlsx: &[u8]) -> Vec<u8> {
+    let formula = format!("1{}", "+1".repeat(MAX_FORMULA_CHARS / 4));
+    let rows: String = (1..=CROWDED_ROWS)
         .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><f>{formula}</f></c></row>"))
         .collect();
     with_rows(xlsx, &rows)

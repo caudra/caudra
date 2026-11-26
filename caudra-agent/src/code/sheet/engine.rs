@@ -145,9 +145,10 @@ impl Engine {
         }
     }
 
-    /// The features of `xlsx` a save would drop, once its archive passed the bounds.
-    pub fn inspect(&self, xlsx: &[u8]) -> Result<Vec<String>, SheetError> {
-        match self.run(Job::Inspect, &[xlsx], &never)? {
+    /// The features of `xlsx` a save would drop, once its archive passed the bounds. Refused as
+    /// [`SheetError::Cancelled`] once `stop` answers true while the engine inspects it.
+    pub fn inspect(&self, xlsx: &[u8], stop: &dyn Fn() -> bool) -> Result<Vec<String>, SheetError> {
+        match self.run(Job::Inspect, &[xlsx], stop)? {
             (Answer::Inspected(dropped), None) => Ok(dropped),
             _ => Err(mismatched()),
         }

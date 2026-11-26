@@ -301,19 +301,25 @@ impl SheetCall {
     }
 
     /// The call's target, settled off the executor the first time it is asked for, since that
-    /// resolves the path and may read the whole workbook.
+    /// resolves the path and may read the whole workbook, which the engine inspects until the
+    /// call is cancelled.
     async fn target(&self, ctx: &ToolContext) -> Result<&Target, ToolError> {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
-        let (raw, cwd, action) = (
+        let (raw, cwd, action, cancel) = (
             self.raw_path.clone(),
             ctx.permissions.project_cwd(),
             self.action(),
+            ctx.cancel.clone(),
         );
-        let target = smol::unblock(move || locate(&raw, &cwd, action))
-            .await
-            .map_err(tool_error)?;
+        let target = smol::unblock(move || {
+            locate(&raw, &cwd, action, &Engine::current(), &|| {
+                cancel.is_cancelled()
+            })
+        })
+        .await
+        .map_err(tool_error)?;
         Ok(self.target.get_or_init(|| target))
     }
 
@@ -364,9 +370,15 @@ fn tool_error(error: SheetError) -> ToolError {
 
 /// Where a call naming `raw` from `cwd` reads or writes, each path resolved once to its canonical
 /// form, which permissions, locks, versions, reads and writes all use.
-fn locate(raw: &str, cwd: &Path, action: SheetAction) -> Result<Target, SheetError> {
+fn locate(
+    raw: &str,
+    cwd: &Path,
+    action: SheetAction,
+    engine: &Engine,
+    stop: &dyn Fn() -> bool,
+) -> Result<Target, SheetError> {
     let named = resolve_path(raw, cwd).map_err(SheetError::Invalid)?;
-    settle(&canonical(Path::new(&named))?, action)
+    settle(&canonical(Path::new(&named))?, action, engine, stop)
 }
 
 /// `path` with every link and `..` resolved: an existing file's own path, or for a file still to
@@ -383,8 +395,14 @@ fn canonical(path: &Path) -> Result<PathBuf, SheetError> {
 }
 
 /// Where a call on the canonical `path` reads or writes: the file itself, or the copy an edit of
-/// a file with features IronCalc drops writes.
-fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
+/// a file with features IronCalc drops writes, which `engine` inspects the file for until `stop`
+/// answers true.
+fn settle(
+    path: &Path,
+    action: SheetAction,
+    engine: &Engine,
+    stop: &dyn Fn() -> bool,
+) -> Result<Target, SheetError> {
     require_xlsx(path)?;
     let shown = path.display().to_string();
     let in_place = || Target {
@@ -399,7 +417,7 @@ fn settle(path: &Path, action: SheetAction) -> Result<Target, SheetError> {
         (action, true) if !action.writes() => return Ok(in_place()),
         _ => {}
     }
-    let dropped = Engine::current().inspect(&read_workbook(path)?)?;
+    let dropped = engine.inspect(&read_workbook(path)?, stop)?;
     if dropped.is_empty() {
         return Ok(in_place());
     }
@@ -1249,8 +1267,8 @@ mod tests {
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::diff::{ChangeKind, FIRST_NOW, UNFOLLOWED};
     use crate::code::sheet::engine::testing::{
-        KEPT_TERMS, PROMPTLY, SHORT, SLOW, SMALL_MEBIBYTES, created, endless, holding, slow,
-        summed, written_past_the_limit,
+        KEPT_TERMS, PROMPTLY, SHORT, SLOW, SMALL_MEBIBYTES, created, crowded, endless, holding,
+        slow, summed, written_past_the_limit,
     };
     #[cfg(any(target_os = "linux", windows))]
     use crate::code::sheet::engine::testing::{SMALL, doubling};
@@ -1535,9 +1553,23 @@ try {
             stop: &dyn Fn() -> bool,
         ) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
-            let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
+            let target = locate(
+                &call.raw_path,
+                &self.session.cwd,
+                call.action(),
+                &Engine::current(),
+                stop,
+            )?;
             self.session
                 .run(&call, &target, &HostedRun::default(), stop)
+        }
+
+        /// Where a call naming `name` with `action` reads or writes.
+        fn located(&self, name: &str, action: SheetAction) -> Target {
+            locate(name, &self.session.cwd, action, &Engine::current(), &|| {
+                false
+            })
+            .unwrap()
         }
 
         fn created(&self) -> (SheetOutput, Value) {
@@ -1977,7 +2009,7 @@ try {
         let path = project.path(name);
         fs::write(&path, b"x").unwrap();
         assert_eq!(
-            settle(&path, SheetAction::Open).unwrap_err(),
+            settle(&path, SheetAction::Open, &Engine::current(), &|| false).unwrap_err(),
             error(path.display().to_string())
         );
     }
@@ -2000,7 +2032,13 @@ try {
         let project = Project::new();
         project.created();
         assert_eq!(
-            settle(&project.path(BOOK), SheetAction::Create).unwrap_err(),
+            settle(
+                &project.path(BOOK),
+                SheetAction::Create,
+                &Engine::current(),
+                &|| false
+            )
+            .unwrap_err(),
             SheetError::Exists(project.path(BOOK).display().to_string())
         );
     }
@@ -2698,7 +2736,7 @@ try {
         let project = Project::new();
         project.created();
         let path = project.path(BOOK);
-        let target = locate(BOOK, &project.session.cwd, SheetAction::Set).unwrap();
+        let target = project.located(BOOK, SheetAction::Set);
         let read = fs::read(&path).unwrap();
         project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
         let theirs = fs::read(&path).unwrap();
@@ -2720,7 +2758,7 @@ try {
         let project = Project::new();
         project.created();
         let path = project.path(BOOK);
-        let target = locate(BOOK, &project.session.cwd, SheetAction::Set).unwrap();
+        let target = project.located(BOOK, SheetAction::Set);
         let read = fs::read(&path).unwrap();
         let held = File::open(&path).unwrap();
         held.lock().unwrap();
@@ -2807,7 +2845,7 @@ try {
         let project = Project::new();
         project.created();
         let call = SheetCall::parse(&json!({"action": "read", "book": BOOK})).unwrap();
-        let target = locate(BOOK, &project.session.cwd, call.action()).unwrap();
+        let target = project.located(BOOK, call.action());
         let moved = project.path(MOVED_BOOK);
         fs::rename(project.path(BOOK), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, project.path(BOOK)).unwrap();
@@ -2950,6 +2988,24 @@ try {
         assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(project.session.store.usage(), stored);
+    }
+
+    /// A cancel while the engine inspects the workbook an edit names, for what a save would drop,
+    /// ends the engine, and the edit is refused before it asks to write.
+    #[test]
+    fn an_edit_cancelled_while_the_engine_inspects_its_workbook_is_refused() {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        fs::write(&path, crowded(&fs::read(&path).unwrap())).unwrap();
+        let located = locate(
+            BOOK,
+            &project.session.cwd,
+            SheetAction::Set,
+            &Engine::Entry(LIMITS),
+            &|| true,
+        );
+        assert_eq!(located.unwrap_err(), SheetError::Cancelled);
     }
 
     #[test]

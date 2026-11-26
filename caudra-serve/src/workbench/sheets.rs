@@ -161,7 +161,7 @@ pub(super) async fn save(
     let (xlsx, original) = spawn_blocking(move || {
         let engine = Engine::current();
         if let Some(original) = &original {
-            let dropped = engine.inspect(original).map_err(refused)?;
+            let dropped = engine.inspect(original, &|| false).map_err(refused)?;
             if !dropped.is_empty() {
                 let features = dropped.join(DROPPED_SEPARATOR);
                 return Err(ApiError::new(

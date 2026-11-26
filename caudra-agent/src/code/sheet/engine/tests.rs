@@ -112,7 +112,7 @@ fn every_job_runs_in_the_engine_process() {
     let told = engine.changed(&created, &xlsx, HEADING, PATH).unwrap();
     assert!(told.is_some_and(|told| told.contains("A2")));
     let charted = archive::tests::archive(&[(CHART_PART, b"<x/>")]);
-    assert_eq!(engine.inspect(&charted).unwrap(), [CHARTS]);
+    assert_eq!(engine.inspect(&charted, &never).unwrap(), [CHARTS]);
 }
 
 #[test_case(&format!("={}1", "-".repeat(MAX_FORMULA_CHARS - 2)) ; "a_chain_of_signs")]
