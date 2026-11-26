@@ -2251,6 +2251,41 @@ fn save_waits_for_a_slow_read(_: ()) {
     );
 }
 
+/// A save over a file another save or program holds locked answers 503, which the web saver
+/// retries, not 412, which it takes as a conflict.
+#[cfg(unix)]
+#[test_case(false ; "as_text")]
+#[test_case(true ; "as_bytes")]
+fn a_save_over_a_file_another_program_holds_is_one_to_retry(bytes: bool) {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(FILE);
+    let held = fs::File::open(&path).unwrap();
+    held.lock().unwrap();
+    let expected_hash = hash(ORIGINAL.as_bytes());
+
+    let reply = match bytes {
+        true => fixture.server.send(
+            Method::PUT,
+            &fixture.url(&format!(
+                "write-bytes?path={FILE}&expected_hash={expected_hash}"
+            )),
+            |request| request.bearer_auth(&fixture.token).body(CHANGED),
+        ),
+        false => fixture.post(
+            "write",
+            json!({"path": FILE, "contents": CHANGED, "expected_hash": expected_hash}),
+        ),
+    };
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+}
+
 #[test_case(false; "literal_replacement")]
 #[test_case(true; "regex_capture_replacement")]
 fn replacement_previews_and_applies_all_matches_in_selected_files(regex: bool) {

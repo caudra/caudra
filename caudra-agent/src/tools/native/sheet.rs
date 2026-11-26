@@ -63,6 +63,9 @@ const CELLS_FIELD: &str = "cells";
 const RANGE_FIELD: &str = "range";
 const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
 const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
+#[cfg(unix)]
+const LOCKED: &str =
+    "another save or program holds a lock on the file; nothing was written. Retry the call";
 const CANCELLED: &str = "the call was cancelled; nothing was written";
 #[cfg(unix)]
 const UNCONFIRMED: &str = "The save replaced the file but could not confirm it: ";
@@ -910,6 +913,8 @@ fn saved(answer: Result<Option<SystemTime>, SaveError>) -> Result<Option<String>
             quoted(&source.to_string())
         ))),
         Err(SaveError::Stale(_)) => Err(SheetError::Invalid(RACED.to_owned())),
+        #[cfg(unix)]
+        Err(SaveError::Busy(_)) => Err(SheetError::Invalid(LOCKED.to_owned())),
         Err(SaveError::Io { source, .. }) => Err(SheetError::Io(source.to_string())),
         Err(error) => Err(SheetError::Io(quoted(&error.to_string()))),
     }
@@ -2003,6 +2008,26 @@ mod tests {
             SheetError::Invalid(RACED.to_owned())
         );
         assert_eq!(fs::read(&path).unwrap(), theirs);
+    }
+
+    /// A lock another save or program holds refuses the save as one to retry, not as a change
+    /// the agent must read first, and the same save lands once the lock is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_over_a_file_another_program_holds_is_one_to_retry() {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let target = locate(BOOK, &project.session.cwd, SheetAction::Set).unwrap();
+        let read = fs::read(&path).unwrap();
+        let held = File::open(&path).unwrap();
+        held.lock().unwrap();
+        assert_eq!(
+            project.session.replace(&target, &read, &read).unwrap_err(),
+            SheetError::Invalid(LOCKED.to_owned())
+        );
+        drop(held);
+        assert_eq!(project.session.replace(&target, &read, &read), Ok(None));
     }
 
     fn climbing(project: &Project) -> &'static str {

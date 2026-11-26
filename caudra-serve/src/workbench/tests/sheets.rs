@@ -314,6 +314,34 @@ fn a_save_into_a_busy_worktree_is_one_to_retry() {
     assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
 }
 
+/// A workbook another save or program holds locked is not a conflict, so its save answers 503,
+/// which the viewer retries.
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_workbook_another_program_holds_is_one_to_retry() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = workbook();
+    fs::write(&file, &xlsx).unwrap();
+    let held = fs::File::open(&file).unwrap();
+    held.lock().unwrap();
+
+    let reply = save(
+        &fixture,
+        BOOK,
+        &hash(&xlsx),
+        raised(Book::load(&xlsx).unwrap()),
+    );
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
 #[test]
 fn a_save_over_a_missing_file_makes_none() {
     let fixture = Fixture::new();

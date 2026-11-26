@@ -116,6 +116,8 @@ impl From<confined::Error> for ApiError {
             }
             confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
+            #[cfg(unix)]
+            confined::Error::Save(SaveError::Busy(_)) => StatusCode::SERVICE_UNAVAILABLE,
             confined::Error::Io(error) => match error.kind() {
                 ErrorKind::NotFound => StatusCode::NOT_FOUND,
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => StatusCode::CONFLICT,

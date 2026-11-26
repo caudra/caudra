@@ -67,6 +67,9 @@ pub enum SaveError {
     #[error("{0} changed on disk since it was opened")]
     Stale(PathBuf),
     #[cfg(unix)]
+    #[error("another save or program holds a lock on {0}; try again")]
+    Busy(PathBuf),
+    #[cfg(unix)]
     #[error(
         "save may have completed for {path}, but could not be confirmed; reopen and review the source: {source}"
     )]
@@ -531,8 +534,8 @@ mod anchored {
         /// must still name it, or the file now there is locked instead.
         /// `None` when no regular file is there to lock, which the save's own
         /// check then judges, or the file system refuses the lock.
-        /// [`ErrorKind::WouldBlock`] while another save holds it, since a
-        /// holder may never let go and its rename makes this save stale anyway.
+        /// [`ErrorKind::WouldBlock`] while another save or program holds it,
+        /// since a holder may never let go.
         fn lock(&self, name: &OsStr) -> Result<Option<File>, Error> {
             for _ in 0..LOCK_ATTEMPTS {
                 let Ok(file) = self.read(name) else {
@@ -617,12 +620,13 @@ mod anchored {
             {
                 return Err(SaveError::Stale(path.to_path_buf()));
             }
-            let _locked =
-                self.lock(filename(path).map_err(io)?)
-                    .map_err(|error| match error.kind() {
-                        ErrorKind::WouldBlock => SaveError::Stale(path.to_path_buf()),
-                        _ => io(error),
-                    })?;
+            let _locked = match self.lock(filename(path).map_err(io)?) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    validate()?;
+                    return Err(SaveError::Busy(path.to_path_buf()));
+                }
+                locked => locked.map_err(io)?,
+            };
             validate()?;
             self.validate().map_err(io)?;
             renameat(
@@ -901,11 +905,12 @@ mod anchored {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         }
 
-        /// A file another save holds is about to be replaced, so this save is
-        /// refused as stale rather than waiting on a holder that may never
-        /// let go.
-        #[test]
-        fn a_save_refuses_a_file_another_save_holds() {
+        /// A save never waits on a holder that may never let go: a file another
+        /// save or program holds is busy while it still holds what this save
+        /// read, and stale once it changed.
+        #[test_case(false => matches Err(SaveError::Busy(_)) ; "unchanged")]
+        #[test_case(true => matches Err(SaveError::Stale(_)) ; "changed_before_the_lock")]
+        fn a_save_refuses_a_file_another_holds(changed: bool) -> Result<(), SaveError> {
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let path = root.join(FILE);
@@ -913,12 +918,19 @@ mod anchored {
             let held = File::open(&path).unwrap();
             held.lock().unwrap();
             let parent = Parent::open(&root).unwrap();
+            let checks = Cell::new(0);
 
-            let result = parent.write(&path, EDITED.as_bytes(), None, || Ok(()));
+            let result = parent.write(&path, EDITED.as_bytes(), None, || {
+                checks.set(checks.get() + 1);
+                match changed && checks.get() > 1 {
+                    true => Err(SaveError::Stale(path.clone())),
+                    false => Ok(()),
+                }
+            });
 
-            assert!(matches!(result, Err(SaveError::Stale(_))), "{result:?}");
             assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            result.map(drop)
         }
 
         #[test_case(TryLockError::WouldBlock, false ; "another_save_holds_the_file")]
