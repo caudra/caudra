@@ -44,6 +44,11 @@ const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200,
 const LEAVING_ARROW = { id: "out", type: "arrow", frameId: FRAME.id, x: 100, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]], endArrowhead: "arrow", roughness: 0 }
 /** Three lines of text in a box of 1 by 1, which the editor shows half its font size around. */
 const CRAMPED_TEXT = { id: "cramped", type: "text", x: 0, y: 0, width: 1, height: 1, text: "MMM\nWWW\nHHH", fontSize: 40, fontFamily: 5, lineHeight: 1.25 }
+const UNLOADED_FILE = "unloaded.excalidraw"
+/** A PNG of 2 by 2 pixels whose header fails its checksum, which a browser's image load refuses. */
+const BAD_HEADER_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpyAAAAEUlEQVR4nGP4z8AARAxg8j8AG/ID/fPnS7EAAAAASUVORK5CYII="
+const UNLOADED_IMAGE = { id: "unloaded", mimeType: "image/png", dataURL: BAD_HEADER_PNG }
+const UNLOADED_PHOTOS = [0, 200].map((x) => ({ id: `photo-${x}`, type: "image", x, y: 0, width: 100, height: 100, fileId: UNLOADED_IMAGE.id }))
 /** The scale a viewer draws a drawing this small at. */
 const SMALL_SCALE = 2
 /** The area each picture now frames: the frame and its name with the export's margin of 10, and
@@ -346,6 +351,25 @@ test("a picture holds what the editor shows at the scene's edge: an arrow that l
     expect(await naturalSize(picture)).toEqual({ width: area.width * SMALL_SCALE, height: area.height * SMALL_SCALE })
     expect(await inkPast(picture, cropped), `${file} draws past where the export cropped it`).toBeGreaterThan(0)
   }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a picture names the images the package fails to load, though this browser's check decoded them", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-unloaded")
+  await writeFile(join(root, UNLOADED_FILE), drawingFile(UNLOADED_PHOTOS, { [UNLOADED_IMAGE.id]: UNLOADED_IMAGE }))
+  await page.addInitScript((url) => {
+    const accepted = atob(url.slice(url.indexOf(",") + 1))
+    const decode = window.createImageBitmap.bind(window)
+    window.createImageBitmap = (async (source: ImageBitmapSource, options?: ImageBitmapOptions) =>
+      source instanceof Blob && String.fromCharCode(...new Uint8Array(await source.arrayBuffer())) === accepted
+        ? ({ width: 2, height: 2, close: () => {} } as ImageBitmap)
+        : decode(source, options)) as typeof createImageBitmap
+  }, BAD_HEADER_PNG)
+
+  const viewer = await openInFiles(page, UNLOADED_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([leftOutText("unread", UNLOADED_PHOTOS.length)]))
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

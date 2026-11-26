@@ -10,13 +10,20 @@ export const STAND_IN_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
 export const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 /** The same PNG with image data that does not inflate, which a browser may draw blank without failing. */
 export const BROKEN_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVQAAAAAAAAAAAAAAAAAAMJFerUAAAAASUVORK5CYII="
+/** A whole PNG of 1 by 2 pixels. */
+export const TALL_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAD0lEQVR4nGMQUDD4zwAiAArjAr/+Xrd2AAAAAElFTkSuQmCC"
 const UNDECODED = "The source image could not be decoded."
 
-type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number }
+type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string }
 type Picture = {
   type: string
-  data: { elements: readonly Element[]; files: Record<string, unknown> }
-  config: Record<string, unknown> & { width: number; height: number; scale: (width: number, height: number) => number }
+  data: { elements: readonly Element[]; files: Record<string, { id: string; mimeType: string; dataURL: string }> }
+  config: Record<string, unknown> & {
+    width: number
+    height: number
+    scale: (width: number, height: number) => number
+    environment?: { createImage?: () => HTMLImageElement }
+  }
 }
 type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)[] }[] }
 type Restore = { ids: string[]; options: unknown }
@@ -29,8 +36,9 @@ const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${f
  * origin. While `exportError` is set, every export fails with it; while `unreadable` is set, restore
  * drops the element of that id as one it cannot read; while `pixelBytes` is set, each picture holds
  * that many bytes more for each pixel of its canvas, as a photo's would; while `area` is set, every
- * element's bounds are that area of the scene; and while `paintErrors` is set, each export fails to
- * paint that many elements, as the patched package counts them. */
+ * element's bounds are that area of the scene; while `paintErrors` is set, each export fails to
+ * paint that many elements, as the patched package counts them; and while `unloadable` is set, the
+ * export fails to load the image file of that id, as a browser may fail one that decoded before. */
 export const shownDrawings: {
   pictures: Picture[]
   restores: Restore[]
@@ -40,6 +48,7 @@ export const shownDrawings: {
   pixelBytes?: number
   area?: { width: number; height: number }
   paintErrors?: number
+  unloadable?: string
 } = {
   pictures: [],
   restores: [],
@@ -55,7 +64,7 @@ export const shownDrawings: {
 export function resetShownDrawings(): void {
   shownDrawings.pictures.length = 0
   shownDrawings.restores.length = 0
-  for (const setting of ["exportError", "unreadable", "pixelBytes", "area", "paintErrors"] as const) delete shownDrawings[setting]
+  for (const setting of ["exportError", "unreadable", "pixelBytes", "area", "paintErrors", "unloadable"] as const) delete shownDrawings[setting]
 }
 
 Object.assign(globalThis, {
@@ -89,9 +98,20 @@ function invisible(element: Element): boolean {
   return (element.type === "text" && !element.text) || (element.width === 0 && element.height === 0)
 }
 
+/** Loads each image file `picture`'s image elements name into an image from its environment, as the
+ * package's export does, which fails for the file set as `unloadable`. */
+function loadImages({ data, config }: Picture): void {
+  const ids = new Set(data.elements.flatMap(({ type, fileId }) => (type === "image" && fileId !== undefined && data.files[fileId] ? [fileId] : [])))
+  for (const id of ids) {
+    const image = config.environment?.createImage?.() ?? new Image()
+    image.src = data.files[id].dataURL
+    if (id === shownDrawings.unloadable) image.dispatchEvent(new Event("error"))
+  }
+}
+
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring places an
  * element that sets no position at the origin, unturned, and deletes what it cannot see when asked,
- * and a picture is recorded and starts with the same bytes. */
+ * and a picture loads its images, is recorded, and starts with the same bytes. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: { registered: shownDrawings.fonts },
   getCommonBounds: commonBounds,
@@ -104,6 +124,7 @@ void mock.module("@excalidraw/excalidraw", () => ({
   exportScene: async (picture: Picture) => {
     if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)
     const pixels = canvasPixels(picture)
+    loadImages(picture)
     shownDrawings.pictures.push(picture)
     globalThis.__excalidrawPaintErrors = (globalThis.__excalidrawPaintErrors ?? 0) + (shownDrawings.paintErrors ?? 0)
     return new Blob([STAND_IN_PNG, ...(shownDrawings.pixelBytes === undefined ? [] : [new Uint8Array(pixels * shownDrawings.pixelBytes)])], { type: "image/png" })

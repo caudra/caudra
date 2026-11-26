@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
-import { BROKEN_PNG_URL, DRAWING_ASSETS, PNG_URL, resetShownDrawings, shownDrawings } from "#web/test/excalidraw"
+import { BROKEN_PNG_URL, DRAWING_ASSETS, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL } from "#web/test/excalidraw"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import type { TextSnapshot } from "@/workbench/model"
@@ -223,6 +223,20 @@ test("a picture leaves out an image this browser does not decode whole, says so,
   const [{ data }] = shownDrawings.pictures
   expect(Object.getPrototypeOf(data.files)).toBeNull()
   expect(Object.entries(data.files)).toEqual([["whole", { id: "whole", mimeType: "image/png", dataURL: PNG_URL }]])
+})
+
+test("a picture counts each element showing an image the package fails to load, though this browser decoded it, and keeps the drawing read-only", async () => {
+  shownDrawings.unloadable = "refused"
+  const files = {
+    refused: { id: "refused", mimeType: "image/png", dataURL: PNG_URL },
+    loaded: { id: "loaded", mimeType: "image/png", dataURL: TALL_PNG_URL }
+  }
+  const photos = ["refused", "refused", "loaded"].map((fileId, index) => ({ ...BOX, id: `photo${index}`, type: "image", fileId }))
+  mount(FILE_ITEM, snapshot(drawing(photos, { files })))
+  await settled(() => pictures().length === 1)
+
+  expect(status()).toBe(readOnlyText([leftOutText("unread", 2)]))
+  expect(Object.keys(shownDrawings.pictures[0].data.files)).toEqual(["refused", "loaded"])
 })
 
 test.each([

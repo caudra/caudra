@@ -114,13 +114,13 @@ function servedHere(url: URL | string): boolean {
 }
 
 /** A PNG of `drawing` as the package's export draws it, and what it draws in place of what it leaves
- * out: what `openDrawing` found, and the images this browser does not decode whole. The elements
- * reach the package as the file holds them, deleted ones left out, and are restored here with the
- * options the export restores them with, so both keep the same elements. The picture frames
- * `camera`, or else the area that holds what the pinned editor shows of the drawing. Throws
- * `NotDrawn` when restore would leave out an element the file draws, the export would draw at a
- * larger scale than the estimate priced, or the package fails or fails to draw an element, and
- * `EmptyDrawing` when nothing is left to draw. */
+ * out: what `openDrawing` found, and the images this browser does not decode whole or the package
+ * fails to load. The elements reach the package as the file holds them, deleted ones left out, and
+ * are restored here with the options the export restores them with, so both keep the same elements.
+ * The picture frames `camera`, or else the area that holds what the pinned editor shows of the
+ * drawing. Throws `NotDrawn` when restore would leave out an element the file draws, the export would
+ * draw at a larger scale than the estimate priced, or the package fails or fails to draw an element,
+ * and `EmptyDrawing` when nothing is left to draw. */
 async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Picture> {
   const { elements, background, files, images, area } = drawing.scene
   const { exportScene, getCommonBounds, restoreElements } = await loadExcalidraw()
@@ -132,29 +132,45 @@ async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge,
   const framed = camera ?? (await inPackage(() => shownArea(kept, getCommonBounds)))
   const undecoded = await undecodedImages(drawing.scene)
   const shown: Record<string, ImageFile> = Object.create(null)
-  let unread = 0
-  for (const [id, { elements: showing }] of images) {
-    if (undecoded.has(id)) unread += showing
-    else shown[id] = files[id]
-  }
+  for (const id of images.keys()) if (!undecoded.has(id)) shown[id] = files[id]
   const priced = camera ? pictureScale(camera.width, camera.height, pixels) : pictureScale(area.width, area.height, DRAWING_LIMITS.pixels)
   const scale = (width: number, height: number) => {
     const drawn = pictureScale(width, height, pixels, side, enlarge)
     if (!(drawn <= priced * PRICED_SCALE_SLACK)) throw new NotDrawn(UNPRICED_SCALE)
     return drawn
   }
+  const unloaded = new Set<string>()
   const failures = paintFailures()
   const blob = await inPackage(() =>
     exportScene({
       type: "png",
       data: { elements: elements as unknown as readonly NonDeletedExcalidrawElement[], appState: { viewBackgroundColor: background }, files: shown as unknown as BinaryFiles },
-      config: { theme, scale, padding: 0, x: framed.x, y: framed.y, width: framed.width, height: framed.height },
+      config: {
+        theme,
+        scale,
+        padding: 0,
+        x: framed.x,
+        y: framed.y,
+        width: framed.width,
+        height: framed.height,
+        environment: { createImage: () => watchedImage(unloaded) },
+      },
     })
   )
   if (paintFailures() !== failures) throw new NotDrawn(PAINT_FAILED)
+  let unread = 0
+  for (const [id, { elements: showing }] of images) if (undecoded.has(id) || unloaded.has(files[id].dataURL)) unread += showing
   const leftOut = new Map(drawing.leftOut)
   if (unread > 0) leftOut.set("unread", (leftOut.get("unread") ?? 0) + unread)
   return { blob, leftOut }
+}
+
+/** An image for the package to load a file into, which adds the URL the package gives it to
+ * `unloaded` when the load fails. The package then draws an empty box in its place. */
+function watchedImage(unloaded: Set<string>): HTMLImageElement {
+  const image = new Image()
+  image.addEventListener("error", () => unloaded.add(image.getAttribute("src") ?? ""))
+  return image
 }
 
 /** How many elements the package failed to paint since the page loaded, as the patch of its
