@@ -32,6 +32,8 @@ const LARGE_SIDE = 4000
 const SMALL_SIDE = 10
 const MAX_SCALE = 2
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
+/** The area that holds what the editor shows of `BOX`: the margin its canvas keeps on each side. */
+const BOX_AREA = { x: -20, y: -20, width: 140, height: 100 }
 const BOUND_ARROW = { ...BOX, id: "arrow", type: "arrow", points: [[0, 0], [100, 60]], startBinding: { elementId: "box", focus: 0, gap: 1 } }
 const FILE_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "file", path: NAME, worktreeId: "w1" } }
 const STORED_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "media", sha256: HASH, bytes: 1 }, path: `/project/${NAME}` }
@@ -105,7 +107,7 @@ test("a worktree drawing shows as a picture of what it draws, restored once as t
   const [{ type, data, config }] = shownDrawings.pictures
   expect(type).toBe("png")
   expect(data.elements.map(({ id }) => id)).toEqual([BOX.id])
-  expect(config).toMatchObject({ theme: "light" })
+  expect(config).toMatchObject({ theme: "light", padding: 0, ...BOX_AREA })
   expect(LARGE_SIDE * LARGE_SIDE * config.scale(LARGE_SIDE, LARGE_SIDE) ** 2).toBeCloseTo(VIEW_PIXELS)
   expect(config.scale(SMALL_SIDE, SMALL_SIDE)).toBe(MAX_SCALE)
   expect(window.EXCALIDRAW_ASSET_PATH).toBe(DRAWING_ASSETS)

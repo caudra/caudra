@@ -10,12 +10,14 @@ export const STAND_IN_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
 export const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 /** The same PNG with image data that does not inflate, which a browser may draw blank without failing. */
 export const BROKEN_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVQAAAAAAAAAAAAAAAAAAMJFerUAAAAASUVORK5CYII="
-/** The margin the pinned export leaves around a whole drawing, in scene units. */
-const EXPORT_PADDING = 10
 const UNDECODED = "The source image could not be decoded."
 
-type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number }
-type Picture = { type: string; data: { elements: readonly Element[]; files: Record<string, unknown> }; config: Record<string, unknown> & { scale: (width: number, height: number) => number } }
+type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number }
+type Picture = {
+  type: string
+  data: { elements: readonly Element[]; files: Record<string, unknown> }
+  config: Record<string, unknown> & { width: number; height: number; scale: (width: number, height: number) => number }
+}
 type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)[] }[] }
 type Restore = { ids: string[]; options: unknown }
 
@@ -26,9 +28,9 @@ const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${f
  * a family this page serves, a local one, one whose files this page lacks, and one from another
  * origin. While `exportError` is set, every export fails with it; while `unreadable` is set, restore
  * drops the element of that id as one it cannot read; while `pixelBytes` is set, each picture holds
- * that many bytes more for each pixel of its canvas, as a photo's would; while `area` is set, the
- * export sizes its canvas for that area of the scene; and while `paintErrors` is set, each export
- * fails to paint that many elements, as the patched package counts them. */
+ * that many bytes more for each pixel of its canvas, as a photo's would; while `area` is set, every
+ * element's bounds are that area of the scene; and while `paintErrors` is set, each export fails to
+ * paint that many elements, as the patched package counts them. */
 export const shownDrawings: {
   pictures: Picture[]
   restores: Restore[]
@@ -67,19 +69,18 @@ Object.assign(globalThis, {
   },
 })
 
-/** The pixels of the canvas `picture` draws on, with its margins: the area of the scene its options
- * frame, else the area set to stand in for the scene's, else the one its elements' boxes cover. */
-function canvasPixels({ data: { elements }, config }: Picture): number {
-  const padding = typeof config.padding === "number" ? config.padding : EXPORT_PADDING
-  const side = (framed: unknown, set: number | undefined, start: "x" | "y", size: "width" | "height") => {
-    if (typeof framed === "number") return framed + 2 * padding
-    const covered = elements.length === 0 ? 0 : Math.max(...elements.map((element) => (element[start] ?? 0) + (element[size] ?? 0))) - Math.min(...elements.map((element) => element[start] ?? 0))
-    return (set ?? covered) + 2 * padding
-  }
-  const width = side(config.width, shownDrawings.area?.width, "x", "width")
-  const height = side(config.height, shownDrawings.area?.height, "y", "height")
-  const scale = config.scale(width, height)
-  return Math.max(1, Math.round(width * scale)) * Math.max(1, Math.round(height * scale))
+/** The pixels of the canvas `picture` draws on: the area of the scene its options frame. */
+function canvasPixels({ config: { width, height, scale } }: Picture): number {
+  const drawn = scale(width, height)
+  return Math.max(1, Math.round(width * drawn)) * Math.max(1, Math.round(height * drawn))
+}
+
+/** The bounds of `elements`' boxes, or the area set to stand in for every element's. */
+function commonBounds(elements: readonly Element[]): [number, number, number, number] {
+  if (shownDrawings.area) return [0, 0, shownDrawings.area.width, shownDrawings.area.height]
+  const xs = elements.flatMap(({ x = 0, width = 0 }) => [x, x + width])
+  const ys = elements.flatMap(({ y = 0, height = 0 }) => [y, y + height])
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
 }
 
 /** Whether the stand-in's restore deletes `element` as the pinned one does with
@@ -88,15 +89,17 @@ function invisible(element: Element): boolean {
   return (element.type === "text" && !element.text) || (element.width === 0 && element.height === 0)
 }
 
-/** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring deletes what it
- * cannot see when asked, and a picture is recorded and starts with the same bytes. */
+/** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring places an
+ * element that sets no position at the origin, unturned, and deletes what it cannot see when asked,
+ * and a picture is recorded and starts with the same bytes. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: { registered: shownDrawings.fonts },
+  getCommonBounds: commonBounds,
   restoreElements: (elements: readonly Element[], _local: unknown, options?: { deleteInvisibleElements?: boolean }) => {
     shownDrawings.restores.push({ ids: elements.map(({ id }) => id), options })
     return elements
       .filter(({ id }) => id !== shownDrawings.unreadable)
-      .map((element) => (options?.deleteInvisibleElements && invisible(element) ? { ...element, isDeleted: true } : element))
+      .map((element) => ({ x: 0, y: 0, angle: 0, ...element, ...(options?.deleteInvisibleElements && invisible(element) ? { isDeleted: true } : {}) }))
   },
   exportScene: async (picture: Picture) => {
     if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)

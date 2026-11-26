@@ -26,6 +26,8 @@ const UNKNOWN_FILE = "unknown.excalidraw"
 const COMPLEX_FILE = "complex.excalidraw"
 const CUT_FILE = "cut.excalidraw"
 const EMBED_FILE = "embed.excalidraw"
+const ARROW_FILE = "leaving.excalidraw"
+const TEXT_FILE = "cramped.excalidraw"
 const UNKNOWN_TYPE = "hexagon"
 const FILL_PATTERNS: WorkPart = "fill patterns"
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
@@ -37,6 +39,23 @@ const FINE_HATCH = { ...BOX, id: "hatch", width: 1000, height: 1000, backgroundC
 const UNREAD_FONT = { id: "label", type: "text", x: 0, y: 120, text: "Old", font: 20 }
 const EMBED = { ...BOX, id: "site", type: "embeddable", x: 240, link: "https://example.com/" }
 const PHOTO = { id: "photo", type: "image", x: 0, y: 0, width: 1024, height: 768, fileId: "photo-file" }
+const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200, name: null }
+/** A straight arrow in `FRAME` that runs out of it, which no frame clips. */
+const LEAVING_ARROW = { id: "out", type: "arrow", frameId: FRAME.id, x: 100, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]], endArrowhead: "arrow", roughness: 0 }
+/** Three lines of text in a box of 1 by 1, which the editor shows half its font size around. */
+const CRAMPED_TEXT = { id: "cramped", type: "text", x: 0, y: 0, width: 1, height: 1, text: "MMM\nWWW\nHHH", fontSize: 40, fontFamily: 5, lineHeight: 1.25 }
+/** The scale a viewer draws a drawing this small at. */
+const SMALL_SCALE = 2
+/** The area each picture now frames: the frame and its name with the export's margin of 10, and
+ * the arrow with the editor's margin of 40 for its arrowhead; the text with half its font size
+ * around its box. And how much of each picture the export framed before: the frame alone, and the
+ * text's box with the export's margin. */
+const ARROW_AREA = { width: 450, height: 240.5 }
+const ARROW_CROPPED_AT = { width: 220 / 450, height: 1 }
+const TEXT_AREA = { width: 41, height: 41 }
+const TEXT_CROPPED_AT = { width: 31 / 41, height: 31 / 41 }
+/** How far a channel strays from the background where a picture draws something. */
+const INK = 60
 /** How many base64 characters hold a PNG's signature and the width and height in its header. */
 const PNG_HEADER_CHARS = 32
 const PNG_WIDTH_AT = 16
@@ -177,6 +196,28 @@ async function photoMismatches({ photo, picture, across, down, tolerance }: { ph
   return mismatches
 }
 
+/** How many pixels of `picture` past `cropped`, a share of its width or of its height, the page
+ * decodes in a colour other than its top left pixel's background. */
+function inkPast(picture: Locator, cropped: Size): Promise<number> {
+  return picture.evaluate(
+    async (image: HTMLImageElement, [share, ink]) => {
+      const bitmap = await createImageBitmap(image)
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+      context.drawImage(bitmap, 0, 0)
+      const { data, width, height } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+      let count = 0
+      for (let row = 0; row < height; row++)
+        for (let column = 0; column < width; column++) {
+          const at = (row * width + column) * 4
+          const past = column >= share.width * width || row >= share.height * height
+          if (past && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) count++
+        }
+      return count
+    },
+    [cropped, INK] as const
+  )
+}
+
 /** Loads the open session's page with `path` in a Files tab, and answers its drawing viewer. */
 async function openInFiles(page: Page, path: string): Promise<Locator> {
   await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
@@ -290,4 +331,21 @@ test("a drawing in the project draws in a Files tab, read-only with why, and as 
   expectFontsServed(fonts)
   expect(errors).toEqual([])
   expect(external, "an embed never loads its page").toEqual([])
+})
+
+test("a picture holds what the editor shows at the scene's edge: an arrow that leaves its frame, and a text past its box", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-edges")
+  await writeFile(join(root, ARROW_FILE), drawingFile([FRAME, LEAVING_ARROW]))
+  await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
+
+  for (const [file, area, cropped] of [[ARROW_FILE, ARROW_AREA, ARROW_CROPPED_AT], [TEXT_FILE, TEXT_AREA, TEXT_CROPPED_AT]] as const) {
+    const viewer = await openInFiles(page, file)
+    const picture = viewer.getByRole("img")
+    await expectDrawn(picture)
+    await expect(viewer.getByRole("status")).toHaveText("")
+    expect(await naturalSize(picture)).toEqual({ width: area.width * SMALL_SCALE, height: area.height * SMALL_SCALE })
+    expect(await inkPast(picture, cropped), `${file} draws past where the export cropped it`).toBeGreaterThan(0)
+  }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
 })
