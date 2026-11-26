@@ -2,17 +2,24 @@
 //! what the turn-start check compares the file with. A session's record keeps its main agent's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use caudra_providers::{HistoryItem, HistoryItemKind};
 use caudra_storage::media::MediaHash;
 
 use crate::types::ToolOutput;
 
+/// How long after a file last changed a check of it counts: FAT keeps a file's time in steps of
+/// two seconds, and a change within the step of a check could keep the file's size and time.
+const RACY: Duration = Duration::from_secs(2);
+
 /// The last version of each workbook by its canonical path, as a sheet output names it, which is
-/// the form a session's record keeps, and every version seen of each, the only ones a handle may
-/// name.
+/// the form a session's record keeps, every version seen of each, the only ones a handle may
+/// name, and the version a turn start found each file holding, which the next one does not read
+/// again while the file keeps its size and modification time.
 #[derive(Clone, Default)]
 pub struct SheetVersions(Arc<Mutex<Versions>>);
 
@@ -20,6 +27,24 @@ pub struct SheetVersions(Arc<Mutex<Versions>>);
 struct Versions {
     last: BTreeMap<String, MediaHash>,
     every: BTreeMap<String, BTreeSet<MediaHash>>,
+    /// The version a turn start last found each workbook's file holding, and the file's stamp.
+    checked: BTreeMap<String, (MediaHash, Stamp)>,
+}
+
+/// A file's size and modification time.
+#[derive(PartialEq)]
+struct Stamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Option<Self> {
+        Some(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
 }
 
 impl Versions {
@@ -71,6 +96,35 @@ impl SheetVersions {
 
     pub fn stored(&self) -> BTreeMap<String, MediaHash> {
         self.lock().last.clone()
+    }
+
+    /// Whether the file at `path`, as `metadata` describes it now, still has the size and
+    /// modification time it had when a check found it holding `version`.
+    pub fn unchanged(&self, path: &Path, version: &MediaHash, metadata: &Metadata) -> bool {
+        let stamp = Stamp::of(metadata);
+        self.lock()
+            .checked
+            .get(path.to_string_lossy().as_ref())
+            .is_some_and(|(checked, was)| checked == version && stamp.as_ref() == Some(was))
+    }
+
+    /// Notes that a check, which opened the file at `path` after `at`, found it holding `version`
+    /// as `metadata` describes it. A file that changed within [`RACY`] of `at` is left to check
+    /// again, as git checks again an index entry whose file is not older than the index.
+    pub fn checked(&self, path: &Path, version: MediaHash, metadata: &Metadata, at: SystemTime) {
+        let Some(stamp) = Stamp::of(metadata) else {
+            return;
+        };
+        if stamp
+            .modified
+            .checked_add(RACY)
+            .is_none_or(|settled| settled > at)
+        {
+            return;
+        }
+        self.lock()
+            .checked
+            .insert(path.to_string_lossy().into_owned(), (version, stamp));
     }
 
     /// Takes `versions` in place of the last version of each workbook, for each holder of this

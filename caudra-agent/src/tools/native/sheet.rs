@@ -12,6 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
@@ -26,7 +27,7 @@ use crate::code::sheet::edit;
 use crate::code::sheet::engine::{Act, CallJob, Edited, Engine, MAX_NOTED_CELLS, Outcome};
 use crate::code::sheet::{
     MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
-    XLSX_EXTENSION, read_workbook, require_xlsx, within_bound,
+    XLSX_EXTENSION, open_workbook, read_opened, read_workbook, require_xlsx, within_bound,
 };
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -672,6 +673,29 @@ impl Session {
         }
     }
 
+    /// The bytes of the workbook at `path` when they are no longer `seen`, the version kept under
+    /// `seen_as`. A file a check opened after `at` and found holding `seen` is not read again
+    /// while it keeps its size and modification time.
+    fn unseen(
+        &self,
+        seen_as: &Path,
+        path: &Path,
+        seen: &MediaHash,
+        at: SystemTime,
+    ) -> Option<Vec<u8>> {
+        let file = open_workbook(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if self.versions.unchanged(seen_as, seen, &metadata) {
+            return None;
+        }
+        let current = read_opened(file, metadata.len()).ok()?;
+        if MediaHash::of(&current) != *seen {
+            return Some(current);
+        }
+        self.versions.checked(seen_as, seen.clone(), &metadata, at);
+        None
+    }
+
     /// The reminder for the workbook at `path`, whose file holds `current` rather than `seen`, the
     /// version kept under `seen_as`. Once compared, the file's version counts as seen. A failed
     /// comparison keeps `seen`, so the next edit still merges with the change, or refuses.
@@ -892,16 +916,14 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
         engine: Engine::current(),
     };
     smol::unblock(move || {
+        let started = SystemTime::now();
         let mut reminders = Vec::new();
         let mut compared = 0;
         let mut more = 0;
         for (seen_as, path, seen) in readable {
-            let Ok(current) = read_workbook(&path) else {
+            let Some(current) = session.unseen(&seen_as, &path, &seen, started) else {
                 continue;
             };
-            if MediaHash::of(&current) == seen {
-                continue;
-            }
             if compared == MAX_CHANGED_WORKBOOKS {
                 more += 1;
                 continue;
@@ -934,8 +956,6 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
     {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::code::sheet::open_workbook;
-
         let mode = match like {
             Some(like) => open_workbook(like)?.metadata()?.permissions().mode() & PERMISSION_BITS,
             None => NEW_FILE_MODE,
@@ -956,8 +976,10 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs::File;
     use std::io::{Cursor, Read};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
@@ -1000,6 +1022,10 @@ mod tests {
     const STATE: &str = "state";
     const CALL_ID: &str = "sheet-call";
     const MORE_WORKBOOKS: usize = 2;
+    /// Seconds from a test's first turn start that a file last changed: long before it, or after
+    /// it, as a file server whose clock runs ahead would say.
+    const SETTLED: i64 = -3_600;
+    const UNSETTLED: i64 = 3_600;
     /// A part IronCalc neither reads nor drops.
     const UNREAD_PART: &str = "docProps/custom.xml";
     const WORKBOOK_PART: &str = "xl/workbook.xml";
@@ -1866,6 +1892,48 @@ mod tests {
             )]
         );
         assert!(project.changed().is_empty());
+    }
+
+    /// Sets the time the file at `path` last changed to `seconds` from `now`.
+    fn touch(path: &Path, now: SystemTime, seconds: i64) {
+        let offset = Duration::from_secs(seconds.unsigned_abs());
+        let time = match seconds.is_negative() {
+            true => now - offset,
+            false => now + offset,
+        };
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    /// A turn start that found a file holding the version seen leaves it unread from then on
+    /// while it keeps its size and modification time, unless the file changed too close to that
+    /// check to tell a later change by its time. Here its bytes change behind both.
+    #[test_case(SETTLED, SETTLED, false ; "kept_its_size_and_time")]
+    #[test_case(SETTLED, SETTLED + 1, true ; "kept_its_size_only")]
+    #[test_case(UNSETTLED, UNSETTLED, true ; "not_settled_when_checked")]
+    fn a_turn_start_reads_again_only_a_workbook_whose_file_changed_size_or_time(
+        checked: i64,
+        found: i64,
+        read_again: bool,
+    ) {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let now = SystemTime::now();
+        touch(&path, now, checked);
+        assert!(project.changed().is_empty());
+        let size = fs::metadata(&path).unwrap().len();
+        fs::write(&path, vec![0; usize::try_from(size).unwrap()]).unwrap();
+        touch(&path, now, found);
+        let expected = match read_again {
+            true => vec![unreadable_change()],
+            false => Vec::new(),
+        };
+        assert_eq!(project.changed(), expected);
     }
 
     /// Cells of the first sheet, addressed without its name.

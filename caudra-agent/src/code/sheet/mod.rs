@@ -180,6 +180,11 @@ impl From<io::Error> for SheetError {
 pub fn read_workbook(path: &Path) -> Result<Vec<u8>, SheetError> {
     let file = open_workbook(path)?;
     let size = file.metadata()?.len();
+    read_opened(file, size)
+}
+
+/// The bytes of the workbook `file`, whose metadata gave `size`, read as [`read_workbook`] reads.
+pub fn read_opened(file: File, size: u64) -> Result<Vec<u8>, SheetError> {
     within_bound(size)?;
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
