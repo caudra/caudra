@@ -29,6 +29,9 @@ export const DRAWING_LIMITS = {
   /** The longest frame name, in UTF-16 units: the pinned version shortens a name to fit its frame in
    * time that grows with the square of its length. */
   frameName: 1_000,
+  /** The longest fractional index, in UTF-16 units: restore makes keys between an element's
+   * neighbours in time that grows with their length. */
+  index: 200,
   /** The most elements bound to one element, or texts that name one container: restore looks each
    * text up in its container's list. */
   bindings: 1_000,

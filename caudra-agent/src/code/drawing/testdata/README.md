@@ -59,8 +59,9 @@ A file with several problems gets the first refusal below. Keys named like a fie
    9. `strokeWidth`, then `roughness`: a value that is not null and not a number from 0 to 100, then from 0 to 10.
    10. `textBytes`: a `text`, `originalText`, or `link` that is not null and is not a string of at most 64 KiB.
    11. `frameName`: a frame's `name` that is not null and is not a string of at most 1,000 characters.
-   12. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
-   13. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
+   12. `index`: an `index` over 200 characters.
+   13. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
+   14. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
 8. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
 9. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
 10. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
@@ -88,7 +89,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
 ## Text lengths
 
 - **UTF-8 bytes:** the file's size, and each `text`, `originalText`, and `link`.
-- **UTF-16 code units:** a frame's name, and the characters the estimate prices in texts, frame names, and embed labels.
+- **UTF-16 code units:** a frame's name, an `index`, and the characters the estimate prices in texts, frame names, and embed labels.
 - **Lines:** CR LF, CR, and LF each end one line, so `a\r\nb` is two lines.
 - **Reasons:** a reason quotes at most 200 code points of the file's own text. Reasons are not part of a verdict.
 

@@ -20,6 +20,8 @@ const PATHS: ReadonlySet<string> = new Set(["line", "draw", "arrow", "freedraw"]
 /** The paths whose list of points restore reads before anything else: without one it fails. */
 const POINTED: ReadonlySet<string> = new Set(["line", "arrow", "freedraw"])
 const LINEAR: ReadonlySet<string> = new Set(["line", "draw", "arrow"])
+/** The types restore makes a line of. */
+const LINES: ReadonlySet<string> = new Set(["line", "draw"])
 /** The fill styles the pinned version draws. rough.js would draw others it was never meant to. */
 const FILL_STYLES: ReadonlySet<string> = new Set(["hachure", "cross-hatch", "solid", "zigzag"])
 /** The stroke styles the pinned version draws. */
@@ -28,6 +30,19 @@ const STROKE_STYLES: ReadonlySet<string> = new Set(["solid", "dashed", "dotted"]
 const ROUNDNESS_TYPES: ReadonlySet<unknown> = new Set([1, 2, 3])
 /** The only scales the pinned version gives an image's sides: as is, or flipped. */
 const FLIPS: ReadonlySet<unknown> = new Set([1, -1])
+const TEXT_ALIGNS: ReadonlySet<unknown> = new Set(["left", "center", "right"])
+const VERTICAL_ALIGNS: ReadonlySet<unknown> = new Set(["top", "middle", "bottom"])
+/** The arrowheads the pinned version draws, and the older names its restore renames to them. It
+ * draws a plain arrowhead for any other name. */
+const ARROWHEADS: ReadonlySet<unknown> = new Set([
+  "arrow", "bar", "circle", "circle_outline", "triangle", "triangle_outline", "diamond", "diamond_outline",
+  "cardinality_one", "cardinality_many", "cardinality_one_or_many", "cardinality_exactly_one", "cardinality_zero_or_many",
+  "cardinality_zero_or_one", "dot", "crowfoot_one", "crowfoot_many", "crowfoot_one_or_many",
+])
+/** The largest seed the pinned version makes. rough.js and the sticky note outline read larger ones
+ * modulo 2^32. */
+const MAX_SEED = 2 ** 31 - 1
+const MAX_OPACITY = 100
 const GEOMETRY = ["x", "y", "width", "height", "angle", "fontSize", "baseHeight", "maxHeight"]
 const CROP_FIELDS = ["x", "y", "width", "height"]
 const TEXTS = ["text", "originalText", "link"]
@@ -95,6 +110,7 @@ export const ROUGHNESS = `has a roughness outside 0 to ${DRAWING_LIMITS.roughnes
 export const TOO_MANY_POINTS = `has over ${counted(DRAWING_LIMITS.points)} points`
 export const LONG_TEXT = `has a text or link that is not text or is over ${DRAWING_LIMITS.textBytes / 1024} KiB`
 export const LONG_NAME = `has a name that is not text or is over ${counted(DRAWING_LIMITS.frameName)} characters`
+export const LONG_INDEX = `has an index over ${counted(DRAWING_LIMITS.index)} characters`
 export const CROWDED = `has over ${counted(DRAWING_LIMITS.bindings)} elements bound to it`
 export const OTHER_FILL = "uses a fill style this Excalidraw version does not draw"
 export const OTHER_STROKE = "uses a stroke style this Excalidraw version does not draw"
@@ -171,7 +187,7 @@ export type OpenedDrawing = { scene: DrawingScene; readOnly: string[]; leftOut: 
 /** The type each field restore or the renderer reads must hold, for every element or for the types
  * named. A missing field always passes. */
 const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
-  ["isDeleted", (value) => value === null || typeof value === "boolean"],
+  ["isDeleted", flag],
   ["strokeColor", (value) => !value || typeof value === "string"],
   ["backgroundColor", (value) => !value || typeof value === "string"],
   ["groupIds", (value) => value === null || strings(value)],
@@ -185,11 +201,24 @@ const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
   ["containerId", (value) => value === null || typeof value === "string", new Set([TEXT])],
   ["fileId", (value) => value === null || typeof value === "string", new Set([IMAGE])],
   ["crop", (value) => value === null || (isFields(value) && CROP_FIELDS.every((key) => typeof value[key] === "number")), new Set([IMAGE])],
-  ["elbowed", (value) => value === null || typeof value === "boolean", new Set([ARROW])],
+  ["elbowed", flag, new Set([ARROW])],
   ["startBinding", binding, new Set([ARROW])],
   ["endBinding", binding, new Set([ARROW])],
   ["pressures", (value) => value === null || (Array.isArray(value) && value.every((pressure) => typeof pressure === "number" && pressure >= 0 && pressure <= 1)), new Set([FREEDRAW])],
   ["strokeOptions", (value) => value === null || (isFields(value) && inRange(value.streamline, 0, 1)), new Set([FREEDRAW])],
+  ["index", (value) => value === null || typeof value === "string"],
+  ["opacity", (value) => inRange(value, 0, MAX_OPACITY)],
+  ["seed", (value) => value === null || (Number.isInteger(value) && inRange(value, 0, MAX_SEED))],
+  ["textAlign", (value) => !value || TEXT_ALIGNS.has(value), new Set([TEXT])],
+  ["verticalAlign", (value) => !value || VERTICAL_ALIGNS.has(value), new Set([TEXT])],
+  ["autoResize", flag, new Set([TEXT])],
+  ["startArrowhead", (value) => value === null || ARROWHEADS.has(value), LINEAR],
+  ["endArrowhead", (value) => value === null || ARROWHEADS.has(value), LINEAR],
+  ["polygon", flag, LINES],
+  ["fixedSegments", (value) => value === null || (Array.isArray(value) && value.every(fixedSegment)), new Set([ARROW])],
+  ["startIsSpecial", flag, new Set([ARROW])],
+  ["endIsSpecial", flag, new Set([ARROW])],
+  ["simulatePressure", flag, new Set([FREEDRAW])],
 ]
 
 /** The drawing the file `text` of `size` bytes holds, within `DRAWING_LIMITS`. */
@@ -306,6 +335,7 @@ function elementProblem(element: Fields): string | null {
   if (TEXTS.some((key) => element[key] != null && !(typeof element[key] === "string" && encoder.encode(element[key]).length <= DRAWING_LIMITS.textBytes)))
     return LONG_TEXT
   if (FRAMES.has(type) && element.name != null && !(typeof element.name === "string" && element.name.length <= DRAWING_LIMITS.frameName)) return LONG_NAME
+  if (typeof element.index === "string" && element.index.length > DRAWING_LIMITS.index) return LONG_INDEX
   if (type === IMAGE && element.scale && !(Array.isArray(element.scale) && element.scale.length === 2 && element.scale.every((side) => FLIPS.has(side))))
     return IMAGE_SCALE
   return type === TEXT ? textProblem(element) : null
@@ -412,7 +442,24 @@ function cropWithin(crop: unknown, { width, height }: { width: number; height: n
 }
 
 function binding(value: unknown): boolean {
-  return value === null || (isFields(value) && (value.elementId == null || typeof value.elementId === "string") && (value.mode == null || typeof value.mode === "string"))
+  return (
+    value === null ||
+    (isFields(value) && (value.elementId == null || typeof value.elementId === "string") && (value.mode == null || typeof value.mode === "string") && (value.fixedPoint == null || pair(value.fixedPoint)))
+  )
+}
+
+/** Whether `value` is a segment an elbow arrow keeps in place: its number among the arrow's segments,
+ * and the points it starts and ends at. */
+function fixedSegment(value: unknown): boolean {
+  return isFields(value) && typeof value.index === "number" && pair(value.start) && pair(value.end)
+}
+
+function pair(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 2 && value.every((number) => typeof number === "number")
+}
+
+function flag(value: unknown): boolean {
+  return value === null || typeof value === "boolean"
 }
 
 function strings(value: unknown): boolean {

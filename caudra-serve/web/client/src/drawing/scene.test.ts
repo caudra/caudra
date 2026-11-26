@@ -12,6 +12,7 @@ import {
   leftOutText,
   LINE_HEIGHT,
   LONE_SURROGATE,
+  LONG_INDEX,
   LONG_NAME,
   LONG_TEXT,
   NO_POINTS,
@@ -69,6 +70,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   strokeStyle: OTHER_STROKE,
   textBytes: LONG_TEXT,
   frameName: LONG_NAME,
+  index: LONG_INDEX,
   bindings: CROWDED,
   legacyFont: LEGACY_FONT,
   lineHeight: LINE_HEIGHT,
@@ -86,6 +88,9 @@ const OPENS = "opens"
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
 const LABEL = { id: "label", type: "text", x: 10, y: 10, width: 80, height: 25, text: "hi", containerId: "box" }
 const PICTURE = { ...BOX, id: "picture", type: "image", fileId: "photo" }
+const ARROW = { ...BOX, id: "arrow", type: "arrow", points: [[0, 0], [1, 1]] }
+const LINE = { ...ARROW, id: "line", type: "line" }
+const STROKE = { ...ARROW, id: "stroke", type: "freedraw" }
 /** A whole PNG of 2 by 1 pixels. */
 const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 const HELD_IMAGE: ImageFile = { id: "photo", mimeType: "image/png", dataURL: PNG_URL }
@@ -262,12 +267,34 @@ test.each([
   ["containerId", LABEL, 5],
   ["fileId", PICTURE, 5],
   ["crop", PICTURE, { x: 0, y: 0, width: "2", height: 1 }],
-  ["elbowed", { ...BOX, type: "arrow", points: [[0, 0], [1, 1]] }, "yes"],
-  ["startBinding", { ...BOX, type: "arrow", points: [[0, 0], [1, 1]] }, { elementId: 7 }],
-  ["pressures", { ...BOX, type: "freedraw", points: [[0, 0], [1, 1]] }, [0.5, 2]],
-  ["strokeOptions", { ...BOX, type: "freedraw", points: [[0, 0], [1, 1]] }, { streamline: -1 }]
+  ["elbowed", ARROW, "yes"],
+  ["startBinding", ARROW, { elementId: 7 }],
+  ["endBinding", ARROW, { elementId: "box", mode: "orbit", fixedPoint: [0.5] }],
+  ["pressures", STROKE, [0.5, 2]],
+  ["strokeOptions", STROKE, { streamline: -1 }],
+  ["index", BOX, 5],
+  ["opacity", BOX, []],
+  ["opacity", BOX, 101],
+  ["seed", BOX, 2 ** 31],
+  ["seed", BOX, 0.5],
+  ["textAlign", LABEL, "justify"],
+  ["verticalAlign", LABEL, "baseline"],
+  ["autoResize", LABEL, "no"],
+  ["startArrowhead", ARROW, "star"],
+  ["endArrowhead", ARROW, ""],
+  ["endArrowhead", LINE, "star"],
+  ["polygon", LINE, "yes"],
+  ["fixedSegments", ARROW, [{ index: 1, start: [0, 0] }]],
+  ["startIsSpecial", ARROW, "yes"],
+  ["endIsSpecial", ARROW, 1],
+  ["simulatePressure", STROKE, "yes"]
 ])("an element whose %s holds a value of another type keeps the drawing from opening", (key, element, value) => {
   expect(opened(drawing([{ ...element, [key]: value }]))).toEqual({ refused: `element "${element.id}" has a ${key} ${UNACCEPTED}` })
+})
+
+test("an index over the limit keeps the drawing from opening, even one too long for restore to make keys beside, and one at the limit opens", () => {
+  expect(opened(drawing([{ ...BOX, index: "V".repeat(DRAWING_LIMITS.index) }]))).not.toHaveProperty("refused")
+  for (const length of [DRAWING_LIMITS.index + 1, 2_000_000]) expect(opened(drawing([{ ...BOX, index: "z".repeat(length) }, { ...BOX, id: "next" }]))).toEqual({ refused: `element "box" ${LONG_INDEX}` })
 })
 
 test("a deleted element keeps to the bounds of a drawn one, as an editor restores it too", () => {
