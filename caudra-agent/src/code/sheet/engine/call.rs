@@ -89,35 +89,40 @@ pub(super) fn run(
     current: &[u8],
     base: Option<&[u8]>,
 ) -> Result<(Called, Option<Vec<u8>>), SheetError> {
-    let mut book = Book::load(current)?;
+    let book = Book::load(current)?;
     let dropped: Vec<String> = book.dropped().iter().map(ToString::to_string).collect();
-    let (outcome, saved, theirs) = match job.act {
-        Act::Open => (
-            Outcome::Opened(used(&book)),
-            None,
-            told(&book, base, &job.path),
-        ),
+    let (outcome, theirs) = match &job.act {
+        Act::Open => (Outcome::Opened(used(&book)), told(&book, base, &job.path)),
         Act::Read(range) => (
             Outcome::Read(edit::read(&book, range.as_deref())?),
-            None,
             told(&book, base, &job.path),
         ),
-        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None, None),
-        Act::Edit(edits) => edit_book(&mut book, &edits, base, &job.path, job.in_place)?,
+        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None),
+        Act::Edit(edits) => return edit_book(book, edits, base, &job, dropped),
     };
     let sheet = book.sheet(job.sheet.as_deref()).unwrap_or_default();
-    let called = Called {
+    Ok((called(&book, sheet, dropped, theirs, outcome), None))
+}
+
+/// What a call found, with the preview of `sheet`.
+fn called(
+    book: &Book,
+    sheet: u32,
+    dropped: Vec<String>,
+    theirs: Option<String>,
+    outcome: Outcome,
+) -> Called {
+    Called {
         dropped,
         sheets: book
             .sheet_names()
             .iter()
             .map(|name| shown_sheet(name).into_owned())
             .collect(),
-        preview: SheetPreview::of(&book, sheet),
+        preview: SheetPreview::of(book, sheet),
         theirs,
         outcome,
-    };
-    Ok((called, saved))
+    }
 }
 
 fn used(book: &Book) -> Vec<Option<String>> {
@@ -143,40 +148,42 @@ fn rendered(theirs: &BookDiff, path: &str) -> Option<String> {
     (!theirs.is_empty()).then(|| theirs.render(OTHER_SIDE, path))
 }
 
-/// What an act did: its outcome, the `.xlsx` file an edit saved, and what the other side changed
-/// since the base, told for the model.
-type Acted = (Outcome, Option<Vec<u8>>, Option<String>);
-
-/// Applies `edits` to `book`, merging with what changed since `base`.
+/// Applies `edits` to `book`, merging with what changed since `base`, and previews the sheet the
+/// job names, or the one an address without a sheet name means.
 fn edit_book(
-    book: &mut Book,
+    mut book: Book,
     edits: &[Planned],
     base: Option<&[u8]>,
-    path: &str,
-    in_place: bool,
-) -> Result<Acted, SheetError> {
+    job: &CallJob,
+    dropped: Vec<String>,
+) -> Result<(Called, Option<Vec<u8>>), SheetError> {
     let before = book.snapshot()?;
     let theirs = match base {
         Some(base) => Some(diff(&Book::load(base)?.snapshot()?, &before)),
         None => None,
     };
-    let told = theirs.as_ref().and_then(|theirs| rendered(theirs, path));
-    let refused = match edit::apply(book, edits, theirs.as_ref()) {
-        Err(error @ SheetError::Moved(_)) => {
+    let told = theirs
+        .as_ref()
+        .and_then(|theirs| rendered(theirs, &job.path));
+    let sheet = edit::sheet_of(&book, job.sheet.as_deref(), theirs.as_ref()).unwrap_or_default();
+    let refused = match edit::apply(&mut book, edits, theirs.as_ref()) {
+        Err(error @ (SheetError::Moved(_) | SheetError::FirstSheetLost)) => {
             let message = match told {
                 Some(told) => format!("{error}\n\n{told}"),
                 None => error.to_string(),
             };
-            return Ok((Outcome::Moved(message), None, None));
+            let outcome = Outcome::Moved(message);
+            return Ok((called(&book, sheet, dropped, None, outcome), None));
         }
         refused => refused?,
     };
     let ours = changes(&before, &book.snapshot()?);
-    let saved = match ours.is_empty() && in_place {
+    let saved = match ours.is_empty() && job.in_place {
         true => None,
         false => Some(super::reopenable(book.save()?)?),
     };
-    Ok((Outcome::Edited(edited(book, &ours, &refused)), saved, told))
+    let outcome = Outcome::Edited(edited(&book, &ours, &refused));
+    Ok((called(&book, sheet, dropped, told, outcome), saved))
 }
 
 fn edited(book: &Book, ours: &BookDiff, refused: &[Refused]) -> Edited {

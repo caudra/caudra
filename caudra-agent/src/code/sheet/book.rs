@@ -339,6 +339,12 @@ impl Book {
             .map_err(engine)
     }
 
+    /// IronCalc's model, so tests can change a workbook as another program would.
+    #[cfg(test)]
+    pub fn model(&mut self) -> &mut Model<'static> {
+        &mut self.model
+    }
+
     /// The formula of a cell as IronCalc keeps it.
     fn kept_formula(&self, sheet: u32, row: i32, column: i32) -> Option<&str> {
         let worksheet = self

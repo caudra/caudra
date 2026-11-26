@@ -177,6 +177,10 @@ pub enum SheetError {
     )]
     Moved(String),
     #[error(
+        "the first sheet of the version this call started from was removed since, so an address without a sheet name may mean another sheet now. Nothing was written; read the workbook again and retry"
+    )]
+    FirstSheetLost,
+    #[error(
         "the file changed since the version this call started from, and that version is no longer stored. Nothing was written; open the file again with sheet.open and retry"
     )]
     UnknownBase,

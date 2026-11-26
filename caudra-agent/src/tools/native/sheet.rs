@@ -1190,6 +1190,7 @@ mod tests {
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::tool_outputs::ToolOutputStore;
+    use ironcalc::base::Model;
     use tempfile::TempDir;
     use test_case::test_case;
     use zip::write::SimpleFileOptions;
@@ -1202,8 +1203,8 @@ mod tests {
     use crate::code::js::JsRunner;
     use crate::code::output::{CodeCallStatus, CodeOutcome};
     use crate::code::runner::install;
-    use crate::code::sheet::diff::ChangeKind;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
+    use crate::code::sheet::diff::{ChangeKind, FIRST_NOW};
     use crate::code::sheet::engine::testing::{SHORT, SLOW, created, slow};
     #[cfg(target_os = "linux")]
     use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
@@ -1283,6 +1284,16 @@ try {
     const UNREAD_PART: &str = "docProps/custom.xml";
     const WORKBOOK_PART: &str = "xl/workbook.xml";
     const Q1: &str = "Q1";
+    const Q1_A1: &str = "Q1!A1";
+    /// A sheet the other side adds, or moves first.
+    const NOTES: &str = "Notes";
+    const NOTES_A1: &str = "Notes!A1";
+    const NOTES_A2: &str = "Notes!A2";
+    const NOTES_A1_A2: &str = "Notes!A1:A2";
+    /// A cell without a sheet name.
+    const A1: &str = "A1";
+    const MINE: &str = "mine";
+    const THEIRS: &str = "theirs";
     const BOOK_END: &str = "</workbook>";
     const BOOK_RELATIONSHIPS_PART: &str = "xl/_rels/workbook.xml.rels";
     const RELATIONSHIPS_END: &str = "</Relationships>";
@@ -1455,8 +1466,24 @@ try {
 
         /// Sets `cells` of the workbook `name` as another program would, with no sheet call.
         fn edit_elsewhere_in(&self, name: &str, cells: Value) {
+            self.rearrange_elsewhere_in(name, |_| {}, cells);
+        }
+
+        /// Another program saves the workbook with its sheets as `arrange` leaves them, then
+        /// `cells` changed.
+        fn rearrange_elsewhere(&self, arrange: fn(&mut Model<'static>), cells: Value) {
+            self.rearrange_elsewhere_in(BOOK, arrange, cells);
+        }
+
+        fn rearrange_elsewhere_in(
+            &self,
+            name: &str,
+            arrange: fn(&mut Model<'static>),
+            cells: Value,
+        ) {
             let path = self.path(name);
             let mut book = Book::load(&fs::read(&path).unwrap()).unwrap();
+            arrange(book.model());
             edit::apply(
                 &mut book,
                 &edit::set(cells.as_object().unwrap()).unwrap(),
@@ -2139,6 +2166,78 @@ try {
             .unwrap();
         project.call(edit).unwrap();
         assert_eq!(project.values("Q1!B4:B5"), json!([[310.0], [1560.0]]));
+    }
+
+    /// The other side put another sheet first, one it added or one it moved there, and filled
+    /// its `A1`: an edit of `A1` without a sheet name still lands in the sheet the agent saw
+    /// first, and the call and the turn start both tell which sheet is first now.
+    #[test_case(&[Q1], |model| model.insert_sheet(NOTES, 0, None).unwrap() ; "a_sheet_added_first")]
+    #[test_case(&[Q1, NOTES], |model| model.move_sheet(1, 0).unwrap() ; "the_sheets_reordered")]
+    fn an_edit_without_a_sheet_name_keeps_to_the_sheet_seen_first(
+        sheets: &[&str],
+        arrange: fn(&mut Model<'static>),
+    ) {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": sheets}))
+            .unwrap();
+        project.rearrange_elsewhere(arrange, json!({NOTES_A1: THEIRS}));
+        let first_now = format!("Sheet {NOTES} {FIRST_NOW}");
+        let (reminders, _) = project.undelivered();
+        assert!(
+            reminders
+                .iter()
+                .any(|reminder| reminder.contains(&first_now)),
+            "{reminders:?}"
+        );
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {A1: MINE}}))
+            .unwrap();
+        assert!(output.text.contains(&first_now), "{}", output.text);
+        assert_eq!(project.values(Q1_A1), json!([[MINE]]));
+        assert_eq!(project.values(NOTES_A1), json!([[THEIRS]]));
+    }
+
+    /// The other side removed the sheet the agent saw first: an edit without a sheet name is
+    /// refused with nothing written, and lands in the sheet that is first now once the agent
+    /// read the workbook.
+    #[test]
+    fn an_edit_without_a_sheet_name_is_refused_once_the_sheet_seen_first_is_gone() {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": [Q1, NOTES]}))
+            .unwrap();
+        project.rearrange_elsewhere(|model| model.delete_sheet(0).unwrap(), json!({}));
+        let before = fs::read(project.path(BOOK)).unwrap();
+        let edit = json!({"action": "set", "book": BOOK, "cells": {A1: MINE}});
+        let refused = project.call(edit.clone()).unwrap_err().to_string();
+        assert!(
+            refused.starts_with(&SheetError::FirstSheetLost.to_string()),
+            "{refused}"
+        );
+        assert_eq!(fs::read(project.path(BOOK)).unwrap(), before);
+        project
+            .call(json!({"action": "read", "book": BOOK}))
+            .unwrap();
+        project.call(edit).unwrap();
+        assert_eq!(project.values(NOTES_A1), json!([[MINE]]));
+    }
+
+    /// The cells of a sheet the other side added count as theirs: an edit of a filled one is
+    /// refused for that cell, and the rest of the edit lands.
+    #[test]
+    fn an_edit_of_a_filled_cell_in_a_sheet_the_other_side_added_is_refused_for_that_cell() {
+        let project = Project::new();
+        project.created();
+        project.rearrange_elsewhere(
+            |model| model.add_sheet(NOTES).unwrap(),
+            json!({NOTES_A1: THEIRS}),
+        );
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {NOTES_A1: MINE, NOTES_A2: MINE}}))
+            .unwrap();
+        assert_eq!(output.refused.len(), 1, "{}", output.text);
+        assert_eq!(project.values(NOTES_A1_A2), json!([[THEIRS], [MINE]]));
     }
 
     /// A save whose rename went through but whose check after it failed answers as a save does,

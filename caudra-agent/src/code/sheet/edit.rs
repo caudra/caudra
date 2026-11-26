@@ -166,9 +166,27 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
     )
 }
 
+/// The index of the sheet `name` names, else of the first sheet: with `theirs`, what the other
+/// side changed since the version the call started from, the sheet that version's first sheet
+/// is now, so an address without a sheet name keeps to the sheet the call's author saw first.
+pub fn sheet_of(
+    book: &Book,
+    name: Option<&str>,
+    theirs: Option<&BookDiff>,
+) -> Result<u32, SheetError> {
+    match (name, theirs) {
+        (None, Some(theirs)) => theirs
+            .first
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or(SheetError::FirstSheetLost),
+        (name, _) => book.sheet(name),
+    }
+}
+
 /// Applies `edits` and recalculates. With `theirs`, what the other side changed since the
-/// version the call started from, a cell they changed is left as they left it and returned, and
-/// rows they inserted or deleted in a sheet the call edits refuse the whole call.
+/// version the call started from, a cell they changed or filled in a sheet they added is left as
+/// they left it and returned, and rows they inserted or deleted in a sheet the call edits refuse
+/// the whole call.
 pub fn apply(
     book: &mut Book,
     edits: &[Planned],
@@ -176,7 +194,7 @@ pub fn apply(
 ) -> Result<Vec<Refused>, SheetError> {
     let mut refused = Vec::new();
     for planned in edits {
-        let sheet = book.sheet(planned.sheet.as_deref())?;
+        let sheet = sheet_of(book, planned.sheet.as_deref(), theirs)?;
         if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(sheet as usize)) {
             if theirs.is_structural() {
                 return Err(SheetError::Moved(shown_sheet(&theirs.name).into_owned()));
