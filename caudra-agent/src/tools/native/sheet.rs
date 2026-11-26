@@ -614,10 +614,11 @@ impl Session {
             .filter(|bytes| MediaHash::of(bytes) == *version)
     }
 
-    /// Runs `call` on `target` as a call of the `code` run that shares `run`: an edit merges with
-    /// what the run's last call on the file left, and is refused once a call of the run told what
-    /// the other side changed in it. Refused as [`SheetError::Cancelled`], with nothing written,
-    /// once `stop` answers true while the engine computes or before the write's rename.
+    /// Runs `call` on `target` as a call of the `code` run that shares `run`: a call compares the
+    /// file with what the run's last call on it left, naming that version as its output's
+    /// `after`, and an edit merges with it and is refused once a call of the run told what the
+    /// other side changed in the file. Refused as [`SheetError::Cancelled`], with nothing
+    /// written, once `stop` answers true while the engine computes or before the write's rename.
     fn run(
         &self,
         call: &SheetCall,
@@ -653,7 +654,8 @@ impl Session {
         if edits && run.told(&target.path) {
             return Err(SheetError::Invalid(TOLD_EARLIER.to_owned()));
         }
-        let (base, unshown) = match self.base(call, target, &current, run) {
+        let after = run.left(&target.path).filter(|_| target.in_place());
+        let (base, unshown) = match self.base(call, target, &current, after.as_ref()) {
             Err(SheetError::UnknownBase) if !edits => (None, true),
             base => (base?, false),
         };
@@ -670,6 +672,7 @@ impl Session {
         let mut applied = Applied {
             sheets: called.sheets,
             preview: called.preview,
+            after,
             tells: theirs.is_some(),
             unsavable: called.save_refused.is_some(),
             ..Applied::default()
@@ -719,25 +722,24 @@ impl Session {
         Ok(self.finish(call, target, media, applied, text))
     }
 
-    /// The stored version a call tells and merges with what changed since: the one the last call
-    /// of `run` on the file left, else the one this agent last saw, else the one its handle
-    /// names, when the file holds another now. A merge shows the cells of that version, so it
-    /// must be one this agent saw of the same file.
+    /// The stored version a call tells and merges with what changed since: `left`, the one the
+    /// last call of its run on the file left, else the one this agent last saw, else the one its
+    /// handle names, when the file holds another now. A merge shows the cells of that version,
+    /// so it must be one this agent saw of the same file.
     fn base(
         &self,
         call: &SheetCall,
         target: &Target,
         current: &[u8],
-        run: &HostedRun,
+        left: Option<&MediaHash>,
     ) -> Result<Option<Vec<u8>>, SheetError> {
-        let left = run.left(&target.path);
         let seen = left
-            .clone()
+            .cloned()
             .or_else(|| self.versions.seen(&target.path))
             .or_else(|| call.handle_version.clone())
             .filter(|_| target.in_place());
         match seen {
-            Some(seen) if seen != MediaHash::of(current) => (left.as_ref() == Some(&seen)
+            Some(seen) if seen != MediaHash::of(current) => (left == Some(&seen)
                 || self.versions.saw(&target.path, &seen))
             .then(|| self.stored(&seen))
             .flatten()
@@ -948,6 +950,7 @@ impl Session {
             path: target.path.display().to_string(),
             media,
             before_media: applied.before_media,
+            after: applied.after,
             sheets: applied.sheets,
             changed: applied.changed,
             more: applied.more,
@@ -1041,6 +1044,8 @@ struct Applied {
     more_refused: usize,
     /// The version an edit started from.
     before_media: Option<StoredMedia>,
+    /// The version an earlier call of the run left, which the call compared the file with.
+    after: Option<MediaHash>,
     /// Whether the text tells what the other side changed, or cells an edit left as they changed
     /// them.
     tells: bool,
@@ -2185,6 +2190,29 @@ try {
         let read: Value = serde_json::from_str(run.result.as_deref().unwrap()).unwrap();
         assert_eq!(read, json!([[150]]));
         assert_eq!(project.values("Q1!B6"), json!([[300.0]]));
+    }
+
+    /// A snippet's first call on a workbook compares the file with the version last seen, and
+    /// each later one with the version the call before it left, which its output names.
+    #[test]
+    fn a_snippet_call_names_the_version_of_its_run_it_compared_with() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let done = project.snippet(WRITE_READ_FIX, SNIPPET_SECS);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        let observed: Vec<_> = run
+            .calls
+            .iter()
+            .filter_map(|call| call.observed())
+            .collect();
+        let [first, second, third] = observed.as_slice() else {
+            panic!("three sheet calls, got {run:?}");
+        };
+        assert_eq!(first.after, None);
+        assert_eq!(second.after, Some(first.version));
+        assert_eq!(third.after, Some(second.version));
     }
 
     /// Once a call of a snippet told what the user changed in a workbook, its later edits of

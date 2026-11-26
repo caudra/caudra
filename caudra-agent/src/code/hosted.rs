@@ -172,22 +172,25 @@ impl HostedRun {
     }
 }
 
-/// A version of a file that a hosted call left or read, and what the call told of the other
-/// side's changes since the version last seen. It counts as seen only once a result whose model
-/// text holds `told`, and what the run's other calls on the file told, is committed to the
-/// conversation.
+/// A version of a file that a hosted call left or read, what the call told of the other side's
+/// changes, and `after`, the version an earlier call of its `code` run left that the call
+/// compared the file with, rather than with the version last seen. It counts as seen only once
+/// a result whose model text holds `told` is committed to the conversation, and, with `after`,
+/// only if a call of the run that left `after` counts too.
 #[derive(Clone, Copy, Debug)]
 pub struct Observed<'a> {
     pub path: &'a str,
     pub version: &'a MediaHash,
     pub told: Option<&'a str>,
+    pub after: Option<&'a MediaHash>,
 }
 
 /// Each version a hosted call in `output` left or read that counts as seen once the result is
-/// committed, in the order the calls began. In each `code` run, a file's calls count only when
-/// `delivered` says the model text holds what every one of them told: calls run at once, and one
-/// that began first may start from a version a later one left, telling nothing of what that one
-/// told.
+/// committed, in the order seeing them must take. A call counts when `delivered` says the model
+/// text holds what it told and, with `after`, a counted call of its run on the file left
+/// `after`. Calls run at once, so the order they began need not be the order they left the file
+/// in: each run gives first its calls with no `after`, then, layer by layer, each call whose
+/// `after` a call of an earlier layer left, in the order the calls began within a layer.
 pub fn seen_once_committed<'o>(
     output: &'o ToolOutput,
     delivered: &dyn Fn(&str) -> bool,
@@ -203,23 +206,40 @@ fn collect<'o>(
     seen: &mut Vec<Observed<'o>>,
 ) {
     match output {
-        ToolOutput::Code(run) => {
-            let observations = || run.calls.iter().filter_map(|call| call.observed());
-            let untold: BTreeSet<&str> = observations()
-                .filter(|observed| !observed.told.is_none_or(delivered))
-                .map(|observed| observed.path)
-                .collect();
-            seen.extend(observations().filter(|observed| !untold.contains(observed.path)));
-        }
+        ToolOutput::Code(run) => seen.extend(credited(
+            run.calls.iter().filter_map(|call| call.observed()),
+            delivered,
+        )),
         ToolOutput::Batch { entries, .. } => entries
             .iter()
             .filter_map(|entry| entry.output.as_ref())
             .for_each(|output| collect(output, delivered, seen)),
-        output => seen.extend(
-            output
-                .observed()
-                .filter(|observed| observed.told.is_none_or(delivered)),
-        ),
+        output => seen.extend(credited(output.observed().into_iter(), delivered)),
+    }
+}
+
+/// The observations of one run that count, in the layers [`seen_once_committed`] gives.
+fn credited<'o>(
+    observations: impl Iterator<Item = Observed<'o>>,
+    delivered: &dyn Fn(&str) -> bool,
+) -> Vec<Observed<'o>> {
+    let mut pending: Vec<Observed<'o>> = observations
+        .filter(|observed| observed.told.is_none_or(delivered))
+        .collect();
+    let mut credited: Vec<Observed<'o>> = Vec::new();
+    loop {
+        let (layer, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|observed| {
+            observed.after.is_none_or(|after| {
+                credited
+                    .iter()
+                    .any(|counted| counted.path == observed.path && counted.version == after)
+            })
+        });
+        if layer.is_empty() {
+            return credited;
+        }
+        credited.extend(layer);
+        pending = rest;
     }
 }
 

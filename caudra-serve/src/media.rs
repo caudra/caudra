@@ -867,6 +867,7 @@ mod tests {
             path: WORKBOOK_PATH.into(),
             media,
             before_media,
+            after: None,
             sheets: vec![SHEET.into()],
             changed: Vec::new(),
             more: 0,

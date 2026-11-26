@@ -38,13 +38,15 @@ const sheetCellSchema = z.strictObject({
 })
 /** The top left of one sheet as its cells show, in a range such as `A1:H20`. */
 const sheetPreviewSchema = z.strictObject({ sheet: z.string(), range: z.string(), rows: z.array(z.array(z.string())) })
-/** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read, and
- * `before_media.sha256` the version an edit started from. */
+/** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read,
+ * `before_media.sha256` the version an edit started from, `after` the version an earlier call of
+ * the same snippet left that the call compared the file with, and `tells` whether `text` tells
+ * what the other side changed. */
 export const sheetOutputSchema = z.strictObject({
   action: z.enum(["create", "open", "write", "set", "format", "read"]), path: z.string(), media: storedMediaSchema,
-  before_media: storedMediaSchema.optional(), sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(),
+  before_media: storedMediaSchema.optional(), after: mediaHashSchema.optional(), sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(),
   more: count.optional(), refused: z.array(sheetCellSchema).optional(), more_refused: count.optional(), copied_from: z.string().optional(),
-  preview: sheetPreviewSchema.optional(), text: z.string(),
+  preview: sheetPreviewSchema.optional(), text: z.string(), tells: z.boolean().optional(),
 })
 export const documentSchema = z.strictObject({
   url: z.string(),

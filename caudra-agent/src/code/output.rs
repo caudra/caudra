@@ -18,8 +18,9 @@ pub const CALL_SOURCE: &str = "code";
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
 /// The most bytes of what calls told of the other side's changes that a run's model text adds
-/// for answers the snippet did not print or return. When a call's told text does not fit, none
-/// of the run's calls on that file count as seen.
+/// for answers the snippet did not print or return. A call whose told text does not fit counts
+/// nothing as seen, and neither does a call of its run that compared the file with what only it
+/// left.
 pub const MAX_TOLD_BYTES: usize = 16 * 1024;
 const TOLD_LABEL: &str = "These calls found files changed since you last saw them. The snippet did not print or return their answers:";
 const UNTOLD_LABEL: &str =

@@ -200,9 +200,9 @@ impl SheetVersions {
 
 /// The version each workbook's last `sheet` call in `transcript` left or read, which is what a
 /// conversation taken back to an earlier point had seen there. `output` finds a call's stored
-/// output. A call counts as its commit counted it, only while the result's text holds what every
-/// call of its run on the workbook told. A turn-start reminder leaves no output, so a change one
-/// reported after the workbook's last call counts as unseen again.
+/// output. Each result counts what its commit counted, as [`seen_once_committed`] finds it from
+/// the result's text. A turn-start reminder leaves no output, so a change one reported after the
+/// workbook's last call counts as unseen again.
 pub fn retraced<'o>(
     transcript: &[HistoryItem],
     output: impl Fn(&str) -> Option<&'o ToolOutput>,
@@ -241,36 +241,36 @@ mod tests {
     const CALL: &str = "code-call";
     const CREATED: &[u8] = b"created";
     const WRITTEN: &[u8] = b"written";
+    const FIXED: &[u8] = b"fixed";
+    /// What no call of a run left.
+    const NEVER_LEFT: &[u8] = b"never left";
     /// What one call told and the result shows, and what another told that it does not.
     const TOLD: &str = "Q1!B2    1200 → 1350";
     const UNTOLD: &str = "Q1!C3    (empty) → 9";
 
-    /// A `code` run's call of `sheet` that left the workbook at `path` holding `contents`, telling
-    /// `told` of the other side's changes.
-    fn sheet_call(path: &str, contents: &[u8], told: Option<&str>) -> CodeCall {
-        CodeCall {
-            hosted: Some(Box::new(HostedResult {
-                output: Some(ToolOutput::Sheet(SheetOutput::left(path, contents, told))),
-                ..HostedResult::default()
-            })),
-            ..CodeCall::default()
-        }
-    }
-
-    fn code_run(calls: Vec<CodeCall>) -> ToolOutput {
+    /// A `code` run whose calls of `sheet` answered `outputs`, in the order the calls began.
+    fn code_run(outputs: Vec<SheetOutput>) -> ToolOutput {
         ToolOutput::Code(CodeOutput {
-            calls,
+            calls: outputs
+                .into_iter()
+                .map(|output| CodeCall {
+                    hosted: Some(Box::new(HostedResult {
+                        output: Some(ToolOutput::Sheet(output)),
+                        ..HostedResult::default()
+                    })),
+                    ..CodeCall::default()
+                })
+                .collect(),
             ..CodeOutput::default()
         })
     }
 
     /// A `code` run whose snippet created the workbook, then wrote to it.
     fn created_then_written() -> ToolOutput {
-        code_run(
-            [CREATED, WRITTEN]
-                .map(|contents| sheet_call(BOOK, contents, None))
-                .into(),
-        )
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None),
+            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+        ])
     }
 
     /// A transcript holding one committed result whose text is `content`.
@@ -323,55 +323,97 @@ mod tests {
     }
 
     /// A run's calls in the order they began, as calls running at once leave them: the first
-    /// began once the second had left the workbook changed, so it read that version and told
-    /// nothing, while the second told what changed. A call on another workbook told what the
-    /// result shows.
+    /// began once the second had left the workbook changed, so it compared the file with that
+    /// version and told nothing, while the second told what changed. A call on another workbook
+    /// told what the result shows.
     fn begun_after_a_later_call_left() -> ToolOutput {
         code_run(vec![
-            sheet_call(BOOK, WRITTEN, None),
-            sheet_call(BOOK, WRITTEN, Some(UNTOLD)),
-            sheet_call(OTHER_BOOK, CREATED, Some(TOLD)),
+            SheetOutput::left(BOOK, WRITTEN, None).after(WRITTEN),
+            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD)),
+            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)),
         ])
     }
 
-    /// What one result showing only [`TOLD`] counts as seen.
-    fn told_only() -> BTreeMap<String, MediaHash> {
-        BTreeMap::from([(OTHER_BOOK.to_owned(), MediaHash::of(CREATED))])
+    /// A run that first opened a workbook it had not seen, then, once the other side changed it,
+    /// told what changed since that version, which the result does not show.
+    fn first_seen_then_untold() -> ToolOutput {
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None),
+            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD)).after(CREATED),
+        ])
     }
 
-    /// A workbook counts nothing from a run whose result lacks what one of its calls on it told,
-    /// not even a call that began before that one, while another workbook's calls still count.
-    #[test]
-    fn a_run_counts_nothing_of_a_workbook_whose_told_text_the_result_lacks() {
-        let output = begun_after_a_later_call_left();
-
-        let seen: BTreeMap<String, MediaHash> =
-            seen_once_committed(&output, &|told| holds(TOLD, told))
-                .into_iter()
-                .map(|observed| (observed.path.to_owned(), observed.version.clone()))
-                .collect();
-
-        assert_eq!(seen, told_only());
+    /// A run whose calls each began before the one they started from: the first wrote over what
+    /// the second left, which wrote over what the third left.
+    fn each_begun_before_the_one_it_started_from() -> ToolOutput {
+        code_run(vec![
+            SheetOutput::left(BOOK, FIXED, None).after(WRITTEN),
+            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+            SheetOutput::left(BOOK, CREATED, None),
+        ])
     }
 
-    /// A conversation taken back to a result counts what committing that result counted.
-    #[test]
-    fn a_retraced_result_counts_what_its_commit_counted() {
-        let output = begun_after_a_later_call_left();
+    /// What committing `output` in a result whose text shows only [`TOLD`] counts as seen, and
+    /// what a conversation taken back to that result counts.
+    fn seen_once(
+        output: &ToolOutput,
+    ) -> (BTreeMap<String, MediaHash>, BTreeMap<String, MediaHash>) {
         let done = ToolDoneEvent {
             output: output.clone(),
             is_error: false,
             model_output: Some(TOLD.to_owned()),
             ..ToolDoneEvent::error(CALL.to_owned(), String::new())
         };
+        let versions = SheetVersions::default();
+        versions.see_all(History::default().record_results(slice::from_ref(&done)));
+        let restored = retraced(&committed(&done.composed_model_output()), |_| Some(output));
+        (versions.stored(), restored)
+    }
 
-        let counted: BTreeMap<String, MediaHash> = History::default()
-            .record_results(slice::from_ref(&done))
-            .into_iter()
+    /// A call counts once the result shows what it told and, when it compared the file with a
+    /// version an earlier call of its run left, once a counted call of the run left that version
+    /// of the file, whatever order the calls began in. A conversation taken back to the result
+    /// counts the same.
+    #[test_case(begun_after_a_later_call_left(), &[(OTHER_BOOK, CREATED)] ; "a_call_after_a_version_only_an_untold_call_left")]
+    #[test_case(first_seen_then_untold(), &[(BOOK, CREATED)] ; "a_workbook_first_seen_then_untold")]
+    #[test_case(
+        code_run(vec![
+            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+            SheetOutput::left(BOOK, CREATED, None),
+        ]),
+        &[(BOOK, WRITTEN)] ;
+        "a_call_begun_before_the_one_it_started_from"
+    )]
+    #[test_case(each_begun_before_the_one_it_started_from(), &[(BOOK, FIXED)] ; "a_chain_begun_in_reverse")]
+    #[test_case(
+        code_run(vec![
+            SheetOutput::left(BOOK, WRITTEN, None).after(NEVER_LEFT),
+            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)),
+        ]),
+        &[(OTHER_BOOK, CREATED)] ;
+        "an_after_no_call_left"
+    )]
+    #[test_case(code_run(vec![SheetOutput::left(BOOK, WRITTEN, None).after(WRITTEN)]), &[] ; "an_after_only_the_call_itself_left")]
+    #[test_case(
+        code_run(vec![
+            SheetOutput::left(OTHER_BOOK, CREATED, None),
+            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+        ]),
+        &[(OTHER_BOOK, CREATED)] ;
+        "an_after_another_workbook_left"
+    )]
+    fn a_result_counts_each_call_after_the_counted_call_it_started_from(
+        output: ToolOutput,
+        seen: &[(&str, &[u8])],
+    ) {
+        let seen: BTreeMap<String, MediaHash> = seen
+            .iter()
+            .map(|(path, contents)| ((*path).to_owned(), MediaHash::of(contents)))
             .collect();
-        let restored = retraced(&committed(&done.composed_model_output()), |_| Some(&output));
 
-        assert_eq!(counted, told_only());
-        assert_eq!(restored, counted);
+        let (counted, restored) = seen_once(&output);
+
+        assert_eq!(counted, seen);
+        assert_eq!(restored, seen);
     }
 }
