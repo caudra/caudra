@@ -101,13 +101,14 @@ function servedHere(url: URL | string): boolean {
 }
 
 /** A PNG of `scene` as the package restores it. Throws `NotDrawn` when restore would leave out an
- * element the file draws or the package fails, and `EmptyDrawing` when nothing is left to draw. */
+ * element the file draws or the package fails, and `EmptyDrawing` when nothing is left to draw:
+ * the export restores the scene again and deletes elements too small to see and texts with no text. */
 async function picture({ scene: { elements, background, files } }: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Blob> {
   const { exportScene, getNonDeletedElements, isInvisiblySmallElement, restoreElements } = await loadExcalidraw()
   const kept = await inPackage(() => getNonDeletedElements(restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings: true })))
   const lost = lostElements(elements, kept)
   if (lost) throw new NotDrawn(lost)
-  if (kept.every(isInvisiblySmallElement)) throw new EmptyDrawing()
+  if (kept.every((element) => isInvisiblySmallElement(element) || (element.type === "text" && element.text === ""))) throw new EmptyDrawing()
   const scale = (width: number, height: number) => pictureScale(width, height, pixels, side, enlarge)
   return inPackage(() =>
     exportScene({

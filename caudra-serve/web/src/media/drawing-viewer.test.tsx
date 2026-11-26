@@ -175,8 +175,11 @@ test("a picture that shows images as empty boxes says which, and keeps the drawi
   expect(shownDrawings.pictures[0].data.elements.map(({ id }) => id)).toEqual([BOX.id, "photo"])
 })
 
-test("a drawing with nothing left to draw says so", async () => {
-  mount(FILE_ITEM, snapshot(drawing([{ ...BOX, isDeleted: true }])))
+test.each([
+  ["a deleted box", { ...BOX, isDeleted: true }],
+  ["a text with no text", { ...BOX, id: "label", type: "text", text: "" }],
+])("a drawing of only %s says it is empty", async (_, element) => {
+  mount(FILE_ITEM, snapshot(drawing([element])))
   await settled(() => placeholder() === EMPTY_DRAWING)
 
   expect(shownDrawings.pictures).toEqual([])
