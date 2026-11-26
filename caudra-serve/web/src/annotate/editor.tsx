@@ -581,8 +581,9 @@ function Editor({ title, image, initial, limit = MAX_MARKS, confirmLabel, onConf
               }
               if (tool === "text") {
                 const label = labelAt(marks, point, touch)
-                if (label === null) setTyping({ at: point, text: "", index: null })
-                else editLabel(marks, label)
+                if (label !== null) editLabel(marks, label)
+                else if (marks.length >= limit) toast.error(fullMessage)
+                else setTyping({ at: point, text: "", index: null })
               } else if (tool === "select") {
                 const single = selected.length === 1 ? selected[0] : null
                 const grab = grabAt(list, single, point, reach(touch), bitmap, measureWith(drawing))

@@ -87,6 +87,9 @@ type Loaded = Shown | { key: string; error: string }
 
 let engine: Promise<unknown> | null = null
 let loads = 0
+/** Numbers the holds that going views put on prompts, so a view's second hold never replaces its
+ * first. */
+let holds = 0
 /** Every live view in the page, which hears of each save any of them makes: the file, by node and
  * absolute path, and the hash it has since. */
 const pageSaves = new Set<(file: string, hash: string) => void>()
@@ -207,13 +210,29 @@ export default function SheetViewer({
     toast.error(editsKept(item.title), { description: KEPT_HINT, action: open && { label: OPEN, onClick: open } })
   }
 
+  /** Holds every prompt, and asks before the page is left, until the save `released` waits for
+   * ends, then keeps the edits the file did not take. */
+  const holdUntilSaved = (released: Promise<Unsaved | null>) => {
+    const unregister = flushBeforeSend(EVERY_SESSION, `${gateKey}:${++holds}`, () =>
+      released.then((unsaved) => {
+        if (unsaved) throw new Error(unsavedReason(item.title, unsaved.error))
+      })
+    )
+    const stay = (event: BeforeUnloadEvent) => event.preventDefault()
+    window.addEventListener("beforeunload", stay)
+    void released.then((unsaved) => {
+      unregister()
+      window.removeEventListener("beforeunload", stay)
+      if (unsaved) keep(unsaved)
+    })
+  }
+
   useEffect(() => {
     if (model === null) return
     return () => {
-      void saver.release(model).then((unsaved) => {
-        if (unsaved) keep(unsaved)
-      })
+      const released = saver.release(model)
       model.free()
+      if (released) holdUntilSaved(released)
     }
   }, [model, saver])
 

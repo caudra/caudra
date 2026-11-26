@@ -124,7 +124,7 @@ export default function PlaybackNotes({
 
   const left = () => (changed ? changed() : setProbes((count) => count + 1))
   const failed = (error: unknown) => (changedSince(error) ? left() : setFailure(errorMessage(error)))
-  const report = (error: unknown) => (changedSince(error) ? left() : toast.error(isConflict(error) ? NOTES_NOT_SAVED : errorMessage(error)))
+  const report = (error: unknown) => (changedSince(error) ? left() : toast.error(errorMessage(error)))
 
   const hashOf = (at: string) => {
     let sha256 = hashes.current.get(at)
@@ -185,7 +185,13 @@ export default function PlaybackNotes({
         player instanceof HTMLVideoElement
           ? { name, sha256, media: "video" as const, duration, width: player.videoWidth, height: player.videoHeight }
           : { name, sha256, media: "audio" as const, duration }
-      await save(base, withTimedNote(kept, source, stretch, new Date().toISOString(), marks))
+      try {
+        await save(base, withTimedNote(kept, source, stretch, new Date().toISOString(), marks))
+      } catch (error) {
+        if (!isConflict(error)) throw error
+        toast.error(NOTES_NOT_SAVED)
+        return false
+      }
       return true
     })
     adding.current = turn.then(
@@ -206,8 +212,9 @@ export default function PlaybackNotes({
   }
   const add = () => {
     if (!player) return
-    setMarking({})
-    void addNote(markedStretch(marking, player.currentTime))
+    void addNote(markedStretch(marking, player.currentTime)).then((added) => {
+      if (added) setMarking({})
+    })
   }
 
   const markFrame = async () => {

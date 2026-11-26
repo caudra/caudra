@@ -18,7 +18,8 @@ export const EXPECTED_HASH_FIELD = "expected_hash"
  * features the save would drop. */
 export const SAVE_CONFLICTS: ReadonlySet<number> = new Set([412, 409])
 const PATH_FIELD = "path"
-const SHEET_ROUTE = "/sheet"
+/** The last part of the paths that read and save a workbook. */
+export const SHEET_ROUTE = "/sheet"
 const TREE_ROUTE = "/tree"
 const WRITE_ROUTE = "/write-bytes"
 const READ_ROUTE = /\/read$/

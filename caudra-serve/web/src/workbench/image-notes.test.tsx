@@ -5,14 +5,15 @@ import { toastsFromNow } from "#web/test/toasts"
 
 import type { Mark } from "@/annotate/marks"
 import { SIDECAR_FORMAT, SIDECAR_VERSION, describeSidecar, parseSidecar, sidecarPath, type Note, type Original, type Sidecar } from "@/annotate/sidecar"
-import { WITH_MARKS } from "@/composer/draft"
+import { UNSUPPORTED_IMAGE, WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { WorkbenchError } from "@/workbench/client"
 import type { ImageMedia } from "@/media/model"
 import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes-list"
+import { MARKS_FAILED } from "#web/annotate/render"
 import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import type { HostedWorkbench } from "./editors"
-import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notesName } from "./image-notes"
+import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notAttached, notesName } from "./image-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
 
@@ -26,6 +27,9 @@ const SESSION = "s1"
 const BITMAP = { width: 640, height: 480 }
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
 const MARKED_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
+const PNG_TYPE = "image/png"
+/** A kind of image the tab shows and the chat does not take. */
+const AVIF_TYPE = "image/avif"
 const ITEM: ImageMedia = { kind: "image", title: "photo.png", source: { type: "base64", data: "iVBORw0KGgo=", media_type: "image/png" } }
 const BOX = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 300, height: 80 } satisfies Mark
 const SECOND_BOX = { kind: "rect", color: "blue", size: "medium", x: 400, y: 300, width: 100, height: 50 } satisfies Mark
@@ -77,13 +81,13 @@ function sidecar(extra: Partial<Sidecar> = {}): Sidecar {
   }
 }
 
-/** A worktree whose image is `PATH` with hash `image`, with `notes` beside it as the text of its
- * notes file, or none. */
-function fakeClient(notes: string | null, image: string) {
+/** A worktree whose image is `PATH` with hash `image` and media type `type`, with `notes` beside it
+ * as the text of its notes file, or none. */
+function fakeClient(notes: string | null, image: string, type: string) {
   const bytes = (text: string) => new TextEncoder().encode(text).buffer
   return {
     read: mock(async (path: string) => {
-      if (path === PATH) return { status: 200, hash: image, etag: "", binary: true, contentType: "image/png", contentRange: null, bytes: PNG.slice().buffer }
+      if (path === PATH) return { status: 200, hash: image, etag: "", binary: true, contentType: type, contentRange: null, bytes: PNG.slice().buffer }
       if (notes === null) throw new WorkbenchError(MISSING, "missing")
       return { status: 200, hash: NOTES_HASH, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes: bytes(notes) }
     }),
@@ -93,8 +97,8 @@ function fakeClient(notes: string | null, image: string) {
 }
 
 /** `hash` is the image's hash as the tab was given it, and `image` its hash as a read finds it. */
-async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HASH, session = false } = {}) {
-  const client = fakeClient(notes, image)
+async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HASH, session = false, type = PNG_TYPE } = {}) {
+  const client = fakeClient(notes, image, type)
   const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
   const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
@@ -232,6 +236,23 @@ test.each<[string, string, string, Original, string[]]>([
   expect(words?.kind === "text" && words.text).toBe(describeSidecar(sidecar(), original))
 })
 
+test.each<[string, string | null, string, boolean, string[], string, string]>([
+  ["an image the chat does not take", JSON.stringify(sidecar()), AVIF_TYPE, true, [`photo.png${WITH_MARKS}`, notesName("photo.png")], "photo.png", UNSUPPORTED_IMAGE],
+  ["an image whose marks the browser cannot draw", JSON.stringify(sidecar()), PNG_TYPE, false, ["photo.png", notesName("photo.png")], `photo.png${WITH_MARKS}`, MARKS_FAILED],
+  ["an image with no notes that the chat does not take", null, AVIF_TYPE, true, [], "photo.png", UNSUPPORTED_IMAGE],
+])("attaching %s adds what the chat takes, and a toast names what it left out and why", async (_case, notes, media, drawn, attached, leftOut, reason) => {
+  const encode = spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done: BlobCallback, type?: string) => done(drawn ? new Blob([MARKED_PNG], { type }) : null))
+  restore.push(() => encode.mockRestore())
+  const { store } = await mount(notes, { session: true, type: media })
+  const shown = toastsFromNow()
+  const refusals = () => shown().filter(entry => "type" in entry && entry.type === "error")
+  await click(ATTACH_TO_CHAT)
+  await until(() => refusals().length > 0)
+
+  expect((store.getState().drafts[SESSION]?.attachments ?? []).map(item => item.name)).toEqual(attached)
+  expect(refusals()).toMatchObject([{ title: notAttached(leftOut), description: reason }])
+})
+
 test("a note's text saves over the hash the notes were read at once its field is left", async () => {
   const { client } = await mount(JSON.stringify(sidecar()))
   await type(1, EDITED_TEXT)
@@ -242,6 +263,20 @@ test("a note's text saves over the hash the notes were read at once its field is
   const [path, contents, hash] = client.write.mock.calls[0]!
   expect([path, hash]).toEqual([NOTES_PATH, NOTES_HASH])
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ notes: [{ ...sidecar().notes[0]!, text: EDITED_TEXT }] }))
+})
+
+test("Annotate while a note's text saves opens on the notes that save leaves, so saving the marks keeps the text and writes over its hash", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  let release = () => {}
+  client.write.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ hash: WRITTEN_HASH }) }))
+  await type(1, EDITED_TEXT)
+  await leave(1)
+  await click(ANNOTATE)
+  await act(async () => release())
+  await click(SAVE_NOTES)
+
+  expect(client.write.mock.calls.map(([, , hash]) => hash)).toEqual([NOTES_HASH, WRITTEN_HASH])
+  expect(parseSidecar(client.write.mock.calls[1]![1])?.sidecar.notes[0]?.text).toBe(EDITED_TEXT)
 })
 
 test("a note deleted while its text saves goes once the text is written, over the hash that write left", async () => {

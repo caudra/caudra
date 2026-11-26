@@ -12,7 +12,7 @@ import { MAX_PDF_BYTES, WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import type { PdfMedia } from "@/media/model"
 import { WorkbenchError } from "@/workbench/client"
-import { goNoteLabel } from "#web/annotate/notes-list"
+import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import type PdfViewer from "#web/media/pdf-viewer"
 import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
@@ -45,6 +45,7 @@ const SECOND_BOX = { kind: "rect", color: "blue", size: "medium", x: 50, y: 60, 
 /** `BOX` as the view draws it. */
 const SHOWN_BOX = [20, 40, 60, 80]
 const NOTE_TEXT = "the total is wrong"
+const EDITED_TEXT = "the total leaves out March"
 const CREATED = "2026-11-24T10:00:00.000Z"
 const ON_FIRST: Note = { id: "n1", text: NOTE_TEXT, created: CREATED, target: { type: "pdf", page: 1, box: { x: 10, y: 20, width: 30, height: 40 } }, marks: [BOX] }
 const ON_SECOND: Note = { id: "n2", created: CREATED, target: { type: "pdf", page: 2, box: { x: 50, y: 60, width: 20, height: 10 } }, marks: [SECOND_BOX] }
@@ -200,6 +201,25 @@ test("the editor on a page takes as many marks as the notes on the other pages l
     [2, MAX_MARKS - 1],
     [1, 1],
   ])
+})
+
+test("Annotate while a note's text saves opens on the notes that save leaves, so saving the marks keeps the text and writes over its hash", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  let release = () => {}
+  client.write.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve({ hash: WRITTEN_HASH }))))
+  const field = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(1)}"]`)!
+  await act(async () => {
+    field.focus()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, EDITED_TEXT)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => field.blur())
+  await click(ANNOTATE)
+  await act(async () => release())
+  await click(SAVE_NOTES)
+
+  expect(client.write.mock.calls.map(([, , hash]) => hash)).toEqual([NOTES_HASH, WRITTEN_HASH])
+  expect(parseSidecar(client.write.mock.calls[1]![1])?.sidecar.notes[0]?.text).toBe(EDITED_TEXT)
 })
 
 test("saving the notes on one page keeps those on the others", async () => {

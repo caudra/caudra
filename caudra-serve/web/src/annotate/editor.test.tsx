@@ -143,6 +143,19 @@ test.each<[string, number, number | undefined, string]>([
   expect(shown()).toMatchObject([{ type: "error", title: refusal }])
 })
 
+test("a label past the limit opens no field, and the editor says why, while a label already there still opens", async () => {
+  const label: Mark = { kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text: "first" }
+  const view = await mount([label], 1)
+  const shown = toastsFromNow()
+  view.click(view.button("Label"))
+  view.pointer("pointerdown", [300, 300])
+
+  expect(view.labelInput()).toBeNull()
+  expect(shown()).toMatchObject([{ type: "error", title: MARKS_FULL }])
+  view.pointer("pointerdown", [72, 72])
+  expect(view.labelInput()?.value).toBe("first")
+})
+
 test("markers count up with each click", async () => {
   const view = await mount()
   view.click(view.button("Numbered marker"))

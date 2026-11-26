@@ -141,8 +141,10 @@ export default function PdfNotes({
     const { canvas, view } = await pdf.draw(page)
     const picture = await canvasPicture(canvas, Number.POSITIVE_INFINITY)
     const source: PdfSource = { name, sha256, media: "pdf", pages: pdf.pages }
-    const elsewhere = sidecar?.notes.filter((note) => !onPage(note.target, page)) ?? []
-    setEditing({ picture, view, page, source, base: notes, initial: shownMarks(view, sidecarMarks(sidecar, page)), limit: marksLeft(elsewhere) })
+    const base = await settled()
+    const kept = base.kind === "read" ? base.sidecar : null
+    const elsewhere = kept?.notes.filter((note) => !onPage(note.target, page)) ?? []
+    setEditing({ picture, view, page, source, base, initial: shownMarks(view, sidecarMarks(kept, page)), limit: marksLeft(elsewhere) })
   }
 
   const saveEdited = async (opened: Editing, list: Mark[]) => {

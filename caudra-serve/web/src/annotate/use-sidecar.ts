@@ -11,6 +11,7 @@ import type { Workbench } from "#web/workbench/use-workbench"
 
 export const NOTES_NOT_SAVED = "The notes changed on disk, so Caudra did not save this change. Check them, then try again."
 export const UNREADABLE_CHANGE = "This change would leave the notes file unreadable, so Caudra did not save it."
+export const NEWER_NOTES_UNCHANGED = "A newer version of Caudra wrote these notes, so Caudra did not save this change."
 /** The refusals of a write over notes that changed, or of a first save where notes appeared. */
 const CONFLICTS: ReadonlySet<number> = new Set([409, 412])
 const NOT_FOUND = 404
@@ -28,10 +29,13 @@ export function isConflict(error: unknown): boolean {
 }
 
 /** The text of the notes file that holds `sidecar`. Throws why there is none when Caudra would not
- * read that file back, so a write of it never leaves the notes unreadable. */
+ * read that file back, or would read it as a newer Caudra's, so a write of it never leaves the
+ * notes unreadable or writes over notes a newer Caudra wrote. */
 function sidecarText(sidecar: Sidecar): string {
   const text = serializeSidecar(sidecar)
-  if (parseSidecar(text)) return text
+  const read = parseSidecar(text)
+  if (read?.readOnly) throw new Error(NEWER_NOTES_UNCHANGED)
+  if (read) return text
   throw new Error(sidecar.notes.length > MAX_MARKS ? NOTES_FULL : marksLeft(sidecar.notes) < 0 ? MARKS_FULL : UNREADABLE_CHANGE)
 }
 

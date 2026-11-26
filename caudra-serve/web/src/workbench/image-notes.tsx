@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
 import { annotated, describeSidecar, sidecarMarks, targetPhrase, withNoteText, withoutNote, type ImageSource } from "@/annotate/sidecar"
-import { MAX_ATTACHMENT_BYTES, WITH_MARKS, imageRefusal, textAttachment, type ImageAttachment } from "@/composer/draft"
+import { WITH_MARKS, draftRefusal, imageRefusal, textAttachment, type ImageAttachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
@@ -36,11 +36,16 @@ export function notesName(name: string): string {
   return `Notes on ${name}`
 }
 
+export function notAttached(name: string): string {
+  return `Could not attach ${name}`
+}
+
 /** An image file in a tab, with the notes kept beside it drawn over it. Annotate edits them in the
  * annotation editor and saves them to the notes file, never to the image. The list below the image
  * edits each note's text and deletes notes, and pointing at a note fades the marks of the others.
- * Attach to chat adds the image, the image with the notes drawn in when they were made on it as it
- * is now, and the notes in words. */
+ * Attach to chat adds the notes in words, the image when the chat takes it, and the image with the
+ * notes drawn in when they were made on it as it is now, each image while one message carries it.
+ * A toast names each image it could not attach, and why. */
 export default function ImageNotes({
   item,
   path,
@@ -94,7 +99,8 @@ export default function ImageNotes({
     })
     const source: ImageSource = { name, sha256, media: "image", width: bitmap.width, height: bitmap.height }
     bitmap.close()
-    setEditing({ picture, source, base: notes, initial: sidecarMarks(sidecar) })
+    const base = await settled()
+    setEditing({ picture, source, base, initial: sidecarMarks(base.kind === "read" ? base.sidecar : null) })
   }
 
   const saveEdited = async ({ source, base }: Editing, list: Mark[]) => {
@@ -111,19 +117,31 @@ export default function ImageNotes({
     const written = await settled()
     const kept = written.kind === "read" ? written.sidecar : null
     const { picture, hash: current, size } = await readPicture()
-    const refusal = imageRefusal({ size, type: picture.mimeType })
-    if (refusal) return toast.error(refusal)
     const original: ImageAttachment = { id: randomId(), kind: "image", name, size, ...picture }
     const matches = kept?.source.sha256 === current
     // Marks made on another version of the image would be drawn where they no longer belong.
     const list = matches ? kept.notes.flatMap((note) => note.marks) : []
-    const marked = list.length ? await withMarks(original, list) : null
-    const composite: ImageAttachment[] =
-      marked && original.size + marked.size <= MAX_ATTACHMENT_BYTES
-        ? [{ id: randomId(), kind: "image", name: `${name}${WITH_MARKS}`, size: marked.size, mimeType: marked.mimeType, data: marked.data }]
-        : []
     const described = kept ? [{ ...textAttachment(describeSidecar(kept, matches ? "matches" : "changed")), name: notesName(name) }] : []
-    addToChat(original, ...composite, ...described)
+    const images: ImageAttachment[] = []
+    const leftOut: { name: string; reason: string }[] = []
+    /** Takes `image` unless `refusal` says why not, or one message cannot carry it beside the notes
+     * and the images taken before it. */
+    const offer = (image: ImageAttachment, refusal: string | null) => {
+      const reason = refusal ?? draftRefusal({ text: "", attachments: [...images, image, ...described] })
+      if (reason) leftOut.push({ name: image.name, reason })
+      else images.push(image)
+    }
+    offer(original, imageRefusal({ size, type: picture.mimeType }))
+    if (list.length) {
+      const copy = `${name}${WITH_MARKS}`
+      await withMarks(original, list).then(
+        (marked) => offer({ id: randomId(), kind: "image", name: copy, size: marked.size, mimeType: marked.mimeType, data: marked.data }, null),
+        (error: unknown) => leftOut.push({ name: copy, reason: errorMessage(error) })
+      )
+    }
+    const attachments = [...images, ...described]
+    if (attachments.length) addToChat(...attachments)
+    for (const missing of leftOut) toast.error(notAttached(missing.name), { description: missing.reason })
   }
 
   const run = (action: () => Promise<unknown>) => () => {
