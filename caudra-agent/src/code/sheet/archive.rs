@@ -780,6 +780,26 @@ pub(super) mod tests {
     const NOTE_VML: &str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><v:shape id=\"_x0000_s1025\" type=\"#_x0000_t202\"><x:ClientData ObjectType=\"Note\"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>";
     const COMMENTS_PART: &str = "xl/comments1.xml";
     const COMMENTS: &str = "comments";
+    const IMAGES: &str = "images";
+    /// A sheet showing the picture its relationship names as its background.
+    const BACKGROUND_SHEET: &str = "<worksheet><picture r:id=\"rId1\"/></worksheet>";
+    /// Where an image is outside `xl/media/`, as its sheet's relationship names it and as a part.
+    const MOVED_IMAGE_TARGET: &str = "../other/picture1.png";
+    const MOVED_IMAGE_PART: &str = "xl/other/picture1.png";
+    const IMAGE_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+    const PNG_EXTENSION: &str = "png";
+    const PNG_TYPE: &str = "image/png";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    /// The package's thumbnail, which a file browser shows, and the relationship of the package
+    /// naming it.
+    const THUMBNAIL_PART: &str = "docProps/thumbnail.jpeg";
+    const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
+    const THUMBNAIL_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail";
+    const JPEG_EXTENSION: &str = "jpeg";
+    const JPEG_TYPE: &str = "image/jpeg";
+    const JPEG: &[u8] = b"\xff\xd8\xff";
 
     /// An archive holding `parts`, each a name and its contents.
     pub fn archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -918,6 +938,17 @@ pub(super) mod tests {
         parts: &[(&str, &[u8])],
         expected: &[&str],
     ) {
+        assert_eq!(inspect(&archive(parts)).unwrap(), expected);
+    }
+
+    /// A save drops every picture, and a sheet shows one only through a drawing, above, or a
+    /// relationship of the image type, which counts wherever its image is: here a sheet's
+    /// background. An image part nothing names shows on no sheet, nor does the package's
+    /// thumbnail, so neither counts, whatever content type gives it.
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(PNG_EXTENSION, PNG_TYPE)).as_bytes()), (SHEET_PART, BACKGROUND_SHEET.as_bytes()), (SHEET_RELATIONSHIPS, relationships(IMAGE_RELATIONSHIP, MOVED_IMAGE_TARGET).as_bytes()), (MOVED_IMAGE_PART, PNG)], &[IMAGES] ; "a_background_outside_the_media_folder")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(PNG_EXTENSION, PNG_TYPE)).as_bytes()), (MOVED_IMAGE_PART, PNG)], &[] ; "an_image_part_nothing_names")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(JPEG_EXTENSION, JPEG_TYPE)).as_bytes()), (PACKAGE_RELATIONSHIPS, relationships(THUMBNAIL_RELATIONSHIP, THUMBNAIL_PART).as_bytes()), (THUMBNAIL_PART, JPEG)], &[] ; "the_package_thumbnail")]
+    fn a_picture_counts_once_a_sheet_shows_it(parts: &[(&str, &[u8])], expected: &[&str]) {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }
 
