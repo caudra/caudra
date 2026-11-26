@@ -97,7 +97,7 @@ const counted = (count: number) => count.toLocaleString("en-US")
 export const TOO_LARGE = `it is over the ${DRAWING_LIMITS.bytes / 1024 / 1024} MiB limit for drawings`
 export const BYTE_ORDER = "it starts with a byte order mark, which the drawing module does not read"
 export const TOO_DEEP = `it nests lists and objects over ${DRAWING_LIMITS.depth} levels deep, which the drawing module does not read`
-export const LONE_SURROGATE = "it escapes half of a surrogate pair, which the drawing module does not read"
+export const LONE_SURROGATE = "it escapes one half of a surrogate pair without the other, which the drawing module does not read"
 export const NUMBER_RANGE = "it holds a number too large for a 64-bit float, which the drawing module does not read"
 export const NOT_DRAWING = "it is not an Excalidraw drawing"
 export const TOO_MANY_ELEMENTS = `it holds over ${counted(DRAWING_LIMITS.elements)} elements`

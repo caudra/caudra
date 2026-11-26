@@ -41,7 +41,7 @@ A file with several problems gets the first refusal below. Keys named like a fie
 2. `byteOrderMark`: its bytes start with EF BB BF.
 3. What `serde_json` refuses by default, anywhere in the file, in the order the text holds it:
    - `depth`: lists and objects nest over 127 levels deep, counting the file's own object.
-   - `loneSurrogate`: an escape of half a surrogate pair, in a key or a value. An escape from `\ud800` to `\udbff` must be followed at once by one from `\udc00` to `\udfff`, and one from `\udc00` to `\udfff` must follow one from `\ud800` to `\udbff` at once.
+   - `loneSurrogate`: an escape of one half of a surrogate pair without the other, in a key or a value. An escape from `\ud800` to `\udbff` must be followed at once by one from `\udc00` to `\udfff`, and one from `\udc00` to `\udfff` must follow one from `\ud800` to `\udbff` at once.
    - `numberRange`: a number a browser reads as Infinity or -Infinity, such as `1e309` or a 309-digit integer. A number whose magnitude is at least `2^1024 - 2^970` rounds to Infinity. A number that underflows, such as `1e-400`, reads as 0 and passes.
 
    The gate reads these from the text before it parses it. So a text that is also not JSON can get one of them where `serde_json` reports a syntax error first.
@@ -123,15 +123,15 @@ The checks and the estimate read each element as the pinned restore leaves it:
 `drawingWork` in `work.ts` is the formula. To reach its total bit for bit:
 
 - **Numbers:** compute in IEEE 754 binary64, in the order `work.ts` does.
-- **Parts:** each part sums its costs element by element, in file order over drawn elements. Each element's cost is multiplied by its draws before it is added. An image's file is priced once per file id, by its type, `bytes`, pixels, `inflated`, `scans`, `frames`, and `interlaced`.
+- **Parts:** each part sums its costs element by element, in file order over drawn elements. The estimate multiplies each element's cost by its draws before adding it, and prices an image's file once per file id, by its type, `bytes`, pixels, `inflated`, `scans`, `frames`, and `interlaced`.
 - **Font family:** a text with a legacy `font` takes the family its second word names, split at each space: `Virgil` 1, `Helvetica` 2, `Cascadia` 3, `Excalifont` 5, `Nunito` 6, `Assistant` 10, and 5 for any other word or none. Any other text takes its `fontFamily`, and null when it has none. Frame names and web embeds' labels draw in family 2.
 - **Fonts and glyphs:** after the elements, the `text` part adds what fonts and glyphs cost. Walk the draws in the order `drawCounts` makes them, and take each text, frame name, and web embed's label with the family and size `drawnText` gives it. `px` is that size times the picture's scale, and a cost at `px` is `min(most, max(least, px * pixel))`.
   - A font is a family at a size. Null and each number are different families, and numbers compare by value. The first draw in each font adds `newFont`.
-  - A code point is served when `drawing-fonts.json` lists it for the family. A family the file does not list, such as 2, serves none. CR and LF are skipped.
+  - A code point is served when `drawing-fonts.json` lists it for the family. A family the file does not list, such as 2, serves none. The estimate skips CR and LF.
   - Each draw of a code point adds `servedCharacter` or `unservedCharacter` at `px`, by whether it is served.
   - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
 - **Undrawn paths:** after the `text` part, `points` adds `restorePoint` times the points of every `line`, `draw`, `arrow`, and `freedraw` that is not drawn, counted as the file lists them.
-- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn, then the count of all elements, deleted ones included, times the length of the longest `index`, times `indexCharacter`.
+- **Restore work:** the estimate prices bindings over all elements, then twice over live ones, and elbow routes over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn, then the count of all elements, deleted ones included, times the length of the longest `index`, times `indexCharacter`.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
 - **Squares:** compute `x ** 2` as `x * x`.
@@ -150,7 +150,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
 - **Numbers:** compare by value, whether `serde_json` holds a number as an integer or a float. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
 - **What `serde_json` refuses:** a browser parses two kinds of text that `serde_json` refuses, and the gate refuses both (`loneSurrogate` and `numberRange` above):
-  - an escape of half a surrogate pair, such as `\ud800`
+  - an escape of one half of a surrogate pair without the other, such as `\ud800` alone
   - a number past the binary64 range, such as `1e309`
 
 ## Read-only
