@@ -49,6 +49,9 @@ const CPU_GRACE_SECONDS: u64 = 2;
 const ORPHANED_EXIT: i32 = 124;
 #[cfg(target_os = "linux")]
 const OWN_EXECUTABLE: &str = "/proc/self/exe";
+/// Whether an engine starts from the path of this binary, which an upgrade can remove, rather than
+/// from the running binary itself, as on Linux.
+const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
 /// mimalloc commits an arena of 1 GiB when it reserves one, unless told not to, and the memory
 /// cap counts committed memory, so the engine has it commit only what it uses.
 const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0")];
@@ -283,7 +286,17 @@ pub(super) fn run(
             }
         }
         Err(ProcessError::Timeout(_)) => Err(SheetError::TimeLimit(limits.time.as_secs())),
+        Err(ProcessError::Spawn(error)) => Err(unstarted(error, STARTS_FROM_PATH)),
         Err(error) => Err(failed(error)),
+    }
+}
+
+/// Why an engine did not start. No binary at the path it starts from is what an upgrade leaves,
+/// which a restart mends.
+fn unstarted(error: io::Error, from_path: bool) -> SheetError {
+    match from_path && error.kind() == io::ErrorKind::NotFound {
+        true => SheetError::Restart,
+        false => failed(ProcessError::Spawn(error)),
     }
 }
 
@@ -365,7 +378,23 @@ fn executable() -> Result<PathBuf, SheetError> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
+
+    #[test_case(io::ErrorKind::NotFound, true, true ; "a_binary_gone_from_its_path")]
+    #[test_case(io::ErrorKind::NotFound, false, false ; "the_running_binary_out_of_reach")]
+    #[test_case(io::ErrorKind::PermissionDenied, true, false ; "a_binary_it_may_not_run")]
+    fn an_engine_asks_for_a_restart_only_when_its_binary_is_gone(
+        kind: io::ErrorKind,
+        from_path: bool,
+        restart: bool,
+    ) {
+        assert_eq!(
+            unstarted(io::Error::from(kind), from_path) == SheetError::Restart,
+            restart
+        );
+    }
 
     #[test]
     fn a_job_waits_for_a_free_engine_no_longer_than_it_may() {

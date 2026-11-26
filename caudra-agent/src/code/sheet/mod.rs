@@ -135,7 +135,7 @@ pub enum SheetError {
     )]
     Busy,
     #[error(
-        "the Caudra binary on disk is a different version from the one running. Restart Caudra to compute workbooks"
+        "the Caudra binary on disk is missing or a different version from the one running. Restart Caudra to compute workbooks"
     )]
     Restart,
     #[error("grid text: {0}")]
