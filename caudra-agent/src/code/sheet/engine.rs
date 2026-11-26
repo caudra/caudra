@@ -45,7 +45,8 @@ pub fn run_in_process() {
 /// Where jobs run.
 #[derive(Clone, Debug)]
 pub enum Engine {
-    /// A process of this binary's [`ENGINE_COMMAND`], held to [`LIMITS`].
+    /// A process of this binary's [`ENGINE_COMMAND`], held to [`LIMITS`], once a place among the
+    /// engines this process runs at once is free. Engines for tests take no place.
     Own,
     /// This process, for tests. Debug builds only.
     #[cfg(debug_assertions)]
@@ -175,7 +176,7 @@ impl Engine {
 
     fn run(&self, job: Job, workbooks: &[&[u8]]) -> Response {
         match self {
-            Self::Own => process::run(process::own_command()?, &LIMITS, job, workbooks),
+            Self::Own => process::run_own(job, workbooks),
             #[cfg(debug_assertions)]
             Self::InProcess => answer(job, workbooks),
             #[cfg(debug_assertions)]

@@ -36,7 +36,7 @@ pub const LIMITS: Limits = Limits {
     memory: 1024 * 1024 * 1024,
 };
 pub(super) const MEBIBYTE: u64 = 1024 * 1024;
-/// The engines one process runs at once; a job past them waits for one to end.
+/// The engines [`run_own`] runs at once in one process; a job past them waits for one to end.
 const MAX_ENGINES: usize = 2;
 /// The stack a job runs on. IronCalc recurses through a formula's tree, and the deepest trees
 /// Excel's limits allow needed up to 16 MiB in debug and release builds, so a job gets four times
@@ -246,20 +246,32 @@ pub(super) fn request(limits: &Limits, job: Job) -> Result<Vec<u8>, SheetError> 
     }
 }
 
-/// Runs `job` on `workbooks` in a child process that `command` starts, held to `limits`.
-pub(super) fn run(
-    mut command: Command,
-    limits: &Limits,
-    job: Job,
-    workbooks: &[&[u8]],
-) -> Response {
+/// Runs `job` on `workbooks` in this binary's engine, held to [`LIMITS`], once one of the
+/// [`MAX_ENGINES`] places is free.
+pub(super) fn run_own(job: Job, workbooks: &[&[u8]]) -> Response {
+    let command = own_command()?;
+    let head = request(&LIMITS, job)?;
+    let _slot = SLOTS.take(LIMITS.time)?;
+    exchange(command, &LIMITS, &head, workbooks)
+}
+
+/// Runs `job` on `workbooks` in a child process that `command` starts, held to `limits`, for
+/// tests. It takes none of the places [`run_own`] waits for, so tests that run at once in one
+/// binary never spend a time limit waiting for one another. Debug builds only.
+#[cfg(debug_assertions)]
+pub(super) fn run(command: Command, limits: &Limits, job: Job, workbooks: &[&[u8]]) -> Response {
     let head = request(limits, job)?;
-    let _slot = SLOTS.take(limits.time)?;
+    exchange(command, limits, &head, workbooks)
+}
+
+/// Feeds the request `head` and `workbooks` to a child process that `command` starts, held to
+/// `limits`, and reads its answer.
+fn exchange(mut command: Command, limits: &Limits, head: &[u8], workbooks: &[&[u8]]) -> Response {
     let fed = bounded_process::run_fed(
         &mut command,
         limits.time,
         |stdin| {
-            if let Err(error) = frame::write(stdin, &head, workbooks) {
+            if let Err(error) = frame::write(stdin, head, workbooks) {
                 debug!(%error, "the spreadsheet engine took no request");
             }
         },
@@ -345,7 +357,7 @@ fn failed(error: impl ToString) -> SheetError {
 
 /// The command that starts this binary's engine. On Linux it names the running binary itself,
 /// which still works once the file on disk was replaced or deleted.
-pub(super) fn own_command() -> Result<Command, SheetError> {
+fn own_command() -> Result<Command, SheetError> {
     Ok(engine_command(executable()?))
 }
 
@@ -391,6 +403,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::code::sheet::engine::Engine;
+    use crate::code::sheet::engine::testing::{SHORT, created, slow};
 
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
@@ -428,6 +442,19 @@ mod tests {
         assert_eq!(slots.take(Duration::ZERO).err(), Some(SheetError::Busy));
         drop(taken);
         slots.take(Duration::ZERO).unwrap();
+    }
+
+    /// With every place this binary's engines wait for taken, an engine for tests still spends
+    /// its whole time limit on its job, as the time-limit tests need.
+    #[test]
+    fn an_engine_for_tests_takes_no_place() {
+        let _taken: Vec<Slot> = (0..MAX_ENGINES)
+            .map(|_| SLOTS.take(Duration::ZERO).unwrap())
+            .collect();
+        assert_eq!(
+            Engine::Entry(SHORT).open(&slow(&created())).err(),
+            Some(SheetError::TimeLimit(SHORT.time.as_secs()))
+        );
     }
 
     #[cfg(unix)]
