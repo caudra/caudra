@@ -241,7 +241,7 @@ Example: `const book = await sheet.create(\"reports/budget.xlsx\", { sheets: [\"
                     "sheets",
                     Type::List(&Type::Str),
                     Fallback::Null,
-                    "The sheets' names, in order: one `Sheet1` when left out.",
+                    "The sheets' names, in order: one `Sheet1` when left out. Up to 255 names Excel takes: 1 to 31 characters, none of `\\ / * ? : [ ]`, no `'` at either end, and no two that differ only in case.",
                 ),
             ],
             returns: Type::Dict,

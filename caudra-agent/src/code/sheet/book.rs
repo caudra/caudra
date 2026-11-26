@@ -1,7 +1,7 @@
 //! One workbook in IronCalc: loaded under the bounds, edited a cell at a time, recalculated, and
 //! saved back to `.xlsx` bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 
@@ -17,10 +17,15 @@ use super::address::{Rect, qualified, shown_sheet};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, Form};
 use super::{
-    MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NUMBER_FORMAT_CHARS, SheetError, archive,
+    MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
+    MAX_NUMBER_FORMAT_CHARS, SheetError, archive,
 };
 
 const BOOK_NAME: &str = "workbook";
+/// The characters Excel refuses anywhere in a sheet name.
+const FORBIDDEN_IN_SHEET_NAMES: [char; 7] = ['\\', '/', '*', '?', ':', '[', ']'];
+/// The character Excel refuses at either end of a sheet name.
+const SHEET_NAME_QUOTE: char = '\'';
 pub(super) const ENGINE_BYTES: &str = "the workbook's engine encoding";
 const UNDECODABLE: &str = "not a workbook in the engine's encoding";
 const LOCALE: &str = "en";
@@ -152,6 +157,30 @@ impl Book {
             .map_err(engine)?;
         }
         Ok(Self::of(model, Vec::new()))
+    }
+
+    /// Refuses `sheets` for a new workbook when they are more than [`MAX_NEW_SHEETS`], one is a
+    /// name Excel refuses, or two differ only in case, which [`Book::create`] would find only
+    /// after adding each sheet before it.
+    pub fn check_new_sheets(sheets: &[String]) -> Result<(), SheetError> {
+        if sheets.len() > MAX_NEW_SHEETS {
+            return Err(SheetError::TooManySheets);
+        }
+        let mut names = HashSet::with_capacity(sheets.len());
+        for name in sheets {
+            if name.is_empty()
+                || name.chars().nth(MAX_NEW_SHEET_NAME_CHARS).is_some()
+                || name.contains(FORBIDDEN_IN_SHEET_NAMES)
+                || name.starts_with(SHEET_NAME_QUOTE)
+                || name.ends_with(SHEET_NAME_QUOTE)
+            {
+                return Err(SheetError::SheetName(shown_sheet(name).into_owned()));
+            }
+            if !names.insert(name.to_uppercase()) {
+                return Err(SheetError::SameSheetName(name.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// The workbook in `bytes`, recalculated, once its archive passed the bounds and its formulas

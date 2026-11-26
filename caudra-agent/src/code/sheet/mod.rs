@@ -50,6 +50,12 @@ pub const MAX_GRID_BYTES: usize = 1024 * 1024;
 pub const MAX_EDIT_CELLS: usize = 20_000;
 /// The longest number format Excel takes.
 pub const MAX_NUMBER_FORMAT_CHARS: usize = 255;
+/// The most sheets a new workbook starts with: Excel's cap for a new workbook. IronCalc takes
+/// longer to add each sheet the more there are.
+pub const MAX_NEW_SHEETS: usize = 255;
+/// The longest sheet name a new workbook takes: Excel's limit. A workbook another program wrote
+/// may hold longer names.
+pub const MAX_NEW_SHEET_NAME_CHARS: usize = 31;
 /// The most cells one read returns.
 pub const MAX_READ_CELLS: usize = 5_000;
 /// The most text the cells of one read may hold, values and formulas together: no more than a
@@ -79,6 +85,14 @@ pub enum SheetError {
     TooManyEdits,
     #[error("a number format holds at most {MAX_NUMBER_FORMAT_CHARS} characters, as in Excel")]
     NumberFormatTooLong,
+    #[error("a new workbook starts with at most {MAX_NEW_SHEETS} sheets, as in Excel")]
+    TooManySheets,
+    #[error(
+        "{0:?} is not a sheet name Excel takes: a name holds 1 to {MAX_NEW_SHEET_NAME_CHARS} characters, none of them \\ / * ? : [ ], and does not start or end with '"
+    )]
+    SheetName(String),
+    #[error("the sheet name {0:?} comes twice; names that differ only in case name one sheet")]
+    SameSheetName(String),
     #[error(
         "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
     )]

@@ -230,13 +230,15 @@ impl SheetCall {
             _ => book(input.get(BOOK_FIELD))?,
         };
         let request = match action {
-            SheetAction::Create => Request::Create {
-                sheets: match input.get(SHEETS_FIELD) {
+            SheetAction::Create => {
+                let sheets = match input.get(SHEETS_FIELD) {
                     None | Some(Value::Null) => Vec::new(),
                     Some(sheets) => serde_json::from_value(sheets.clone())
                         .map_err(|_| invalid("sheets must be a list of names"))?,
-                },
-            },
+                };
+                Book::check_new_sheets(&sheets).map_err(|error| invalid(error.to_string()))?;
+                Request::Create { sheets }
+            }
             SheetAction::Open => Request::Open,
             SheetAction::Write => Request::Write {
                 at: string(input, AT_FIELD)?,
@@ -975,6 +977,7 @@ mod tests {
     use crate::code::sheet::engine::{Limits, OTHER_SIDE};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
+    use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::ToolDoneEvent;
 
@@ -1657,6 +1660,36 @@ mod tests {
                 .iter()
                 .all(|row| row.len() == PREVIEW_COLUMNS as usize)
         );
+    }
+
+    fn sheet_names(count: usize) -> Value {
+        json!(
+            (0..count)
+                .map(|index| format!("S{index}"))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    #[test_case(sheet_names(MAX_NEW_SHEETS + 1), SheetError::TooManySheets ; "past_the_bound")]
+    #[test_case(json!(["Q1", "q1"]), SheetError::SameSheetName("q1".to_owned()) ; "a_name_twice")]
+    #[test_case(json!([""]), SheetError::SheetName(String::new()) ; "an_empty_name")]
+    #[test_case(json!(["x".repeat(MAX_NEW_SHEET_NAME_CHARS + 1)]), SheetError::SheetName("x".repeat(MAX_NEW_SHEET_NAME_CHARS + 1)) ; "a_name_past_excels_limit")]
+    #[test_case(json!(["Q1:Q2"]), SheetError::SheetName("Q1:Q2".to_owned()) ; "a_name_with_a_colon")]
+    #[test_case(json!(["'Q1"]), SheetError::SheetName("'Q1".to_owned()) ; "a_name_starting_with_a_quote")]
+    fn a_create_refuses_sheets_excel_would_not_make(sheets: Value, expected: SheetError) {
+        let error = SheetCall::parse(&json!({"action": "create", "path": BOOK, "sheets": sheets}))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), invalid(expected.to_string()).to_string());
+    }
+
+    #[test]
+    fn a_create_makes_as_many_sheets_as_excel_starts_with() {
+        let project = Project::new();
+        let (output, _) = project
+            .call(json!({"action": "create", "path": BOOK, "sheets": sheet_names(MAX_NEW_SHEETS)}))
+            .unwrap();
+        assert_eq!(output.sheets.len(), MAX_NEW_SHEETS);
     }
 
     #[test]
