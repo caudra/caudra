@@ -87,6 +87,12 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   const card = chatOf(page, session).getByTestId("plan-ready")
   await expect(card).toContainText(PLAN_READY_TEXTS.title)
   await expectAttention(page, info, session, "plan")
+  const plan = chatOf(page, session).locator('.tool-output[data-card-kind="Markdown"]', { hasText: PLAN_READY_STEPS })
+  expect(await plan.evaluate((output) => getComputedStyle(output).fontSize === getComputedStyle(output.parentElement!).fontSize)).toBe(true)
+
+  await card.getByRole("button", { name: PLAN_READY_TEXTS.fold }).click()
+  await expect(card.getByTestId("plan-implement")).toBeHidden()
+  await card.getByRole("button", { name: PLAN_READY_TEXTS.unfold }).click()
 
   const start = await modelLogLength()
   await card.getByTestId("plan-implement").click()

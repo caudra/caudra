@@ -9,7 +9,7 @@
 }
 
 /* Prose reveals word by word; a block drawn whole, such as code or a table, fades in at once. */
-.markdown[data-streaming] > :not(p, ul, ol, blockquote, dl, h1, h2, h3, h4, h5, h6) {
+.markdown[data-streaming] > :not(:where(p, ul, ol, blockquote, dl, h1, h2, h3, h4, h5, h6)) {
   animation: stream-reveal 150ms ease-out;
 }
 
