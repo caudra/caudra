@@ -5,9 +5,9 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
-import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNKNOWN_TYPES } from "../client/src/drawing/scene"
+import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { readOnlyText, RESTORE_CUTS, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
@@ -33,7 +33,7 @@ const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 
 const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
 /** A filled square hatched with lines too thin and close together to draw in time. */
 const FINE_HATCH = { ...BOX, id: "hatch", width: 1000, height: 1000, backgroundColor: "#000000", fillStyle: "hachure", strokeWidth: 0.025 }
-/** A text whose font the pinned Excalidraw cannot read, so restoring the drawing leaves it out. */
+/** A text whose font the pinned Excalidraw cannot read, so restoring the drawing would leave it out. */
 const UNREAD_FONT = { id: "label", type: "text", x: 0, y: 120, text: "Old", font: 20 }
 const EMBED = { ...BOX, id: "site", type: "embeddable", x: 240, link: "https://example.com/" }
 const PHOTO = { id: "photo", type: "image", x: 0, y: 0, width: 1024, height: 768, fileId: "photo-file" }
@@ -284,7 +284,7 @@ test("a drawing in the project draws in a Files tab, read-only with why, and as 
   await expect(viewer.getByRole("img")).toHaveCount(0)
 
   await openInFiles(page, CUT_FILE)
-  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`${RESTORE_CUTS} 1 element: "${UNREAD_FONT.id}"`))
+  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`element "${UNREAD_FONT.id}" has a font ${UNACCEPTED}`))
   await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${UNREAD_FONT.id}"`)
   await expect(viewer.getByRole("img")).toHaveCount(0)
   expectFontsServed(fonts)
