@@ -645,7 +645,7 @@ mod tests {
         Unresolved, validate,
     };
     use super::*;
-    use crate::learning::apply::Evidence;
+    use crate::learning::apply::{Evidence, NO_EVIDENCE};
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::global::tests::rules;
@@ -678,6 +678,8 @@ mod tests {
     const INDEX_TOPIC: &str = "build";
     const INDEX_CUE: &str = "compile before a commit";
     const BROKEN_PROBLEM: &str = "# Problem: the build is slow\nNobody knows why.";
+    const READ_FILE: &str = "file:src/build.rs:3";
+    const UNREAD_FILE: &str = "file:src/gone.rs";
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -760,7 +762,8 @@ mod tests {
                 ..DreamReport::default()
             };
             let exists: HashSet<String> = shown.keys().cloned().collect();
-            validate(&report, shown, &exists, &self.evidence)
+            let files = HashSet::from([READ_FILE.to_owned()]);
+            validate(&report, shown, &exists, &self.evidence, &files)
         }
 
         fn body(&self, name: &str) -> Option<String> {
@@ -801,7 +804,13 @@ mod tests {
                 ..DreamReport::default()
             };
             let exists: HashSet<String> = self.shown().into_keys().collect();
-            let plan = validate(&report, &self.shown(), &exists, &self.evidence);
+            let plan = validate(
+                &report,
+                &self.shown(),
+                &exists,
+                &self.evidence,
+                &HashSet::new(),
+            );
             assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
             let stores = HashMap::from([(Place::Project, self.memory.clone())]);
             let dreamer = Dreamer {
@@ -1140,6 +1149,31 @@ mod tests {
         assert_eq!(plan.dropped[0].reason, problem::MALFORMED_PROBLEM);
     }
 
+    #[test_case("revise", READ_FILE, None ; "a_revision")]
+    #[test_case("confirm", READ_FILE, None ; "a_confirmation")]
+    #[test_case("retire", READ_FILE, Some(UNSUPPORTED) ; "never_a_retirement")]
+    #[test_case("revise", UNREAD_FILE, Some(NO_EVIDENCE) ; "not_a_file_git_does_not_track")]
+    fn a_tracked_file_backs_a_revision_or_a_confirmation(
+        op: &str,
+        file: &str,
+        dropped: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+
+        let plan = fixture.plan(
+            json!({"op": op, "name": KEPT, "content": REVISED_BODY, "evidence": [file]}),
+            &fixture.shown(),
+            &[],
+        );
+
+        let reasons: Vec<&str> = plan
+            .dropped
+            .iter()
+            .map(|dropped| dropped.reason.as_str())
+            .collect();
+        assert_eq!(reasons, Vec::from_iter(dropped));
+    }
+
     #[test]
     fn a_retire_on_a_failed_check_alone_is_refused() {
         let fixture = Fixture::new();
@@ -1259,7 +1293,7 @@ mod tests {
             ..DreamReport::default()
         };
         let exists: HashSet<String> = shown.keys().cloned().collect();
-        let plan = validate(&report, &shown, &exists, &fixture.evidence);
+        let plan = validate(&report, &shown, &exists, &fixture.evidence, &HashSet::new());
         let group = ChangeGroup {
             changes: plan.ops[0].changes.clone(),
             origin: EntryOrigin::Dream(1),

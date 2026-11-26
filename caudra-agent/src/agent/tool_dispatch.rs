@@ -11,7 +11,6 @@ use futures_lite::future;
 use serde_json::Value;
 use tracing::{Instrument, debug, error, info_span, warn};
 
-use super::aside::ASIDE_TOOLS_SPENT;
 use super::change_recording;
 use super::history::History;
 use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
@@ -934,8 +933,12 @@ async fn run_inner(
         .into()
     };
 
-    if ctx.call_allowance.is_spent() {
-        return done_error(ToolFailure::Denied, ASIDE_TOOLS_SPENT.into());
+    // A run's own tools, such as `structured_output`, are how it reports once
+    // its calls are spent.
+    if local.is_none()
+        && let Some(refusal) = ctx.call_allowance.refusal(name)
+    {
+        return done_error(ToolFailure::Denied, refusal.into());
     }
 
     // A registry entry is gated once its input parses, so a tool whose

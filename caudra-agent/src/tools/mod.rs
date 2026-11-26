@@ -133,6 +133,14 @@ impl ToolFilter {
         }
     }
 
+    /// Only the tools of `names` that `ceiling` admits, each call held to
+    /// [`Self::Reads`].
+    pub fn reads_among(names: &[&str], ceiling: &Self) -> Self {
+        Self::Only(names.iter().map(|name| (*name).to_owned()).collect())
+            .intersect(ceiling)
+            .reads_only()
+    }
+
     pub fn reads_only(self) -> Self {
         match self {
             Self::ReadOnly(inner) | Self::Reads(inner) => Self::Reads(inner),

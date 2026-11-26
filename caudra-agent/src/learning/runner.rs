@@ -1,7 +1,10 @@
 //! One learner or dreamer run: a headless, read-only child agent on its
 //! model job that reads what it is shown, corroborates it through `history`
-//! in `code`, and reports through `structured_output`. A run that reaches its budget is stopped and
-//! asked once more, with no tools left, for the report it can support so far.
+//! in `code` and the project's files, and reports through `structured_output`.
+//! Past its history calls or its file reads, each counted apart, its further
+//! calls of that kind are refused. A run that goes on calling, or reaches its
+//! token or time cap, is stopped and asked once more, with no tools left, for
+//! the report it can support so far.
 //! Its conversation never reaches the session:
 //! its history lives in memory only, its events reach the frontends only as
 //! [`LearnerActivity`] to watch live, and its transcript is kept with the run.
@@ -26,17 +29,21 @@ use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
 use crate::AgentMode;
 pub use crate::agent::budget::Spend;
-use crate::agent::budget::{Overrun, RunBudget};
+use crate::agent::budget::{CallAllowance, Overrun, RunBudget};
 use crate::agent::subagent::{TaskIdentity, TaskModel};
 use crate::agent::task_runner::{
     SubagentTaskRunner, TaskHostContext, TaskOutcome, TaskRequest, TaskRunner,
 };
 use crate::cancel::CancelToken;
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
-use crate::tools::{MEMORY_TOOL_NAME, ToolFilter};
+use crate::tools::{
+    FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
+    MEMORY_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
+    TOOL_OUTPUT_TOOL_NAME, ToolFilter,
+};
 use crate::types::{AgentEvent, EventSender};
 
-/// Tool calls one run may make before it is stopped.
+/// Tool calls one learner run may make besides its file reads.
 pub const MAX_TOOL_CALLS: usize = 40;
 /// Tokens one run may spend, as [`RunBudget`] counts them, before it is
 /// stopped.
@@ -45,6 +52,46 @@ pub const MAX_TOKENS: u64 = 300_000;
 pub const MAX_HISTORY_READS: usize = 12;
 /// `code` snippets one dream may run its reads in.
 const MAX_SNIPPETS: usize = 6;
+/// File and code reads one learner run may make: its digest spans many
+/// sessions, and checking where a few of their files and names live now
+/// takes a search and a read or two each.
+pub const MAX_LEARN_FILE_READS: usize = 30;
+/// File and code reads one dream may make: a search and a read or two for
+/// each of the six notes it rereads, and a few more.
+pub const MAX_DREAM_FILE_READS: usize = 20;
+/// Calls refused past an allowance before the run is stopped and asked for
+/// its report.
+const MAX_REFUSED_CALLS: usize = 3;
+/// The tools a learner or dreamer reads the project with, counted against a
+/// file-read allowance of their own so they never spend its history calls.
+pub const READ_TOOLS: &[&str] = &[
+    FILE_READ_TOOL_NAME,
+    FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME,
+    FILE_INDEX_TOOL_NAME,
+    SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME,
+    TOOL_OUTPUT_TOOL_NAME,
+];
+/// What a learner or dreamer may call, each call held to reads: `code` for
+/// history, `memory` for the notes, and [`READ_TOOLS`]. Narrower than a side
+/// question's [`ASIDE_TOOLS`](crate::agent::aside::ASIDE_TOOLS), since nobody
+/// watches these runs: no web tools, because they stay offline and web text
+/// is no evidence; no `shell`, because even its reads run commands; no
+/// `batch`, because its calls never reach the run's events, so they would
+/// escape the file-read allowance; and none of the tools that are no pure
+/// read or have no bearing on notes.
+pub const BACKGROUND_TOOLS: &[&str] = &[
+    CODE_TOOL_NAME,
+    MEMORY_TOOL_NAME,
+    FILE_READ_TOOL_NAME,
+    FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME,
+    FILE_INDEX_TOOL_NAME,
+    SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME,
+    TOOL_OUTPUT_TOOL_NAME,
+];
 /// The final turn may call `structured_output` and retry it once.
 const REPORT_BUDGET: RunBudget = RunBudget::new(2, MAX_TOKENS / 4);
 /// How long a run may take, its final report turn included.
@@ -55,6 +102,10 @@ pub const TOO_MANY_CALLS: &str = "the learner made too many tool calls";
 pub const TOO_MANY_TOKENS: &str = "the learner spent too many tokens";
 pub const TOO_LONG: &str = "the learner ran out of time to read history";
 pub const NO_REPORT: &str = "the learner sent no report";
+pub const CALLS_SPENT: &str = "This run has used its history calls. Report now through \
+`structured_output` from what you have read.";
+pub const FILE_READS_SPENT: &str = "This run has used its file and code reads. Report now through \
+`structured_output`, or settle the rest from history.";
 const REPORT_CALL_SUFFIX: &str = ":report";
 pub const REPORT_NOW: &str = "Your budget for reading history is spent and your tools are gone. \
 Report now through `structured_output` only what the references you already read support, and \
@@ -82,7 +133,7 @@ pub const LEARN: Job = Job {
     call_prefix: "learn:",
     purpose: ModelPurpose::Learn,
     schema: &OUTPUT_SCHEMA,
-    budget: RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS),
+    budget: RunBudget::new(MAX_TOOL_CALLS, MAX_TOKENS).with_reads(READ_TOOLS, MAX_LEARN_FILE_READS),
     report_now: REPORT_NOW,
 };
 
@@ -91,14 +142,15 @@ pub const DREAM: Job = Job {
     call_prefix: "dream:",
     purpose: ModelPurpose::Dream,
     schema: &DREAM_SCHEMA,
-    budget: RunBudget::counting_host_calls(MAX_HISTORY_READS + MAX_SNIPPETS, MAX_TOKENS / 2),
+    budget: RunBudget::counting_host_calls(MAX_HISTORY_READS + MAX_SNIPPETS, MAX_TOKENS / 2)
+        .with_reads(READ_TOOLS, MAX_DREAM_FILE_READS),
     report_now: DREAM_REPORT_NOW,
 };
 
-/// A session's task host narrowed to what a learner may do: `code` and
-/// `memory` only, no recall or memory nudges, no global notes it could copy
-/// into instructions, nobody to ask, history held to this project, and a task
-/// history of its own that nothing persists.
+/// A session's task host narrowed to what a learner or dreamer may do: the
+/// reads of [`BACKGROUND_TOOLS`] only, no recall or memory nudges, no global
+/// notes it could copy into instructions, nobody to ask, history held to this
+/// project, and a task history of its own that nothing persists.
 pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
@@ -109,9 +161,7 @@ pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
     host.jobs = None;
     host.plan = None;
     host.mode = Arc::new(|| AgentMode::Build);
-    host.tool_ceiling =
-        ToolFilter::Only(vec![CODE_TOOL_NAME.to_owned(), MEMORY_TOOL_NAME.to_owned()])
-            .intersect(&host.tool_ceiling);
+    host.tool_ceiling = ToolFilter::reads_among(BACKGROUND_TOOLS, &host.tool_ceiling);
     host
 }
 
@@ -176,6 +226,23 @@ pub struct Ran<R = Report> {
     /// The cap the learner reached, even when it reported on its own before
     /// the stop took hold.
     pub stopped: Option<&'static str>,
+    /// What the run spent before its final report turn, if it needed one.
+    pub tally: Tally,
+}
+
+/// What a run spent against its caps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Tokens as [`RunBudget`] counts them, unlike [`Ran::tokens`], which
+    /// counts every token billed.
+    pub fresh_tokens: u64,
+    /// Tool calls besides file reads, each call a `code` snippet made on the
+    /// host among them when the job counts those.
+    pub calls: usize,
+    /// The calls `code` snippets made on the host, such as history reads.
+    pub host_calls: usize,
+    pub file_reads: usize,
+    pub refused: usize,
 }
 
 /// The learner's host for its final turn: `structured_output` only.
@@ -201,6 +268,7 @@ pub async fn run<R: DeserializeOwned>(
     let (outcome, stopped) = watched
         .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
         .await;
+    let tally = watched.tally();
     let mut tokens = watched.budget.tokens().max(outcome.tokens_used);
     let (outcome, transcript) = match (stopped, outcome.success, &outcome.task_id) {
         (Some(_), false, Some(task_id)) => {
@@ -234,6 +302,7 @@ pub async fn run<R: DeserializeOwned>(
         tokens,
         transcript,
         stopped,
+        tally,
     }
 }
 
@@ -260,6 +329,7 @@ struct Watched<'a> {
     spend: &'a Spend,
     run_id: i64,
     budget: RunBudget,
+    allowance: CallAllowance,
     transcript: Option<String>,
 }
 
@@ -269,7 +339,18 @@ impl<'a> Watched<'a> {
             spend,
             run_id,
             budget,
+            allowance: CallAllowance::new(CALLS_SPENT, READ_TOOLS, FILE_READS_SPENT),
             transcript: None,
+        }
+    }
+
+    fn tally(&self) -> Tally {
+        Tally {
+            fresh_tokens: self.budget.tokens(),
+            calls: self.budget.calls(),
+            host_calls: self.budget.host_calls(),
+            file_reads: self.budget.read_calls(),
+            refused: self.allowance.refused(),
         }
     }
 
@@ -283,7 +364,10 @@ impl<'a> Watched<'a> {
     ) -> (TaskOutcome, Option<&'static str>) {
         let (events_tx, events_rx) = flume::unbounded();
         let (trigger, cancel) = CancelToken::new();
-        let runner = SubagentTaskRunner::new(host);
+        let runner = SubagentTaskRunner::new(Arc::new(TaskHostContext {
+            call_allowance: self.allowance.clone(),
+            ..TaskHostContext::clone(&host)
+        }));
         let task = runner.run(request, cancel, EventSender::new(events_tx, 0));
         let mut stopped = None;
         let mut trigger = Some(trigger);
@@ -327,6 +411,12 @@ impl<'a> Watched<'a> {
 
     async fn take(&mut self, event: AgentEvent) {
         self.budget.observe(&event);
+        if self.budget.calls_spent() {
+            self.allowance.spend();
+        }
+        if self.budget.reads_spent() {
+            self.allowance.spend_reads();
+        }
         match &event {
             AgentEvent::SubagentHistory { messages, .. } => {
                 self.transcript = serde_json::to_string(messages)
@@ -349,7 +439,12 @@ impl<'a> Watched<'a> {
             })));
     }
 
+    /// The cap that stops the run: calls it went on making once refused,
+    /// calls that got past the refusal, or its tokens.
     fn over(&self) -> Option<&'static str> {
+        if self.allowance.refused() > MAX_REFUSED_CALLS {
+            return Some(TOO_MANY_CALLS);
+        }
         self.budget.overrun().map(|overrun| match overrun {
             Overrun::ToolCalls => TOO_MANY_CALLS,
             Overrun::Tokens => TOO_MANY_TOKENS,
@@ -359,28 +454,179 @@ impl<'a> Watched<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use caudra_config::{DefaultEffect, FeatureFlags, PermissionsConfig};
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
     use crate::cancel::CancelMap;
+    use crate::permissions::PermissionManager;
     use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
-    use crate::tools::registry::Tool;
+    use crate::tools::registry::{Tool, ToolRegistry};
     use crate::tools::test_support::stub_ctx;
+    use crate::tools::{
+        BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME,
+        FileReadTracker, READ_ONLY_TOOL_RESTRICTED, SHELL_TOOL_NAME, TASK_TOOL_NAME, ToolContext,
+        WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME, native, standalone_tool_ctx,
+    };
+    use crate::types::ToolDoneEvent;
 
     const CALL_ID: &str = "learn:1";
+    const PROJECT: &str = "/tmp";
+    const NOTE: &str = "note.md";
+
+    fn host_of(base: &ToolContext) -> TaskHostContext {
+        let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
+        learner_host(TaskHostContext::from_tool_context(
+            base,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        ))
+    }
+
+    /// The context a learner's or dreamer's launched agent dispatches in,
+    /// over the native tools, its filter narrowed by the host's ceiling as
+    /// the launched agent narrows it.
+    fn background_ctx() -> (ToolContext, Arc<ToolRegistry>, CallAllowance) {
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig {
+                default: DefaultEffect::Allow,
+                rules: vec![],
+                ..Default::default()
+            },
+            PathBuf::from(PROJECT),
+            Arc::default(),
+        ));
+        let registry = Arc::new(ToolRegistry::new());
+        native::register(&registry, FeatureFlags::default()).unwrap();
+        let base = standalone_tool_ctx(
+            &AgentMode::Build,
+            &EventSender::new(flume::unbounded().0, 0),
+            CancelToken::none(),
+            permissions,
+            FileReadTracker::fresh(),
+            None,
+            Arc::clone(&registry),
+        );
+        let allowance = CallAllowance::new(CALLS_SPENT, READ_TOOLS, FILE_READS_SPENT);
+        let host = TaskHostContext {
+            call_allowance: allowance.clone(),
+            ..host_of(&base)
+        };
+        let mut ctx = host.chat_context(
+            CancelToken::none(),
+            EventSender::new(flume::unbounded().0, 0),
+            CALL_ID,
+        );
+        ctx.tool_filter =
+            ToolFilter::from_config(&ctx.config, &ctx.model, &[]).intersect(&host.tool_ceiling);
+        (ctx, registry, allowance)
+    }
+
+    fn dispatch(
+        ctx: &ToolContext,
+        registry: &ToolRegistry,
+        tool: &str,
+        input: Value,
+    ) -> ToolDoneEvent {
+        smol::block_on(tool_dispatch::run(
+            registry,
+            None,
+            CALL_ID.to_owned(),
+            tool,
+            &input,
+            ctx,
+            Emit::Silent,
+        ))
+    }
+
+    #[test]
+    fn background_runs_get_the_read_tools_held_to_reads() {
+        let ceiling = host_of(&stub_ctx(&AgentMode::Build)).tool_ceiling;
+
+        assert!(ceiling.admits_only_reads());
+        assert!(BACKGROUND_TOOLS.iter().all(|tool| ceiling.matches(tool)));
+        assert!(
+            READ_TOOLS
+                .iter()
+                .all(|tool| BACKGROUND_TOOLS.contains(tool))
+        );
+    }
+
+    #[test_case(FILE_WRITE_TOOL_NAME ; "file_write")]
+    #[test_case(FILE_EDIT_TOOL_NAME ; "file_edit")]
+    #[test_case(FILE_APPLY_PATCH_TOOL_NAME ; "file_apply_patch")]
+    #[test_case(SHELL_TOOL_NAME ; "shell")]
+    #[test_case(WEBSEARCH_TOOL_NAME ; "websearch")]
+    #[test_case(WEBFETCH_TOOL_NAME ; "webfetch")]
+    #[test_case(BATCH_TOOL_NAME ; "batch")]
+    #[test_case(TASK_TOOL_NAME ; "task")]
+    fn background_runs_never_get_a_tool_that_writes_or_leaves(tool: &str) {
+        let (ctx, registry, _) = background_ctx();
+
+        let done = dispatch(&ctx, &registry, tool, json!({}));
+
+        assert!(done.is_error);
+        assert!(!ctx.tool_filter.matches(tool));
+    }
+
+    #[test]
+    fn a_write_through_a_read_tool_is_refused() {
+        let (ctx, registry, _) = background_ctx();
+
+        let done = dispatch(
+            &ctx,
+            &registry,
+            MEMORY_TOOL_NAME,
+            json!({"command": "write", "path": NOTE, "content": NOTE}),
+        );
+
+        assert!(done.is_error);
+        let refused = done.output.as_text();
+        assert!(refused.contains(READ_ONLY_TOOL_RESTRICTED), "{refused}");
+    }
+
+    #[test]
+    fn file_reads_past_their_allowance_leave_history_calls() {
+        let (ctx, registry, allowance) = background_ctx();
+        allowance.spend_reads();
+
+        let done = dispatch(
+            &ctx,
+            &registry,
+            FILE_READ_TOOL_NAME,
+            json!({"filePath": NOTE}),
+        );
+
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), FILE_READS_SPENT);
+        assert_eq!(allowance.refusal(CODE_TOOL_NAME), None);
+    }
+
+    #[test]
+    fn history_calls_past_their_allowance_leave_file_reads() {
+        let (ctx, registry, allowance) = background_ctx();
+        allowance.spend();
+
+        let done = dispatch(
+            &ctx,
+            &registry,
+            MEMORY_TOOL_NAME,
+            json!({"command": "view"}),
+        );
+
+        assert_eq!(done.output.as_text(), CALLS_SPENT);
+        assert_eq!(allowance.refusal(FILE_READ_TOOL_NAME), None);
+    }
 
     #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
     #[test_case(json!({ "command": "read", "path": "note.md", "scope": "global" }) ; "read")]
     fn a_learner_reads_no_global_note(input: Value) {
-        let base = stub_ctx(&AgentMode::Build);
-        let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
-        let host = learner_host(TaskHostContext::from_tool_context(
-            &base,
-            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
-            Arc::new(|| AgentMode::Build),
-            Arc::new(CancelMap::new()),
-        ));
+        let host = host_of(&stub_ctx(&AgentMode::Build));
         let ctx = host.chat_context(
             CancelToken::none(),
             EventSender::new(flume::unbounded().0, 0),

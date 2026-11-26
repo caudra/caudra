@@ -569,6 +569,7 @@ impl Shared {
             tokens,
             transcript,
             stopped,
+            ..
         }) = ran
         else {
             return failed(TIMED_OUT.to_owned(), String::new(), 0, None);

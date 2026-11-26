@@ -35,6 +35,7 @@ use caudra_storage::{
     tool_outputs::ToolOutputStore,
 };
 
+use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, WarmerContext, subagent_mode};
 use super::favorites;
 use super::live_switch::{ConversationControl, SettingsChange};
@@ -567,6 +568,9 @@ pub struct Subagent {
     /// Recalled from on every prompt, with no memory view in its prompt.
     memory_store: Option<Arc<MemoryStore>>,
     recall_collections: Vec<GlobalStore>,
+    /// The launching context's, so a run held to a number of calls holds
+    /// its launched agent to them too.
+    call_allowance: CallAllowance,
 }
 
 impl Subagent {
@@ -971,6 +975,7 @@ impl Subagent {
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
+        .with_call_allowance(self.call_allowance.clone())
         .with_interrupt_source(interrupt_source)
         .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
@@ -2148,6 +2153,7 @@ fn build(
         closed: false,
         memory_store,
         recall_collections,
+        call_allowance: ctx.call_allowance.clone(),
     })
 }
 

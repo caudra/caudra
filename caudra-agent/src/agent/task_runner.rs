@@ -629,6 +629,8 @@ pub struct TaskHostContext {
     pub tool_ceiling: ToolFilter,
     pub profile_tool_policy: Arc<ProfileToolPolicy>,
     pub tool_name_aliases: Option<ToolNameAliases>,
+    /// Refuses the launched agent's calls once whoever runs it spends it.
+    pub call_allowance: CallAllowance,
 }
 
 /// What a session's [`AgentParams`] leaves for the agent loop to set per
@@ -685,6 +687,7 @@ impl TaskHostContext {
             tool_ceiling: params.tool_ceiling.clone(),
             profile_tool_policy: Arc::clone(&params.profile_tool_policy),
             tool_name_aliases: None,
+            call_allowance: CallAllowance::default(),
         }
     }
 
@@ -729,6 +732,7 @@ impl TaskHostContext {
             tool_ceiling: ctx.tool_ceiling.clone(),
             profile_tool_policy: Arc::clone(&ctx.profile_tool_policy),
             tool_name_aliases: ctx.tool_name_aliases.clone(),
+            call_allowance: ctx.call_allowance.clone(),
         }
     }
 
@@ -834,7 +838,7 @@ impl TaskHostContext {
             steering_order: Vec::new(),
             speculative: None,
             decision_focus: None,
-            call_allowance: CallAllowance::default(),
+            call_allowance: self.call_allowance.clone(),
         }
     }
 }

@@ -242,10 +242,10 @@ pub async fn run_aside(
 /// The allowlist, narrowed by the configuration and the session's ceiling,
 /// and held to calls that only read.
 fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
-    ToolFilter::Only(ASIDE_TOOLS.iter().map(|name| (*name).to_owned()).collect())
-        .intersect(&ToolFilter::from_config(&ctx.config, model, &[]))
-        .intersect(&ctx.tool_ceiling)
-        .reads_only()
+    ToolFilter::reads_among(
+        ASIDE_TOOLS,
+        &ToolFilter::from_config(&ctx.config, model, &[]).intersect(&ctx.tool_ceiling),
+    )
 }
 
 /// Relays the run's events, settling each request's spend on the way. Once

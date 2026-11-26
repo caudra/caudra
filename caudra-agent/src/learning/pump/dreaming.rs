@@ -29,7 +29,7 @@ use crate::decisions::memory_dream::{Bearing, NoteText, Relation};
 use crate::decisions::{DecisionFeature, Decisions};
 use crate::history::HistoryStore;
 use crate::learning::apply::{Contradiction, Dropped, RunCounts};
-use crate::learning::dream::anchors::Anchors;
+use crate::learning::dream::anchors::{self, Anchors};
 use crate::learning::dream::index::IndexGround;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
@@ -297,6 +297,35 @@ impl Shared {
         Ok(more)
     }
 
+    /// The file references `report` cites that name a file the project's
+    /// git tracks.
+    async fn cited_files(&self, report: &DreamReport) -> HashSet<String> {
+        let cited: Vec<String> = report
+            .cited()
+            .into_iter()
+            .filter(|reference| report::file_reference(reference).is_some())
+            .collect();
+        if cited.is_empty() {
+            return HashSet::new();
+        }
+        let root = self.root.clone();
+        smol::unblock(move || {
+            let paths: Vec<&str> = cited
+                .iter()
+                .filter_map(|reference| report::file_reference(reference))
+                .collect();
+            let tracked = anchors::tracked(&root, &paths);
+            cited
+                .iter()
+                .filter(|reference| {
+                    report::file_reference(reference).is_some_and(|path| tracked.contains(path))
+                })
+                .cloned()
+                .collect()
+        })
+        .await
+    }
+
     /// `picked` with what the project's tracked files say of the code each
     /// note whose check failed names.
     async fn with_code_facts(&self, mut picked: Vec<Candidate>, notes: &[Note]) -> Vec<Candidate> {
@@ -428,8 +457,9 @@ impl Shared {
                 );
             }
         };
+        let files = self.cited_files(&report).await;
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
-        let mut plan = report::validate(&report, &shown, &exists, &evidence);
+        let mut plan = report::validate(&report, &shown, &exists, &evidence, &files);
         let (index, index_dropped) = dream::index::validate(&report, index);
         plan.index = index;
         let stores: HashMap<Place, Arc<MemoryStore>> =

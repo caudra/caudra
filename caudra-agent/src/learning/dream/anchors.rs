@@ -38,7 +38,7 @@ const SYMBOL_SEPARATOR: &str = "::";
 const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', ')', '('];
 
 static SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").expect("span regex"));
-static LINE_SUFFIX: LazyLock<Regex> =
+pub(super) static LINE_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?::\d+(?:-\d+)?)+$").expect("line suffix regex"));
 static HASH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[0-9a-f]{7,40}\b").expect("hash regex"));
@@ -77,7 +77,11 @@ const MAX_FACT_FILES: usize = 3;
 const CALL_SUFFIX: &str = "()";
 /// What a branch name holds and a code name never does.
 const BRANCH_MARKS: &[char] = &['-', '/'];
-const GREP_SEPARATOR: char = '\0';
+const NUL: char = '\0';
+const LITERAL_PATHSPECS: &str = "--literal-pathspecs";
+const LS_FILES: &str = "ls-files";
+const NUL_SEPARATED: &str = "-z";
+const END_OF_OPTIONS: &str = "--";
 
 /// Whether `body` says something that goes stale on its own: a commit hash,
 /// a work-in-progress status, or a version number.
@@ -316,7 +320,7 @@ pub fn code_facts(root: &Path, body: &str) -> Vec<String> {
     let hits: Vec<(&str, &str)> = found
         .lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(3, GREP_SEPARATOR);
+            let mut fields = line.splitn(3, NUL);
             let path = fields.next()?;
             Some((path, fields.nth(1)?))
         })
@@ -349,6 +353,27 @@ fn fact(name: &str, hits: &[(&str, &str)]) -> String {
         (false, _) => format!("`{name}` is defined in {}", listed(&defined)),
         (true, false) => format!("`{name}` appears in {}", listed(&appears)),
         (true, true) => format!("`{name}` appears nowhere in the tracked files"),
+    }
+}
+
+/// Of `paths`, each from `root`, the files git tracks there. Empty when
+/// `root` is no repository.
+pub fn tracked(root: &Path, paths: &[&str]) -> HashSet<String> {
+    if paths.is_empty() || !root.join(".git").exists() {
+        return HashSet::new();
+    }
+    let mut args = vec![LITERAL_PATHSPECS, LS_FILES, NUL_SEPARATED, END_OF_OPTIONS];
+    args.extend_from_slice(paths);
+    match Git::offline(root).read(LS_FILES, &args) {
+        Ok(listed) => listed
+            .split(NUL)
+            .filter(|file| paths.contains(file))
+            .map(str::to_owned)
+            .collect(),
+        Err(error) => {
+            warn!(%error, "cited files not checked");
+            HashSet::new()
+        }
     }
 }
 

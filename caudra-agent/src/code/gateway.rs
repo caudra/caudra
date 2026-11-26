@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use async_lock::Mutex as AsyncMutex;
-use caudra_config::ToolKey;
+use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use futures_lite::future;
@@ -44,7 +44,6 @@ use super::runner::{
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
-use crate::agent::aside::ASIDE_TOOLS_SPENT;
 use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
@@ -703,13 +702,11 @@ impl Gateway {
     }
 
     /// Refuses a call once the run has used its tool calls, before it shows as a row or counts.
+    /// A host call counts as one of `code`'s, never as a read tool's.
     fn within_allowance(&self) -> Result<(), ScriptError> {
-        match self.0.ctx.call_allowance.is_spent() {
-            true => Err(ScriptError::new(
-                ScriptErrorKind::Permission,
-                ASIDE_TOOLS_SPENT,
-            )),
-            false => Ok(()),
+        match self.0.ctx.call_allowance.refusal(CODE_TOOL_NAME) {
+            Some(refusal) => Err(ScriptError::new(ScriptErrorKind::Permission, refusal)),
+            None => Ok(()),
         }
     }
 
@@ -1322,6 +1319,7 @@ mod tests {
 
     use super::*;
     use crate::AgentMode;
+    use crate::agent::aside::ASIDE_TOOLS_SPENT;
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
     use crate::automation::testing::AutomationFixture;
     use crate::code::CodeSession;
