@@ -106,9 +106,9 @@ function startEngine(): Promise<unknown> {
 
 /** A workbook in IronCalc, with the cells the call left shown while it loads. A `live` workbook is
  * the file as it is on disk: the view saves the person's edits to it, tells `onEdit` once it holds
- * edits the file lacks, and reloads the file when it changes. Until a save goes through, it also
- * says why the server would refuse to save the workbook it loaded. Any other workbook is read-only.
- * While not `shown`, the view keeps the workbook and its edits but draws no grid.
+ * edits the file lacks, and reloads the file when it changes. Any other workbook is read-only. The
+ * view says why the server would refuse to save the workbook it loaded, for a live one until a save
+ * goes through. While not `shown`, the view keeps the workbook and its edits but draws no grid.
  *
  * Beside the grid, the view lists the changes of the latest turn that wrote the workbook, or, for a
  * stored version, of the turn that left it, and a live view offers to revert them. Ask about
@@ -407,7 +407,7 @@ export default function SheetViewer({
                 ? AGENT_EDITING
                 : savedText(save)
   const revert = writes === null || live === null || model === null ? null : revertCheck(writes.outputs, { phone, agent: locked, unsaved: holding, disk: saver.version || null })
-  const saveRefused = workbook !== null && saver.version === workbook.hash ? workbook.saveRefused : ""
+  const saveRefused = workbook !== null && (live === null || saver.version === workbook.hash) ? workbook.saveRefused : ""
   const noted = notes !== undefined && live !== null
   return (
     <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">

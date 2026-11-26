@@ -47,6 +47,7 @@ import {
   NOTES_STALE,
   ON_A_PHONE,
   OPEN,
+  READ_ONLY,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
@@ -165,8 +166,10 @@ function inApp(node: ReactNode) {
   )
 }
 
-function workbook(dropped = ""): Response {
-  return new Response(new Uint8Array(LOADED), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_DROPPED_HEADER]: dropped } })
+function workbook(dropped = "", saveRefused = ""): Response {
+  return new Response(new Uint8Array(LOADED), {
+    headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_DROPPED_HEADER]: dropped, [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(saveRefused) },
+  })
 }
 
 /** Answers each request with the next of `replies`, the first once `release` runs. */
@@ -444,6 +447,17 @@ test("the features the engine left out are named", async () => {
   await settled(() => engine() !== null)
 
   expect(status()).toBe(`${SHOWN_WITHOUT} ${DROPPED}`)
+})
+
+test.each<[string, SheetMedia, string]>([
+  ["a stored version", ITEM, STORED_VERSION],
+  ["a worktree file opened read-only", FILE_ITEM, READ_ONLY],
+])("%s says why the server would refuse to save it, and stays read-only", async (_name, item, reason) => {
+  serve(workbook("", SAVE_REFUSAL)).release()
+  mount(item)
+  await settled(() => engine() !== null)
+
+  expect([refusedSave(), status(), canEdit()]).toEqual([`${SAVE_REFUSED} ${SAVE_REFUSAL}.`, reason, false])
 })
 
 test("a workbook that did not load says why, and Retry loads it again", async () => {
