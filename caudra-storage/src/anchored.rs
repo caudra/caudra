@@ -121,7 +121,8 @@ mod imp {
     use std::path::Component;
 
     use rustix::fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, Stat, mkdirat, open, openat, renameat, statat,
+        unlinkat,
     };
     use rustix::io::Errno;
 
@@ -144,6 +145,9 @@ mod imp {
     const FOLDER_MODE: Mode = Mode::RWXU;
     const FILE_MODE: u32 = 0o666;
     const STAGE_PREFIX: &str = ".caudra-sync-";
+    /// How long after its last write a staged file counts as left behind:
+    /// far longer than a replace takes.
+    const STALE_STAGE_MS: i64 = 60_000;
     const MILLIS_PER_SECOND: i64 = 1_000;
     const NANOS_PER_MILLI: i64 = 1_000_000;
 
@@ -233,13 +237,51 @@ mod imp {
 
     pub(super) fn unlink(dir: &AnchoredDir, parts: &[&str]) -> io::Result<()> {
         let (parent, name) = parent(dir, parts, false)?;
-        Ok(unlinkat(&parent, name, AtFlags::empty())?)
+        unlinkat(&parent, name, AtFlags::empty())?;
+        parent.sync_all()
+    }
+
+    /// Folder `path` below the notes folder, `""` for the notes folder.
+    fn folder(dir: &AnchoredDir, path: &str) -> io::Result<File> {
+        let mut current = open_dir(dir, false)?;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            current = child(&current, OsStr::new(name), false)?;
+        }
+        Ok(current)
+    }
+
+    fn modified_ms(stat: &Stat) -> i64 {
+        stat.st_mtime
+            .saturating_mul(MILLIS_PER_SECOND)
+            .saturating_add(stat.st_mtime_nsec as i64 / NANOS_PER_MILLI)
+    }
+
+    /// Removes `name` from `folder` when it is a file a replace staged and
+    /// left behind as its process died.
+    fn sweep_stage(folder: &File, name: &OsStr, path: &str) {
+        let Ok(stat) = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return;
+        };
+        let stale = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+            && modified_ms(&stat).saturating_add(STALE_STAGE_MS)
+                < jiff::Timestamp::now().as_millisecond();
+        if stale && let Err(error) = unlinkat(folder, name, AtFlags::empty()) {
+            tracing::warn!(file = %path, %error, "a staged memory note left behind stays");
+        }
     }
 
     pub(super) fn list(dir: &AnchoredDir) -> io::Result<Vec<MemoryFileStat>> {
         let mut files = Vec::new();
-        let mut pending = vec![(open_dir(dir, false)?, String::new())];
-        while let Some((folder, prefix)) = pending.pop() {
+        let mut pending = vec![String::new()];
+        while let Some(prefix) = pending.pop() {
+            let folder = match folder(dir, &prefix) {
+                Ok(folder) => folder,
+                Err(error) if prefix.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(directory = %prefix, %error, "memory notes directory skipped");
+                    continue;
+                }
+            };
             for entry in Dir::read_from(&folder)? {
                 let entry = entry?;
                 let bytes = entry.file_name().to_bytes();
@@ -247,34 +289,27 @@ mod imp {
                     continue;
                 };
                 if hidden(name) {
+                    if name.starts_with(STAGE_PREFIX) {
+                        sweep_stage(&folder, OsStr::from_bytes(bytes), name);
+                    }
                     continue;
                 }
                 let path = match prefix.is_empty() {
                     true => name.to_owned(),
                     false => format!("{prefix}/{name}"),
                 };
-                let stat = match rustix::fs::statat(
-                    &folder,
-                    OsStr::from_bytes(bytes),
-                    AtFlags::SYMLINK_NOFOLLOW,
-                ) {
-                    Ok(stat) => stat,
-                    Err(Errno::NOENT) => continue,
-                    Err(errno) => return Err(errno.into()),
-                };
+                let stat =
+                    match statat(&folder, OsStr::from_bytes(bytes), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => stat,
+                        Err(Errno::NOENT) => continue,
+                        Err(errno) => return Err(errno.into()),
+                    };
                 match FileType::from_raw_mode(stat.st_mode) {
-                    FileType::Directory => match child(&folder, OsStr::new(name), false) {
-                        Ok(opened) => pending.push((opened, path)),
-                        Err(error) => {
-                            tracing::warn!(directory = %path, %error, "memory notes directory skipped")
-                        }
-                    },
+                    FileType::Directory => pending.push(path),
                     FileType::RegularFile => files.push(MemoryFileStat {
                         name: path,
                         size: u64::try_from(stat.st_size).unwrap_or(u64::MAX),
-                        modified_ms: (stat.st_mtime as i64)
-                            .saturating_mul(MILLIS_PER_SECOND)
-                            .saturating_add(stat.st_mtime_nsec as i64 / NANOS_PER_MILLI),
+                        modified_ms: modified_ms(&stat),
                     }),
                     _ => {}
                 }
@@ -389,9 +424,10 @@ mod imp {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::ErrorKind;
     use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
 
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -404,6 +440,8 @@ mod tests {
     const BODY: &str = "# Deploy\nFrom main.";
     const SECRET: &str = "secret";
     const LIMIT: u64 = 1024;
+    const STAGED: &str = ".caudra-sync-left";
+    const LONG_AGO: Duration = Duration::from_secs(3_600);
 
     fn anchored() -> (TempDir, AnchoredDir) {
         let root = tempdir().expect("root");
@@ -497,5 +535,21 @@ mod tests {
         let (_root, dir) = anchored();
         assert!(dir.list().expect("list").is_none());
         assert!(!dir.exists().expect("exists"));
+    }
+
+    #[test_case(LONG_AGO, false ; "a_stage_left_behind_goes")]
+    #[test_case(Duration::ZERO, true ; "a_stage_being_written_stays")]
+    fn a_listing_sweeps_only_a_stage_left_behind(age: Duration, kept: bool) {
+        let (_root, dir) = anchored();
+        dir.replace(NAME, BODY.as_bytes()).expect("replace");
+        let stage = dir.path().join(STAGED);
+        File::create(&stage)
+            .and_then(|file| file.set_modified(SystemTime::now() - age))
+            .expect("stage");
+
+        let listed = dir.list().expect("list").expect("folder");
+
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(stage.exists(), kept);
     }
 }
