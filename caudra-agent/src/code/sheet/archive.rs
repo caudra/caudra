@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::mem;
 
+use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
@@ -555,11 +557,9 @@ fn anything_drawn(
 /// Whether the drawing part holding `markup` places something on a sheet. Markup that does not
 /// read counts, as what it would draw is unknown.
 fn draws(markup: impl BufRead) -> bool {
-    let mut reader = Reader::from_reader(markup);
-    let mut buffer = Vec::new();
+    let mut markup = Markup::new(markup);
     loop {
-        buffer.clear();
-        match reader.read_event_into(&mut buffer) {
+        match markup.next_event() {
             Ok(Event::Eof) => return false,
             Ok(Event::Start(element) | Event::Empty(element))
                 if DRAWN.contains(&element.local_name().as_ref()) =>
@@ -633,18 +633,57 @@ fn each_element(
     markup: impl BufRead,
     mut seen: impl FnMut(&BytesStart) -> Result<(), SheetError>,
 ) -> Result<(), SheetError> {
-    let mut reader = Reader::from_reader(markup);
-    let mut buffer = Vec::new();
+    let mut markup = Markup::new(markup);
     loop {
-        buffer.clear();
-        match reader
-            .read_event_into(&mut buffer)
+        match markup
+            .next_event()
             .map_err(|error| unreadable(part, &error))?
         {
             Event::Eof => return Ok(()),
             Event::Start(element) | Event::Empty(element) => seen(&element)?,
             _ => {}
         }
+    }
+}
+
+/// The markup of an XML part, read one event at a time. quick-xml's reader answers
+/// [`Event::Eof`] where markup ends inside an element as where it ends whole, so this one counts
+/// the elements still open and refuses a part cut short.
+struct Markup<R> {
+    reader: Reader<R>,
+    buffer: Vec<u8>,
+    open: usize,
+    /// The name of the element that holds the others.
+    outermost: String,
+}
+
+impl<R: BufRead> Markup<R> {
+    fn new(markup: R) -> Self {
+        Self {
+            reader: Reader::from_reader(markup),
+            buffer: Vec::new(),
+            open: 0,
+            outermost: String::new(),
+        }
+    }
+
+    fn next_event(&mut self) -> quick_xml::Result<Event<'_>> {
+        self.buffer.clear();
+        let event = self.reader.read_event_into(&mut self.buffer)?;
+        match &event {
+            Event::Start(element) => {
+                if self.open == 0 {
+                    self.outermost = element.name().as_ref().to_owned();
+                }
+                self.open += 1;
+            }
+            Event::End(_) => self.open -= 1,
+            Event::Eof if self.open > 0 => {
+                return Err(IllFormedError::MissingEndTag(mem::take(&mut self.outermost)).into());
+            }
+            _ => {}
+        }
+        Ok(event)
     }
 }
 
@@ -813,6 +852,9 @@ pub(super) mod tests {
     const DRAWING_RELATIONSHIPS: &str = "xl/drawings/_rels/drawing1.xml.rels";
     /// Markup that ends inside a tag.
     const UNREADABLE_MARKUP: &str = "<Relationships><";
+    /// Markup that ends inside the element it opens.
+    const CUT_SHORT_MARKUP: &str = "<Relationships>";
+    const END_TAG_START: &str = "</";
     /// A reference to an entity that no part declares.
     const UNKNOWN_ENTITY: &str = "&bogus;";
 
@@ -850,6 +892,12 @@ pub(super) mod tests {
     /// The entry giving the parts with `extension` the content type `kind`.
     fn default_entry(extension: &str, kind: &str) -> String {
         format!("<Default Extension=\"{extension}\" ContentType=\"{kind}\"/>")
+    }
+
+    /// `markup` without its last end tag, as a part cut short after its last whole element.
+    fn cut_short(mut markup: String) -> String {
+        markup.truncate(markup.rfind(END_TAG_START).unwrap());
+        markup
     }
 
     #[test_case(MOVED_SHEET_TARGET, MOVED_SHEET_PART ; "from_xl")]
@@ -955,6 +1003,7 @@ pub(super) mod tests {
     #[test_case(&[(COMMENTS_PART, b"<comments/>"), (VML_PART, NOTE_VML.as_bytes())], &[COMMENTS, DRAWINGS.feature] ; "the_vml_of_a_note")]
     #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, LACKING_DRAWING_TARGET).as_bytes()), (DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "a_drawing_the_archive_lacks")]
     #[test_case(&[(DRAWING_PART, b"<xdr:wsDr><")], &[DRAWINGS.feature] ; "a_drawing_that_does_not_read")]
+    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr>")], &[DRAWINGS.feature] ; "a_drawing_cut_short")]
     fn a_drawing_counts_once_it_places_something_on_a_sheet(
         parts: &[(&str, &[u8])],
         expected: &[&str],
@@ -973,14 +1022,18 @@ pub(super) mod tests {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }
 
-    /// A relationships part or the content types part whose markup does not read counts as a
-    /// feature a save drops, beside what it declared before that, rather than refusing the
-    /// workbook.
+    /// A relationships part or the content types part whose markup does not read, as when it
+    /// ends inside a tag or an element, counts as a feature a save drops, beside what it declared
+    /// before that, rather than refusing the workbook.
     #[test_case(PACKAGE_RELATIONSHIPS, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "relationships_ending_inside_a_tag")]
+    #[test_case(PACKAGE_RELATIONSHIPS, &cut_short(relationships(THUMBNAIL_RELATIONSHIP, THUMBNAIL_PART)), &[UNREADABLE_PARTS] ; "relationships_cut_short")]
     #[test_case(PACKAGE_RELATIONSHIPS, &relationships(UNKNOWN_ENTITY, THUMBNAIL_PART), &[UNREADABLE_PARTS] ; "a_relationship_type_naming_an_unknown_entity")]
     #[test_case(DRAWING_RELATIONSHIPS, &(relationships(IMAGE_RELATIONSHIP, MOVED_IMAGE_TARGET) + "<"), &[IMAGES, UNREADABLE_PARTS] ; "relationships_declaring_an_image_first")]
+    #[test_case(DRAWING_RELATIONSHIPS, &cut_short(relationships(IMAGE_RELATIONSHIP, MOVED_IMAGE_TARGET)), &[IMAGES, UNREADABLE_PARTS] ; "relationships_cut_short_after_an_image")]
     #[test_case(SHEET_RELATIONSHIPS, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "the_relationships_of_a_sheet")]
+    #[test_case(SHEET_RELATIONSHIPS, CUT_SHORT_MARKUP, &[UNREADABLE_PARTS] ; "the_relationships_of_a_sheet_cut_short")]
     #[test_case(CONTENT_TYPES_PART, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "content_types_ending_inside_a_tag")]
+    #[test_case(CONTENT_TYPES_PART, &cut_short(content_types(&override_entry(MOVED_MODEL_PART, MODEL_TYPE))), &[UNREADABLE_PARTS] ; "content_types_cut_short")]
     #[test_case(CONTENT_TYPES_PART, &content_types(&override_entry(MOVED_MODEL_PART, UNKNOWN_ENTITY)), &[UNREADABLE_PARTS] ; "a_content_type_naming_an_unknown_entity")]
     fn a_part_whose_markup_does_not_read_counts_as_a_feature_a_save_drops(
         part: &str,
@@ -1107,16 +1160,22 @@ pub(super) mod tests {
     /// A workbook opens past a relationships part or the content types part whose markup does
     /// not read, which keeps a save from going over the file, unless IronCalc reads that part to
     /// load the workbook.
-    #[test_case(PACKAGE_RELATIONSHIPS, true ; "the_package_relationships")]
-    #[test_case(CONTENT_TYPES_PART, true ; "the_content_types")]
-    #[test_case(DRAWING_RELATIONSHIPS, true ; "the_relationships_of_a_drawing")]
-    #[test_case(WORKBOOK_RELATIONSHIPS, false ; "the_workbook_relationships")]
-    #[test_case(SHEET_RELATIONSHIPS, false ; "the_relationships_of_a_sheet")]
+    #[test_case(PACKAGE_RELATIONSHIPS, UNREADABLE_MARKUP, true ; "the_package_relationships")]
+    #[test_case(CONTENT_TYPES_PART, UNREADABLE_MARKUP, true ; "the_content_types")]
+    #[test_case(DRAWING_RELATIONSHIPS, UNREADABLE_MARKUP, true ; "the_relationships_of_a_drawing")]
+    #[test_case(WORKBOOK_RELATIONSHIPS, UNREADABLE_MARKUP, false ; "the_workbook_relationships")]
+    #[test_case(SHEET_RELATIONSHIPS, UNREADABLE_MARKUP, false ; "the_relationships_of_a_sheet")]
+    #[test_case(PACKAGE_RELATIONSHIPS, CUT_SHORT_MARKUP, true ; "the_package_relationships_cut_short")]
+    #[test_case(CONTENT_TYPES_PART, CUT_SHORT_MARKUP, true ; "the_content_types_cut_short")]
+    #[test_case(DRAWING_RELATIONSHIPS, CUT_SHORT_MARKUP, true ; "the_relationships_of_a_drawing_cut_short")]
+    #[test_case(WORKBOOK_RELATIONSHIPS, CUT_SHORT_MARKUP, false ; "the_workbook_relationships_cut_short")]
+    #[test_case(SHEET_RELATIONSHIPS, CUT_SHORT_MARKUP, false ; "the_relationships_of_a_sheet_cut_short")]
     fn a_workbook_opens_past_a_part_that_does_not_read_unless_ironcalc_reads_it(
         part: &str,
+        markup: &str,
         opens: bool,
     ) {
-        let xlsx = holding(Held::Part, UNREADABLE_MARKUP, part);
+        let xlsx = holding(Held::Part, markup, part);
         assert_eq!(
             load_from_xlsx_bytes(&xlsx, NAME, LOCALE, TIMEZONE).is_ok(),
             opens
