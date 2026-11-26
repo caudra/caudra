@@ -1,7 +1,7 @@
 //! One workbook in IronCalc: loaded under the bounds, edited a cell at a time, recalculated, and
 //! saved back to `.xlsx` bytes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 
@@ -13,7 +13,7 @@ use ironcalc::export::save_xlsx_to_writer;
 use ironcalc::import::load_from_xlsx_bytes;
 use serde::{Deserialize, Serialize};
 
-use super::address::{Rect, qualified, shown_sheet};
+use super::address::{Rect, qualified, same_sheet, shown_sheet};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, Form};
 use super::{
@@ -166,8 +166,7 @@ impl Book {
         if sheets.len() > MAX_NEW_SHEETS {
             return Err(SheetError::TooManySheets);
         }
-        let mut names = HashSet::with_capacity(sheets.len());
-        for name in sheets {
+        for (index, name) in sheets.iter().enumerate() {
             if name.is_empty()
                 || name.chars().nth(MAX_NEW_SHEET_NAME_CHARS).is_some()
                 || name.contains(FORBIDDEN_IN_SHEET_NAMES)
@@ -176,7 +175,10 @@ impl Book {
             {
                 return Err(SheetError::SheetName(shown_sheet(name).into_owned()));
             }
-            if !names.insert(name.to_uppercase()) {
+            if sheets[..index]
+                .iter()
+                .any(|earlier| same_sheet(earlier, name))
+            {
                 return Err(SheetError::SameSheetName(name.clone()));
             }
         }
@@ -276,7 +278,7 @@ impl Book {
         };
         names
             .iter()
-            .position(|sheet| sheet.eq_ignore_ascii_case(name))
+            .position(|sheet| same_sheet(sheet, name))
             .and_then(|index| u32::try_from(index).ok())
             .ok_or_else(|| {
                 let names: Vec<String> =
@@ -433,10 +435,12 @@ impl Book {
     /// so cells that each repeat one long text cannot multiply it without bound.
     pub fn snapshot(&self) -> Result<Snapshot, SheetError> {
         let mut sheets: Vec<SheetSnapshot> = self
-            .sheet_names()
+            .model
+            .get_worksheets_properties()
             .into_iter()
-            .map(|name| SheetSnapshot {
-                name,
+            .map(|sheet| SheetSnapshot {
+                name: sheet.name,
+                id: sheet.sheet_id,
                 rows: BTreeMap::new(),
             })
             .collect();
@@ -706,6 +710,13 @@ pub(super) mod tests {
     fn a_new_workbook_has_its_sheets(sheets: &[&str], expected: &[&str]) {
         let sheets: Vec<String> = sheets.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(Book::create(&sheets).unwrap().sheet_names(), expected);
+    }
+
+    #[test_case("q2", 1 ; "in_another_case")]
+    #[test_case("ä", 2 ; "in_another_case_of_a_letter_outside_ascii")]
+    fn a_sheet_is_found_by_its_name_in_any_case(name: &str, index: u32) {
+        let sheets = ["Q1".to_owned(), "Q2".to_owned(), "Ä".to_owned()];
+        assert_eq!(Book::create(&sheets).unwrap().sheet(Some(name)), Ok(index));
     }
 
     /// A workbook whose cell CV1000, 997 rows down and 98 columns right of B3, holds `formula` as

@@ -1139,8 +1139,7 @@ mod tests {
     /// A part IronCalc neither reads nor drops.
     const UNREAD_PART: &str = "docProps/custom.xml";
     const WORKBOOK_PART: &str = "xl/workbook.xml";
-    /// How the workbook part names the sheet Q1.
-    const Q1_ELEMENT: &str = "<sheet name=\"Q1\"";
+    const Q1: &str = "Q1";
     const BOOK_END: &str = "</workbook>";
     /// Where the reminder below shows [`FORGED`]: the path in its heading, the sheet's name on
     /// each of its four lines, the text and the formula typed, the text the formula computes, and
@@ -1301,12 +1300,14 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    /// `xlsx` with its sheet Q1 renamed `name`, which IronCalc opens as written, however long.
-    fn renamed(xlsx: &[u8], name: &str) -> Vec<u8> {
+    /// `xlsx` with its sheet `from` renamed `to`, which IronCalc opens as written, however long,
+    /// keeping its `sheetId` as Excel does.
+    fn renamed(xlsx: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let element = |name: &str| format!("<sheet name=\"{name}\"");
         rebuilt(xlsx, |part, contents| match part {
             WORKBOOK_PART => String::from_utf8(contents)
                 .unwrap()
-                .replace(Q1_ELEMENT, &format!("<sheet name=\"{name}\""))
+                .replace(&element(from), &element(to))
                 .into_bytes(),
             _ => contents,
         })
@@ -1399,6 +1400,38 @@ mod tests {
         assert_eq!(output.refused[0].value, json!(999.0));
         assert_eq!(value["refused"][0]["value"], json!(999.0));
         assert_eq!(project.values("Q1!B2:B3"), json!([[999.0], [310.0]]));
+    }
+
+    /// The other side renamed the first sheet and changed its B2. The turn start tells both, and
+    /// an edit of B2 on the first sheet from the version before them is refused.
+    #[test_case("Data", "Data2" ; "renamed")]
+    #[test_case("Ä", "ä" ; "renamed_in_the_case_of_a_letter_outside_ascii")]
+    fn an_edit_of_a_cell_changed_in_a_sheet_the_other_side_renamed_is_refused(
+        name: &str,
+        new_name: &str,
+    ) {
+        let project = Project::new();
+        project
+            .call(json!({"action": "create", "path": BOOK, "sheets": [name]}))
+            .unwrap();
+        project
+            .call(json!({"action": "write", "book": BOOK, "at": "A1", "grid": BUDGET}))
+            .unwrap();
+        project.edit_elsewhere(json!({"B2": 999}));
+        let path = project.path(BOOK);
+        fs::write(&path, renamed(&fs::read(&path).unwrap(), name, new_name)).unwrap();
+        let (reminders, _) = project.undelivered();
+        for told in [
+            format!("Sheet {} renamed to {}", quoted(name), quoted(new_name)),
+            "1200 → 999".to_owned(),
+        ] {
+            assert!(reminders[0].contains(&told), "{}", reminders[0]);
+        }
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"B2": 1350}}))
+            .unwrap();
+        assert_eq!(output.refused.len(), 1, "{}", output.text);
+        assert_eq!(project.values("B2"), json!([[999.0]]));
     }
 
     #[test]
@@ -1798,7 +1831,7 @@ mod tests {
         let path = project.path(&name);
         fs::write(
             &path,
-            renamed(&fs::read(&path).unwrap(), &xml_escaped(FORGED)),
+            renamed(&fs::read(&path).unwrap(), Q1, &xml_escaped(FORGED)),
         )
         .unwrap();
         let calls = [
@@ -2066,6 +2099,7 @@ mod tests {
 
     #[test_case(sheet_names(MAX_NEW_SHEETS + 1), SheetError::TooManySheets ; "past_the_bound")]
     #[test_case(json!(["Q1", "q1"]), SheetError::SameSheetName("q1".to_owned()) ; "a_name_twice")]
+    #[test_case(json!(["Ä", "ä"]), SheetError::SameSheetName("ä".to_owned()) ; "a_name_twice_in_another_case_of_a_letter_outside_ascii")]
     #[test_case(json!([""]), SheetError::SheetName(String::new()) ; "an_empty_name")]
     #[test_case(json!(["x".repeat(MAX_NEW_SHEET_NAME_CHARS + 1)]), SheetError::SheetName("x".repeat(MAX_NEW_SHEET_NAME_CHARS + 1)) ; "a_name_past_excels_limit")]
     #[test_case(json!(["Q1:Q2"]), SheetError::SheetName("Q1:Q2".to_owned()) ; "a_name_with_a_colon")]
@@ -2316,7 +2350,7 @@ mod tests {
         project.created();
         let path = project.path(BOOK);
         let name = THEIR_TEXT.repeat(LONG_TEXT_CHARS);
-        fs::write(&path, renamed(&fs::read(&path).unwrap(), &name)).unwrap();
+        fs::write(&path, renamed(&fs::read(&path).unwrap(), Q1, &name)).unwrap();
         project
             .call(json!({"action": "open", "path": BOOK}))
             .unwrap();

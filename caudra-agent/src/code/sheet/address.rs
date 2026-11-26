@@ -198,6 +198,14 @@ pub fn is_plain(name: &str) -> bool {
             .all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '.')
 }
 
+/// Whether `a` and `b` name one sheet, as IronCalc tells sheet names apart: by their Unicode
+/// uppercase.
+pub fn same_sheet(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_uppercase)
+        .eq(b.chars().flat_map(char::to_uppercase))
+}
+
 /// A sheet's name as output shows it: whole up to [`MAX_SHEET_NAME_CHARS`], and past that cut
 /// and ending in an ellipsis, so an address refuses the cut name.
 pub fn shown_sheet(name: &str) -> Cow<'_, str> {

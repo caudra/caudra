@@ -177,7 +177,7 @@ pub fn apply(
     let mut refused = Vec::new();
     for planned in edits {
         let sheet = book.sheet(planned.sheet.as_deref())?;
-        if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(&book.sheet_name(sheet))) {
+        if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(sheet as usize)) {
             if theirs.is_structural() {
                 return Err(SheetError::Moved(shown_sheet(&theirs.name).into_owned()));
             }

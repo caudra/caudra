@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
-use super::address::{Rect, qualified, sheet_prefix, shown_sheet};
+use super::address::{Rect, qualified, same_sheet, sheet_prefix, shown_sheet};
 use super::{SheetAction, SheetCell, named, quoted};
 use crate::background_reminder::quote;
 
@@ -86,6 +86,8 @@ impl CellState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetSnapshot {
     pub name: String,
+    /// The sheet's `sheetId`, which IronCalc and Excel keep when they rename it.
+    pub id: u32,
     pub rows: BTreeMap<i32, BTreeMap<i32, CellState>>,
 }
 
@@ -142,6 +144,8 @@ pub struct RowRun {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetDiff {
     pub name: String,
+    /// Where the sheet is among the sheets of the newer version.
+    pub index: usize,
     pub inserted: Vec<RowRun>,
     pub deleted: Vec<RowRun>,
     pub cells: Vec<CellChange>,
@@ -168,18 +172,22 @@ impl SheetDiff {
 pub struct BookDiff {
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// Each renamed sheet's name before and after.
+    pub renamed: Vec<(String, String)>,
     pub sheets: Vec<SheetDiff>,
 }
 
 impl BookDiff {
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.sheets.is_empty()
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.renamed.is_empty()
+            && self.sheets.is_empty()
     }
 
-    pub fn sheet(&self, name: &str) -> Option<&SheetDiff> {
-        self.sheets
-            .iter()
-            .find(|sheet| sheet.name.eq_ignore_ascii_case(name))
+    /// The changes of the sheet at `index` among the sheets of the newer version.
+    pub fn sheet(&self, index: usize) -> Option<&SheetDiff> {
+        self.sheets.iter().find(|sheet| sheet.index == index)
     }
 
     /// Every changed cell for a card or a live view: content and value changes with what the
@@ -203,6 +211,10 @@ impl BookDiff {
     pub fn render(&self, heading: &str, path: &str) -> String {
         let mut text = format!("{heading}\n{DATA_NOTE}\n");
         let mut budget = Budget::after(&text);
+        for (old, new) in &self.renamed {
+            let (old, new) = (quoted(&shown_sheet(old)), quoted(&shown_sheet(new)));
+            budget.summary(&mut text, format!("Sheet {old} renamed to {new}"));
+        }
         for name in &self.added {
             let name = quoted(&shown_sheet(name));
             budget.summary(&mut text, format!("Sheet {name} added"));
@@ -504,39 +516,59 @@ enum Rows {
 }
 
 fn compare(before: &Snapshot, after: &Snapshot, rows: Rows) -> BookDiff {
-    let names = |snapshot: &Snapshot| -> Vec<String> {
-        snapshot
-            .sheets
-            .iter()
-            .map(|sheet| sheet.name.clone())
-            .collect()
-    };
-    let (old_names, new_names) = (names(before), names(after));
-    let has =
-        |names: &[String], name: &str| names.iter().any(|other| other.eq_ignore_ascii_case(name));
-    BookDiff {
-        added: new_names
-            .iter()
-            .filter(|name| !has(&old_names, name))
-            .cloned()
-            .collect(),
-        removed: old_names
-            .iter()
-            .filter(|name| !has(&new_names, name))
-            .cloned()
-            .collect(),
-        sheets: after
-            .sheets
-            .iter()
-            .filter_map(|new| {
-                let old = before
-                    .sheets
-                    .iter()
-                    .find(|old| old.name.eq_ignore_ascii_case(&new.name))?;
-                Some(diff_sheet(old, new, rows)).filter(|diff| !diff.is_empty())
-            })
-            .collect(),
+    let pairs = paired(&before.sheets, &after.sheets);
+    let mut diff = BookDiff::default();
+    for (index, (new, old)) in after.sheets.iter().zip(&pairs).enumerate() {
+        let Some(old) = old.map(|old| &before.sheets[old]) else {
+            diff.added.push(new.name.clone());
+            continue;
+        };
+        if old.name != new.name {
+            diff.renamed.push((old.name.clone(), new.name.clone()));
+        }
+        let sheet = diff_sheet(old, new, index, rows);
+        if !sheet.is_empty() {
+            diff.sheets.push(sheet);
+        }
     }
+    diff.removed = before
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !pairs.contains(&Some(*index)))
+        .map(|(_, old)| old.name.clone())
+        .collect();
+    diff
+}
+
+/// For each sheet of `after`, the index of the sheet of `before` it was: the one of the same
+/// name, as IronCalc compares names, else, among the sheets no name paired, the one with its
+/// `sheetId` when no other sheet of either version has that id, as a rename keeps the id. Names
+/// pair first because programs other than Excel and IronCalc, such as openpyxl, number the
+/// sheets anew by position on each save.
+fn paired(before: &[SheetSnapshot], after: &[SheetSnapshot]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; before.len()];
+    let mut pairs = Vec::with_capacity(after.len());
+    for new in after {
+        let old =
+            (0..before.len()).find(|&old| !taken[old] && same_sheet(&before[old].name, &new.name));
+        if let Some(old) = old {
+            taken[old] = true;
+        }
+        pairs.push(old);
+    }
+    let unique = |sheets: &[SheetSnapshot], id: u32| {
+        sheets.iter().filter(|sheet| sheet.id == id).count() == 1
+    };
+    for (new, pair) in after.iter().zip(&mut pairs) {
+        if pair.is_none() && unique(after, new.id) && unique(before, new.id) {
+            *pair = before
+                .iter()
+                .position(|old| old.id == new.id)
+                .filter(|&old| !taken[old]);
+        }
+    }
+    pairs
 }
 
 type Row = BTreeMap<i32, CellState>;
@@ -567,7 +599,7 @@ fn row_keys(sheet: &SheetSnapshot) -> Vec<RowKey<'_>> {
         .collect()
 }
 
-fn diff_sheet(old: &SheetSnapshot, new: &SheetSnapshot, rows: Rows) -> SheetDiff {
+fn diff_sheet(old: &SheetSnapshot, new: &SheetSnapshot, index: usize, rows: Rows) -> SheetDiff {
     let pairs = match rows {
         Rows::Aligned => align(&row_keys(old), &row_keys(new)),
         Rows::InPlace => {
@@ -577,6 +609,7 @@ fn diff_sheet(old: &SheetSnapshot, new: &SheetSnapshot, rows: Rows) -> SheetDiff
     };
     let mut diff = SheetDiff {
         name: new.name.clone(),
+        index,
         ..SheetDiff::default()
     };
     let last_matched = pairs.iter().rev().find_map(|pair| match *pair {
@@ -1092,6 +1125,41 @@ pub(crate) mod tests {
         let _ = book;
         book = Book::create(&["Q1".to_owned(), "Q2".to_owned()]).unwrap();
         assert_eq!(diff(&before, &book.snapshot().unwrap()).added, ["Q2"]);
+    }
+
+    /// `rows` as the only sheet, named `name`, with the `sheetId` `id`.
+    fn numbered(rows: &[&[&str]], name: &str, id: u32) -> Snapshot {
+        let mut snapshot = renamed(sheet(rows), name);
+        snapshot.sheets[0].id = id;
+        snapshot
+    }
+
+    #[test_case("Q1", "Data2", 1, &[r#"Sheet "Q1" renamed to "Data2""#, r#"Data2!A1 "a" → "b""#] ; "by_the_id_a_rename_keeps")]
+    #[test_case("Ä", "ä", 2, &[r#"Sheet "Ä" renamed to "ä""#, r#""'ä'!A1" "a" → "b""#] ; "by_a_name_in_another_case_of_a_letter_outside_ascii")]
+    #[test_case("Q1", "Data2", 2, &[r#"Sheet "Data2" added"#, r#"Sheet "Q1" removed"#] ; "neither_by_name_nor_by_id")]
+    fn a_sheet_is_followed_across_versions(
+        name: &str,
+        new_name: &str,
+        new_id: u32,
+        lines: &[&str],
+    ) {
+        let before = numbered(&[&["a"]], name, 1);
+        let after = numbered(&[&["b"]], new_name, new_id);
+        assert_eq!(diff(&before, &after).render(HEADING, PATH), body(lines));
+    }
+
+    /// Two sheets that share a `sheetId`, as a file another program wrote may hold: neither
+    /// follows it to a sheet of another name.
+    #[test]
+    fn a_shared_id_follows_no_sheet() {
+        let mut before = numbered(&[&["a"]], "Q1", 1);
+        before
+            .sheets
+            .push(numbered(&[&["c"]], "Q2", 1).sheets.remove(0));
+        let after = numbered(&[&["a"]], "Data2", 1);
+        let changes = diff(&before, &after);
+        assert_eq!(changes.added, ["Data2"]);
+        assert_eq!(changes.removed, ["Q1", "Q2"]);
     }
 
     use crate::code::sheet::Book;
