@@ -203,9 +203,9 @@ fn check_formats(model: &Model) -> Result<(), SheetError> {
     Ok(())
 }
 
-/// The formulas IronCalc's export writes for a conditional format of `range`: an expression's
-/// without its `=`, those of rules on text, dates, blanks and errors built on the first cell of the
-/// range, and the rest as the rule holds them.
+/// The formulas IronCalc's export writes for a conditional format of `range`: those of rules on
+/// text, dates, blanks and errors built on the first cell of the range, and the rest as
+/// [`rule_formulas`] has them.
 fn rule_written<'a>(range: &str, rule: &'a CfRule) -> Vec<Cow<'a, str>> {
     let range = range.replace(ABSOLUTE, "");
     let anchor = range
@@ -214,12 +214,6 @@ fn rule_written<'a>(range: &str, rule: &'a CfRule) -> Vec<Cow<'a, str>> {
         .and_then(|first| first.split(RANGE_SEPARATOR).next())
         .unwrap_or(DEFAULT_ANCHOR);
     let built = match rule {
-        CfRule::Formula { formula, .. } => {
-            let formula = formula.trim();
-            return vec![Cow::Borrowed(
-                formula.strip_prefix(FORMULA_START).unwrap_or(formula),
-            )];
-        }
         CfRule::Text {
             operator, value, ..
         } => text_formula(anchor, operator, value),
@@ -236,7 +230,8 @@ fn rule_written<'a>(range: &str, rule: &'a CfRule) -> Vec<Cow<'a, str>> {
         CfRule::NotBlanks { .. } => format!("LEN(TRIM({anchor}))>0"),
         CfRule::Errors { .. } => format!("ISERROR({anchor})"),
         CfRule::NoErrors { .. } => format!("NOT(ISERROR({anchor}))"),
-        CfRule::CellIs { .. }
+        CfRule::Formula { .. }
+        | CfRule::CellIs { .. }
         | CfRule::ColorScale { .. }
         | CfRule::IconSet { .. }
         | CfRule::IconRating { .. }

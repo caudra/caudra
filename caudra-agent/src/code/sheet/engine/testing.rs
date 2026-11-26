@@ -45,14 +45,12 @@ const CROWDED_ROWS: usize = 4_000;
 const REPEATED: usize = 30_000;
 /// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
 const DOUBLINGS: usize = 15;
-/// What `Q1!B3` and a `+` count as IronCalc keeps them in cell A1: `'Q1'!R[2]C[1]+`, the
-/// reference as one character.
-const KEPT_TERM_CHARS: usize = 7;
-/// The terms of `Q1!B3` that fit within the limit as IronCalc keeps them: 7,019 characters as
-/// typed, 9,359 as a save writes them.
-pub const KEPT_TERMS: usize = MAX_FORMULA_CHARS / KEPT_TERM_CHARS;
 /// What `Q1!B3` and a `+` count as a save writes them: `'Q1'!B3+`, since `Q1` also names a cell.
 pub const WRITTEN_TERM_CHARS: usize = 8;
+/// A reference to [`SHEET`], which IronCalc keeps and a save writes with quotes around its name,
+/// [`QUOTES`] characters more.
+const QUOTED_TERM: &str = "Q1!B3";
+const QUOTES: usize = 2;
 
 /// A new workbook of one empty sheet, [`SHEET`].
 pub fn created() -> Vec<u8> {
@@ -111,7 +109,20 @@ pub fn crowded(xlsx: &[u8]) -> Vec<u8> {
 
 /// `=Q1!B3+Q1!B3…`, `terms` of them.
 pub fn summed(terms: usize) -> String {
-    format!("={}", vec![format!("{SHEET}!B3"); terms].join("+"))
+    format!("={}", vec![QUOTED_TERM; terms].join("+"))
+}
+
+/// `=` and `term` summed as often as fits, then a number, in exactly as many characters as the
+/// limit lets in as typed and as a file holds it.
+pub fn at_the_limit(term: &str) -> String {
+    let terms = (MAX_FORMULA_CHARS - 1) / (term.len() + 1);
+    let digits = MAX_FORMULA_CHARS - terms * (term.len() + 1);
+    format!("={}+{}", vec![term; terms].join("+"), "1".repeat(digits))
+}
+
+/// [`at_the_limit`] of `Q1!B3`, which IronCalc keeps and a save writes past the limit.
+pub fn quoted_at_the_limit() -> String {
+    at_the_limit(QUOTED_TERM)
 }
 
 /// [`created`] with A1 holding `formula`, as another program saved it.
@@ -120,11 +131,12 @@ pub fn holding(formula: &str) -> Vec<u8> {
     with_sheet(&created(), &format!("<c r=\"A1\"><f>{held}</f></c>"))
 }
 
-/// Why a save is refused while A1 holds [`summed`] [`KEPT_TERMS`].
+/// Why a save is refused while A1 holds [`quoted_at_the_limit`].
 pub fn written_past_the_limit() -> SheetError {
+    let terms = quoted_at_the_limit().matches(QUOTED_TERM).count();
     SheetError::FormulaWrittenTooLong {
         at: format!("{SHEET}!A1"),
-        chars: KEPT_TERMS * WRITTEN_TERM_CHARS - 1,
+        chars: MAX_FORMULA_CHARS + terms * QUOTES,
     }
 }
 

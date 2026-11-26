@@ -5,9 +5,9 @@
 //! The count follows IronCalc's lexer: a parenthesis or brace is text inside a string literal, a
 //! quoted sheet name, or the brackets a table reference such as `Sales[Cost (USD)]` opens right
 //! after its name, where a `'` escapes the next character. A scan that strays from the lexer only
-//! ever counts more, never less. The quotes around a sheet name count too. IronCalc also adds
-//! them where the text left them out, writing `Q1!B3` as `'Q1'!B3`, so a save checks the
-//! formulas it writes.
+//! ever counts more, never less. The quotes around a sheet name count too, as text holds them.
+//! IronCalc also adds them where the text left them out, writing `Q1!B3` as `'Q1'!B3`, so its own
+//! form counts none, and a save checks the formulas it writes.
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -32,6 +32,10 @@ const NAME_QUOTE: char = '\'';
 const TABLE_OPEN: char = '[';
 const TABLE_CLOSE: char = ']';
 const IMPLICIT_INTERSECTION: char = '@';
+/// What IronCalc's own form of a formula holds where the text it came from may not.
+const ADDED: [char; 4] = [IMPLICIT_INTERSECTION, NAME_QUOTE, '(', ')'];
+/// What IronCalc prints in a number beside its digits, as in `1.5e300`.
+const NUMBER_MARKS: [char; 2] = ['.', 'e'];
 const ROW: char = 'R';
 const COLUMN: char = 'C';
 const NEGATIVE: char = '-';
@@ -75,10 +79,13 @@ pub enum Form {
     /// As a file holds it and a user types it, with A1 references.
     #[default]
     A1,
-    /// As IronCalc keeps a cell's formula once loaded: with R1C1 references, where `B3` can run
-    /// to `R[-997]C[-98]`, and an `@` added wherever a range meets one cell. Each R1C1 reference
-    /// counts as one character and an `@` as none, so a formula within Excel's limits in A1 never
-    /// passes them here.
+    /// As IronCalc keeps a cell's formula once loaded, which can run longer than the text it came
+    /// from: with R1C1 references, where `B3` can run to `R[-997]C[-98]`, numbers in all their
+    /// digits, `1E+15` as `1000000000000000`, an `@` wherever a range meets one cell, quotes
+    /// around a sheet name that also names a cell, `Q1!B3` as `'Q1'!R[2]C[1]`, and parentheses
+    /// around what a power raises, `2^2^2` as `(2^2)^2`. Each reference and number counts as one
+    /// character, and each `@`, parenthesis and quote around a sheet name as none, so a formula
+    /// within Excel's length limit in A1 never passes it here. It may nest deeper.
     Engine,
 }
 
@@ -110,10 +117,16 @@ struct Word {
     chars: usize,
     /// Its text while it is short enough to be an R1C1 reference.
     text: String,
+    /// Whether it is a number as IronCalc prints one: a digit, then digits and [`NUMBER_MARKS`].
+    number: bool,
 }
 
 impl Word {
     fn push(&mut self, char: char) {
+        self.number = match self.chars {
+            0 => char.is_ascii_digit(),
+            _ => self.number && (char.is_ascii_digit() || NUMBER_MARKS.contains(&char)),
+        };
         self.chars += 1;
         match self.chars <= LONGEST_REFERENCE {
             true => self.text.push(char),
@@ -150,13 +163,14 @@ impl FormulaScan {
         text.chars().try_for_each(|char| self.step(char))
     }
 
-    /// Counts the word being read: as one character when it is an R1C1 reference.
+    /// Counts the word being read: as one character when it is an R1C1 reference or a number.
     pub fn end_word(&mut self) -> Result<(), Excess> {
-        let chars = match reference(&self.word.text) {
+        let chars = match self.word.number || reference(&self.word.text) {
             true => 1,
             false => self.word.chars,
         };
         self.word.chars = 0;
+        self.word.number = false;
         self.word.text.clear();
         self.count(chars)
     }
@@ -193,6 +207,7 @@ impl FormulaScan {
 
     /// Moves the scan past `char`, answering whether it counts toward the length.
     fn read(&mut self, char: char) -> Result<bool, Excess> {
+        let closing = matches!(self.state, State::Quoted(quote) if char == quote);
         self.state = match self.state {
             State::Quoted(quote) if char == quote => State::Closing(quote),
             State::Quoted(quote) => State::Quoted(quote),
@@ -204,7 +219,7 @@ impl FormulaScan {
             State::Parts => parts(char),
             State::Closing(_) | State::Plain => return self.plain(char),
         };
-        Ok(true)
+        Ok(!closing || self.counts(char))
     }
 
     /// Reads `char` outside quotes and brackets.
@@ -221,10 +236,15 @@ impl FormulaScan {
             ')' | '}' => self.depth = self.depth.saturating_sub(1),
             TABLE_OPEN if named => self.state = State::Table,
             STRING_QUOTE | NAME_QUOTE => self.state = State::Quoted(char),
-            IMPLICIT_INTERSECTION => return Ok(self.form == Form::A1),
             _ => {}
         }
-        Ok(true)
+        Ok(self.counts(char))
+    }
+
+    /// Whether `char` counts toward the length outside a word: in the engine form, none of
+    /// [`ADDED`] does.
+    fn counts(&self, char: char) -> bool {
+        self.form == Form::A1 || !ADDED.contains(&char)
     }
 }
 
@@ -538,12 +558,20 @@ mod tests {
     #[test_case(&terms(R1C1_B3, MAX_FORMULA_CHARS / 2 + 1), Form::Engine, Err(Excess::Length) ; "references_past_the_limit")]
     #[test_case(&terms("R1C1", MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_absolute_reference")]
     #[test_case(&terms(&format!("@{R1C1_B3}"), MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_implicit_intersection_counts_nothing")]
-    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 7), Form::Engine, Ok(()) ; "a_reference_to_another_sheet")]
-    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 7 + 1), Form::Engine, Err(Excess::Length) ; "the_quotes_of_another_sheet_count")]
+    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 5), Form::Engine, Ok(()) ; "the_quotes_around_a_sheet_name_count_as_none")]
+    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 5 + 1), Form::Engine, Err(Excess::Length) ; "a_sheet_name_counts_every_character")]
+    #[test_case(&terms("'It''s'!R1C1", MAX_FORMULA_CHARS / 7), Form::Engine, Ok(()) ; "a_doubled_quote_in_a_sheet_name_counts_once")]
+    #[test_case(&terms("'It''s'!R1C1", MAX_FORMULA_CHARS / 7 + 1), Form::Engine, Err(Excess::Length) ; "a_doubled_quote_in_a_sheet_name_counts")]
+    #[test_case(&terms("(2^2)^2", MAX_FORMULA_CHARS / 6), Form::Engine, Ok(()) ; "parentheses_count_as_none")]
+    #[test_case(&terms("(2^2)^2", MAX_FORMULA_CHARS / 6), Form::A1, Err(Excess::Length) ; "parentheses_in_a1_count")]
+    #[test_case(&terms("1000000000000000", MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "a_number_counts_as_one_character")]
+    #[test_case(&terms("1.5e300", MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "a_number_with_an_exponent")]
+    #[test_case(&terms("1000000000000000", MAX_FORMULA_CHARS / 2 + 1), Form::Engine, Err(Excess::Length) ; "numbers_past_the_limit")]
+    #[test_case(&terms("1x", MAX_FORMULA_CHARS / 2), Form::Engine, Err(Excess::Length) ; "a_digit_before_a_letter_counts_every_character")]
     #[test_case(&terms("R1C1X", MAX_FORMULA_CHARS / 5), Form::Engine, Err(Excess::Length) ; "a_name_counts_every_character")]
     #[test_case(&terms("R[1]", MAX_FORMULA_CHARS / 4), Form::Engine, Err(Excess::Length) ; "a_row_alone_counts_every_character")]
     #[test_case(&format!("{}1{}", "(".repeat(MAX_FORMULA_NESTING + 1), "^1)".repeat(MAX_FORMULA_NESTING + 1)), Form::Engine, Err(Excess::Nesting) ; "nesting_counts_alike")]
-    fn the_engine_form_counts_references_as_one_character(
+    fn the_engine_form_counts_no_more_than_any_text_it_came_from(
         formula: &str,
         form: Form,
         expected: Result<(), Excess>,

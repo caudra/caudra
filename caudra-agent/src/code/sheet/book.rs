@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::address::{Rect, qualified, same_sheet, shown_sheet};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
-use super::formula::{self, Excess, Form, in_conditional_format, in_defined_name};
+use super::formula::{self, Excess, FORMULA_START, Form, in_conditional_format, in_defined_name};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
     MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named, quoted, written,
@@ -493,9 +493,9 @@ fn within_cell_bound(workbook: &Workbook) -> Result<(), SheetError> {
 }
 
 /// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any: those
-/// its cells share, in the form IronCalc keeps them, its defined names', and its conditional
-/// formats', both as the file holds them. A save may write them longer, which [`Book::savable`]
-/// checks.
+/// its cells share, in the form IronCalc keeps them, its defined names', as the file holds them,
+/// and its conditional formats', as a save writes them, never longer than the file holds them. A
+/// save may write the others longer, which [`Book::savable`] checks.
 fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
     for name in &workbook.defined_names {
         formula::check(&name.formula, Form::A1)
@@ -533,7 +533,9 @@ fn refused_cell(sheet: &Worksheet, index: usize, excess: Excess) -> SheetError {
     })
 }
 
-/// The formulas IronCalc parses for a conditional format's rule.
+/// The formulas a conditional format's rule holds, as a save writes them: an expression's
+/// trimmed and without the `=` IronCalc keeps before it, which its import adds to what the file
+/// holds.
 pub(super) fn rule_formulas(rule: &CfRule) -> Vec<&str> {
     fn formula(value: &Cfvo) -> Option<&str> {
         match value {
@@ -550,7 +552,10 @@ pub(super) fn rule_formulas(rule: &CfRule) -> Vec<&str> {
             .into_iter()
             .flatten()
             .collect(),
-        CfRule::Formula { formula, .. } => vec![formula],
+        CfRule::Formula { formula, .. } => {
+            let formula = formula.trim();
+            vec![formula.strip_prefix(FORMULA_START).unwrap_or(formula)]
+        }
         CfRule::ColorScale { thresholds } => thresholds
             .iter()
             .filter_map(|threshold| formula(&threshold.cfvo))
@@ -589,6 +594,8 @@ pub(super) mod tests {
     use test_case::test_case;
 
     use super::*;
+    #[cfg(debug_assertions)]
+    use crate::code::sheet::engine::testing::at_the_limit;
 
     const SHEET: &str = "Q1";
     const UNKNOWN_LOCALE: &str = "xx";
@@ -600,6 +607,8 @@ pub(super) mod tests {
     /// The most arguments Excel takes in one function call.
     const EXCEL_ARGUMENTS: usize = 255;
     const SUMS: usize = 10;
+    const EXPRESSION_START: &str = "LEN(\"";
+    const EXPRESSION_END: &str = "\")>0";
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
         let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
@@ -764,6 +773,49 @@ pub(super) mod tests {
         let mut book = book(&[]);
         let typed = CellInput::Typed(format!("={}", power_chain()));
         assert_eq!(book.set(0, 1, 1, &typed), Err(too_deep_at(1, 1)));
+    }
+
+    /// A formula the file holds in exactly as many characters as the limit lets in, which IronCalc
+    /// keeps and a save writes longer: with quotes around a sheet name that also names a cell,
+    /// parentheses around what a power raises, or a number in all its digits. It opens, and a save
+    /// is refused, naming its cell.
+    #[cfg(debug_assertions)]
+    #[test_case("Q1!B3", "'Q1'!B3" ; "quotes_around_a_sheet_name")]
+    #[test_case("2^2^2", "(2^2)^2" ; "parentheses_around_a_power")]
+    #[test_case("1E+15", "1000000000000000" ; "a_number_in_all_its_digits")]
+    fn a_formula_at_the_limit_that_ironcalc_keeps_longer_opens(term: &str, written: &str) {
+        let held = at_the_limit(term);
+        let book = Book::load(&holding_formula(held.trim_start_matches(FORMULA_START))).unwrap();
+        let grown = held.matches(term).count() * (written.len() - term.len());
+        assert_eq!(
+            book.savable(),
+            Err(SheetError::FormulaWrittenTooLong {
+                at: qualified(SHEET, &Rect::cell(1000, 100)),
+                chars: formula::MAX_FORMULA_CHARS + grown,
+            })
+        );
+    }
+
+    /// `LEN("xx…")>0` in `chars` characters.
+    fn expression(chars: usize) -> String {
+        let text = "x".repeat(chars - EXPRESSION_START.len() - EXPRESSION_END.len());
+        format!("{EXPRESSION_START}{text}{EXPRESSION_END}")
+    }
+
+    /// A conditional format's expression the file holds in exactly as many characters as the limit
+    /// lets in, which IronCalc keeps with an `=` before it: the workbook opens, and a save writes
+    /// the expression as the file held it.
+    #[test]
+    fn a_conditional_format_at_the_limit_opens_and_saves_as_it_was() {
+        let expression = expression(formula::MAX_FORMULA_CHARS);
+        let book = Book::load(&archive::tests::with_markup(&format!(
+            "<conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" priority=\"1\"><formula>{expression}</formula></cfRule></conditionalFormatting>"
+        )))
+        .unwrap();
+        assert_eq!(book.savable(), Ok(()));
+        let saved = Book::load(&book.save().unwrap()).unwrap();
+        let rules = &saved.model.workbook.worksheets[0].conditional_formatting;
+        assert_eq!(rule_formulas(&rules[0].cf_rule), [expression.as_str()]);
     }
 
     /// IronCalc reads text after a sign as a formula unless the rest, trimmed, parses as a finite

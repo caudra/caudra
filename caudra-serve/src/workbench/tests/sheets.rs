@@ -5,7 +5,7 @@ use std::os::unix::fs::symlink;
 
 use caudra_agent::code::sheet::book::{Book, CellInput};
 use caudra_agent::code::sheet::engine::testing::{
-    KEPT_TERMS, holding, summed, written_past_the_limit,
+    holding, quoted_at_the_limit, written_past_the_limit,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
 use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
@@ -275,7 +275,7 @@ fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
 fn a_workbook_a_save_would_refuse_reaches_the_engine_with_why() {
     let fixture = Fixture::new();
     let file = fixture.root.path().join(BOOK);
-    let xlsx = holding(&summed(KEPT_TERMS));
+    let xlsx = holding(&quoted_at_the_limit());
     fs::write(&file, &xlsx).unwrap();
     let refusal = written_past_the_limit().to_string();
 

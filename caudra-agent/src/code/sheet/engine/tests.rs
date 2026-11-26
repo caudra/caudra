@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::testing::{
-    KEPT_TERMS, PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, set, slow, summed,
-    with_rows, with_sheet, written_past_the_limit,
+    PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, quoted_at_the_limit, set, slow,
+    summed, with_rows, with_sheet, written_past_the_limit,
 };
 #[cfg(any(target_os = "linux", windows))]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
@@ -143,12 +143,12 @@ fn a_formula_kept_deeper_than_the_limits_is_refused() {
     );
 }
 
-/// `Q1!B3` as often as the limits let in as typed and as IronCalc keeps it. A save writes each as
-/// `'Q1'!B3`, since `Q1` also names a cell, so the formula it writes is past the limit, and typing
-/// it is refused.
+/// `Q1!B3` summed to exactly as many characters as the limit lets in as typed. IronCalc keeps and
+/// a save writes each as `'Q1'!B3`, since `Q1` also names a cell, so the formula a save writes is
+/// past the limit, and typing it is refused for that.
 #[test]
 fn a_formula_past_the_limits_as_a_save_writes_it_is_refused_where_it_is_typed() {
-    let typed = summed(KEPT_TERMS);
+    let typed = quoted_at_the_limit();
     let mut book = Book::load(&created()).unwrap();
     assert_eq!(
         book.set(0, 1, 1, &CellInput::Typed(typed.clone())),
@@ -162,12 +162,12 @@ fn a_formula_past_the_limits_as_a_save_writes_it_is_refused_where_it_is_typed() 
     );
 }
 
-/// A workbook another program saved holding in A1 a formula within the limits as the file holds
-/// it and as IronCalc keeps it, which a save writes past them. It opens and says why no save goes
+/// A workbook another program saved holding in A1 a formula exactly at the limit as the file
+/// holds it, which IronCalc keeps and a save writes past it. It opens and says why no save goes
 /// through, an edit of another cell is refused naming A1, and one that shortens A1's formula saves.
 #[test]
 fn a_workbook_holding_a_formula_a_save_writes_past_the_limits_opens_and_saves_once_it_fits() {
-    let xlsx = holding(&summed(KEPT_TERMS));
+    let xlsx = holding(&quoted_at_the_limit());
     let engine = Engine::Entry(LIMITS);
     assert_eq!(
         engine.open(&xlsx).unwrap().save_refused,

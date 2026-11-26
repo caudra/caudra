@@ -1267,8 +1267,8 @@ mod tests {
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::diff::{ChangeKind, FIRST_NOW, UNFOLLOWED};
     use crate::code::sheet::engine::testing::{
-        KEPT_TERMS, PROMPTLY, SHORT, SLOW, SMALL_MEBIBYTES, created, crowded, endless, holding,
-        slow, summed, written_past_the_limit,
+        PROMPTLY, SHORT, SLOW, SMALL_MEBIBYTES, created, crowded, endless, holding,
+        quoted_at_the_limit, slow, written_past_the_limit,
     };
     #[cfg(any(target_os = "linux", windows))]
     use crate::code::sheet::engine::testing::{SMALL, doubling};
@@ -3176,7 +3176,7 @@ try {
     #[test_case(json!({"action": "read", "book": BOOK, "range": "Q1!A1"}) ; "a_read")]
     fn a_workbook_a_save_would_refuse_says_why_and_saves_once_an_edit_makes_it_fit(input: Value) {
         let project = Project::new();
-        fs::write(project.path(BOOK), holding(&summed(KEPT_TERMS))).unwrap();
+        fs::write(project.path(BOOK), holding(&quoted_at_the_limit())).unwrap();
         let (output, value) = project.call(input).unwrap();
         let reason = format!("{SAVE_REFUSED} {}.", written_past_the_limit());
         assert!(output.text.contains(&reason), "{}", output.text);

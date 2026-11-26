@@ -878,6 +878,11 @@ pub(super) mod tests {
         holding(Held::Data, rows, "")
     }
 
+    /// A workbook IronCalc wrote with one number, `markup` added at the end of its first sheet.
+    pub fn with_markup(markup: &str) -> Vec<u8> {
+        holding(Held::Sheet, markup, "")
+    }
+
     /// The files of an archive, each a name and its contents.
     fn files(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
