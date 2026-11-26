@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::anchors::{LINE_SUFFIX, volatile};
+use super::anchors::{LINE_SUFFIX, git_status, volatile};
 use super::index::{PlannedIndex, is_index};
 use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
@@ -55,12 +55,19 @@ pub const CLUSTER_PREFIX: &str = "duplicates: ";
 pub const FILE_PREFIX: &str = "file:";
 /// Why a revision or merge waits for the user instead of applying.
 pub const LOSSY: &str = "held for review: drops much of what the notes said";
+/// Why a revision that only files back waits for the user: it changes where
+/// the note says work stands in git, which only history or a check of git
+/// settles.
+pub const STATUS_FROM_FILES: &str =
+    "held for review: changes a git status that files cannot settle";
 /// The share of what a note said, in significant word stems, that a
 /// revision or merge may drop and still apply on its own.
 const LOSSY_SHARE: f64 = 0.25;
 /// Fewer stems dropped than this never make a change lossy, so a small
 /// note may lose a line.
 const MIN_DROPPED_STEMS: usize = 12;
+
+const SENTENCE_ENDS: &[char] = &['.', ';'];
 
 /// Where one sentence of a note ends and the next starts.
 static SENTENCE_BREAK: LazyLock<Regex> =
@@ -302,6 +309,12 @@ pub fn validate(
                 if lossy {
                     planned.evidence.push(LOSSY.to_owned());
                 }
+                let status_from_files = planned.kind == OpKind::Revise
+                    && files_only(&planned.evidence)
+                    && changes_status(&planned.edits);
+                if status_from_files {
+                    planned.evidence.push(STATUS_FROM_FILES.to_owned());
+                }
                 let foreign = matches!(
                     planned.kind,
                     OpKind::Revise | OpKind::Merge | OpKind::Retire
@@ -317,7 +330,7 @@ pub fn validate(
                             )
                         })
                 });
-                planned.proposal = lossy || foreign;
+                planned.proposal = lossy || foreign || status_from_files;
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
                 touched.extend(
                     planned
@@ -351,6 +364,30 @@ fn drops_much(edits: &[LearningEdit]) -> bool {
         .collect();
     let dropped = said.difference(&kept).count();
     dropped >= MIN_DROPPED_STEMS && dropped as f64 > LOSSY_SHARE * said.len() as f64
+}
+
+/// Whether `evidence` cites files and nothing else.
+fn files_only(evidence: &[String]) -> bool {
+    !evidence.is_empty()
+        && evidence
+            .iter()
+            .all(|reference| file_reference(reference).is_some())
+}
+
+/// Whether `edits` add, drop or reword a sentence that says where work
+/// stands in git.
+fn changes_status(edits: &[LearningEdit]) -> bool {
+    edits
+        .iter()
+        .any(|edit| status_claims(edit.before.as_deref()) != status_claims(edit.after.as_deref()))
+}
+
+fn status_claims(text: Option<&str>) -> BTreeSet<&str> {
+    text.into_iter()
+        .flat_map(|text| SENTENCE_BREAK.split(text))
+        .map(|sentence| sentence.trim().trim_end_matches(SENTENCE_ENDS))
+        .filter(|sentence| git_status(sentence))
+        .collect()
 }
 
 fn dropped(item: &str, reason: &str) -> Dropped {

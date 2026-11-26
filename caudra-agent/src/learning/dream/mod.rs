@@ -641,8 +641,8 @@ mod tests {
     use test_case::test_case;
 
     use super::report::{
-        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, LOSSY, NOT_DUPLICATES, UNSETTLED,
-        UNSUPPORTED, Unresolved, validate,
+        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, LOSSY, NOT_DUPLICATES, STATUS_FROM_FILES,
+        UNSETTLED, UNSUPPORTED, Unresolved, validate,
     };
     use super::*;
     use crate::learning::apply::{Evidence, NO_EVIDENCE};
@@ -683,6 +683,17 @@ mod tests {
     const REWORDED_BODY: &str = "# Build\nBecause the guest wasm must rebuild first, run make check before every commit.\nWhy: after switching between worktrees the linker rejects stale wasm artifacts.\nGotcha: until a second clean build reruns everything, sccache hides the failure.\n";
     const READ_FILE: &str = "file:src/build.rs:3";
     const UNREAD_FILE: &str = "file:src/gone.rs";
+    const STATUS_DROPPED: &str = "# WIP\nThe fix for the build lives in src/build.rs.";
+    const STATUS_REWORDED: &str = "# WIP\nCommit abc123 is merged.";
+    const STATUS_KEPT: &str = "# WIP\nCommit abc123 is unpushed.\nRun make check first.";
+
+    /// What a revision cites.
+    enum Backing {
+        Files,
+        History,
+        HistoryAndFiles,
+        FailedCheck,
+    }
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -1086,6 +1097,41 @@ mod tests {
         let (_, counts) = fixture.dream(vec![revise]);
 
         (counts.applied, counts.awaiting)
+    }
+
+    #[test_case(Backing::Files, STATUS_DROPPED => true ; "files_alone_drop_a_status")]
+    #[test_case(Backing::Files, STATUS_REWORDED => true ; "files_alone_reword_a_status")]
+    #[test_case(Backing::Files, STATUS_KEPT => false ; "files_alone_keep_the_status")]
+    #[test_case(Backing::History, STATUS_DROPPED => false ; "history")]
+    #[test_case(Backing::HistoryAndFiles, STATUS_DROPPED => false ; "history_and_files")]
+    #[test_case(Backing::FailedCheck, STATUS_DROPPED => false ; "a_failed_check")]
+    fn a_status_change_only_files_back_waits_for_review(backing: Backing, content: &str) -> bool {
+        let fixture = Fixture::new();
+        let mut shown = fixture.shown();
+        let evidence = match backing {
+            Backing::Files => vec![READ_FILE.to_owned()],
+            Backing::History => fixture.cited.clone(),
+            Backing::HistoryAndFiles => {
+                [fixture.cited.clone(), vec![READ_FILE.to_owned()]].concat()
+            }
+            Backing::FailedCheck => {
+                shown.get_mut(STALE).unwrap().failed_check = true;
+                Vec::new()
+            }
+        };
+
+        let plan = fixture.plan(
+            json!({"op": "revise", "name": STALE, "content": content, "evidence": evidence}),
+            &shown,
+            &[],
+        );
+
+        let planned = &plan.ops[0];
+        assert_eq!(
+            planned.proposal,
+            planned.evidence.contains(&STATUS_FROM_FILES.to_owned())
+        );
+        planned.proposal
     }
 
     #[test]

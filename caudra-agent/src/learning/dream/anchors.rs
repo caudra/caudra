@@ -55,6 +55,12 @@ static VERSION: LazyLock<Regex> =
 static BRANCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bbranch\s+`([^`\s]+)`|`([^`\s]+)`\s+branch\b").expect("branch regex")
 });
+static GIT_STATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:un)?(?:pushed|merged|committed)\b|\bon (?:the )?branch\b|\bpull request\b",
+    )
+    .expect("git state regex")
+});
 static GIT_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bgit\b").expect("git word regex"));
 static MAKE: LazyLock<Regex> = LazyLock::new(|| {
@@ -91,6 +97,16 @@ const END_OF_OPTIONS: &str = "--";
 /// a work-in-progress status, or a version number.
 pub fn volatile(body: &str) -> bool {
     STATUS.is_match(body) || VERSION.is_match(body) || commits(body).next().is_some()
+}
+
+/// Whether `text` says where work stands in git: a work-in-progress status,
+/// a commit hash, a branch, or that something is pushed, merged or committed.
+/// A file in the tree never settles such a claim.
+pub fn git_status(text: &str) -> bool {
+    STATUS.is_match(text)
+        || GIT_STATE.is_match(text)
+        || BRANCH.is_match(text)
+        || commits(text).next().is_some()
 }
 
 /// Hex runs that look like commit hashes rather than words or numbers.
@@ -682,5 +698,17 @@ mod tests {
     #[test_case("The deadbeef sentinel.", false ; "a_hex_word")]
     fn volatile_notes(body: &str, expected: bool) {
         assert_eq!(volatile(body), expected);
+    }
+
+    #[test_case("The fix is unpushed.", true ; "unpushed")]
+    #[test_case("The rework is merged into main.", true ; "merged")]
+    #[test_case("It sits uncommitted in the tree.", true ; "uncommitted")]
+    #[test_case("The work is on branch `cache-warm`.", true ; "a_branch")]
+    #[test_case("Commit 1a2b3c4 holds the fix.", true ; "a_hash")]
+    #[test_case("A pull request waits for review.", true ; "a_pull_request")]
+    #[test_case("Release v0.3.0 shipped.", false ; "a_version")]
+    #[test_case("Run make check before a commit.", false ; "a_lasting_rule")]
+    fn git_status_claims(text: &str, expected: bool) {
+        assert_eq!(git_status(text), expected);
     }
 }
