@@ -1,0 +1,701 @@
+{
+  "k": 3,
+  "baseline": {
+    "ndcg_at_k": 0.793,
+    "recall_at_k": 0.81,
+    "false_advice_rate": 0.214,
+    "p50_ms": 1155,
+    "p95_ms": 1176
+  },
+  "baseline_note": "Synthetic project of 32 notes, 43 earlier sessions that read them, and the 10 rows one dream wrote over the 26 notes at least 2 of those sessions read. The 23 requests are held out: the dream never saw them, and none repeats an earlier session. A row fits a request when it names a note the request needs. Rows are scored as memory_index picks them, at most 3 at or above index_confidence 0.5. Measured 2026-11-25 with protocol openai, model qwen3.8-27b-decision-2 at http://100.64.0.2:8080/v1. Rows sharing a word with the request scored nDCG@k 0.207. Each arm then recalls on a fresh service, and memory_recall names notes from its pool, scored on the notes each request needs: plain notes nDCG@k 0.615, recall@k 0.571, pooled 20 of 36 needed notes, p50 468 ms; rows by words 0.633, 0.595, 22 of 36, p50 725 ms; rows by engine 0.758, 0.738, 27 of 36, p50 1,795 ms. No arm named a note a request did not need. Rows by engine beat both, at a second engine call per recall, so [memory] index stays off by default.",
+  "rows_source": "One index-only dream over the notes and history, written 2026-11-25 by anthropic/claude-sonnet-5-5 in a headless caudra 0.2.0-preview.17 run, with the dream's prompt and validation (index_dream_writes_the_bench_rows). It saw no requests below, and only the 26 notes at least 2 history sessions read.",
+  "notes": [
+    {
+      "name": "release.md",
+      "heading": "Release",
+      "body": "# Release\nBump the version in Cargo.toml and tag vX.Y.Z on main once CI is green; the release workflow builds the binaries."
+    },
+    {
+      "name": "changelog.md",
+      "heading": "Changelog",
+      "body": "# Changelog\nEvery user-visible change adds a line under Unreleased in CHANGELOG.md; the release script moves it under the new version."
+    },
+    {
+      "name": "crates-publish.md",
+      "heading": "Publishing crates",
+      "body": "# Publishing crates\nPublish the workspace crates in dependency order with cargo publish -p, core first and cli last, waiting for the index between them."
+    },
+    {
+      "name": "ci.md",
+      "heading": "CI",
+      "body": "# CI\nGitHub Actions runs fmt, clippy with -D warnings and nextest on Linux and macOS. The Windows job may fail without blocking a merge."
+    },
+    {
+      "name": "flaky-tests.md",
+      "heading": "Flaky tests",
+      "body": "# Flaky tests\nThe integration suite flakes when two tests bind port 8080; each test takes a free port from portpicker instead."
+    },
+    {
+      "name": "test-db.md",
+      "heading": "Test database",
+      "body": "# Test database\nIntegration tests need Postgres 16 from docker compose up db; DATABASE_URL points at localhost:5433."
+    },
+    {
+      "name": "migrations.md",
+      "heading": "Migrations",
+      "body": "# Migrations\nSchema changes go in migrations/ through sqlx migrate add <name>; never edit an applied migration, add a new one."
+    },
+    {
+      "name": "sqlx-offline.md",
+      "heading": "sqlx offline",
+      "body": "# sqlx offline\nAfter changing a query run cargo sqlx prepare so .sqlx/ is updated; CI builds with SQLX_OFFLINE=true."
+    },
+    {
+      "name": "config.md",
+      "heading": "Configuration",
+      "body": "# Configuration\nSettings load from config/default.toml, then config/<env>.toml, then APP_ environment variables. Every new key needs a default."
+    },
+    {
+      "name": "secrets.md",
+      "heading": "Secrets",
+      "body": "# Secrets\nNever commit .env; production secrets come from Vault through the deploy pipeline, and local work copies .env.example."
+    },
+    {
+      "name": "deploy.md",
+      "heading": "Deploy",
+      "body": "# Deploy\nMerges to main go to staging on their own; production is a manual approval in the pipeline after an hour on the canary."
+    },
+    {
+      "name": "rollback.md",
+      "heading": "Rollback",
+      "body": "# Rollback\nRedeploy the previous image tag from the pipeline; migrations stay backwards compatible for one release so the old image still runs."
+    },
+    {
+      "name": "feature-flags.md",
+      "heading": "Feature flags",
+      "body": "# Feature flags\nNew behaviour ships behind a flag in flags.toml, off by default; the flag goes away one release after it is on everywhere."
+    },
+    {
+      "name": "logging.md",
+      "heading": "Logging",
+      "body": "# Logging\nUse tracing with structured fields, never println!; request handlers log at info and background jobs at debug."
+    },
+    {
+      "name": "metrics.md",
+      "heading": "Metrics",
+      "body": "# Metrics\nPrometheus metrics are registered in src/metrics.rs and named app_<area>_<unit>; each new one gets a Grafana panel in dashboards/."
+    },
+    {
+      "name": "errors.md",
+      "heading": "Errors",
+      "body": "# Errors\nLibrary crates return thiserror enums and the binary uses anyhow; handlers map each error to a problem+json response with its status."
+    },
+    {
+      "name": "api-versioning.md",
+      "heading": "API versioning",
+      "body": "# API versioning\nA breaking change to the API goes under a new /v2 prefix and /v1 stays until clients move; openapi.yaml documents both."
+    },
+    {
+      "name": "openapi.md",
+      "heading": "OpenAPI",
+      "body": "# OpenAPI\nopenapi.yaml is generated by utoipa from handler annotations; run make openapi and commit the result with the handler."
+    },
+    {
+      "name": "auth.md",
+      "heading": "Auth",
+      "body": "# Auth\nRequests carry a bearer JWT signed by the auth service; the middleware in src/auth.rs checks its audience and expiry."
+    },
+    {
+      "name": "rate-limits.md",
+      "heading": "Rate limits",
+      "body": "# Rate limits\nThe public API allows 100 requests a minute per token through tower-governor; internal callers skip it with the service header."
+    },
+    {
+      "name": "frontend-build.md",
+      "heading": "Frontend build",
+      "body": "# Frontend build\nThe dashboard in web/ builds with pnpm build, and the server embeds web/dist at compile time, so build the frontend first."
+    },
+    {
+      "name": "frontend-tests.md",
+      "heading": "Frontend tests",
+      "body": "# Frontend tests\nweb/ runs vitest for units and Playwright end to end; Playwright needs the server running on port 3000."
+    },
+    {
+      "name": "code-style.md",
+      "heading": "Code style",
+      "body": "# Code style\nRun cargo fmt and clippy before committing; no unwrap outside tests; imports grouped std, external, crate."
+    },
+    {
+      "name": "code-review.md",
+      "heading": "Code review",
+      "body": "# Code review\nA pull request needs one approval and green CI, and is squash-merged with a conventional commit title."
+    },
+    {
+      "name": "branching.md",
+      "heading": "Branching",
+      "body": "# Branching\nWork on branches off main named <user>/<topic> and rebase on main rather than merging it in."
+    },
+    {
+      "name": "perf.md",
+      "heading": "Performance",
+      "body": "# Performance\nBenchmark with criterion in benches/; a regression over 5% on the request path needs a note in the pull request."
+    },
+    {
+      "name": "caching.md",
+      "heading": "Caching",
+      "body": "# Caching\nThe catalog endpoint caches responses in Redis for 60 seconds; bump CACHE_VERSION to drop every cached entry."
+    },
+    {
+      "name": "background-jobs.md",
+      "heading": "Background jobs",
+      "body": "# Background jobs\nJobs run on the apalis worker; enqueue through JobQueue::push and keep each job idempotent, because failed jobs are retried."
+    },
+    {
+      "name": "email.md",
+      "heading": "Email",
+      "body": "# Email\nTransactional mail goes through the mailer crate to Postmark; templates live in templates/email, previewed with make mail-preview."
+    },
+    {
+      "name": "docker.md",
+      "heading": "Docker",
+      "body": "# Docker\nThe image builds from Dockerfile with cargo-chef caching; the runtime image stays distroless."
+    },
+    {
+      "name": "onboarding.md",
+      "heading": "Onboarding",
+      "body": "# Onboarding\nA new machine needs rustup, docker, pnpm and sqlx-cli; make bootstrap installs the rest."
+    },
+    {
+      "name": "dependencies.md",
+      "heading": "Dependencies",
+      "body": "# Dependencies\nAdd crates to the workspace Cargo.toml with workspace = true in members; cargo deny check runs in CI for licenses."
+    }
+  ],
+  "history": [
+    {
+      "query": "Cut the 2.3 release",
+      "read": [
+        "release.md",
+        "changelog.md",
+        "crates-publish.md"
+      ]
+    },
+    {
+      "query": "Publish the new parser crate to crates.io",
+      "read": [
+        "crates-publish.md",
+        "release.md"
+      ]
+    },
+    {
+      "query": "Write the changelog entry for the export fix",
+      "read": [
+        "changelog.md"
+      ]
+    },
+    {
+      "query": "clippy fails on CI with a new warning",
+      "read": [
+        "ci.md",
+        "code-style.md"
+      ]
+    },
+    {
+      "query": "The integration tests fail locally with connection refused",
+      "read": [
+        "test-db.md",
+        "flaky-tests.md"
+      ]
+    },
+    {
+      "query": "Run the integration tests on my machine",
+      "read": [
+        "test-db.md"
+      ]
+    },
+    {
+      "query": "Two tests flake when they run in parallel",
+      "read": [
+        "flaky-tests.md",
+        "ci.md"
+      ]
+    },
+    {
+      "query": "Add an index to the orders table",
+      "read": [
+        "migrations.md",
+        "sqlx-offline.md"
+      ]
+    },
+    {
+      "query": "Rename the customer_ref column without downtime",
+      "read": [
+        "migrations.md"
+      ]
+    },
+    {
+      "query": "CI says the sqlx query cache is out of date",
+      "read": [
+        "sqlx-offline.md",
+        "ci.md"
+      ]
+    },
+    {
+      "query": "Production throws 500s since this morning's deploy, roll it back",
+      "read": [
+        "rollback.md",
+        "deploy.md"
+      ]
+    },
+    {
+      "query": "Roll back the bad build on staging",
+      "read": [
+        "rollback.md",
+        "deploy.md"
+      ]
+    },
+    {
+      "query": "When does my merge reach production?",
+      "read": [
+        "deploy.md"
+      ]
+    },
+    {
+      "query": "Add a setting for the export batch size",
+      "read": [
+        "config.md"
+      ]
+    },
+    {
+      "query": "Hide the new search behind a toggle",
+      "read": [
+        "feature-flags.md",
+        "config.md"
+      ]
+    },
+    {
+      "query": "Turn the beta checkout on for everyone and clean up after",
+      "read": [
+        "feature-flags.md"
+      ]
+    },
+    {
+      "query": "Add a metric for the job queue depth",
+      "read": [
+        "metrics.md",
+        "logging.md"
+      ]
+    },
+    {
+      "query": "The new metric has no Grafana panel",
+      "read": [
+        "metrics.md"
+      ]
+    },
+    {
+      "query": "The worker logs are too noisy",
+      "read": [
+        "logging.md"
+      ]
+    },
+    {
+      "query": "Map the not-found error to a proper response",
+      "read": [
+        "errors.md"
+      ]
+    },
+    {
+      "query": "Return a 409 for a duplicate order",
+      "read": [
+        "errors.md"
+      ]
+    },
+    {
+      "query": "Add a field to the orders API without breaking clients",
+      "read": [
+        "api-versioning.md",
+        "openapi.md"
+      ]
+    },
+    {
+      "query": "The OpenAPI check fails in CI",
+      "read": [
+        "openapi.md",
+        "ci.md"
+      ]
+    },
+    {
+      "query": "Requests fail with 401 after rotating the signing key",
+      "read": [
+        "auth.md"
+      ]
+    },
+    {
+      "query": "The dashboard embeds stale assets after a build",
+      "read": [
+        "frontend-build.md"
+      ]
+    },
+    {
+      "query": "Playwright times out waiting for the page",
+      "read": [
+        "frontend-tests.md",
+        "frontend-build.md"
+      ]
+    },
+    {
+      "query": "Write an end to end test for the login page",
+      "read": [
+        "frontend-tests.md"
+      ]
+    },
+    {
+      "query": "Open a pull request for this branch",
+      "read": [
+        "code-review.md",
+        "branching.md",
+        "code-style.md"
+      ]
+    },
+    {
+      "query": "Address the review comments and merge",
+      "read": [
+        "code-review.md"
+      ]
+    },
+    {
+      "query": "The search endpoint got slower, profile it",
+      "read": [
+        "perf.md",
+        "caching.md"
+      ]
+    },
+    {
+      "query": "Benchmark the parser change",
+      "read": [
+        "perf.md"
+      ]
+    },
+    {
+      "query": "Old catalog data still shows after the import",
+      "read": [
+        "caching.md"
+      ]
+    },
+    {
+      "query": "Make the import job safe to retry",
+      "read": [
+        "background-jobs.md"
+      ]
+    },
+    {
+      "query": "Queue a nightly cleanup job",
+      "read": [
+        "background-jobs.md"
+      ]
+    },
+    {
+      "query": "Set up my development environment",
+      "read": [
+        "onboarding.md"
+      ]
+    },
+    {
+      "query": "What does make bootstrap install?",
+      "read": [
+        "onboarding.md"
+      ]
+    },
+    {
+      "query": "Add serde_with to the workspace",
+      "read": [
+        "dependencies.md"
+      ]
+    },
+    {
+      "query": "cargo deny fails on a license",
+      "read": [
+        "dependencies.md"
+      ]
+    },
+    {
+      "query": "Speed up the Docker build",
+      "read": [
+        "docker.md"
+      ]
+    },
+    {
+      "query": "Add the Mailgun key for staging",
+      "read": [
+        "secrets.md",
+        "config.md"
+      ]
+    },
+    {
+      "query": "Somebody committed the .env file",
+      "read": [
+        "secrets.md"
+      ]
+    },
+    {
+      "query": "Change the wording of the welcome email",
+      "read": [
+        "email.md"
+      ]
+    },
+    {
+      "query": "Raise the rate limit for the partner token",
+      "read": [
+        "rate-limits.md"
+      ]
+    }
+  ],
+  "rows": [
+    {
+      "topic": "release",
+      "cue": "bump the version, cut a release, publish crates or ship a build",
+      "notes": [
+        "release.md",
+        "crates-publish.md",
+        "changelog.md",
+        "ci.md"
+      ]
+    },
+    {
+      "topic": "deploy and rollback",
+      "cue": "deploy a change to production or roll back a bad deploy",
+      "notes": [
+        "deploy.md",
+        "rollback.md",
+        "config.md",
+        "secrets.md"
+      ]
+    },
+    {
+      "topic": "flaky tests",
+      "cue": "a test fails intermittently, passes on rerun, or hangs in CI",
+      "notes": [
+        "flaky-tests.md",
+        "ci.md",
+        "test-db.md",
+        "frontend-tests.md"
+      ]
+    },
+    {
+      "topic": "frontend work",
+      "cue": "build, bundle or test the web UI, fix a frontend test or build error",
+      "notes": [
+        "frontend-build.md",
+        "frontend-tests.md",
+        "dependencies.md"
+      ]
+    },
+    {
+      "topic": "database changes",
+      "cue": "add a migration, change the schema, fix sqlx offline data or set up the test database",
+      "notes": [
+        "migrations.md",
+        "sqlx-offline.md",
+        "test-db.md"
+      ]
+    },
+    {
+      "topic": "code conventions and review",
+      "cue": "how should I write this, review a diff, match project style or error handling",
+      "notes": [
+        "code-style.md",
+        "code-review.md",
+        "errors.md",
+        "logging.md"
+      ]
+    },
+    {
+      "topic": "performance and caching",
+      "cue": "something is slow, add a cache, profile a hot path or add metrics",
+      "notes": [
+        "perf.md",
+        "caching.md",
+        "metrics.md",
+        "background-jobs.md"
+      ]
+    },
+    {
+      "topic": "configuration and flags",
+      "cue": "add a config option, toggle a feature flag, or handle secrets and environment values",
+      "notes": [
+        "config.md",
+        "feature-flags.md",
+        "secrets.md"
+      ]
+    },
+    {
+      "topic": "dependencies and API docs",
+      "cue": "upgrade or add a dependency, or update the OpenAPI spec",
+      "notes": [
+        "dependencies.md",
+        "openapi.md",
+        "ci.md"
+      ]
+    },
+    {
+      "topic": "onboarding",
+      "cue": "new to the project, set up a dev environment, where do things live",
+      "notes": [
+        "onboarding.md",
+        "code-style.md",
+        "ci.md"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "query": "Ship version 2.4 to users",
+      "notes": [
+        "release.md",
+        "changelog.md",
+        "crates-publish.md"
+      ]
+    },
+    {
+      "query": "The tests on CI keep timing out with address already in use",
+      "notes": [
+        "flaky-tests.md",
+        "ci.md"
+      ]
+    },
+    {
+      "query": "Add a nullable column for the user's timezone",
+      "notes": [
+        "migrations.md",
+        "sqlx-offline.md"
+      ]
+    },
+    {
+      "query": "Something broke after the last rollout, undo it",
+      "notes": [
+        "rollback.md",
+        "deploy.md"
+      ]
+    },
+    {
+      "query": "Let admins switch off the weekly digest until it is ready",
+      "notes": [
+        "feature-flags.md",
+        "config.md"
+      ]
+    },
+    {
+      "query": "Why is nothing showing up in Grafana for the importer?",
+      "notes": [
+        "metrics.md",
+        "logging.md"
+      ]
+    },
+    {
+      "query": "Return 404 instead of 500 when the order does not exist",
+      "notes": [
+        "errors.md"
+      ]
+    },
+    {
+      "query": "Add a GET /v1/invoices endpoint for customers",
+      "notes": [
+        "openapi.md",
+        "auth.md",
+        "api-versioning.md"
+      ]
+    },
+    {
+      "query": "The dashboard page is blank after my change, check it in the browser",
+      "notes": [
+        "frontend-build.md",
+        "frontend-tests.md"
+      ]
+    },
+    {
+      "query": "Get this ready to merge",
+      "notes": [
+        "code-style.md",
+        "code-review.md"
+      ]
+    },
+    {
+      "query": "Send a reminder a day before the trial ends",
+      "notes": [
+        "email.md",
+        "background-jobs.md"
+      ]
+    },
+    {
+      "query": "The catalog listing takes 2 seconds, speed it up",
+      "notes": [
+        "caching.md",
+        "perf.md"
+      ]
+    },
+    {
+      "query": "I got a new laptop, what do I install?",
+      "notes": [
+        "onboarding.md"
+      ]
+    },
+    {
+      "query": "Pull in chrono for date parsing",
+      "notes": [
+        "dependencies.md"
+      ]
+    },
+    {
+      "query": "Store the Stripe API key for the payment webhook",
+      "notes": [
+        "secrets.md",
+        "config.md"
+      ]
+    },
+    {
+      "query": "Retry the import when the upstream times out",
+      "notes": [
+        "background-jobs.md"
+      ]
+    },
+    {
+      "query": "Bump the Postgres version the tests run against",
+      "notes": [
+        "test-db.md"
+      ]
+    },
+    {
+      "query": "Is staging already running my change?",
+      "notes": [
+        "deploy.md"
+      ]
+    },
+    {
+      "query": "Log the user id on every request",
+      "notes": [
+        "logging.md"
+      ]
+    },
+    {
+      "query": "Add a /v2 of the orders endpoint",
+      "notes": [
+        "api-versioning.md",
+        "openapi.md"
+      ]
+    },
+    {
+      "query": "Customers see yesterday's prices in the catalog",
+      "notes": [
+        "caching.md"
+      ]
+    },
+    {
+      "query": "Rename this variable to something clearer",
+      "notes": []
+    },
+    {
+      "query": "Explain what a monad is",
+      "notes": []
+    }
+  ]
+}

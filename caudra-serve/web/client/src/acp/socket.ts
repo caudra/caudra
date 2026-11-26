@@ -8,6 +8,8 @@ import { openSocket } from "@/transport/socket"
 /** The code a socket closes with when the server had a frame too large to
  * send it. */
 export const TOO_BIG_CLOSE = 1009
+/** The code a socket the page closed itself counts as closed with. */
+export const GOING_AWAY_CLOSE = 1001
 
 /** One WebSocket to the server's ACP host: each text message is one frame. */
 export interface AcpSocket {
@@ -35,9 +37,16 @@ export function socketUrl(server: ServerAddress, node: NodeId, instance?: string
  * the server never logs. */
 export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
   const socket = openSocket(url, [ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
-  const closed = new Promise<number>((resolve) =>
+  let settle!: (code: number) => void
+  const closed = new Promise<number>((resolve) => {
+    settle = resolve
     socket.addEventListener("close", (event) => resolve(event.code))
-  )
+  })
+  /** Closes the socket and counts it closed at once, as the transport's own close may wait on a peer that is gone. */
+  const close = () => {
+    socket.close()
+    settle(GOING_AWAY_CLOSE)
+  }
   let cancelled = false
   const readable = new ReadableStream<AnyMessage>({
     cancel() {
@@ -62,13 +71,11 @@ export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
         socket.send(JSON.stringify(message))
       }
     },
-    close() {
-      socket.close()
-    },
+    close,
   })
   return new Promise((resolve, reject) => {
     socket.addEventListener("open", () =>
-      resolve({ stream: { readable, writable }, closed, close: () => socket.close() })
+      resolve({ stream: { readable, writable }, closed, close })
     )
     void closed.then(() => reject(new Error("The Caudra server refused the chat socket")))
   })

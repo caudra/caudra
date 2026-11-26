@@ -13,7 +13,11 @@ use crate::cli::Cli;
 
 const CONTINUE: &str = "--continue";
 const RESTART_FAILED: &str = "Could not start the updated Caudra";
-const RESUME_HINT: &str = "run `caudra --continue` to reopen your sessions";
+const RESUME_HINT: &str = "Run `caudra --continue` to reopen your sessions.";
+const SERVE_RESTART_FAILED: &str = "Could not restart the Caudra server";
+const SERVE_HINT: &str = "Run `caudra serve` to start it again.";
+/// The binary this process runs from, even once replaced or removed on disk.
+const OWN_BINARY: &str = "/proc/self/exe";
 
 /// Flags that shape the whole run rather than its first session, which the
 /// restarted process needs again.
@@ -88,8 +92,47 @@ const DROPPED: &[&str] = &[
 /// How the process ends once every guard of the command has dropped.
 pub enum Finish {
     Exit(ExitCode),
-    /// Replaces this process with the command an update prepared.
-    Restart(Command),
+    /// Replaces this process with another run of Caudra.
+    Restart(Restart),
+}
+
+/// The run of Caudra that replaces this process.
+pub struct Restart {
+    /// Tried in order until one starts.
+    commands: Vec<Command>,
+    failed: &'static str,
+    hint: &'static str,
+}
+
+impl Restart {
+    /// The run an update prepared, which resumes this process's sessions.
+    pub(super) fn resuming(command: Command) -> Self {
+        Self {
+            commands: vec![command],
+            failed: RESTART_FAILED,
+            hint: RESUME_HINT,
+        }
+    }
+
+    /// `caudra serve` again from `binary` with `args`. On Linux, when that
+    /// binary does not start, this process's own binary, which a rebuild
+    /// may have replaced on disk but which the kernel still holds.
+    pub(super) fn serving(binary: &Path, args: &[OsString]) -> Self {
+        let command = |program: &Path| {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        };
+        let mut commands = vec![command(binary)];
+        if cfg!(target_os = "linux") {
+            commands.push(command(Path::new(OWN_BINARY)));
+        }
+        Self {
+            commands,
+            failed: SERVE_RESTART_FAILED,
+            hint: SERVE_HINT,
+        }
+    }
 }
 
 impl From<ExitCode> for Finish {
@@ -140,20 +183,28 @@ fn forwarded_args(argv: impl IntoIterator<Item = OsString>) -> Result<Vec<OsStri
 }
 
 /// Only returns when the restart failed, saying how to finish it by hand.
-pub fn restart(mut command: Command) -> ExitCode {
-    #[cfg(unix)]
-    let error = {
-        use std::os::unix::process::CommandExt;
-        command.exec()
-    };
-    #[cfg(not(unix))]
-    let error = match command.status() {
-        Ok(status) => {
-            return ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
-        }
-        Err(error) => error,
-    };
-    eprintln!("{RESTART_FAILED}: {error}; {RESUME_HINT}");
+pub fn restart(restart: Restart) -> ExitCode {
+    let Restart {
+        commands,
+        failed,
+        hint,
+    } = restart;
+    for mut command in commands {
+        #[cfg(unix)]
+        let error = {
+            use std::os::unix::process::CommandExt;
+            command.exec()
+        };
+        #[cfg(not(unix))]
+        let error = match command.status() {
+            Ok(status) => {
+                return ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
+            }
+            Err(error) => error,
+        };
+        eprintln!("{failed} ({}): {error}", command.get_program().display());
+    }
+    eprintln!("{hint}");
     ExitCode::FAILURE
 }
 

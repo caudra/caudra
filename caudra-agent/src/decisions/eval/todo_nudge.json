@@ -1,0 +1,99 @@
+{
+  "baseline": {"right": 18, "wrong": 0, "undecided": 0, "p50_ms": 284, "p95_ms": 1227},
+  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the todo_nudge threshold, 0.85. All 18 cases are synthetic and were written alongside the feature, not taken from transcripts, so they say little about real-world precision.",
+  "cases": [
+    {
+      "label": "flag_docs_and_tests",
+      "user_request": "Add a --dry-run flag to the sync command that prints what would change without writing anything. Document it in the CLI reference and cover both modes with tests.",
+      "warranted": true
+    },
+    {
+      "label": "cross_crate_rename",
+      "user_request": "Rename the Session type to Conversation everywhere: the storage crate, the agent, the UI, and the serve API. Keep the database schema as it is.",
+      "warranted": true
+    },
+    {
+      "label": "run_tests_and_fix",
+      "user_request": "Run the test suite and fix whatever fails.",
+      "warranted": true
+    },
+    {
+      "label": "crash_fix_with_regression_test",
+      "user_request": "The app crashes on startup when the config file is empty. Find out why, fix it, and add a regression test.",
+      "warranted": true
+    },
+    {
+      "label": "go_ahead_after_migration_plan",
+      "user_request": "go ahead",
+      "previous_request": "Migrate the session store from JSON files to SQLite, move the existing sessions over on first start, and update every caller of the old store.",
+      "warranted": true
+    },
+    {
+      "label": "address_review_comments",
+      "user_request": "Address the review comments on the pull request: split the parser into its own module, replace the unwraps with proper errors, and add the missing doc examples.",
+      "warranted": true
+    },
+    {
+      "label": "docs_only_restructure",
+      "user_request": "Restructure the docs: move the install steps out of the README into docs/install.md, add a troubleshooting page, and link both from the docs index.",
+      "warranted": true
+    },
+    {
+      "label": "new_endpoint_end_to_end",
+      "user_request": "Add a DELETE /api/projects/{id} endpoint, wire it to a delete button in the web UI with a confirmation dialog, and add an e2e test for it.",
+      "warranted": true
+    },
+    {
+      "label": "yes_do_all_three",
+      "user_request": "yes, all three",
+      "previous_request": "I found three problems: the retry loop never backs off, the timeout is ignored for uploads, and errors lose their context. Should I fix them?",
+      "warranted": true
+    },
+    {
+      "label": "commit_this",
+      "user_request": "commit this",
+      "warranted": false
+    },
+    {
+      "label": "typo_fix",
+      "user_request": "Fix the typo in the README heading: it says Instalation.",
+      "warranted": false
+    },
+    {
+      "label": "why_flaky",
+      "user_request": "Why does the login test flake on CI?",
+      "warranted": false
+    },
+    {
+      "label": "explain_compaction",
+      "user_request": "Explain in detail how compaction decides which tool results to keep.",
+      "warranted": false
+    },
+    {
+      "label": "one_line_off_by_one",
+      "user_request": "The page counter starts at 0 instead of 1 in pagination.rs line 42. Fix that.",
+      "warranted": false
+    },
+    {
+      "label": "status_check",
+      "user_request": "Is the build green on main right now?",
+      "warranted": false
+    },
+    {
+      "label": "go_ahead_after_one_liner",
+      "user_request": "go ahead",
+      "previous_request": "Bump the timeout constant in client.rs from 30 to 60 seconds.",
+      "warranted": false
+    },
+    {
+      "label": "research_where_used",
+      "user_request": "Where is the retry policy configured, and which callers override it? Don't change anything.",
+      "warranted": false
+    },
+    {
+      "label": "run_one_command",
+      "user_request": "Run cargo fmt on the workspace.",
+      "warranted": false
+    }
+  ]
+}

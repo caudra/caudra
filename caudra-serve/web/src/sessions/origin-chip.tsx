@@ -3,7 +3,7 @@ import { cn } from "cn"
 import { BotIcon } from "lucide-react"
 
 import type { OpenTarget } from "@/chat/machine/messages"
-import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
+import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { useApp } from "@/store"
 import { Glyph } from "#web/sessions/session-row"
 
@@ -36,10 +36,11 @@ export function OriginChip({
 }) {
   const open = useApp((state) => state.open)
   const pill = useApp((state) => (origin && live ? sessionAttention(state, origin.id) : null))
+  const mode = useApp((state) => (origin ? sessionMode(state, origin.id) : "build"))
   const known = useApp((state) => (origin && Object.hasOwn(state.known, origin.id) ? state.known[origin.id]!.title : null))
   if (!origin) return null
   const title = known || origin.title || UNTITLED
-  const said = [`${made} ${title}`, pill && ATTENTION_LABELS[pill]].filter(Boolean).join(PART_SEPARATOR)
+  const said = [`${made} ${title}`, pill && attentionLabel(pill, mode)].filter(Boolean).join(PART_SEPARATOR)
   return (
     <button
       type="button"
@@ -58,7 +59,7 @@ export function OriginChip({
         open(origin, "tab")
       }}
     >
-      {pill === null ? <BotIcon aria-hidden /> : <Glyph pill={pill} pinned={false} />}
+      {pill === null ? <BotIcon aria-hidden /> : <Glyph pill={pill} pinned={false} mode={mode} />}
       {labelled && <span className="truncate">{title}</span>}
     </button>
   )

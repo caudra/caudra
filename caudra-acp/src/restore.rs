@@ -512,7 +512,10 @@ fn carry_notices(
 /// Puts on the last update of each replayed user turn the totals storage
 /// kept of it. A turn stored before totals were kept, or one that made no
 /// request, states none.
-fn carry_turn_totals(updates: &mut [SessionUpdate], kept: &HashMap<MessageId, TurnTotals>) {
+pub(crate) fn carry_turn_totals(
+    updates: &mut [SessionUpdate],
+    kept: &HashMap<MessageId, TurnTotals>,
+) {
     if kept.is_empty() {
         return;
     }

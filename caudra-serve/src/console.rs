@@ -258,6 +258,12 @@ pub(crate) fn print_warning(line: impl Display) {
     }
 }
 
+/// Stops redrawing the started server's block, so a question asked below it
+/// stays on the terminal.
+pub(crate) fn unpin() {
+    console().pinned = None;
+}
+
 fn write_line(stdout: &mut Stdout, line: impl Display) {
     if let Err(error) = writeln!(stdout, "{line}") {
         tracing::debug!(%error, "terminal output lost");

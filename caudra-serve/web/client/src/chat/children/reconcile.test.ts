@@ -2,6 +2,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { describe, expect, test } from "bun:test"
 
 import type { StructuredEvent } from "@/acp/structured"
+import { turnFacts } from "@/chat/turn/facts"
 import { transcriptKeys } from "@/chat/turns"
 import type { ChatEvent, ChatItem } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
@@ -30,6 +31,14 @@ const NEWER_INVOCATION = "invocation-2"
 const SNAPSHOT = "snapshot-1"
 const PAGE = 50
 const SEEDS = 300
+const PROMPTED_AT = 10_000
+const GUIDED_AT = 14_000
+const ENDED_AT = 19_000
+const THOUGHT_MS = 1_200
+const USAGE = { input_tokens: 120, output_tokens: 40, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+const SAVED_TURN_MS = 7_300
+const MODEL = "model"
+const PROVIDER = "provider"
 
 type Part = { kind: "user" | "agent" | "thought"; id: string; chunks: string[] } | { kind: "call"; id: string; owner: string } | { kind: "result"; id: string }
 
@@ -74,6 +83,12 @@ function structured(event: StructuredEvent, eventId?: string): ChatEvent {
 
 function update(value: SessionUpdate): ChatEvent {
   return { type: "update", update: value }
+}
+
+/** `value` carrying the totals of the turn it ends, as a saved page puts them on it. */
+function carrying<Update extends Record<string, unknown>>(value: Update, totals: StructuredEvent): Update {
+  const meta = (value._meta ?? {}) as { caudra?: object }
+  return { ...value, _meta: { ...meta, caudra: { ...meta.caudra, turnTotals: totals } } }
 }
 
 const PROMPT: Message = { index: 0, part: { kind: "user", id: "prompt", chunks: ["List every caller."] } }
@@ -161,7 +176,7 @@ function simulate(history: readonly Message[], seed: number): ChildConversation 
     })
   })
   const endAt = history.length * 2 + 1
-  queue.push({ at: endAt, apply: (conversation) => ((finished = true), applyEnd(conversation)) })
+  queue.push({ at: endAt, apply: (conversation) => ((finished = true), applyEnd(conversation, null)) })
   let conversation = newConversation(CHILD, CHILD_SESSION, "parent-call", gate > 0)
   while (queue.length > 0) {
     queue.sort((a, b) => a.at - b.at)
@@ -310,7 +325,7 @@ describe("a child's conversation from live frames and saved pages", () => {
   ])("a child seen from its start whose tail read says it was dropped %s", (_name, streamed, keys) => {
     let conversation = newConversation(CHILD, CHILD_SESSION, null, false)
     if (streamed) for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), null)
-    conversation = applyEnd(conversation)
+    conversation = applyEnd(conversation, null)
     const read = nextRead(conversation)!
     conversation = applyPage(startRead(conversation, read), read, { ...answer([], 0, true, read), dropped: true })
     expect(nextRead(conversation)).toBeNull()
@@ -470,7 +485,7 @@ describe("a child's conversation from live frames and saved pages", () => {
     for (const frame of [...liveFrames(PROMPT), ...liveFrames(FIRST)]) conversation = applyLive(conversation, update(frame), null)
     conversation = applyLive(conversation, update(call("abandoned", "first")), null)
     expect(nextRead(conversation)).toBeNull()
-    conversation = applyEnd(conversation)
+    conversation = applyEnd(conversation, null)
     const read = nextRead(conversation)!
     expect(read.have).toEqual(["prompt", "first", "abandoned"])
     conversation = applyPage(startRead(conversation, read), read, answer([PROMPT, FIRST], 2, true, read))
@@ -515,6 +530,60 @@ describe("a child's conversation from live frames and saved pages", () => {
     expect(nextRead(failed)).toBeNull()
     expect(retried.position).toBe("end")
     expect(answered.history.failed).toBe(false)
+  })
+
+  test("a prompt streamed live runs its turn until the next prompt, and the last until the child ends", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, false)
+    for (const frame of [...liveFrames(PROMPT), ...liveFrames(FIRST)]) conversation = applyLive(conversation, update(frame), PROMPTED_AT)
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: true, sentAt: PROMPTED_AT })
+    for (const frame of [...liveFrames(GUIDANCE), ...liveFrames(LAST)]) conversation = applyLive(conversation, update(frame), GUIDED_AT)
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: false, durationMs: GUIDED_AT - PROMPTED_AT })
+    expect(turnFacts(conversation.shown, "user:guidance")?.running).toBe(true)
+    conversation = applyEnd(conversation, ENDED_AT)
+    expect(turnFacts(conversation.shown, "user:guidance")).toMatchObject({ running: false, durationMs: ENDED_AT - GUIDED_AT })
+  })
+
+  test("a prompt from a load keeps no time, as no one knows when it came", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, false)
+    for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), null)
+    conversation = applyEnd(conversation, ENDED_AT)
+    expect(turnFacts(conversation.shown, "user:prompt")).toEqual({ running: false })
+  })
+
+  test("saved pages keep when a turn seen live ran and how long its thinking took", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    for (const frame of [...liveFrames(PROMPT), ...liveFrames(THINKING), ...liveFrames(FIRST)]) conversation = applyLive(conversation, update(frame), PROMPTED_AT)
+    conversation = applyLive(conversation, structured({ type: "thinkingDuration", messageId: "first", durationMs: THOUGHT_MS }), PROMPTED_AT)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer(HISTORY, 2, false, read))
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 3))
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: true, sentAt: PROMPTED_AT })
+    const thought = conversation.shown.entities["thought:first:thought:0"]
+    expect(thought?.type === "message" && thought.durationMs).toBe(THOUGHT_MS)
+    const again = applyLive(conversation, update(chunk("agent", "first", "")), PROMPTED_AT)
+    expect(again.shown.entities["thought:first:thought:0"]).toBe(thought)
+    conversation = applyEnd(conversation, ENDED_AT)
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: false, durationMs: ENDED_AT - PROMPTED_AT })
+  })
+
+  test("a saved turn draws anew when only what it used changed", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), PROMPTED_AT)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer(HISTORY, 2, false, read))
+    conversation = applyLive(conversation, structured({ type: "turnUsage", usage: USAGE, costUsd: null, model: MODEL, provider: PROVIDER }), GUIDED_AT)
+    expect(turnFacts(conversation.shown, "user:prompt")?.tokens).toMatchObject({ inputTokens: USAGE.input_tokens, outputTokens: USAGE.output_tokens })
+  })
+
+  test("a reload shows how long each saved turn took, as its page carries it", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    const page = answer(HISTORY, HISTORY.length, true, read)
+    const totals: StructuredEvent = { type: "turnTotals", messageId: PROMPT.part.id, usage: USAGE, costUsd: null, model: MODEL, provider: PROVIDER, durationMs: SAVED_TURN_MS }
+    const updates = page.updates.map((value) => (value.sessionUpdate === "tool_call_update" ? carrying(value, totals) : value))
+    conversation = applyPage(startRead(conversation, read), read, { ...page, updates })
+    expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: false, durationMs: SAVED_TURN_MS })
+    expect(turnFacts(conversation.shown, "user:guidance")?.durationMs).toBeUndefined()
   })
 
   test("have holds at most the ids a request takes, each within its byte bound", () => {

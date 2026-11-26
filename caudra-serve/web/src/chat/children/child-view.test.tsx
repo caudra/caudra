@@ -3,7 +3,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
-import { applyPage, applyReadFailed, newConversation, startRead, type ChildConversation, type PageRead } from "@/chat/children/reconcile"
+import { applyEnd, applyLive, applyPage, applyReadFailed, newConversation, startRead, type ChildConversation, type PageRead } from "@/chat/children/reconcile"
+import { formatElapsed } from "@/chat/clock"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
@@ -26,6 +27,8 @@ const GUIDANCE = "Look in src/chat first."
 const REFUSED = "The subagent already finished."
 const HALF_WRITTEN = "Then ask about"
 const UNREAD = '[data-testid="unread-guidance"]'
+const PROMPTED_AT = 10_000
+const ENDED_AT = 14_000
 const CHILD: Subagent = { id: "tsk_find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${PARENT}/tsk_find-the-callers` }
 
 type Guided = [sessionId: string, taskId: string, text: string, interrupt: boolean]
@@ -427,5 +430,44 @@ describe("a conversation read from saved pages", () => {
 
     expect(shown()).toBeNull()
     expect(container.querySelector('[data-testid="message-list"] [data-row-key]')).not.toBeNull()
+  })
+})
+
+describe("a child's turn footer", () => {
+  /** The child's view after it was prompted and answered live, and once it ended, if it did. */
+  function footer(ended: boolean) {
+    let conversation = newConversation(CHILD.id, CHILD.childSessionId!, null, false)
+    for (const [role, text] of [["user", GUIDANCE], ["agent", REFUSED]] as const) {
+      const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk"
+      conversation = applyLive(conversation, { type: "update", update: { sessionUpdate, messageId: role, content: { type: "text", text } } }, PROMPTED_AT)
+    }
+    if (ended) conversation = applyEnd(conversation, ENDED_AT)
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [GUIDE_FEATURE])
+    const subagent: Subagent = { ...CHILD, state: ended ? "completed" : "working" }
+    store.setState({ chatConnection: "open", sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", subagents: [subagent], childConversations: { [CHILD.id]: conversation } } } } as never)
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() =>
+      root.render(
+        <StoreContext value={store}>
+          <ParentContext value={{ sessionId: PARENT, subscribe: store.subscribe, get: () => store.getState().sessions[PARENT] }}>
+            <ChildView sessionId={PARENT} subagentId={CHILD.id} mode="split" ready />
+          </ParentContext>
+        </StoreContext>,
+      ),
+    )
+    return container.querySelector<HTMLElement>(".turn-footer")
+  }
+
+  test.each<[string, boolean, string, string]>([
+    ["a turn the child still runs says nothing of its time yet", false, "true", ""],
+    ["a turn the child ended says how long it ran", true, "false", formatElapsed(ENDED_AT - PROMPTED_AT)],
+  ])("%s", (_name, ended, running, said) => {
+    const shown = footer(ended)
+
+    expect(shown?.dataset.running).toBe(running)
+    expect(shown?.textContent).toBe(said)
   })
 })

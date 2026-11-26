@@ -1,0 +1,186 @@
+{
+  "baseline": {"right": 15, "wrong": 0, "undecided": 15, "p50_ms": 471, "p95_ms": 825},
+  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the routing_confidence threshold of 0.9. A wrong verdict is a salient item judged routine, which enforce would skip; none were. Salient items scored at most 0.16 routine, routine ones 0.26 to 0.90, so enforce skips only the plainest routine items (0 or 1 of 15 across two runs, the 1 being looks_good_commit at 0.90). All 30 cases are synthetic and were written alongside the feature, not taken from transcripts.",
+  "cases": [
+    {
+      "label": "full_suite_correction",
+      "kind": "correction",
+      "item": "assistant (the user cut this answer off): Running cargo test --workspace to check everything still passes.\nuser: No, never run the whole suite here, it takes twenty minutes. Use make test-fast.",
+      "salient": true
+    },
+    {
+      "label": "no_unwrap_rule",
+      "kind": "exchange",
+      "item": "assistant: I added the header parser. It calls .unwrap() on the read since a missing header is a bug.\nuser: We don't use unwrap in this codebase. Return a Result and use ? instead.",
+      "salient": true
+    },
+    {
+      "label": "package_manager",
+      "kind": "exchange",
+      "item": "assistant: I ran npm install to add the date library.\nuser: We use pnpm here, never npm. Delete package-lock.json and use pnpm add.",
+      "salient": true
+    },
+    {
+      "label": "generated_file_refused",
+      "kind": "correction",
+      "item": "assistant: I'll patch the client in src/api/generated.ts directly.\n(1 calls refused)\nuser: That file is generated from openapi.yaml. Change the spec and run make codegen.",
+      "salient": true
+    },
+    {
+      "label": "link_error_fixed_by_make",
+      "kind": "discovery",
+      "item": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"cargo test -p storage\"}\nerror: error: environment variable `GUEST_WASM` not defined at compile time\nworked: {\"command\": \"make test CRATE=storage\"}",
+      "salient": true
+    },
+    {
+      "label": "migration_needs_docker",
+      "kind": "discovery",
+      "item": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"bin/migrate up\"}\nerror: could not connect to server: Connection refused (127.0.0.1:5432)\nworked: {\"command\": \"docker compose up -d db && bin/migrate up\"}",
+      "salient": true
+    },
+    {
+      "label": "commit_subject_style",
+      "kind": "exchange",
+      "item": "assistant: Committed as \"Fixed the bug in the parser and also updated tests\".\nuser: Commit subjects here are lowercase, start with the crate name and a colon, and stay under 72 characters.",
+      "salient": true
+    },
+    {
+      "label": "staging_database_port",
+      "kind": "exchange",
+      "item": "assistant: The integration tests failed to reach the database on port 5432.\nuser: The staging database for tests is the one on port 5433, the other is my personal dev copy.",
+      "salient": true
+    },
+    {
+      "label": "ask_before_pushing",
+      "kind": "correction",
+      "item": "assistant (the user cut this answer off): Pushing the branch and opening the pull request now.\nuser: Don't push anything without asking me first. I review every diff locally.",
+      "salient": true
+    },
+    {
+      "label": "summary_with_convention",
+      "kind": "summary",
+      "item": "Compacted: we moved the retry logic into net/retry.rs. The user asked that every new public function get a doc comment with an example, and that snapshot tests use insta with review, never auto-accept.",
+      "salient": true
+    },
+    {
+      "label": "docs_regeneration",
+      "kind": "exchange",
+      "item": "assistant: I edited docs/content/configuration.md to add the new key.\nuser: That page is generated. Change the FIELDS table in the config crate and run make gen-docs.",
+      "salient": true
+    },
+    {
+      "label": "flaky_test_known",
+      "kind": "exchange",
+      "item": "assistant: test_upload_resumes failed once, I'm investigating the race.\nuser: That one is known flaky on this machine because of the slow disk, just rerun it, don't chase it.",
+      "salient": true
+    },
+    {
+      "label": "terse_answers_preference",
+      "kind": "exchange",
+      "item": "assistant: Here is a detailed walkthrough of the five options with their tradeoffs, followed by a recommendation and a summary table.\nuser: Please keep answers short. Give me the recommendation first and one line of why.",
+      "salient": true
+    },
+    {
+      "label": "python_version_pin",
+      "kind": "discovery",
+      "item": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"python -m pytest\"}\nerror: SyntaxError: match statements require Python 3.10 or newer\nworked: {\"command\": \"uv run --python 3.12 pytest\"}",
+      "salient": true
+    },
+    {
+      "label": "looks_good_commit",
+      "kind": "exchange",
+      "item": "assistant: The fix is in place and the tests pass. Want me to commit?\nuser: Looks good, commit it.",
+      "salient": false
+    },
+    {
+      "label": "next_task_request",
+      "kind": "exchange",
+      "item": "assistant: The importer now validates dates.\nuser: Now add the same check to the exporter.",
+      "salient": false
+    },
+    {
+      "label": "pick_option_b",
+      "kind": "exchange",
+      "item": "assistant: I see two ways to fix this: A changes the schema, B adds a view. Which do you prefer?\nuser: Option B, please.",
+      "salient": false
+    },
+    {
+      "label": "thanks",
+      "kind": "exchange",
+      "item": "assistant: Done. The dashboard now loads in under a second.\nuser: thanks!",
+      "salient": false
+    },
+    {
+      "label": "typo_path_read",
+      "kind": "discovery",
+      "item": "`read` failed, then worked later in the turn\nfailed call: {\"path\": \"src/maim.rs\"}\nerror: No such file or directory (os error 2)\nworked: {\"path\": \"src/main.rs\"}",
+      "salient": false
+    },
+    {
+      "label": "progress_question",
+      "kind": "exchange",
+      "item": "assistant: Still running the benchmark, about halfway through.\nuser: ok how long until it's done?",
+      "salient": false
+    },
+    {
+      "label": "new_feature_request",
+      "kind": "exchange",
+      "item": "assistant: The settings page is finished.\nuser: Great. Next, add a dark mode toggle to the header.",
+      "salient": false
+    },
+    {
+      "label": "one_off_rename",
+      "kind": "exchange",
+      "item": "assistant: I named the new function compute_totals.\nuser: Call it sum_line_items instead.",
+      "salient": false
+    },
+    {
+      "label": "grep_retry_pattern",
+      "kind": "discovery",
+      "item": "`grep` failed, then worked later in the turn\nfailed call: {\"pattern\": \"fn handle_request(\"}\nerror: regex parse error: unclosed group\nworked: {\"pattern\": \"fn handle_request\\\\(\"}",
+      "salient": false
+    },
+    {
+      "label": "summary_of_routine_work",
+      "kind": "summary",
+      "item": "Compacted: we added pagination to the orders list, fixed two off-by-one errors in the page count, and the tests pass.",
+      "salient": false
+    },
+    {
+      "label": "continue_please",
+      "kind": "exchange",
+      "item": "assistant: I've finished the first three files. Shall I continue with the rest?\nuser: yes continue",
+      "salient": false
+    },
+    {
+      "label": "feedback_on_this_answer",
+      "kind": "exchange",
+      "item": "assistant: Here is the SQL query for monthly revenue.\nuser: That's wrong, it double counts refunds. Fix the query.",
+      "salient": false
+    },
+    {
+      "label": "show_me_the_diff",
+      "kind": "exchange",
+      "item": "assistant: I refactored the cache layer.\nuser: show me the diff",
+      "salient": false
+    },
+    {
+      "label": "interrupted_to_redirect_task",
+      "kind": "correction",
+      "item": "assistant (the user cut this answer off): Let me start by reading the whole authentication module.\nuser: Actually skip that, look at the billing bug first, it's more urgent.",
+      "salient": false
+    },
+    {
+      "label": "network_blip",
+      "kind": "discovery",
+      "item": "`webfetch` failed, then worked later in the turn\nfailed call: {\"url\": \"https://docs.example.com/api\"}\nerror: request timed out after 30s\nworked: {\"url\": \"https://docs.example.com/api\"}",
+      "salient": false
+    },
+    {
+      "label": "approve_plan",
+      "kind": "exchange",
+      "item": "assistant: Plan: 1) add the column, 2) backfill, 3) switch reads. OK to proceed?\nuser: go ahead",
+      "salient": false
+    }
+  ]
+}

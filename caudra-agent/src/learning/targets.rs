@@ -227,7 +227,7 @@ fn block_span(content: &str) -> Option<(usize, usize)> {
     Some((start, close + BLOCK_CLOSE.len()))
 }
 
-fn read_optional(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_optional(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

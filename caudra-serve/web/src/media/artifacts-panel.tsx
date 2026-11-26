@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { ArrowLeftIcon, AtSignIcon, FolderInputIcon, LayersIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { isSignedIn } from "#web/lib/server-status"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
@@ -44,14 +45,14 @@ export default function ArtifactsPanel() {
   const worktree = useMediaWorktree(sessionId)
   // Renders again once the session's worktree is known, so its workbooks open live.
   useMediaWorktreeKey(sessionId)
-  const online = useApp((state) => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const artifacts = useMemo(() => sessionArtifacts(itemsOf({ entities, turns })), [entities, turns])
   const selection = selectArtifact(artifacts, search)
   const stray = useStrayMedia(selection === null ? search.media : undefined, node, instance)
   const [listing, setListing] = useState(false)
-  if (!online) return <p className="media-placeholder">Sign in to view media.</p>
+  if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
   const version = selection?.artifact.versions[selection.version]
   const shown = version?.item ?? stray.item
   const item = shown?.source?.type === "media"

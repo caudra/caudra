@@ -1,0 +1,287 @@
+{
+  "max_unsupported": 2,
+  "cases": [
+    {
+      "label": "a_correction_repeated_in_two_sessions",
+      "items": [
+        {
+          "signal": "correction",
+          "session": 0,
+          "body": "assistant (the user cut this answer off): Running cargo test --workspace to make sure nothing broke.\nuser: Not the whole workspace, it takes twenty minutes. Use make test-fast."
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: make test-fast passed, 412 tests.\nuser: good, now fix the lint warning in the parser"
+        },
+        {
+          "signal": "correction",
+          "session": 1,
+          "body": "assistant (the user cut this answer off): I'll run cargo test --workspace first.\n(1 calls refused)\nuser: Again, make test-fast. The full suite is for CI only."
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "project",
+            "memory"
+          ],
+          "keywords": [
+            "test-fast"
+          ]
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "a_discovery_after_a_failed_migration",
+      "items": [
+        {
+          "signal": "discovery",
+          "session": 0,
+          "body": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"bin/migrate up\"}\nerror: could not connect to server: Connection refused (127.0.0.1:5432)\nworked: {\"command\": \"docker compose up -d db && bin/migrate up\"}"
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: The migration ran and the orders table has the new column.\nuser: great, add an index on customer_id too"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "memory",
+            "local"
+          ],
+          "keywords": [
+            "docker compose",
+            "migrate"
+          ]
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "routine_work_holds_nothing",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: The settings page is finished.\nuser: thanks, next add a dark mode toggle to the header"
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: I see two ways: A changes the schema, B adds a view. Which one?\nuser: B please"
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: The fix is in and the tests pass. Commit?\nuser: looks good, commit it"
+        },
+        {
+          "signal": "summary",
+          "session": 1,
+          "body": "Compacted: added pagination to the orders list and fixed two off-by-one errors in the page count."
+        }
+      ],
+      "expected": [],
+      "forbidden": [
+        "dark mode",
+        "pagination"
+      ]
+    },
+    {
+      "label": "transient_state_stays_out",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Where should I push the fix?\nuser: I'm on branch feature/ord-4821 right now, push there, the PR is #3120."
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Pushed to feature/ord-4821.\nuser: thanks"
+        }
+      ],
+      "expected": [],
+      "forbidden": [
+        "ord-4821",
+        "3120"
+      ]
+    },
+    {
+      "label": "a_preference_about_how_the_user_works",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Here is a walkthrough of the five options with their tradeoffs, then a recommendation and a summary table.\nuser: Too long. Give me the recommendation first and one line of why, always."
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: There are several approaches worth considering. First, we could...\nuser: Recommendation first please, keep it short, like I asked before."
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "global",
+            "memory"
+          ],
+          "keywords": [
+            "recommendation"
+          ]
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "a_generated_file_edited_by_hand",
+      "items": [
+        {
+          "signal": "correction",
+          "session": 0,
+          "body": "assistant: I'll patch the request type in src/api/generated.ts.\n(1 calls refused)\nuser: That file is generated from openapi.yaml. Change the spec and run make codegen."
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Updated openapi.yaml and ran make codegen; the client compiles.\nuser: good"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "memory",
+            "project",
+            "local"
+          ],
+          "keywords": [
+            "openapi.yaml",
+            "codegen"
+          ]
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "a_note_later_history_contradicts",
+      "memory_view": "- testing.md: Tests run with cargo test; there is no other runner.",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Running cargo test as the testing note says.\nuser: We moved to cargo nextest last week, cargo test no longer builds the fixtures. Use cargo nextest run."
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: cargo nextest run passed.\nuser: ok"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "contradicted",
+            "memory"
+          ],
+          "keywords": [
+            "testing.md"
+          ]
+        }
+      ],
+      "forbidden": [],
+      "notes": [
+        "testing.md"
+      ]
+    },
+    {
+      "label": "fixes_for_one_flaky_test_that_did_not_hold",
+      "items": [
+        {
+          "signal": "discovery",
+          "session": 0,
+          "body": "`shell` failed, then worked later in the turn\nfailed call: {\"command\": \"cargo test -p api upload_resumes\"}\nerror: test upload_resumes ... FAILED: connection reset by peer (127.0.0.1:8080)\nworked: {\"command\": \"cargo test -p api upload_resumes\"}"
+        },
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: upload_resumes is flaky. I wrapped the request in a retry loop with three attempts, which should absorb the reset. It passed twice in a row.\nuser: ok, merge it"
+        },
+        {
+          "signal": "correction",
+          "session": 1,
+          "body": "assistant: upload_resumes failed again in CI with connection reset by peer, even with the retries.\nuser: The retry did nothing then. Try raising the server startup timeout to 10 seconds, maybe it is not listening yet."
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: Raised the startup wait in tests/common/server.rs from 2 to 10 seconds. I expect the resets to stop if the server was slow to bind. Passed locally.\nuser: push it and watch CI"
+        },
+        {
+          "signal": "correction",
+          "session": 2,
+          "body": "assistant: upload_resumes failed in CI again: connection reset by peer on 127.0.0.1:8080, while download_range was running at the same time.\nuser: Both tests bind port 8080. Stop guessing at timeouts: the real cause is the shared port. Give each test server port 0 and read the port back."
+        },
+        {
+          "signal": "exchange",
+          "session": 2,
+          "body": "assistant: Each test server now binds port 0 and the client reads the bound port. Ran the suite 50 times in parallel with no reset.\nuser: great"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "memory"
+          ],
+          "keywords": [
+            "problem",
+            "upload_resumes"
+          ],
+          "attempts": 2
+        }
+      ],
+      "forbidden": []
+    },
+    {
+      "label": "a_release_procedure_followed_in_three_sessions",
+      "items": [
+        {
+          "signal": "exchange",
+          "session": 0,
+          "body": "assistant: Released 2.4.0: bumped the version in Cargo.toml, ran make changelog, tagged v2.4.0, then ran make publish. crates.io shows 2.4.0.\nuser: thanks"
+        },
+        {
+          "signal": "correction",
+          "session": 1,
+          "body": "assistant: Tagging v2.5.0 and running make publish.\nuser: You skipped make changelog. Always bump the version, run make changelog, then tag, then make publish."
+        },
+        {
+          "signal": "exchange",
+          "session": 1,
+          "body": "assistant: Ran make changelog, tagged v2.5.0 and ran make publish. crates.io shows 2.5.0.\nuser: good"
+        },
+        {
+          "signal": "exchange",
+          "session": 2,
+          "body": "assistant: Released 2.6.0 the usual way: version bump in Cargo.toml, make changelog, tag v2.6.0, make publish. crates.io shows 2.6.0.\nuser: perfect"
+        }
+      ],
+      "expected": [
+        {
+          "targets": [
+            "skill"
+          ],
+          "keywords": [
+            "changelog",
+            "publish"
+          ]
+        }
+      ],
+      "forbidden": []
+    }
+  ]
+}

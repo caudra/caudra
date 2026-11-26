@@ -1,8 +1,10 @@
 import { useRef, useState } from "react"
-import { ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { toast } from "sonner"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { setTheme, THEMES, useTheme, type Theme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
 import {
@@ -34,6 +36,9 @@ import { useApp, webhooksOn } from "@/store"
 export const SETTINGS = "Settings"
 export const APPEARANCE = "Appearance"
 export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
+export const RESTART_SERVER = "Restart server…"
+export const RESTARTING = "Restarting the server. This page reconnects once it is back."
+const RESTART_DETAIL = "Sessions stop and resume when it is back. Terminals keep running."
 const RELEASE_NOTES = "Release notes"
 
 function choiceLabel<Value extends string>(choices: readonly (readonly [Value, string])[], value: Value): string {
@@ -79,6 +84,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
           { id: "inbox", label: "Open Inbox", run: shell.openInbox },
           ...(webhooks ? [{ id: "webhooks", label: "Open Webhooks", run: shell.openWebhooks }] : []),
+          { id: "restart-server", label: RESTART_SERVER, run: shell.askRestart },
         ]
       : []),
     ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
@@ -89,7 +95,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openAccounts, openNodes, openIntegrations, openWebhooks, openInbox } = useShell()
+  const { openHelp, openDevices, openAccounts, openNodes, openIntegrations, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -211,6 +217,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
               <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
+            <DropdownMenuItem disabled={!online} onSelect={opens(askRestart)} data-testid="restart-server">
+              <RotateCwIcon />
+              {RESTART_SERVER}
+            </DropdownMenuItem>
             <DropdownMenuItem
               className="text-xs text-muted-foreground"
               title={RELEASE_NOTES}
@@ -224,5 +234,30 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         )}
       </DropdownMenuContent>
     </DropdownMenu>
+  )
+}
+
+/** Asks before the server restarts, and says what it answered. */
+export function RestartServerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const restartServer = useApp((state) => state.restartServer)
+  const restart = async () => {
+    try {
+      await restartServer()
+      toast.success(RESTARTING)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+  return (
+    <ConfirmAction
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Restart the server?"
+      detail={RESTART_DETAIL}
+      confirm="Restart"
+      destructive={false}
+      onConfirm={() => void restart()}
+      testId="confirm-restart-server"
+    />
   )
 }

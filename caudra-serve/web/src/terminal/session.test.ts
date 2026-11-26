@@ -1,8 +1,10 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 
 import { DEFAULT_FONT_SIZE } from "@/terminal/font-size"
 import type { PlacedMark } from "@/terminal/link"
+import { renderService } from "#web/terminal/measure"
 import { openTerminalSession, type TerminalSession, type TerminalSessionHost } from "#web/terminal/session"
+import { LONG_PRESS_MS, type Point } from "#web/terminal/touch"
 
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
@@ -44,6 +46,10 @@ afterEach(() => {
     session.dispose()
     element?.remove()
   }
+})
+
+test("the element gets a stacking context, so what the page draws after it covers xterm's layers", () => {
+  expect(open({}).xterm.element?.parentElement?.style.isolation).toBe("isolate")
 })
 
 test("the key row and the keyboard consume the same Control latch", async () => {
@@ -296,6 +302,56 @@ test("without a host that reads the clipboard, a query goes unanswered", async (
   expect(input).not.toHaveBeenCalled()
 })
 
+const ADVERTISES = { advertisesClipboard: true }
+
+test.each([
+  ["BEL", QUERY_BEL, "\x1b]52;c;\x07"],
+  ["ST", QUERY_ST, "\x1b]52;c;\x1b\\"],
+])("where the clipboard is advertised, a read the host refuses ended with %s is answered empty", async (_, query, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input, clipboardRead: async () => null }, ADVERTISES)
+  session.reset()
+  await draw(session, query)
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, query)
+  await settled()
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+const CAPABILITY_QUERY_MS = "\x1bP+q4D73\x1b\\"
+/** `\E]52;%p1%s;%p2%s\007`, as terminfo source writes it, in hex. */
+const MS_VALUE = "5C455D35323B25703125733B25703225735C303037"
+const MS_ANSWER = `\x1bP1+r4D73=${MS_VALUE}\x1b\\`
+
+test.each([
+  ["Ms is reported as OSC 52", CAPABILITY_QUERY_MS, MS_ANSWER],
+  ["Ms in lower case hex is reported with its name as asked", "\x1bP+q4d73\x1b\\", `\x1bP1+r4d73=${MS_VALUE}\x1b\\`],
+  ["another name is reported missing", "\x1bP+q5463\x1b\\", "\x1bP0+r5463\x1b\\"],
+  ["each of several names is answered in a DCS of its own", "\x1bP+q5463;4D73\x1b\\", `\x1bP0+r5463\x1b\\${MS_ANSWER}`],
+  ["a name that is not hex is skipped", "\x1bP+qMs;4D73\x1b\\", MS_ANSWER],
+])("where the clipboard is advertised, XTGETTCAP: %s", async (_, query, answer) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  await draw(open({ input }, ADVERTISES), query)
+  expect(input.mock.calls).toEqual([[answer, false]])
+})
+
+test("Neovim decodes the Ms answer to an OSC 52 copy", () => {
+  // runtime/lua/vim/termcap.lua (Neovim 0.10 and 0.11) and runtime/plugin/osc52.lua's `^\027%]52` check.
+  const [, name, value] = /^\x1bP1\+r([0-9A-F]+)=([0-9A-F]+)\x1b\\$/.exec(MS_ANSWER)!
+  const decode = (hex: string) => String.fromCharCode(...hex.match(/../g)!.map((byte) => parseInt(byte, 16)))
+  const sequence = decode(value!).replaceAll("\\E", "\x1b").replace(/%p\d/g, "").replace(/\\(\d+)/g, (_, code) => String.fromCharCode(Number(code)))
+  expect([decode(name!), sequence]).toEqual(["Ms", "\x1b]52;%s;%s\x07"])
+})
+
+test("XTGETTCAP goes unanswered on the web, and while replaying where the clipboard is advertised", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  await draw(open({ input }), CAPABILITY_QUERY_MS)
+  const session = open({ input }, ADVERTISES)
+  session.reset()
+  await draw(session, CAPABILITY_QUERY_MS)
+  expect(input).not.toHaveBeenCalled()
+})
+
 const DEVICE_ATTRIBUTES = "\x1b[c"
 
 test("a replay answers none of its queries, and the live output after it does", async () => {
@@ -413,6 +469,64 @@ test("a live mark written before a reset does not end the next replay", async ()
   expect(bell).not.toHaveBeenCalled()
 })
 
+const CELL_WIDTH = 10
+const CELL_HEIGHT = 20
+const SWIPE_FROM: Point = { x: 200, y: 30 }
+/** Two steps of a line's height and a pixel to the left. */
+const SWIPED_LEFT: Point = { x: SWIPE_FROM.x - 2 * CELL_HEIGHT - 1, y: SWIPE_FROM.y }
+const SWIPED_RIGHT: Point = { x: SWIPE_FROM.x + 2 * CELL_HEIGHT + 1, y: SWIPE_FROM.y }
+const SIDEWAYS = { touchScrollsSideways: true }
+const WHEEL_REPORTS = "\x1b[?1000h"
+const SGR_REPORTS = "\x1b[?1006h"
+const SGR_PIXEL_REPORTS = "\x1b[?1016h"
+const ALTERNATE_SCREEN = "\x1b[?1049h"
+const APPLICATION_CURSOR = "\x1b[?1h"
+
+/** Gives the screen the cell size a browser would measure, which the test page leaves at zero. */
+function measure(session: TerminalSession) {
+  const css = renderService(session.xterm).dimensions!.css
+  Object.assign(css.cell, { width: CELL_WIDTH, height: CELL_HEIGHT })
+  Object.assign(css.canvas, { width: session.xterm.cols * CELL_WIDTH, height: session.xterm.rows * CELL_HEIGHT })
+}
+
+function swipe(session: TerminalSession, to: Point) {
+  const element = session.xterm.element!.parentElement!
+  const touches = (point: Point) => [new Touch({ identifier: 0, target: element, clientX: point.x, clientY: point.y })]
+  element.dispatchEvent(new TouchEvent("touchstart", { touches: touches(SWIPE_FROM), cancelable: true }))
+  element.dispatchEvent(new TouchEvent("touchmove", { touches: touches(to), cancelable: true }))
+  element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+}
+
+test.each<[string, string, Point, [string, boolean]]>([
+  ["SGR wheel right as the finger goes left", WHEEL_REPORTS + SGR_REPORTS, SWIPED_LEFT, ["\x1b[<67;16;2M", false]],
+  ["SGR wheel left as the finger goes right", WHEEL_REPORTS + SGR_REPORTS, SWIPED_RIGHT, ["\x1b[<66;25;2M", false]],
+  ["SGR pixel wheel right at the finger's pixel", WHEEL_REPORTS + SGR_PIXEL_REPORTS, SWIPED_LEFT, ["\x1b[<67;159;30M", false]],
+  ["default encoded wheel right", WHEEL_REPORTS, SWIPED_LEFT, ["\x1b[Mc0\"", true]],
+  ["Right arrow on the alternate screen", ALTERNATE_SCREEN, SWIPED_LEFT, ["\x1b[C", false]],
+  ["Left arrow on the alternate screen", ALTERNATE_SCREEN, SWIPED_RIGHT, ["\x1b[D", false]],
+  ["application Right arrow on the alternate screen", ALTERNATE_SCREEN + APPLICATION_CURSOR, SWIPED_LEFT, ["\x1bOC", false]],
+])("a sideways swipe sends %s, once a step", async (_, modes, to, sent) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, SIDEWAYS)
+  measure(session)
+  await draw(session, modes)
+  swipe(session, to)
+  expect(input.mock.calls).toEqual([sent, sent])
+})
+
+test.each([
+  ["on the normal screen without mouse reports", SIDEWAYS, ""],
+  ["without the option", {}, WHEEL_REPORTS + SGR_REPORTS],
+  ["on the alternate screen without the option", {}, ALTERNATE_SCREEN],
+])("a sideways swipe sends nothing %s", async (_, options, modes) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, options)
+  measure(session)
+  await draw(session, modes)
+  swipe(session, SWIPED_LEFT)
+  expect(input).not.toHaveBeenCalled()
+})
+
 test.each([
   ["an echo mark judges the prediction against the screen at its place in the write", 1, 1],
   ["an echo mark past the output that cleared the echo judges it wrong", "a".length + CLEAR_LINE.length, 0],
@@ -424,4 +538,175 @@ test.each([
   await draw(session, "a" + CLEAR_LINE, [{ at, mark: { kind: "echoed", seq } }])
   session.xterm.input("b", true)
   expect(decorate).toHaveBeenCalledTimes(decorations)
+})
+
+/** A finger held on `at` until it selects the word there, then lifted. */
+function longPress(session: TerminalSession, at: Point) {
+  const element = session.xterm.element!.parentElement!
+  element.dispatchEvent(new TouchEvent("touchstart", { touches: [new Touch({ identifier: 0, target: element, clientX: at.x, clientY: at.y })], cancelable: true }))
+  jest.advanceTimersByTime(LONG_PRESS_MS)
+  element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+}
+
+test("a long press tells of its selection again after a clear, on the word it selected before", async () => {
+  const session = open({}, { touchSelects: true })
+  measure(session)
+  await draw(session, "word42")
+  const told = mock()
+  session.onSelectionChange(told)
+  jest.useFakeTimers()
+  try {
+    longPress(session, { x: 2 * CELL_WIDTH, y: CELL_HEIGHT / 2 })
+    session.xterm.clearSelection()
+    told.mockClear()
+    longPress(session, { x: 2 * CELL_WIDTH, y: CELL_HEIGHT / 2 })
+  } finally {
+    jest.useRealTimers()
+  }
+  expect(session.xterm.getSelection()).toBe("word42")
+  expect(told).toHaveBeenCalled()
+})
+
+const X10_REPORTS = "\x1b[?9h"
+const DRAG_REPORTS = "\x1b[?1002h"
+const ANY_REPORTS = "\x1b[?1003h"
+/** The third cell of the first row, and the sixth of the second. */
+const PRESSED_AT: Point = { x: 2 * CELL_WIDTH + 1, y: CELL_HEIGHT / 2 }
+const DRAGGED_TO: Point = { x: 5 * CELL_WIDTH + 1, y: 1.5 * CELL_HEIGHT }
+const SGR_PRESS = "\x1b[<0;3;1M"
+const SGR_DRAG = "\x1b[<32;6;2M"
+const SGR_RELEASE = "\x1b[<0;6;2m"
+const X10_PRESS = "\x1b[M #!"
+const X10_DRAG = "\x1b[M@&\""
+const X10_RELEASE = "\x1b[M#&\""
+
+/** A finger held on `PRESSED_AT` past a long press, dragged to `DRAGGED_TO` and on within its cell, then lifted. */
+function pressAndDrag(session: TerminalSession) {
+  const element = session.xterm.element!.parentElement!
+  const touches = (point: Point) => [new Touch({ identifier: 0, target: element, clientX: point.x, clientY: point.y })]
+  jest.useFakeTimers()
+  try {
+    element.dispatchEvent(new TouchEvent("touchstart", { touches: touches(PRESSED_AT), cancelable: true }))
+    jest.advanceTimersByTime(LONG_PRESS_MS)
+    element.dispatchEvent(new TouchEvent("touchmove", { touches: touches(DRAGGED_TO), cancelable: true }))
+    element.dispatchEvent(new TouchEvent("touchmove", { touches: touches({ x: DRAGGED_TO.x + 1, y: DRAGGED_TO.y }), cancelable: true }))
+    element.dispatchEvent(new TouchEvent("touchend", { touches: [], cancelable: true }))
+  } finally {
+    jest.useRealTimers()
+  }
+}
+
+test.each<[string, string, [string, boolean][]]>([
+  ["SGR drag reports", DRAG_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_DRAG, false], [SGR_RELEASE, false]]],
+  ["SGR any-motion reports", ANY_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_DRAG, false], [SGR_RELEASE, false]]],
+  ["default encoded drag reports", DRAG_REPORTS, [[X10_PRESS, true], [X10_DRAG, true], [X10_RELEASE, true]]],
+  ["press and release reports, without the drag", WHEEL_REPORTS + SGR_REPORTS, [[SGR_PRESS, false], [SGR_RELEASE, false]]],
+  ["X10 reports, only the press", X10_REPORTS, [[X10_PRESS, true]]],
+])("a long press and drag in a program that takes the mouse sends %s, and selects nothing", async (_, modes, sent) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const longPressed = mock()
+  const session = open({ input, longPressed }, { touchSelects: true })
+  measure(session)
+  await draw(session, `${WORD}\r\n${WORD}${modes}`)
+  session.xterm.select(0, 0, WORD.length)
+  pressAndDrag(session)
+  expect(input.mock.calls).toEqual(sent)
+  expect(longPressed).toHaveBeenCalledTimes(1)
+  expect(session.xterm.getSelection()).toBe("")
+})
+
+test("a long press without mouse reports selects the word, and tells the program nothing", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const longPressed = mock()
+  const session = open({ input, longPressed }, { touchSelects: true })
+  measure(session)
+  await draw(session, WORD)
+  pressAndDrag(session)
+  expect(input).not.toHaveBeenCalled()
+  expect(longPressed).toHaveBeenCalledTimes(1)
+  expect(session.xterm.getSelection()).toStartWith(WORD)
+})
+
+test("on the web, a long press sends a program that takes the mouse nothing", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  measure(session)
+  await draw(session, DRAG_REPORTS + SGR_REPORTS)
+  pressAndDrag(session)
+  expect(input).not.toHaveBeenCalled()
+})
+
+const FOCUS_REPORTS = "\x1b[?1004h"
+const FOCUS_OUT = "\x1b[O"
+
+test.each([
+  ["a resting finger keeps xterm's field focused, and no program hears of a blur", true, true, true],
+  ["with no finger down, the field loses the focus", true, false, false],
+  ["on the web, a resting finger leaves the focus to the browser", false, true, false],
+])("%s", async (_, touchSelects, resting, kept) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, { touchSelects })
+  await draw(session, FOCUS_REPORTS)
+  const field = session.xterm.textarea!
+  field.focus()
+  input.mockClear()
+  const element = session.xterm.element!.parentElement!
+  if (resting) element.dispatchEvent(new TouchEvent("touchstart", { touches: [new Touch({ identifier: 0, target: element, clientX: 0, clientY: 0 })], cancelable: true }))
+  field.blur()
+  expect(document.activeElement === field).toBe(kept)
+  expect(input.mock.calls.some(([data]) => data === FOCUS_OUT)).toBe(!kept)
+})
+
+const WIDE = 414
+const NARROW = 314
+const TALL = 200
+const SHORT = 140
+const WORD = "word42"
+
+/** Opens a session in an element the test resizes, running the refit a browser's resize observer would. */
+function fitted(options: Partial<Parameters<typeof openTerminalSession>[1]>) {
+  let refit: () => void = () => undefined
+  const observer = spyOn(globalThis, "ResizeObserver").mockImplementation(((callback: () => void) => {
+    refit = callback
+    return { observe: () => undefined, disconnect: () => undefined }
+  }) as never)
+  const session = open({}, options)
+  observer.mockRestore()
+  const element = session.xterm.element!.parentElement!
+  session.xterm.element!.style.padding = "0px"
+  const resize = (width: number, height: number) => {
+    Object.assign(element.style, { width: `${width}px`, height: `${height}px` })
+    Object.defineProperties(element, { clientWidth: { configurable: true, value: width }, clientHeight: { configurable: true, value: height } })
+    measure(session)
+    refit()
+  }
+  resize(WIDE, TALL)
+  return { session, resize }
+}
+
+test.each([
+  ["new rows keep a touch selection on the same cells", { touchSelects: true }, WIDE, WORD],
+  ["new columns leave a touch selection cleared", { touchSelects: true }, NARROW, ""],
+  ["on the web, new rows clear the selection", {}, WIDE, ""],
+])("%s", async (_, options, width, selected) => {
+  const { session, resize } = fitted(options)
+  await draw(session, `first\r\n${WORD} abc\r\nthird`)
+  session.xterm.select(0, 1, WORD.length)
+  const told: string[] = []
+  session.onSelectionChange(() => told.push(session.xterm.getSelection()))
+  resize(width, SHORT)
+  expect(session.xterm.getSelection()).toBe(selected)
+  expect(told.at(-1)).toBe(selected)
+})
+
+test("new rows keep a touch selection on its line as they trim the top of a full scrollback", async () => {
+  const { session, resize } = fitted({ touchSelects: true })
+  const lines = Array.from({ length: session.xterm.options.scrollback! + session.xterm.rows }, (_, line) => `line${line}`)
+  await draw(session, lines.join("\r\n"))
+  const buffer = session.xterm.buffer.active
+  const row = buffer.baseY + 1
+  const text = buffer.getLine(row)!.translateToString(true)
+  session.xterm.select(0, row, text.length)
+  resize(WIDE, SHORT)
+  expect(session.xterm.getSelection()).toBe(text)
 })

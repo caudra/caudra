@@ -298,6 +298,25 @@ impl SessionDatabase {
         let mut rows = statement.query(params_from_iter(values))?;
         rows.next()?.map(session_hit).transpose()
     }
+
+    /// Whether `reference` names an indexed item of a session in `scope`.
+    pub fn history_item_in(
+        &self,
+        scope: &HistoryScope,
+        reference: &HistoryRef,
+    ) -> Result<bool, SessionError> {
+        let (filter, mut values) = scope.filter();
+        values.extend([
+            id_value(reference.session),
+            SqlValue::Text(reference.stream.key().to_owned()),
+            SqlValue::Blob(reference.item.as_bytes().to_vec()),
+        ]);
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT 1 FROM history_search_docs d JOIN sessions s ON s.id = d.session_id \
+             WHERE {filter} AND d.session_id = ? AND d.stream = ? AND d.item_id = ?"
+        ))?;
+        Ok(statement.exists(params_from_iter(values))?)
+    }
 }
 
 /// The byte ranges in `text` of the tokens a search for `query` matches, stems and folded
@@ -1089,6 +1108,30 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test_case(PROJECT, true, true ; "an_item_of_the_project")]
+    #[test_case(PROJECT, false, false ; "a_made_up_item_of_a_real_session")]
+    #[test_case(OTHER_PROJECT, true, false ; "an_item_of_another_project")]
+    fn an_item_is_found_only_when_it_exists_within_the_scope(
+        cwd: &str,
+        real_item: bool,
+        found: bool,
+    ) {
+        let (_temp, database) = seeded(vec![(cwd, vec![user(RETRY_LOOP)])]);
+        let indexed = database.search_history(&query("retry")).unwrap().hits[0]
+            .reference
+            .clone();
+        let reference = match real_item {
+            true => indexed,
+            false => HistoryRef {
+                item: ItemId::generate(),
+                ..indexed
+            },
+        };
+        let scope = HistoryScope::Project(ProjectScope::Local(vec![PROJECT.into()]));
+
+        assert_eq!(database.history_item_in(&scope, &reference).unwrap(), found);
     }
 
     #[test]

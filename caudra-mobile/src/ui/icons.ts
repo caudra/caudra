@@ -85,6 +85,7 @@ import PlusIcon from "lucide-react-native/icons/plus"
 import RefreshCwIcon from "lucide-react-native/icons/refresh-cw"
 import RepeatIcon from "lucide-react-native/icons/repeat"
 import RotateCcwIcon from "lucide-react-native/icons/rotate-ccw"
+import RouteIcon from "lucide-react-native/icons/route"
 import ScanQrCodeIcon from "lucide-react-native/icons/scan-qr-code"
 import ScrollTextIcon from "lucide-react-native/icons/scroll-text"
 import SearchIcon from "lucide-react-native/icons/search"
@@ -186,6 +187,7 @@ export const icons = {
   autopilot: BotIcon,
   settings: SettingsIcon,
   server: MonitorIcon,
+  route: RouteIcon,
   search: SearchIcon,
   watch: EyeIcon,
   grouping: LayersIcon,

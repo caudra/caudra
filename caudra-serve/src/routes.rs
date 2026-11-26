@@ -70,6 +70,7 @@ use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 use crate::placeholder::pages;
 use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
+use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
@@ -77,7 +78,7 @@ use crate::workbench::sheets::{
     SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_SAVE_REFUSED_HEADER,
 };
 use crate::workbench::{BINARY_HEADER, HASH_HEADER, STREAM_TICKET_PATH};
-use crate::{Ingress, Peer, console};
+use crate::{Ingress, Peer, StopCause, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -227,6 +228,8 @@ pub(crate) struct AppState {
     pub docs: DocsLibrary,
     pub integrations: Arc<Hub>,
     pub stop: CancellationToken,
+    pub cause: StopCause,
+    pub restarts: Option<Restarts>,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
     pub events: EventHub,
@@ -252,6 +255,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(RESTART_PATH, post(restart::restart))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(EVENTS_PATH, get(events::stream))
         .route(

@@ -1,7 +1,6 @@
 import { cn } from "cn"
-import { ClockIcon, CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
+import { ClockIcon, CpuIcon, FolderIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import type { ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
 
 import { modelsOf } from "@/chat/machine/selectors"
 import { newestShell, type ChatTarget } from "@/chat/reveal"
@@ -12,8 +11,9 @@ import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
-import { age, ATTENTION_LABELS, JUST_NOW, PLACE_HUES, placeHue, planOf, planProgress, type Attention } from "@/sessions/organization"
-import { Glyph, modelShortName, placeRoot, useSessionLabel } from "#web/sessions/session-row"
+import { age, attentionLabel, JUST_NOW, planLine, sessionMode, type Attention } from "@/sessions/organization"
+import { PlanLineage } from "#web/sessions/plan-line"
+import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
 import { Gauge } from "#web/status/strip"
 import { projectsOf, useApp } from "@/store"
@@ -66,7 +66,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
     onReveal()
     revealInChat(session, target)
   }
-  const plan = useApp(useShallow((state) => planOf(state, session.id)))
+  const plan = useApp((state) => planLine(state, session.id))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
   const listed = status?.subagents.slice(0, CARD_SUBAGENTS) ?? []
@@ -74,25 +74,25 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
   const shells = status?.shells ?? 0
   const updated = session.updatedAt && age(session.updatedAt, now)
   const title = useSessionLabel(session)
-  const hue = useApp((state) => placeHue(nodeOf(session), placeRoot(state, session)))
   const model = useApp((state) =>
     session.model ? modelShortName(session.model, modelsOf(state, nodeOf(session), session.instance)) : null
   )
   const first = session.firstPrompt?.trim()
   const last = session.lastPrompt?.trim()
   const stopping = status?.stopping === true
+  const mode = useApp((state) => sessionMode(state, session.id))
   return (
     <div className="flex flex-col gap-2 text-xs" data-testid="rail-card">
       <div className="flex items-start gap-2">
         <span className="flex h-4 shrink-0 items-center [&_svg]:size-3.5">
-          <Glyph pill={pill} pinned={session.pinned === true} />
+          <Glyph pill={pill} pinned={session.pinned === true} mode={mode} />
         </span>
         <span className="line-clamp-2 min-w-0 flex-1 font-medium break-words">{title}</span>
         {(stopping || pill) && (
           <StatusPill
             size="sm"
             tone={stopping ? "muted" : PILL_TONES[pill!]}
-            label={stopping ? STOPPING : ATTENTION_LABELS[pill!]}
+            label={stopping ? STOPPING : attentionLabel(pill!, mode)}
             className="shrink-0"
             data-testid="card-status"
           />
@@ -100,7 +100,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
       </div>
       <div className="flex flex-col gap-1">
         <p className={DETAIL}>
-          <span aria-hidden className={cn("mx-0.5 size-2 shrink-0 rounded-full opacity-70", PLACE_HUES[hue])} data-testid="card-place-hue" />
+          <FolderIcon aria-hidden />
           <span className="truncate">{place}</span>
         </p>
         <SessionHolder id={session.id} node={nodeOf(session)} />
@@ -143,14 +143,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
             </button>
           </p>
         )}
-        {plan && (
-          <div className="flex items-center gap-2 text-muted-foreground" data-testid="card-plan">
-            <span className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
-              <span className="block h-full rounded-full bg-primary/60" style={{ width: `${(plan.done / plan.total) * 100}%` }} />
-            </span>
-            <span className="shrink-0 tabular-nums">{planProgress(plan.done, plan.total)}</span>
-          </div>
-        )}
+        {plan && <PlanLineage line={plan} />}
         {usage && (
           <p className={DETAIL} data-testid="card-context">
             {CONTEXT}

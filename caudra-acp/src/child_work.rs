@@ -1290,7 +1290,12 @@ pub(crate) async fn watch_shells(background: BackgroundTasks, outbound: Outbound
             .filter(|card| card.kind == JobKind::Agent)
             .map(|card| (card.task_id.clone(), card.background))
             .collect();
-        outbound.shells_running(shells.snapshot().running(tasks.cards()), modes);
+        let work = background.work();
+        outbound.shells_running(
+            shells.snapshot().running(tasks.cards()),
+            modes,
+            work.running || work.active || background.has_pending(),
+        );
         changed.await;
     }
 }
@@ -1495,6 +1500,28 @@ pub(crate) mod tests {
             assert_eq!(notices[0]["params"]["sessionId"], child_sid());
             assert_eq!(notices[0]["params"]["event"]["text"], PROMPT);
         }
+    }
+
+    /// A child's request adds to its turn on the child's own session, as a
+    /// request of the parent's does on the parent's.
+    #[test]
+    fn sessions_tell_a_childs_request_usage_on_its_own_session() {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+
+        h.feed(turn(), Duration::ZERO);
+
+        let frames = h.sent();
+        let usage: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["event"]["type"] == structured::TURN_USAGE)
+            .collect();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["params"]["sessionId"], child_sid());
+        assert_eq!(
+            usage[0]["params"]["event"]["usage"]["output_tokens"],
+            OUTPUT_TOKENS
+        );
     }
 
     #[test_case(PROMPT; "reset_names_the_discarded_message")]

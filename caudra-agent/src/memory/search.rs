@@ -37,11 +37,15 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// A current note as search reads it.
+#[derive(Clone)]
 pub struct Document<'a> {
     pub seq: u64,
     pub name: &'a str,
     pub heading: &'a str,
     pub body: &'a str,
+    /// Words a dream gave the note for requests its text does not use,
+    /// weighed like its name.
+    pub cues: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,54 +125,81 @@ pub fn related<'a>(
     documents: impl IntoIterator<Item = Document<'a>>,
     limit: usize,
 ) -> Vec<Candidate> {
+    related_tagged(
+        words,
+        documents.into_iter().map(|document| ((), document)),
+        limit,
+    )
+    .into_iter()
+    .map(|((), candidate)| candidate)
+    .collect()
+}
+
+/// [`related`] over documents from several places, each candidate with the
+/// tag of the place its document came from.
+pub fn related_tagged<'a, T>(
+    words: &BTreeSet<String>,
+    documents: impl IntoIterator<Item = (T, Document<'a>)>,
+    limit: usize,
+) -> Vec<(T, Candidate)> {
     let words = folded(words.iter().map(String::as_str));
-    let documents: Vec<(Document<'a>, BTreeSet<String>, BTreeSet<String>)> = documents
+    let documents: Vec<(T, Document<'a>, BTreeSet<String>, BTreeSet<String>)> = documents
         .into_iter()
-        .map(|document| {
-            let titled = folded(
-                name_words(document.name)
-                    .iter()
-                    .chain(&significant_words(document.heading))
-                    .map(String::as_str),
-            );
+        .map(|(tag, document)| {
+            let mut titled = name_words(document.name);
+            titled.extend(significant_words(document.heading));
+            titled.extend(document.cues.iter().flat_map(|cue| significant_words(cue)));
+            let titled = stems(&titled);
             let body = folded(significant_words(document.body).iter().map(String::as_str));
-            (document, titled, body)
+            (tag, document, titled, body)
         })
         .collect();
     let rarity = Rarity::new(
         &words,
-        documents.iter().map(|(_, titled, body)| (titled, body)),
+        documents.iter().map(|(_, _, titled, body)| (titled, body)),
     );
-    let mut scored: Vec<(f64, Document<'a>)> = documents
+    let mut scored: Vec<(f64, T, Document<'a>)> = documents
         .into_iter()
-        .filter_map(|(document, titled, body)| {
+        .filter_map(|(tag, document, titled, body)| {
             let titled: Vec<&String> = titled.intersection(&words).collect();
             let body: Vec<&String> = body.intersection(&words).collect();
             let score =
                 NAME_WEIGHT as f64 * rarity.sum(&titled) + BODY_WEIGHT as f64 * rarity.sum(&body);
-            (!titled.is_empty() || !body.is_empty()).then_some((score, document))
+            (!titled.is_empty() || !body.is_empty()).then_some((score, tag, document))
         })
         .collect();
-    scored.sort_by(|(a_score, a), (b_score, b)| b_score.total_cmp(a_score).then(b.seq.cmp(&a.seq)));
+    scored.sort_by(|(a_score, _, a), (b_score, _, b)| {
+        b_score.total_cmp(a_score).then(b.seq.cmp(&a.seq))
+    });
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, document)| Candidate {
-            hit: Hit {
-                seq: document.seq,
-                name: document.name.to_owned(),
-                heading: document.heading.to_owned(),
-                line: None,
-            },
-            excerpt: excerpt(document.body),
-        })
+        .map(|(_, tag, document)| (tag, candidate(&document)))
         .collect()
+}
+
+/// `document` as the decision engine is offered it, with no matching line.
+pub fn candidate(document: &Document<'_>) -> Candidate {
+    Candidate {
+        hit: Hit {
+            seq: document.seq,
+            name: document.name.to_owned(),
+            heading: document.heading.to_owned(),
+            line: None,
+        },
+        excerpt: excerpt(document.body),
+    }
 }
 
 /// `words` cut to their stems, so "ports" meets "port" and "resizing" meets
 /// "resize".
 fn folded<'a>(words: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     words.map(|word| stem(word).to_owned()).collect()
+}
+
+/// The stems of `words`, as [`related`] compares them.
+pub fn stems(words: &BTreeSet<String>) -> BTreeSet<String> {
+    folded(words.iter().map(String::as_str))
 }
 
 /// `word` without a plural ending, then without an `-ing`, `-ed` or `-e`. The
@@ -237,7 +268,9 @@ fn matching<'a>(
             let score: usize = terms
                 .iter()
                 .map(|term| {
-                    NAME_WEIGHT * usize::from(name.contains(term.as_str()))
+                    let named = name.contains(term.as_str())
+                        || document.cues.iter().any(|cue| cue.contains(term.as_str()));
+                    NAME_WEIGHT * usize::from(named)
                         + BODY_WEIGHT * usize::from(body.contains(term.as_str()))
                 })
                 .sum();
@@ -299,7 +332,34 @@ mod tests {
             name,
             heading: HEADING,
             body,
+            cues: &[],
         }
+    }
+
+    #[test]
+    fn a_cue_word_counts_like_the_name() {
+        let cues = ["publish".to_owned()];
+        let cued = Document {
+            cues: &cues,
+            ..document(0, "release.md", "Tag from main.")
+        };
+        let words = significant_words("publish the crate");
+
+        let related = related(&words, [cued, document(1, "notes.md", "publish")], 2);
+        let hits = search(
+            &terms("publish"),
+            [
+                document(2, "other.md", "Tag."),
+                Document {
+                    cues: &cues,
+                    ..document(3, "release.md", "Tag from main.")
+                },
+            ],
+        );
+
+        assert_eq!(related[0].hit.name, "release.md");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "release.md");
     }
 
     fn names(hits: &[Hit]) -> Vec<&str> {

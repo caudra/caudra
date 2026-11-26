@@ -169,6 +169,12 @@ pub const WORK_NUDGE_BUILD_PROMPT: &str = include_str!("prompts/work_nudge_build
 pub const WORK_NUDGE_PLAN_PROMPT: &str = include_str!("prompts/work_nudge_plan.md");
 pub const WORK_NUDGE_REPORT_PROMPT: &str = include_str!("prompts/work_nudge_report.md");
 pub const COMPACTIONS_SLOT: &str = "{compactions}";
+/// Follows a tool round, once per request, when the work has grown past a
+/// few steps and the agent has not started a todo list for it.
+pub const TODO_NUDGE_PROMPT: &str = include_str!("prompts/todo_nudge.md");
+pub const TODO_NUDGE_OPEN: &str = "<system-reminder>\n# Track multi-step work\n";
+pub const EDITS_SLOT: &str = "{edits}";
+pub const ROUNDS_SLOT: &str = "{rounds}";
 /// Follows a moment worth a memory note, while the project has few notes and
 /// the agent has not yet saved them on its own.
 pub const MEMORY_NUDGE_PROMPT: &str = include_str!("prompts/memory_nudge.md");

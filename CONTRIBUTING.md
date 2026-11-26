@@ -109,10 +109,10 @@ Before you ask for review, run `make ci`. CI also runs the macOS and Windows bui
 The tests in `caudra-workcell/tests/mcp_servers/` run fixed snippets through the `code` gateway. The ones in `tests/mcp_sessions/` drive the `caudra` binary over stream-json, as an SDK client would, and answer its permission prompts. Their model answers come from cassettes in `tests/mcp_sessions/cassettes/`, so they need no model and no credentials. When a change alters what Caudra asks the model, record them again with a real model:
 
 ```sh
-CAUDRA_IT_RECORD=openai/gpt-6-luna make test-mcp-servers ARGS='-E "binary(mcp_sessions)"'
+CAUDRA_IT_RECORD=openai/gpt-6-luna CAUDRA_IT_LOGINS=~/.local/state/caudra-debug/auth make test-mcp-servers ARGS='-E "binary(mcp_sessions)"'
 ```
 
-A recording uses the login a debug build saved, and copies it only while it has at least 30 minutes left, because a copy that refreshed it would sign the original out. Only a test that passes replaces its cassettes. Underneath, `CAUDRA_PROVIDER_RECORD=<file>` and `CAUDRA_PROVIDER_REPLAY=<file>` make any Caudra process record or replay its model answers.
+A recording copies the login a debug build saved from the directory `CAUDRA_IT_LOGINS` names, because tests never resolve your own state directory. Without it, an API key in the environment logs in. It copies the login only while it has at least 30 minutes left, because a copy that refreshed it would sign the original out. Only a test that passes replaces its cassettes. Underneath, `CAUDRA_PROVIDER_RECORD=<file>` and `CAUDRA_PROVIDER_REPLAY=<file>` make any Caudra process record or replay its model answers.
 
 To work on one test, start the servers once with `eval "$(python3 scripts/mcp-servers.py up)"`, run `cargo nextest run` with `--run-ignored only`, and remove them with `python3 scripts/mcp-servers.py down`.
 

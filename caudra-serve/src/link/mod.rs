@@ -15,6 +15,9 @@ mod linked;
 mod lists;
 mod mail;
 mod mail_client;
+mod memory;
+mod memory_api;
+mod memory_command;
 mod moves;
 mod policy;
 mod probe;
@@ -42,8 +45,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE,
-    Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
+    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -96,11 +99,11 @@ pub use controls::{
 };
 pub use dial::LinkStore;
 use directory::announced_name;
+pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
 };
-pub(crate) use headless::machine_name;
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
@@ -110,6 +113,9 @@ pub use mail_client::{
     MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB,
     change_mail_token, create_mail_subscription, create_mail_token, hub_reach, mail_command,
     mail_subscriptions, mail_tokens, pause_mail, remove_mail_subscription, revoke_mail_token,
+};
+pub use memory_command::{
+    CollectionsError, accept_collection, collection_lines, leave_collection, share_collection,
 };
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
@@ -386,6 +392,9 @@ pub(crate) struct LinkHub {
     own: OnceLock<NativeHost>,
     /// What routes mail while agent messaging is on, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
+    /// What keeps the global memory collections it shares in step with its
+    /// nodes, while the server shares them.
+    memory: OnceLock<Arc<memory::HubMemory>>,
     /// Moves each time the hub's mail store writes what its inbox may list.
     inbox: watch::Sender<u64>,
     /// The Moves asked of linked processes, by operation, until answered.
@@ -434,6 +443,7 @@ impl LinkHub {
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
             mail: OnceLock::new(),
+            memory: OnceLock::new(),
             inbox: watch::channel(0).0,
             moves: Mutex::default(),
             store: StateDir::from_path(root),
@@ -868,6 +878,7 @@ impl LinkHub {
             }
             self.note_presence(id, None, true);
             drop(linked);
+            self.drop_memory_node(id);
             self.changed.notify_one();
         }
         revoked
@@ -978,6 +989,7 @@ impl LinkHub {
                             activity.shells,
                             activity.running_shells.iter().map(pane_shell).collect(),
                             activity.todos.clone(),
+                            activity.mode,
                         ),
                         None => status,
                     };
@@ -1528,6 +1540,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             ADDRESSES_FEATURE.to_owned(),
             DIRECT_FEATURE.to_owned(),
             PUNCH_FEATURE.to_owned(),
+            MEMORY_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

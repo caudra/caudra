@@ -248,8 +248,8 @@ class NextestTests(unittest.TestCase):
             shutil.copyfile(CONFIG, fixture / ".config/nextest.toml")
             (fixture / "scripts").mkdir()
             shutil.copyfile(
-                ROOT / "scripts/nextest-cache-dir.py",
-                fixture / "scripts/nextest-cache-dir.py",
+                ROOT / "scripts/nextest-dirs.py",
+                fixture / "scripts/nextest-dirs.py",
             )
             before = snapshot(sentinel)
             result = subprocess.run(

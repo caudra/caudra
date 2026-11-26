@@ -1268,6 +1268,8 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
+                memory_downgrade!(),
+                turn_invocations_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),
                 messaging_downgrade!(),

@@ -24,10 +24,10 @@ use caudra_config::workcell::WORKCELL_FORMAT;
 use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
-    DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
-    NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, PushConfig, RetentionConfig,
-    ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
-    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
+    DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MemoryConfig,
+    MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, PushConfig,
+    RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS,
+    TelemetryConfig, ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -684,6 +684,30 @@ fn write_push_section(out: &mut String) {
     );
 }
 
+fn write_memory_section(out: &mut String) {
+    write_section(out, "[memory]", MemoryConfig::FIELDS);
+    write_section(
+        out,
+        "[[memory.collections]]",
+        MemoryConfig::COLLECTION_FIELDS,
+    );
+    out.push_str(
+        "[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule \
+         maps to can read. A project sees each collection whose rule matches its root, in file \
+         order, and writes to the first. A project no rule matches sees `default`. Only the \
+         global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read \
+         another project's collection or move its notes into one.\n\n\
+         ```toml\n\
+         [memory]\n\
+         global_dir = \"~/Sync/caudra-memory\"\n\n\
+         [[memory.collections]]\n\
+         name = \"work\"\n\
+         projects = [\"~/work/**\"]\n\
+         ```\n\n",
+    );
+}
+
 fn write_web_section(out: &mut String) {
     write_section(out, "[web]", WebConfig::FIELDS);
     out.push_str(
@@ -938,7 +962,7 @@ fn write_decisions_section(out: &mut String) {
          listed below, never permission grants or relaxed executor restrictions. \
          Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, \
          and permission-related shell-effect checks. Content screening, tool search, skill and code module \
-         selection, goal prescreening, subagent routing, the question-tool nudge, and the \
+         selection, goal prescreening, subagent routing, the question-tool and todo-list nudges, and the \
          reranking features still follow their feature settings in YOLO. Deterministic denies and \
          hard restrictions still apply.\n\n\
          | Feature | Default | Supported modes | Behavior beyond shadow |\n\
@@ -1531,6 +1555,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_link_section(&mut out);
     write_connect_section(&mut out);
     write_push_section(&mut out);
+    write_memory_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

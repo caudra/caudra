@@ -433,6 +433,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
             tools: json!([]),
             tools_fixed: false,
             memory_store: None,
+            recall_collections: Vec::new(),
         },
     )
     .with_answers(Arc::clone(&answers));

@@ -2,9 +2,10 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { toast } from "sonner"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
-import { APPEARANCE, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import { APPEARANCE, RESTART_SERVER, RESTARTING, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
 import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
@@ -12,6 +13,7 @@ import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
+import { RESTART_PATH } from "@/store/shell"
 
 const DEVICES = "Devices"
 const ACCOUNTS = "Accounts"
@@ -27,6 +29,10 @@ const TRIGGER = `[aria-label="${SETTINGS}"]`
 const SERVER_VERSION = '[data-testid="server-version"]'
 const RELEASE_NOTES = "release-notes"
 const RELEASE_SECTION = "v0-2-0-preview-17"
+const CONFIRM_RESTART = '[data-testid="confirm-restart-server"]'
+const BINARY_FAILS = "Not restarting: /usr/bin/caudra --version failed (exit status: 1)."
+const ACCEPTED = 202
+const CONFLICT = 409
 const INFO: ServerInfo = { version: "0.2.0-preview.17", pid: 42, started_at: "2026-11-11T00:00:00Z", ephemeral: false }
 
 declare global {
@@ -59,9 +65,14 @@ function Page() {
   )
 }
 
-async function mount(connection: "online" | "unreachable", info: ServerInfo | null = null, webhookListing: WebhookListing | null = null) {
+async function mount(
+  connection: "online" | "unreachable",
+  info: ServerInfo | null = null,
+  webhookListing: WebhookListing | null = null,
+  fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = () => new Promise<Response>(() => undefined)
+) {
   const store: AppStore = createAppStore({
-    fetch: () => new Promise<Response>(() => undefined),
+    fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -217,27 +228,52 @@ test("the menu leads with where to go, then Appearance, which names the current 
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
-test("a server out of reach greys out Devices and Nodes, in the menu and the palette", async () => {
+test("a server out of reach greys out Devices, Nodes and Restart server, in the menu and the palette", async () => {
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, INTEGRATIONS, INBOX].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true])
+  expect([DEVICES, NODES, INTEGRATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
-test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock() }
+test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", RESTART_SERVER, ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
+  settingsActions(shell, true, false).find((action) => action.label === RESTART_SERVER)!.run()
+  expect(shell.askRestart).toHaveBeenCalledTimes(1)
   run("Theme: Dark")
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
   run("Effects: Reduced")
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
+})
+
+test.each([
+  [ACCEPTED, "", RESTARTING],
+  [CONFLICT, BINARY_FAILS, BINARY_FAILS],
+])("Restart server asks first, then asks the server to restart, which answers %p", async (status, body, shown) => {
+  const restarts: (string | undefined)[] = []
+  const fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) !== RESTART_PATH) return new Promise<Response>(() => undefined)
+    restarts.push(init?.method)
+    return Promise.resolve(new Response(body || null, { status }))
+  }
+  await mount("online", null, null, fetch)
+  await openMenu()
+
+  await select(menuItem(RESTART_SERVER))
+  await settle()
+  expect(restarts).toEqual([])
+  const start = toast.getHistory().length
+  await act(async () => document.querySelector<HTMLElement>(CONFIRM_RESTART)!.click())
+
+  expect(restarts).toEqual(["POST"])
+  expect(toast.getHistory().slice(start).map((entry) => "title" in entry && entry.title)).toEqual([shown])
 })

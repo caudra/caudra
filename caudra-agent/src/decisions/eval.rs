@@ -11,11 +11,13 @@
 //! Set `CAUDRA_DECISION_EVAL_ONLY=code_suggestions,skill` to run named suites only.
 //! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt::Debug;
 use std::future::Future;
 use std::iter;
+use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_config::decisions::{
@@ -26,6 +28,10 @@ use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
 use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
+use caudra_storage::memory_index::IndexRow;
+use caudra_storage::memory_journal::{EntryOrigin, Provenance};
 use jiff::civil;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
@@ -33,14 +39,18 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+use super::memory_dream::{self, NoteText};
+use super::memory_scope::{NoteScope, ScopedNote};
 use super::output_pointers::{
     MAX_WINDOWS, MIN_WINDOW_LINES, OmittedOutput, advise_pointers, output_focus,
 };
+use super::skill_candidate::{self, Procedure};
 use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
-    PermissionAction, Screening, Withholding, memory_nudge, permission, question_tool_nudge,
-    questions, rerank_source_code_context, shell_effect,
+    NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
+    learning_salience, memory_nudge, memory_scope, permission, question_tool_nudge, questions,
+    rerank_source_code_context, shell_effect, todo_nudge,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
@@ -51,12 +61,17 @@ use crate::agent::{
 };
 use crate::code::{MODULE_DOCS, pstack};
 use crate::history::{self, PoolJudgement};
+use crate::learning::dream::index::{IndexGround, IndexNote, validate as index_validate};
+use crate::learning::dream::prompt as dream_prompt;
+use crate::learning::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_OUTPUT_SCHEMA};
+use crate::memory::index::MAX_RECALL_ROWS;
 use crate::memory::relevance::tests::note_store;
 use crate::memory::relevance::{self, Advice, Judge, MAX_RECALLED, RecallFocus, RecallQuery};
 use crate::memory::search::{Candidate, Hit};
+use crate::memory::store::MemoryStore;
 use crate::permissions::{PermissionResource, decision_state};
-use crate::types::{TodoItem, TodoPriority, TodoStatus};
-use crate::{CancelToken, SubagentTaskMode};
+use crate::types::{AgentEvent, TodoItem, TodoPriority, TodoStatus};
+use crate::{CancelToken, EventSender, SubagentTaskMode};
 
 /// Comma-separated suite names. Unset runs every suite and its diagnostic sweeps.
 const ONLY_ENV: &str = "CAUDRA_DECISION_EVAL_ONLY";
@@ -98,8 +113,12 @@ const RANK_CASE_EMPTY: &str = "a case needs a query and candidates";
 const RANK_RELEVANT_OUT_OF_RANGE: &str = "a relevant index is not a candidate";
 const RANK_CANDIDATE_UNBOUNDED: &str = "a candidate exceeds the bounded decision context";
 const NOTE_INVALID: &str = "a memory candidate needs a name, a heading and a body";
+const SCOPE_INVALID: &str = "a memory_scope case names an invalid scope or collection";
 const POOL_OUTSIDE_FIXTURE: &str = "the recall pool named a note the case never wrote";
 const NAME_FIELD: &str = "name";
+/// The recall case whose note only its cue words match.
+const CUED_QUERY: &str = "Bump the version and publish the crate";
+const CUED_NOTE: &str = "release.md";
 /// The confidence levels a recall run reports what it would name at.
 const RECALL_SWEEP: [f64; 5] = [0.7, 0.75, 0.8, 0.85, 0.9];
 const EXCERPT_INVALID: &str =
@@ -124,6 +143,28 @@ const POINTER_LINE_BREAK: &str = "\n";
 /// The output's head is its first line, so the omitted lines start at the
 /// second.
 const POINTER_FIRST_OMITTED: usize = 2;
+const INDEX_FIXTURE_INVALID: &str = "not a memory_index fixture";
+const VIEW_QA_INVALID: &str = "not a memory_view_qa fixture";
+const LINE_FIELD: &str = "line";
+const QUESTION_FIELD: &str = "question";
+const TOPIC_FIELD: &str = "topic";
+const CUE_FIELD: &str = "cue";
+const NOTES_FIELD: &str = "notes";
+const ENGINE_FAILED: &str = "the engine failed, so the run measured a fallback";
+const DREAM_MODEL_ENV: &str = "CAUDRA_INDEX_DREAM_MODEL";
+const DREAM_MODEL_MISSING: &str =
+    "set CAUDRA_INDEX_DREAM_MODEL to a signed-in model spec such as provider/model";
+const DREAM_CLI: &str = "caudra";
+const DREAM_RESULT_FIELD: &str = "result";
+const DREAM_REPLAY_NOTE: &str = "\n\nThis is a replay: no note is on your worklist and history \
+holds nothing, so use no tools. Write the index from the notes listed, and answer with only the \
+JSON object you would pass to `structured_output`, whose schema is:\n\n";
+const DREAM_UNREADABLE: &str = "the dream wrote no readable index";
+const VIEW_QA: Relevance = Relevance {
+    statement: "Zooming into the line of the project's memory view, or reading a note it names, answers the agent's `question`.",
+    relevant: "The line's topic, cue, notes or summary cover what the question asks.",
+    unrelated: "The line is about something else, or only shares words with the question.",
+};
 
 #[derive(Deserialize)]
 struct Fixture<C> {
@@ -253,12 +294,127 @@ struct QuestionToolCase {
     needed: bool,
 }
 
+/// One digest item and whether a later session would act differently for knowing it.
+#[derive(Deserialize)]
+struct LearningSalienceCase {
+    label: String,
+    kind: String,
+    item: String,
+    salient: bool,
+}
+
 #[derive(Deserialize)]
 struct MemoryNudgeCase {
     label: String,
     user_message: String,
     assistant_reply: String,
     needed: bool,
+}
+
+/// Scopes are written as the question's choice keys.
+#[derive(Deserialize)]
+struct MemoryScopeCase {
+    label: String,
+    project: String,
+    current: String,
+    collections: Vec<String>,
+    name: String,
+    text: String,
+    expect: String,
+}
+
+impl MemoryScopeCase {
+    fn collections(&self) -> Vec<Collection> {
+        self.collections
+            .iter()
+            .map(|name| Collection::new(name).expect(SCOPE_INVALID))
+            .collect()
+    }
+
+    fn current(&self) -> NoteScope {
+        NoteScope::from_key(&self.current).expect(SCOPE_INVALID)
+    }
+
+    fn note<'a>(&'a self, current: &'a NoteScope) -> ScopedNote<'a> {
+        ScopedNote {
+            project: &self.project,
+            current,
+            name: &self.name,
+            text: &self.text,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EvalNote {
+    name: String,
+    text: String,
+}
+
+impl EvalNote {
+    fn text(&self) -> NoteText<'_> {
+        NoteText {
+            name: &self.name,
+            text: &self.text,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryVolatilityCase {
+    label: String,
+    #[serde(flatten)]
+    note: EvalNote,
+    volatile: bool,
+}
+
+/// A skill draft, and whether it holds a reusable procedure.
+#[derive(Deserialize)]
+struct SkillCandidateCase {
+    label: String,
+    name: String,
+    description: String,
+    content: String,
+    sessions: usize,
+    procedure: bool,
+}
+
+impl SkillCandidateCase {
+    fn procedure(&self) -> Procedure<'_> {
+        Procedure {
+            name: &self.name,
+            description: &self.description,
+            content: &self.content,
+            sessions: self.sessions,
+        }
+    }
+}
+
+/// `expect` is a choice key of the `still_true` question.
+#[derive(Deserialize)]
+struct MemoryStillTrueCase {
+    label: String,
+    #[serde(flatten)]
+    note: EvalNote,
+    later: String,
+    expect: String,
+}
+
+/// `expect` is a choice key of the `relation` question.
+#[derive(Deserialize)]
+struct MemoryRelationCase {
+    label: String,
+    older: EvalNote,
+    newer: EvalNote,
+    expect: String,
+}
+
+#[derive(Deserialize)]
+struct TodoNudgeCase {
+    label: String,
+    user_request: String,
+    previous_request: Option<String>,
+    warranted: bool,
 }
 
 /// One hand-labelled reranking fixture: candidates in their lexical order,
@@ -325,6 +481,9 @@ struct FixtureNote {
     name: String,
     heading: String,
     body: String,
+    /// Cue words a dream gave the note.
+    #[serde(default)]
+    cues: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -347,7 +506,7 @@ struct FixtureToolResult {
 
 /// An advisory baseline carries a false-advice rate; an enforcing one does
 /// not.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RankTally {
     ndcg_at_k: f64,
     recall_at_k: f64,
@@ -484,6 +643,48 @@ fn decision_eval() {
                 |case| memory_nudge_case(decisions, case),
             ),
             suite!(
+                run,
+                "learning_salience",
+                include_str!("eval/learning_salience.json"),
+                |case| learning_salience_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_scope",
+                include_str!("eval/memory_scope.json"),
+                |case| memory_scope_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_volatility",
+                include_str!("eval/memory_volatility.json"),
+                |case| memory_volatility_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_still_true",
+                include_str!("eval/memory_still_true.json"),
+                |case| memory_still_true_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "skill_candidate",
+                include_str!("eval/skill_candidate.json"),
+                |case| skill_candidate_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "memory_relation",
+                include_str!("eval/memory_duplicates_relation.json"),
+                |case| memory_relation_case(decisions, case),
+            ),
+            suite!(
+                run,
+                "todo_nudge",
+                include_str!("eval/todo_nudge.json"),
+                |case| todo_nudge_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -499,7 +700,25 @@ fn decision_eval() {
                 run_ranked,
                 "memory_recall",
                 include_str!("eval/memory_recall.json"),
-                |case| memory_recall_case(judge, case),
+                |case| memory_recall_case(judge, case, false),
+            ),
+            suite!(
+                run_ranked,
+                "memory_recall_indexed",
+                include_str!("eval/memory_recall.json"),
+                |case| memory_recall_case(judge, case, true),
+            ),
+            suite!(
+                run_memory_index,
+                "memory_index",
+                include_str!("eval/memory_index.json"),
+                judge
+            ),
+            suite!(
+                run_view_qa,
+                "memory_view_qa",
+                include_str!("eval/memory_view_qa.json"),
+                judge,
             ),
             suite!(
                 run_ranked,
@@ -570,6 +789,11 @@ fn decision_eval() {
 }
 
 fn service(url: &str, state_dir: StateDir) -> Decisions {
+    service_with(url, state_dir, FeatureMode::Enforce)
+}
+
+/// The evaluation service with `memory_index` in `index_mode`.
+fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Decisions {
     let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::TypeSafe, |value| {
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
@@ -603,10 +827,17 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
     features.subagent_routing = FeatureMode::Enforce;
     features.question_tool_nudge = FeatureMode::Advise;
     features.memory_nudge = FeatureMode::Advise;
+    features.learning_salience = FeatureMode::Enforce;
+    features.memory_scope = FeatureMode::Advise;
+    features.todo_nudge = FeatureMode::Advise;
     features.memory_search = FeatureMode::Enforce;
     features.history_search = FeatureMode::Enforce;
     features.memory_recall = FeatureMode::Advise;
+    features.memory_index = index_mode;
     features.memory_duplicates = FeatureMode::Advise;
+    features.memory_volatility = FeatureMode::Advise;
+    features.memory_still_true = FeatureMode::Advise;
+    features.skill_candidate = FeatureMode::Advise;
     features.source_code_context = FeatureMode::Enforce;
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
@@ -676,6 +907,14 @@ async fn run_ranked<F: Future<Output = Ranking>>(
 ) -> bool {
     let fixture = rank_fixture(fixture)
         .unwrap_or_else(|error| panic!("{feature} fixture is invalid: {error}"));
+    score_ranked(feature, fixture, rank).await
+}
+
+async fn score_ranked<F: Future<Output = Ranking>>(
+    feature: &str,
+    fixture: RankFixture,
+    rank: impl Fn(RankCase) -> F,
+) -> bool {
     if let Some(note) = &fixture.baseline_note {
         println!("{feature} baseline: {note}");
     }
@@ -766,7 +1005,10 @@ async fn report_narrowed<F: Future<Output = Ranking>>(
 /// Parses a ranking fixture and checks its shape offline, so a malformed
 /// fixture fails without an engine.
 fn rank_fixture(source: &str) -> Result<RankFixture, &'static str> {
-    let fixture: RankFixture = serde_json::from_str(source).map_err(|_| RANK_FIXTURE_INVALID)?;
+    checked(serde_json::from_str(source).map_err(|_| RANK_FIXTURE_INVALID)?)
+}
+
+fn checked(fixture: RankFixture) -> Result<RankFixture, &'static str> {
     if fixture.k == 0 {
         return Err(RANK_K_ZERO);
     }
@@ -1032,6 +1274,56 @@ async fn memory_nudge_case(decisions: &Decisions, case: MemoryNudgeCase) -> Scor
 }
 
 #[test]
+#[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
+fn todo_nudge_eval() {
+    let url = env::var(URL_ENV).expect(URL_MISSING);
+    let temp = tempfile::tempdir().unwrap();
+    let decisions = service(&url, StateDir::from_path(temp.path().into()));
+    let passed = smol::block_on(run(
+        "todo_nudge",
+        include_str!("eval/todo_nudge.json"),
+        |case| todo_nudge_case(&decisions, case),
+    ));
+    assert!(passed, "{REGRESSED}");
+}
+
+async fn todo_nudge_case(decisions: &Decisions, case: TodoNudgeCase) -> Scored {
+    let questions = questions::TODO_NUDGE.as_ref().expect(SET_INVALID);
+    let state =
+        todo_nudge::state(&case.user_request, case.previous_request.as_deref()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::TodoNudge,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = todo_nudge::probability(&outcome);
+    let threshold = decisions.config().thresholds.todo_nudge;
+    let verdict = matched(
+        probability.is_some(),
+        probability
+            .is_some_and(|probability| probability >= threshold)
+            .then_some(true),
+        case.warranted.then_some(true),
+    );
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+fn todo_nudge_fixture_states_fit_and_labels_are_unique() {
+    let fixture: Fixture<TodoNudgeCase> =
+        serde_json::from_str(include_str!("eval/todo_nudge.json")).unwrap();
+    let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
+    assert_eq!(labels.len(), fixture.cases.len());
+    for case in &fixture.cases {
+        let state =
+            todo_nudge::state(&case.user_request, case.previous_request.as_deref()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+}
+
+#[test]
 fn memory_nudge_fixture_states_fit_and_labels_are_unique() {
     let fixture: Fixture<MemoryNudgeCase> =
         serde_json::from_str(include_str!("eval/memory_nudge.json")).unwrap();
@@ -1040,6 +1332,258 @@ fn memory_nudge_fixture_states_fit_and_labels_are_unique() {
     for case in &fixture.cases {
         let state = memory_nudge::state(&case.user_message, &case.assistant_reply).unwrap();
         assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+}
+
+#[test]
+#[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
+fn learning_salience_eval() {
+    let url = env::var(URL_ENV).expect(URL_MISSING);
+    let temp = tempfile::tempdir().unwrap();
+    let decisions = service(&url, StateDir::from_path(temp.path().into()));
+    let passed = smol::block_on(run(
+        "learning_salience",
+        include_str!("eval/learning_salience.json"),
+        |case| learning_salience_case(&decisions, case),
+    ));
+    assert!(passed, "{REGRESSED}");
+}
+
+/// Skipping a salient item is wrong; keeping a routine one only costs the learner a read, so
+/// it counts as undecided.
+async fn learning_salience_case(decisions: &Decisions, case: LearningSalienceCase) -> Scored {
+    let questions = questions::LEARNING_SALIENCE.as_ref().expect(SET_INVALID);
+    let state = learning_salience::state(&case.kind, &case.item).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::LearningSalience,
+        state.value(),
+        questions,
+    )
+    .await;
+    let salience = learning_salience::salience(&outcome);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let verdict = matched(
+        salience.is_some(),
+        salience
+            .is_some_and(|salience| salience.routine >= threshold)
+            .then_some(true),
+        (!case.salient).then_some(true),
+    );
+    scored(case.label, salience, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+fn learning_salience_fixture_states_fit_and_labels_are_unique() {
+    let fixture: Fixture<LearningSalienceCase> =
+        serde_json::from_str(include_str!("eval/learning_salience.json")).unwrap();
+    let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
+    assert_eq!(labels.len(), fixture.cases.len());
+    for case in &fixture.cases {
+        let state = learning_salience::state(&case.kind, &case.item).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+}
+
+#[test]
+#[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
+fn memory_scope_eval() {
+    let url = env::var(URL_ENV).expect(URL_MISSING);
+    let temp = tempfile::tempdir().unwrap();
+    let decisions = service(&url, StateDir::from_path(temp.path().into()));
+    let passed = smol::block_on(run(
+        "memory_scope",
+        include_str!("eval/memory_scope.json"),
+        |case| memory_scope_case(&decisions, case),
+    ));
+    assert!(passed, "{REGRESSED}");
+}
+
+async fn memory_scope_case(decisions: &Decisions, case: MemoryScopeCase) -> Scored {
+    let questions = memory_scope::questions(&case.collections()).expect(SET_INVALID);
+    let current = case.current();
+    let state = memory_scope::state(&case.note(&current)).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryScope,
+        state.value(),
+        &questions,
+    )
+    .await;
+    let answered = memory_scope::advice(&outcome, 0.0);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = memory_scope::advice(&outcome, threshold).map(|advice| advice.scope);
+    let verdict = matched(
+        answered.is_some(),
+        chosen,
+        NoteScope::from_key(&case.expect),
+    );
+    scored(
+        case.label,
+        answered.map(|advice| (advice.scope, advice.confidence)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
+}
+
+#[test]
+fn memory_scope_fixture_states_fit_and_expectations_are_choices() {
+    let fixture: Fixture<MemoryScopeCase> =
+        serde_json::from_str(include_str!("eval/memory_scope.json")).unwrap();
+    let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
+    assert_eq!(labels.len(), fixture.cases.len());
+    for case in &fixture.cases {
+        let current = case.current();
+        let state = memory_scope::state(&case.note(&current)).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        let questions = memory_scope::questions(&case.collections()).unwrap();
+        let choices = questions.questions()[memory_scope::QUESTION]
+            .criteria
+            .as_ref()
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(choices.contains_key(&case.expect), "{}", case.label);
+        assert!(choices.contains_key(&case.current), "{}", case.label);
+    }
+}
+
+/// A note judged either way at `routing_confidence` is an action; between the
+/// two bounds the dream leaves it to the volatility pattern.
+async fn memory_volatility_case(decisions: &Decisions, case: MemoryVolatilityCase) -> Scored {
+    let questions = questions::MEMORY_VOLATILITY.as_ref().expect(SET_INVALID);
+    let state = memory_dream::volatility_state(case.note.text()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryVolatility,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = memory_dream::volatility(&outcome);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = probability.and_then(|probability| {
+        (probability >= threshold)
+            .then_some(true)
+            .or((probability <= 1.0 - threshold).then_some(false))
+    });
+    let verdict = matched(probability.is_some(), chosen, Some(case.volatile));
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+/// A draft judged either way at `routing_confidence` is an action: enforced,
+/// one judged no procedure is left out.
+async fn skill_candidate_case(decisions: &Decisions, case: SkillCandidateCase) -> Scored {
+    let questions = questions::SKILL_CANDIDATE.as_ref().expect(SET_INVALID);
+    let state = skill_candidate::state(case.procedure()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::SkillCandidate,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = skill_candidate::probability(&outcome);
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let chosen = probability.and_then(|probability| {
+        (probability >= threshold)
+            .then_some(true)
+            .or((probability <= 1.0 - threshold).then_some(false))
+    });
+    let verdict = matched(probability.is_some(), chosen, Some(case.procedure));
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+fn skill_candidate_fixture_states_fit_and_labels_are_unique() {
+    let fixture: Fixture<SkillCandidateCase> =
+        serde_json::from_str(include_str!("eval/skill_candidate.json")).unwrap();
+    unique_labels(fixture.cases.iter().map(|case| &case.label));
+    assert!(fixture.cases.iter().any(|case| case.procedure));
+    assert!(fixture.cases.iter().any(|case| !case.procedure));
+    for case in &fixture.cases {
+        let state = skill_candidate::state(case.procedure()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+}
+
+async fn memory_still_true_case(decisions: &Decisions, case: MemoryStillTrueCase) -> Scored {
+    let questions = questions::MEMORY_STILL_TRUE.as_ref().expect(SET_INVALID);
+    let state = memory_dream::still_true_state(case.note.text(), &case.later).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryStillTrue,
+        state.value(),
+        questions,
+    )
+    .await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let answered = memory_dream::bearing(&outcome, 0.0);
+    let verdict = matched(
+        answered.is_some(),
+        memory_dream::bearing(&outcome, threshold),
+        memory_dream::Bearing::from_key(&case.expect),
+    );
+    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+}
+
+async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -> Scored {
+    let questions = questions::MEMORY_DUPLICATES.as_ref().expect(SET_INVALID);
+    let state =
+        memory_dream::relation_state(case.older.text(), case.newer.text()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::MemoryDuplicates,
+        state.value(),
+        questions,
+    )
+    .await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let answered = memory_dream::relation(&outcome, 0.0);
+    let verdict = matched(
+        answered.is_some(),
+        memory_dream::relation(&outcome, threshold),
+        memory_dream::Relation::from_key(&case.expect),
+    );
+    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+}
+
+fn unique_labels<'a>(labels: impl ExactSizeIterator<Item = &'a String>) {
+    let count = labels.len();
+    assert_eq!(labels.collect::<BTreeSet<_>>().len(), count);
+}
+
+#[test]
+fn memory_dream_fixture_states_fit_and_expectations_are_choices() {
+    let volatility: Fixture<MemoryVolatilityCase> =
+        serde_json::from_str(include_str!("eval/memory_volatility.json")).unwrap();
+    unique_labels(volatility.cases.iter().map(|case| &case.label));
+    for case in &volatility.cases {
+        let state = memory_dream::volatility_state(case.note.text()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
+    let still_true: Fixture<MemoryStillTrueCase> =
+        serde_json::from_str(include_str!("eval/memory_still_true.json")).unwrap();
+    unique_labels(still_true.cases.iter().map(|case| &case.label));
+    let bearings = memory_dream::choices(
+        questions::MEMORY_STILL_TRUE.as_ref().unwrap(),
+        memory_dream::STILL_TRUE,
+    );
+    for case in &still_true.cases {
+        let state = memory_dream::still_true_state(case.note.text(), &case.later).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        assert!(bearings.contains(&case.expect), "{}", case.label);
+    }
+    let relation: Fixture<MemoryRelationCase> =
+        serde_json::from_str(include_str!("eval/memory_duplicates_relation.json")).unwrap();
+    unique_labels(relation.cases.iter().map(|case| &case.label));
+    let relations = memory_dream::choices(
+        questions::MEMORY_DUPLICATES.as_ref().unwrap(),
+        memory_dream::RELATION,
+    );
+    for case in &relation.cases {
+        let state = memory_dream::relation_state(case.older.text(), case.newer.text()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+        assert!(relations.contains(&case.expect), "{}", case.label);
     }
 }
 
@@ -1392,9 +1936,10 @@ async fn memory_search_case(judge: &Judge, case: RankCase) -> Ranking {
 }
 
 /// A recall end to end: the case's notes are the store, the word pool picks
-/// what the engine judges, and notes the pool missed rank last.
-async fn memory_recall_case(judge: &Judge, case: RankCase) -> Ranking {
-    let recalled = recall(judge, &case).await;
+/// what the engine judges, and notes the pool missed rank last. `indexed`
+/// recalls as with `[memory] index` on, reading the store's index first.
+async fn memory_recall_case(judge: &Judge, case: RankCase, indexed: bool) -> Ranking {
+    let recalled = recall(judge, &case, indexed).await;
     let mut order: Vec<usize> = match &recalled.advice {
         Some(advice) => advice
             .order()
@@ -1425,7 +1970,7 @@ struct Recalled {
     latency_ms: u64,
 }
 
-async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
+async fn recall(judge: &Judge, case: &RankCase, indexed: bool) -> Recalled {
     let notes = memory_notes(&case.candidates).expect(RANK_FIXTURE_INVALID);
     let state = tempfile::tempdir().unwrap();
     let written: Vec<(&str, &str)> = notes
@@ -1433,6 +1978,7 @@ async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
         .map(|note| (note.hit.name.as_str(), note.excerpt.as_str()))
         .collect();
     let store = note_store(state.path(), &written);
+    give_cues(&store, &case.candidates);
     let todos = case.focus.todos();
     let query = RecallQuery::new(
         &case.query,
@@ -1443,7 +1989,14 @@ async fn recall(judge: &Judge, case: &RankCase) -> Recalled {
         },
     );
     let started = Instant::now();
-    let pool = relevance::fresh_recall_pool(&store, &query);
+    let pool = match indexed {
+        true => {
+            let (events, _received) = flume::unbounded();
+            let sink = NoteSink::new(EventSender::new(events, 0), NoteAnchor::History(0));
+            relevance::gathered_pool(judge, Arc::clone(&store), &query, &sink, true).await
+        }
+        false => relevance::fresh_recall_pool(&store, &query),
+    };
     let pooled = pool
         .iter()
         .map(|pooled| {
@@ -1473,7 +2026,7 @@ async fn report_recall_sweep(judge: &Judge, fixture: &str) {
     let mut unrelated_best = 0.0_f64;
     let mut runs = Vec::new();
     for case in &fixture.cases {
-        let recalled = recall(judge, case).await;
+        let recalled = recall(judge, case, false).await;
         relevant_total += case.relevant.len();
         pooled_relevant += recalled
             .pooled
@@ -1539,6 +2092,436 @@ fn ratio(part: usize, whole: usize) -> f64 {
     match whole {
         0 => 0.0,
         whole => part as f64 / whole as f64,
+    }
+}
+
+/// A project's notes, the sessions that read them, the topic index a dream
+/// wrote over them, and held-out requests labelled with the notes they need.
+/// The row ranking is scored on the rows naming a needed note, and each
+/// [`Arm`] on the notes recall then names.
+#[derive(Deserialize)]
+struct IndexFixture {
+    k: usize,
+    baseline: RankTally,
+    baseline_note: Option<String>,
+    notes: Vec<FixtureNote>,
+    history: Vec<PastSession>,
+    /// How the dream that wrote `rows` ran.
+    rows_source: String,
+    rows: Vec<FixtureRow>,
+    cases: Vec<IndexCase>,
+}
+
+/// A session of the bench's project before its requests: what it asked and
+/// the notes it read, which give each note the readers a dream weighs.
+#[derive(Deserialize)]
+struct PastSession {
+    query: String,
+    read: Vec<String>,
+}
+
+impl IndexFixture {
+    /// What a dream over the bench's project is shown: no rows yet, and each
+    /// note with how many sessions of `history` read it.
+    fn ground(&self) -> IndexGround {
+        let notes = self
+            .notes
+            .iter()
+            .zip(0_u64..)
+            .map(|(note, seq)| {
+                let readers = self
+                    .history
+                    .iter()
+                    .filter(|session| session.read.contains(&note.name))
+                    .count() as u64;
+                let ready = IndexNote {
+                    heading: note.heading.clone(),
+                    readers,
+                    seq,
+                };
+                (note.name.clone(), ready)
+            })
+            .collect();
+        IndexGround {
+            rows: Vec::new(),
+            notes,
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.notes.iter().position(|note| note.name == name)
+    }
+
+    /// The rows that fit `case`: those naming a note it needs.
+    fn fitting_rows(&self, case: &IndexCase) -> BTreeSet<usize> {
+        (0..self.rows.len())
+            .filter(|row| {
+                self.rows[*row]
+                    .notes
+                    .iter()
+                    .any(|name| case.notes.contains(name))
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct FixtureRow {
+    topic: String,
+    cue: String,
+    notes: Vec<String>,
+}
+
+impl FixtureRow {
+    fn row(&self) -> IndexRow {
+        IndexRow {
+            topic: self.topic.clone(),
+            cue: self.cue.clone(),
+            names: self.notes.clone(),
+        }
+    }
+
+    fn candidate(&self) -> Value {
+        json!({TOPIC_FIELD: self.topic, CUE_FIELD: self.cue, NOTES_FIELD: self.notes})
+    }
+}
+
+#[derive(Deserialize)]
+struct IndexCase {
+    query: String,
+    notes: BTreeSet<String>,
+}
+
+/// How an arm's recall pools the notes the engine then judges.
+#[derive(Clone, Copy, PartialEq)]
+enum Arm {
+    /// By the words the notes share with the request, as with the index off.
+    Plain,
+    /// The notes of the rows sharing the most words first, as with the index
+    /// on and the `memory_index` feature off.
+    WordRows,
+    /// The notes of the rows the engine picks first.
+    EngineRows,
+}
+
+const ARMS: [(Arm, &str); 3] = [
+    (Arm::Plain, "plain notes"),
+    (Arm::WordRows, "rows by words"),
+    (Arm::EngineRows, "rows by engine"),
+];
+
+/// Scores the engine's pick of index rows against the rows naming a needed
+/// note, gated on the stored baseline, then scores the notes each [`Arm`]'s
+/// recall names, which never gates.
+async fn run_memory_index(feature: &str, fixture: &str, judge: &Judge) -> bool {
+    let bench: IndexFixture = serde_json::from_str(fixture).expect(INDEX_FIXTURE_INVALID);
+    println!("{feature} rows: {}", bench.rows_source);
+    let topics: Vec<IndexRow> = bench.rows.iter().map(FixtureRow::row).collect();
+    let candidates: Vec<Value> = bench.rows.iter().map(FixtureRow::candidate).collect();
+    let ranked = checked(RankFixture {
+        k: bench.k,
+        baseline: bench.baseline.clone(),
+        baseline_note: bench.baseline_note.clone(),
+        cases: bench
+            .cases
+            .iter()
+            .map(|case| RankCase {
+                query: case.query.clone(),
+                candidates: candidates.clone(),
+                relevant: bench.fitting_rows(case),
+                focus: CaseFocus::default(),
+            })
+            .collect(),
+    })
+    .expect(INDEX_FIXTURE_INVALID);
+    let passed = score_ranked(feature, ranked, |case| {
+        memory_index_case(judge, &topics, case)
+    })
+    .await;
+    let mut tallies = Vec::new();
+    for (arm, label) in ARMS {
+        tallies.push(report_arm(&bench, &topics, arm, label).await);
+    }
+    let beats = |arm: &RankTally, control: &RankTally| {
+        recorded(arm.ndcg_at_k) > recorded(control.ndcg_at_k)
+            && arm.false_advice_rate <= control.false_advice_rate
+    };
+    let [plain, words, engine] = tallies.as_slice() else {
+        unreachable!("{INDEX_FIXTURE_INVALID}");
+    };
+    println!(
+        "{feature} rows by engine beat plain notes: {}, rows by words: {}",
+        beats(engine, plain),
+        beats(engine, words)
+    );
+    passed
+}
+
+async fn memory_index_case(judge: &Judge, topics: &[IndexRow], case: RankCase) -> Ranking {
+    let query = RecallQuery::new(&case.query, RecallFocus::default());
+    let offered: Vec<&IndexRow> = topics.iter().collect();
+    let started = Instant::now();
+    let picked = relevance::pick_topics(judge, &query, &offered)
+        .await
+        .map_err(|_| ENGINE_FAILED)
+        .unwrap();
+    Ranking {
+        order: picked.reranked.order(),
+        advised: picked.picked,
+        latency_ms: latency_since(started),
+    }
+}
+
+/// Scores the notes `arm`'s recall names over the bench: every note, the
+/// engine's order of the pool first, against the notes each request needs.
+/// Prints the share of needed notes the pool held. Each arm asks a service
+/// of its own, so no arm answers from another's cache. Panics when the engine
+/// fails, so a failure never reads as an arm's choice.
+async fn report_arm(bench: &IndexFixture, topics: &[IndexRow], arm: Arm, label: &str) -> RankTally {
+    let state = tempfile::tempdir().unwrap();
+    let rows_mode = match arm {
+        Arm::WordRows => FeatureMode::Off,
+        Arm::Plain | Arm::EngineRows => FeatureMode::Enforce,
+    };
+    let judge = &Judge {
+        decisions: service_with(
+            &env::var(URL_ENV).expect(URL_MISSING),
+            StateDir::from_path(state.path().into()),
+            rows_mode,
+        ),
+        context: DecisionContext::default(),
+        permissions: None,
+        cancel: CancelToken::none(),
+    };
+    let written: Vec<(&str, &str)> = bench
+        .notes
+        .iter()
+        .map(|note| (note.name.as_str(), note.body.as_str()))
+        .collect();
+    let store = note_store(state.path(), &written);
+    if arm != Arm::Plain {
+        let read = store.live_seqs().unwrap();
+        let replaced = store
+            .journal()
+            .replace_index(store.scope(), topics, &read, None)
+            .unwrap()
+            .expect(INDEX_FIXTURE_INVALID);
+        assert_eq!(replaced.stored, topics.len(), "{INDEX_FIXTURE_INVALID}");
+    }
+    let (events, received) = flume::unbounded();
+    let sink = NoteSink::new(EventSender::new(events, 0), NoteAnchor::History(0));
+    let mut meter = RankMeter::default();
+    let (mut labelled, mut pooled) = (0, 0);
+    for case in &bench.cases {
+        let query = RecallQuery::new(&case.query, RecallFocus::default());
+        let started = Instant::now();
+        let pool =
+            relevance::gathered_pool(judge, Arc::clone(&store), &query, &sink, arm != Arm::Plain)
+                .await;
+        let advice = match pool.is_empty() {
+            true => None,
+            false => Some(
+                relevance::recall_advice(judge, &query, &pool)
+                    .await
+                    .map_err(|_| ENGINE_FAILED)
+                    .unwrap(),
+            ),
+        };
+        let latency_ms = latency_since(started);
+        assert!(
+            !received.drain().any(|envelope| matches!(
+                envelope.event,
+                AgentEvent::Decision(note) if note.outcome == NoteOutcome::FellBack
+            )),
+            "{ENGINE_FAILED}"
+        );
+        let pooled_at: Vec<usize> = pool
+            .iter()
+            .map(|note| bench.position(&note.hit.name).expect(POOL_OUTSIDE_FIXTURE))
+            .collect();
+        let relevant: BTreeSet<usize> = case
+            .notes
+            .iter()
+            .map(|name| bench.position(name).expect(INDEX_FIXTURE_INVALID))
+            .collect();
+        let mut order: Vec<usize> = match &advice {
+            Some(advice) => advice
+                .order()
+                .into_iter()
+                .map(|index| pooled_at[index])
+                .collect(),
+            None => pooled_at.clone(),
+        };
+        order.extend((0..bench.notes.len()).filter(|index| !pooled_at.contains(index)));
+        let advised = advice.map_or_else(Vec::new, |advice| {
+            advice
+                .advised
+                .iter()
+                .map(|index| pooled_at[*index])
+                .collect()
+        });
+        labelled += relevant.len();
+        pooled += pooled_at
+            .iter()
+            .filter(|index| relevant.contains(index))
+            .count();
+        meter.add(
+            &Ranking {
+                order,
+                advised,
+                latency_ms,
+            },
+            &relevant,
+            bench.k,
+        );
+    }
+    let tally = meter.tally(true);
+    println!(
+        "memory_index {label}: pool coverage {:.3} ({pooled}/{labelled}), {}",
+        ratio(pooled, labelled),
+        tally.summary()
+    );
+    tally
+}
+
+/// Runs one index-only dream over the bench's notes and history on a real
+/// model, through the dream's prompt and validation, and prints the rows
+/// that pass in the fixture's shape, to check in as `rows`. The model answers
+/// in a headless `caudra` run, the one on `PATH`, signed in as for a session.
+///
+/// ```text
+/// CAUDRA_INDEX_DREAM_MODEL=anthropic/claude-sonnet-5-5 cargo nextest run -p caudra-agent \
+///     --run-ignored only -E 'test(index_dream_writes_the_bench_rows)' --no-capture
+/// ```
+#[test]
+#[ignore = "needs CAUDRA_INDEX_DREAM_MODEL"]
+fn index_dream_writes_the_bench_rows() {
+    let model = env::var(DREAM_MODEL_ENV).expect(DREAM_MODEL_MISSING);
+    let bench: IndexFixture = serde_json::from_str(include_str!("eval/memory_index.json")).unwrap();
+    let ground = bench.ground();
+    let nonce = dream_prompt::nonce();
+    let prompt = format!(
+        "{}{}{DREAM_REPLAY_NOTE}{}",
+        dream_prompt::prompt(&[], &HashMap::new(), &nonce),
+        ground.section(&nonce),
+        *DREAM_OUTPUT_SCHEMA
+    );
+    let ran = Command::new(DREAM_CLI)
+        .args([
+            "--print",
+            "--ephemeral",
+            "--output-format",
+            "json",
+            "--model",
+            &model,
+        ])
+        .args(["--prompt", &prompt])
+        .output()
+        .expect(DREAM_UNREADABLE);
+    let answer: Value = serde_json::from_slice(&ran.stdout).expect(DREAM_UNREADABLE);
+    let text = answer[DREAM_RESULT_FIELD].as_str().expect(DREAM_UNREADABLE);
+    println!("{text}");
+    let json =
+        &text[text.find('{').expect(DREAM_UNREADABLE)..=text.rfind('}').expect(DREAM_UNREADABLE)];
+    let report: DreamReport = serde_json::from_str(json).expect(DREAM_UNREADABLE);
+
+    let (index, dropped) = index_validate(&report, Some(&ground));
+
+    let rows: Vec<Value> = index
+        .expect(DREAM_UNREADABLE)
+        .rows
+        .iter()
+        .map(|row| json!({TOPIC_FIELD: row.topic, CUE_FIELD: row.cue, NOTES_FIELD: row.names}))
+        .collect();
+    println!("dropped: {dropped:?}");
+    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+}
+
+/// View lines shared by every case, each labelled with the lines worth
+/// zooming into for its question.
+#[derive(Deserialize)]
+struct ViewQaFixture {
+    k: usize,
+    baseline: RankTally,
+    baseline_note: Option<String>,
+    lines: Vec<String>,
+    cases: Vec<ViewQaCase>,
+}
+
+#[derive(Deserialize)]
+struct ViewQaCase {
+    query: String,
+    relevant: BTreeSet<usize>,
+}
+
+async fn run_view_qa(feature: &str, fixture: &str, judge: &Judge) -> bool {
+    let qa: ViewQaFixture = serde_json::from_str(fixture).expect(VIEW_QA_INVALID);
+    let candidates: Vec<Value> = qa
+        .lines
+        .iter()
+        .map(|line| json!({LINE_FIELD: line}))
+        .collect();
+    let fixture = checked(RankFixture {
+        k: qa.k,
+        baseline: qa.baseline,
+        baseline_note: qa.baseline_note,
+        cases: qa
+            .cases
+            .into_iter()
+            .map(|case| RankCase {
+                query: case.query,
+                candidates: candidates.clone(),
+                relevant: case.relevant,
+                focus: CaseFocus::default(),
+            })
+            .collect(),
+    })
+    .expect(VIEW_QA_INVALID);
+    score_ranked(feature, fixture, |case| memory_view_qa_case(judge, case)).await
+}
+
+/// The view lines the engine judges worth zooming into for the case's
+/// question, best first, naming at most [`MAX_RECALL_ROWS`] at or above
+/// `index_confidence`, as recall picks index rows.
+async fn memory_view_qa_case(judge: &Judge, case: RankCase) -> Ranking {
+    let state = json!({QUESTION_FIELD: case.query});
+    let started = Instant::now();
+    let scored = judge
+        .decisions
+        .rerank(
+            Rerank {
+                feature: DecisionFeature::MemoryIndex,
+                relevance: &VIEW_QA,
+                query: &state,
+                candidates: &case.candidates,
+            },
+            &judge.context,
+            None,
+            &judge.cancel,
+        )
+        .await
+        .scored();
+    let latency_ms = latency_since(started);
+    let Ok((reranked, _)) = scored else {
+        return Ranking {
+            order: (0..case.candidates.len()).collect(),
+            advised: Vec::new(),
+            latency_ms,
+        };
+    };
+    let bar = judge.decisions.config().thresholds.index_confidence;
+    let scores = reranked.scores();
+    let order = reranked.order();
+    let advised = order
+        .iter()
+        .copied()
+        .take_while(|index| scores[*index] >= bar)
+        .take(MAX_RECALL_ROWS)
+        .collect();
+    Ranking {
+        order,
+        advised,
+        latency_ms,
     }
 }
 
@@ -1615,6 +2598,36 @@ fn memory_notes(candidates: &[Value]) -> Result<Vec<Candidate>, &'static str> {
             })
         })
         .collect()
+}
+
+/// Gives each fixture note its cue words, as a dream's `keywords` would.
+fn give_cues(store: &MemoryStore, candidates: &[Value]) {
+    let changes: Vec<NoteChange> = candidates
+        .iter()
+        .filter_map(|candidate| FixtureNote::deserialize(candidate).ok())
+        .filter(|note| !note.cues.is_empty())
+        .map(|note| NoteChange {
+            name: note.name,
+            expected: Expected {
+                body: Holds::Any,
+                cues: None,
+            },
+            body: BodyChange::Keep,
+            cues: Some(note.cues),
+            verified: None,
+        })
+        .collect();
+    if changes.is_empty() {
+        return;
+    }
+    let group = ChangeGroup {
+        changes,
+        origin: EntryOrigin::External,
+        provenance: Provenance::default(),
+        ledger: Ledger::Silent,
+        now_ms: 0,
+    };
+    store.apply_group(&group).unwrap().expect(NOTE_INVALID);
 }
 
 fn new_note(query: &str) -> Result<(&str, &str), &'static str> {
@@ -1935,6 +2948,84 @@ fn memory_fixtures_hold_what_their_surfaces_take(source: &str, new_note_query: b
             new_note(&case.query).unwrap();
         }
     }
+}
+
+#[test]
+fn index_fixtures_name_only_what_they_hold() {
+    let bench: IndexFixture = serde_json::from_str(include_str!("eval/memory_index.json")).unwrap();
+    let names: BTreeSet<&str> = bench.notes.iter().map(|note| note.name.as_str()).collect();
+    let named = bench.rows.iter().flat_map(|row| &row.notes);
+    let labelled = bench.cases.iter().flat_map(|case| &case.notes);
+    let read = bench.history.iter().flat_map(|session| &session.read);
+    assert!(
+        named
+            .chain(labelled)
+            .chain(read)
+            .all(|name| names.contains(name.as_str()))
+    );
+    let qa: ViewQaFixture = serde_json::from_str(include_str!("eval/memory_view_qa.json")).unwrap();
+    assert!(
+        qa.cases
+            .iter()
+            .flat_map(|case| &case.relevant)
+            .all(|line| *line < qa.lines.len())
+    );
+}
+
+/// The bench's rows are what a dream over its history may write: each passes
+/// the dream's validation, so names only notes enough sessions read, and no
+/// request the bench asks is one the history already asked.
+#[test]
+fn the_index_bench_rows_pass_the_dreams_validation() {
+    let bench: IndexFixture = serde_json::from_str(include_str!("eval/memory_index.json")).unwrap();
+    let report = DreamReport {
+        ops: vec![
+            json!({"op": "index", "rows": bench.rows.iter().map(FixtureRow::candidate).collect::<Vec<_>>()}),
+        ],
+        ..DreamReport::default()
+    };
+
+    let (index, dropped) = index_validate(&report, Some(&bench.ground()));
+
+    assert_eq!(dropped, Vec::new());
+    assert_eq!(index.map(|index| index.rows.len()), Some(bench.rows.len()));
+    assert!(bench.cases.iter().all(|case| {
+        bench
+            .history
+            .iter()
+            .all(|session| session.query != case.query)
+    }));
+}
+
+/// A note whose text shares no word with a request reaches the recall pool
+/// through the cue words a dream gave it.
+#[test]
+fn a_cue_brings_a_note_into_the_recall_pool() {
+    let fixture = rank_fixture(include_str!("eval/memory_recall.json")).unwrap();
+    let case = fixture
+        .cases
+        .iter()
+        .find(|case| case.query == CUED_QUERY)
+        .unwrap();
+    let notes = memory_notes(&case.candidates).unwrap();
+    let written: Vec<(&str, &str)> = notes
+        .iter()
+        .map(|note| (note.hit.name.as_str(), note.excerpt.as_str()))
+        .collect();
+    let pooled = |cued: bool| {
+        let state = tempfile::tempdir().unwrap();
+        let store = note_store(state.path(), &written);
+        if cued {
+            give_cues(&store, &case.candidates);
+        }
+        let query = RecallQuery::new(CUED_QUERY, RecallFocus::default());
+        relevance::fresh_recall_pool(&store, &query)
+            .into_iter()
+            .any(|candidate| candidate.hit.name == CUED_NOTE)
+    };
+
+    assert!(!pooled(false));
+    assert!(pooled(true));
 }
 
 #[test]

@@ -44,6 +44,10 @@ pub(super) const ASK_BURST: usize = 6;
 /// in [`RATE_WINDOW`], counted apart from asks, so they never hold one back.
 pub(super) const ROUTINE_BURST: usize = 4;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// How long a session rests with nothing running before its turn counts as
+/// finished, so the run that delivers its last job's result, or a queued
+/// prompt's, ends no turn early.
+pub(super) const FINISH_GRACE: Duration = Duration::from_secs(2);
 /// Tries of one push a throttled or failing push service gets.
 const MAX_ATTEMPTS: u32 = 4;
 /// The wait before the second try, doubled for each try after, when the
@@ -287,10 +291,19 @@ fn resting(state: PaneState) -> bool {
     matches!(state, PaneState::Idle | PaneState::Done)
 }
 
-/// The turn ends whose [`Alert::Finished`] waits for the session's
-/// subagents and shells to end, each with the node it runs on.
+/// The turn ends whose [`Alert::Finished`] waits for the session to rest
+/// with nothing running for [`FINISH_GRACE`], each with the node it runs on.
 #[derive(Default)]
-struct Deferred(HashMap<(String, SessionId), Option<Instant>>);
+struct Deferred(HashMap<(String, SessionId), Finish>);
+
+/// A finish that waits.
+#[derive(Default)]
+struct Finish {
+    /// When it is due, once the session rests with nothing running.
+    settles: Option<Instant>,
+    /// When it is dropped, while its session is out of sight.
+    expires: Option<Instant>,
+}
 
 enum Progress {
     Seen(PaneState, usize),
@@ -299,55 +312,69 @@ enum Progress {
 }
 
 impl Deferred {
-    /// What `session` on `node` alerts as it moves from `before` to `now`
-    /// with `background` subagents and shells running. A finish while any
-    /// run waits instead. A move out of rest drops a waiting finish, as a
-    /// new turn alerts its own end.
+    /// What `session` on `node` alerts as it moves from `before` to `state`
+    /// at `now` with `background` subagents and shells running. A finish
+    /// waits instead. A move out of rest drops a waiting finish, as the
+    /// turn goes on or a new one alerts its own end.
     fn moved(
         &mut self,
         session: SessionId,
         node: &str,
         before: Option<PaneState>,
-        now: PaneState,
+        state: PaneState,
         background: usize,
+        now: Instant,
     ) -> Option<Alert> {
         let key = (node.to_owned(), session);
-        if !resting(now) {
+        if !resting(state) {
             self.0.remove(&key);
         }
-        let alert = Alert::of(before, now)?;
-        if alert == Alert::Finished && background > 0 {
-            self.0.insert(key, None);
+        let alert = Alert::of(before, state)?;
+        if alert == Alert::Finished {
+            let settles = (background == 0).then_some(now + FINISH_GRACE);
+            self.0.insert(
+                key,
+                Finish {
+                    settles,
+                    expires: None,
+                },
+            );
             return None;
         }
         Some(alert)
     }
 
-    /// The waiting finishes now due, where the session rests with nothing
-    /// left running. `doing` tells each session's state and background
-    /// work. An unknown session has one card lease to report back.
+    /// The waiting finishes now due, where the session rested with nothing
+    /// left running for [`FINISH_GRACE`]. `doing` tells each session's state
+    /// and background work. An unknown session has one card lease to report
+    /// back.
     fn due(
         &mut self,
         now: Instant,
         doing: impl Fn(&str, SessionId) -> Progress,
     ) -> Vec<(SessionId, String)> {
         let mut due = Vec::new();
-        self.0.retain(|(node, session), expires| {
-            if expires.is_some_and(|at| now >= at) {
+        self.0.retain(|(node, session), finish| {
+            if finish.expires.is_some_and(|at| now >= at) {
                 return false;
             }
             match doing(node, *session) {
                 Progress::Seen(state, 0) if resting(state) => {
+                    finish.expires = None;
+                    let settles = *finish.settles.get_or_insert(now + FINISH_GRACE);
+                    if now < settles {
+                        return true;
+                    }
                     due.push((*session, node.clone()));
                     false
                 }
                 Progress::Seen(state, _) => {
-                    *expires = None;
+                    *finish = Finish::default();
                     resting(state)
                 }
                 Progress::Closed => false,
                 Progress::Unknown => {
-                    expires.get_or_insert(now + Timing::STANDARD.lease);
+                    finish.expires.get_or_insert(now + Timing::STANDARD.lease);
                     true
                 }
             }
@@ -355,8 +382,13 @@ impl Deferred {
         due
     }
 
-    fn expires(&self) -> Option<Instant> {
-        self.0.values().flatten().copied().min()
+    /// When the loop next looks at a waiting finish: as it settles, or
+    /// expires out of sight.
+    fn wakes(&self) -> Option<Instant> {
+        self.0
+            .values()
+            .filter_map(|finish| finish.expires.or(finish.settles))
+            .min()
     }
 }
 
@@ -451,9 +483,9 @@ impl Notifier {
     /// The server's own sessions alert on every change their host told,
     /// however fast a turn ran. A linked node's only tell their state as
     /// it is now, so they alert on what changed between two wake-ups. A
-    /// turn that ends with subagents or shells still running tells it
-    /// finished once they end. The inbox is read once it settles after a
-    /// change.
+    /// turn tells it finished once the session rested for [`FINISH_GRACE`]
+    /// with no subagent or shell running. The inbox is read once it settles
+    /// after a change.
     async fn run(self: Arc<Self>, stop: CancellationToken) {
         let mut linked = self.linked();
         let mut deferred = Deferred::default();
@@ -462,7 +494,7 @@ impl Notifier {
         let mut outbox = Outbox::default();
         loop {
             let wake = [
-                deferred.expires(),
+                deferred.wakes(),
                 reviews.due(),
                 outbox.digests.next_due().map(instant_at),
             ]
@@ -480,6 +512,7 @@ impl Notifier {
             if reviews.due().is_some_and(|due| Instant::now() >= due) {
                 self.read_inbox(&mut reviews, &mut outbox, &stop).await;
             }
+            let woke = Instant::now();
             let now = self.linked();
             let mut alerts = Vec::new();
             for transition in self.feed.take_transitions() {
@@ -492,16 +525,23 @@ impl Notifier {
                     Some(transition.before),
                     transition.now,
                     transition.background,
+                    woke,
                 );
                 alerts.extend(alert.map(|alert| (transition.session, SELF_NODE.to_owned(), alert)));
             }
             for (session, seen) in &now {
                 let before = linked.get(session).map(|linked| linked.state);
-                let alert =
-                    deferred.moved(*session, &seen.node, before, seen.state, seen.background);
+                let alert = deferred.moved(
+                    *session,
+                    &seen.node,
+                    before,
+                    seen.state,
+                    seen.background,
+                    woke,
+                );
                 alerts.extend(alert.map(|alert| (*session, seen.node.clone(), alert)));
             }
-            let finished = deferred.due(Instant::now(), |node, session| {
+            let finished = deferred.due(woke, |node, session| {
                 if let Some(seen) = now.get(&session).filter(|seen| seen.node == node) {
                     Progress::Seen(seen.state, seen.background)
                 } else if node == SELF_NODE {
@@ -1146,10 +1186,10 @@ mod tests {
 
     use super::{
         APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, Budget, Channel, Collected, DIGEST_ID,
-        DIGEST_URL, Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS,
-        MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject,
-        TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload, payload,
+        DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE, FINISHED_BODY, FIRST_BACKOFF,
+        MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery,
+        PendingKey, Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT,
+        Subject, TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
@@ -1431,42 +1471,113 @@ mod tests {
         assert_eq!(Alert::of(before, now), expected);
     }
 
-    #[test_case(SELF_NODE ; "hosted")]
-    #[test_case(LINKED_NODE ; "linked")]
-    fn finished_with_no_background_work_alerts_at_once(node: &str) {
-        let mut deferred = Deferred::default();
-        let session = SessionId::generate();
-
-        let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 0);
-
-        assert_eq!(alert, Some(Alert::Finished));
-        assert!(
-            deferred
-                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
-                .is_empty()
-        );
+    fn rests(_: &str, _: SessionId) -> Progress {
+        Progress::Seen(PaneState::Idle, 0)
     }
 
     #[test_case(SELF_NODE ; "hosted")]
     #[test_case(LINKED_NODE ; "linked")]
-    fn finished_waits_for_the_last_background_run(node: &str) {
+    fn finished_with_no_background_work_alerts_once_settled(node: &str) {
         let mut deferred = Deferred::default();
         let session = SessionId::generate();
+        let start = Instant::now();
 
-        let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 2);
-        let while_one_runs =
-            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 1));
-        let once_none_runs =
-            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0));
+        let alert = deferred.moved(
+            session,
+            node,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            0,
+            start,
+        );
+        let in_grace = deferred.due(start, rests);
+        let wakes = deferred.wakes();
+        let settled = deferred.due(start + FINISH_GRACE, rests);
+
+        assert_eq!(alert, None);
+        assert!(in_grace.is_empty());
+        assert_eq!(wakes, Some(start + FINISH_GRACE));
+        assert_eq!(settled, [(session, node.to_owned())]);
+        assert!(deferred.wakes().is_none());
+    }
+
+    /// The run that delivers a background job's result, or a queued prompt,
+    /// starts just after the turn rests, which ends no turn yet.
+    #[test_case(true ; "told")]
+    #[test_case(false ; "seen_working")]
+    fn a_run_that_follows_at_once_drops_the_finish(told: bool) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        let start = Instant::now();
+        deferred.moved(
+            session,
+            SELF_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            0,
+            start,
+        );
+
+        if told {
+            let resumed = deferred.moved(
+                session,
+                SELF_NODE,
+                Some(PaneState::Idle),
+                PaneState::Working,
+                0,
+                start,
+            );
+            assert_eq!(resumed, None);
+        } else {
+            assert!(
+                deferred
+                    .due(start, |_, _| Progress::Seen(PaneState::Working, 0))
+                    .is_empty()
+            );
+        }
+        let after_grace = deferred.due(start + FINISH_GRACE, rests);
+        let ended = start + FINISH_GRACE;
+        deferred.moved(
+            session,
+            SELF_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            0,
+            ended,
+        );
+        let finished = deferred.due(ended + FINISH_GRACE, rests);
+
+        assert!(after_grace.is_empty());
+        assert_eq!(finished, [(session, SELF_NODE.to_owned())]);
+    }
+
+    #[test_case(SELF_NODE ; "hosted")]
+    #[test_case(LINKED_NODE ; "linked")]
+    fn finished_waits_for_the_last_background_run_to_settle(node: &str) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        let start = Instant::now();
+        let later = start + FINISH_GRACE;
+
+        let alert = deferred.moved(
+            session,
+            node,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            2,
+            start,
+        );
+        let while_one_runs = deferred.due(later, |_, _| Progress::Seen(PaneState::Idle, 1));
+        let wakes_while_one_runs = deferred.wakes();
+        let once_none_runs = deferred.due(later, rests);
+        let settled = deferred.due(later + FINISH_GRACE, rests);
 
         assert_eq!(alert, None);
         assert!(while_one_runs.is_empty());
-        assert_eq!(once_none_runs, [(session, node.to_owned())]);
-        assert!(
-            deferred
-                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
-                .is_empty()
-        );
+        assert!(wakes_while_one_runs.is_none());
+        assert!(once_none_runs.is_empty());
+        assert_eq!(settled, [(session, node.to_owned())]);
+        assert!(deferred.due(later + FINISH_GRACE, rests).is_empty());
     }
 
     #[test_case(true ; "reconnect_before_expiry")]
@@ -1474,21 +1585,23 @@ mod tests {
     fn deferred_finish_survives_a_short_disconnect(reconnects: bool) {
         let mut deferred = Deferred::default();
         let session = SessionId::generate();
+        let start = Instant::now();
         deferred.moved(
             session,
             LINKED_NODE,
             Some(PaneState::Working),
             PaneState::Idle,
             1,
+            start,
         );
-        let start = Instant::now();
         assert!(deferred.due(start, |_, _| Progress::Unknown).is_empty());
         let expires = start + Timing::STANDARD.lease;
-        assert_eq!(deferred.expires(), Some(expires));
+        assert_eq!(deferred.wakes(), Some(expires));
         let back = if reconnects { start } else { expires };
-        let alerted = deferred.due(back, |_, _| Progress::Seen(PaneState::Idle, 0));
+        deferred.due(back, rests);
+        let alerted = deferred.due(back + FINISH_GRACE, rests);
         assert_eq!(alerted.len(), usize::from(reconnects));
-        assert!(deferred.expires().is_none());
+        assert!(deferred.wakes().is_none());
     }
 
     #[test_case(true ; "new_turn_told")]
@@ -1496,12 +1609,14 @@ mod tests {
     fn a_new_turn_drops_the_waiting_finish(told: bool) {
         let mut deferred = Deferred::default();
         let session = SessionId::generate();
+        let start = Instant::now();
         deferred.moved(
             session,
             SELF_NODE,
             Some(PaneState::Working),
             PaneState::Idle,
             1,
+            start,
         );
 
         if told {
@@ -1511,45 +1626,38 @@ mod tests {
                 Some(PaneState::Idle),
                 PaneState::Working,
                 1,
+                start,
             );
             assert_eq!(started, None);
         } else {
             assert!(
                 deferred
-                    .due(Instant::now(), |_, _| Progress::Seen(PaneState::Working, 1))
+                    .due(start, |_, _| Progress::Seen(PaneState::Working, 1))
                     .is_empty()
             );
         }
 
-        assert!(
-            deferred
-                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
-                .is_empty()
-        );
+        deferred.due(start, rests);
+        assert!(deferred.due(start + FINISH_GRACE, rests).is_empty());
     }
 
     #[test]
     fn a_closed_session_drops_the_waiting_finish() {
         let mut deferred = Deferred::default();
         let session = SessionId::generate();
+        let start = Instant::now();
         deferred.moved(
             session,
             SELF_NODE,
             Some(PaneState::Working),
             PaneState::Idle,
             1,
+            start,
         );
 
-        assert!(
-            deferred
-                .due(Instant::now(), |_, _| Progress::Closed)
-                .is_empty()
-        );
-        assert!(
-            deferred
-                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
-                .is_empty()
-        );
+        assert!(deferred.due(start, |_, _| Progress::Closed).is_empty());
+        deferred.due(start, rests);
+        assert!(deferred.due(start + FINISH_GRACE, rests).is_empty());
     }
 
     #[test_case(PaneState::Error, Alert::Failed ; "failed")]
@@ -1566,6 +1674,7 @@ mod tests {
             Some(PaneState::Working),
             now,
             1,
+            Instant::now(),
         );
 
         assert_eq!(alert, Some(expected));

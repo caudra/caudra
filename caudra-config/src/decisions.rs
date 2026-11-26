@@ -25,8 +25,10 @@ const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
 const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
 const DEFAULT_GOAL_SKIP_BELOW: f64 = 0.05;
 const DEFAULT_QUESTION_TOOL_NUDGE: f64 = 0.85;
+const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
+const DEFAULT_INDEX_CONFIDENCE: f64 = 0.5;
 const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
@@ -326,15 +328,29 @@ features! {
     memory_recall: [Advise] = Advise,
         "Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt.";
     memory_duplicates: [Advise] = Advise,
-        "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Sends redacted excerpts of the new note and of keyword-matched notes.";
+        "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
+    memory_scope: [Advise] = Advise,
+        "When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on.";
+    todo_nudge: [Advise] = Shadow,
+        "Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it.";
     compaction_retention: [Enforce] = Enforce,
         "During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts.";
     output_pointers: [Advise] = Advise,
         "When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines.";
     source_code_context: [Enforce] = Enforce,
         "In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text.";
+    learning_salience: [Advise, Enforce] = Enforce,
+        "Before a learning run, score each item of its digest by how likely a later session would act differently for knowing it. `enforce` leaves out the items judged routine at `routing_confidence`, fills the digest with the likeliest first, and skips the run, with no learner model call, when nothing is left. `advise` only logs what it would leave out. Sends a redacted excerpt of each item.";
+    memory_volatility: [Advise, Enforce] = Enforce,
+        "Before a dream, judge whether the oldest notes that look like a status, a commit, a version or a plan really go stale on their own. `enforce` keeps the notes judged stable off the dream's worklist. `advise` only logs the judgement. Sends each note's name and a redacted excerpt.";
+    memory_still_true: [Advise, Enforce] = Advise,
+        "Before a dream, judge whether a later history item confirms or contradicts a note read since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item.";
+    memory_index: [Enforce] = Enforce,
+        "When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names.";
+    skill_candidate: [Advise, Enforce] = Enforce,
+        "Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -347,8 +363,10 @@ pub struct DecisionThresholds {
     pub routing_confidence: f64,
     pub goal_skip_below: f64,
     pub question_tool_nudge: f64,
+    pub todo_nudge: f64,
     pub relevance_floor: f64,
     pub recall_confidence: f64,
+    pub index_confidence: f64,
     pub shell_writes: Option<f64>,
 }
 
@@ -362,8 +380,10 @@ impl Default for DecisionThresholds {
             routing_confidence: DEFAULT_CONFIDENCE_THRESHOLD,
             goal_skip_below: DEFAULT_GOAL_SKIP_BELOW,
             question_tool_nudge: DEFAULT_QUESTION_TOOL_NUDGE,
+            todo_nudge: DEFAULT_TODO_NUDGE,
             relevance_floor: DEFAULT_RELEVANCE_FLOOR,
             recall_confidence: DEFAULT_RECALL_CONFIDENCE,
+            index_confidence: DEFAULT_INDEX_CONFIDENCE,
             shell_writes: None,
         }
     }
@@ -452,6 +472,16 @@ impl DecisionThresholds {
             description: "Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn.",
         },
         ConfigField {
+            name: "todo_nudge",
+            ty: "float",
+            default: ConfigValue::F64(DEFAULT_TODO_NUDGE),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force.",
+        },
+        ConfigField {
             name: "relevance_floor",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_RELEVANCE_FLOOR),
@@ -470,6 +500,16 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Relevance probability a note needs before memory recall names it in a reminder.",
+        },
+        ConfigField {
+            name: "index_confidence",
+            ty: "float",
+            default: ConfigValue::F64(DEFAULT_INDEX_CONFIDENCE),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`.",
         },
     ];
 
@@ -491,8 +531,10 @@ impl DecisionThresholds {
                 "thresholds.question_tool_nudge",
                 Some(self.question_tool_nudge),
             ),
+            ("thresholds.todo_nudge", Some(self.todo_nudge)),
             ("thresholds.relevance_floor", Some(self.relevance_floor)),
             ("thresholds.recall_confidence", Some(self.recall_confidence)),
+            ("thresholds.index_confidence", Some(self.index_confidence)),
             ("thresholds.shell_writes", self.shell_writes),
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
@@ -1199,6 +1241,8 @@ mod tests {
         assert_eq!(config.features.auto_screening, FeatureMode::Enforce);
         assert_eq!(config.features.content_screening, FeatureMode::Enforce);
         assert_eq!(config.features.memory_nudge, FeatureMode::Off);
+        assert_eq!(config.features.todo_nudge, FeatureMode::Shadow);
+        assert_eq!(config.thresholds.todo_nudge, super::DEFAULT_TODO_NUDGE);
         assert!(!config.restricts_auto());
         assert_eq!(
             config.thresholds.question_tool_nudge,
@@ -1606,12 +1650,15 @@ mod tests {
     #[test_case("subagent_routing", false, true)]
     #[test_case("question_tool_nudge", true, false)]
     #[test_case("memory_nudge", true, false)]
+    #[test_case("memory_scope", true, false)]
+    #[test_case("todo_nudge", true, false)]
     #[test_case("memory_search", false, true)]
     #[test_case("memory_recall", true, false)]
     #[test_case("memory_duplicates", true, false)]
     #[test_case("compaction_retention", false, true)]
     #[test_case("output_pointers", true, false)]
     #[test_case("source_code_context", false, true)]
+    #[test_case("learning_salience", true, true)]
     fn feature_modes_are_validated(feature: &str, advise: bool, enforce: bool) {
         for (mode, allowed) in [
             ("off", true),
@@ -1792,6 +1839,8 @@ mod tests {
 
     #[test_case("question_tool_nudge", FeatureMode::Advise, true; "question_tool_nudge_disabled")]
     #[test_case("question_tool_nudge", FeatureMode::Advise, false; "question_tool_nudge_preserved")]
+    #[test_case("todo_nudge", FeatureMode::Advise, true; "todo_nudge_disabled")]
+    #[test_case("todo_nudge", FeatureMode::Shadow, false; "todo_nudge_preserved")]
     #[test_case("memory_search", FeatureMode::Enforce, true; "memory_search_disabled")]
     #[test_case("memory_search", FeatureMode::Enforce, false; "memory_search_preserved")]
     #[test_case("memory_recall", FeatureMode::Advise, true; "memory_recall_disabled")]
@@ -1853,6 +1902,8 @@ mod tests {
         "[thresholds]\nquestion_tool_nudge = inf",
         "thresholds.question_tool_nudge"
     )]
+    #[test_case("[thresholds]\ntodo_nudge = -0.1", "thresholds.todo_nudge")]
+    #[test_case("[thresholds]\ntodo_nudge = nan", "thresholds.todo_nudge")]
     fn invalid_global_settings_are_rejected(source: &str, field: &str) {
         let raw: RawDecisionsConfig = toml::from_str(source).unwrap();
         assert!(

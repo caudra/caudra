@@ -58,7 +58,7 @@ export async function mountInApp(node: ReactNode, prepare: (store: AppStore) => 
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openAccounts: () => {}, openNodes: () => {}, openIntegrations: () => {}, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
+        <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openAccounts: () => {}, openNodes: () => {}, openIntegrations: () => {}, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {}, askRestart: () => {} }}>
           <TooltipProvider>{node}</TooltipProvider>
         </ShellContext.Provider>
       </StoreContext.Provider>

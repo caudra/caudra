@@ -996,6 +996,7 @@ impl Model {
             ModelPurpose::Title | ModelPurpose::Goal | ModelPurpose::Extract => {
                 Self::resolve_chosen(ModelPurpose::Fast, anchor, policy, seen)
             }
+            ModelPurpose::Dream => Self::resolve_chosen(ModelPurpose::Learn, anchor, policy, seen),
             ModelPurpose::Autopilot => {
                 Self::resolve_chosen(ModelPurpose::Best, anchor, policy, seen)
             }
@@ -1645,6 +1646,7 @@ mod tests {
     #[test_case(ModelPurpose::Extract, "openai/gpt-5.6-luna" ; "extract_uses_fast")]
     #[test_case(ModelPurpose::Memory, OPENAI_CHAT_SPEC ; "memory_keeps_anchor")]
     #[test_case(ModelPurpose::Learn, OPENAI_CHAT_SPEC ; "learn_keeps_anchor")]
+    #[test_case(ModelPurpose::Dream, OPENAI_CHAT_SPEC ; "dream_follows_learn")]
     #[test_case(ModelPurpose::Autopilot, "openai/gpt-5.6-sol" ; "autopilot_uses_best")]
     #[test_case(ModelPurpose::Fast, "openai/gpt-5.6-luna" ; "fast_uses_small_default")]
     #[test_case(ModelPurpose::Best, "openai/gpt-5.6-sol" ; "best_uses_non_small_default")]
@@ -1700,6 +1702,24 @@ mod tests {
                 if provider == UNKNOWN_CATALOG_PROVIDER
         ));
         model_registry::clear_binding_and_persist(ModelPurpose::Plan, &state_dir).unwrap();
+    }
+
+    #[test]
+    fn dream_follows_a_bound_learn_until_bound_itself() {
+        let anchor = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
+        let model_policy = policy(&[], &[]);
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let learn = Binding::Exact("openai/gpt-5.6-luna".to_owned());
+        model_registry::set_binding_and_persist(ModelPurpose::Learn, learn, &state_dir).unwrap();
+        let followed = Model::resolve(ModelPurpose::Dream, &anchor, &model_policy).unwrap();
+        assert_eq!(followed.spec(), "openai/gpt-5.6-luna");
+        let dream = Binding::Exact("openai/gpt-5.6-sol".to_owned());
+        model_registry::set_binding_and_persist(ModelPurpose::Dream, dream, &state_dir).unwrap();
+        let bound = Model::resolve(ModelPurpose::Dream, &anchor, &model_policy).unwrap();
+        assert_eq!(bound.spec(), "openai/gpt-5.6-sol");
+        model_registry::clear_binding_and_persist(ModelPurpose::Dream, &state_dir).unwrap();
+        model_registry::clear_binding_and_persist(ModelPurpose::Learn, &state_dir).unwrap();
     }
 
     /// No anchor to read a line from, so these are the provider-wide answers:

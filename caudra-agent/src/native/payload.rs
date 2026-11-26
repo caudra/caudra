@@ -148,10 +148,17 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
+    MemoryScope,
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
     CodeSuggestions,
+    LearningSalience,
+    MemoryVolatility,
+    MemoryStillTrue,
+    MemoryIndex,
+    SkillCandidate,
+    TodoNudge,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,8 +8,11 @@ mod outline;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::time::{Duration, Instant};
 
+use caudra_agent::decisions::memory_scope::{NoteScope, ScopeAdvice};
+use caudra_agent::memory::global::GLOBAL_VIEW;
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::{EntryStatus, MemorySnapshot};
 use caudra_agent::memory::store::now_ms;
@@ -95,17 +98,32 @@ const FORGET_PROMPT: &str = " again forgets ";
 /// What forgetting costs, said while the footer has room for it.
 const FORGET_WARNING: &str = ": every version, and every line that read it, is purged";
 const KEEP_HINT: &str = " keeps it";
+const MOVE_PROMPT: &str = " again moves ";
+const MOVE_TO: &str = " to ";
+const RETARGET_HINT: &str = " another place";
+const SUGGESTS: &str = "suggests ";
+const PROJECT_SCOPE: &str = "project";
+const GLOBAL_SCOPE: &str = "global ";
+const MACHINE_SCOPE: &str = "this machine only (AGENTS.local.md)";
+const KEEP_HERE: &str = "keeping it here";
+const NO_COLLECTIONS: &str = "This project sees no global collection";
+const SESSION_IS_PROJECT: &str = "This session's prompt is shown for the project's notes only";
 const ENTER_LABEL: &str = "Enter";
+const TAB_LABEL: &str = "Tab";
 pub(crate) const SEARCH_LABEL: &str = "/";
 pub(crate) const MERGE_LABEL: &str = "m";
 pub(crate) const MODE_LABEL: &str = "s";
+pub(crate) const SCOPE_LABEL: &str = "g";
 pub(crate) const COPY_LABEL: &str = "y";
+pub(crate) const MOVE_LABEL: &str = "t";
 pub(crate) const DELETE_LABEL: &str = "d";
 pub(crate) const FORGET_LABEL: &str = "x";
 const SEARCH_KEY: char = ascii_key(SEARCH_LABEL);
 const MERGE_KEY: char = ascii_key(MERGE_LABEL);
 const MODE_KEY: char = ascii_key(MODE_LABEL);
+const SCOPE_KEY: char = ascii_key(SCOPE_LABEL);
 const COPY_KEY: char = ascii_key(COPY_LABEL);
+const MOVE_KEY: char = ascii_key(MOVE_LABEL);
 const DELETE_KEY: char = ascii_key(DELETE_LABEL);
 const FORGET_KEY: char = ascii_key(FORGET_LABEL);
 const SESSION_GLOSS: &str = "session";
@@ -113,12 +131,14 @@ const LIVE_GLOSS: &str = "live";
 /// Keys the footer names but does not take clicks for: a click cannot say
 /// which way to move.
 const GROUP_HINTS: [(&str, &str); 2] = [("\u{2191}\u{2193}", "move"), ("\u{2190}\u{2192}", "fold")];
-const FOOTER: [(&str, &str, FooterCommand); 8] = [
+const FOOTER: [(&str, &str, FooterCommand); 10] = [
     (ENTER_LABEL, "open", FooterCommand::Open),
     (SEARCH_LABEL, "search", FooterCommand::Search),
     (MERGE_LABEL, "next merge", FooterCommand::Merge),
     (MODE_LABEL, SESSION_GLOSS, FooterCommand::Mode),
+    (SCOPE_LABEL, "scope", FooterCommand::Scope),
     (COPY_LABEL, "copy", FooterCommand::Copy),
+    (MOVE_LABEL, "move", FooterCommand::Move),
     (DELETE_LABEL, "delete", FooterCommand::Delete),
     (FORGET_LABEL, "forget", FooterCommand::Forget),
     (ESC_LABEL, "close", FooterCommand::Close),
@@ -162,12 +182,20 @@ impl SessionView {
 enum Verb {
     Delete,
     Forget,
+    /// To the scope with this index: 0 is the project, then each collection.
+    Move(usize),
 }
 
-/// A delete or a forget waiting for its second press.
+/// A delete, a forget or a move waiting for its second press.
 struct Armed {
     verb: Verb,
     name: String,
+}
+
+impl Armed {
+    fn moves(&self) -> bool {
+        matches!(self.verb, Verb::Move(_))
+    }
 }
 
 /// A note's text on its way from the journal.
@@ -200,7 +228,9 @@ enum FooterCommand {
     Search,
     Merge,
     Mode,
+    Scope,
     Copy,
+    Move,
     Delete,
     Forget,
     Close,
@@ -226,6 +256,14 @@ pub(crate) enum MemoryAction {
     Open(String),
     Delete(String),
     Forget(String),
+    /// Show the scope with this index: 0 is the project, then each collection.
+    Scope(usize),
+    /// Ask where the note belongs.
+    Advise(String),
+    Move {
+        name: String,
+        target: usize,
+    },
 }
 
 pub(crate) struct MemoryInspector {
@@ -261,6 +299,13 @@ pub(crate) struct MemoryInspector {
     reveal_cursor: bool,
     footer: FooterLine,
     footer_hits: FooterHits,
+    /// The global collections the project sees, write target first.
+    collections: Vec<String>,
+    /// The scope on screen: 0 is the project, then each collection.
+    scope: usize,
+    /// The note last asked about, and where the engine would keep it once it
+    /// answered with confidence.
+    advice: Option<(String, Option<ScopeAdvice>)>,
 }
 
 impl MemoryInspector {
@@ -294,6 +339,9 @@ impl MemoryInspector {
             reveal_cursor: false,
             footer: FooterLine::default(),
             footer_hits: FooterHits::default(),
+            collections: Vec::new(),
+            scope: 0,
+            advice: None,
         }
     }
 
@@ -319,6 +367,125 @@ impl MemoryInspector {
 
     pub(crate) fn contains(&self, pos: Position) -> bool {
         self.open && self.popup.contains(pos)
+    }
+
+    /// The global collections the project sees, write target first, which
+    /// `g` steps through after the project.
+    pub(crate) fn offer_collections(&mut self, collections: Vec<String>) {
+        self.collections = collections;
+    }
+
+    pub(crate) fn fill_advice(&mut self, name: String, advice: Option<ScopeAdvice>) {
+        if self
+            .advice
+            .as_ref()
+            .is_some_and(|(asked, _)| *asked == name)
+        {
+            self.advice = Some((name, advice));
+        }
+    }
+
+    /// Shows the next scope from scratch, the project after the last
+    /// collection.
+    fn next_scope(&mut self) -> MemoryAction {
+        if self.collections.is_empty() {
+            return MemoryAction::Flash(NO_COLLECTIONS);
+        }
+        let scope = (self.scope + 1) % self.scope_count();
+        *self = Self {
+            open: true,
+            session: mem::replace(&mut self.session, SessionView::Unprepared),
+            session_id: mem::take(&mut self.session_id),
+            summarizing: self.summarizing,
+            collections: mem::take(&mut self.collections),
+            scope,
+            ..Self::new()
+        };
+        MemoryAction::Scope(scope)
+    }
+
+    fn scope_count(&self) -> usize {
+        self.collections.len() + 1
+    }
+
+    /// Whether a move has more than one place to go.
+    fn retargets(&self) -> bool {
+        self.scope_count() > 2
+    }
+
+    fn scope_label(&self, scope: usize) -> String {
+        match scope
+            .checked_sub(1)
+            .and_then(|index| self.collections.get(index))
+        {
+            Some(collection) => format!("{GLOBAL_SCOPE}{collection}"),
+            None => PROJECT_SCOPE.to_owned(),
+        }
+    }
+
+    /// The scope after `after` that is not the one on screen.
+    fn next_target(&self, after: usize) -> usize {
+        let count = self.scope_count();
+        (1..count)
+            .map(|step| (after + step) % count)
+            .find(|scope| *scope != self.scope)
+            .unwrap_or(after)
+    }
+
+    /// The first `t` aims at the next scope; `Tab` turns the aim.
+    fn arm_move(&mut self, previous: Option<Armed>) -> MemoryAction {
+        if self.collections.is_empty() {
+            return MemoryAction::Flash(NO_COLLECTIONS);
+        }
+        let target = match &previous {
+            Some(Armed {
+                verb: Verb::Move(target),
+                ..
+            }) => *target,
+            _ => self.next_target(self.scope),
+        };
+        self.arm(Verb::Move(target), previous)
+    }
+
+    fn retarget(&mut self, armed: Option<Armed>) -> MemoryAction {
+        if let Some(Armed {
+            verb: Verb::Move(target),
+            name,
+        }) = armed
+        {
+            self.armed = Some(Armed {
+                verb: Verb::Move(self.next_target(target)),
+                name,
+            });
+            self.footer_hits.clear();
+        }
+        MemoryAction::Consumed
+    }
+
+    /// What the engine suggests for the armed note, said as a place.
+    fn suggestion(&self, name: &str) -> Option<String> {
+        let (asked, Some(advice)) = self.advice.as_ref()? else {
+            return None;
+        };
+        if asked != name {
+            return None;
+        }
+        let scope = match &advice.scope {
+            NoteScope::Machine => None,
+            NoteScope::Project => Some(0),
+            NoteScope::Collection(collection) => Some(
+                self.collections
+                    .iter()
+                    .position(|known| known == collection.as_str())?
+                    + 1,
+            ),
+        };
+        let place = match scope {
+            None => MACHINE_SCOPE.to_owned(),
+            Some(scope) if scope == self.scope => KEEP_HERE.to_owned(),
+            Some(scope) => self.scope_label(scope),
+        };
+        Some(format!("{SUGGESTS}{place} {:.2}", advice.confidence))
     }
 
     /// Takes a fresh read of the journal, keeping the cursor on the node it
@@ -458,6 +625,7 @@ impl MemoryInspector {
         let plain = key.modifiers.is_empty();
         let armed = self.armed.take();
         match key.code {
+            KeyCode::Tab if armed.as_ref().is_some_and(Armed::moves) => self.retarget(armed),
             KeyCode::Esc if armed.is_some() => MemoryAction::Consumed,
             KeyCode::Esc if self.hits.is_some() || !self.search.is_empty() => {
                 self.clear_search();
@@ -476,7 +644,9 @@ impl MemoryInspector {
             KeyCode::Char(SEARCH_KEY) if plain => self.focus_search(),
             KeyCode::Char(MERGE_KEY) if plain => self.next_merge(),
             KeyCode::Char(MODE_KEY) if plain => self.switch_mode(),
+            KeyCode::Char(SCOPE_KEY) if plain => self.next_scope(),
             KeyCode::Char(COPY_KEY) if plain => self.copy(),
+            KeyCode::Char(MOVE_KEY) if plain => self.arm_move(armed),
             KeyCode::Char(DELETE_KEY) if plain => self.arm(Verb::Delete, armed),
             KeyCode::Char(FORGET_KEY) if plain => self.arm(Verb::Forget, armed),
             _ => {
@@ -562,6 +732,7 @@ impl MemoryInspector {
         if let Some(armed) = self.armed.take() {
             return match index {
                 0 => self.arm(armed.verb, Some(armed)),
+                1 if armed.moves() && self.retargets() => self.retarget(Some(armed)),
                 _ => MemoryAction::Consumed,
             };
         }
@@ -570,7 +741,9 @@ impl MemoryInspector {
             Some(FooterCommand::Search) => self.focus_search(),
             Some(FooterCommand::Merge) => self.next_merge(),
             Some(FooterCommand::Mode) => self.switch_mode(),
+            Some(FooterCommand::Scope) => self.next_scope(),
             Some(FooterCommand::Copy) => self.copy(),
+            Some(FooterCommand::Move) => self.arm_move(None),
             Some(FooterCommand::Delete) => self.arm(Verb::Delete, None),
             Some(FooterCommand::Forget) => self.arm(Verb::Forget, None),
             Some(FooterCommand::Close) => MemoryAction::Close,
@@ -817,6 +990,9 @@ impl MemoryInspector {
     }
 
     fn switch_mode(&mut self) -> MemoryAction {
+        if self.scope > 0 {
+            return MemoryAction::Flash(SESSION_IS_PROJECT);
+        }
         let anchor = self.selected().map(|row| row.part);
         self.mode = match self.mode {
             MemoryMode::Live => MemoryMode::Session,
@@ -874,11 +1050,21 @@ impl MemoryInspector {
             return match verb {
                 Verb::Delete => MemoryAction::Delete(name),
                 Verb::Forget => MemoryAction::Forget(name),
+                Verb::Move(target) => MemoryAction::Move { name, target },
             };
         }
-        self.armed = Some(Armed { verb, name });
+        let advise = matches!(verb, Verb::Move(_))
+            && self.advice.as_ref().is_none_or(|(asked, _)| *asked != name);
+        self.armed = Some(Armed {
+            verb,
+            name: name.clone(),
+        });
         self.footer_hits.clear();
-        MemoryAction::Consumed
+        if !advise {
+            return MemoryAction::Consumed;
+        }
+        self.advice = Some((name.clone(), None));
+        MemoryAction::Advise(name)
     }
 
     /// The name of the note under the cursor, when the cursor is on its
@@ -938,16 +1124,30 @@ impl MemoryInspector {
         popup
     }
 
+    /// ` Memory · global work · 12 entries `, naming the scope once the
+    /// project sees a collection.
     fn title(&self) -> String {
-        match &self.snapshot {
-            Some(snapshot) => {
-                let entries = snapshot.tree.entries();
-                format!(
-                    "{TITLE}{SEPARATOR}{entries} {} ",
-                    detail::entries_word(entries)
-                )
-            }
-            None => format!("{TITLE} "),
+        let mut title = TITLE.to_owned();
+        if !self.collections.is_empty() {
+            title.push_str(SEPARATOR);
+            title.push_str(&self.scope_label(self.scope));
+        }
+        if let Some(snapshot) = &self.snapshot {
+            let entries = snapshot.tree.entries();
+            title.push_str(&format!(
+                "{SEPARATOR}{entries} {}",
+                detail::entries_word(entries)
+            ));
+        }
+        title.push(' ');
+        title
+    }
+
+    /// The bytes the scope's lines may take in the view.
+    fn budget(&self) -> usize {
+        match self.scope {
+            0 => VIEW,
+            _ => GLOBAL_VIEW,
         }
     }
 
@@ -965,10 +1165,11 @@ impl MemoryInspector {
         match (self.mode, &self.session) {
             (MemoryMode::Live, _) => {
                 let size = snapshot.size();
-                let over = size > VIEW;
+                let budget = self.budget();
+                let over = size > budget;
                 spans.push(Span::styled(LIVE_LABEL, t.accent));
                 push_fact(&mut spans, lines_of(snapshot.view.len()), t.item_desc);
-                push_gauge(&mut spans, size, over);
+                push_gauge(&mut spans, size, budget);
                 if let Some(merge) = snapshot
                     .merges
                     .iter()
@@ -998,7 +1199,7 @@ impl MemoryInspector {
                 let size = block.lines.iter().map(ViewLine::size).sum();
                 spans.push(Span::styled(SESSION_LABEL, t.accent));
                 push_fact(&mut spans, lines_of(block.lines.len()), t.item_desc);
-                push_gauge(&mut spans, size, size > VIEW);
+                push_gauge(&mut spans, size, VIEW);
                 let since = snapshot.tree.entries().saturating_sub(block.through());
                 if since > 0 {
                     push_fact(&mut spans, format!("{since} since"), t.item_desc);
@@ -1173,11 +1374,20 @@ impl MemoryInspector {
                     detail::authorship(meta, &self.session_id),
                     t.item_desc,
                 ));
+                if let Some(evidence) = detail::evidence(meta) {
+                    lines.push(Line::styled(evidence, t.item_desc));
+                }
                 if let Some(status) = snapshot
                     .statuses
                     .get(usize::try_from(meta.seq).unwrap_or(usize::MAX))
                 {
                     lines.push(Line::styled(detail::status_sentence(*status), t.item_desc));
+                    if *status == EntryStatus::Current && meta.kind == EntryKind::Note {
+                        lines.push(Line::styled(
+                            detail::usage(snapshot.accesses.get(&meta.name)),
+                            t.item_desc,
+                        ));
+                    }
                 }
                 lines.push(Line::default());
                 lines.extend(self.body_lines(snapshot, meta, width));
@@ -1304,7 +1514,7 @@ impl MemoryInspector {
     /// words that gloss its keys, then the space between them, before a key.
     fn footer_line(&self, width: u16) -> FooterLine {
         if let Some(armed) = &self.armed {
-            return armed_footer(armed, width);
+            return self.armed_footer(armed, width);
         }
         let mut footer = self.commands_footer(FOOTER_RUNGS[0].0, FOOTER_RUNGS[0].1);
         for (glossed, gap) in FOOTER_RUNGS.into_iter().skip(1) {
@@ -1337,9 +1547,14 @@ impl MemoryInspector {
                     .snapshot
                     .as_ref()
                     .is_some_and(|snapshot| !snapshot.merges.is_empty()),
+                FooterCommand::Mode => self.scope == 0,
+                FooterCommand::Scope => !self.collections.is_empty(),
+                FooterCommand::Move => {
+                    !self.collections.is_empty() && self.current_note(Verb::Delete).is_some()
+                }
                 FooterCommand::Delete => self.current_note(Verb::Delete).is_some(),
                 FooterCommand::Forget => self.current_note(Verb::Forget).is_some(),
-                FooterCommand::Search | FooterCommand::Mode | FooterCommand::Close => true,
+                FooterCommand::Search | FooterCommand::Close => true,
             };
             footer.command(
                 key,
@@ -1412,35 +1627,50 @@ fn panes_of(area: Rect) -> (Rect, Rect) {
     (outline, detail)
 }
 
-/// The armed footer says what the second press does, and the whole warning
-/// for a forget while it fits.
-fn armed_footer(armed: &Armed, width: u16) -> FooterLine {
-    let t = theme::current();
-    let name = one_line(&armed.name);
-    let sayings: Vec<String> = match armed.verb {
-        Verb::Delete => vec![format!("{DELETE_PROMPT}{name}")],
-        Verb::Forget => vec![
-            format!("{FORGET_PROMPT}{name}{FORGET_WARNING}"),
-            format!("{FORGET_PROMPT}{name}"),
-        ],
-    };
-    let key = match armed.verb {
-        Verb::Delete => DELETE_LABEL,
-        Verb::Forget => FORGET_LABEL,
-    };
-    let mut footer = FooterLine::default();
-    for saying in sayings {
-        footer = FooterLine::default();
-        footer.command(key, t.tool_warning);
-        footer.describe(saying, t.tool_warning);
-        footer.text(SECTION_GAP, Style::default());
-        footer.command(ESC_LABEL, t.keybind_key);
-        footer.describe(KEEP_HINT, t.tool_dim);
-        if footer.fits(width) {
-            break;
+impl MemoryInspector {
+    /// The armed footer says what the second press does, and while it fits,
+    /// the whole warning for a forget and the engine's suggestion for a move.
+    fn armed_footer(&self, armed: &Armed, width: u16) -> FooterLine {
+        let t = theme::current();
+        let name = one_line(&armed.name);
+        let sayings: Vec<String> = match armed.verb {
+            Verb::Delete => vec![format!("{DELETE_PROMPT}{name}")],
+            Verb::Forget => vec![
+                format!("{FORGET_PROMPT}{name}{FORGET_WARNING}"),
+                format!("{FORGET_PROMPT}{name}"),
+            ],
+            Verb::Move(target) => {
+                let saying = format!("{MOVE_PROMPT}{name}{MOVE_TO}{}", self.scope_label(target));
+                let suggested = self
+                    .suggestion(&armed.name)
+                    .map(|suggestion| format!("{saying}{SEPARATOR}{suggestion}"));
+                suggested.into_iter().chain([saying]).collect()
+            }
+        };
+        let key = match armed.verb {
+            Verb::Delete => DELETE_LABEL,
+            Verb::Forget => FORGET_LABEL,
+            Verb::Move(_) => MOVE_LABEL,
+        };
+        let mut footer = FooterLine::default();
+        for saying in sayings {
+            footer = FooterLine::default();
+            footer.command(key, t.tool_warning);
+            footer.describe(saying, t.tool_warning);
+            footer.text(SECTION_GAP, Style::default());
+            if armed.moves() && self.retargets() {
+                footer.command(TAB_LABEL, t.keybind_key);
+                footer.describe(RETARGET_HINT, t.tool_dim);
+                footer.text(SECTION_GAP, Style::default());
+            }
+            footer.command(ESC_LABEL, t.keybind_key);
+            footer.describe(KEEP_HINT, t.tool_dim);
+            if footer.fits(width) {
+                break;
+            }
         }
+        footer
     }
-    footer
 }
 
 fn push_fact(spans: &mut Vec<Span<'static>>, text: String, style: Style) {
@@ -1448,16 +1678,16 @@ fn push_fact(spans: &mut Vec<Span<'static>>, text: String, style: Style) {
     spans.push(Span::styled(text, style));
 }
 
-/// `31.6 of 32 KiB ▕█████████▉▏`, in the warning style once over budget.
-fn push_gauge(spans: &mut Vec<Span<'static>>, used: usize, over: bool) {
+/// `31.6 of 32 KiB ▕█████████▉▏`, in the warning style once over `budget`.
+fn push_gauge(spans: &mut Vec<Span<'static>>, used: usize, budget: usize) {
     let t = theme::current();
-    let style = match over {
+    let style = match used > budget {
         true => t.tool_warning,
         false => t.item_desc,
     };
     let kib = used as f64 / KIB as f64;
-    push_fact(spans, format!("{kib:.1} of {} KiB ", VIEW / KIB), style);
-    let eighths = (used.saturating_mul(GAUGE_EIGHTHS) / VIEW).min(GAUGE_EIGHTHS);
+    push_fact(spans, format!("{kib:.1} of {} KiB ", budget / KIB), style);
+    let eighths = (used.saturating_mul(GAUGE_EIGHTHS) / budget).min(GAUGE_EIGHTHS);
     let (fill, used) = gauge::fill(eighths);
     spans.push(Span::styled(GAUGE_OPEN, t.tool_dim));
     spans.push(Span::styled(fill, style));
@@ -1518,7 +1748,8 @@ fn escape_body(text: &str) -> Cow<'_, str> {
 pub(super) mod tests {
     use caudra_agent::memory::store::{MemoryState, leaf_kind};
     use caudra_agent::memory::tree::{Leaf, Tree};
-    use caudra_storage::memory_journal::StoredNode;
+    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::memory_journal::{Provenance, StoredNode};
     use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1550,6 +1781,8 @@ pub(super) mod tests {
     /// Expands the oldest line down to its first entry.
     const EXPANDING_PRESSES: usize = 8;
     const QUERY: &str = "note";
+    const COLLECTIONS: [&str; 2] = ["work", "home"];
+    const CONFIDENT: f64 = 0.91;
     const HOSTILE: &str = "clear\u{1b}[2J screen";
     const ESCAPED: &str = "\\u{1b}[2J";
     const PROMPT_HEAD: &str = "You are Caudra.\n";
@@ -1580,6 +1813,7 @@ pub(super) mod tests {
                     origin: EntryOrigin::Session(SESSION.to_owned()),
                     created_ms: START_MS + HOUR_MS * i64::try_from(seq).unwrap(),
                     forgotten: false,
+                    provenance: Provenance::default(),
                 })
                 .collect();
             Self {
@@ -1613,6 +1847,7 @@ pub(super) mod tests {
                 created_ms: START_MS,
                 lease_owner: None,
                 lease_expires_ms: None,
+                through: Some(part.end()),
             });
             self
         }
@@ -1634,6 +1869,7 @@ pub(super) mod tests {
                 created_ms: START_MS,
                 lease_owner: Some(OWNER.to_owned()),
                 lease_expires_ms: Some(i64::MAX),
+                through: None,
             });
             self
         }
@@ -2067,6 +2303,91 @@ pub(super) mod tests {
         let _ = press(&mut inspector, KeyCode::Down);
         assert_eq!(press_label(&mut inspector, label), MemoryAction::Consumed);
         assert_eq!(press_label(&mut inspector, label), expected);
+    }
+
+    fn with_collections() -> MemoryInspector {
+        let mut inspector = opened(Fixture::notes(ENTRIES).summarized().snapshot());
+        inspector.offer_collections(COLLECTIONS.map(str::to_owned).to_vec());
+        inspector
+    }
+
+    #[test]
+    fn g_steps_through_the_project_then_each_collection() {
+        let mut inspector = with_collections();
+
+        let scopes: Vec<MemoryAction> = (0..=COLLECTIONS.len())
+            .map(|_| press_label(&mut inspector, SCOPE_LABEL))
+            .collect();
+
+        assert_eq!(
+            scopes,
+            [1, 2, 0].map(MemoryAction::Scope),
+            "the project follows the last collection"
+        );
+        let _ = press_label(&mut inspector, SCOPE_LABEL);
+        assert!(inspector.title().contains(COLLECTIONS[0]));
+        assert_eq!(
+            press_label(&mut inspector, MODE_LABEL),
+            MemoryAction::Flash(SESSION_IS_PROJECT)
+        );
+    }
+
+    #[test_case(SCOPE_LABEL ; "scope")]
+    #[test_case(MOVE_LABEL ; "move")]
+    fn without_collections_scope_and_move_only_say_so(label: &str) {
+        let mut inspector = opened(Fixture::notes(ENTRIES).summarized().snapshot());
+        let _ = press(&mut inspector, KeyCode::End);
+
+        assert_eq!(
+            press_label(&mut inspector, label),
+            MemoryAction::Flash(NO_COLLECTIONS)
+        );
+    }
+
+    #[test]
+    fn a_move_asks_for_advice_once_and_goes_where_tab_aimed_it() {
+        let mut inspector = with_collections();
+        let _ = press(&mut inspector, KeyCode::End);
+        let name = note_name(selected_part(&inspector).index);
+
+        assert_eq!(
+            press_label(&mut inspector, MOVE_LABEL),
+            MemoryAction::Advise(name.clone())
+        );
+        assert_eq!(press(&mut inspector, KeyCode::Esc), MemoryAction::Consumed);
+        assert_eq!(
+            press_label(&mut inspector, MOVE_LABEL),
+            MemoryAction::Consumed
+        );
+        assert_eq!(press(&mut inspector, KeyCode::Tab), MemoryAction::Consumed);
+        assert_eq!(
+            press_label(&mut inspector, MOVE_LABEL),
+            MemoryAction::Move { name, target: 2 }
+        );
+    }
+
+    #[test]
+    fn an_armed_move_shows_the_engines_suggestion_for_its_note() {
+        let mut inspector = with_collections();
+        let _ = press(&mut inspector, KeyCode::End);
+        let name = note_name(selected_part(&inspector).index);
+        let _ = press_label(&mut inspector, MOVE_LABEL);
+        let advice = ScopeAdvice {
+            scope: NoteScope::Collection(Collection::new(COLLECTIONS[1]).unwrap()),
+            confidence: CONFIDENT,
+        };
+        inspector.fill_advice(note_name(0), Some(advice.clone()));
+        inspector.fill_advice(name, Some(advice));
+        let mut terminal = terminal(WIDE);
+
+        draw(&mut inspector, &mut terminal);
+
+        let suggestion = format!("{SUGGESTS}{}", inspector.scope_label(2));
+        let drawn = screen(&terminal);
+        assert!(
+            drawn.contains(&suggestion),
+            "{suggestion} missing from:\n{drawn}"
+        );
     }
 
     #[test]

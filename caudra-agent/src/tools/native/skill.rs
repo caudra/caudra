@@ -29,7 +29,7 @@ use crate::types::{SkillOutput, ToolOutput};
 pub const DESCRIPTION: &str =
     "Load a skill that provides instructions and workflows for specific tasks.";
 
-const SKILL_FILE: &str = "SKILL.md";
+pub(crate) const SKILL_FILE: &str = "SKILL.md";
 const NOT_FOUND: &str = "skill not found: ";
 const NO_SKILLS: &str = "No skills available.";
 pub(crate) const SKILLS_SUBDIR: &str = "skills";
@@ -665,6 +665,17 @@ fn skill_dirs(project: &Path) -> Vec<SkillDirCandidate> {
         resolve_group(level, SkillScope::Project, &mut dirs);
     }
     dirs
+}
+
+/// The skills directory read at `root`: the first of [`PROJECT_SKILL_DIRS`]
+/// that exists, so a skill written there never shuts the others out, else
+/// the Caudra one.
+pub(crate) fn project_skill_dir(root: &Path) -> PathBuf {
+    PROJECT_SKILL_DIRS
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| root.join(PROJECT_SKILL_DIRS[0]))
 }
 
 fn global_skill_dirs() -> Vec<SkillDirCandidate> {

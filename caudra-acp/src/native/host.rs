@@ -1756,10 +1756,7 @@ mod tests {
         AgentConfig, AgentInput, McpPromptRef, PromptAdmission, QueueItemId, SubagentHistoryStore,
     };
     use caudra_providers::model::Model;
-    use caudra_providers::provider::provider_for_slug;
-    use caudra_providers::{
-        Billing, Message, RequestOptions, ThinkingConfig, Timeouts, TokenUsage,
-    };
+    use caudra_providers::{Billing, Message, RequestOptions, ThinkingConfig, TokenUsage};
     use caudra_storage::StateDir;
     use caudra_storage::autopilot::AutopilotStopper;
     use caudra_storage::background::TaskRecord;
@@ -1789,7 +1786,7 @@ mod tests {
     };
     use crate::native::{OperationLedger, Settled};
     use crate::policy::RUNS_CODE;
-    use crate::test_support::{OFFLINE_SPEC, guidance_input, hold_task};
+    use crate::test_support::{OFFLINE_SPEC, Shown, guidance_input, hold_task};
     use caudra_agent::native::{WirePeerDecision, WireValueChunk, WireValueRef, WireWorkAction};
     use caudra_agent::peers::{PeerCommand, PeerDecision, PeerReviewToken, STALE_REVIEW};
     use caudra_agent::session::control::WorkspaceRebindTarget;
@@ -2637,10 +2634,7 @@ mod tests {
             SessionQuery::RequestPrefix(task) => {
                 assert_eq!(task.as_deref(), Some(TASK));
                 QueryAnswer::RequestPrefix(BoundPrefix::Task(Arc::new(RequestPrefix {
-                    provider: Arc::from(
-                        provider_for_slug(PROVIDER, Timeouts::default())
-                            .expect("the provider builds"),
-                    ),
+                    provider: Arc::new(Shown),
                     model: Model::from_spec(OFFLINE_SPEC).expect("the offline model resolves"),
                     system: PROMPT.into(),
                     tools: Value::Array(Vec::new()),

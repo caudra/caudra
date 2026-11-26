@@ -1,0 +1,560 @@
+//! What a dreaming run reports, and what Caudra makes of it: each operation is
+//! checked against the notes the run was shown, then becomes one group of
+//! note changes that applies whole or not at all, journaled as the run's.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use caudra_config::LearningTarget;
+use caudra_storage::learning::LearningEdit;
+use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
+use caudra_storage::memory_journal::EntryOrigin;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::index::{PlannedIndex, is_index};
+use super::{MARKDOWN_SUFFIX, Place, ShownNote};
+use crate::learning::apply::{
+    BAD_NAME, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES, NO_EVIDENCE, SECRET, TOO_LONG,
+};
+use crate::learning::problem;
+use crate::learning::skills::{self, SkillItem, SkillRemoval};
+use crate::memory::store::note_name;
+use crate::permissions::review::redact_text;
+
+/// Operations one run may apply; the rest are dropped.
+pub const MAX_OPS: usize = 12;
+/// Cue words one note may carry.
+pub const MAX_CUES: usize = 8;
+pub const MAX_CUE_BYTES: usize = 40;
+/// What a learned edit that changes a note's cue words is filed under.
+pub const CUES_TARGET: &str = "cues";
+/// The target of a ledger edit that marks a note found still true, its
+/// before and after the times, in milliseconds, it last was.
+pub const VERIFIED_TARGET: &str = "verified";
+pub const NOT_SHOWN: &str = "names a note the dream was not shown";
+pub const TOUCHED: &str = "names a note an earlier operation changed";
+pub const OVER_CAP: &str = "over the operation cap";
+pub const MALFORMED: &str = "not a valid operation";
+pub const TWO_PLACES: &str = "merges notes from different places";
+pub const EXISTS: &str = "would overwrite a note the dream was not shown";
+pub const BAD_CUES: &str = "cue words must be 1 to 8 short single-line words";
+pub const UNSUPPORTED: &str = "cites no history that bears on it";
+pub const NOT_DUPLICATES: &str = "merges notes that were not shown as one duplicate cluster";
+pub const JUDGED_DISTINCT: &str = "merges a note judged no duplicate of the rest";
+pub const UNSETTLED: &str = "changes a note the dream left unresolved";
+/// What a merge's provenance records the cluster it came from as.
+pub const CLUSTER_PREFIX: &str = "duplicates: ";
+
+/// The shape a dreaming run reports in, given to it as its `output_schema`.
+pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+    let strings = json!({"type": "array", "items": {"type": "string"}});
+    json!({
+        "type": "object",
+        "properties": {
+            "ops": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["revise", "merge", "retire", "confirm", "keywords", "index"],
+                        },
+                        "name": {"type": "string"},
+                        "from": strings,
+                        "into": {"type": "string"},
+                        "content": {"type": "string"},
+                        "cues": strings,
+                        "evidence": strings,
+                        "reason": {"type": "string"},
+                        "rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "topic": {"type": "string"},
+                                    "cue": {"type": "string"},
+                                    "notes": strings,
+                                },
+                                "required": ["topic", "cue", "notes"],
+                            },
+                        },
+                    },
+                    "required": ["op"],
+                },
+            },
+            "unresolved": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "reason": {"type": "string"}},
+                    "required": ["name", "reason"],
+                },
+            },
+            "skills": skills::schema(),
+            "skill_removals": skills::removal_schema(),
+            "summary": {"type": "string"},
+        },
+        "required": ["summary"],
+    })
+});
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DreamReport {
+    /// Kept raw, so one malformed operation drops only itself.
+    #[serde(default)]
+    pub ops: Vec<Value>,
+    #[serde(default)]
+    pub unresolved: Vec<Unresolved>,
+    /// Procedures to propose as skills.
+    #[serde(default)]
+    pub skills: Vec<SkillItem>,
+    /// Skills earlier drafts wrote to propose removing.
+    #[serde(default)]
+    pub skill_removals: Vec<SkillRemoval>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unresolved {
+    pub name: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Op {
+    Revise {
+        name: String,
+        content: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    Merge {
+        from: Vec<String>,
+        into: String,
+        content: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    Retire {
+        name: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    Confirm {
+        name: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    Keywords {
+        name: String,
+        cues: Vec<String>,
+    },
+}
+
+impl Op {
+    fn label(&self) -> String {
+        match self {
+            Self::Revise { name, .. }
+            | Self::Retire { name, .. }
+            | Self::Confirm { name, .. }
+            | Self::Keywords { name, .. } => name.clone(),
+            Self::Merge { into, .. } => into.clone(),
+        }
+    }
+}
+
+impl DreamReport {
+    /// Every history reference the report cites, for [`Evidence`] to resolve.
+    pub fn cited(&self) -> HashSet<String> {
+        let skills = self.skills.iter().flat_map(|skill| skill.evidence.clone());
+        let removals = self
+            .skill_removals
+            .iter()
+            .flat_map(|removal| removal.evidence.clone());
+        self.ops
+            .iter()
+            .filter_map(|op| op.get("evidence")?.as_array())
+            .flatten()
+            .filter_map(|reference| Some(reference.as_str()?.to_owned()))
+            .chain(skills)
+            .chain(removals)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Revise,
+    Merge,
+    Retire,
+    Confirm,
+    Keywords,
+}
+
+/// One checked operation: the notes it changes in one place, as one group,
+/// and the edits the ledger keeps to revert it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedOp {
+    pub kind: OpKind,
+    pub place: Place,
+    pub changes: Vec<NoteChange>,
+    pub edits: Vec<LearningEdit>,
+    pub evidence: Vec<String>,
+    /// It changes a note edited outside Caudra or brought back by a revert,
+    /// so it waits for the user to accept it rather than applying.
+    pub proposal: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamPlan {
+    pub ops: Vec<PlannedOp>,
+    pub dropped: Vec<Dropped>,
+    pub proposed: usize,
+    /// The rows that replace the project's index, when the run wrote one.
+    pub index: Option<PlannedIndex>,
+}
+
+/// Checks each operation against `shown`, the notes the run was given by
+/// address, and `exists`, every live address in the places it dreams over.
+/// An operation that fails a check is dropped whole and the rest stand. The
+/// `index` operation is counted and left to [`super::index::validate`].
+pub fn validate(
+    report: &DreamReport,
+    shown: &HashMap<String, ShownNote>,
+    exists: &HashSet<String>,
+    evidence: &Evidence,
+) -> DreamPlan {
+    let mut plan = DreamPlan::default();
+    let unresolved: HashSet<&str> = report
+        .unresolved
+        .iter()
+        .map(|unresolved| unresolved.name.as_str())
+        .collect();
+    let mut touched: HashSet<String> = HashSet::new();
+    for raw in &report.ops {
+        plan.proposed += 1;
+        if is_index(raw) {
+            continue;
+        }
+        let op = match serde_json::from_value::<Op>(raw.clone()) {
+            Ok(op) => op,
+            Err(_) => {
+                plan.dropped.push(dropped(&raw.to_string(), MALFORMED));
+                continue;
+            }
+        };
+        let checked = match plan.ops.len() >= MAX_OPS {
+            true => Err(OVER_CAP),
+            false => {
+                check(&op, shown, exists, evidence, &touched).and_then(|planned| {
+                    match planned.changes.iter().any(|change| {
+                        unresolved.contains(planned.place.address(&change.name).as_str())
+                    }) {
+                        true => Err(UNSETTLED),
+                        false => Ok(planned),
+                    }
+                })
+            }
+        };
+        match checked {
+            Ok(mut planned) => {
+                planned.proposal = matches!(
+                    planned.kind,
+                    OpKind::Revise | OpKind::Merge | OpKind::Retire
+                ) && planned.changes.iter().any(|change| {
+                    shown
+                        .get(&planned.place.address(&change.name))
+                        .is_some_and(|note| {
+                            matches!(
+                                note.origin,
+                                EntryOrigin::External
+                                    | EntryOrigin::Revert(_)
+                                    | EntryOrigin::Synced
+                            )
+                        })
+                });
+                touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
+                touched.extend(
+                    planned
+                        .changes
+                        .iter()
+                        .map(|change| planned.place.address(&change.name)),
+                );
+                plan.ops.push(planned);
+            }
+            Err(reason) => plan.dropped.push(dropped(&op.label(), reason)),
+        }
+    }
+    plan
+}
+
+fn dropped(item: &str, reason: &str) -> Dropped {
+    Dropped {
+        target: LearningTarget::Memory.as_str().to_owned(),
+        item: item.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+fn check(
+    op: &Op,
+    shown: &HashMap<String, ShownNote>,
+    exists: &HashSet<String>,
+    evidence: &Evidence,
+    touched: &HashSet<String>,
+) -> Result<PlannedOp, &'static str> {
+    let note = |address: &String| -> Result<&ShownNote, &'static str> {
+        if touched.contains(address) {
+            return Err(TOUCHED);
+        }
+        shown.get(address).ok_or(NOT_SHOWN)
+    };
+    let cited = |cited: &[String]| evidence.sessions(cited).1;
+    match op {
+        Op::Revise {
+            name,
+            content,
+            evidence,
+        } => {
+            let note = note(name)?;
+            let content = checked_content(content)?;
+            let cited = cited(evidence);
+            if cited.is_empty() && !note.failed_check {
+                return Err(NO_EVIDENCE);
+            }
+            Ok(PlannedOp {
+                kind: OpKind::Revise,
+                place: note.place.clone(),
+                changes: vec![rewrite(note, content.clone())],
+                edits: vec![edit(note, Some(content), &cited)],
+                evidence: cited,
+                proposal: false,
+            })
+        }
+        Op::Merge {
+            from,
+            into,
+            content,
+            evidence,
+        } => {
+            let content = checked_content(content)?;
+            let sources = from
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|source| *source != into)
+                .map(note)
+                .collect::<Result<Vec<_>, _>>()?;
+            let place = sources.first().ok_or(MALFORMED)?.place.clone();
+            if sources.iter().any(|source| source.place != place) {
+                return Err(TWO_PLACES);
+            }
+            let target = match shown.contains_key(into) {
+                true => Some(note(into)?),
+                false if exists.contains(into) => return Err(EXISTS),
+                false => None,
+            };
+            if target.is_some_and(|target| target.place != place) {
+                return Err(TWO_PLACES);
+            }
+            one_cluster(sources.iter().copied().chain(target))?;
+            let mut cited = cited(evidence);
+            let into_name = match target {
+                Some(target) => target.name.clone(),
+                None => new_name(&place, into)?,
+            };
+            let mut changes = vec![NoteChange {
+                name: into_name.clone(),
+                expected: Expected {
+                    body: target.map_or(Holds::Absent, |target| Holds::Body(target.hash)),
+                    cues: None,
+                },
+                body: BodyChange::Write(content.clone()),
+                cues: None,
+                verified: None,
+            }];
+            let mut edits = vec![LearningEdit {
+                target: LearningTarget::Memory.as_str().to_owned(),
+                path: place.address(&into_name),
+                before: target.map(|target| target.body.clone()),
+                after: Some(content),
+                evidence: evidence_json(&cited),
+            }];
+            for source in &sources {
+                changes.push(remove(source));
+                edits.push(edit(source, None, &cited));
+            }
+            let mut merged: Vec<String> = sources
+                .iter()
+                .chain(target.as_slice())
+                .map(|note| note.place.address(&note.name))
+                .collect();
+            merged.sort();
+            cited.push(format!("{CLUSTER_PREFIX}{}", merged.join(", ")));
+            Ok(PlannedOp {
+                kind: OpKind::Merge,
+                place,
+                changes,
+                edits,
+                evidence: cited,
+                proposal: false,
+            })
+        }
+        Op::Retire { name, evidence } => {
+            let note = note(name)?;
+            let cited = cited(evidence);
+            if cited.is_empty() {
+                return Err(UNSUPPORTED);
+            }
+            Ok(PlannedOp {
+                kind: OpKind::Retire,
+                place: note.place.clone(),
+                changes: vec![remove(note)],
+                edits: vec![edit(note, None, &cited)],
+                evidence: cited,
+                proposal: false,
+            })
+        }
+        Op::Confirm { name, evidence } => {
+            let note = note(name)?;
+            let cited = cited(evidence);
+            if cited.is_empty() {
+                return Err(NO_EVIDENCE);
+            }
+            Ok(PlannedOp {
+                kind: OpKind::Confirm,
+                place: note.place.clone(),
+                changes: vec![NoteChange {
+                    name: note.name.clone(),
+                    expected: Expected {
+                        body: Holds::Body(note.hash),
+                        cues: None,
+                    },
+                    body: BodyChange::Keep,
+                    cues: None,
+                    verified: None,
+                }],
+                edits: Vec::new(),
+                evidence: cited,
+                proposal: false,
+            })
+        }
+        Op::Keywords { name, cues } => {
+            let note = note(name)?;
+            let cues = checked_cues(cues)?;
+            Ok(PlannedOp {
+                kind: OpKind::Keywords,
+                place: note.place.clone(),
+                changes: vec![NoteChange {
+                    name: note.name.clone(),
+                    expected: Expected {
+                        body: Holds::Body(note.hash),
+                        cues: Some(note.cues.clone()),
+                    },
+                    body: BodyChange::Keep,
+                    cues: Some(cues.clone()),
+                    verified: None,
+                }],
+                edits: vec![LearningEdit {
+                    target: CUES_TARGET.to_owned(),
+                    path: note.place.address(&note.name),
+                    before: Some(cues_json(&note.cues)),
+                    after: Some(cues_json(&cues)),
+                    evidence: evidence_json(&[]),
+                }],
+                evidence: Vec::new(),
+                proposal: false,
+            })
+        }
+    }
+}
+
+/// Whether every note of a merge was shown in one duplicate cluster, none of
+/// them judged distinct from the rest.
+fn one_cluster<'a>(notes: impl Iterator<Item = &'a ShownNote>) -> Result<(), &'static str> {
+    let mut head = None;
+    for note in notes {
+        let cluster = note.cluster.as_ref().ok_or(NOT_DUPLICATES)?;
+        if *head.get_or_insert(cluster.head.as_str()) != cluster.head {
+            return Err(NOT_DUPLICATES);
+        }
+        if cluster.judged == Some(false) {
+            return Err(JUDGED_DISTINCT);
+        }
+    }
+    head.map(|_| ()).ok_or(MALFORMED)
+}
+
+fn checked_content(content: &str) -> Result<String, &'static str> {
+    let content = content.trim();
+    match () {
+        _ if content.is_empty() => Err(EMPTY),
+        _ if content.len() > MAX_NOTE_BYTES => Err(TOO_LONG),
+        _ if redact_text(content) != content => Err(SECRET),
+        _ => problem::check(content).map(|()| format!("{content}\n")),
+    }
+}
+
+fn checked_cues(cues: &[String]) -> Result<Vec<String>, &'static str> {
+    let cues: Vec<String> = cues.iter().map(|cue| cue.trim().to_lowercase()).collect();
+    let valid = (1..=MAX_CUES).contains(&cues.len())
+        && cues.iter().all(|cue| {
+            !cue.is_empty()
+                && cue.len() <= MAX_CUE_BYTES
+                && !cue.contains(['\n', '\r'])
+                && redact_text(cue) == *cue
+        });
+    valid.then_some(cues).ok_or(BAD_CUES)
+}
+
+/// The note name a merge into a new address writes, in `place`.
+fn new_name(place: &Place, address: &str) -> Result<String, &'static str> {
+    let name = place.name_in(address).ok_or(TWO_PLACES)?;
+    let name = note_name(name).map_err(|_| BAD_NAME)?;
+    name.ends_with(MARKDOWN_SUFFIX)
+        .then_some(name)
+        .ok_or(BAD_NAME)
+}
+
+fn rewrite(note: &ShownNote, content: String) -> NoteChange {
+    NoteChange {
+        name: note.name.clone(),
+        expected: Expected {
+            body: Holds::Body(note.hash),
+            cues: None,
+        },
+        body: BodyChange::Write(content),
+        cues: None,
+        verified: None,
+    }
+}
+
+fn remove(note: &ShownNote) -> NoteChange {
+    NoteChange {
+        body: BodyChange::Remove,
+        ..rewrite(note, String::new())
+    }
+}
+
+fn edit(note: &ShownNote, after: Option<String>, cited: &[String]) -> LearningEdit {
+    LearningEdit {
+        target: LearningTarget::Memory.as_str().to_owned(),
+        path: note.place.address(&note.name),
+        before: Some(note.body.clone()),
+        after,
+        evidence: evidence_json(cited),
+    }
+}
+
+pub fn cues_json(cues: &[String]) -> String {
+    serde_json::to_string(cues).unwrap_or_default()
+}
+
+fn evidence_json(cited: &[String]) -> String {
+    serde_json::to_string(cited).unwrap_or_default()
+}

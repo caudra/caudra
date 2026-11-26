@@ -7,6 +7,7 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { CLEARED_SEARCH_LINK, type PanelSelection, type SearchLink } from "#web/lib/layout"
 import { baseName } from "@/lib/paths"
 import { nodeOf } from "@/lib/node"
+import { isSignedIn } from "#web/lib/server-status"
 import { MachineName } from "#web/nodes/machine"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
@@ -30,11 +31,11 @@ const VIEW_OPTION = "h-6 px-3! text-xs text-muted-foreground data-[state=on]:tex
 /** The session's worktree: its file tree or its changes, with quick open and search. */
 export default function WorkbenchPanel() {
   const worktree = useWorktree()
-  const online = useApp(state => state.connection === "online")
+  const signedIn = useApp(isSignedIn)
   const hosted = useHostedWorkbench(worktree && keyOf(worktree))
   const { panel } = usePanel()
   return <div className="workbench flex min-h-0 flex-1 flex-col">
-    {!online ? <p className="wb-empty">Sign in to open the workbench.</p>
+    {!signedIn ? <p className="wb-empty">Sign in to open the workbench.</p>
       : !worktree ? panel === "files" ? <WithOpenEditors><Unavailable /></WithOpenEditors> : <Unavailable />
       : !hosted ? <p className="wb-empty">Loading files…</p>
       : <WorktreePanel key={keyOf(worktree)} hosted={hosted} />}

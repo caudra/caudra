@@ -206,11 +206,13 @@ const screening = z.enum(["flagged", "timed_out", "unreachable", "busy", "out_of
 const waitingDecision = z.strictObject({ ...decisionFields, cause: z.string().optional(), details: strings.optional() })
 /** `message_id` names the user message a consumed item became, where it became one. */
 const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().optional(), text: z.string() })
+const turnTotalsSchema = z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() })
+const carriedTurnTotalsSchema = z.object({ caudra: z.object({ turnTotals: turnTotalsSchema }) })
 export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count }),
   taskOutputSchema.extend({ type: z.literal("taskOutput") }),
   z.strictObject({ type: z.literal("turnUsage"), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string() }),
-  z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() }),
+  turnTotalsSchema,
   z.strictObject({ type: z.literal("thinkingDuration"), messageId: z.string(), durationMs: count }),
   z.strictObject({ type: z.literal("tool_annotation"), id: z.string(), annotation: z.string() }),
   z.strictObject({ type: z.literal("decision"), ...decisionFields, mode: z.enum(["off", "shadow", "advise", "enforce"]), outcome: z.enum(["acted", "shadow", "fell_back"]), summary: z.string(), details: strings, screening: screening.optional().catch(undefined), tone: z.enum(["shadow", "acted", "loud"]).optional().catch(undefined) }),
@@ -270,6 +272,12 @@ export interface Attribution {
 export function attribution(meta: unknown): Attribution {
   const envelope = attributionSchema.safeParse(meta)
   return envelope.success ? envelope.data.caudra : {}
+}
+
+/** The totals of the turn a saved child page's update ends, which the page carries on it. */
+export function carriedTurnTotals(meta: unknown): z.infer<typeof turnTotalsSchema> | undefined {
+  const envelope = carriedTurnTotalsSchema.safeParse(meta)
+  return envelope.success ? envelope.data.caudra.turnTotals : undefined
 }
 
 export function structuredTool(meta: unknown): StructuredTool | undefined {

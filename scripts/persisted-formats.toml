@@ -27,6 +27,7 @@ path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"
 # v2 stores the scopes a hub grants each node, `mail` and `mail:wake` among
 # them. Loading a v1 file grants its nodes both mail scopes and drops `tui`.
+# v3 adds the `memory` scope, which loading a v1 or v2 file grants every node.
 kind = "record"
 
 [[tracked]]
@@ -52,6 +53,14 @@ path = "caudra-agent/src/peers/mail.rs"
 const = "MAIL_VERSION"
 # v3 separates admission from durable settlement, and lets the hub ask a node to
 # review and decide held mail for its owner; unknown versions close the channel.
+kind = "protocol"
+
+[[tracked]]
+name = "memory-sync-frames"
+path = "caudra-agent/src/memory/sync.rs"
+const = "MEMORY_SYNC_VERSION"
+# The `memory` channel's frames, negotiated through the `memory` hello feature
+# rather than WIRE_VERSION; another version closes the channel, not the link.
 kind = "protocol"
 
 [[tracked]]
@@ -317,6 +326,11 @@ reason = "ACP protocol version the server's own client announces, set by the ACP
 path = "caudra-serve/src/link/registry.rs"
 const = "UNSCOPED_NODES_VERSION"
 reason = "The nodes.json version before scopes, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/registry.rs"
+const = "PRE_MEMORY_NODES_VERSION"
+reason = "The nodes.json version before the memory scope, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

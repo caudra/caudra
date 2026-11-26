@@ -3,7 +3,21 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
+import {
+  TODO_ITEMS,
+  TODOS_CHILD_ITEMS,
+  TODOS_CHILD_LABEL,
+  TODOS_LONG_FOCUS,
+  TODOS_LONG_PROMPT,
+  TODOS_LONG_REPLY,
+  TODOS_LONG_STEPS,
+  TODOS_NEXT_PROMPT,
+  TODOS_NEXT_REPLY,
+  TODOS_PARENT_PROMPT,
+  TODOS_PARENT_REPLY,
+  TODOS_PROMPT,
+  TODOS_REPLY,
+} from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
 import { HIDE_TODOS, TODOS } from "../client/src/chat/todos/model"
 import { startSession } from "./actions"
@@ -16,6 +30,8 @@ const WRITTEN = "1/3"
 const CHILD_PROGRESS = "0/2"
 /** What a session's card says of `TODO_ITEMS`. */
 const CARD_PROGRESS = "1 of 3 steps"
+/** What the card of the drafted list's one step says of where it sits. */
+const DRAFTED_STEP = "Step 1 of 1"
 const WORKING = TODO_ITEMS[1].content
 /** The reply, and the same reply again after Caudra reminds the model that items are still open. */
 const TODOS_REPLIES = 2
@@ -111,14 +127,57 @@ test("a session's card counts the steps its status tells while its transcript is
   const written = new URL(page.url()).pathname.split("/").pop()!
   await send(page, TODOS_PROMPT)
   await expect(page.getByTestId("status-strip").getByTestId("todo-chip")).toContainText(DRAFTED, { timeout: 15_000 })
+  const row = page.locator(`[data-testid="session-row"][data-session-id="${written}"]`)
+  await expect(row.getByTestId("session-plan")).toHaveText(DRAFTED)
+  await row.getByTestId("plan-dot").first().hover()
+  await expect(page.getByTestId("plan-step-card")).toContainText(DRAFTED_STEP)
+  await expect(page.getByTestId("rail-card")).toHaveCount(0)
   await page.request.post(`${runtime.modelOrigin}/release`)
   await expect(page.getByText(TODOS_REPLY, { exact: true })).toHaveCount(TODOS_REPLIES, { timeout: 15_000 })
 
   await page.getByTestId("sidebar-buttons").getByRole("button", { name: "New session", exact: true }).click()
   await startSession(page, runtime.project)
   await page.reload()
-  await page.locator(`[data-testid="session-row"][data-session-id="${written}"]`).hover()
-  await expect(page.getByTestId("rail-card").getByTestId("card-plan")).toHaveText(CARD_PROGRESS, { timeout: 15_000 })
+  await row.hover()
+  await expect(page.getByTestId("rail-card").getByTestId("card-plan-progress")).toHaveText(CARD_PROGRESS, { timeout: 15_000 })
+})
+
+/** A sidebar a little wider than its narrowest, which a drag further left would fold into its rail. */
+const NARROW_SIDEBAR_PX = 190
+
+async function dragSidebarTo(page: Page, x: number) {
+  const handle = (await page.getByRole("separator", { name: "Resize sidebar", exact: true }).boundingBox())!
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x, handle.y + handle.height / 2, { steps: 8 })
+  await page.mouse.up()
+}
+
+test("a working session's plan line shows as many steps as the sidebar's width holds, and stacks the rest", async ({ page }, info) => {
+  test.skip(info.project.use.isMobile === true, "the sidebar is dragged wider only on a desktop")
+  test.setTimeout(120_000)
+  const runtime = await openSession(page)
+  const written = new URL(page.url()).pathname.split("/").pop()!
+  await send(page, TODOS_LONG_PROMPT)
+  const row = page.locator(`[data-testid="session-row"][data-session-id="${written}"]`)
+  await expect(row.getByTestId("session-plan")).toHaveText(`${TODOS_LONG_FOCUS}/${TODOS_LONG_STEPS}`, { timeout: 15_000 })
+  const dots = row.getByTestId("plan-dot")
+  const stacks = row.getByTestId("plan-stack")
+
+  await dragSidebarTo(page, NARROW_SIDEBAR_PX)
+  await expect(stacks).toHaveCount(2)
+  const narrow = await dots.count()
+  expect(narrow).toBeLessThan(TODOS_LONG_STEPS)
+  await expect(dots.and(page.locator('[data-status="in_progress"]'))).toBeVisible()
+  await shoot(page, info, SHOTS, "03-plan-narrow", row)
+
+  await dragSidebarTo(page, page.viewportSize()!.width)
+  await expect(dots).toHaveCount(TODOS_LONG_STEPS)
+  await expect(stacks).toHaveCount(0)
+  await shoot(page, info, SHOTS, "04-plan-wide", row)
+
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(page.getByText(TODOS_LONG_REPLY, { exact: true }).first()).toBeVisible({ timeout: 15_000 })
 })
 
 test("a child's conversation shows its own list, named for its task", async ({ page }, info) => {

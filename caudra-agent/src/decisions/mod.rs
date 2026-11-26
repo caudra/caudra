@@ -5,7 +5,10 @@ mod content;
 pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
+pub(crate) mod learning_salience;
+pub mod memory_dream;
 pub(crate) mod memory_nudge;
+pub mod memory_scope;
 mod note;
 pub(crate) mod output_pointers;
 mod permission;
@@ -14,9 +17,11 @@ pub(crate) mod questions;
 mod rerank;
 mod scripted;
 mod shell_effect;
+pub mod skill_candidate;
 mod source_code_context;
 mod spend;
 mod state;
+pub(crate) mod todo_nudge;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,14 +116,21 @@ pub enum DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
+    MemoryScope,
+    TodoNudge,
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
+    LearningSalience,
+    MemoryVolatility,
+    MemoryStillTrue,
+    MemoryIndex,
+    SkillCandidate,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 25] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -133,9 +145,16 @@ impl DecisionFeature {
         Self::MemoryRecall,
         Self::MemoryDuplicates,
         Self::MemoryNudge,
+        Self::MemoryScope,
+        Self::TodoNudge,
         Self::CompactionRetention,
         Self::OutputPointers,
         Self::SourceCodeContext,
+        Self::LearningSalience,
+        Self::MemoryVolatility,
+        Self::MemoryStillTrue,
+        Self::MemoryIndex,
+        Self::SkillCandidate,
         Self::Code,
     ];
 
@@ -158,9 +177,16 @@ impl DecisionFeature {
             Self::MemoryRecall => "memory_recall",
             Self::MemoryDuplicates => "memory_duplicates",
             Self::MemoryNudge => "memory_nudge",
+            Self::MemoryScope => "memory_scope",
+            Self::TodoNudge => "todo_nudge",
             Self::CompactionRetention => "compaction_retention",
             Self::OutputPointers => "output_pointers",
             Self::SourceCodeContext => "source_code_context",
+            Self::LearningSalience => "learning_salience",
+            Self::MemoryVolatility => "memory_volatility",
+            Self::MemoryStillTrue => "memory_still_true",
+            Self::MemoryIndex => "memory_index",
+            Self::SkillCandidate => "skill_candidate",
         }
     }
 
@@ -184,9 +210,16 @@ impl DecisionFeature {
             Self::MemoryRecall => Some("memory_recall"),
             Self::MemoryDuplicates => Some("memory_duplicates"),
             Self::MemoryNudge => Some("memory_nudge"),
+            Self::MemoryScope => Some("memory_scope"),
+            Self::TodoNudge => Some("todo_nudge"),
             Self::CompactionRetention => Some("compaction_retention"),
             Self::OutputPointers => Some("output_pointers"),
             Self::SourceCodeContext => Some("source_code_context"),
+            Self::LearningSalience => Some("learning_salience"),
+            Self::MemoryVolatility => Some("memory_volatility"),
+            Self::MemoryStillTrue => Some("memory_still_true"),
+            Self::MemoryIndex => Some("memory_index"),
+            Self::SkillCandidate => Some("skill_candidate"),
         }
     }
 
@@ -226,9 +259,16 @@ impl DecisionFeature {
             Self::MemoryRecall => &features.memory_recall,
             Self::MemoryDuplicates => &features.memory_duplicates,
             Self::MemoryNudge => &features.memory_nudge,
+            Self::MemoryScope => &features.memory_scope,
+            Self::TodoNudge => &features.todo_nudge,
             Self::CompactionRetention => &features.compaction_retention,
             Self::OutputPointers => &features.output_pointers,
             Self::SourceCodeContext => &features.source_code_context,
+            Self::LearningSalience => &features.learning_salience,
+            Self::MemoryVolatility => &features.memory_volatility,
+            Self::MemoryStillTrue => &features.memory_still_true,
+            Self::MemoryIndex => &features.memory_index,
+            Self::SkillCandidate => &features.skill_candidate,
         }
     }
 
@@ -254,7 +294,14 @@ impl DecisionFeature {
             | Self::SubagentRouting
             | Self::QuestionToolNudge
             | Self::MemoryRecall
-            | Self::MemoryNudge => config.timeout_ms,
+            | Self::MemoryIndex
+            | Self::MemoryNudge
+            | Self::LearningSalience
+            | Self::MemoryVolatility
+            | Self::MemoryStillTrue
+            | Self::MemoryScope
+            | Self::SkillCandidate
+            | Self::TodoNudge => config.timeout_ms,
         }
     }
 
@@ -276,6 +323,7 @@ impl DecisionFeature {
             | Self::CompactionRetention
             | Self::SourceCodeContext => Some(thresholds.relevance_floor),
             Self::MemoryRecall => Some(thresholds.recall_confidence),
+            Self::MemoryIndex => Some(thresholds.index_confidence),
             Self::MemoryDuplicates | Self::OutputPointers => Some(thresholds.routing_confidence),
             Self::Code
             | Self::PermissionAdvice
@@ -287,7 +335,13 @@ impl DecisionFeature {
             | Self::GoalPrescreen
             | Self::SubagentRouting
             | Self::QuestionToolNudge
-            | Self::MemoryNudge => None,
+            | Self::MemoryNudge
+            | Self::LearningSalience
+            | Self::MemoryVolatility
+            | Self::MemoryStillTrue
+            | Self::MemoryScope
+            | Self::SkillCandidate
+            | Self::TodoNudge => None,
         }
     }
 }
@@ -329,6 +383,8 @@ pub fn stats_thresholds(config: &DecisionThresholds, feature: &str) -> StatsThre
         );
     } else if feature == DecisionFeature::MemoryNudge.name() {
         overrides.insert(memory_nudge::QUESTION.into(), config.routing_confidence);
+    } else if feature == DecisionFeature::TodoNudge.name() {
+        overrides.insert(todo_nudge::QUESTION.into(), config.todo_nudge);
     } else if feature == DecisionFeature::ShellEffect.name()
         && let Some(threshold) = config.shell_writes
     {
@@ -583,6 +639,21 @@ impl Decisions {
             self.0.engine.clone(),
             self.0.key_source,
             Some(session),
+            self.0.permission_questions.clone(),
+            self.0.limits.clone(),
+        )
+    }
+
+    /// The same service with a spend queue of its own, for a caller that
+    /// books what its calls spent itself rather than leaving it to the
+    /// session's next turn.
+    pub fn apart(&self) -> Self {
+        Self::build(
+            self.0.config.clone(),
+            &self.0.state_dir,
+            self.0.engine.clone(),
+            self.0.key_source,
+            self.0.session,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
         )
@@ -2057,6 +2128,7 @@ mod tests {
     #[test_case(DecisionFeature::QuestionToolNudge, false; "question_tool_nudge")]
     #[test_case(DecisionFeature::MemoryRecall, false; "memory_recall_delays_the_turn")]
     #[test_case(DecisionFeature::MemoryNudge, false; "memory_nudge_delays_the_turn")]
+    #[test_case(DecisionFeature::TodoNudge, false; "todo_nudge_delays_the_turn")]
     #[test_case(DecisionFeature::MemorySearch, true; "memory_search")]
     #[test_case(DecisionFeature::HistorySearch, true; "history_search")]
     #[test_case(DecisionFeature::MemoryDuplicates, true; "memory_duplicates")]

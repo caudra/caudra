@@ -17,7 +17,7 @@ import type { NodeInstance } from "@/nodes/api"
 import { soleInstance } from "@/nodes/routing"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
-import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
+import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
@@ -133,10 +133,11 @@ function ModelSheet({ catalog, model, defaultName, onPick, onClose }: { catalog:
 function Maker({ worktree }: { worktree: Worktree }) {
   const maker = makerOf(worktree)
   const pill = useApp((state) => (maker === undefined ? null : sessionAttention(state, maker.id)))
+  const mode = useApp((state) => (maker === undefined ? "build" : sessionMode(state, maker.id)))
   if (maker === undefined) return null
   return (
     <Text testID={`worktree-maker-${worktree.id}`} numberOfLines={1} className="text-xs text-muted-foreground">
-      {[`${MADE_BY} ${maker.title || UNTITLED}`, pill && ATTENTION_LABELS[pill]].filter(Boolean).join(PART_SEPARATOR)}
+      {[`${MADE_BY} ${maker.title || UNTITLED}`, pill && attentionLabel(pill, mode)].filter(Boolean).join(PART_SEPARATOR)}
     </Text>
   )
 }

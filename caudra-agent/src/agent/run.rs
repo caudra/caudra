@@ -56,6 +56,7 @@ use super::steering::{
 };
 use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use super::title;
+use super::todo_nudge::{self, Gates};
 use super::tool_dispatch::{self, RecentCalls, ResponseObservations};
 use super::work_nudge;
 use crate::agent::change_recording::ChangeRecorder;
@@ -79,9 +80,10 @@ use crate::decisions::{
     DecisionContext, DecisionFeature, DecisionOutcome, DecisionReceipt, Decisions, NoteAnchor,
     NoteDraft, NoteOutcome, NoteSink, PendingNote, Relevance, Rerank, candidate_text,
     memory_nudge as memory_nudge_decision, push_fitting, question_tool_nudge, redact_decision_text,
-    redacted_excerpt,
+    redacted_excerpt, todo_nudge as todo_nudge_decision,
 };
 use crate::mcp::McpSession;
+use crate::memory::global::GlobalStore;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -101,7 +103,7 @@ use crate::tools::native::sheet::{self, ComparedSheets};
 use crate::tools::native::skill;
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
-    TASK_TOOL_NAME,
+    TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
 use crate::types::{AbandonReason, AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
@@ -119,6 +121,7 @@ use caudra_storage::background::JobOwner;
 use caudra_storage::cache_warming::Boundary;
 use caudra_storage::decision_log::{DecisionEffect, DecisionLabel};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
+use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::{MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::media::MediaStore;
@@ -276,6 +279,8 @@ const MAX_GOAL_PRESCREEN_SKIPS: u32 = 2;
 const RECALL_SPACING_REQUESTS: usize = 5;
 const MEMORY_CORRECTED: &str = "reminded the agent to save the correction";
 const MEMORY_CORRECTION_FALLBACK: &str = "left the turn without a memory reminder";
+const TODO_NUDGE_LOWERED: &str = "let the todo-list reminder go in after one change";
+const TODO_NUDGE_FALLBACK: &str = "kept the usual count for the todo-list reminder";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const STEP_STARTED_CAUSE: &str = "step started";
 const GOAL_UNMET_CAUSE: &str = "goal unmet";
@@ -639,6 +644,9 @@ pub struct AgentRunParams<'h> {
     /// The project's notes, which the agent's turns may recall from. `None`
     /// where nothing should be recalled, as for the learner.
     pub memory_store: Option<Arc<MemoryStore>>,
+    /// The global collections recall pools with the project's notes: only
+    /// those the decision engine may read.
+    pub recall_collections: Vec<GlobalStore>,
 }
 
 pub struct Agent<'h> {
@@ -767,6 +775,7 @@ pub struct Agent<'h> {
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
     memory_store: Option<Arc<MemoryStore>>,
+    recall_collections: Vec<GlobalStore>,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
@@ -777,6 +786,13 @@ pub struct Agent<'h> {
     /// The engine judged the user's newest message a correction, which the
     /// next memory nudge reports.
     memory_correction: bool,
+    /// The engine, advising, judged the user's newest message multi-step
+    /// work, so one change calls for a todo list.
+    todo_advice: Option<TodoAdvice>,
+}
+
+struct TodoAdvice {
+    receipt: Option<DecisionReceipt>,
 }
 
 impl<'h> Agent<'h> {
@@ -930,9 +946,11 @@ impl<'h> Agent<'h> {
             autopilot_observed: None,
             work_reminded: None,
             memory_store: run.memory_store,
+            recall_collections: run.recall_collections,
             requests_since_recall: 0,
             books_decision_spend: !verbatim,
             memory_correction: false,
+            todo_advice: None,
         }
     }
 
@@ -1248,25 +1266,36 @@ impl<'h> Agent<'h> {
             .then(|| self.memory_nudge_start(&message).map(Box::pin))
             .flatten();
         let modules = (!peer_wake).then(|| Box::pin(self.suggest(&MODULES, &message)));
-        let (((skills, modules), recalled), corrected) = future::zip(
+        let todo_start = (!peer_wake)
+            .then(|| self.todo_nudge_start(&message).map(Box::pin))
+            .flatten();
+        let ((((skills, modules), recalled), corrected), todo_advice) = future::zip(
             future::zip(
-                future::zip(Box::pin(self.suggest(&SKILLS, &message)), async {
-                    match modules {
-                        Some(start) => start.await,
-                        None => None,
-                    }
-                }),
+                future::zip(
+                    future::zip(Box::pin(self.suggest(&SKILLS, &message)), async {
+                        match modules {
+                            Some(start) => start.await,
+                            None => None,
+                        }
+                    }),
+                    async {
+                        match recall {
+                            Some(recall) => recall.run().await,
+                            None => None,
+                        }
+                    },
+                ),
                 async {
-                    match recall {
-                        Some(recall) => recall.run().await,
-                        None => None,
+                    match nudge_start {
+                        Some(start) => start.await,
+                        None => false,
                     }
                 },
             ),
             async {
-                match nudge_start {
+                match todo_start {
                     Some(start) => start.await,
-                    None => false,
+                    None => None,
                 }
             },
         )
@@ -1274,6 +1303,7 @@ impl<'h> Agent<'h> {
         let suggestions = [skills, modules].map(|suggestion| self.apply_suggestion(suggestion));
         self.push_recalled(recalled);
         self.memory_correction = corrected;
+        self.todo_advice = todo_advice;
 
         info!(
             model = %self.model.id,
@@ -2369,9 +2399,7 @@ impl<'h> Agent<'h> {
     fn remind_open_todos(&mut self) -> bool {
         if self.todos_reminded
             || self.plan_saved
-            || !self
-                .tool_context()
-                .tool_available(crate::tools::TODOWRITE_TOOL_NAME)
+            || !self.tool_context().tool_available(TODOWRITE_TOOL_NAME)
             || !self.config.todo_reminder
             || !self.is_main_session()
             || self.session_work().running
@@ -3345,6 +3373,7 @@ impl<'h> Agent<'h> {
         // Hints can decorate an independently scheduled request, never create
         // one by reopening a normal final answer.
         if matches!(outcome, TurnOutcome::Continue) && !compacted {
+            let head_before_hints = self.history.item_head();
             self.inject_advisory();
             let head = self.history.item_head();
             if self
@@ -3355,6 +3384,9 @@ impl<'h> Agent<'h> {
             }
             let recalled = self.history.item_head() != head;
             Box::pin(self.nudge_memory(recalled)).await;
+            if has_tools && self.history.item_head() == head_before_hints {
+                self.remind_todo_list();
+            }
         }
         self.publish_prepared_context();
         Ok(outcome)
@@ -3907,13 +3939,17 @@ impl<'h> Agent<'h> {
             _ => self.decision_rows(),
         };
         self.requests_since_recall = 0;
-        Some(Recall::new(
-            judge,
-            store,
-            self.history.as_slice(),
-            query,
-            rows.caused(trigger.cause()),
-        ))
+        Some(
+            Recall::new(
+                judge,
+                store,
+                self.recall_collections.clone(),
+                self.history.as_slice(),
+                query,
+                rows.caused(trigger.cause()),
+            )
+            .indexed(self.config.memory.index),
+        )
     }
 
     /// The project's memory and this session, when this agent may be nudged
@@ -4034,6 +4070,130 @@ impl<'h> Agent<'h> {
                 _ => false,
             }
         })
+    }
+
+    /// Whether a todo-list reminder could go in at all in this run, apart from
+    /// what the work so far amounts to.
+    fn may_nudge_todos(&self) -> bool {
+        (self.config.todo_nudge_edits > 0 || self.config.todo_nudge_rounds > 0)
+            && self.is_main_session()
+            && !self.mode.is_read_only()
+            && !self.plan_saved
+            && self.tool_context().tool_available(TODOWRITE_TOOL_NAME)
+    }
+
+    /// At a new user message: asks the engine whether the message asks for
+    /// work of several steps, which in advise mode lets the todo-list
+    /// reminder go in after one change. Built from owned parts, so it runs
+    /// beside the recall and the skill suggestion.
+    fn todo_nudge_start(
+        &self,
+        message: &str,
+    ) -> Option<impl Future<Output = Option<TodoAdvice>> + use<>> {
+        if self.config.todo_nudge_edits == 0 || !self.may_nudge_todos() {
+            return None;
+        }
+        let feature = DecisionFeature::TodoNudge;
+        let decisions = self
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&feature))?;
+        let state = todo_nudge_decision::state(message, self.history.user_requests().nth(1))?;
+        let questions = decision_questions::TODO_NUDGE.as_ref()?;
+        let context = self.decision_context();
+        let rows = self.decision_rows();
+        let permissions = Arc::clone(&self.permissions);
+        let cancel = self.cancel.clone();
+        Some(async move {
+            let pending = rows.begin(&decisions, feature.clone());
+            let outcome = cancel
+                .race(permissions.run_passive_decision(decisions.evaluate(
+                    feature.clone(),
+                    state.value(),
+                    questions,
+                    &context,
+                )))
+                .await
+                .ok()
+                .flatten()
+                .flatten()?;
+            let threshold = decisions.config().thresholds.todo_nudge;
+            let probability = todo_nudge_decision::probability(&outcome);
+            match (decisions.mode(&feature), probability) {
+                (FeatureMode::Advise, Some(probability)) if probability >= threshold => {
+                    pending.emit(todo_nudge_note(
+                        &decisions,
+                        NoteOutcome::Acted,
+                        probability,
+                        threshold,
+                    ));
+                    Some(TodoAdvice {
+                        receipt: outcome.receipt,
+                    })
+                }
+                (FeatureMode::Shadow, Some(probability)) if probability >= threshold => {
+                    pending.emit(todo_nudge_note(
+                        &decisions,
+                        NoteOutcome::Shadow,
+                        probability,
+                        threshold,
+                    ));
+                    None
+                }
+                (FeatureMode::Advise, None) => {
+                    if let Some(failure) = outcome.fresh_failure() {
+                        pending.emit(NoteDraft::fell_back(
+                            &decisions,
+                            feature,
+                            &failure,
+                            TODO_NUDGE_FALLBACK,
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// After a tool round, once per request: reminds the agent to start a
+    /// todo list when the work since the request has grown past the
+    /// configured counts and it has none.
+    fn remind_todo_list(&mut self) {
+        if !self.may_nudge_todos()
+            || self.cancel.is_cancelled()
+            || self
+                .interrupt_source
+                .as_ref()
+                .is_some_and(|source| source.has_pending_input())
+            || self.history.todos().is_some_and(|todos| {
+                todos
+                    .iter()
+                    .any(|todo| matches!(todo.status, TodoStatus::Pending | TodoStatus::InProgress))
+            })
+        {
+            return;
+        }
+        let gates = Gates {
+            edits: self.config.todo_nudge_edits,
+            rounds: self.config.todo_nudge_rounds,
+            warranted: self.todo_advice.is_some(),
+        };
+        let Some(nudge) = todo_nudge::reminder(
+            self.history,
+            &self.mode,
+            self.tool_name_aliases.as_ref(),
+            &gates,
+        ) else {
+            return;
+        };
+        self.push_injected(nudge.message);
+        if nudge.advised
+            && let Some(receipt) = self.todo_advice.take().and_then(|advice| advice.receipt)
+            && let Some(decisions) = self.permissions.decisions()
+        {
+            decisions.record_effect_detached(&receipt, DecisionEffect::Advised);
+        }
     }
 
     /// After a response the agent continues from: reminds it to save a note
@@ -4907,6 +5067,11 @@ impl<'h> Agent<'h> {
             context_publisher: self.context_publisher.clone(),
             tool_output_store: self.tool_output_store.clone(),
             tool_use_id: None,
+            call_ref: None,
+            stream: match (self.is_main_session(), &self.task_id) {
+                (false, Some(task)) => HistoryStream::Subagent(task.clone()),
+                _ => HistoryStream::Main,
+            },
             root_tool_use_id: self.root_tool_use_id.clone(),
             local_root_tool_use_id: None,
             answers: self.answers.clone(),
@@ -5162,6 +5327,7 @@ impl<'h> Agent<'h> {
             self.remote_project_context = refreshed.remote_project_context;
             self.task_environment = refreshed.task_environment;
             self.memory_store = refreshed.memory_store;
+            self.recall_collections = refreshed.recall_collections;
         }
         let reminders =
             self.standing_reminders_with_favorites(compacted.history.as_slice(), listed);
@@ -5349,6 +5515,24 @@ fn question_nudge_note(
         &format!("{QUESTION_NUDGED} ({probability:.2})"),
         vec![
             format!("{probability:.2}  {}", question_tool_nudge::QUESTION),
+            format!("{threshold:.2}  {THRESHOLD_LABEL}"),
+        ],
+    )
+}
+
+fn todo_nudge_note(
+    decisions: &Decisions,
+    outcome: NoteOutcome,
+    probability: f64,
+    threshold: f64,
+) -> NoteDraft {
+    NoteDraft::new(
+        decisions,
+        DecisionFeature::TodoNudge,
+        outcome,
+        &format!("{TODO_NUDGE_LOWERED} ({probability:.2})"),
+        vec![
+            format!("{probability:.2}  {}", todo_nudge_decision::QUESTION),
             format!("{threshold:.2}  {THRESHOLD_LABEL}"),
         ],
     )
@@ -6361,6 +6545,7 @@ mod tests {
     include!("owned_jobs_tests.rs");
     include!("peer_tests.rs");
     include!("question_nudge_tests.rs");
+    include!("todo_nudge_tests.rs");
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -8763,6 +8948,7 @@ mod tests {
                     remote_project_context: None,
                     task_environment: crate::template::env_vars(),
                     memory_store: None,
+                    recall_collections: Vec::new(),
                 })
             })
         }
@@ -9647,6 +9833,7 @@ mod tests {
                 tools: serde_json::json!([]),
                 tools_fixed: false,
                 memory_store: None,
+                recall_collections: Vec::new(),
             },
         );
         // The pause is real time, and a stall case would otherwise wait it out
@@ -9718,6 +9905,7 @@ mod tests {
                     tools: declared_tools(),
                     tools_fixed: true,
                     memory_store: None,
+                    recall_collections: Vec::new(),
                 },
             );
             assert_eq!(

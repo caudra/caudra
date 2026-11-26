@@ -3904,6 +3904,7 @@ mod tests {
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
     use std::collections::HashMap;
+    use std::env;
     use std::fmt::Debug;
     #[cfg(unix)]
     use std::fs::Permissions;
@@ -3912,6 +3913,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::pin::Pin;
+    use std::process::Command;
     use std::sync::Barrier as ThreadBarrier;
     #[cfg(debug_assertions)]
     use std::sync::atomic::AtomicBool;
@@ -11872,8 +11874,28 @@ mod tests {
         });
     }
 
+    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    const MADE_UP_KEY: &str = "made-up-key";
+    const ONE_PASSED: &str = "test result: ok. 1 passed";
+    const PICKED_MID_RUN_TEST: &str =
+        "headless::run_loop::tests::a_prompted_run_takes_a_picked_model_at_its_next_request";
+
+    /// A pick during a run builds its provider, which needs a key, and a test never reads the
+    /// developer's own login, so the test runs again in a child holding a made-up one.
     #[test]
     fn a_prompted_run_takes_a_picked_model_at_its_next_request() {
+        if env::var_os(ANTHROPIC_KEY_ENV).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", PICKED_MID_RUN_TEST, "--nocapture"])
+                .env(ANTHROPIC_KEY_ENV, MADE_UP_KEY)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(ONE_PASSED),
+                "{output:?}"
+            );
+            return;
+        }
         smol::block_on(async {
             let session = TestSession::new(false);
             let (respond, responses) = flume::unbounded();
