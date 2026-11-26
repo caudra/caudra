@@ -17,3 +17,8 @@ export function shownAsText(reason: string): string {
 export function notDrawn(reason: string): string {
   return `Not drawn because ${reason}.`
 }
+
+/** What an attached picture of a drawing tells the model and the user it shows as empty boxes. */
+export function pictureNote(omitted: readonly string[]): string {
+  return `In this picture of the drawing, ${omitted.join("; ")}.`
+}

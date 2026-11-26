@@ -21,7 +21,8 @@ import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } 
 import { mediaError, mediaRequest } from "./client"
 import { Download } from "./download"
 import { boundedBlob } from "./resource"
-import { itemPicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
+import { attachedPicture, NotDrawn } from "./drawing-render"
+import { notDrawn, pictureNote } from "./drawing-words"
 
 const Preview = lazy(() => import("./preview"))
 
@@ -34,8 +35,6 @@ const SAVE_BYTES = 8 * 1024 * 1024
 const TOO_LARGE_TO_SAVE = "This file is over the 8 MiB a project copy can hold."
 const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
 const NO_TRANSCRIPTS: never[] = []
-/** How an attached drawing is pictured: in its own colours, whatever the page's theme. */
-const ATTACHED_PICTURE: PictureOptions = { theme: "light", pixels: VIEW_PIXELS }
 const PICTURE_EXTENSION = ".png"
 
 type Saving = { item: MediaItem; blob: Blob }
@@ -157,7 +156,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
   const run = (action: () => Promise<unknown>) => () => {
     setBusy(true)
     action()
-      .catch((error: unknown) => toast.error(mediaError(error)))
+      .catch((error: unknown) => toast.error(error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)))
       .finally(() => setBusy(false))
   }
   const attach = async () => {
@@ -166,16 +165,17 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       return
     }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
-    const blob =
+    const { blob, omitted } =
       item.kind === "drawing"
-        ? await itemPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, ATTACHED_PICTURE)
-        : await read(limit + 1, TOO_LARGE_TO_ATTACH)
+        ? await attachedPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, limit)
+        : { blob: await read(limit + 1, TOO_LARGE_TO_ATTACH), omitted: [] }
     const name = item.kind === "drawing" ? `${artifactFileName(item)}${PICTURE_EXTENSION}` : artifactFileName(item, blob.type)
     let attachment: Attachment
     if (capabilities.attach === "image") {
       const refusal = imageRefusal(blob)
       if (refusal) throw new Error(refusal)
-      attachment = { id: randomId(), kind: "image", name, size: blob.size, mimeType: blob.type, data: toBase64(new Uint8Array(await blob.arrayBuffer())) }
+      const data = toBase64(new Uint8Array(await blob.arrayBuffer()))
+      attachment = { id: randomId(), kind: "image", name, size: blob.size, mimeType: blob.type, data, ...(omitted.length > 0 && { note: pictureNote(omitted) }) }
     } else {
       attachment = { ...textAttachment(await blob.text()), name }
     }

@@ -65,7 +65,8 @@ export function useOpenInTab(source?: TabId) {
   }
 }
 
-/** Adds `attachment` to the open session's draft, with a toast that shows the chat. */
+/** Adds `attachment` to the open session's draft, with a toast that shows the chat and the notes
+ * the model reads beside its images. */
 export function useAddToChat() {
   const phone = usePhoneLayout()
   const { sessionId, setPanel } = usePanel()
@@ -74,7 +75,8 @@ export function useAddToChat() {
   return (...attachments: Attachment[]) => {
     if (!sessionId || !addAttachments(sessionId, attachments)) return false
     const added = attachments.length === 1 ? attachments[0]!.name : counted(attachments.length, "file", "files")
-    toast.success(`Added ${added} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
+    const notes = attachments.flatMap(attachment => (attachment.kind === "image" && attachment.note ? [attachment.note] : []))
+    toast.success(`Added ${added} to the chat`, { description: notes.join(" ") || undefined, action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
     return true
   }
 }

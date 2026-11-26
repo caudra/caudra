@@ -27,6 +27,13 @@ declare global {
 export const VIEW_PIXELS = DRAWING_LIMITS.pixels
 /** The pixels a card's picture of a drawing holds at most. */
 export const CARD_PIXELS = 500_000
+/** The longest side of a picture attached to a prompt, which the agent sizes the images it reads to
+ * (`MAX_EDGE` in caudra-agent's `tools/image_bytes.rs`). */
+export const ATTACHED_SIDE = 1568
+/** How much each side of an attached picture shrinks while it is over the bytes it may hold. */
+const ATTACHED_SHRINK = Math.SQRT1_2
+/** The shortest long side an attached picture shrinks to before it gives up. */
+const MIN_ATTACHED_SIDE = 256
 /** The most drawings that wait their turn to be drawn. */
 const MAX_WAITING = 8
 /** The elements a reason names before it counts the rest. */
@@ -180,14 +187,32 @@ export function pictureOmissions(blob: Blob | undefined): readonly string[] {
   return (blob && omissions.get(blob)) ?? NO_OMISSIONS
 }
 
+/** The drawing `item` shows, opened to draw, and the hash of its file. Throws `NotDrawn` for a
+ * drawing that does not draw. */
+async function drawableItem(item: DrawingMedia, target: DrawingTarget, signal?: AbortSignal): Promise<{ hash: string; drawing: DrawableDrawing }> {
+  const file = await readDrawing(item, target, mediaRequest, signal)
+  const drawing = openDrawing(file.text, file.bytes)
+  if ("refused" in drawing) throw new NotDrawn(drawing.refused)
+  return { hash: file.hash, drawing }
+}
+
 /** A PNG of the drawing `item` shows. Throws `NotDrawn` for a drawing that does not draw. */
 export async function itemPicture(item: DrawingMedia, target: DrawingTarget, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
-  const file = await readDrawing(item, target, mediaRequest, signal)
-  const opened = openDrawing(file.text, file.bytes)
-  if ("refused" in opened) throw new NotDrawn(opened.refused)
-  const framed = options.camera && overBudget(opened.scene, options.pixels, options.camera)
+  const { hash, drawing } = await drawableItem(item, target, signal)
+  const framed = options.camera && overBudget(drawing.scene, options.pixels, options.camera)
   if (framed) throw new NotDrawn(framed)
-  return drawingPicture(file.hash, opened, options, signal)
+  return drawingPicture(hash, drawing, options, signal)
+}
+
+/** A PNG of the whole drawing `item` shows, to attach to a prompt, and what it shows as empty boxes:
+ * in the drawing's own colours, never enlarged, at most `ATTACHED_SIDE` pixels on its longest side,
+ * and drawn smaller while it holds over `bytes`. Throws `NotDrawn` for a drawing that does not draw. */
+export async function attachedPicture(item: DrawingMedia, target: DrawingTarget, bytes: number): Promise<{ blob: Blob; omitted: readonly string[] }> {
+  const { hash, drawing } = await drawableItem(item, target)
+  for (let side = ATTACHED_SIDE; ; side = Math.floor(side * ATTACHED_SHRINK)) {
+    const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1 })
+    if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: drawing.omitted }
+  }
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */
