@@ -69,6 +69,11 @@ const REFUSALS: Readonly<Record<string, string>> = {
   noSize: NO_SIZE,
   twoLabels: TWO_LABELS,
   imageScale: IMAGE_SCALE,
+  fieldType: UNACCEPTED,
+  noPoints: NO_POINTS,
+  fontSize: FONT_SIZE,
+  crop: CROP,
+  undrawnLabel: UNDRAWN_LABEL,
   work: TOO_COMPLEX
 }
 const OPENS = "opens"
@@ -178,7 +183,12 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
     "legacyFont",
     "noSize",
     "twoLabels",
-    "imageScale"
+    "imageScale",
+    "fieldType",
+    "noPoints",
+    "fontSize",
+    "crop",
+    "undrawnLabel"
   ])
 })
 

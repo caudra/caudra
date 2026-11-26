@@ -1,0 +1,135 @@
+# Drawing limit vectors
+
+`drawing-limits.json` holds drawings at and past each bound the web UI's gate keeps, with the verdict each gets. The gate is `openDrawing` in `caudra-serve/web/client/src/drawing/scene.ts`, and `scene.test.ts` beside it runs every case. The `drawing` module must give the same verdicts.
+
+The web code is the reference:
+
+- `scene.ts`: the checks, and the order they run in.
+- `restore.ts`: what the pinned Excalidraw's restore makes of an element.
+- `work.ts`: the work estimate.
+- `image-size.ts`: how the gate reads an image's type and size.
+- `limits.ts`: every bound and cost.
+
+This file lists what a second implementation must match to reach the same verdict on every file.
+
+## A case
+
+| Field | Meaning |
+| --- | --- |
+| `name` | The case's name. |
+| `elements` | The drawing's `elements` list. |
+| `files` | The drawing's `files` object. Absent means `{}`. |
+| `prefix` | Text before the JSON. Only the byte order mark case has one. |
+| `bytes` | The file's size: pad the JSON with spaces to this many bytes. |
+| `expect` | `opens`, or the key of the refusal (below). |
+| `omitted` | For a drawing that opens, how many elements a picture draws as empty boxes or plain frames, by kind, in the order the note names them. Absent means the picture is whole. |
+| `total` | The work estimate in microseconds, bit for bit. Only the two neighbours of the work bound have one. |
+
+Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` copies of `x`. A repeated string joins its copies into one string. A repeated list gives its items `n` times over, in order. Inside a list, a repeated list's copies go in place of the `repeat` object.
+
+The file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it.
+
+## Refusal keys and their order
+
+A file with several problems gets the first refusal below. Keys named like a field of `DRAWING_LIMITS` refuse past that bound. "Over" means strictly greater, so a value at a bound passes.
+
+1. `bytes`: the file is over 8 MiB.
+2. `byteOrderMark`: its bytes start with EF BB BF.
+3. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
+4. `elements`: over 20,000 elements.
+5. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
+6. The first element in file order with a problem, deleted elements included. For that element, the first of:
+   1. `fieldType`: a field of another type, checked in the order of `TYPED` in `scene.ts`.
+   2. `bindings`: a `boundElements` or `boundElementIds` list over 1,000 entries.
+   3. `coordinate`: `x`, `y`, `width`, `height`, `angle`, `fontSize`, `baseHeight`, or `maxHeight` is not a number within ±100,000, or a path's `points` holds anything but pairs of such numbers.
+   4. `noPoints`: a `line`, `arrow`, or `freedraw` without a `points` list.
+   5. `points`: a path over 10,000 points.
+   6. `linearSpan`: a `line`, `draw`, or `arrow` whose points reach over 75,000 across or down. With fewer than two points, its larger side counts.
+   7. `fillStyle`: a truthy `fillStyle` other than `hachure`, `cross-hatch`, `solid`, or `zigzag`.
+   8. `strokeStyle`: a `strokeStyle` that is not null and not `solid`, `dashed`, or `dotted`.
+   9. `strokeWidth`, then `roughness`: a value that is not null and not a number from 0 to 100, then from 0 to 10.
+   10. `textBytes`: a `text`, `originalText`, or `link` that is not null and is not a string of at most 64 KiB.
+   11. `frameName`: a frame's `name` that is not null and is not a string of at most 1,000 characters.
+   12. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
+   13. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
+7. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
+8. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
+9. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
+10. `work`: the estimate is not finite, or is over 1,500,000.
+
+## What restore fills in
+
+The checks and the estimate read each element as the pinned restore leaves it:
+
+- **Stroke width:** the number, or 2 when it is 0 or missing.
+- **Font size:** a legacy `font` such as `20px Virgil` sets it from its first word, which must be decimal digits, with an optional fraction, then `px`. Without `font`, it is `fontSize` when that is a finite number, else 20.
+- **Line height:** a truthy `lineHeight` as is. Otherwise, a truthy `height` divided by the text's lines and font size, when that is finite and over 0. Otherwise the font's own, between 1.15 and 1.25, which goes unchecked.
+- **Text:** a string, else empty.
+- **Paths:** a `line`, `draw`, or `arrow` with fewer than two points gets `[[0, 0], [width, height]]`. A `freedraw` keeps what it has.
+- **Boxes:** negative sizes become positive, with the position moved to the left or top edge. A sticky note is at least 75 wide, and at least as tall as `baseHeight`, else `maxHeight`, else its height, else 250, and never under 75.
+- **Missing fields** pass every type check. Where restore fills in a default for `null`, `null` passes too.
+
+## Which elements draw
+
+- **Drawn:** an element is drawn when it is not deleted, not invisibly small, and not a text whose text is empty. Invisibly small means a path of fewer than two points, an arrow of two points within 0.1 of each other both ways, or any other element whose `width` and `height` are exactly 0 as the file holds them.
+- **Ids:** among live elements, an id names the first element that holds it, since restore renames later duplicates. The id names nothing when that first element is not drawn.
+- **Labels:** the renderer skips a text whose `containerId` names a drawn element. Then it draws every drawn element, and the text that the first `text` entry of the element's `boundElements` names. A truthy `boundElementIds`, an `iframe`, or an `embeddable` draws no label.
+- **Pricing:** the estimate prices each element as many times as it is drawn.
+
+## Text lengths
+
+- **UTF-8 bytes:** the file's size, and each `text`, `originalText`, and `link`.
+- **UTF-16 code units:** a frame's name, and the characters the estimate prices in texts, frame names, and embed labels.
+- **Lines:** CR LF, CR, and LF each end one line, so `a\r\nb` is two lines.
+- **Reasons:** a reason quotes at most 200 code points of the file's own text. Reasons are not part of a verdict.
+
+## Images
+
+- **Order:** image elements are read in file order, drawn ones only. The first element that names a file id reads that file, and later elements reuse what it read. A file that draws adds its pixels to the drawing's total in that order.
+- **Lookup:** only the own keys of `files` count, so `__proto__` and `constructor` are plain ids. A missing, null, or empty `fileId` never matches a file.
+- **`elsewhere`:** no record under the id, a record that is not an object, or a `dataURL` that is not a string starting with `data:`.
+- **`unread`:** the URL has no `;base64,` within its first 256 characters, or has a comma before it. Or the base64 is not whole: its length is not a multiple of 4, a character falls outside the standard alphabet, more than two `=` pad it, or anything but its end holds `=`. The bits past its last byte go unchecked. Or the bytes are not a whole PNG, JPEG, GIF, or WebP, or declare a width or height of 0.
+- **Type:** the bytes' signature sets the type, and the record's `mimeType` is ignored.
+- **Size:** the most pixels across and down that the image or any of its frames reaches.
+  - PNG: the IHDR size, and each `fcTL` frame's offset plus size. Chunks must run whole from IHDR to IEND with at least one IDAT. CRCs go unchecked.
+  - GIF: the logical screen, and each image descriptor's offset plus size. Blocks must run whole to the trailer with at least one frame.
+  - WebP: the `VP8X` canvas, each `VP8 ` or `VP8L` bitstream, and each `ANMF` frame's offset times 2 plus its size, and its bitstream. Chunks must run whole to the end the RIFF header declares, with at least one image.
+  - JPEG: the largest size any SOF segment declares. Segments and scans must run whole to EOI.
+- **`large`:** width times height is over 16,000,000.
+- **`past`:** the pixels of the files that drew before it, plus its own, are over 32,000,000. An image past the total takes no pixels, so a smaller one after it can still draw.
+- **Counts:** `omitted` counts elements, not files.
+- **Order of kinds:** `embeds` and `aiFrames` come first. The image kinds follow in the order the file first gives each.
+- **Decoding:** the browser then decodes each image, and an image that fails counts as `unread` too. The vectors hold only what a file's structure gives.
+
+## The estimate
+
+`drawingWork` in `work.ts` is the formula. To reach its total bit for bit:
+
+- **Numbers:** compute in IEEE 754 binary64, in the order `work.ts` does.
+- **Parts:** each part sums its costs element by element, in file order over drawn elements. Each element's cost is multiplied by its draws before it is added. An image's pixels count once per file id.
+- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements.
+- **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
+- **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
+- **Squares:** compute `x ** 2` as `x * x`.
+- **Rounding:** `Math.round` rounds half up. Rust's `f64::round` agrees for the positive lengths here.
+- **`Math.hypot`:** engines need not round it correctly. It only decides whether a path's ends are within 8 units, which closes and fills the path.
+- **Largest part:** a refusal names the costliest part. A tie goes to the part `work.ts` added to first.
+- **`total` values:** printed as JavaScript prints a double. Parsed as `f64`, they give the same double, so compare them with `==`.
+
+## JSON and JavaScript values
+
+- **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
+- **Numbers:** compare by value. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
+- **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json` alike.
+- **What `serde_json` refuses:** three kinds of file parse in a browser and fail in `serde_json` by default.
+  - A lone surrogate escape such as `\ud800`. The gate counts it as U+FFFD, 3 UTF-8 bytes.
+  - Nesting deeper than 128 levels.
+  - A number past the binary64 range, which a browser reads as Infinity. A bounded field then refuses it, and any other field ignores it.
+
+## Read-only
+
+A drawing that opens is also read-only, and every `omitted` kind adds a reason. Three more reasons add one each:
+
+- a format `version` other than 2
+- a `startBinding` or `endBinding` with its own `focus` or `gap` field
+- an element whose `id` is missing, empty, not a string, or shared
