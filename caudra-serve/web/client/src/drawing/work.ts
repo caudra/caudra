@@ -124,8 +124,8 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
   }
-  const drawn = drawnText(element)
-  if (drawn !== null) add("text", textWork(drawn.text, drawn.size, scale, pixels) + (FRAME_NAMES.has(type) ? drawn.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
+  const text = drawnText(element)
+  if (text !== null) add("text", textWork(text.text, text.size, scale, pixels) + (FRAME_NAMES.has(type) ? text.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
   if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
   if (filled(type, element, points)) {
     add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
@@ -170,7 +170,7 @@ function textWork(text: string, fontSize: number, scale: number, pixels: number)
  * Each of these grows with the font's size in pixels. */
 function glyphWork(order: readonly Fields[], scale: number): number {
   const fonts = new Map<unknown, Map<number, number>>()
-  const drawn = new Set<number>()
+  const drawnGlyphs = new Set<number>()
   let fontCount = 0
   let work = 0
   for (const element of order) {
@@ -192,8 +192,8 @@ function glyphWork(order: readonly Fields[], scale: number): number {
     visitCodePoints(text.text, text.family, (code, served) => {
       work += served ? servedDraw : unservedDraw
       const glyph = font * CODE_POINTS + code
-      if (drawn.has(glyph)) return
-      drawn.add(glyph)
+      if (drawnGlyphs.has(glyph)) return
+      drawnGlyphs.add(glyph)
       work += served ? servedFirst : unservedFirst
     })
   }
