@@ -2,9 +2,9 @@ import type { ImageType } from "./image-size"
 
 /** Every bound a drawing keeps to open as a picture. `openDrawing` refuses a file past any of them,
  * and `testdata/drawing-limits.json` in the `drawing` module holds the inputs both sides test them
- * with. Of 228 files from the reviews and the cost measurements, the slowest the gate admits took
- * 1.5 s to open and draw at `pixels` in headless Chromium, and 2.7 s in headless Firefox, as the
- * median of three runs. */
+ * with. Of 729 cases from the reviews, the cost measurements, and the edge of each limit, the
+ * slowest the gate admits took 1.44 s to open and draw at `pixels` in headless Chromium, and 1.31 s
+ * in headless Firefox, as the median of three runs. */
 export const DRAWING_LIMITS = {
   /** The largest file, the bound the `drawing` module and the workbench read files within. */
   bytes: 8 * 1024 * 1024,
