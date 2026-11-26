@@ -158,6 +158,22 @@ test.each([
   expect(imagesWithin({ ...size, ...costlier }, count)).toBe(false)
 })
 
+const sceneWork = (elements: Record<string, unknown>[]) => drawingWork(elements, new Map(), DRAWING_LIMITS.pixels).total
+
+test.each([
+  ["a deleted element", { ...SQUARE, id: "gone", isDeleted: true }],
+  ["an element of no size", { ...SQUARE, id: "dot", width: 0, height: 0 }],
+  ["an empty text", { id: "empty", type: "text", x: 0, y: 0, width: 10, height: 10, text: "" }]
+])("%s, which a picture does not draw, is priced once for restore", (_, element) => {
+  expect(sceneWork([SQUARE, element]) - sceneWork([SQUARE])).toBeCloseTo(DRAWING_COSTS.undrawn, 6)
+})
+
+test("a deleted path is priced for each point restore copies", () => {
+  const deleted = (points: number[][]) => ({ id: "line", type: "line", x: 0, y: 0, points, isDeleted: true })
+  const copies = sceneWork([SQUARE, deleted(ZIGZAG)]) - sceneWork([SQUARE, deleted(ZIGZAG.slice(0, 2))])
+  expect(copies).toBeCloseTo((ZIGZAG.length - 2) * DRAWING_COSTS.restorePoint, 6)
+})
+
 test.each([
   ["drawn", false],
   ["deleted", true]

@@ -85,7 +85,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Drawn:** an element is drawn when it is not deleted, not invisibly small, and not a text whose text is empty. Invisibly small means a path of fewer than two points, an arrow of two points within 0.1 of each other both ways, or any other element whose `width` and `height` are exactly 0 as the file holds them.
 - **Ids:** among live elements, an id names the first element that holds it, since restore renames later duplicates. The id names nothing when that first element is not drawn.
 - **Labels:** the renderer skips a text whose `containerId` names a drawn element. Then it draws every drawn element, and the text that the first `text` entry of the element's `boundElements` names. A truthy `boundElementIds`, an `iframe`, or an `embeddable` draws no label.
-- **Pricing:** the estimate prices each element as many times as it is drawn.
+- **Pricing:** the estimate prices each drawn element as many times as it is drawn, and each element that is not drawn once, at `undrawn`.
 
 ## Text lengths
 
@@ -130,7 +130,8 @@ The checks and the estimate read each element as the pinned restore leaves it:
   - A code point is served when `drawing-fonts.json` lists it for the family. A family the file does not list, such as 2, serves none. CR and LF are skipped.
   - Each draw of a code point adds `servedCharacter` or `unservedCharacter` at `px`, by whether it is served.
   - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
-- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements.
+- **Undrawn paths:** after the `text` part, `points` adds `restorePoint` times the points of every `line`, `draw`, `arrow`, and `freedraw` that is not drawn, counted as the file lists them.
+- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
 - **Squares:** compute `x ** 2` as `x * x`.

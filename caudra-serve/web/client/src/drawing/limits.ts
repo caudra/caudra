@@ -85,6 +85,11 @@ export const DRAWING_COSTS = {
   freedrawCrossing: 0.00015,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
+  /** An element a picture does not draw: a deleted one, one too small to see, or an empty text. The
+   * picture's restore or an editor's still reads it. */
+  undrawn: 16,
+  /** One point of a path a picture does not draw, which restore copies. */
+  restorePoint: 0.27,
   /** One character of text, of a frame's name, or of the label an embed's box draws. */
   character: 1,
   /** One line of text, which the pinned version draws with a call of its own. */

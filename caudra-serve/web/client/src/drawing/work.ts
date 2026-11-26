@@ -1,7 +1,7 @@
 import { fontFamilyOf, HELVETICA, visitCodePoints } from "./fonts"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
-import { boxOf, drawCounts, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
+import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
 const OUTLINED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "frame", "magicframe"])
 const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "line", "draw", "freedraw"])
@@ -75,8 +75,9 @@ type Add = (part: WorkPart, cost: number) => void
 
 /** What drawing `elements` costs at the scale a picture of at most `pixels` draws them at, framed on
  * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to. A
- * picture draws the elements restore keeps, each as often as the renderer draws it, and an editor
- * restores the deleted ones too. The elements must have passed `openDrawing`'s checks. */
+ * picture draws the elements restore keeps, each as often as the renderer draws it. Restore still
+ * reads each element a picture does not draw, and an editor restores the deleted ones too, copying
+ * the points of each path. The elements must have passed `openDrawing`'s checks. */
 export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, pixels: number, frame?: Frame): Work {
   const { counts, order, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
@@ -92,10 +93,12 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
     if (image) parts.set("images", (parts.get("images") ?? 0) + imageWork(image.size))
   }
   parts.set("text", (parts.get("text") ?? 0) + glyphWork(order, scale))
+  const undrawn = elements.filter((element) => !drawn(element))
+  parts.set("points", (parts.get("points") ?? 0) + undrawn.reduce((sum, element) => sum + pathPoints(element), 0) * DRAWING_COSTS.restorePoint)
   const opening = restoreWork(elements)
   const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
   parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
-  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes)
+  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn)
   const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
   const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
   return { total, largest, area }
@@ -226,6 +229,12 @@ function restoreWork(elements: readonly Fields[]): { bindings: number; routes: n
     }
   }
   return { bindings, routes }
+}
+
+/** How many points restore copies for `element`: those of a path, and none for anything else. */
+function pathPoints(element: Fields): number {
+  const type = kindOf(element)
+  return LINEAR.has(type) || type === FREEDRAW ? pointsOf(element).length : 0
 }
 
 function rightAngled(points: readonly Point[]): boolean {
