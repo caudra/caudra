@@ -3642,7 +3642,8 @@ impl BackgroundTasks {
         owned.steering_observations = None;
         owned.steering_order.clear();
         owned.live_sink = None;
-        let mut prepared = PreparedTask::prepare(&owned, request, Some(reporter.clone())).await?;
+        let mut prepared =
+            PreparedTask::prepare(&owned, request, Some(reporter.clone()), None).await?;
         let checkpoint = (|| {
             let snapshot = if let Some(messages) = continuation_transcript {
                 let snapshot =

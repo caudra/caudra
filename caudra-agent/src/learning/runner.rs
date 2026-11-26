@@ -9,14 +9,17 @@
 //! its history lives in memory only, its events reach the frontends only as
 //! [`LearnerActivity`] to watch live, and its transcript is kept with the run.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use caudra_config::decisions::FeatureMode;
 use caudra_config::{CODE_TOOL_NAME, LearningTarget};
 use caudra_providers::ModelPurpose;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use flume::Sender;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -25,7 +28,7 @@ use tracing::warn;
 
 use super::apply::{OUTPUT_SCHEMA, Report};
 use super::digest::Digest;
-use super::dream::report::OUTPUT_SCHEMA as DREAM_SCHEMA;
+use super::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_SCHEMA};
 use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
 use crate::AgentMode;
@@ -33,16 +36,19 @@ pub use crate::agent::budget::Spend;
 use crate::agent::budget::{CallAllowance, Overrun, RunBudget};
 use crate::agent::subagent::{TaskIdentity, TaskModel};
 use crate::agent::task_runner::{
-    SubagentTaskRunner, TaskHostContext, TaskOutcome, TaskRequest, TaskRunner,
+    ReportCheck, SubagentTaskRunner, TaskHostContext, TaskOutcome, TaskRequest, TaskRunner,
 };
 use crate::cancel::CancelToken;
+use crate::code::names::HISTORY_MODULE;
+use crate::code::output::{CodeCallStatus, CodeOutcome, CodeOutput};
+use crate::decisions::{DecisionFeature, DecisionNote, NoteOutcome};
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::tools::{
     FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
     MEMORY_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
-    TOOL_OUTPUT_TOOL_NAME, ToolFilter,
+    TOOL_OUTPUT_TOOL_NAME, ToolFailure, ToolFilter,
 };
-use crate::types::{AgentEvent, EventSender};
+use crate::types::{AgentEvent, Envelope, EventSender, ToolOutput};
 
 /// Tool calls one learner run may make besides its file reads.
 pub const MAX_TOOL_CALLS: usize = 40;
@@ -118,6 +124,9 @@ item you finished reviewing, in the digest's order. The next run starts after th
 pub const DREAM_REPORT_NOW: &str = "Your budget for reading history is spent and your tools are \
 gone. Report now through `structured_output` only the operations the references you already read \
 support, and list the notes you could not settle under `unresolved`.";
+pub const LOOK_UP_FIRST: &str = "You left notes unresolved without looking anything up in \
+history, and history calls remain. Before you report, search history with `history.search` in \
+`code` for what each of these notes claims, then report again through `structured_output`:";
 const PROMPT: &str = include_str!("../prompts/learner.md");
 const NO_FILE: &str = "(no such file yet)";
 const NO_BLOCK: &str = "(no learned block yet)";
@@ -268,6 +277,46 @@ pub struct Tally {
     pub host_calls: usize,
     pub file_reads: usize,
     pub refused: usize,
+    /// History calls that answered.
+    pub history_lookups: usize,
+    /// Lookups the host failed: a history call the store could not answer,
+    /// a `code` run nothing could run, or a result withheld because it could
+    /// not be screened.
+    pub history_errors: usize,
+}
+
+/// The history lookups a run made so far, as [`Tally`] counts them.
+#[derive(Default)]
+struct Lookups {
+    answered: usize,
+    failed: usize,
+}
+
+impl Lookups {
+    /// Counts the history calls of the `code` run that ended as `output`.
+    fn count(&mut self, output: &CodeOutput) {
+        if matches!(output.outcome, CodeOutcome::Unavailable { .. }) {
+            self.failed += 1;
+        }
+        for call in output
+            .calls
+            .iter()
+            .filter(|call| call.server == HISTORY_MODULE)
+        {
+            match (call.status, &call.failure) {
+                (CodeCallStatus::Success, _) => self.answered += 1,
+                (CodeCallStatus::Error, Some(ToolFailure::Other)) => self.failed += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether `note` withheld a result from the model because screening failed.
+fn withheld_unscreened(note: &DecisionNote) -> bool {
+    note.feature == DecisionFeature::ContentScreening
+        && note.outcome == NoteOutcome::FellBack
+        && note.mode == FeatureMode::Enforce
 }
 
 /// The learner's host for its final turn: `structured_output` only.
@@ -279,17 +328,21 @@ fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
 
 /// Runs `job` on `host` with `prompt`, stopping it at the first cap it
 /// reaches and then asking it once, with no tools and [`REPORT_TIME`] left,
-/// for its report.
+/// for its report. A dream that reports any of the notes in `look_up`
+/// unresolved before a history call answered is sent back, once, to look
+/// them up while it may still.
 pub async fn run<R: DeserializeOwned>(
     host: Arc<TaskHostContext>,
     job: &Job,
     run_id: i64,
     prompt: String,
+    look_up: &HashSet<String>,
     spend: &Spend,
 ) -> Ran<R> {
     let call_id = format!("{}{run_id}", job.call_prefix);
     let first = request(job, Some(prompt), TaskIdentity::Derive, call_id.clone());
     let mut watched = Watched::new(spend, run_id, job.budget.clone());
+    watched.look_up = (!look_up.is_empty()).then_some(look_up);
     let (outcome, stopped) = watched
         .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
         .await;
@@ -356,6 +409,21 @@ struct Watched<'a> {
     budget: RunBudget,
     allowance: CallAllowance,
     transcript: Option<String>,
+    lookups: Lookups,
+    /// The notes it is sent back once to look up rather than leave
+    /// unresolved, by address.
+    look_up: Option<&'a HashSet<String>>,
+    nudged: bool,
+}
+
+/// A report put to the run's watcher, and where its answer goes.
+type Check = (Value, Sender<Option<String>>);
+
+/// What the watcher of a run wakes to.
+enum Watch {
+    Event(Option<Box<Envelope>>),
+    Check(Check),
+    Late,
 }
 
 impl<'a> Watched<'a> {
@@ -366,6 +434,9 @@ impl<'a> Watched<'a> {
             budget,
             allowance: allowance(),
             transcript: None,
+            lookups: Lookups::default(),
+            look_up: None,
+            nudged: false,
         }
     }
 
@@ -376,7 +447,47 @@ impl<'a> Watched<'a> {
             host_calls: self.budget.host_calls(),
             file_reads: self.budget.read_calls(),
             refused: self.allowance.refused(),
+            history_lookups: self.lookups.answered,
+            history_errors: self.lookups.failed,
         }
+    }
+
+    /// What to answer `report` with instead of taking it: the first time it
+    /// leaves notes of [`Self::look_up`] unresolved while no history call
+    /// answered, none failed on the host's side, and history calls remain.
+    fn nudge(&mut self, report: Value) -> Option<String> {
+        let look_up = self.look_up.filter(|_| {
+            !self.nudged
+                && self.lookups.answered == 0
+                && self.lookups.failed == 0
+                && !self.budget.calls_spent()
+        })?;
+        let report: DreamReport = serde_json::from_value(report).ok()?;
+        let names: Vec<&str> = report
+            .unresolved
+            .iter()
+            .map(|unresolved| unresolved.name.as_str())
+            .filter(|name| look_up.contains(*name))
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        self.nudged = true;
+        Some(format!("{LOOK_UP_FIRST} {}", names.join(", ")))
+    }
+
+    /// A check that puts each report to this watcher through `checks`, when
+    /// it has notes to send the run back for.
+    fn report_check(&self, checks: Sender<Check>) -> Option<ReportCheck> {
+        self.look_up?;
+        Some(Arc::new(move |report| {
+            let checks = checks.clone();
+            Box::pin(async move {
+                let (answer, answered) = flume::bounded(1);
+                checks.send_async((report, answer)).await.ok()?;
+                answered.recv_async().await.ok().flatten()
+            })
+        }))
     }
 
     /// Runs `request` on `host` until it ends, goes past the budget, or
@@ -388,9 +499,11 @@ impl<'a> Watched<'a> {
         time: Duration,
     ) -> (TaskOutcome, Option<&'static str>) {
         let (events_tx, events_rx) = flume::unbounded();
+        let (checks_tx, checks_rx) = flume::unbounded::<Check>();
         let (trigger, cancel) = CancelToken::new();
         let runner = SubagentTaskRunner::new(Arc::new(TaskHostContext {
             call_allowance: self.allowance.clone(),
+            report_check: self.report_check(checks_tx),
             ..TaskHostContext::clone(&host)
         }));
         let task = runner.run(request, cancel, EventSender::new(events_tx, 0));
@@ -400,19 +513,33 @@ impl<'a> Watched<'a> {
             let watch = async {
                 let mut timer = Timer::after(time);
                 loop {
-                    let next =
-                        future::or(async { Some(events_rx.recv_async().await.ok()) }, async {
-                            (&mut timer).await;
-                            None
-                        })
-                        .await;
+                    let event =
+                        async { Watch::Event(events_rx.recv_async().await.ok().map(Box::new)) };
+                    let check = async {
+                        match checks_rx.recv_async().await {
+                            Ok(check) => Watch::Check(check),
+                            Err(_) => future::pending().await,
+                        }
+                    };
+                    let late = async {
+                        (&mut timer).await;
+                        Watch::Late
+                    };
+                    let next = future::or(event, future::or(check, late)).await;
                     let reason = match next {
-                        Some(Some(envelope)) => {
+                        Watch::Event(Some(envelope)) => {
                             self.take(envelope.event).await;
                             self.over()
                         }
-                        Some(None) => break,
-                        None => {
+                        Watch::Event(None) => break,
+                        Watch::Check((report, answer)) => {
+                            while let Ok(envelope) = events_rx.try_recv() {
+                                self.take(envelope.event).await;
+                            }
+                            let _ = answer.send(self.nudge(report));
+                            self.over()
+                        }
+                        Watch::Late => {
                             timer = Timer::never();
                             Some(TOO_LONG)
                         }
@@ -454,6 +581,12 @@ impl<'a> Watched<'a> {
             AgentEvent::TurnComplete(turn) => {
                 self.spend.report(turn, LedgerPurpose::Learning).await;
             }
+            AgentEvent::ToolDone(done) => {
+                if let ToolOutput::Code(output) = &done.output {
+                    self.lookups.count(output);
+                }
+            }
+            AgentEvent::Decision(note) if withheld_unscreened(note) => self.lookups.failed += 1,
             _ => {}
         }
         self.spend
@@ -489,6 +622,7 @@ mod tests {
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::cancel::CancelMap;
+    use crate::code::output::CodeCall;
     use crate::history::HistoryProject;
     use crate::learning::targets::canonical_root;
     use crate::permissions::PermissionManager;
@@ -507,6 +641,9 @@ mod tests {
     const CALL_ID: &str = "learn:1";
     const PROJECT: &str = "/tmp";
     const NOTE: &str = "note.md";
+    const OTHER_NOTE: &str = "other.md";
+    const OTHER_MODULE: &str = "board";
+    const LOCKED: &str = "database is locked";
     const SUBDIR: &str = "docs";
     const LINKED: &str = "linked";
     const CWD_SLOT: &str = "{cwd}";
@@ -705,6 +842,63 @@ mod tests {
 
         assert_eq!(done.output.as_text(), CALLS_SPENT);
         assert_eq!(allowance.refusal(FILE_READ_TOOL_NAME), None);
+    }
+
+    fn history_call(status: CodeCallStatus, failure: Option<ToolFailure>) -> CodeCall {
+        CodeCall {
+            server: HISTORY_MODULE.to_owned(),
+            status,
+            failure,
+            ..CodeCall::default()
+        }
+    }
+
+    #[test_case(CodeOutcome::Completed, vec![history_call(CodeCallStatus::Success, None)] => (1, 0) ; "an_answered_lookup")]
+    #[test_case(CodeOutcome::Completed, vec![history_call(CodeCallStatus::Error, Some(ToolFailure::Other))] => (0, 1) ; "a_store_that_cannot_be_read")]
+    #[test_case(CodeOutcome::Completed, vec![history_call(CodeCallStatus::Error, Some(ToolFailure::NotFound))] => (0, 0) ; "a_reference_that_is_not_there")]
+    #[test_case(CodeOutcome::Completed, vec![CodeCall { server: OTHER_MODULE.to_owned(), ..history_call(CodeCallStatus::Success, None) }] => (0, 0) ; "another_module")]
+    #[test_case(CodeOutcome::Unavailable { message: LOCKED.to_owned() }, Vec::new() => (0, 1) ; "a_run_nothing_could_run")]
+    fn history_lookups_of_a_code_run(outcome: CodeOutcome, calls: Vec<CodeCall>) -> (usize, usize) {
+        let mut lookups = Lookups::default();
+        lookups.count(&CodeOutput {
+            outcome,
+            calls,
+            ..CodeOutput::default()
+        });
+        (lookups.answered, lookups.failed)
+    }
+
+    fn unresolved(name: &str) -> Value {
+        json!({"unresolved": [{"name": name, "reason": NOTE}], "summary": NOTE})
+    }
+
+    /// A dream that leaves a note it was shown to look up unresolved is sent back once, and
+    /// only while it made no lookup, none failed, and history calls remain.
+    #[test_case(|_| {}, NOTE, &[true, false] ; "once")]
+    #[test_case(|_| {}, OTHER_NOTE, &[false] ; "only_for_the_notes_to_look_up")]
+    #[test_case(|watched| watched.lookups.answered = 1, NOTE, &[false] ; "not_after_a_lookup")]
+    #[test_case(|watched| watched.lookups.failed = 1, NOTE, &[false] ; "not_when_history_failed")]
+    #[test_case(|watched| watched.budget = RunBudget::new(0, MAX_TOKENS), NOTE, &[false] ; "not_when_history_calls_are_spent")]
+    fn a_dream_is_sent_back_to_look_up(prepare: fn(&mut Watched<'_>), left: &str, nudged: &[bool]) {
+        let spend = Spend {
+            events: EventSender::new(flume::unbounded().0, 0),
+            ledger: None,
+        };
+        let look_up = HashSet::from([NOTE.to_owned()]);
+        let mut watched = Watched::new(&spend, 1, DREAM.budget.clone());
+        watched.look_up = Some(&look_up);
+        prepare(&mut watched);
+
+        let answers: Vec<Option<String>> = nudged
+            .iter()
+            .map(|_| watched.nudge(unresolved(left)))
+            .collect();
+
+        let expected: Vec<Option<String>> = nudged
+            .iter()
+            .map(|nudge| nudge.then(|| format!("{LOOK_UP_FIRST} {left}")))
+            .collect();
+        assert_eq!(answers, expected);
     }
 
     #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]

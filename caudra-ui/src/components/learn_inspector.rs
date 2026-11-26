@@ -9,7 +9,7 @@ use std::mem;
 use caudra_agent::learning::apply::{Dropped, RunCounts};
 use caudra_agent::learning::dream::report::{CUES_TARGET, VERIFIED_TARGET};
 use caudra_agent::learning::pump::{
-    CONFLICT, FAILED, LEARNED, MAX_DREAMS_PER_DAY, MAX_RUNS_PER_DAY, PARTIAL,
+    CONFLICT, DEFERRED, FAILED, LEARNED, MAX_DREAMS_PER_DAY, MAX_RUNS_PER_DAY, PARTIAL,
 };
 use caudra_agent::learning::skills::SKILL_TARGET;
 use caudra_agent::learning::targets::bullets;
@@ -798,7 +798,7 @@ fn outcome<'a>(run: &'a LearnRun, theme: &Theme) -> (&'a str, Style) {
     };
     let style = match outcome {
         LEARNED | DREAMED => theme.tool_success,
-        PARTIAL | CONFLICT => theme.tool_warning,
+        PARTIAL | CONFLICT | DEFERRED => theme.tool_warning,
         FAILED => theme.tool_error,
         _ => theme.status_dim,
     };

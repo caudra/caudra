@@ -19,7 +19,7 @@ use caudra_providers::{
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::learning::{DREAM, LEARN, LearningRun, LearningStore, Proposal};
+use caudra_storage::learning::{DREAM, FinishedRun, LEARN, LearningRun, LearningStore, Proposal};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
@@ -33,8 +33,8 @@ use super::digest::KINDS;
 use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
 use super::problem;
-use super::pump::{FAILED, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED};
-use super::runner::{MAX_TOKENS, REPORT_NOW, Spend};
+use super::pump::{DEFERRED, FAILED, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED};
+use super::runner::{LOOK_UP_FIRST, MAX_TOKENS, REPORT_NOW, Spend};
 use super::skills::{SKILL_SESSIONS, SKILL_TARGET};
 use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerHandle, LearnerStep};
@@ -1051,6 +1051,179 @@ fn a_dream_asked_for_skips_the_learner() {
     let store = LearningStore::open(&fixture.state).unwrap();
     let project = fixture.learner.handle().project().to_owned();
     assert_eq!(store.last_run(&project, LEARN).unwrap(), None);
+}
+
+/// The first of the [`GONE`] notes, which a dream rereads first.
+const UNREAD: &str = "alder.md";
+const LOCKED: &str = "database is locked";
+const UNREADABLE: &str = "history could not be searched";
+const NEW_NOTE: &str = "release-checklist.md";
+const NEW_BODY: &str = "# Release checklist\nTag the release only after the notes merge.";
+const OWNER: &str = "an-earlier-process";
+const EARLIER_LEASE_MS: i64 = 1;
+
+/// Runs no snippet: every run ends the way a journal behind a held write lock ended it.
+struct LockedRunner;
+
+impl ScriptRunner for LockedRunner {
+    fn run(&self, _: ScriptRun) -> RunFuture {
+        Box::pin(async {
+            ScriptOutcome {
+                output: Some(ScriptOutput::refused(ScriptStatus::Unavailable, LOCKED)),
+                ..ScriptOutcome::default()
+            }
+        })
+    }
+}
+
+/// One `code` call, then a report that leaves [`UNREAD`] unresolved.
+fn unreadable_script(_: &[String]) -> Script {
+    let mut responses = vec![response(
+        vec![ContentBlock::tool_use(
+            "c1",
+            CODE_TOOL_NAME,
+            json!({"code": SNIPPET}),
+        )],
+        StopReason::ToolUse,
+    )];
+    responses.extend(reported(json!({
+        "unresolved": [{"name": UNREAD, "reason": UNREADABLE}],
+        "summary": UNREADABLE,
+    })));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// A dream whose history lookups the host failed is deferred: the note it left unresolved stays
+/// on the worklist, the notes it settled rest, and no dream follows it at once.
+#[test]
+fn a_dream_that_cannot_read_history_is_deferred() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_dream_that_cannot_read_history_is_deferred",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    install(Arc::new(LockedRunner));
+    let fixture = Fixture::seeded(unreadable_script, None, 1);
+    fixture.plant_gone_notes();
+
+    fixture.finish_after(LearnerHandle::dream_now, 1);
+
+    let (dreams, quiet) = fixture.dreams_once_quiet();
+    assert_eq!(dreams, [DEFERRED]);
+    assert!(quiet, "a dream followed a deferred one");
+    let dreamed = fixture
+        .memory
+        .journal()
+        .dreamed(fixture.memory.scope())
+        .unwrap();
+    assert!(!dreamed.contains_key(UNREAD));
+    assert_eq!(dreamed.len(), MAX_NOTES - 1);
+}
+
+/// A report that leaves [`NEW_NOTE`] unresolved without a lookup, sent twice, then a close.
+fn unlooked_script(_: &[String]) -> Script {
+    let report = json!({
+        "unresolved": [{"name": NEW_NOTE, "reason": UNREADABLE}],
+        "summary": UNREADABLE,
+    });
+    let mut responses = vec![response(
+        vec![ContentBlock::tool_use(
+            "r0",
+            STRUCTURED_OUTPUT_TOOL,
+            report.clone(),
+        )],
+        StopReason::ToolUse,
+    )];
+    responses.extend(reported(report));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// A dream that leaves a new note unresolved without looking anything up is answered once with
+/// a request to look it up, and its next report is taken.
+#[test]
+fn a_dream_that_looks_nothing_up_is_sent_back_once() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_dream_that_looks_nothing_up_is_sent_back_once",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::seeded(unlooked_script, None, 1);
+    let project = fixture.learner.handle().project().to_owned();
+    let store = LearningStore::open(&fixture.state).unwrap();
+    let earlier = now_ms() - i64::try_from(HOUR_MS).unwrap();
+    let begun = store
+        .begin(
+            &project,
+            OWNER,
+            earlier,
+            EARLIER_LEASE_MS,
+            earlier,
+            DREAM,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .finish(
+            &project,
+            OWNER,
+            begun.id,
+            earlier,
+            &FinishedRun {
+                outcome: LEARNED.to_owned(),
+                model: String::new(),
+                tokens: 0,
+                summary: String::new(),
+                dropped: "[]".to_owned(),
+                counts: RunCounts::default().json(),
+                contradicted: "[]".to_owned(),
+                through_ms: None,
+                edits: Vec::new(),
+                transcript: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .memory
+        .write(
+            NEW_NOTE,
+            NEW_BODY,
+            &EntryOrigin::Session(WRITER_SESSION.to_owned()),
+        )
+        .unwrap();
+
+    fixture.finish_after(LearnerHandle::dream_now, 1);
+
+    let dream = store.last_run(&project, DREAM).unwrap().unwrap();
+    assert_eq!(
+        dream.outcome, LEARNED,
+        "{} {}",
+        dream.summary, dream.dropped
+    );
+    let requests = fixture.requests.lock().unwrap();
+    let nudges = requests
+        .last()
+        .unwrap()
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        .filter(|block| {
+            serde_json::to_string(block)
+                .unwrap()
+                .contains(LOOK_UP_FIRST)
+        })
+        .count();
+    assert_eq!(nudges, 1);
 }
 
 const PROBLEM_NOTE: &str = "flaky-upload.md";

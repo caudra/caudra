@@ -80,6 +80,9 @@ pub const LEARNED: &str = "learned";
 pub const PARTIAL: &str = "partial";
 /// Finished, but a file changed under it, so its history is read again.
 pub const CONFLICT: &str = "conflict";
+/// A dream that finished while history could not be read, so the notes it
+/// left unresolved stay on the worklist for a later one.
+pub const DEFERRED: &str = "deferred";
 pub const FAILED: &str = "failed";
 pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
 pub const PAUSED: &str = "paused";
@@ -562,6 +565,7 @@ impl Shared {
                         &runner::LEARN,
                         run_id,
                         prompt,
+                        &HashSet::new(),
                         &self.deps.spend,
                     )
                     .await,

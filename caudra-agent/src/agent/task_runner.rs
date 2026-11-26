@@ -51,7 +51,7 @@ use crate::secrets::SessionSecrets;
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
-use crate::tools::registry::ToolRegistry;
+use crate::tools::registry::{BoxFuture, ToolRegistry};
 use crate::tools::{
     Deadline, FileReadTracker, LocalToolFn, LocalTools, PathLocks, ToolAudience, ToolContext,
     ToolEffect, ToolError, ToolFailure, ToolFilter,
@@ -191,8 +191,17 @@ impl From<String> for Failure {
 /// Runs `request` to completion on the calling agent's context. The
 /// subagent is rooted at `request.call_id`, whatever the context says.
 pub async fn run_task(ctx: &ToolContext, request: TaskRequest) -> TaskOutcome {
+    run_checked(ctx, request, None).await
+}
+
+/// [`run_task`], with each report that matches the schema put to `check`.
+async fn run_checked(
+    ctx: &ToolContext,
+    request: TaskRequest,
+    check: Option<ReportCheck>,
+) -> TaskOutcome {
     let started = Instant::now();
-    match PreparedTask::prepare(ctx, request, None).await {
+    match PreparedTask::prepare(ctx, request, None, check).await {
         Ok(task) => task.run(&ctx.cancel).await,
         Err(message) => finish(started, None, 0, Err(message.into())),
     }
@@ -212,6 +221,7 @@ impl PreparedTask {
         ctx: &ToolContext,
         request: TaskRequest,
         reporter: Option<crate::background::TaskReporter>,
+        check: Option<ReportCheck>,
     ) -> Result<Self, String> {
         let started = Instant::now();
         let ctx = &ToolContext {
@@ -229,7 +239,7 @@ impl PreparedTask {
         let validating = request.output_schema.is_some();
         let (mut local_definitions, mut local_tools) = match request.output_schema.as_ref() {
             None => (Vec::new(), LocalTools::default()),
-            Some(schema) => match structured_output_tool(schema, &captured, &report_ready) {
+            Some(schema) => match structured_output_tool(schema, &captured, &report_ready, check) {
                 Ok((definition, tools)) => (vec![definition], tools),
                 Err(message) => return Err(message),
             },
@@ -515,6 +525,7 @@ fn structured_output_tool(
     schema: &Value,
     captured: &Arc<Mutex<Captured>>,
     report_ready: &Arc<AtomicBool>,
+    check: Option<ReportCheck>,
 ) -> Result<(Value, LocalTools), String> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(SCHEMA_ROOT_ERROR.to_owned());
@@ -532,14 +543,26 @@ fn structured_output_tool(
     let report_ready = Arc::clone(report_ready);
     let handler: LocalToolFn =
         crate::tools::typed_local_tool(ToolEffect::ReadOnly, move |input, ctx| {
-            let result = record(&validator, &captured, input)
-                .map_err(|errors| ToolError::new(ToolFailure::InvalidInput, errors));
-            if result.is_ok() {
+            let validated = validate(&validator, &captured, &input);
+            let (captured, report_ready, check) = (
+                Arc::clone(&captured),
+                Arc::clone(&report_ready),
+                check.clone(),
+            );
+            Box::pin(async move {
+                let refusal = match (validated, check) {
+                    (Err(errors), _) => Some(errors),
+                    (Ok(()), Some(check)) => check(input.clone()).await,
+                    (Ok(()), None) => None,
+                };
+                if let Some(refusal) = refusal {
+                    ctx.mark_tool_result_repairable();
+                    return Err(ToolError::new(ToolFailure::InvalidInput, refusal));
+                }
+                lock(&captured).value = Some(input);
                 report_ready.store(true, Ordering::Release);
-            } else {
-                ctx.mark_tool_result_repairable();
-            }
-            Box::pin(async move { result })
+                Ok(STRUCTURED_OUTPUT_ACK.to_owned())
+            })
         });
     Ok((
         definition,
@@ -547,19 +570,19 @@ fn structured_output_tool(
     ))
 }
 
-fn record(
+/// Whether `input` matches the schema, keeping the errors when it does not.
+fn validate(
     validator: &Validator,
     captured: &Mutex<Captured>,
-    input: Value,
-) -> Result<String, String> {
+    input: &Value,
+) -> Result<(), String> {
     let errors: Vec<String> = validator
-        .iter_errors(&input)
+        .iter_errors(input)
         .take(MAX_SCHEMA_ERRORS)
         .map(|error| error.to_string())
         .collect();
     if errors.is_empty() {
-        lock(captured).value = Some(input);
-        return Ok(STRUCTURED_OUTPUT_ACK.to_owned());
+        return Ok(());
     }
     let errors = errors.join("\n");
     lock(captured).last_errors = Some(errors.clone());
@@ -631,7 +654,13 @@ pub struct TaskHostContext {
     pub tool_name_aliases: Option<ToolNameAliases>,
     /// Refuses the launched agent's calls once whoever runs it spends it.
     pub call_allowance: CallAllowance,
+    pub report_check: Option<ReportCheck>,
 }
+
+/// Looks at a report that matches the schema before the task takes it.
+/// `Some` answers the `structured_output` call with that text instead, and
+/// the subagent works on.
+pub type ReportCheck = Arc<dyn Fn(Value) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
 /// What a session's [`AgentParams`] leaves for the agent loop to set per
 /// run, which a task host needs captured once instead.
@@ -688,6 +717,7 @@ impl TaskHostContext {
             profile_tool_policy: Arc::clone(&params.profile_tool_policy),
             tool_name_aliases: None,
             call_allowance: CallAllowance::default(),
+            report_check: None,
         }
     }
 
@@ -733,6 +763,7 @@ impl TaskHostContext {
             profile_tool_policy: Arc::clone(&ctx.profile_tool_policy),
             tool_name_aliases: ctx.tool_name_aliases.clone(),
             call_allowance: ctx.call_allowance.clone(),
+            report_check: None,
         }
     }
 
@@ -872,7 +903,7 @@ impl TaskRunner for SubagentTaskRunner {
                 Ok(ctx) => ctx,
                 Err(message) => return finish(started, None, 0, Err(message.into())),
             };
-            run_task(&ctx, request).await
+            run_checked(&ctx, request, self.host.report_check.clone()).await
         })
     }
 }
@@ -981,7 +1012,19 @@ mod tests {
             schema,
             &Arc::new(Mutex::new(Captured::default())),
             &Arc::new(AtomicBool::new(false)),
+            None,
         )
+    }
+
+    /// What the tool answers `input` when no check stands in its way, keeping it once valid.
+    fn record(
+        validator: &Validator,
+        captured: &Mutex<Captured>,
+        input: Value,
+    ) -> Result<String, String> {
+        validate(validator, captured, &input)?;
+        lock(captured).value = Some(input);
+        Ok(STRUCTURED_OUTPUT_ACK.to_owned())
     }
 
     /// `LocalToolEntry` holds boxed closures and cannot be `Debug`, so the
@@ -1212,7 +1255,7 @@ mod tests {
                 AgentMode::Build,
                 ScriptedProvider::new(vec![text_response(SUMMARY, FIRST_TURN)]),
             );
-            let task = PreparedTask::prepare(&ctx, request(TaskIdentity::Derive, None), None)
+            let task = PreparedTask::prepare(&ctx, request(TaskIdentity::Derive, None), None, None)
                 .await
                 .unwrap();
             task.session.0.control().live.request(SettingsChange {

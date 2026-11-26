@@ -1,9 +1,11 @@
 //! When a dream runs, and the run itself. A project looks for a dream after a
 //! learner run that changed memory, when the user asks, and otherwise at most
 //! every [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
-//! rereads, dreams follow each other until it is empty, a dream fails,
-//! rereads nothing or cannot record what it reread, or the day's dreams are
-//! spent. An empty worklist makes no run and no model call unless the index
+//! rereads, dreams follow each other until it is empty, a dream fails, is
+//! deferred, rereads nothing or cannot record what it reread, or the day's
+//! dreams are spent. A deferred dream holds the next one off for
+//! [`DEFERRED_BACKOFF`] unless the user asks. An empty worklist makes no run
+//! and no model call unless the index
 //! alone is due, at most once a day. Asked for, it records a run that made no
 //! model call.
 
@@ -23,8 +25,8 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 
 use super::{
-    BOOTSTRAP_WINDOW, CONFLICT, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError, MIN_INTERVAL,
-    PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, day_cap, millis,
+    BOOTSTRAP_WINDOW, CONFLICT, DAY, DEFERRED, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
+    MIN_INTERVAL, PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, day_cap, millis,
 };
 use crate::decisions::memory_dream::{Bearing, NoteText, Relation};
 use crate::decisions::{DecisionFeature, Decisions};
@@ -49,6 +51,9 @@ use crate::types::AgentEvent;
 
 /// Dreams one project may run a day, however far behind its worklist is.
 pub const MAX_DREAMS_PER_DAY: usize = 128;
+/// How long after a deferred dream the next may start, unless the user asks
+/// for one, so a history that cannot be read is not hammered.
+pub const DEFERRED_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// How far back a dream looks for the learner runs that contradicted notes.
 const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Notes read since the last dream that the still-true check asks about.
@@ -58,6 +63,7 @@ const MAX_VOLATILITY: usize = 12;
 /// What a dream files a question it could not settle under.
 const UNRESOLVED: &str = "unresolved";
 const DREAMS_SPENT: &str = "the day's dreams are spent";
+const BACKING_OFF: &str = "the last dream was deferred";
 pub const NOTHING_TO_DREAM: &str = "the worklist is empty";
 /// Only what a person said bears on whether a note still holds: a tool result
 /// may hold text fetched from anywhere.
@@ -120,6 +126,9 @@ impl Shared {
         let waiting = match () {
             _ if state.is_some_and(|state| state.paused) => Some(PAUSED),
             _ if dreams_today >= MAX_DREAMS_PER_DAY => Some(DREAMS_SPENT),
+            _ if cue != DreamCue::Asked && backing_off(last_dream.as_ref(), now) => {
+                Some(BACKING_OFF)
+            }
             _ => None,
         };
         if let Some(reason) = waiting {
@@ -318,6 +327,8 @@ impl Shared {
             fresh_tokens = tally.fresh_tokens,
             tool_calls = tally.calls,
             history_calls = tally.host_calls,
+            history_lookups = tally.history_lookups,
+            history_errors = tally.history_errors,
             file_reads = tally.file_reads,
             refused_calls = tally.refused,
             stopped,
@@ -448,6 +459,12 @@ impl Shared {
                 prompt: prompt.clone(),
             },
         );
+        let look_up: HashSet<String> = picked
+            .iter()
+            .filter(|candidate| matches!(candidate.source, Source::Volatile | Source::New))
+            .filter(|candidate| shown.contains_key(&candidate.address))
+            .map(|candidate| candidate.address.clone())
+            .collect();
         let ran = future::or(
             async {
                 Some(
@@ -456,6 +473,7 @@ impl Shared {
                         &runner::DREAM,
                         run_id,
                         prompt,
+                        &look_up,
                         &self.deps.spend,
                     )
                     .await,
@@ -511,6 +529,11 @@ impl Shared {
             reason: unresolved.reason.clone(),
         }));
         let first_skill_op = plan.ops.len();
+        let deferred = tally.history_errors > 0 && !report.unresolved.is_empty();
+        let reread = match deferred {
+            true => without_unresolved(shown, &report),
+            false => shown,
+        };
         let (mut counts, moved, rested) = {
             let (model, owner) = (model.clone(), self.owner.clone());
             smol::unblock(move || {
@@ -523,7 +546,7 @@ impl Shared {
                 let moved = plan.index.as_ref().map_or_else(Vec::new, |index| {
                     dream::apply_index(index, &stores, &dreamer, &mut counts)
                 });
-                let rested = dream::mark_dreamed(&shown, &stores, run_id, now_ms());
+                let rested = dream::mark_dreamed(&reread, &stores, run_id, now_ms());
                 (counts, moved, rested)
             })
             .await
@@ -544,9 +567,10 @@ impl Shared {
             dropped.extend(refused);
         }
         let finished = FinishedRun {
-            outcome: match counts.conflicted + counts.failed {
-                0 => LEARNED,
-                _ => CONFLICT,
+            outcome: match (deferred, counts.conflicted + counts.failed) {
+                (true, _) => DEFERRED,
+                (false, 0) => LEARNED,
+                (false, _) => CONFLICT,
             }
             .to_owned(),
             model,
@@ -767,6 +791,26 @@ fn mergeable(relation: Relation, older: &Note, newer: &Note) -> bool {
 /// A dream that failed or reread nothing leaves the next to the usual pace.
 fn catches_up(outcome: &str, reread: usize, left: bool) -> bool {
     left && reread > 0 && [LEARNED, CONFLICT].contains(&outcome)
+}
+
+/// `shown` but the notes `report` left unresolved, which stay on the worklist.
+fn without_unresolved(
+    mut shown: HashMap<String, ShownNote>,
+    report: &DreamReport,
+) -> HashMap<String, ShownNote> {
+    for unresolved in &report.unresolved {
+        shown.remove(&unresolved.name);
+    }
+    shown
+}
+
+/// Whether `last`, the project's last dream, was deferred less than
+/// [`DEFERRED_BACKOFF`] before `now`.
+fn backing_off(last: Option<&LearningRun>, now: i64) -> bool {
+    last.is_some_and(|run| {
+        run.outcome == DEFERRED
+            && now - run.finished_ms.unwrap_or(run.started_ms) < millis(DEFERRED_BACKOFF)
+    })
 }
 
 /// Whether the index alone makes a dream worth running: it is due, and no
@@ -1051,7 +1095,8 @@ mod tests {
 
     const ONE_DREAM: usize = worklist::MAX_NOTES;
     const NOW_MS: i64 = 100 * 24 * 60 * 60 * 1000;
-    const HOUR_MS: i64 = 60 * 60 * 1000;
+    const MINUTE_MS: i64 = 60 * 1000;
+    const HOUR_MS: i64 = 60 * MINUTE_MS;
     const FOUND_MS: i64 = NOW_MS - 10 * HOUR_MS;
     const PORTS: &str = "ports.md";
     const REASON: &str = "the server moved to port 5000";
@@ -1065,8 +1110,35 @@ mod tests {
     #[test_case(FAILED, ONE_DREAM, true => false ; "a_failed_dream_backs_off")]
     #[test_case(SKIPPED, 0, true => false ; "a_dream_that_got_no_notes_backs_off")]
     #[test_case(LEARNED, 0, true => false ; "an_index_dream_backs_off")]
+    #[test_case(DEFERRED, ONE_DREAM, true => false ; "a_deferred_dream_backs_off")]
     fn when_dreams_catch_up(outcome: &str, reread: usize, left: bool) -> bool {
         catches_up(outcome, reread, left)
+    }
+
+    fn last_dream(outcome: &str, finished_ms: i64) -> LearningRun {
+        LearningRun {
+            id: 1,
+            started_ms: finished_ms - HOUR_MS,
+            finished_ms: Some(finished_ms),
+            from_ms: 0,
+            through_ms: 0,
+            outcome: outcome.to_owned(),
+            model: String::new(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: String::new(),
+            counts: String::new(),
+            contradicted: String::new(),
+            kind: DREAM.to_owned(),
+        }
+    }
+
+    #[test_case(Some(last_dream(DEFERRED, NOW_MS - MINUTE_MS)) => true ; "a_dream_deferred_a_minute_ago")]
+    #[test_case(Some(last_dream(DEFERRED, NOW_MS - millis(DEFERRED_BACKOFF))) => false ; "a_dream_deferred_a_backoff_ago")]
+    #[test_case(Some(last_dream(LEARNED, NOW_MS - MINUTE_MS)) => false ; "a_dream_that_learned")]
+    #[test_case(None => false ; "no_dream_yet")]
+    fn the_next_dream_waits_out_a_deferral(last: Option<LearningRun>) -> bool {
+        backing_off(last.as_ref(), NOW_MS)
     }
 
     fn stale_index() -> IndexGround {
