@@ -3,10 +3,12 @@ import type { NodeId } from "@/lib/node"
 import type { DrawingMedia } from "@/media/model"
 import { mediaHashSchema } from "@/media/schema"
 import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
+import { DRAWING_LIMITS } from "./limits"
 
 /** The header a worktree file read carries the SHA-256 of the bytes it read in. */
 export const CONTENT_HASH_HEADER = "x-caudra-content-hash"
 export const NOT_TEXT = "This drawing is not UTF-8 text."
+export const TOO_LARGE_FILE = `This drawing is over the ${DRAWING_LIMITS.bytes / 1024 / 1024} MiB limit.`
 const NO_REVISION_DRAWING = "A drawing in a revision does not open in the viewer."
 const NOT_FOUND = 404
 
@@ -57,13 +59,40 @@ async function fileVersion({ source, path }: DrawingMedia, target: DrawingTarget
   return null
 }
 
+/** The drawing file `response` holds, read no further than the drawing limit. A leading byte order
+ * mark stays in its text, so the drawing refuses to open as the `drawing` module refuses it. */
 async function drawingFile(response: Response, hash: string): Promise<DrawingFile> {
-  const bytes = new Uint8Array(await response.arrayBuffer())
+  const bytes = await bodyWithin(response, DRAWING_LIMITS.bytes)
+  if (bytes === null) throw new Error(TOO_LARGE_FILE)
   let text: string
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch {
     throw new Error(NOT_TEXT)
   }
   return { text, bytes: bytes.byteLength, hash }
+}
+
+/** The body of `response`, or null once it runs past `limit` bytes, where the read stops. */
+async function bodyWithin(response: Response, limit: number): Promise<Uint8Array | null> {
+  const reader = response.body?.getReader()
+  if (!reader) return new Uint8Array(0)
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) {
+      length += read.value.byteLength
+      if (length > limit) return null
+      chunks.push(read.value)
+    }
+  } finally {
+    void reader.cancel()
+  }
+  const bytes = new Uint8Array(length)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return bytes
 }

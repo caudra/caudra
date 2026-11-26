@@ -3,7 +3,9 @@ import { expect, test } from "bun:test"
 import { Refused, type Send } from "@/lib/api"
 import type { DrawingMedia } from "@/media/model"
 import { SESSION_FIELD } from "@/media/source"
-import { CONTENT_HASH_HEADER, NOT_TEXT, readDrawing, type DrawingTarget } from "./file"
+import { CONTENT_HASH_HEADER, NOT_TEXT, readDrawing, TOO_LARGE_FILE, type DrawingTarget } from "./file"
+import { DRAWING_LIMITS } from "./limits"
+import { BYTE_ORDER, openDrawing } from "./scene"
 
 const ROOT = "/project"
 const NAME = "flow.excalidraw"
@@ -14,6 +16,9 @@ const TEXT = '{"type":"excalidraw","elements":[]}'
 const NOT_FOUND = 404
 const MISSING = "Not found."
 const MEDIA_ROUTE = "/media/"
+const BYTE_ORDER_MARK = "\ufeff"
+const BYTE_ORDER_MARK_BYTES = 3
+const CHUNK = new Uint8Array(1024 * 1024).fill(0x20)
 const TARGET: DrawingTarget = { tree: { id: WORKTREE, root: ROOT }, session: SESSION }
 const STORED_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "media", sha256: STORED, bytes: TEXT.length }, path: `${ROOT}/${NAME}` }
 const FILE_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "file", path: NAME, worktreeId: WORKTREE } }
@@ -57,4 +62,30 @@ test("a stored version the store lacks does not read once its file holds another
 test("a file that is not UTF-8 text does not read as a drawing", async () => {
   const { send } = server({ file: { body: new Uint8Array([0x7b, 0xff, 0x7d]), hash: OTHER } })
   await expect(readDrawing(FILE_ITEM, TARGET, send)).rejects.toThrow(NOT_TEXT)
+})
+
+test("a file keeps its byte order mark, which keeps it from opening as the drawing module refuses it", async () => {
+  const marked = `${BYTE_ORDER_MARK}${TEXT}`
+  const { send } = server({ file: { body: marked, hash: OTHER } })
+  const file = await readDrawing(FILE_ITEM, TARGET, send)
+  expect(file).toEqual({ text: marked, bytes: TEXT.length + BYTE_ORDER_MARK_BYTES, hash: OTHER })
+  expect(openDrawing(file.text, file.bytes)).toEqual({ refused: BYTE_ORDER })
+})
+
+test("a file at the drawing limit reads whole", async () => {
+  const { send } = server({ file: { body: " ".repeat(DRAWING_LIMITS.bytes), hash: OTHER } })
+  expect((await readDrawing(FILE_ITEM, TARGET, send)).bytes).toBe(DRAWING_LIMITS.bytes)
+})
+
+test("a file past the drawing limit stops reading there and does not read as a drawing", async () => {
+  let pulled = 0
+  const endless = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += CHUNK.byteLength
+      controller.enqueue(CHUNK)
+    }
+  })
+  const send: Send = async () => new Response(endless, { headers: { [CONTENT_HASH_HEADER]: OTHER } })
+  await expect(readDrawing(FILE_ITEM, TARGET, send)).rejects.toThrow(TOO_LARGE_FILE)
+  expect(pulled).toBeLessThanOrEqual(DRAWING_LIMITS.bytes + 2 * CHUNK.byteLength)
 })
