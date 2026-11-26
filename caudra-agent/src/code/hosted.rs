@@ -174,7 +174,8 @@ impl HostedRun {
 
 /// A version of a file that a hosted call left or read, and what the call told of the other
 /// side's changes since the version last seen. It counts as seen only once a result whose model
-/// text holds `told` is committed to the conversation.
+/// text holds `told`, and what the run's other calls on the file told, is committed to the
+/// conversation.
 #[derive(Clone, Copy, Debug)]
 pub struct Observed<'a> {
     pub path: &'a str,
@@ -183,9 +184,10 @@ pub struct Observed<'a> {
 }
 
 /// Each version a hosted call in `output` left or read that counts as seen once the result is
-/// committed, in the order the calls ran. In each `code` run, a file's calls count up to the
-/// first whose told text `delivered` says the model text lacks, since the run's later calls on
-/// that file started from the version it left.
+/// committed, in the order the calls began. In each `code` run, a file's calls count only when
+/// `delivered` says the model text holds what every one of them told: calls run at once, and one
+/// that began first may start from a version a later one left, telling nothing of what that one
+/// told.
 pub fn seen_once_committed<'o>(
     output: &'o ToolOutput,
     delivered: &dyn Fn(&str) -> bool,
@@ -202,18 +204,12 @@ fn collect<'o>(
 ) {
     match output {
         ToolOutput::Code(run) => {
-            let mut untold = BTreeSet::new();
-            for observed in run.calls.iter().filter_map(|call| call.observed()) {
-                if untold.contains(observed.path) {
-                    continue;
-                }
-                match observed.told.is_none_or(delivered) {
-                    true => seen.push(observed),
-                    false => {
-                        untold.insert(observed.path);
-                    }
-                }
-            }
+            let observations = || run.calls.iter().filter_map(|call| call.observed());
+            let untold: BTreeSet<&str> = observations()
+                .filter(|observed| !observed.told.is_none_or(delivered))
+                .map(|observed| observed.path)
+                .collect();
+            seen.extend(observations().filter(|observed| !untold.contains(observed.path)));
         }
         ToolOutput::Batch { entries, .. } => entries
             .iter()

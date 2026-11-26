@@ -160,10 +160,10 @@ impl History {
 
     /// Keeps the list the last todo update among `results` set, notes a plan
     /// write, and gives the file versions the results' hosted calls left or
-    /// read that count as seen once they are committed: each whose told text
-    /// the model text holds. Called with the results about to be committed,
-    /// while their typed outputs still exist: committing reduces each to the
-    /// text the model reads.
+    /// read that count as seen once they are committed, as
+    /// [`seen_once_committed`] finds them. Called with the results about to
+    /// be committed, while their typed outputs still exist: committing
+    /// reduces each to the text the model reads.
     pub(crate) fn record_results(&mut self, results: &[ToolDoneEvent]) -> Vec<(String, MediaHash)> {
         if let Some((call, items)) = results.iter().rev().find_map(|done| {
             let (entry, items) = done.output.todo_update_at(done.is_error)?;

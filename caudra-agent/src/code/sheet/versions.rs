@@ -200,9 +200,9 @@ impl SheetVersions {
 
 /// The version each workbook's last `sheet` call in `transcript` left or read, which is what a
 /// conversation taken back to an earlier point had seen there. `output` finds a call's stored
-/// output. A call counts as its commit counted it, only while the result's text holds what it
-/// told. A turn-start reminder leaves no output, so a change one reported after the workbook's
-/// last call counts as unseen again.
+/// output. A call counts as its commit counted it, only while the result's text holds what every
+/// call of its run on the workbook told. A turn-start reminder leaves no output, so a change one
+/// reported after the workbook's last call counts as unseen again.
 pub fn retraced<'o>(
     transcript: &[HistoryItem],
     output: impl Fn(&str) -> Option<&'o ToolOutput>,
@@ -224,14 +224,17 @@ pub fn retraced<'o>(
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use caudra_providers::{ContentBlock, Message, Role, expand_message};
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::History;
     use crate::code::output::{CodeCall, CodeOutput, HostedResult};
     use crate::code::sheet::SheetOutput;
     use crate::tools::{CODE_TOOL_NAME, ToolEffect};
-    use crate::types::{BatchToolEntry, BatchToolStatus, ToolAccounting};
+    use crate::types::{BatchToolEntry, BatchToolStatus, ToolAccounting, ToolDoneEvent};
 
     const BOOK: &str = "/project/budget.xlsx";
     const OTHER_BOOK: &str = "/project/forecast.xlsx";
@@ -319,23 +322,56 @@ mod tests {
         );
     }
 
-    /// In a run, a workbook's calls count up to the first whose told text the committed result
-    /// lacks, since the calls after it started from the version it left, while another
-    /// workbook's calls count on.
-    #[test]
-    fn a_run_counts_a_workbook_up_to_its_first_call_the_result_did_not_tell() {
-        let output = code_run(vec![
-            sheet_call(BOOK, CREATED, Some(TOLD)),
-            sheet_call(OTHER_BOOK, CREATED, Some(UNTOLD)),
-            sheet_call(OTHER_BOOK, WRITTEN, None),
+    /// A run's calls in the order they began, as calls running at once leave them: the first
+    /// began once the second had left the workbook changed, so it read that version and told
+    /// nothing, while the second told what changed. A call on another workbook told what the
+    /// result shows.
+    fn begun_after_a_later_call_left() -> ToolOutput {
+        code_run(vec![
             sheet_call(BOOK, WRITTEN, None),
-        ]);
+            sheet_call(BOOK, WRITTEN, Some(UNTOLD)),
+            sheet_call(OTHER_BOOK, CREATED, Some(TOLD)),
+        ])
+    }
 
-        let versions = retraced(&committed(TOLD), |_| Some(&output));
+    /// What one result showing only [`TOLD`] counts as seen.
+    fn told_only() -> BTreeMap<String, MediaHash> {
+        BTreeMap::from([(OTHER_BOOK.to_owned(), MediaHash::of(CREATED))])
+    }
 
-        assert_eq!(
-            versions,
-            BTreeMap::from([(BOOK.to_owned(), MediaHash::of(WRITTEN))])
-        );
+    /// A workbook counts nothing from a run whose result lacks what one of its calls on it told,
+    /// not even a call that began before that one, while another workbook's calls still count.
+    #[test]
+    fn a_run_counts_nothing_of_a_workbook_whose_told_text_the_result_lacks() {
+        let output = begun_after_a_later_call_left();
+
+        let seen: BTreeMap<String, MediaHash> =
+            seen_once_committed(&output, &|told| holds(TOLD, told))
+                .into_iter()
+                .map(|observed| (observed.path.to_owned(), observed.version.clone()))
+                .collect();
+
+        assert_eq!(seen, told_only());
+    }
+
+    /// A conversation taken back to a result counts what committing that result counted.
+    #[test]
+    fn a_retraced_result_counts_what_its_commit_counted() {
+        let output = begun_after_a_later_call_left();
+        let done = ToolDoneEvent {
+            output: output.clone(),
+            is_error: false,
+            model_output: Some(TOLD.to_owned()),
+            ..ToolDoneEvent::error(CALL.to_owned(), String::new())
+        };
+
+        let counted: BTreeMap<String, MediaHash> = History::default()
+            .record_results(slice::from_ref(&done))
+            .into_iter()
+            .collect();
+        let restored = retraced(&committed(&done.composed_model_output()), |_| Some(&output));
+
+        assert_eq!(counted, told_only());
+        assert_eq!(restored, counted);
     }
 }
