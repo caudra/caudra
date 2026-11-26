@@ -5,8 +5,9 @@
 //! The count follows IronCalc's lexer: a parenthesis or brace is text inside a string literal, a
 //! quoted sheet name, or the brackets a table reference such as `Sales[Cost (USD)]` opens right
 //! after its name, where a `'` escapes the next character. A scan that strays from the lexer only
-//! ever counts more, never less. The quotes around a sheet name are not counted, since IronCalc
-//! quotes every sheet name it writes.
+//! ever counts more, never less. The quotes around a sheet name count too. IronCalc also adds
+//! them where the text left them out, writing `Q1!B3` as `'Q1'!B3`, so a save checks the
+//! formulas it writes.
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -190,19 +191,18 @@ impl FormulaScan {
 
     /// Moves the scan past `char`, answering whether it counts toward the length.
     fn read(&mut self, char: char) -> Result<bool, Excess> {
-        let (state, counted) = match self.state {
-            State::Quoted(quote) if char == quote => (State::Closing(quote), quote != NAME_QUOTE),
-            State::Quoted(quote) => (State::Quoted(quote), true),
-            State::Closing(quote) if char == quote => (State::Quoted(quote), true),
-            State::Table if char == TABLE_OPEN => (State::Column { nested: true }, true),
-            State::Table => (column(char, false), true),
-            State::Column { nested } => (column(char, nested), true),
-            State::Escaped { nested } => (State::Column { nested }, true),
-            State::Parts => (parts(char), true),
+        self.state = match self.state {
+            State::Quoted(quote) if char == quote => State::Closing(quote),
+            State::Quoted(quote) => State::Quoted(quote),
+            State::Closing(quote) if char == quote => State::Quoted(quote),
+            State::Table if char == TABLE_OPEN => State::Column { nested: true },
+            State::Table => column(char, false),
+            State::Column { nested } => column(char, nested),
+            State::Escaped { nested } => State::Column { nested },
+            State::Parts => parts(char),
             State::Closing(_) | State::Plain => return self.plain(char),
         };
-        self.state = state;
-        Ok(counted)
+        Ok(true)
     }
 
     /// Reads `char` outside quotes and brackets.
@@ -218,11 +218,7 @@ impl FormulaScan {
             }
             ')' | '}' => self.depth = self.depth.saturating_sub(1),
             TABLE_OPEN if named => self.state = State::Table,
-            STRING_QUOTE => self.state = State::Quoted(char),
-            NAME_QUOTE => {
-                self.state = State::Quoted(char);
-                return Ok(false);
-            }
+            STRING_QUOTE | NAME_QUOTE => self.state = State::Quoted(char),
             IMPLICIT_INTERSECTION => return Ok(self.form == Form::A1),
             _ => {}
         }
@@ -285,14 +281,26 @@ pub fn check(formula: &str, form: Form) -> Result<(), Excess> {
 }
 
 /// Refuses text typed into the cell `at` when IronCalc reads it as a formula past either limit:
-/// what follows a leading `=`, or the whole text when it starts with a sign.
+/// what follows a leading `=`, or the whole text when it starts with a sign that no
+/// [`finite_number`] follows.
 pub fn check_typed(text: &str, at: impl FnOnce() -> String) -> Result<(), SheetError> {
+    let signed_formula = text
+        .strip_prefix(SIGNS)
+        .is_some_and(|rest| !finite_number(rest));
     let formula = match text.strip_prefix(FORMULA_START) {
         Some(formula) => formula,
-        None if text.starts_with(SIGNS) => text,
+        None if signed_formula => text,
         None => return Ok(()),
     };
     check(formula, Form::A1).map_err(|excess| excess.at(named(&at())))
+}
+
+/// Whether `text`, trimmed, parses as a finite `f64`, the first way IronCalc reads a number.
+/// IronCalc also reads grouped digits, percentages, currencies, dates and times as numbers.
+/// [`check_typed`] checks those as formulas, which may refuse a number but never lets a formula
+/// through.
+fn finite_number(text: &str) -> bool {
+    text.trim().parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 /// The formula an element of an XML part holds as its text, scanned as the text comes.
@@ -499,8 +507,9 @@ mod tests {
     #[test_case(&"1".repeat(MAX_FORMULA_CHARS + 1), Err(Excess::Length) ; "length_past_the_limit")]
     #[test_case(&"é".repeat(MAX_FORMULA_CHARS), Ok(()) ; "length_counts_characters")]
     #[test_case(&format!("\"{}\"", "x".repeat(MAX_FORMULA_CHARS)), Err(Excess::Length) ; "length_counts_strings")]
-    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 3)), Ok(()) ; "the_quotes_of_a_sheet_name_are_not_counted")]
-    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 2)), Err(Excess::Length) ; "a_sheet_name_is_counted")]
+    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 5)), Ok(()) ; "a_quoted_sheet_name_at_the_limit")]
+    #[test_case(&format!("'{}'!A1", "Q".repeat(MAX_FORMULA_CHARS - 4)), Err(Excess::Length) ; "the_quotes_of_a_sheet_name_are_counted")]
+    #[test_case(&format!("'{}''s'!A1", "Q".repeat(MAX_FORMULA_CHARS - 7)), Err(Excess::Length) ; "a_doubled_quote_in_a_sheet_name_counts_twice")]
     fn a_formula_is_held_to_excel_limits(formula: &str, expected: Result<(), Excess>) {
         assert_eq!(check(formula, Form::A1), expected);
     }
@@ -517,7 +526,8 @@ mod tests {
     #[test_case(&terms(R1C1_B3, MAX_FORMULA_CHARS / 2 + 1), Form::Engine, Err(Excess::Length) ; "references_past_the_limit")]
     #[test_case(&terms("R1C1", MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_absolute_reference")]
     #[test_case(&terms(&format!("@{R1C1_B3}"), MAX_FORMULA_CHARS / 2), Form::Engine, Ok(()) ; "an_implicit_intersection_counts_nothing")]
-    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 5), Form::Engine, Ok(()) ; "a_reference_to_another_sheet")]
+    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 7), Form::Engine, Ok(()) ; "a_reference_to_another_sheet")]
+    #[test_case(&terms(&format!("'Q1'!{R1C1_B3}"), MAX_FORMULA_CHARS / 7 + 1), Form::Engine, Err(Excess::Length) ; "the_quotes_of_another_sheet_count")]
     #[test_case(&terms("R1C1X", MAX_FORMULA_CHARS / 5), Form::Engine, Err(Excess::Length) ; "a_name_counts_every_character")]
     #[test_case(&terms("R[1]", MAX_FORMULA_CHARS / 4), Form::Engine, Err(Excess::Length) ; "a_row_alone_counts_every_character")]
     #[test_case(&format!("{}1{}", "(".repeat(MAX_FORMULA_NESTING + 1), "^1)".repeat(MAX_FORMULA_NESTING + 1)), Form::Engine, Err(Excess::Nesting) ; "nesting_counts_alike")]

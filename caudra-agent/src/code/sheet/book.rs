@@ -752,6 +752,17 @@ pub(super) mod tests {
         assert_eq!(book.set(0, 1, 1, &typed), Err(too_deep_at(1, 1)));
     }
 
+    /// IronCalc reads text after a sign as a formula unless the rest, trimmed, parses as a finite
+    /// number, however long.
+    #[test_case(&format!("-{}1", "0".repeat(formula::MAX_FORMULA_CHARS)) ; "after_a_minus")]
+    #[test_case(&format!("+ 0.{} ", "5".repeat(formula::MAX_FORMULA_CHARS)) ; "in_spaces_after_a_plus")]
+    fn a_long_number_after_a_sign_is_set_as_no_formula(typed: &str) {
+        let mut book = book(&[]);
+        book.set(0, 1, 1, &CellInput::Typed(typed.to_owned()))
+            .unwrap();
+        assert_eq!(book.kept_formula(0, 1, 1), None);
+    }
+
     #[test]
     fn a_long_formula_full_of_references_opens_saves_unchanged_and_reopens() {
         let sum = format!("SUM({})", vec!["B3"; EXCEL_ARGUMENTS].join(","));

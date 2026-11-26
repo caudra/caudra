@@ -30,6 +30,10 @@ const OTHER_BUILD: &str = "caudra/0.0.1 (linux; x86_64; 0000000)";
 /// What IronCalc prints for a cell of a type it does not read.
 const PRINTED: &[u8] = b"Invalid type (d) in Q1!A1";
 const DATED_CELL: &str = "<c r=\"A1\" t=\"d\"><v>2024-01-31T00:00:00</v></c>";
+/// What `Q1!B3` and a `+` count as IronCalc keeps them in cell A1: `'Q1'!R[2]C[1]+`, the
+/// reference as one character.
+const KEPT_TERM_CHARS: usize = 7;
+const FIRST_SHEET_PART: &str = "xl/worksheets/sheet1.xml";
 /// More than a pipe holds unless its reader enlarged it.
 #[cfg(target_os = "linux")]
 const PAST_A_PIPE: usize = 4 * 1024 * 1024;
@@ -131,6 +135,20 @@ fn a_formula_kept_deeper_than_the_limits_is_refused() {
             .call(set(json!({"Q1!A1": chain})), &created(), None)
             .unwrap_err(),
         SheetError::FormulaTooDeep(format!("{SHEET}!A1"))
+    );
+}
+
+/// `Q1!B3` as often as the limits let in as typed and as IronCalc keeps it. A save writes each as
+/// `'Q1'!B3`, since `Q1` also names a cell, so the formula it writes is past the limit.
+#[test]
+fn a_formula_past_the_limits_as_a_save_writes_it_is_refused() {
+    let terms = vec![format!("{SHEET}!B3"); MAX_FORMULA_CHARS / KEPT_TERM_CHARS];
+    let typed = format!("={}", terms.join("+"));
+    assert_eq!(
+        Engine::Entry(LIMITS)
+            .call(set(json!({"Q1!A1": typed})), &created(), None)
+            .unwrap_err(),
+        SheetError::FormulaTooLong(format!("cell A1 of {FIRST_SHEET_PART}"))
     );
 }
 
