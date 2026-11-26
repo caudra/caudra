@@ -103,7 +103,8 @@ no operation for them.
 ## How to work
 
 1. Call `help("history")` in `code`, then read the notes below and why each is here.
-2. Look up what bears on each note with `history.search` and `history.read`. Batch your lookups:
+2. Look up what bears on each note with `history.search` and `history.read`. You reach only this
+   project's history, so pass `{ scope: "project" }` to `history.search`. Batch your lookups:
    one `code` snippet can run several calls and return only what you need. A merge that the notes
    shown already support needs no lookup.
 3. A note here because it records a status, or because it is new, always needs history. Look it

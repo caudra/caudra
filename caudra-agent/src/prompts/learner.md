@@ -83,6 +83,7 @@ say why in `summary`. Removing a skill is only proposed too, and only a skill li
    find in history what happened after it.
 3. Batch your lookups. One `code` snippet can run several `history.search` and `history.read`
    calls and return only what you need, so prefer one snippet with many calls over many snippets.
+   You reach only this project's history, so pass `{ scope: "project" }` to `history.search`.
    When a candidate needs history or the files to settle, make a targeted lookup before you leave
    it out. Do not guess how much of your budget is left: Caudra tells you when to stop.
 4. Check what is already known with the `memory` tool (`search`, `read`) and the blocks below.
