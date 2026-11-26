@@ -97,7 +97,7 @@ use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
-use crate::tools::native::sheet;
+use crate::tools::native::sheet::{self, ComparedSheets};
 use crate::tools::native::skill;
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
@@ -1639,24 +1639,29 @@ impl<'h> Agent<'h> {
         {
             autopilot.human_input();
         }
+        let mut compared = None;
         if let Some(store) = media {
-            standing.extend(self.changed_sheets(store.clone()).await);
+            let (reminders, sheets) = self.changed_sheets(store.clone()).await;
+            standing.extend(reminders);
+            compared = Some(sheets);
             standing = crate::media::stored_message_images(standing, store).await;
         }
         for message in standing {
             self.push_injected(message);
         }
+        if let Some(compared) = compared {
+            compared.delivered();
+        }
         telemetry.join("\n\n")
     }
 
     /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
-    /// user edited it between turns.
-    async fn changed_sheets(&self, store: MediaStore) -> Vec<Message> {
-        sheet::changed_since_seen(&self.tool_context(), store)
-            .await
-            .into_iter()
-            .map(Message::observation)
-            .collect()
+    /// user edited it between turns, and the versions they compared, which count as seen once
+    /// the reminders are delivered.
+    async fn changed_sheets(&self, store: MediaStore) -> (Vec<Message>, ComparedSheets) {
+        let (reminders, compared) = sheet::changed_since_seen(&self.tool_context(), store).await;
+        let reminders = reminders.into_iter().map(Message::observation).collect();
+        (reminders, compared)
     }
 
     /// Resolves the caller's mentions into hidden context. A slice gets a

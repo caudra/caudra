@@ -64,6 +64,8 @@ const RANGE_FIELD: &str = "range";
 const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
 const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
 const CANCELLED: &str = "the call was cancelled; nothing was written";
+#[cfg(unix)]
+const UNCONFIRMED: &str = "The save replaced the file but could not confirm it: ";
 const DROPPED_SINCE: &str = ", which a save would drop. Nothing was written; open it again";
 const CHANGED_FIELD: &str = "changed";
 const REFUSED_FIELD: &str = "refused";
@@ -519,9 +521,13 @@ impl ToolInvocation for SheetCall {
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
             let cancel = ctx.cancel.clone();
+            let versions = session.versions.clone();
+            let path = target.path.clone();
             let ran = smol::unblock(move || session.run(&self, &target, &cancel)).await;
             match ran {
                 Ok((output, value)) => {
+                    // Counted once the result is handed back, which a dropped call never reaches.
+                    versions.see(&path, output.media.sha256.clone());
                     if let Some(hosted) = hosted {
                         hosted.offer(value);
                     }
@@ -556,29 +562,21 @@ impl Session {
             .map_err(|error| SheetError::Io(error.to_string()))
     }
 
-    fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, SheetError> {
-        let media = self.put(bytes)?;
-        self.versions.see(path, media.sha256.clone());
-        Ok(media)
-    }
-
-    /// Stores `bytes`, has `write` put them in the file at `path`, and counts them as seen there
-    /// with nothing that could fail in between. A call cancelled by then writes nothing: a turn
-    /// that stopped waiting for it would never hear of its edit.
-    fn land(
+    /// Stores `bytes` and has `write` put them in the file, unless the call was cancelled by then:
+    /// a turn that stopped waiting for it would never hear of its edit. Like every version a call
+    /// leaves, they count as seen only once its result is handed back, so the edit of a call whose
+    /// turn stopped later shows in the next turn's reminder.
+    fn land<T>(
         &self,
-        path: &Path,
         bytes: &[u8],
         cancel: &CancelToken,
-        write: impl FnOnce() -> Result<(), SheetError>,
-    ) -> Result<StoredMedia, SheetError> {
+        write: impl FnOnce() -> Result<T, SheetError>,
+    ) -> Result<(StoredMedia, T), SheetError> {
         let media = self.put(bytes)?;
         if cancel.is_cancelled() {
             return Err(SheetError::Invalid(CANCELLED.to_owned()));
         }
-        write()?;
-        self.versions.see(path, media.sha256.clone());
-        Ok(media)
+        Ok((media, write()?))
     }
 
     /// The stored version `version` names, read under a workbook file's bound, since the store
@@ -598,7 +596,7 @@ impl Session {
         if let Request::Create { sheets } = &call.request {
             let book = Book::create(sheets)?;
             let bytes = book.save()?;
-            let media = self.land(&target.path, &bytes, cancel, || {
+            let (media, ()) = self.land(&bytes, cancel, || {
                 if let Some(parent) = target.path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -637,12 +635,12 @@ impl Session {
         };
         let edited = match called.outcome {
             Outcome::Opened(used) => {
-                let media = self.keep(&target.path, &current)?;
+                let media = self.put(&current)?;
                 let text = self.describe(target, &applied.sheets, &used, &called.dropped);
                 return Ok(self.finish(call, target, media, applied, text));
             }
             Outcome::Read(read) => {
-                let media = self.keep(&target.path, &current)?;
+                let media = self.put(&current)?;
                 let text = format!(
                     "Read {} of {}.",
                     named(read[RANGE_FIELD].as_str().unwrap_or_default()),
@@ -658,20 +656,16 @@ impl Session {
                     called.dropped.join(", ")
                 )));
             }
-            Outcome::Moved(message) => {
-                self.keep(&target.path, &current)?;
-                return Err(SheetError::Invalid(message));
-            }
+            Outcome::Moved(message) => return Err(SheetError::Invalid(message)),
             Outcome::Edited(edited) => edited,
         };
-        applied.before_media = Some(self.put(&current)?);
-        let media = match saved {
-            Some(bytes) => self.land(&target.path, &bytes, cancel, || {
-                self.replace(target, &bytes, &current)
-            })?,
-            None => self.keep(&target.path, &current)?,
+        let before = self.put(&current)?;
+        let (media, unconfirmed) = match saved {
+            Some(bytes) => self.land(&bytes, cancel, || self.replace(target, &bytes, &current))?,
+            None => (before.clone(), None),
         };
-        let text = self.report(call, target, &edited);
+        applied.before_media = Some(before);
+        let text = self.report(call, target, &edited, unconfirmed);
         applied.changed = edited.changed;
         applied.more = edited.more;
         applied.refused = edited.refused;
@@ -728,44 +722,46 @@ impl Session {
         None
     }
 
-    /// The reminder for the workbook at `path`, whose file holds `current` rather than `seen`, the
-    /// version kept under `seen_as`. Once compared, the file's version counts as seen. A failed
-    /// comparison keeps `seen`, so the next edit still merges with the change, or refuses.
-    fn changed(
-        &self,
-        seen_as: &Path,
-        path: &Path,
-        seen: &MediaHash,
-        current: &[u8],
-    ) -> Option<String> {
+    /// What changed in the workbook at `path`, whose file holds `current` rather than `seen`. None
+    /// when the file's version could not be stored for the next edit to merge with.
+    fn changed(&self, path: &Path, seen: &MediaHash, current: &[u8]) -> Option<Comparison> {
         let shown = self.shown(path);
         let heading = format!("{CHANGED_HEADING}{}{CHANGED_SINCE}", quoted(&shown));
         let Some(changes) = self
             .stored(seen)
             .and_then(|base| self.engine.changed(&base, current, &heading, &shown).ok())
         else {
-            return Some(format!(
+            return Some(Comparison::Failed(format!(
                 "{REMINDER_OPEN}{heading}\n{UNREADABLE_CHANGE}{REMINDER_CLOSE}"
-            ));
+            )));
         };
-        self.keep(seen_as, current).ok()?;
-        changes.map(|body| format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}"))
+        let media = self.put(current).ok()?;
+        Some(Comparison::Compared(
+            changes.map(|body| format!("{REMINDER_OPEN}{body}{REMINDER_CLOSE}")),
+            media.sha256,
+        ))
     }
 
     /// Writes `bytes` to the target atomically: over the file it loaded while that still holds
-    /// `current`, checked again right before the rename, or as the new copy of that file.
-    fn replace(&self, target: &Target, bytes: &[u8], current: &[u8]) -> Result<(), SheetError> {
+    /// `current`, checked again right before the rename, or as the new copy of that file. Gives
+    /// the [`saved`] note of a save it could not confirm.
+    fn replace(
+        &self,
+        target: &Target,
+        bytes: &[u8],
+        current: &[u8],
+    ) -> Result<Option<String>, SheetError> {
         within_bound(bytes.len() as u64)?;
         if !target.in_place() {
-            return write_new(&target.path, bytes, Some(&target.source));
+            return write_new(&target.path, bytes, Some(&target.source)).map(|()| None);
         }
-        replace_snapshot(&target.path, bytes, current, MAX_FILE_BYTES, None)
-            .map(|_| ())
-            .map_err(|error| match error {
-                SaveError::Stale(_) => SheetError::Invalid(RACED.to_owned()),
-                SaveError::Io { source, .. } => SheetError::Io(source.to_string()),
-                error => SheetError::Io(quoted(&error.to_string())),
-            })
+        saved(replace_snapshot(
+            &target.path,
+            bytes,
+            current,
+            MAX_FILE_BYTES,
+            None,
+        ))
     }
 
     fn describe(
@@ -801,7 +797,13 @@ impl Session {
         }
     }
 
-    fn report(&self, call: &SheetCall, target: &Target, edited: &Edited) -> String {
+    fn report(
+        &self,
+        call: &SheetCall,
+        target: &Target,
+        edited: &Edited,
+        unconfirmed: Option<String>,
+    ) -> String {
         let verb = match call.action() {
             SheetAction::Format => "Formatted",
             _ => "Changed",
@@ -812,6 +814,7 @@ impl Session {
             cells_word(edited.edited),
             quoted(&self.shown(&target.path))
         )];
+        lines.extend(unconfirmed);
         if let Some((original, dropped)) = &target.copy_of {
             lines.push(format!(
                 "{} has {}, which a save would drop, so this call wrote a copy. Use the copy's path from now on.",
@@ -895,6 +898,23 @@ impl Session {
     }
 }
 
+/// What a save over a workbook's file answered, as a call tells it: nothing once confirmed, a note
+/// when the file was replaced but the save could not be confirmed, which leaves the file most
+/// likely holding what the call wrote, else why nothing was written.
+fn saved(answer: Result<Option<SystemTime>, SaveError>) -> Result<Option<String>, SheetError> {
+    match answer {
+        Ok(_) => Ok(None),
+        #[cfg(unix)]
+        Err(SaveError::Unconfirmed { source, .. }) => Ok(Some(format!(
+            "{UNCONFIRMED}{}.",
+            quoted(&source.to_string())
+        ))),
+        Err(SaveError::Stale(_)) => Err(SheetError::Invalid(RACED.to_owned())),
+        Err(SaveError::Io { source, .. }) => Err(SheetError::Io(source.to_string())),
+        Err(error) => Err(SheetError::Io(quoted(&error.to_string()))),
+    }
+}
+
 fn cells_word(count: usize) -> &'static str {
     match count {
         1 => "cell",
@@ -937,15 +957,45 @@ struct Applied {
     before_media: Option<StoredMedia>,
 }
 
+/// What a turn start found in the file of a workbook that no longer holds the version seen.
+#[derive(Debug, PartialEq)]
+enum Comparison {
+    /// The reminder of the cells that changed, none when no cell did, and the file's version,
+    /// stored for the next edit to merge with.
+    Compared(Option<String>, MediaHash),
+    /// The reminder that the change could not be computed.
+    Failed(String),
+}
+
+/// The versions a turn start compared, which count as seen once its reminders are delivered.
+#[must_use]
+pub struct ComparedSheets {
+    versions: SheetVersions,
+    seen: Vec<(PathBuf, MediaHash)>,
+}
+
+impl ComparedSheets {
+    /// Counts each compared file's version as seen, so the next call merges against it and the
+    /// next turn does not report the change again. Call it once the reminders are in the
+    /// conversation: a turn that stopped before reports the change again.
+    pub fn delivered(self) {
+        for (path, version) in self.seen {
+            self.versions.see(&path, version);
+        }
+    }
+}
+
 /// The cell diff of each workbook this agent has seen whose file changed since, for the reminder
-/// a turn starts with. A workbook counts only while the rules let this agent read it without
-/// asking anyone, judged as a `sheet.read` of it would be; any other is skipped and keeps the
-/// version last seen. A compared file's version then counts as seen, so the next call merges
-/// against it and the next turn does not report the change again. Past
-/// [`MAX_CHANGED_WORKBOOKS`] comparisons, whether or not they found a changed cell, one more
-/// reminder counts the other changed workbooks, which keep the version last seen for a later
-/// turn to compare.
-pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<String> {
+/// a turn starts with, and the versions they compared. A workbook counts only while the rules let
+/// this agent read it without asking anyone, judged as a `sheet.read` of it would be; any other
+/// is skipped and keeps the version last seen. A failed comparison keeps it too, so the next edit
+/// still merges with the change, or refuses. Past [`MAX_CHANGED_WORKBOOKS`] comparisons, whether
+/// or not they found a changed cell, one more reminder counts the other changed workbooks, which
+/// keep the version last seen for a later turn to compare.
+pub async fn changed_since_seen(
+    ctx: &ToolContext,
+    store: MediaStore,
+) -> (Vec<String>, ComparedSheets) {
     let versions = ctx.code.sheets().clone();
     let mut readable = Vec::new();
     for (seen_as, seen) in versions.all() {
@@ -959,17 +1009,18 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
     }
     let session = Session {
         store,
-        versions,
+        versions: versions.clone(),
         cwd: ctx.permissions.project_cwd(),
         engine: Engine::current(),
     };
-    smol::unblock(move || {
+    let (reminders, seen) = smol::unblock(move || {
         let started = SystemTime::now();
         let mut reminders = Vec::new();
+        let mut seen = Vec::new();
         let mut compared = 0;
         let mut more = 0;
-        for (seen_as, path, seen) in readable {
-            let Some(current) = session.unseen(&seen_as, &path, &seen, started) else {
+        for (seen_as, path, version) in readable {
+            let Some(current) = session.unseen(&seen_as, &path, &version, started) else {
                 continue;
             };
             if compared == MAX_CHANGED_WORKBOOKS {
@@ -977,7 +1028,14 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
                 continue;
             }
             compared += 1;
-            reminders.extend(session.changed(&seen_as, &path, &seen, &current));
+            match session.changed(&path, &version, &current) {
+                Some(Comparison::Compared(reminder, found)) => {
+                    reminders.extend(reminder);
+                    seen.push((seen_as, found));
+                }
+                Some(Comparison::Failed(reminder)) => reminders.push(reminder),
+                None => {}
+            }
         }
         if more > 0 {
             let workbooks = match more {
@@ -988,9 +1046,10 @@ pub async fn changed_since_seen(ctx: &ToolContext, store: MediaStore) -> Vec<Str
                 "{REMINDER_OPEN}{CHANGED_HEADING}{more} more {workbooks}{CHANGED_SINCE}\n{MORE_CHANGED}{REMINDER_CLOSE}"
             ));
         }
-        reminders
+        (reminders, seen)
     })
-    .await
+    .await;
+    (reminders, ComparedSheets { versions, seen })
 }
 
 /// Writes a file that must not exist yet, atomically, with the permissions of `like`, the file it
@@ -1025,6 +1084,8 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
 mod tests {
     use std::collections::BTreeMap;
     use std::fs::File;
+    #[cfg(unix)]
+    use std::io;
     use std::io::{Cursor, Read};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1092,6 +1153,8 @@ mod tests {
     const MKFIFO: &str = "mkfifo";
     #[cfg(unix)]
     const SHARED_MODE: u32 = 0o640;
+    #[cfg(unix)]
+    const UNCONFIRMED_WHY: &str = "Input/output error";
 
     struct Project {
         _dir: TempDir,
@@ -1126,7 +1189,14 @@ mod tests {
             }
         }
 
+        /// The reminders a turn starts with, delivered.
         fn changed(&self) -> Vec<String> {
+            let (reminders, compared) = self.undelivered();
+            compared.delivered();
+            reminders
+        }
+
+        fn undelivered(&self) -> (Vec<String>, ComparedSheets) {
             smol::block_on(changed_since_seen(&self.ctx, self.session.store.clone()))
         }
 
@@ -1149,7 +1219,18 @@ mod tests {
             self.session.cwd.join(name)
         }
 
+        /// Runs `input`, its result handed back, as `execute` runs a call.
         fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
+            let (output, value) = self.dropped(input)?;
+            self.session
+                .versions
+                .see(Path::new(&output.path), output.media.sha256.clone());
+            Ok((output, value))
+        }
+
+        /// Runs `input` to its end, its result never handed back, as for a call whose turn
+        /// stopped while it ran.
+        fn dropped(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
             let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
             self.session.run(&call, &target, &CancelToken::none())
@@ -1540,6 +1621,100 @@ mod tests {
             reminders[0]
         );
         assert!(project.changed().is_empty());
+    }
+
+    /// Calls whose results never reached the model, as when their turn stopped while the engine
+    /// ran, count nothing as seen, writes included: the next edit still merges with the change
+    /// the other side made before them, and the next turn reports the cells they wrote.
+    #[test]
+    fn a_call_whose_result_was_never_handed_back_counts_nothing_as_seen() {
+        let project = Project::new();
+        project.created();
+        let seen = project.session.versions.all();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        for input in [
+            json!({"action": "open", "path": BOOK}),
+            json!({"action": "read", "book": BOOK}),
+            json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}),
+        ] {
+            project.dropped(input).unwrap();
+        }
+        assert_eq!(project.session.versions.all(), seen);
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}))
+            .unwrap();
+        assert_eq!(output.refused.len(), 1, "{}", output.text);
+        assert_eq!(project.values("Q1!B2:B3"), json!([[1350.0], [310.0]]));
+    }
+
+    /// A turn start whose reminders never reached the conversation counts nothing as seen, so
+    /// the next one reports the same change.
+    #[test]
+    fn a_turn_start_whose_reminders_were_never_delivered_reports_them_again() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let (undelivered, _) = project.undelivered();
+        assert_eq!(undelivered.len(), 1);
+        assert_eq!(project.changed(), undelivered);
+        assert!(project.changed().is_empty());
+    }
+
+    /// The version a call's result names counts as seen once dispatch hands the result back.
+    #[test]
+    fn a_dispatched_call_counts_the_version_it_answers_with_as_seen() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let done = project.dispatched(json!({"action": "read", "book": BOOK}));
+        assert!(!done.is_error, "{:?}", done.output);
+        let file = fs::read(project.path(BOOK)).unwrap();
+        assert_eq!(
+            project.session.versions.seen(&project.path(BOOK)),
+            Some(MediaHash::of(&file))
+        );
+        assert!(project.changed().is_empty());
+    }
+
+    /// The other side inserted a row above the cell the edit names. Refused, the edit counts
+    /// nothing as seen, so the same edit is refused again until the agent reads the sheet.
+    #[test]
+    fn an_edit_refused_as_rows_moved_is_refused_again_until_the_sheet_is_read() {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({
+            "Q1!A2": "Insurance", "Q1!B2": 50,
+            "Q1!A3": "Rent", "Q1!B3": 1200,
+            "Q1!A4": "Food", "Q1!B4": 300,
+            "Q1!A5": "Total", "Q1!B5": "=SUM(B2:B4)",
+        }));
+        let edit = json!({"action": "set", "book": BOOK, "cells": {"Q1!B4": 310}});
+        let moved = SheetError::Moved("Q1".to_owned()).to_string();
+        for _ in 0..2 {
+            let refused = project.call(edit.clone()).unwrap_err().to_string();
+            assert!(refused.starts_with(&moved), "{refused}");
+        }
+        project
+            .call(json!({"action": "read", "book": BOOK}))
+            .unwrap();
+        project.call(edit).unwrap();
+        assert_eq!(project.values("Q1!B4:B5"), json!([[310.0], [1560.0]]));
+    }
+
+    /// A save whose rename went through but whose check after it failed answers as a save does,
+    /// so the version it wrote counts as seen and the next turn does not tell the agent's own
+    /// edit as the other side's.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_it_could_not_confirm_answers_as_written_and_says_why() {
+        let unconfirmed = SaveError::Unconfirmed {
+            path: PathBuf::from(BOOK),
+            source: io::Error::other(UNCONFIRMED_WHY),
+        };
+        assert_eq!(
+            saved(Err(unconfirmed)),
+            Ok(Some(format!("{UNCONFIRMED}\"{UNCONFIRMED_WHY}\".")))
+        );
     }
 
     #[cfg(unix)]
@@ -2039,12 +2214,10 @@ mod tests {
         let current = slow(&fs::read(&path).unwrap());
         fs::write(&path, &current).unwrap();
         let seen = project.session.versions.all();
-        let (seen_as, version) = &seen[0];
         assert_eq!(
-            project.session.changed(seen_as, &path, version, &current),
-            Some(unreadable_change())
+            project.session.changed(&path, &seen[0].1, &current),
+            Some(Comparison::Failed(unreadable_change()))
         );
-        assert_eq!(project.session.versions.all(), seen);
     }
 
     /// The version a failed comparison keeps makes the next edit merge with the other side's
