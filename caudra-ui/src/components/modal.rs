@@ -29,6 +29,41 @@ pub(crate) const SEPARATOR: &str = " · ";
 /// room for: 70 columns is the widest token table `/usage` builds plus borders.
 const MIN_WIDTH: u16 = 72;
 
+/// The blank column or row between two [`Panes`].
+const PANE_GAP: u16 = 1;
+
+/// A modal body split in two: side by side while both panes fit their
+/// minimum widths, else the first over the second.
+pub(crate) struct Panes {
+    /// The first pane's share of the width, side by side.
+    pub first_percent: u16,
+    pub first_min_cols: u16,
+    pub second_min_cols: u16,
+    /// The second pane's share of the rows, stacked.
+    pub stacked_percent: u16,
+}
+
+impl Panes {
+    pub(crate) fn split(&self, area: Rect) -> (Rect, Rect) {
+        if area.width >= self.first_min_cols + PANE_GAP + self.second_min_cols {
+            let [first, _, second] = Layout::horizontal([
+                Constraint::Length(area.width * self.first_percent / 100),
+                Constraint::Length(PANE_GAP),
+                Constraint::Fill(1),
+            ])
+            .areas(area);
+            return (first, second);
+        }
+        let [first, _, second] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(PANE_GAP),
+            Constraint::Length(area.height * self.stacked_percent / 100),
+        ])
+        .areas(area);
+        (first, second)
+    }
+}
+
 pub struct Modal<'a> {
     pub title: &'a str,
     pub width_percent: u16,

@@ -2,6 +2,7 @@
 //! store. Like `/memory`, every read and change runs on a task of its own and
 //! lands on a later tick, so the loop never waits on the database or on git.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use caudra_agent::session::control::LearnerControl;
 use caudra_config::LearningTarget;
 use caudra_providers::Message;
 use caudra_storage::StateDir;
-use caudra_storage::learning::{LearningStore, StoredEdit};
+use caudra_storage::learning::{DREAM, LEARN, LearningStore, StoredEdit};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::sessions::SessionError;
 use tracing::warn;
@@ -32,7 +33,10 @@ use crate::components::learn_inspector::{LearnAction, LearnRun, LearnSnapshot, O
 use crate::components::side_transcript::SideAction;
 use crate::repaint::{Cadence, Dirty};
 
+/// The newest runs of each kind `/learn` reads.
 const RUN_LIMIT: usize = 50;
+/// The span the daily caps count runs over.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub(crate) const OFF_HERE: &str = "Learning is off in this session";
 pub(crate) const RUN_STARTED: &str = "Learning run requested";
 pub(crate) const DREAM_STARTED: &str = "Dream requested";
@@ -381,8 +385,11 @@ impl App {
 }
 
 fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, SessionError> {
-    let runs = store
-        .runs(&project, RUN_LIMIT)?
+    let mut runs = store.kind_runs(&project, LEARN, RUN_LIMIT)?;
+    runs.extend(store.kind_runs(&project, DREAM, RUN_LIMIT)?);
+    runs.sort_by_key(|run| Reverse(run.id));
+    let day_from = now_ms() - DAY_MS;
+    let runs = runs
         .into_iter()
         .map(|run| {
             Ok(LearnRun {
@@ -395,6 +402,8 @@ fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, Session
         .collect::<Result<_, SessionError>>()?;
     Ok(LearnSnapshot {
         state: store.project(&project)?,
+        learner_runs_in_day: store.kind_since(&project, LEARN, day_from)?,
+        dreams_in_day: store.kind_since(&project, DREAM, day_from)?,
         project,
         runs,
     })

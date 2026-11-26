@@ -2556,7 +2556,7 @@ impl App {
             return None;
         }
         if self.learn_inspector.is_open() {
-            self.learn_inspector.scroll(delta);
+            self.learn_inspector.scroll_at(pos, delta);
             return None;
         }
         if self.system_prompt_modal.is_open() {

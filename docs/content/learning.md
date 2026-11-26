@@ -170,14 +170,17 @@ While a [decision endpoint](/docs/providers/#decision-endpoints) is active, the 
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
 
-`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons. A line under each run counts the learner's items: proposed, applied, already written, conflicted because the file changed, and dropped, by reason. It also counts the digest items the pre-screen screened out, and a dream's failed operations and the proposals awaiting review.
+`/learn` lists the project's runs, newest first, one row each. A row shows when the run started, `learn` for a learner run or `dream` for a dream, and the outcome. A dream that changed notes reads `dreamed`, and a run that changed nothing reads `no changes`. The header counts the learner runs and dreams of the past day against their daily caps.
+
+The selected run's detail sits beside the list, or under it in a narrow terminal. It shows the model, the tokens and how long the run took, then the summary. A count line follows with the items proposed, applied, already written, conflicted because the file changed, and screened out by the pre-screen, a dream's failed operations, the proposals awaiting review, and the dropped items by kind. The run's changes come next, then each dropped item with its reason.
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Select a run, which opens under its row |
+| `↑` / `↓` | Select a run |
 | `←` / `→` | Select a change in that run |
 | `t` / `Enter` | Open the selected run's transcript |
-| `n` | Run now, ignoring the message count and the spacing between runs |
+| `f` | Show all runs, only learner runs, or only dreams |
+| `n` | Run the learner now, ignoring the message count and the spacing between runs |
 | `d` | Dream now, without waiting for the session to go idle |
 | `u` | Revert the selected change, or the whole dream operation it belongs to |
 | `U` | Revert every operation of the selected dream run, leaving skills alone |

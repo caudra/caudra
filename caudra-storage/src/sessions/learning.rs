@@ -408,6 +408,24 @@ impl LearningStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The project's runs of `kind`, newest first.
+    pub fn kind_runs(
+        &self,
+        project: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<LearningRun>, SessionError> {
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM learning_runs WHERE project = ?1 AND kind = ?2 \
+             ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let rows = statement.query_map(
+            params![project, kind, i64::try_from(limit).unwrap_or(i64::MAX)],
+            run_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The project's newest run of `kind`.
     pub fn last_run(&self, project: &str, kind: &str) -> Result<Option<LearningRun>, SessionError> {
         Ok(self
@@ -954,5 +972,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.kind_since(PROJECT, LEARN, NOW_MS).unwrap(), counted);
+    }
+
+    #[test_case(LEARN ; "learner_runs")]
+    #[test_case(DREAM ; "dreams")]
+    fn runs_of_one_kind_leave_the_other_out(kind: &str) {
+        let (_temp, store) = store();
+        for kind in [LEARN, DREAM] {
+            let begun = store
+                .begin(PROJECT, OWNER, NOW_MS, LEASE_MS, FIRST_FROM_MS, kind, None)
+                .unwrap()
+                .unwrap();
+            store
+                .finish(PROJECT, OWNER, begun.id, NOW_MS, &finished(None))
+                .unwrap();
+        }
+
+        let runs = store.kind_runs(PROJECT, kind, 10).unwrap();
+
+        assert_eq!(
+            runs.iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
+            [kind]
+        );
     }
 }
