@@ -17,6 +17,10 @@ export const DRAWING_LIMITS = {
   points: 10_000,
   /** The longest text or link, in UTF-8 bytes, as the `drawing` module bounds texts. */
   textBytes: 64 * 1024,
+  /** The least and most line height a text may have, set or worked out from its height, in font
+   * sizes: around the 1.15 to 1.25 the pinned fonts use. */
+  leastLineHeight: 0.5,
+  lineHeight: 5,
   /** The longest frame name, in UTF-16 units: the pinned version shortens a name to fit its frame in
    * time that grows with the square of its length. */
   frameName: 1_000,
@@ -71,8 +75,16 @@ export const DRAWING_COSTS = {
   freedrawCrossing: 0.00015,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
-  /** One character of text, or of an embed's link, which labels its box. */
+  /** One character of text, of a frame's name, or of the label an embed's box draws. */
   character: 1,
+  /** One line of text, which the pinned version draws with a call of its own. */
+  textLine: 3,
+  /** One pixel of a character's glyph, a square of its font size at the picture's scale. */
+  glyphPixel: 0.0005,
+  /** Rewriting one arrow binding of the schema 0.18.1 and older write. */
+  bindingRepair: 30,
+  /** One point of the element such a binding names, which the rewrite tests one by one. */
+  bindingPoint: 6,
   /** The square of a frame name's length, which the pinned version measures prefix by prefix. */
   frameNameSquared: 0.08,
   /** One scene unit a fill pattern scans across, per pass: the pinned rough.js steps one unit at a time. */
@@ -88,5 +100,5 @@ export const DRAWING_COSTS = {
   /** One pixel a fill or stroke covers. */
   coverPixel: 0.0005,
   /** One pixel an embedded image decodes to. */
-  imagePixel: 0.012,
+  imagePixel: 0.02,
 } as const

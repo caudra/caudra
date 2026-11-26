@@ -3,13 +3,14 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useResolvedTheme } from "#web/components/theme"
 import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile } from "@/drawing/file"
-import { openDrawing } from "@/drawing/scene"
+import { openDrawing, readOnlyReasons } from "@/drawing/scene"
 import { mediaKey, type DrawingMedia } from "@/media/model"
 import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
-import { drawingPicture, EmptyDrawing, NotDrawn, pictureKey, usePicture, VIEW_PIXELS } from "./drawing-render"
+import { drawingPicture, EmptyDrawing, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { EMPTY_DRAWING, LOADING_DRAWING, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
 import { ZoomControls } from "./zoom-controls"
 
@@ -69,7 +70,8 @@ export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; 
   const empty = failure instanceof EmptyDrawing
   const refusal = opened && "refused" in opened ? opened.refused : failure instanceof NotDrawn ? failure.message : null
   const error = read?.key === key && "error" in read ? read.error : failure !== null && !empty && refusal === null ? mediaError(failure) : null
-  const readOnly = drawing ? [...(item.source.type === "media" ? [STORED_VERSION] : []), ...drawing.readOnly] : []
+  const drawn = picture === null || url === undefined ? null : pictureLeftOut(images.peek(picture))
+  const readOnly = drawing ? [...(item.source.type === "media" ? [STORED_VERSION] : []), ...(drawn ? readOnlyReasons(drawing, drawn) : drawing.readOnly)] : []
   const status = error ?? (refusal !== null ? shownAsText(refusal) : readOnly.length > 0 ? readOnlyText(readOnly) : "")
   const retry = () => {
     setRead(null)

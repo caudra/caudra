@@ -1,16 +1,18 @@
-import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
+import type { ExcalidrawElement, NonDeletedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { BinaryFiles } from "@excalidraw/excalidraw/types"
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react"
 
 import { readDrawing, type DrawingTarget } from "@/drawing/file"
 import { DRAWING_LIMITS } from "@/drawing/limits"
-import { capped, openDrawing, overBudget, type OpenedDrawing } from "@/drawing/scene"
+import { kindOf, textOf, type Fields } from "@/drawing/restore"
+import { capped, omissions, openDrawing, overBudget, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
 import { pictureScale } from "@/drawing/work"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
 import { mediaRequest } from "./client"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
-import { BUSY, EMPTY_DRAWING, NO_EXPORT, RESTORE_CUTS } from "./drawing-words"
+import { undecodedImages } from "./drawing-images"
+import { BUSY, EMPTY_DRAWING, NO_EXPORT, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
 import { images } from "./image-store"
 
 declare const __DRAWING_ASSETS__: string
@@ -20,6 +22,8 @@ declare global {
     /** Where the Excalidraw package reads its fonts from. */
     EXCALIDRAW_ASSET_PATH?: string | string[]
   }
+  /** How many elements the package's renderer failed to paint, which its patch counts. */
+  var __excalidrawPaintErrors: number | undefined
 }
 
 /** The pixels a viewer's picture of a drawing holds at most, which drawing it within the limits a
@@ -38,9 +42,12 @@ const MIN_ATTACHED_SIDE = 256
 const MAX_WAITING = 8
 /** The elements a reason names before it counts the rest. */
 const MAX_NAMED_ELEMENTS = 5
+/** How far the scale the export asks for may pass the one the estimate priced, for rounding. */
+const PRICED_SCALE_SLACK = 1.01
 const KEY_PREFIX = "drawing:"
+const TEXT = "text"
 const NO_UNSUBSCRIBE = () => {}
-const NO_OMISSIONS: readonly string[] = []
+const NOTHING_LEFT_OUT: LeftOutCounts = new Map()
 
 type Excalidraw = typeof import("@excalidraw/excalidraw")
 
@@ -58,6 +65,12 @@ export interface PictureOptions {
 /** A drawing that opened to draw. */
 export type DrawableDrawing = Extract<OpenedDrawing, { scene: unknown }>
 
+/** A picture of a drawing, and what it draws in place of what it leaves out. */
+interface Picture {
+  blob: Blob
+  leftOut: LeftOutCounts
+}
+
 /** Why a drawing that opened draws no picture after all, as a reason a sentence ends with. */
 export class NotDrawn extends Error {}
 
@@ -71,8 +84,8 @@ export class EmptyDrawing extends Error {
 let excalidraw: Promise<Excalidraw> | null = null
 let queue: Promise<unknown> = Promise.resolve()
 let waiting = 0
-/** What each picture shows as empty boxes, kept as long as the page keeps the picture. */
-const omissions = new WeakMap<Blob, readonly string[]>()
+/** What each picture draws in place of what it leaves out, kept as long as the page keeps the picture. */
+const leftOuts = new WeakMap<Blob, LeftOutCounts>()
 
 /** The Excalidraw package, loaded once, which reads its fonts from this page's assets. It forgets
  * every family whose files this page does not serve, Xiaolai among them, so it never asks for one
@@ -100,23 +113,51 @@ function servedHere(url: URL | string): boolean {
   )
 }
 
-/** A PNG of `scene` as the package restores it. Throws `NotDrawn` when restore would leave out an
- * element the file draws or the package fails, and `EmptyDrawing` when nothing is left to draw:
- * the export restores the scene again and deletes elements too small to see and texts with no text. */
-async function picture({ scene: { elements, background, files } }: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Blob> {
-  const { exportScene, getNonDeletedElements, isInvisiblySmallElement, restoreElements } = await loadExcalidraw()
-  const kept = await inPackage(() => getNonDeletedElements(restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings: true })))
-  const lost = lostElements(elements, kept)
+/** A PNG of `drawing` as the package's export draws it, and what it draws in place of what it leaves
+ * out: what `openDrawing` found, and the images this browser does not decode whole. The elements
+ * reach the package as the file holds them, deleted ones left out, and are restored here with the
+ * options the export restores them with, so both keep the same elements. Throws `NotDrawn` when
+ * restore would leave out an element the file draws, the export would draw at a larger scale than
+ * the estimate priced, or the package fails or fails to draw an element, and `EmptyDrawing` when
+ * nothing is left to draw. */
+async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Picture> {
+  const { elements, background, files, images, area } = drawing.scene
+  const { exportScene, restoreElements } = await loadExcalidraw()
+  const restored = await inPackage(() => restoreElements(elements as unknown as readonly ExcalidrawElement[], null, { deleteInvisibleElements: true }))
+  const lost = lostElements(elements, restored)
   if (lost) throw new NotDrawn(lost)
-  if (kept.every((element) => isInvisiblySmallElement(element) || (element.type === "text" && element.text === ""))) throw new EmptyDrawing()
-  const scale = (width: number, height: number) => pictureScale(width, height, pixels, side, enlarge)
-  return inPackage(() =>
+  if (restored.every((element) => element.isDeleted)) throw new EmptyDrawing()
+  const undecoded = await undecodedImages(drawing.scene)
+  const shown: Record<string, ImageFile> = Object.create(null)
+  let unread = 0
+  for (const [id, { elements: showing }] of images) {
+    if (undecoded.has(id)) unread += showing
+    else shown[id] = files[id]
+  }
+  const priced = camera ? pictureScale(camera.width, camera.height, pixels) : pictureScale(area.width, area.height, DRAWING_LIMITS.pixels)
+  const scale = (width: number, height: number) => {
+    const drawn = pictureScale(width, height, pixels, side, enlarge)
+    if (!(drawn <= priced * PRICED_SCALE_SLACK)) throw new NotDrawn(UNPRICED_SCALE)
+    return drawn
+  }
+  const failures = paintFailures()
+  const blob = await inPackage(() =>
     exportScene({
       type: "png",
-      data: { elements: kept, appState: { viewBackgroundColor: background }, files: files as BinaryFiles },
+      data: { elements: elements as unknown as readonly NonDeletedExcalidrawElement[], appState: { viewBackgroundColor: background }, files: shown as unknown as BinaryFiles },
       config: camera ? { theme, scale, padding: 0, x: camera.x, y: camera.y, width: camera.width, height: camera.height } : { theme, scale },
     })
   )
+  if (paintFailures() !== failures) throw new NotDrawn(PAINT_FAILED)
+  const leftOut = new Map(drawing.leftOut)
+  if (unread > 0) leftOut.set("unread", (leftOut.get("unread") ?? 0) + unread)
+  return { blob, leftOut }
+}
+
+/** How many elements the package failed to paint since the page loaded, as the patch of its
+ * renderer counts them: it logs each such error and draws on without the element. */
+function paintFailures(): number {
+  return globalThis.__excalidrawPaintErrors ?? 0
 }
 
 /** What `step` gives, or `NotDrawn` with why the package failed it, which drawing again would not change. */
@@ -124,24 +165,32 @@ async function inPackage<T>(step: () => T | Promise<T>): Promise<T> {
   try {
     return await step()
   } catch (error) {
+    if (error instanceof NotDrawn) throw error
     throw new NotDrawn(`${NO_EXPORT}: ${capped(error instanceof Error ? error.message : String(error))}`)
   }
 }
 
-/** Why restore leaving `kept` of `elements` loses some the file draws, naming a few, or null. */
-function lostElements(elements: DrawableDrawing["scene"]["elements"], kept: readonly ExcalidrawElement[]): string | null {
-  const drawn = elements.filter((element) => !element.isDeleted)
-  const lost = drawn.length - kept.length
-  if (lost <= 0) return null
-  const keptIds = new Set(kept.map(({ id }) => id))
-  const named = drawn.flatMap(({ id }) => (typeof id === "string" && !keptIds.has(id) ? [JSON.stringify(capped(id))] : [])).slice(0, MAX_NAMED_ELEMENTS)
-  const rest = lost - named.length
-  return `${RESTORE_CUTS} ${lost === 1 ? "1 element" : `${lost} elements`}${named.length > 0 ? `: ${named.join(", ")}` : ""}${named.length > 0 && rest > 0 ? `, and ${rest} more` : ""}`
+/** Why restoring `elements` as `restored` loses some the file draws, naming a few, or null. Restore
+ * drops an element it cannot read, renames one whose id an earlier one holds, and deletes texts
+ * with no text and elements too small to see. Of those it deletes, only a text with text is lost:
+ * the rest draw nothing. */
+function lostElements(elements: readonly Fields[], restored: readonly ExcalidrawElement[]): string | null {
+  const dropped = elements.length - restored.length
+  const ids = new Set<unknown>(restored.map(({ id }) => id))
+  const lost =
+    dropped > 0
+      ? elements.filter(({ id }) => typeof id === "string" && id !== "" && !ids.has(id))
+      : elements.filter((element, index) => restored[index].isDeleted && kindOf(element) === TEXT && textOf(element) !== "")
+  const count = dropped > 0 ? dropped : lost.length
+  if (count === 0) return null
+  const named = lost.flatMap(({ id }) => (typeof id === "string" ? [JSON.stringify(capped(id))] : [])).slice(0, MAX_NAMED_ELEMENTS)
+  const rest = count - named.length
+  return `${RESTORE_CUTS} ${count === 1 ? "1 element" : `${count} elements`}${named.length > 0 ? `: ${named.join(", ")}` : ""}${named.length > 0 && rest > 0 ? `, and ${rest} more` : ""}`
 }
 
 /** `draw` once every drawing queued before it has drawn, so the page answers between them, or never
  * once `callers` aborts first. At most `MAX_WAITING` drawings wait at once. */
-function inTurn(draw: () => Promise<Blob>, callers: AbortSignal): Promise<Blob> {
+function inTurn(draw: () => Promise<Picture>, callers: AbortSignal): Promise<Picture> {
   if (waiting >= MAX_WAITING) return Promise.reject(new Error(BUSY))
   waiting++
   let counted = true
@@ -172,17 +221,17 @@ export function drawingPicture(hash: string, drawing: DrawableDrawing, options: 
   return images.read(
     pictureKey(hash, options),
     async (callers) => {
-      const blob = await inTurn(() => picture(drawing, options), callers)
-      omissions.set(blob, drawing.omitted)
+      const { blob, leftOut } = await inTurn(() => picture(drawing, options), callers)
+      leftOuts.set(blob, leftOut)
       return { blob, etag: null }
     },
     { signal }
   )
 }
 
-/** What the picture `blob` shows as empty boxes. */
-export function pictureOmissions(blob: Blob | undefined): readonly string[] {
-  return (blob && omissions.get(blob)) ?? NO_OMISSIONS
+/** What the picture `blob` draws in place of what it leaves out. */
+export function pictureLeftOut(blob: Blob | undefined): LeftOutCounts {
+  return (blob && leftOuts.get(blob)) ?? NOTHING_LEFT_OUT
 }
 
 /** The drawing `item` shows, opened to draw, and the hash of its file. Throws `NotDrawn` for a
@@ -209,7 +258,7 @@ export async function attachedPicture(item: DrawingMedia, target: DrawingTarget,
   const { hash, drawing } = await drawableItem(item, target)
   for (let side = ATTACHED_SIDE; ; side = Math.floor(side * ATTACHED_SHRINK)) {
     const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1 })
-    if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: drawing.omitted }
+    if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: omissions(pictureLeftOut(blob)) }
   }
 }
 

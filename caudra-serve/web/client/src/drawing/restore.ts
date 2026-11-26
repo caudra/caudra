@@ -1,0 +1,195 @@
+/** What the pinned Excalidraw's restore makes of an element before a picture draws it: the defaults
+ * it fills in, the legacy fields it reads, the elements it deletes as too small to see, and which
+ * elements draw which texts as their labels. Each function takes elements whose fields
+ * `openDrawing` has checked. */
+
+export type Fields = Readonly<Record<string, unknown>>
+export type Point = readonly number[]
+
+/** An element's area once restore normalizes it, and its points, relative to `left` and `top`'s origin. */
+export interface Box {
+  left: number
+  top: number
+  width: number
+  height: number
+  points: readonly Point[]
+}
+
+const DEFAULT_STROKE_WIDTH = 2
+const DEFAULT_FONT_SIZE = 20
+/** A sticky note is at least this wide and tall, and this tall when nothing sets its height. */
+const STICKY_NOTE_MIN_SIZE = 75
+const STICKY_NOTE_SIZE = 250
+/** Restore deletes an arrow of two points closer than this to each other either way. */
+const INVISIBLE_ARROW = 0.1
+const CARRIAGE_RETURN = 13
+const LINE_FEED = 10
+const TEXT = "text"
+const ARROW = "arrow"
+const LINE_TYPE = "line"
+const LEGACY_LINE = "draw"
+const STICKY_NOTE = "stickynote"
+const LABEL_ENTRY = "text"
+/** The types restore reads the points of before it knows whether they are too small to see. */
+const POINTED: ReadonlySet<string> = new Set([LINE_TYPE, ARROW, "freedraw"])
+const PATHS: ReadonlySet<string> = new Set([LINE_TYPE, LEGACY_LINE, ARROW, "freedraw"])
+/** The types that draw a placeholder instead of their labels. */
+const PAGES: ReadonlySet<string> = new Set(["iframe", "embeddable"])
+const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
+
+export function kindOf(element: Fields): string {
+  return typeof element.type === "string" ? element.type : ""
+}
+
+export function numberOf(value: unknown): number {
+  return typeof value === "number" ? value : 0
+}
+
+export function isFields(value: unknown): value is Fields {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+export function strokeWidthOf(element: Fields): number {
+  return numberOf(element.strokeWidth) || DEFAULT_STROKE_WIDTH
+}
+
+/** The text a text element draws: restore makes anything else empty. */
+export function textOf(element: Fields): string {
+  return typeof element.text === "string" ? element.text : ""
+}
+
+/** The font size of a text: the one its legacy `font` names, else its own, else the default. */
+export function fontSizeOf(element: Fields): number {
+  const size = typeof element.font === "string" ? legacyFontSize(element.font) : element.fontSize
+  return typeof size === "number" && Number.isFinite(size) ? size : DEFAULT_FONT_SIZE
+}
+
+/** The size the first word of a legacy `font` such as `20px Virgil` names, or NaN unless it is a
+ * decimal number of pixels. */
+export function legacyFontSize(font: string): number {
+  const [size] = font.split(" ")
+  return /^\d+(\.\d+)?px$/.test(size) ? Number(size.slice(0, -2)) : Number.NaN
+}
+
+/** A text's line height: its own when it sets one, else what its height gives each line, else null
+ * for its font's own, which the pinned fonts keep between 1.15 and 1.25. */
+export function lineHeightOf(element: Fields): number | null {
+  if (element.lineHeight) return numberOf(element.lineHeight)
+  if (!element.height) return null
+  const detected = numberOf(element.height) / lineCount(textOf(element)) / fontSizeOf(element)
+  return Number.isFinite(detected) && detected > 0 ? detected : null
+}
+
+/** The lines `text` draws in: restore and the renderer break it at each CR LF, CR, and LF. */
+export function lineCount(text: string): number {
+  let lines = 1
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    if (code === CARRIAGE_RETURN) {
+      lines++
+      if (text.charCodeAt(index + 1) === LINE_FEED) index++
+    } else if (code === LINE_FEED) lines++
+  }
+  return lines
+}
+
+/** Whether restore deletes `element` as too small to see, read from its fields as the file holds
+ * them: a path of fewer than two points, an arrow whose two points meet, or anything else that is
+ * exactly zero across and down. */
+export function invisiblySmall(element: Fields): boolean {
+  const type = kindOf(element)
+  if (!POINTED.has(type)) return element.width === 0 && element.height === 0
+  const points = pointsOf(element)
+  if (points.length < 2) return true
+  if (type !== ARROW || points.length !== 2) return false
+  const [[x1, y1], [x2, y2]] = points
+  return Math.abs(x1 - x2) < INVISIBLE_ARROW && Math.abs(y1 - y2) < INVISIBLE_ARROW
+}
+
+/** Whether a picture draws `element`: restore keeps it, as it deletes elements too small to see and
+ * texts with no text. */
+export function drawn(element: Fields): boolean {
+  return !element.isDeleted && !invisiblySmall(element) && !(kindOf(element) === TEXT && textOf(element) === "")
+}
+
+export function pointsOf(element: Fields): readonly Point[] {
+  return Array.isArray(element.points) ? (element.points as Point[]) : []
+}
+
+/** The area restore gives `element`: sizes made positive, a sticky note grown to its least size,
+ * and a path measured from its points, made up from its size when it holds fewer than two. */
+export function boxOf(element: Fields): Box {
+  const type = kindOf(element)
+  const x = numberOf(element.x)
+  const y = numberOf(element.y)
+  if (PATHS.has(type)) {
+    const held = pointsOf(element)
+    const points = held.length < 2 && type !== "freedraw" ? [[0, 0], [numberOf(element.width), numberOf(element.height)]] : held
+    if (points.length === 0) return { left: x, top: y, width: 0, height: 0, points }
+    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const [px, py] of points) {
+      left = Math.min(left, px)
+      top = Math.min(top, py)
+      right = Math.max(right, px)
+      bottom = Math.max(bottom, py)
+    }
+    return { left: x + left, top: y + top, width: right - left, height: bottom - top, points }
+  }
+  const width = numberOf(element.width)
+  const height = numberOf(element.height)
+  const box = { left: Math.min(x, x + width), top: Math.min(y, y + height), width: Math.abs(width), height: Math.abs(height), points: [] }
+  if (type !== STICKY_NOTE) return box
+  const declared = numberOf(element.baseHeight ?? element.maxHeight ?? element.height)
+  const baseHeight = Math.max(declared || box.height || STICKY_NOTE_SIZE, STICKY_NOTE_MIN_SIZE)
+  return { ...box, width: Math.max(box.width, STICKY_NOTE_MIN_SIZE), height: Math.max(box.height, baseHeight) }
+}
+
+/** How a picture draws the elements it draws: each element's count of times, in the order of
+ * `elements`, and which ids name which drawn element. The renderer skips a text whose container it
+ * draws, then draws each element and the element its first `text` entry in `boundElements` names,
+ * but for web embeds, which draw a placeholder instead. Restore renames every later element that
+ * reuses an id, so an id names its first element. */
+export function drawCounts(elements: readonly Fields[]): { counts: Map<Fields, number>; byId: ReadonlyMap<string, Fields> } {
+  const live = elements.filter((element) => !element.isDeleted)
+  const seen = new Set<unknown>()
+  const byId = new Map<string, Fields>()
+  for (const element of live) {
+    if (!element.id || seen.has(element.id)) continue
+    seen.add(element.id)
+    if (typeof element.id === "string" && drawn(element)) byId.set(element.id, element)
+  }
+  const counts = new Map<Fields, number>()
+  for (const element of live) if (drawn(element)) counts.set(element, 0)
+  for (const element of counts.keys()) {
+    if (skipped(element, byId)) continue
+    counts.set(element, (counts.get(element) ?? 0) + 1)
+    const label = PAGES.has(kindOf(element)) ? undefined : byId.get(firstLabelId(element) ?? "")
+    if (label) counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return { counts, byId }
+}
+
+/** Whether the renderer skips `element` as a label of an element it draws. */
+function skipped(element: Fields, byId: ReadonlyMap<string, Fields>): boolean {
+  return kindOf(element) === TEXT && typeof element.containerId === "string" && element.containerId !== "" && byId.has(element.containerId)
+}
+
+/** The id of the first `text` entry in an element's bound elements, or null. */
+export function firstLabelId(element: Fields): string | null {
+  if (element.boundElementIds || !Array.isArray(element.boundElements)) return null
+  const entry = (element.boundElements as Fields[]).find((bound) => bound.type === LABEL_ENTRY)
+  return typeof entry?.id === "string" && entry.id !== "" ? entry.id : null
+}
+
+/** The ids of the texts `element` lists as its labels. */
+export function labelIds(element: Fields): string[] {
+  if (element.boundElementIds || !Array.isArray(element.boundElements)) return []
+  return (element.boundElements as Fields[]).flatMap((bound) => (bound.type === LABEL_ENTRY && typeof bound.id === "string" ? [bound.id] : []))
+}
+
+/** Whether a picture clips `element` to a frame it draws, which leaves it out of the picture's bounds. */
+export function framed(element: Fields, byId: ReadonlyMap<string, Fields>): boolean {
+  if (FRAMES.has(kindOf(element)) || typeof element.frameId !== "string") return false
+  const frame = byId.get(element.frameId)
+  return frame !== undefined && FRAMES.has(kindOf(frame))
+}

@@ -3,17 +3,26 @@ import { readFileSync } from "node:fs"
 
 import { DRAWING_LIMITS } from "./limits"
 import {
-  AI_FRAMES,
   BYTE_ORDER,
+  CROP,
   CROWDED,
+  FONT_SIZE,
+  IMAGE_SCALE,
+  LEGACY_FONT,
   leftOutText,
+  LINE_HEIGHT,
   LONG_NAME,
   LONG_TEXT,
+  NO_POINTS,
+  NO_SIZE,
   NOT_DRAWING,
+  omissions,
   openDrawing,
   OTHER_BINDINGS,
   OTHER_FILL,
+  OTHER_STROKE,
   OUT_OF_BOUNDS,
+  readOnlyReasons,
   ROUGHNESS,
   STROKE_WIDTH,
   TOO_COMPLEX,
@@ -21,11 +30,16 @@ import {
   TOO_LONG,
   TOO_MANY_ELEMENTS,
   TOO_MANY_POINTS,
+  TWO_LABELS,
+  UNACCEPTED,
   UNADDRESSED,
+  UNDRAWN_LABEL,
   UNKNOWN_TYPES,
+  type ImageFile,
   type LeftOut,
   type OpenedDrawing
 } from "./scene"
+import { drawingWork } from "./work"
 
 /** A file excalidraw.com saved on 2026-11-25, which the `drawing` module's tests read too. */
 const EXCALIDRAW_COM = readFileSync(new URL("../../../../../caudra-agent/src/code/drawing/testdata/excalidraw-com.excalidraw", import.meta.url), "utf8")
@@ -46,18 +60,34 @@ const REFUSALS: Readonly<Record<string, string>> = {
   strokeWidth: STROKE_WIDTH,
   roughness: ROUGHNESS,
   fillStyle: OTHER_FILL,
+  strokeStyle: OTHER_STROKE,
   textBytes: LONG_TEXT,
   frameName: LONG_NAME,
   bindings: CROWDED,
+  legacyFont: LEGACY_FONT,
+  lineHeight: LINE_HEIGHT,
+  noSize: NO_SIZE,
+  twoLabels: TWO_LABELS,
+  imageScale: IMAGE_SCALE,
   work: TOO_COMPLEX
 }
 const OPENS = "opens"
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
+const LABEL = { id: "label", type: "text", x: 10, y: 10, width: 80, height: 25, text: "hi", containerId: "box" }
 const PICTURE = { ...BOX, id: "picture", type: "image", fileId: "photo" }
-/** A PNG's signature and header, declaring 2 by 1 pixels. */
-const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAA="
-const HELD_IMAGE = { id: "photo", mimeType: "image/png", dataURL: PNG_URL }
+/** A whole PNG of 2 by 1 pixels. */
+const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
+const HELD_IMAGE: ImageFile = { id: "photo", mimeType: "image/png", dataURL: PNG_URL }
 const GENERATED_PAGE = { generationData: { status: "done", html: "<p>hi</p>" } }
+const PROTOTYPE_NAMES = ["__proto__", "constructor", "toString"]
+/** A GIF of a 1 by 1 screen whose one frame is 4,000 by 4,001 pixels. */
+const GIF_FRAME_PAST_SCREEN = Buffer.from([...Buffer.from("GIF89a"), 1, 0, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 0xa0, 0x0f, 0xa1, 0x0f, 0, 2, 1, 0, 0, 0x3b])
+/** A PNG of 1 by 1 pixels with an APNG frame of 4,001 by 4,000 pixels after its header. */
+const APNG_FRAME_PAST_CANVAS = (() => {
+  const png = Buffer.from(pngURL(1, 1).slice(PNG_URL.indexOf(",") + 1), "base64")
+  const frame = [...big32(26), ...Buffer.from("fcTL"), ...big32(0), ...big32(4_001), ...big32(4_000), ...big32(0), ...big32(0), 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]
+  return Buffer.concat([png.subarray(0, 33), Buffer.from(frame), png.subarray(33)])
+})()
 
 interface LimitCase {
   name: string
@@ -67,6 +97,7 @@ interface LimitCase {
   bytes?: number
   expect: string
   omitted?: Partial<Record<LeftOut, number>>
+  total?: number
 }
 
 function drawing(elements: unknown[], fields: Record<string, unknown> = {}): string {
@@ -83,28 +114,48 @@ function scene(text: string) {
   return result
 }
 
-/** `value` with each `{ repeat, times }` in it replaced by `times` copies of `repeat` joined. */
+/** `value` with each `{ repeat, times }` in it replaced by `times` copies of `repeat` joined: a text
+ * repeated, or the items of a list repeated in order, spliced into the list that holds them. */
 function expanded(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(expanded)
+  if (Array.isArray(value)) return value.flatMap((item) => (repeat(item) && Array.isArray(item.repeat) ? (expanded(item) as unknown[]) : [expanded(item)]))
   if (typeof value !== "object" || value === null) return value
-  if ("repeat" in value && "times" in value && typeof value.times === "number") {
+  if (repeat(value)) {
     const repeated = expanded(value.repeat)
     return typeof repeated === "string" ? repeated.repeat(value.times) : Array.from({ length: value.times }, () => repeated).flat()
   }
   return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, expanded(field)]))
 }
 
+function repeat(value: unknown): value is { repeat: unknown; times: number } {
+  return typeof value === "object" && value !== null && "repeat" in value && "times" in value && typeof value.times === "number"
+}
+
+/** A PNG whose chunks run whole, declaring `width` by `height` pixels, with `data` bytes of image
+ * data that the gate never inflates. */
+function pngURL(width: number, height: number, data = 1): string {
+  const chunk = (type: string, body: number[]) => [...big32(body.length), ...[...type].map((character) => character.charCodeAt(0)), ...body, 0, 0, 0, 0]
+  const header = chunk("IHDR", [...big32(width), ...big32(height), 8, 6, 0, 0, 0])
+  const bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...header, ...big32(data), 0x49, 0x44, 0x41, 0x54]
+  return `data:image/png;base64,${Buffer.concat([Buffer.from(bytes), Buffer.alloc(data + 4), Buffer.from(chunk("IEND", []))]).toString("base64")}`
+}
+
+function big32(value: number): number[] {
+  return [value >>> 24, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]
+}
+
 test("a drawing excalidraw.com saves opens whole and writable, sticky note and bindings included", () => {
-  const { scene: shown, readOnly, omitted } = scene(EXCALIDRAW_COM)
+  const { scene: shown, readOnly, leftOut } = scene(EXCALIDRAW_COM)
   expect(readOnly).toEqual([])
-  expect(omitted).toEqual([])
+  expect(omissions(leftOut)).toEqual([])
   expect(shown.elements.map((element) => element.type)).toEqual(["rectangle", "text", "stickynote", "text", "arrow"])
   expect(shown.background).toBe("#ffffff")
 })
 
 test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))("%s gives what the drawing module expects", (_, limitCase) => {
-  const text = `${limitCase.prefix ?? ""}${drawing(expanded(limitCase.elements) as unknown[], { files: expanded(limitCase.files ?? {}) })}`
+  const elements = expanded(limitCase.elements) as Record<string, unknown>[]
+  const text = `${limitCase.prefix ?? ""}${drawing(elements, { files: expanded(limitCase.files ?? {}) })}`
   const result = opened(limitCase.bytes === undefined ? text : text.padEnd(limitCase.bytes))
+  if (limitCase.total !== undefined) expect(drawingWork(elements, new Map(), DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
   if (limitCase.expect !== OPENS) {
     if (!("refused" in result)) throw new Error("the file opened")
     expect(result.refused).toContain(REFUSALS[limitCase.expect])
@@ -112,14 +163,29 @@ test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))(
   }
   if ("refused" in result) throw new Error(result.refused)
   const omitted = Object.entries(limitCase.omitted ?? {}).map(([kind, count]) => leftOutText(kind as LeftOut, count))
-  expect(result.omitted).toEqual(omitted)
-  expect(result.readOnly).toEqual(expect.arrayContaining(omitted))
+  expect(omissions(result.leftOut)).toEqual(omitted)
+  expect(readOnlyReasons(result)).toEqual(expect.arrayContaining(omitted))
 })
 
 test("the shared limit cases refuse past every limit the gate refuses for", () => {
   const refused = new Set(LIMIT_CASES.map((limitCase) => limitCase.expect))
   expect(Object.keys(REFUSALS).filter((reason) => !refused.has(reason))).toEqual([])
-  expect(Object.keys(REFUSALS).filter((reason) => !(reason in DRAWING_LIMITS))).toEqual(["byteOrderMark", "unknownType", "fillStyle"])
+  expect(Object.keys(REFUSALS).filter((reason) => !(reason in DRAWING_LIMITS))).toEqual([
+    "byteOrderMark",
+    "unknownType",
+    "fillStyle",
+    "strokeStyle",
+    "legacyFont",
+    "noSize",
+    "twoLabels",
+    "imageScale"
+  ])
+})
+
+test("the work threshold's neighbours price either side of it", () => {
+  const totals = LIMIT_CASES.flatMap(({ total }) => (total === undefined ? [] : [total]))
+  expect(totals.filter((total) => total <= DRAWING_LIMITS.work)).toHaveLength(1)
+  expect(totals.filter((total) => total > DRAWING_LIMITS.work)).toHaveLength(1)
 })
 
 test.each([
@@ -134,17 +200,137 @@ test.each([
   expect(result.refused).toStartWith(reason)
 })
 
-test("element types the pinned editor drops keep the whole drawing from drawing, named a few at a time", () => {
-  const kinds = ["widget", "gizmo", "z".repeat(300), "b", "c", "a"]
-  const result = opened(drawing([BOX, ...kinds.map((type, index) => ({ ...BOX, id: `${index}`, type }))]))
-  expect(result).toEqual({ refused: `${UNKNOWN_TYPES}: "a", "b", "c", "gizmo", "widget", and 1 more` })
-  const long = opened(drawing([{ ...BOX, type: "z".repeat(300) }]))
-  expect(long).toEqual({ refused: `${UNKNOWN_TYPES}: "${"z".repeat(200)}…"` })
+test("element types the pinned editor drops keep the whole drawing from drawing, a few named in the order the file holds them", () => {
+  const kinds = ["widget", "gizmo", "z".repeat(300), "b", "c", "a", "widget"]
+  const result = opened(drawing([BOX, ...kinds.map((type, index) => ({ ...BOX, id: `${index}`, type })), { ...BOX, id: "n", type: 1 }]))
+  expect(result).toEqual({ refused: `${UNKNOWN_TYPES}: "widget", "gizmo", "${"z".repeat(200)}…", "b", "c", and 2 more` })
 })
 
 test("a refusal names the element by its id, cut short", () => {
   expect(opened(drawing([{ ...BOX, id: "x".repeat(300), strokeWidth: -1 }]))).toEqual({ refused: `element "${"x".repeat(200)}…" ${STROKE_WIDTH}` })
   expect(opened(drawing([{ ...BOX, id: 7, roughness: 11 }]))).toEqual({ refused: `element without an id ${ROUGHNESS}` })
+})
+
+test.each([["constructor"], ["__proto__"], ["dashdot"], [1], [["dashed"]]])("a stroke style the pinned version does not draw, such as %p, keeps the drawing from opening", (strokeStyle) => {
+  expect(opened(drawing([{ ...BOX, strokeStyle }, { ...BOX, id: "big", width: 40_000, height: 40_000, fillStyle: "hachure", backgroundColor: "#000" }]))).toEqual({
+    refused: `element "box" ${OTHER_STROKE}`
+  })
+})
+
+test.each([
+  ["isDeleted", BOX, "yes"],
+  ["strokeColor", BOX, { r: 0 }],
+  ["groupIds", BOX, [1]],
+  ["frameId", BOX, 1],
+  ["roundness", BOX, { type: "constructor" }],
+  ["roundness", BOX, "round"],
+  ["boundElements", BOX, "text"],
+  ["boundElements", BOX, [{ id: 1, type: "text" }]],
+  ["boundElementIds", BOX, [{}]],
+  ["font", LABEL, null],
+  ["fontFamily", LABEL, "Virgil"],
+  ["lineHeight", LABEL, "1.25"],
+  ["containerId", LABEL, 5],
+  ["fileId", PICTURE, 5],
+  ["crop", PICTURE, { x: 0, y: 0, width: "2", height: 1 }],
+  ["elbowed", { ...BOX, type: "arrow", points: [[0, 0], [1, 1]] }, "yes"],
+  ["startBinding", { ...BOX, type: "arrow", points: [[0, 0], [1, 1]] }, { elementId: 7 }],
+  ["pressures", { ...BOX, type: "freedraw", points: [[0, 0], [1, 1]] }, [0.5, 2]],
+  ["strokeOptions", { ...BOX, type: "freedraw", points: [[0, 0], [1, 1]] }, { streamline: -1 }]
+])("an element whose %s holds a value of another type keeps the drawing from opening", (key, element, value) => {
+  expect(opened(drawing([{ ...element, [key]: value }]))).toEqual({ refused: `element "${element.id}" has a ${key} ${UNACCEPTED}` })
+})
+
+test("a deleted element keeps to the bounds of a drawn one, as an editor restores it too", () => {
+  expect(opened(drawing([BOX, { ...BOX, id: "gone", x: 1e9, isDeleted: true }]))).toEqual({ refused: `element "gone" ${OUT_OF_BOUNDS}` })
+  expect(opened(drawing([BOX, { ...BOX, id: "gone", type: "line", isDeleted: true }]))).toEqual({ refused: `element "gone" ${NO_POINTS}` })
+})
+
+test.each([
+  ["a legacy font that does not start with its size", { font: "Virgil 20px" }, LEGACY_FONT],
+  ["a legacy font of no size", { font: "0px Virgil" }, FONT_SIZE],
+  ["a font size of zero", { fontSize: 0 }, FONT_SIZE],
+  ["a line height past the most", { lineHeight: DRAWING_LIMITS.lineHeight + 0.5 }, LINE_HEIGHT],
+  ["a line height below the least", { lineHeight: 1e-9 }, LINE_HEIGHT],
+  ["a height that gives a line height past the most", { height: 20 * DRAWING_LIMITS.lineHeight + 1, fontSize: 20 }, LINE_HEIGHT],
+  ["no size", { width: 0, height: 0 }, NO_SIZE]
+])("a text with %s keeps the drawing from opening", (_, fields, reason) => {
+  expect(opened(drawing([{ ...LABEL, containerId: null, ...fields }]))).toEqual({ refused: `element "label" ${reason}` })
+})
+
+test("a text's legacy font sets the size it draws at", () => {
+  const big = { ...LABEL, containerId: null, text: "W".repeat(50) }
+  const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), DRAWING_LIMITS.pixels).total
+  expect(work({ font: "300px Virgil", fontSize: 1 })).toBe(work({ fontSize: 300 }))
+  expect(work({ fontSize: 300 })).toBeGreaterThan(work({ fontSize: 1 }))
+})
+
+test("an empty text of no size, which restore deletes and nothing draws, still opens", () => {
+  expect(scene(drawing([BOX, { ...LABEL, containerId: null, text: "", width: 0, height: 0 }])).leftOut.size).toBe(0)
+})
+
+test.each([
+  ["two texts that name it", [{ ...BOX, boundElements: [{ type: "text", id: "label" }] }, LABEL, { ...LABEL, id: "other" }]],
+  ["two texts it lists", [{ ...BOX, boundElements: [{ type: "text", id: "label" }, { type: "text", id: "other" }] }, { ...LABEL, containerId: null }, { ...LABEL, id: "other", containerId: null }]]
+])("a container with %s keeps the drawing from opening, as a picture draws only the first", (_, elements) => {
+  expect(opened(drawing(elements))).toEqual({ refused: `element "box" ${TWO_LABELS}` })
+})
+
+test("a text whose container draws no label keeps the drawing from opening, and one whose container is gone draws on its own", () => {
+  expect(opened(drawing([BOX, LABEL]))).toEqual({ refused: `element "label" ${UNDRAWN_LABEL}` })
+  expect(omissions(scene(drawing([{ ...BOX, isDeleted: true }, LABEL, { ...LABEL, id: "other" }])).leftOut)).toEqual([])
+  expect(scene(drawing([{ ...BOX, boundElements: [{ type: "text", id: "label" }] }, LABEL])).readOnly).toEqual([])
+})
+
+test("ids named like the fields of every object read as any other id", () => {
+  const elements = PROTOTYPE_NAMES.flatMap((id) => [
+    { ...BOX, id, boundElements: [{ type: "text", id: `${id}-label` }] },
+    { ...LABEL, id: `${id}-label`, containerId: id }
+  ])
+  expect(scene(drawing(elements)).readOnly).toEqual([])
+})
+
+test.each(PROTOTYPE_NAMES)("an image the file does not hold under the id %s shows as an empty box", (fileId) => {
+  const { scene: shown, leftOut } = scene(drawing([{ ...PICTURE, fileId }]))
+  expect(omissions(leftOut)).toEqual([leftOutText("elsewhere", 1)])
+  expect(Object.keys(shown.files)).toEqual([])
+  expect(shown.files[fileId]).toBeUndefined()
+})
+
+test("an image the file holds under the id __proto__ draws, from a dictionary without a prototype that holds only what the pin reads", () => {
+  const files = { ["__proto__"]: { ...HELD_IMAGE, id: "__proto__", created: 1, nested: { dataURL: "/same.png" } } }
+  const { scene: shown, leftOut } = scene(drawing([{ ...PICTURE, fileId: "__proto__" }], { files }))
+  expect(omissions(leftOut)).toEqual([])
+  expect(Object.getPrototypeOf(shown.files)).toBeNull()
+  expect(Object.entries(shown.files)).toEqual([["__proto__", { id: "__proto__", mimeType: "image/png", dataURL: PNG_URL }]])
+})
+
+test("an image file every element names is read once", () => {
+  const url = pngURL(1000, 1000, 1_500_000)
+  const elements = Array.from({ length: 4_000 }, (_, index) => ({ ...PICTURE, id: `${index}`, fileId: "__proto__", width: 1, height: 1 }))
+  const { leftOut, scene: shown } = scene(drawing(elements, { files: { ["__proto__"]: { ...HELD_IMAGE, dataURL: url } } }))
+  expect(omissions(leftOut)).toEqual([])
+  expect(shown.images.get("__proto__")).toEqual({ pixels: 1_000_000, elements: 4_000 })
+})
+
+test.each([
+  ["a GIF whose frame reaches past its screen", `data:image/gif;base64,${GIF_FRAME_PAST_SCREEN.toString("base64")}`],
+  ["an APNG whose frame reaches past its canvas", `data:image/png;base64,${APNG_FRAME_PAST_CANVAS.toString("base64")}`]
+])("%s is priced at the frame's size", (_, dataURL) => {
+  expect(omissions(scene(drawing([PICTURE], { files: { photo: { ...HELD_IMAGE, dataURL } } })).leftOut)).toEqual([leftOutText("large", 1)])
+})
+
+test.each([
+  ["a scale past flipping", { scale: [2000, 2000] }, IMAGE_SCALE],
+  ["a scale that is no pair", { scale: [1] }, IMAGE_SCALE],
+  ["a crop past its pixels", { crop: { x: 1, y: 0, width: 2, height: 1 } }, CROP]
+])("an image with %s keeps the drawing from opening", (_, fields, reason) => {
+  expect(opened(drawing([{ ...PICTURE, ...fields }], { files: { photo: HELD_IMAGE } }))).toEqual({ refused: `element "picture" ${reason}` })
+})
+
+test("an image flipped and cropped within its pixels draws", () => {
+  const text = drawing([{ ...PICTURE, scale: [-1, 1], crop: { x: 1, y: 0, width: 1, height: 1 } }], { files: { photo: HELD_IMAGE } })
+  expect(omissions(scene(text).leftOut)).toEqual([])
 })
 
 test.each([
@@ -153,13 +339,12 @@ test.each([
   ["a format version that is text", drawing([BOX], { version: "v".repeat(300) }), [`it is format version "${"v".repeat(200)}…", and this build writes only version 2`]],
   ["a format version that is a list", drawing([BOX], { version: [2] }), ["it is format version a list, and this build writes only version 2"]],
   ["a format version that is an object", drawing([BOX], { version: { major: 2 } }), ["it is format version an object, and this build writes only version 2"]],
-  ["0.18.1 bindings", drawing([BOX, { ...BOX, id: "arrow", type: "arrow", startBinding: { elementId: "box", focus: 0, gap: 1 } }]), [OTHER_BINDINGS]],
+  ["0.18.1 bindings", drawing([BOX, { ...BOX, id: "arrow", type: "arrow", points: [[0, 0], [1, 1]], startBinding: { elementId: "box", focus: 0, gap: 1 } }]), [OTHER_BINDINGS]],
   ["an element without an id", drawing([{ ...BOX, id: "" }]), [UNADDRESSED]],
   ["two elements with one id", drawing([BOX, BOX]), [UNADDRESSED]],
-  ["an AI frame", drawing([BOX, { ...BOX, id: "ai", type: "magicframe" }]), [AI_FRAMES]],
   [
     "every problem",
-    drawing([BOX, { ...BOX, startBinding: { elementId: "box", gap: 1 } }], { version: "2" }),
+    drawing([BOX, { ...BOX, type: "arrow", points: [[0, 0], [1, 1]], startBinding: { elementId: "box", gap: 1 } }], { version: "2" }),
     ['it is format version "2", and this build writes only version 2', OTHER_BINDINGS, UNADDRESSED]
   ]
 ])("a drawing with %s draws but stays read-only", (_, text, reasons) => {
@@ -176,9 +361,9 @@ test("a format version nested past any stack opens without throwing", () => {
 })
 
 test("a drawing that holds its images draws them, typed as their bytes are", () => {
-  const { scene: shown, omitted, readOnly } = scene(drawing([PICTURE], { files: { photo: { ...HELD_IMAGE, mimeType: "image/svg+xml", dataURL: PNG_URL.replace("image/png", "image/svg+xml") } } }))
-  expect(shown.files).toEqual({ photo: HELD_IMAGE })
-  expect(omitted).toEqual([])
+  const { scene: shown, leftOut, readOnly } = scene(drawing([PICTURE], { files: { photo: { ...HELD_IMAGE, mimeType: "image/svg+xml", dataURL: PNG_URL.replace("image/png", "image/svg+xml") } } }))
+  expect(Object.entries(shown.files)).toEqual([["photo", HELD_IMAGE]])
+  expect(omissions(leftOut)).toEqual([])
   expect(readOnly).toEqual([])
 })
 
@@ -187,19 +372,21 @@ test.each([
   ["without an address", { id: "photo", mimeType: "image/png" }, "elsewhere"],
   ["that is no object", "photo", "elsewhere"],
   ["as SVG", { ...HELD_IMAGE, dataURL: "data:image/svg+xml;base64,PHN2Zy8+" }, "unread"],
-  ["of bytes that are no image", { ...HELD_IMAGE, dataURL: "data:image/png;base64,AAAAAAAAAAAAAAAA" }, "unread"]
+  ["of bytes that are no image", { ...HELD_IMAGE, dataURL: "data:image/png;base64,AAAAAAAAAAAAAAAA" }, "unread"],
+  ["as a PNG header alone", { ...HELD_IMAGE, dataURL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAA=" }, "unread"],
+  ["as a PNG cut short", { ...HELD_IMAGE, dataURL: PNG_URL.slice(0, -8) }, "unread"]
 ] as const)("an image the file holds %s shows as an empty box, said so, and never reaches the picture", (_, image, kind) => {
-  const { scene: shown, omitted, readOnly } = scene(drawing([PICTURE, { ...PICTURE, id: "again" }], { files: { photo: image } }))
-  expect(shown.files).toEqual({})
-  expect(omitted).toEqual([leftOutText(kind, 2)])
-  expect(readOnly).toEqual([leftOutText(kind, 2)])
+  const result = scene(drawing([PICTURE, { ...PICTURE, id: "again" }], { files: { photo: image } }))
+  expect(Object.keys(result.scene.files)).toEqual([])
+  expect(omissions(result.leftOut)).toEqual([leftOutText(kind, 2)])
+  expect(readOnlyReasons(result)).toEqual([leftOutText(kind, 2)])
 })
 
 test("a deleted image needs no file", () => {
-  expect(scene(drawing([BOX, { ...PICTURE, isDeleted: true }])).omitted).toEqual([])
+  expect(scene(drawing([BOX, { ...PICTURE, isDeleted: true }])).leftOut.size).toBe(0)
 })
 
-test("web embeds show as empty boxes without the data an editor would render, and AI frames stay read-only", () => {
+test("web embeds show as empty boxes without the data an editor would render, AI frames as plain frames, and each is counted", () => {
   const embeds = [
     { ...BOX, id: "page", type: "iframe", customData: GENERATED_PAGE },
     { ...BOX, id: "site", type: "embeddable", link: "https://example.com", customData: GENERATED_PAGE },
@@ -207,14 +394,15 @@ test("web embeds show as empty boxes without the data an editor would render, an
     { ...BOX, id: "gone", type: "iframe", isDeleted: true, customData: GENERATED_PAGE },
     { ...BOX, customData: { note: "kept" } }
   ]
-  const { scene: shown, omitted, readOnly } = scene(drawing(embeds))
-  expect(omitted).toEqual([leftOutText("embeds", 2)])
-  expect(readOnly).toEqual([AI_FRAMES, leftOutText("embeds", 2)])
-  expect(JSON.stringify(shown.elements)).not.toContain("generationData")
-  expect(shown.elements.at(-1)).toMatchObject({ customData: { note: "kept" } })
+  const result = scene(drawing(embeds))
+  expect(omissions(result.leftOut)).toEqual([leftOutText("embeds", 2), leftOutText("aiFrames", 1)])
+  expect(readOnlyReasons(result)).toEqual([leftOutText("embeds", 2), leftOutText("aiFrames", 1)])
+  expect(JSON.stringify(result.scene.elements)).not.toContain("generationData")
+  expect(result.scene.elements.map(({ id }) => id)).toEqual(["page", "site", "ai", "box"])
+  expect(result.scene.elements.at(-1)).toMatchObject({ customData: { note: "kept" } })
 })
 
 test("a drawing without settings draws on white, and one with a canvas colour draws on it", () => {
-  expect(scene(JSON.stringify({ type: "excalidraw", elements: [BOX] })).scene).toMatchObject({ background: "#ffffff", files: {} })
+  expect(scene(JSON.stringify({ type: "excalidraw", elements: [BOX] })).scene.background).toBe("#ffffff")
   expect(scene(drawing([BOX], { appState: { viewBackgroundColor: "#fdf6e3" } })).scene.background).toBe("#fdf6e3")
 })

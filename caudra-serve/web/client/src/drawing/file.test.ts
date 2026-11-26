@@ -72,9 +72,10 @@ test("a file keeps its byte order mark, which keeps it from opening as the drawi
   expect(openDrawing(file.text, file.bytes)).toEqual({ refused: BYTE_ORDER })
 })
 
-test("a file at the drawing limit reads whole", async () => {
-  const { send } = server({ file: { body: " ".repeat(DRAWING_LIMITS.bytes), hash: OTHER } })
-  expect((await readDrawing(FILE_ITEM, TARGET, send)).bytes).toBe(DRAWING_LIMITS.bytes)
+test("a file at the drawing limit reads whole, and one a byte longer does not read", async () => {
+  const read = (bytes: number) => readDrawing(FILE_ITEM, TARGET, server({ file: { body: " ".repeat(bytes), hash: OTHER } }).send)
+  expect((await read(DRAWING_LIMITS.bytes)).bytes).toBe(DRAWING_LIMITS.bytes)
+  await expect(read(DRAWING_LIMITS.bytes + 1)).rejects.toThrow(TOO_LARGE_FILE)
 })
 
 test("a file past the drawing limit stops reading there and does not read as a drawing", async () => {

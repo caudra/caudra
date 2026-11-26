@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from "react"
 
 import { useNear } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
+import { omissions } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import { mediaError } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
-import { CARD_PIXELS, EmptyDrawing, itemPicture, NotDrawn, pictureKey, pictureOmissions, usePicture } from "./drawing-render"
+import { CARD_PIXELS, EmptyDrawing, itemPicture, NotDrawn, pictureKey, pictureLeftOut, usePicture } from "./drawing-render"
 import { LOADING_DRAWING, notDrawn, RETRY } from "./drawing-words"
 import { images } from "./image-store"
 
@@ -24,7 +25,7 @@ export default function DrawingThumbnail({ item, hash }: { item: DrawingMedia; h
   const options = { theme, pixels: CARD_PIXELS, camera: item.camera }
   const key = pictureKey(hash, options)
   const url = usePicture(key)
-  const omitted = url === undefined ? [] : pictureOmissions(images.peek(key))
+  const omitted = url === undefined ? [] : omissions(pictureLeftOut(images.peek(key)))
   const [failure, setFailure] = useState<{ key: string; error: unknown } | null>(null)
   const [attempt, setAttempt] = useState(0)
   const shown = useRef({ item, options })

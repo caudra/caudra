@@ -5,6 +5,8 @@ export const RETRY = "Retry"
 export const BUSY = "Too many drawings are waiting to be drawn."
 export const RESTORE_CUTS = "this Excalidraw version would leave out"
 export const NO_EXPORT = "this Excalidraw version could not draw it"
+export const PAINT_FAILED = "this Excalidraw version failed to draw some of its elements"
+export const UNPRICED_SCALE = "this Excalidraw version would draw it larger than this build estimated"
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {

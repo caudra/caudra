@@ -1,19 +1,22 @@
-import { imageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
+import { boxOf, drawCounts, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
 const OUTLINED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "frame", "magicframe"])
 const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "line", "draw", "freedraw"])
 const LINEAR: ReadonlySet<string> = new Set(["line", "draw", "arrow"])
-const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
+/** Each frame type and the name a picture gives a frame that names none. */
+const FRAME_NAMES: ReadonlyMap<string, string> = new Map([["frame", "Frame"], ["magicframe", "AI Frame"]])
 const FREEDRAW = "freedraw"
 const TEXT = "text"
 const IMAGE = "image"
+const ARROW = "arrow"
+const IFRAME = "iframe"
 const EMBEDDABLE = "embeddable"
+const ELEMENT_COSTS: ReadonlyMap<string, number> = new Map(Object.entries(DRAWING_COSTS.element))
 /** The fill patterns rough.js draws line by line, with the passes each takes. */
-const PATTERN_PASSES: Readonly<Record<string, number>> = { hachure: 1, "cross-hatch": 2, zigzag: 2 }
+const PATTERN_PASSES: ReadonlyMap<string, number> = new Map([["hachure", 1], ["cross-hatch", 2], ["zigzag", 2]])
+const DASH_PERIODS: ReadonlyMap<string, number> = new Map([["dashed", 16], ["dotted", 7.5]])
 const TRANSPARENT = "transparent"
-/** The stroke width restore gives an element that sets none. */
-const DEFAULT_STROKE_WIDTH = 2
 /** rough.js spaces fill lines four stroke widths apart, and never closer than this. */
 const GAP_PER_STROKE_WIDTH = 4
 const MIN_GAP = 0.1
@@ -25,19 +28,32 @@ const SCAN_EDGES = 4
 const LOOP_DISTANCE = 8
 /** A freehand stroke is about this many stroke widths wide. */
 const FREEDRAW_WIDTH = 5
-const DASH_PERIODS: Readonly<Record<string, number>> = { dashed: 16, dotted: 7.5 }
 /** How much `pictureScale` shrinks a scale at a time until the rounded picture fits. */
 const SHRINK = 0.995
-
-type Fields = Readonly<Record<string, unknown>>
+/** The margin the pinned export leaves on each side of a whole drawing, in scene units. */
+const EXPORT_PADDING = 10
+/** The labels a picture draws on an iframe's box, and on an embed's that has no link. */
+const IFRAME_LABEL = "IFrame element"
+const EMPTY_EMBED_LABEL = "Empty Web-Embed"
+/** An embed's label is at least its box's width over this in font size. */
+const EMBED_LABEL_SHRINK = 30
+const FRAME_NAME_SIZE = 14
+/** A segment of an elbow arrow within this of level or upright counts as at right angles. */
+const ELBOW_TOLERANCE = 1
+/** How often a picture restores its drawn elements: once to see what restore keeps, once in the
+ * export. An editor restores the whole file once more. */
+const PICTURE_RESTORES = 2
+const BINDINGS = ["startBinding", "endBinding"]
 
 /** What a share of a drawing's cost goes to, as a reason names it. */
-export type WorkPart = "elements" | "points" | "text" | "fill patterns" | "dashed outlines" | "outlines" | "overlapping fills" | "images"
+export type WorkPart = "elements" | "points" | "text" | "fill patterns" | "dashed outlines" | "outlines" | "overlapping fills" | "images" | "arrow bindings"
 
-/** A drawing's estimated cost to draw, in microseconds, and the part that costs the most. */
+/** A drawing's estimated cost to draw, in microseconds, the part that costs the most, and the area
+ * of the scene, margins included, whose picture it prices. */
 export interface Work {
   total: number
   largest: WorkPart
+  area: Frame
 }
 
 /** An area of the scene a picture frames. */
@@ -48,66 +64,111 @@ export interface Frame {
   height: number
 }
 
-interface Shape {
-  type: string
-  element: Fields
-  left: number
-  top: number
-  width: number
-  height: number
-  points: readonly (readonly number[])[]
-}
+type Add = (part: WorkPart, cost: number) => void
 
-/** What drawing the elements and images of a scene costs at the scale a picture of at most `pixels`
- * draws it at, framed on `frame` or else on the whole drawing. The elements must have passed
- * `openDrawing`'s checks. */
-export function drawingWork(elements: readonly Fields[], files: Fields, pixels: number, frame?: Frame): Work {
-  const shapes = elements.filter((element) => !element.isDeleted).map(shapeOf)
-  const { width: frameWidth, height: frameHeight } = frame ?? sceneBounds(shapes)
-  const scale = pictureScale(frameWidth, frameHeight, pixels)
+/** What drawing `elements` costs at the scale a picture of at most `pixels` draws them at, framed on
+ * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to. A
+ * picture draws the elements restore keeps, each as often as the renderer draws it, and an editor
+ * restores the deleted ones too. The elements must have passed `openDrawing`'s checks. */
+export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { pixels: number }>, pixels: number, frame?: Frame): Work {
+  const { counts, byId } = drawCounts(elements)
+  const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
+  const scale = pictureScale(area.width, area.height, pixels)
   const parts = new Map<WorkPart, number>([["elements", 0]])
-  const add = (part: WorkPart, cost: number) => parts.set(part, (parts.get(part) ?? 0) + cost)
   const decoded = new Set<string>()
-  for (const shape of shapes) {
-    const { type, element, width, height, points } = shape
-    const strokeWidth = numberOf(element.strokeWidth) || DEFAULT_STROKE_WIDTH
-    const length = LINEAR.has(type) || type === FREEDRAW ? pathLength(points) : OUTLINED.has(type) ? 2 * (width + height) : 0
-    add("elements", (DRAWING_COSTS.element[type] ?? 0) + (element.elbowed === true ? DRAWING_COSTS.elbowRoute : 0))
-    if (LINEAR.has(type)) add("points", points.length * (DRAWING_COSTS.linearPoint + length * scale * DRAWING_COSTS.linearCrossing))
-    if (type === FREEDRAW) {
-      add("points", points.length * (DRAWING_COSTS.freedrawPoint + length * scale * DRAWING_COSTS.freedrawCrossing))
-      add("outlines", 2 * length * scale * DRAWING_COSTS.freedrawPixel)
-      add("overlapping fills", length * scale * Math.max(1, FREEDRAW_WIDTH * strokeWidth * scale) * DRAWING_COSTS.coverPixel)
-    } else if (length > 0) {
-      const drawn = STROKE_PASSES * length * scale
-      add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel)
-      const period = DASH_PERIODS[String(element.strokeStyle)]
-      if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
-    }
-    if (type === TEXT) add("text", textLength(element.text) * DRAWING_COSTS.character)
-    if (type === EMBEDDABLE) add("text", textLength(element.link) * DRAWING_COSTS.character)
-    if (FRAMES.has(type)) add("text", textLength(element.name) ** 2 * DRAWING_COSTS.frameNameSquared)
-    if (type === TEXT || type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
-    if (type === IMAGE && typeof element.fileId === "string" && !decoded.has(element.fileId)) {
-      decoded.add(element.fileId)
-      const file = files[element.fileId]
-      const size = isFields(file) && typeof file.dataURL === "string" ? imageSize(file.dataURL) : null
-      if (size) add("images", size.width * size.height * DRAWING_COSTS.imagePixel)
-    }
-    if (filled(shape)) {
-      add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
-      const passes = PATTERN_PASSES[String(element.fillStyle)]
-      if (passes !== undefined) add("fill patterns", patternCost(shape, strokeWidth, passes, scale))
-    }
+  for (const [element, draws] of counts) {
+    elementWork(element, scale, pixels, (part, cost) => parts.set(part, (parts.get(part) ?? 0) + cost * draws))
+    const fileId = element.fileId
+    if (kindOf(element) !== IMAGE || draws === 0 || typeof fileId !== "string" || decoded.has(fileId)) continue
+    decoded.add(fileId)
+    parts.set("images", (parts.get("images") ?? 0) + (images.get(fileId)?.pixels ?? 0) * DRAWING_COSTS.imagePixel)
   }
+  const opening = restoreWork(elements)
+  const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
+  parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
+  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes)
   const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
   const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
-  return { total, largest }
+  return { total, largest, area }
+}
+
+/** What drawing `element` once costs, added part by part. */
+function elementWork(element: Fields, scale: number, pixels: number, add: Add): void {
+  const type = kindOf(element)
+  const box = boxOf(element)
+  const { width, height, points } = box
+  const strokeWidth = strokeWidthOf(element)
+  const length = LINEAR.has(type) || type === FREEDRAW ? pathLength(points) : OUTLINED.has(type) ? 2 * (width + height) : 0
+  add("elements", ELEMENT_COSTS.get(type) ?? 0)
+  if (LINEAR.has(type)) add("points", points.length * (DRAWING_COSTS.linearPoint + length * scale * DRAWING_COSTS.linearCrossing))
+  if (type === FREEDRAW) {
+    add("points", points.length * (DRAWING_COSTS.freedrawPoint + length * scale * DRAWING_COSTS.freedrawCrossing))
+    add("outlines", 2 * length * scale * DRAWING_COSTS.freedrawPixel)
+    add("overlapping fills", length * scale * Math.max(1, FREEDRAW_WIDTH * strokeWidth * scale) * DRAWING_COSTS.coverPixel)
+  } else if (length > 0) {
+    const drawn = STROKE_PASSES * length * scale
+    add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel)
+    const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
+    if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
+  }
+  if (type === TEXT) add("text", textWork(textOf(element), fontSizeOf(element), scale, pixels))
+  if ((type === IFRAME || type === EMBEDDABLE) && width > 0 && height > 0) {
+    const label = type === IFRAME ? IFRAME_LABEL : typeof element.link === "string" && element.link !== "" ? element.link : EMPTY_EMBED_LABEL
+    add("text", textWork(label, Math.max(Math.min(width / 2, width / label.length), width / EMBED_LABEL_SHRINK), scale, pixels))
+  }
+  const frameName = FRAME_NAMES.get(type)
+  if (frameName !== undefined) {
+    const name = typeof element.name === "string" ? element.name : frameName
+    add("text", name.length ** 2 * DRAWING_COSTS.frameNameSquared + textWork(name, FRAME_NAME_SIZE, scale, pixels))
+  }
+  if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
+  if (filled(type, element, points)) {
+    add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
+    const passes = typeof element.fillStyle === "string" ? PATTERN_PASSES.get(element.fillStyle) : undefined
+    if (passes !== undefined) add("fill patterns", patternCost(box, strokeWidth, passes, scale))
+  }
+}
+
+/** What drawing `text` at `fontSize` costs: each line is drawn on its own, and each character is
+ * priced as a glyph covering its font size squared, up to the whole picture. */
+function textWork(text: string, fontSize: number, scale: number, pixels: number): number {
+  const glyph = Math.min((fontSize * scale) ** 2, pixels)
+  return lineCount(text) * DRAWING_COSTS.textLine + text.length * (DRAWING_COSTS.character + glyph * DRAWING_COSTS.glyphPixel)
+}
+
+/** What restoring `elements` once costs: each binding of the schema 0.18.1 and older writes is
+ * rewritten by testing the arrow's end against the element it names, point by point, and an editor
+ * opening the file routes each elbow arrow whose points are not at right angles again. An id names
+ * the element of the most points that holds it. */
+function restoreWork(elements: readonly Fields[]): { bindings: number; routes: number } {
+  const points = new Map<string, number>()
+  for (const { id, points: held } of elements)
+    if (typeof id === "string") points.set(id, Math.max(points.get(id) ?? 0, Array.isArray(held) ? held.length : 0))
+  let bindings = 0
+  let routes = 0
+  for (const element of elements) {
+    if (kindOf(element) !== ARROW) continue
+    if (element.elbowed) {
+      if (!rightAngled(pointsOf(element))) routes += DRAWING_COSTS.elbowRoute
+      continue
+    }
+    for (const key of BINDINGS) {
+      const binding = element[key]
+      if (!isFields(binding) || binding.mode || typeof binding.elementId !== "string") continue
+      const target = points.get(binding.elementId)
+      if (target !== undefined) bindings += DRAWING_COSTS.bindingRepair + Math.max(1, target) * DRAWING_COSTS.bindingPoint
+    }
+  }
+  return { bindings, routes }
+}
+
+function rightAngled(points: readonly Point[]): boolean {
+  return points.every((point, index) => index === 0 || Math.abs(point[0] - points[index - 1][0]) < ELBOW_TOLERANCE || Math.abs(point[1] - points[index - 1][1]) < ELBOW_TOLERANCE)
 }
 
 /** What a fill pattern costs: rough.js scans the shape a scene unit at a time, a step per gap when
  * the gap is under one, testing each edge, then draws a line per gap. */
-function patternCost({ width, height, points }: Shape, strokeWidth: number, passes: number, scale: number): number {
+function patternCost({ width, height, points }: Box, strokeWidth: number, passes: number, scale: number): number {
   const gap = Math.max(GAP_PER_STROKE_WIDTH * strokeWidth, MIN_GAP)
   const extent = width + height
   const edges = Math.max(SCAN_EDGES, points.length)
@@ -118,9 +179,9 @@ function patternCost({ width, height, points }: Shape, strokeWidth: number, pass
   return passes * (scan + lines + paint)
 }
 
-/** Whether the pinned version fills `shape`: a shape with a background, or a line or freehand
+/** Whether the pinned version fills an element: a shape with a background, or a line or freehand
  * stroke whose ends meet. */
-function filled({ type, element, points }: Shape): boolean {
+function filled(type: string, element: Fields, points: readonly Point[]): boolean {
   const background = element.backgroundColor
   if (!background || background === TRANSPARENT || !FILLED.has(type)) return false
   if (!LINEAR.has(type) && type !== FREEDRAW) return true
@@ -129,27 +190,12 @@ function filled({ type, element, points }: Shape): boolean {
   return Math.hypot(first[0] - last[0], first[1] - last[1]) <= LOOP_DISTANCE
 }
 
-function shapeOf(element: Fields): Shape {
-  const type = typeof element.type === "string" ? element.type : ""
-  const points = Array.isArray(element.points) && (LINEAR.has(type) || type === FREEDRAW) ? (element.points as number[][]) : []
-  const x = numberOf(element.x)
-  const y = numberOf(element.y)
-  if (points.length > 0) {
-    const xs = points.map(([px]) => px)
-    const ys = points.map(([, py]) => py)
-    const [left, top] = [Math.min(...xs), Math.min(...ys)]
-    return { type, element, points, left: x + left, top: y + top, width: Math.max(...xs) - left, height: Math.max(...ys) - top }
-  }
-  const width = numberOf(element.width)
-  const height = numberOf(element.height)
-  return { type, element, points, left: Math.min(x, x + width), top: Math.min(y, y + height), width: Math.abs(width), height: Math.abs(height) }
-}
-
-/** An area within the drawing's bounds: the boxes of its upright elements and the centres of the
- * rest, so the scale it gives is never below the one the picture draws at. */
-function sceneBounds(shapes: readonly Shape[]): Frame {
+/** An area within the bounds the export gives `elements`: the boxes of the upright ones and the
+ * centres of the rest, so the scale it gives is never below the one the picture draws at. */
+function sceneBounds(elements: readonly Fields[]): Frame {
   let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
-  for (const { element, left: x, top: y, width, height } of shapes) {
+  for (const element of elements) {
+    const { left: x, top: y, width, height } = boxOf(element)
     const upright = !numberOf(element.angle)
     const [x1, y1] = upright ? [x, y] : [x + width / 2, y + height / 2]
     const [x2, y2] = upright ? [x + width, y + height] : [x1, y1]
@@ -159,6 +205,10 @@ function sceneBounds(shapes: readonly Shape[]): Frame {
     bottom = Math.max(bottom, y2)
   }
   return right < left ? { x: 0, y: 0, width: 0, height: 0 } : { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+function padded({ x, y, width, height }: Frame): Frame {
+  return { x: x - EXPORT_PADDING, y: y - EXPORT_PADDING, width: width + 2 * EXPORT_PADDING, height: height + 2 * EXPORT_PADDING }
 }
 
 /** The scale a picture of an area `width` by `height` scene units draws at: at most `enlarge`, with
@@ -172,21 +222,9 @@ export function pictureScale(width: number, height: number, pixels: number, side
 }
 
 /** The length of the path through `points`, measured along the axes, which is never shorter. */
-function pathLength(points: readonly (readonly number[])[]): number {
+function pathLength(points: readonly Point[]): number {
   let length = 0
   for (let index = 1; index < points.length; index++)
     length += Math.abs(points[index][0] - points[index - 1][0]) + Math.abs(points[index][1] - points[index - 1][1])
   return length
-}
-
-function textLength(value: unknown): number {
-  return typeof value === "string" ? value.length : 0
-}
-
-function numberOf(value: unknown): number {
-  return typeof value === "number" ? value : 0
-}
-
-function isFields(value: unknown): value is Fields {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

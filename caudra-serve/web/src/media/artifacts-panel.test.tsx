@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
 import { appRouter } from "#web/router"
-import { shownDrawings, STAND_IN_PNG } from "#web/test/excalidraw"
+import { BROKEN_PNG_URL, resetShownDrawings, shownDrawings, STAND_IN_PNG } from "#web/test/excalidraw"
 import { toastsFromNow } from "#web/test/toasts"
 import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
@@ -54,8 +54,7 @@ afterEach(() => {
   globalThis.fetch = realFetch
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
-  shownDrawings.pictures.length = 0
-  delete shownDrawings.pixelBytes
+  resetShownDrawings()
   images.clear()
   setTheme("system")
 })
@@ -190,14 +189,14 @@ test("a workbook attaches the cells its call left, as text", async () => {
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
 })
 
-/** Attaches the drawing whose file holds `elements` from a page in the dark theme, and gives what the
- * draft then holds and the pictures drawn in the drawing's own colours. */
-async function attached(elements: object[]) {
+/** Attaches the drawing whose file holds `elements` and `files` from a page in the dark theme, and
+ * gives what the draft then holds and the pictures drawn in the drawing's own colours. */
+async function attached(elements: object[], files: object = {}) {
   setTheme("dark")
   const drawn = tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
   const { store } = await mount("", [drawn])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
-  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements })) as unknown as typeof fetch
+  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements, files })) as unknown as typeof fetch
   await click(ATTACH_TO_CHAT)
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
   await settled(() => attachments().length > 0)
@@ -228,6 +227,13 @@ test("a drawing attaches with a note on what its picture shows as empty boxes, w
 
   expect(attachments).toMatchObject([{ kind: "image", note }])
   expect(shown()).toMatchObject([{ type: "success", description: note }])
+})
+
+test("a drawing's attach note counts the images this browser could not decode, as its picture left them out", async () => {
+  const photo = { id: "photo", type: "image", width: 100, height: 60, fileId: "photo" }
+  const { attachments } = await attached([photo], { photo: { id: "photo", mimeType: "image/png", dataURL: BROKEN_PNG_URL } })
+
+  expect(attachments).toMatchObject([{ kind: "image", note: pictureNote([leftOutText("unread", 1)]) }])
 })
 
 test("a drawing that does not draw says why it attaches nothing", async () => {

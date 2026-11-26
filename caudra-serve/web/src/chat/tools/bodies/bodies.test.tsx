@@ -40,7 +40,7 @@ import { CARD_PIXELS } from "#web/media/drawing-render"
 import { notDrawn, RETRY } from "#web/media/drawing-words"
 import { UNAVAILABLE } from "#web/media/client"
 import { images } from "#web/media/image-store"
-import { shownDrawings } from "#web/test/excalidraw"
+import { BROKEN_PNG_URL, shownDrawings } from "#web/test/excalidraw"
 import { fakeIntersections, FakeObserver, restoreIntersections } from "#web/test/intersection"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -423,12 +423,16 @@ describe("bodies", () => {
       expect([...container.querySelectorAll("button")].map((found) => found.textContent)).not.toContain(RETRY)
     })
 
-    test("names what its picture shows as empty boxes", async () => {
-      const elsewhere = { photo: { id: "photo", dataURL: "https://example.com/photo.png" } }
-      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, { ...box, id: "picture", type: "image", fileId: "photo" }], files: elsewhere })
+    test("names what its picture shows as empty boxes, images this browser could not decode among them", async () => {
+      const files = {
+        photo: { id: "photo", dataURL: "https://example.com/photo.png" },
+        broken: { id: "broken", dataURL: BROKEN_PNG_URL }
+      }
+      const photos = ["photo", "broken"].map((id) => ({ ...box, id, type: "image", fileId: id }))
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, ...photos], files })
       await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
 
-      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(leftOutText("elsewhere", 1))
+      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(`${leftOutText("elsewhere", 1)}; ${leftOutText("unread", 1)}`)
     })
   })
 

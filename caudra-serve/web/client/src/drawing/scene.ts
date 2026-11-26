@@ -1,5 +1,6 @@
-import { imageSize } from "./image-size"
+import { imageSize, type ImageType } from "./image-size"
 import { DRAWING_LIMITS } from "./limits"
+import { drawCounts, drawn, fontSizeOf, isFields, kindOf, labelIds, legacyFontSize, lineHeightOf, pointsOf, textOf, type Fields } from "./restore"
 import { drawingWork, type Frame } from "./work"
 
 /** The file format version the pinned Excalidraw reads and writes. */
@@ -16,10 +17,19 @@ const PAGES: ReadonlySet<string> = new Set(["iframe", "embeddable"])
 const AI_FRAME = "magicframe"
 const FRAMES: ReadonlySet<string> = new Set(["frame", AI_FRAME])
 const PATHS: ReadonlySet<string> = new Set(["line", "draw", "arrow", "freedraw"])
+/** The paths whose list of points restore reads before anything else: without one it fails. */
+const POINTED: ReadonlySet<string> = new Set(["line", "arrow", "freedraw"])
 const LINEAR: ReadonlySet<string> = new Set(["line", "draw", "arrow"])
 /** The fill styles the pinned version draws. rough.js would draw others it was never meant to. */
 const FILL_STYLES: ReadonlySet<string> = new Set(["hachure", "cross-hatch", "solid", "zigzag"])
-const GEOMETRY = ["x", "y", "width", "height", "angle", "fontSize"]
+/** The stroke styles the pinned version draws. */
+const STROKE_STYLES: ReadonlySet<string> = new Set(["solid", "dashed", "dotted"])
+/** The corner roundings the pinned version draws: legacy, proportional, and adaptive. */
+const ROUNDNESS_TYPES: ReadonlySet<unknown> = new Set([1, 2, 3])
+/** The only scales the pinned version gives an image's sides: as is, or flipped. */
+const FLIPS: ReadonlySet<unknown> = new Set([1, -1])
+const GEOMETRY = ["x", "y", "width", "height", "angle", "fontSize", "baseHeight", "maxHeight"]
+const CROP_FIELDS = ["x", "y", "width", "height"]
 const TEXTS = ["text", "originalText", "link"]
 const BINDING_LISTS = ["boundElements", "boundElementIds"]
 const BINDINGS = ["startBinding", "endBinding"]
@@ -27,6 +37,8 @@ const BINDINGS = ["startBinding", "endBinding"]
 const OTHER_BINDING_FIELDS = ["focus", "gap"]
 const IMAGE = "image"
 const TEXT = "text"
+const ARROW = "arrow"
+const FREEDRAW = "freedraw"
 const BYTE_ORDER_MARK = 0xfeff
 /** The unknown element types a reason names before it counts the rest. */
 const MAX_NAMED_TYPES = 5
@@ -46,6 +58,7 @@ export const NOT_DRAWING = "it is not an Excalidraw drawing"
 export const TOO_MANY_ELEMENTS = `it holds over ${counted(DRAWING_LIMITS.elements)} elements`
 export const UNKNOWN_TYPES = "it holds element types this build does not know"
 export const OUT_OF_BOUNDS = `has a position, size, angle, font size, or point that is not a number within ±${counted(DRAWING_LIMITS.coordinate)}`
+export const NO_POINTS = "has no list of points"
 export const TOO_LONG = `is over ${counted(DRAWING_LIMITS.linearSpan)} units across, which this Excalidraw version does not draw`
 export const STROKE_WIDTH = `has a stroke width outside 0 to ${DRAWING_LIMITS.strokeWidth}`
 export const ROUGHNESS = `has a roughness outside 0 to ${DRAWING_LIMITS.roughness}`
@@ -54,41 +67,100 @@ export const LONG_TEXT = `has a text or link that is not text or is over ${DRAWI
 export const LONG_NAME = `has a name that is not text or is over ${counted(DRAWING_LIMITS.frameName)} characters`
 export const CROWDED = `has over ${counted(DRAWING_LIMITS.bindings)} elements bound to it`
 export const OTHER_FILL = "uses a fill style this Excalidraw version does not draw"
+export const OTHER_STROKE = "uses a stroke style this Excalidraw version does not draw"
+export const UNACCEPTED = "field this build does not accept"
+export const LEGACY_FONT = "has a legacy font that does not start with its size in pixels"
+export const FONT_SIZE = `has a font size of 0 or less, or over ${counted(DRAWING_LIMITS.coordinate)}`
+export const LINE_HEIGHT = `has a line height outside ${DRAWING_LIMITS.leastLineHeight} to ${DRAWING_LIMITS.lineHeight}`
+export const NO_SIZE = "is a text of no size, which this Excalidraw version leaves out"
+export const IMAGE_SCALE = "scales its image other than flipping it, which this build does not draw"
+export const CROP = "crops its image to an area outside it"
+export const TWO_LABELS = "has more than one text as its label, and a picture draws only the first"
+export const UNDRAWN_LABEL = "is a label its container does not draw"
 export const TOO_COMPLEX = "it is too complex to draw, mostly because of its"
 export const UNREADABLE = "it could not be read"
 export const OTHER_BINDINGS = "its arrow bindings use the schema of another Excalidraw version"
 export const UNADDRESSED = "some of its elements have no id or share one"
-export const AI_FRAMES = "it holds AI frames, which this build never edits"
-/** What a picture shows as empty boxes, one and many, by why. */
+/** What a picture draws in place of what it leaves out, one and many, by why. */
 export const LEFT_OUT = {
-  embeds: ["web embed", "web embeds"],
-  elsewhere: ["image the file does not hold", "images the file does not hold"],
-  unread: ["image that is not a PNG, JPEG, GIF, or WebP file", "images that are not PNG, JPEG, GIF, or WebP files"],
-  large: [`image over ${DRAWING_LIMITS.imagePixels / MEGAPIXEL} megapixels`, `images over ${DRAWING_LIMITS.imagePixels / MEGAPIXEL} megapixels`],
+  embeds: ["web embed shows as an empty box", "web embeds show as empty boxes"],
+  aiFrames: ["AI frame shows as a plain frame", "AI frames show as plain frames"],
+  elsewhere: ["image the file does not hold shows as an empty box", "images the file does not hold show as empty boxes"],
+  unread: [
+    "image that is not a whole PNG, JPEG, GIF, or WebP file shows as an empty box",
+    "images that are not whole PNG, JPEG, GIF, or WebP files show as empty boxes",
+  ],
+  large: [
+    `image over ${DRAWING_LIMITS.imagePixels / MEGAPIXEL} megapixels shows as an empty box`,
+    `images over ${DRAWING_LIMITS.imagePixels / MEGAPIXEL} megapixels show as empty boxes`,
+  ],
   past: [
-    `image beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold`,
-    `images beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold`,
+    `image beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold shows as an empty box`,
+    `images beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold show as empty boxes`,
   ],
 } as const
 
-type Fields = Readonly<Record<string, unknown>>
 export type LeftOut = keyof typeof LEFT_OUT
-type ImageGap = Exclude<LeftOut, "embeds">
+/** How many elements a picture draws in place of each kind of what it leaves out, in the order a
+ * note names them. */
+export type LeftOutCounts = ReadonlyMap<LeftOut, number>
+type ImageGap = Extract<LeftOut, "elsewhere" | "unread" | "large" | "past">
+type Check = (value: unknown) => boolean
 
-/** A drawing's scene as the package's own restore takes it: the elements, with embeds stripped of
- * the data an editor would render, the canvas colour, and the images that draw. */
+/** An image as the pinned version reads it from a drawing's files: these fields alone. */
+export interface ImageFile {
+  id: string
+  mimeType: ImageType
+  dataURL: string
+}
+
+/** An image a picture draws: the pixels it decodes to, and how many elements show it. */
+export interface DrawnImage {
+  pixels: number
+  elements: number
+}
+
+/** A drawing's scene as the package's own restore takes it: the elements a picture may draw, with
+ * embeds stripped of the data an editor would render, the canvas colour, the images that draw, and
+ * the area of the scene the estimate priced its picture for. */
 export interface DrawingScene {
   elements: readonly Fields[]
   /** The canvas colour the file sets. */
   background: string
-  /** The images a picture draws, by id, each typed as its bytes are. */
-  files: Fields
+  /** The images a picture draws, by id, in a dictionary without a prototype. */
+  files: Readonly<Record<string, ImageFile>>
+  images: ReadonlyMap<string, DrawnImage>
+  area: Frame
 }
 
 /** A drawing file once opened: its scene, why this build must not write it back, and what a picture
- * of it shows as empty boxes, which the reasons name too; or why it does not draw at all. A picture
- * never leaves anything out without saying so. */
-export type OpenedDrawing = { scene: DrawingScene; readOnly: string[]; omitted: string[] } | { refused: string }
+ * of it draws in place of what it leaves out, which also keeps it from being written back; or why
+ * it does not draw at all. A picture never leaves anything out without saying so. */
+export type OpenedDrawing = { scene: DrawingScene; readOnly: string[]; leftOut: LeftOutCounts } | { refused: string }
+
+/** The type each field restore or the renderer reads must hold, for every element or for the types
+ * named. A missing field always passes. */
+const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
+  ["isDeleted", (value) => value === null || typeof value === "boolean"],
+  ["strokeColor", (value) => !value || typeof value === "string"],
+  ["backgroundColor", (value) => !value || typeof value === "string"],
+  ["groupIds", (value) => value === null || strings(value)],
+  ["frameId", (value) => value === null || typeof value === "string"],
+  ["roundness", (value) => !value || (isFields(value) && ROUNDNESS_TYPES.has(value.type) && (value.value == null || inRange(value.value, 0, DRAWING_LIMITS.coordinate)))],
+  ["boundElements", (value) => value === null || (Array.isArray(value) && value.every((entry) => isFields(entry) && typeof entry.id === "string" && typeof entry.type === "string"))],
+  ["boundElementIds", (value) => !value || strings(value)],
+  ["font", (value) => typeof value === "string", new Set([TEXT])],
+  ["fontFamily", (value) => value === null || typeof value === "number", new Set([TEXT])],
+  ["lineHeight", (value) => !value || typeof value === "number", new Set([TEXT])],
+  ["containerId", (value) => value === null || typeof value === "string", new Set([TEXT])],
+  ["fileId", (value) => value === null || typeof value === "string", new Set([IMAGE])],
+  ["crop", (value) => value === null || (isFields(value) && CROP_FIELDS.every((key) => typeof value[key] === "number")), new Set([IMAGE])],
+  ["elbowed", (value) => value === null || typeof value === "boolean", new Set([ARROW])],
+  ["startBinding", binding, new Set([ARROW])],
+  ["endBinding", binding, new Set([ARROW])],
+  ["pressures", (value) => value === null || (Array.isArray(value) && value.every((pressure) => typeof pressure === "number" && pressure >= 0 && pressure <= 1)), new Set([FREEDRAW])],
+  ["strokeOptions", (value) => value === null || (isFields(value) && inRange(value.streamline, 0, 1)), new Set([FREEDRAW])],
+]
 
 /** The drawing the file `text` of `size` bytes holds, within `DRAWING_LIMITS`. */
 export function openDrawing(text: string, size: number): OpenedDrawing {
@@ -114,68 +186,112 @@ function opened(text: string, size: number): OpenedDrawing {
   if (!Array.isArray(elements)) return { refused: notDrawing("it has no elements list") }
   if (!elements.every(isFields)) return { refused: notDrawing("an element is not a JSON object") }
   if (elements.length > DRAWING_LIMITS.elements) return { refused: TOO_MANY_ELEMENTS }
-  const unknown = [...new Set(elements.map(kindOf).filter((kind) => !KNOWN_TYPES.has(kind)))].sort()
-  if (unknown.length > 0) return { refused: `${UNKNOWN_TYPES}: ${named(unknown)}` }
-  const problem = firstProblem(elements)
+  const problem = unknownTypes(elements) ?? firstProblem(elements) ?? crowdedContainer(elements) ?? labelProblem(elements)
   if (problem) return { refused: problem }
-  const { drawn, gaps } = drawnImages(elements, isFields(files) ? files : {})
+  const images = drawnImages(elements, isFields(files) ? files : {})
+  if ("refused" in images) return images
+  const work = drawingWork(elements, images.images, DRAWING_LIMITS.pixels)
+  if (!withinWork(work.total)) return { refused: `${TOO_COMPLEX} ${work.largest}` }
+  const shown = elements.filter((element) => !element.isDeleted)
   const scene = {
-    elements: elements.map((element) => (PAGES.has(kindOf(element)) || kindOf(element) === AI_FRAME ? withoutCustomData(element) : element)),
+    elements: shown.map((element) => (PAGES.has(kindOf(element)) || kindOf(element) === AI_FRAME ? withoutCustomData(element) : element)),
     background: isFields(appState) && typeof appState.viewBackgroundColor === "string" ? appState.viewBackgroundColor : DEFAULT_BACKGROUND,
-    files: drawn,
+    files: images.files,
+    images: images.images,
+    area: work.area,
   }
-  const tooComplex = overBudget(scene, DRAWING_LIMITS.pixels)
-  if (tooComplex) return { refused: tooComplex }
-  const pages = elements.filter((element) => !element.isDeleted && PAGES.has(kindOf(element))).length
-  const omitted = [...(pages > 0 ? [leftOutText("embeds", pages)] : []), ...[...gaps].map(([gap, count]) => leftOutText(gap, count))]
-  const aiFrames = elements.some((element) => kindOf(element) === AI_FRAME)
-  return { scene, readOnly: [...readOnly(document.version, elements), ...(aiFrames ? [AI_FRAMES] : []), ...omitted], omitted }
+  const leftOut = new Map<LeftOut, number>()
+  const pages = shown.filter((element) => PAGES.has(kindOf(element)) && drawn(element)).length
+  const aiFrames = shown.filter((element) => kindOf(element) === AI_FRAME && drawn(element)).length
+  if (pages > 0) leftOut.set("embeds", pages)
+  if (aiFrames > 0) leftOut.set("aiFrames", aiFrames)
+  for (const [gap, count] of images.gaps) leftOut.set(gap, count)
+  return { scene, readOnly: readOnly(document.version, elements), leftOut }
 }
 
 /** Why a picture of `scene` in at most `pixels`, framed on `frame` or else whole, would take too long
  * to draw, or null. */
-export function overBudget({ elements, files }: DrawingScene, pixels: number, frame?: Frame): string | null {
-  const work = drawingWork(elements, files, pixels, frame)
-  return work.total > DRAWING_LIMITS.work ? `${TOO_COMPLEX} ${work.largest}` : null
+export function overBudget({ elements, images }: DrawingScene, pixels: number, frame?: Frame): string | null {
+  const work = drawingWork(elements, images, pixels, frame)
+  return withinWork(work.total) ? null : `${TOO_COMPLEX} ${work.largest}`
 }
 
-/** How a picture says it shows `count` of what `kind` names as empty boxes. */
+function withinWork(total: number): boolean {
+  return Number.isFinite(total) && total <= DRAWING_LIMITS.work
+}
+
+/** How a picture says what it draws in place of what it leaves out. */
+export function omissions(leftOut: LeftOutCounts): string[] {
+  return [...leftOut].map(([kind, count]) => leftOutText(kind, count))
+}
+
+/** How a picture says it draws `count` of what `kind` names in place of what it leaves out. */
 export function leftOutText(kind: LeftOut, count: number): string {
-  return count === 1 ? `1 ${LEFT_OUT[kind][0]} shows as an empty box` : `${count} ${LEFT_OUT[kind][1]} show as empty boxes`
+  return count === 1 ? `1 ${LEFT_OUT[kind][0]}` : `${count} ${LEFT_OUT[kind][1]}`
 }
 
-/** Why the first element that keeps the drawing from opening does, or null. */
+/** Why the editor must not write `drawing` back once a picture of it leaves out `leftOut`. */
+export function readOnlyReasons(drawing: Extract<OpenedDrawing, { scene: unknown }>, leftOut: LeftOutCounts = drawing.leftOut): string[] {
+  return [...drawing.readOnly, ...omissions(leftOut)]
+}
+
+/** Why the types this build does not know keep the drawing from opening, naming a few in the order
+ * the file holds them and counting the rest, or null. */
+function unknownTypes(elements: readonly Fields[]): string | null {
+  const unknown = new Set<string>()
+  for (const element of elements) if (!KNOWN_TYPES.has(kindOf(element))) unknown.add(kindOf(element))
+  if (unknown.size === 0) return null
+  const shown = [...unknown].slice(0, MAX_NAMED_TYPES).map((kind) => JSON.stringify(capped(kind)))
+  if (unknown.size > MAX_NAMED_TYPES) shown.push(`and ${unknown.size - MAX_NAMED_TYPES} more`)
+  return `${UNKNOWN_TYPES}: ${shown.join(", ")}`
+}
+
+/** Why the first element that keeps the drawing from opening does, or null. Deleted elements are
+ * held to the same bounds: an editor restores them too. */
 function firstProblem(elements: readonly Fields[]): string | null {
   for (const element of elements) {
     const problem = elementProblem(element)
-    if (problem) return problem
+    if (problem) return `element ${quoted(element.id)} ${problem}`
   }
-  return crowdedContainer(elements)
-}
-
-/** Why `element` keeps the drawing from opening, or null. Deleted elements never draw, so only
- * their bindings, which restore still reads, count. */
-function elementProblem(element: Fields): string | null {
-  const who = `element ${quoted(element.id)}`
-  if (BINDING_LISTS.some((key) => Array.isArray(element[key]) && (element[key] as unknown[]).length > DRAWING_LIMITS.bindings))
-    return `${who} ${CROWDED}`
-  if (element.isDeleted) return null
-  const type = kindOf(element)
-  if (GEOMETRY.some((key) => !withinBounds(element[key])) || (PATHS.has(type) && !validPoints(element.points))) return `${who} ${OUT_OF_BOUNDS}`
-  const points = Array.isArray(element.points) ? (element.points as number[][]) : []
-  if (PATHS.has(type) && points.length > DRAWING_LIMITS.points) return `${who} ${TOO_MANY_POINTS}`
-  if (LINEAR.has(type) && linearSpan(element, points) > DRAWING_LIMITS.linearSpan) return `${who} ${TOO_LONG}`
-  if (element.fillStyle && !(typeof element.fillStyle === "string" && FILL_STYLES.has(element.fillStyle))) return `${who} ${OTHER_FILL}`
-  if (!inRange(element.strokeWidth, DRAWING_LIMITS.strokeWidth)) return `${who} ${STROKE_WIDTH}`
-  if (!inRange(element.roughness, DRAWING_LIMITS.roughness)) return `${who} ${ROUGHNESS}`
-  if (TEXTS.some((key) => element[key] != null && !(typeof element[key] === "string" && encoder.encode(element[key]).length <= DRAWING_LIMITS.textBytes)))
-    return `${who} ${LONG_TEXT}`
-  if (FRAMES.has(type) && element.name != null && !(typeof element.name === "string" && element.name.length <= DRAWING_LIMITS.frameName))
-    return `${who} ${LONG_NAME}`
   return null
 }
 
-/** Why the texts that name one container keep the drawing from opening, or null. */
+/** Why `element` keeps the drawing from opening, or null. */
+function elementProblem(element: Fields): string | null {
+  const type = kindOf(element)
+  const untyped = TYPED.find(([key, check, types]) => (types === undefined || types.has(type)) && element[key] !== undefined && !check(element[key]))
+  if (untyped) return `has a ${untyped[0]} ${UNACCEPTED}`
+  if (BINDING_LISTS.some((key) => Array.isArray(element[key]) && (element[key] as unknown[]).length > DRAWING_LIMITS.bindings)) return CROWDED
+  if (GEOMETRY.some((key) => !withinBounds(element[key])) || (PATHS.has(type) && !validPoints(element.points))) return OUT_OF_BOUNDS
+  if (POINTED.has(type) && !Array.isArray(element.points)) return NO_POINTS
+  const points = pointsOf(element)
+  if (PATHS.has(type) && points.length > DRAWING_LIMITS.points) return TOO_MANY_POINTS
+  if (LINEAR.has(type) && linearSpan(element, points) > DRAWING_LIMITS.linearSpan) return TOO_LONG
+  if (element.fillStyle && !(typeof element.fillStyle === "string" && FILL_STYLES.has(element.fillStyle))) return OTHER_FILL
+  if (element.strokeStyle != null && !(typeof element.strokeStyle === "string" && STROKE_STYLES.has(element.strokeStyle))) return OTHER_STROKE
+  if (!inRange(element.strokeWidth, 0, DRAWING_LIMITS.strokeWidth)) return STROKE_WIDTH
+  if (!inRange(element.roughness, 0, DRAWING_LIMITS.roughness)) return ROUGHNESS
+  if (TEXTS.some((key) => element[key] != null && !(typeof element[key] === "string" && encoder.encode(element[key]).length <= DRAWING_LIMITS.textBytes)))
+    return LONG_TEXT
+  if (FRAMES.has(type) && element.name != null && !(typeof element.name === "string" && element.name.length <= DRAWING_LIMITS.frameName)) return LONG_NAME
+  if (type === IMAGE && element.scale && !(Array.isArray(element.scale) && element.scale.length === 2 && element.scale.every((side) => FLIPS.has(side))))
+    return IMAGE_SCALE
+  return type === TEXT ? textProblem(element) : null
+}
+
+/** Why a text keeps the drawing from opening once restore reads its font, or null. */
+function textProblem(element: Fields): string | null {
+  if (typeof element.font === "string" && Number.isNaN(legacyFontSize(element.font))) return LEGACY_FONT
+  const fontSize = fontSizeOf(element)
+  if (!(fontSize > 0 && fontSize <= DRAWING_LIMITS.coordinate)) return FONT_SIZE
+  const lineHeight = lineHeightOf(element)
+  if (lineHeight !== null && !inRange(lineHeight, DRAWING_LIMITS.leastLineHeight, DRAWING_LIMITS.lineHeight)) return LINE_HEIGHT
+  if (!element.isDeleted && element.width === 0 && element.height === 0 && textOf(element) !== "") return NO_SIZE
+  return null
+}
+
+/** Why the texts that name one container keep the drawing from opening, or null: an editor that
+ * opens the file looks each up in its container's list, deleted or not. */
 function crowdedContainer(elements: readonly Fields[]): string | null {
   const texts = new Map<string, number>()
   for (const element of elements) {
@@ -187,54 +303,115 @@ function crowdedContainer(elements: readonly Fields[]): string | null {
   return null
 }
 
+/** Why the texts a picture labels its elements with keep the drawing from opening, or null: a
+ * container named by two texts draws one, and a text whose container lists another draws none. */
+function labelProblem(elements: readonly Fields[]): string | null {
+  const { counts, byId } = drawCounts(elements)
+  const labels = new Map<Fields, Set<Fields>>()
+  const name = (container: Fields | undefined, text: Fields | undefined) => {
+    if (!container || !text || kindOf(text) !== TEXT) return
+    const named = labels.get(container) ?? new Set<Fields>()
+    labels.set(container, named.add(text))
+  }
+  for (const element of counts.keys()) {
+    if (kindOf(element) === TEXT && typeof element.containerId === "string") name(byId.get(element.containerId), element)
+    for (const id of labelIds(element)) name(element, byId.get(id))
+  }
+  for (const [container, named] of labels) if (named.size > 1) return `element ${quoted(container.id)} ${TWO_LABELS}`
+  for (const [element, draws] of counts) if (draws === 0) return `element ${quoted(element.id)} ${UNDRAWN_LABEL}`
+  return null
+}
+
 /** The images the drawn image elements name that a picture draws, each a `data:` URL typed as its
- * bytes are, and how many elements show as empty boxes for each reason. */
-function drawnImages(elements: readonly Fields[], files: Fields): { drawn: Record<string, Fields>; gaps: Map<ImageGap, number> } {
-  const drawn: Record<string, Fields> = {}
-  const refused = new Map<string, ImageGap>()
+ * bytes are, the pixels each decodes to and the elements that show it, and how many elements show
+ * as empty boxes for each reason; or why a crop keeps the drawing from opening. Each file is read
+ * once, in the order elements first name them, which is the order they take the drawing's pixels in. */
+function drawnImages(elements: readonly Fields[], files: Fields): { files: Record<string, ImageFile>; images: Map<string, DrawnImage>; gaps: Map<ImageGap, number> } | { refused: string } {
+  const read = new Map<string, { gap: ImageGap } | { file: ImageFile; width: number; height: number }>()
+  const dictionary: Record<string, ImageFile> = Object.create(null)
+  const images = new Map<string, DrawnImage>()
   const gaps = new Map<ImageGap, number>()
   let pixels = 0
   for (const element of elements) {
-    if (element.isDeleted || kindOf(element) !== IMAGE) continue
+    if (kindOf(element) !== IMAGE || !drawn(element)) continue
     const id = typeof element.fileId === "string" ? element.fileId : ""
-    if (!Object.hasOwn(drawn, id) && !refused.has(id)) {
-      const file = Object.hasOwn(files, id) ? files[id] : null
-      const url = isFields(file) && typeof file.dataURL === "string" && file.dataURL.startsWith(DATA_URL) ? file.dataURL : null
-      const size = url === null ? null : imageSize(url)
-      const decoded = size ? size.width * size.height : 0
-      const gap = !url ? "elsewhere" : !size ? "unread" : decoded > DRAWING_LIMITS.imagePixels ? "large" : pixels + decoded > DRAWING_LIMITS.drawingImagePixels ? "past" : null
-      if (gap) refused.set(id, gap)
-      else if (url && size && isFields(file)) {
-        pixels += decoded
-        drawn[id] = { ...file, mimeType: size.type, dataURL: `${DATA_URL}${size.type}${url.slice(url.indexOf(BASE64_MARK))}` }
+    let image = read.get(id)
+    if (!image) {
+      image = imageFile(id, files, pixels)
+      read.set(id, image)
+      if ("file" in image) {
+        pixels += image.width * image.height
+        dictionary[id] = image.file
+        images.set(id, { pixels: image.width * image.height, elements: 0 })
       }
     }
-    const gap = refused.get(id)
-    if (gap) gaps.set(gap, (gaps.get(gap) ?? 0) + 1)
+    if ("gap" in image) {
+      gaps.set(image.gap, (gaps.get(image.gap) ?? 0) + 1)
+      continue
+    }
+    if (!cropWithin(element.crop, image)) return { refused: `element ${quoted(element.id)} ${CROP}` }
+    const shown = images.get(id)
+    if (shown) shown.elements++
   }
-  return { drawn, gaps }
+  return { files: dictionary, images, gaps }
+}
+
+/** The image the file holds under `id`, once `pixels` are taken by images before it, or why it
+ * shows as an empty box. */
+function imageFile(id: string, files: Fields, pixels: number): { gap: ImageGap } | { file: ImageFile; width: number; height: number } {
+  const held = id !== "" && Object.hasOwn(files, id) ? files[id] : null
+  const url = isFields(held) && typeof held.dataURL === "string" && held.dataURL.startsWith(DATA_URL) ? held.dataURL : null
+  if (url === null) return { gap: "elsewhere" }
+  const size = imageSize(url)
+  if (size === null) return { gap: "unread" }
+  const decoded = size.width * size.height
+  if (decoded > DRAWING_LIMITS.imagePixels) return { gap: "large" }
+  if (pixels + decoded > DRAWING_LIMITS.drawingImagePixels) return { gap: "past" }
+  const dataURL = `${DATA_URL}${size.type}${url.slice(url.indexOf(BASE64_MARK))}`
+  return { file: { id, mimeType: size.type, dataURL }, width: size.width, height: size.height }
+}
+
+/** Whether a crop, when an element sets one, keeps to the pixels of the image it crops. */
+function cropWithin(crop: unknown, { width, height }: { width: number; height: number }): boolean {
+  if (crop == null) return true
+  if (!isFields(crop)) return false
+  const [x, y, cropWidth, cropHeight] = CROP_FIELDS.map((key) => crop[key] as number)
+  return x >= 0 && y >= 0 && cropWidth > 0 && cropHeight > 0 && x + cropWidth <= width && y + cropHeight <= height
+}
+
+function binding(value: unknown): boolean {
+  return value === null || (isFields(value) && (value.elementId == null || typeof value.elementId === "string") && (value.mode == null || typeof value.mode === "string"))
+}
+
+function strings(value: unknown): boolean {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string")
 }
 
 /** Whether the pinned restore keeps every point of a path: each a pair of numbers within bounds. */
 function validPoints(points: unknown): boolean {
   if (points == null) return true
-  return Array.isArray(points) && points.every((point) => Array.isArray(point) && point.length === 2 && point.every(withinBounds))
+  return Array.isArray(points) && points.every((point) => Array.isArray(point) && point.length === 2 && point.every((value) => value != null && withinBounds(value)))
 }
 
 /** How far a line or arrow reaches across or down, as restore measures it before it deletes a long one. */
-function linearSpan(element: Fields, points: readonly number[][]): number {
+function linearSpan(element: Fields, points: readonly (readonly number[])[]): number {
   if (points.length < 2) return Math.max(Math.abs(Number(element.width ?? 0)), Math.abs(Number(element.height ?? 0)))
-  const xs = points.map(([x]) => x)
-  const ys = points.map(([, y]) => y)
-  return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys))
+  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+  for (const [x, y] of points) {
+    left = Math.min(left, x)
+    top = Math.min(top, y)
+    right = Math.max(right, x)
+    bottom = Math.max(bottom, y)
+  }
+  return Math.max(right - left, bottom - top)
 }
 
 function withinBounds(value: unknown): boolean {
   return value == null || (typeof value === "number" && Math.abs(value) <= DRAWING_LIMITS.coordinate)
 }
 
-function inRange(value: unknown, most: number): boolean {
-  return value == null || (typeof value === "number" && value >= 0 && value <= most)
+function inRange(value: unknown, least: number, most: number): boolean {
+  return value == null || (typeof value === "number" && value >= least && value <= most)
 }
 
 function withoutCustomData(element: Fields): Fields {
@@ -249,8 +426,8 @@ function readOnly(version: unknown, elements: readonly Fields[]): string[] {
   if (version !== FORMAT_VERSION) reasons.push(`it is format version ${versionText(version)}, and this build writes only version ${FORMAT_VERSION}`)
   const otherBindings = elements.some((element) =>
     BINDINGS.some((key) => {
-      const binding = element[key]
-      return isFields(binding) && OTHER_BINDING_FIELDS.some((field) => Object.hasOwn(binding, field))
+      const bound = element[key]
+      return isFields(bound) && OTHER_BINDING_FIELDS.some((field) => Object.hasOwn(bound, field))
     }))
   if (otherBindings) reasons.push(OTHER_BINDINGS)
   const ids = elements.map(({ id }) => id)
@@ -270,16 +447,6 @@ function notDrawing(problem: string): string {
   return `${NOT_DRAWING}: ${problem}`
 }
 
-function kindOf(element: Fields): string {
-  return typeof element.type === "string" ? element.type : ""
-}
-
-function named(kinds: string[]): string {
-  const shown = kinds.slice(0, MAX_NAMED_TYPES).map((kind) => JSON.stringify(capped(kind)))
-  if (kinds.length > MAX_NAMED_TYPES) shown.push(`and ${kinds.length - MAX_NAMED_TYPES} more`)
-  return shown.join(", ")
-}
-
 function quoted(id: unknown): string {
   return typeof id === "string" ? JSON.stringify(capped(id)) : "without an id"
 }
@@ -294,8 +461,4 @@ export function capped(text: string): string {
     count++
   }
   return text
-}
-
-function isFields(value: unknown): value is Fields {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
