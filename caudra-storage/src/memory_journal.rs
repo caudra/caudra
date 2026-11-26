@@ -16,8 +16,9 @@ use rusqlite::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::fault::{self, Fault};
 use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
-use crate::memory_sync::{Erasing, Erasure};
+use crate::memory_sync::{Erasing, Erasure, Intent};
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 use crate::{memory_index, memory_sync};
@@ -570,6 +571,18 @@ impl MemoryJournal {
         )
     }
 
+    /// Every live note's newest entry number and hash, by name.
+    pub fn live_stamps(
+        &self,
+        scope: &str,
+    ) -> Result<HashMap<String, (u64, [u8; 32])>, MemoryJournalError> {
+        self.query_rows(
+            &format!("SELECT name, seq, hash FROM memory_entries WHERE scope = ?1 AND {LIVE}"),
+            [scope],
+            |row| Ok((row.get(0)?, (row_u64(row, 1, SEQ_FIELD)?, row.get(2)?))),
+        )
+    }
+
     /// Every node row, built or only leased, by level then index.
     pub fn nodes(&self, scope: &str) -> Result<Vec<StoredNode>, MemoryJournalError> {
         self.query_rows(
@@ -822,25 +835,62 @@ impl MemoryJournal {
 
     /// [`Self::forget`] as `erasure` asks, which the sync uses for the
     /// Forgets another machine made. In a collection with sync state, the
-    /// Forget's intent is committed first, so a Forget cut short is finished
-    /// before the sync reads the folder again, and the sync's own rows change
-    /// in the transaction that blanks the journal.
+    /// Forget's intent is committed first with the authority it comes under,
+    /// so a Forget cut short is finished, by [`Self::finish_forget`], before
+    /// the sync reads the folder again, and the sync's own rows change in
+    /// the transaction that blanks the journal. A Forget another machine
+    /// asked for without that authority does nothing.
     pub fn forget_as(
         &self,
         scope: &str,
         name: &str,
-        erasure: &Erasure<'_>,
+        erasure: &Erasure,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Forgot, MemoryJournalError> {
-        if erasure.intended() {
-            let intent = self.begin_write(FORGET_INTENT_OPERATION)?;
-            memory_sync::mark_forgotten(&intent, scope, name)?;
-            intent.commit()?;
+        let intent = match Collection::from_scope(scope) {
+            Some(_) => {
+                let transaction = self.begin_write(FORGET_INTENT_OPERATION)?;
+                let intent = memory_sync::intend(&transaction, scope, name, erasure)?;
+                transaction.commit()?;
+                intent
+            }
+            None => None,
+        };
+        if intent.is_none() && *erasure != Erasure::Local {
+            return Ok(Forgot::Refused);
         }
+        fault::reached(Fault::ForgetIntended)?;
+        self.erase(scope, name, intent.as_ref(), effect)
+    }
+
+    /// Runs Forget `intent` of `scope`, whose intent was committed and that
+    /// was cut short, provided no one ran it since and the authority it was
+    /// asked under still stands. `effect` deletes the note's file.
+    pub fn finish_forget(
+        &self,
+        scope: &str,
+        intent: &Intent,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Forgot, MemoryJournalError> {
+        self.erase(scope, &intent.name, Some(intent), effect)
+    }
+
+    fn erase(
+        &self,
+        scope: &str,
+        name: &str,
+        intent: Option<&Intent>,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Forgot, MemoryJournalError> {
         let transaction = self.begin_write(FORGET_OPERATION)?;
-        let erasing = memory_sync::erasing(&transaction, scope, name, erasure)?;
+        if let Some(intent) = intent
+            && !memory_sync::claim(&transaction, intent)?
+        {
+            return Ok(Forgot::Refused);
+        }
+        let erasing = memory_sync::erasing(&transaction, scope, name, intent)?;
         if erasing != Erasing::Erase {
-            memory_sync::erased(&transaction, scope, name, erasure, erasing)?;
+            memory_sync::erased(&transaction, scope, name, intent, erasing)?;
             transaction.commit()?;
             return Ok(match erasing {
                 Erasing::Record => Forgot::Recorded,
@@ -896,7 +946,7 @@ impl MemoryJournal {
             )?;
         }
         transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
-        let version = memory_sync::erased(&transaction, scope, name, erasure, erasing)?;
+        let version = memory_sync::erased(&transaction, scope, name, intent, erasing)?;
         transaction.commit()?;
         Ok(Forgot::Erased {
             report: ForgetReport { entries, nodes },

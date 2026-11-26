@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::anchored::AnchoredDir;
+use caudra_storage::fault::{self, Fault};
 use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{
@@ -53,25 +54,11 @@ const NOTE_MOVED: &str = "a note changed on disk while its group was applying";
 /// A size and modification time no file has, which a reconcile never takes
 /// as unchanged.
 const UNSEEN: (u64, i64) = (u64::MAX, i64::MIN);
-#[cfg(debug_assertions)]
-const STOPPED_BEFORE_COMMIT: &str = "a test stopped the group after it wrote its files";
 
 /// Every open store, by persistent state root and scope.
 type Registry = HashMap<(PathBuf, String), Arc<MemoryStore>>;
 
 static STORES: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static STOP_BEFORE_COMMIT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Makes the next group this thread applies stop after it wrote its files
-/// and before it records them, as a process that dies there does.
-#[cfg(debug_assertions)]
-pub fn stop_next_group_before_commit() {
-    STOP_BEFORE_COMMIT.set(true);
-}
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -459,6 +446,7 @@ impl MemoryStore {
     /// notes directory itself is gone, a project's journal goes too, and a
     /// collection's stays. Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
+        self.finish_forgets()?;
         let mut seen = lock(&self.seen);
         let mut pending = self.journal().pending(&self.scope)?;
         if !pending.is_empty() {
@@ -567,6 +555,7 @@ impl MemoryStore {
         let name = note_name(name)?;
         self.source.admits(&name)?;
         self.ensure_available()?;
+        self.finish_forgets()?;
         let change = JournalChange::Note {
             name: name.clone(),
             body: journal_body(content).to_owned(),
@@ -586,6 +575,7 @@ impl MemoryStore {
     pub fn delete(&self, name: &str, origin: &EntryOrigin) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
         self.ensure_available()?;
+        self.finish_forgets()?;
         let change = JournalChange::Delete {
             name: name.clone(),
             created_ms: now_ms(),
@@ -688,7 +678,7 @@ impl MemoryStore {
 
     /// [`Self::forget`] as `erasure` asks, for a Forget another machine
     /// made: the file goes only when it is reached through no symbolic link.
-    pub fn forget_synced(&self, name: &str, erasure: &Erasure<'_>) -> Result<Forgot, MemoryError> {
+    pub fn forget_synced(&self, name: &str, erasure: &Erasure) -> Result<Forgot, MemoryError> {
         let name = note_name(name)?;
         let forgot = self
             .journal()
@@ -697,12 +687,23 @@ impl MemoryStore {
         Ok(forgot)
     }
 
-    /// Finishes every Forget of this scope cut short between its intent and
-    /// its erasure, so the sync never reads a file a Forget meant to erase.
+    /// Finishes every Forget of this collection cut short between its
+    /// intent and its erasure, each as its intent asked and only while the
+    /// authority it was asked under stands, so nothing reads a file a
+    /// Forget meant to erase. A project keeps no intents.
     pub fn finish_forgets(&self) -> Result<(), MemoryError> {
-        let names = self.journal().forgotten(&self.scope)?;
-        for name in names {
-            self.forget(&name)?;
+        if Collection::from_scope(&self.scope).is_none() {
+            return Ok(());
+        }
+        let intents = self.journal().forget_intents(&self.scope)?;
+        for intent in &intents {
+            let forgot = self
+                .journal()
+                .finish_forget(&self.scope, intent, || self.source.unlink(&intent.name))?;
+            info!(scope = %self.scope, note = %intent.name, ?forgot, "finished a Forget cut short");
+        }
+        if !intents.is_empty() {
+            self.tell();
         }
         Ok(())
     }
@@ -806,11 +807,7 @@ impl MemoryStore {
                     _ => store.source.unlink(&change.name),
                 })?;
             }
-            #[cfg(debug_assertions)]
-            if STOP_BEFORE_COMMIT.take() {
-                return Err(io::Error::other(STOPPED_BEFORE_COMMIT));
-            }
-            Ok(())
+            fault::reached(Fault::GroupWritten)
         });
         for (((store, _), images), written) in parts.iter().zip(&images).zip(&written) {
             store.unsee(written);
@@ -875,22 +872,23 @@ impl MemoryStore {
     fn recover_except(&self, untouched: &HashSet<&str>) -> Result<usize, MemoryError> {
         let restored = self.journal().recover(&self.scope, now_ms(), |pending| {
             if untouched.contains(pending.name.as_str()) {
-                return Ok(());
+                return Ok(true);
             }
             let on_disk = match self.source.image(&pending.name) {
-                Ok(content) => content.map(|content| journal_body(&content).to_owned()),
+                Ok(on_disk) => on_disk,
                 Err(error) => {
-                    warn!(scope = %self.scope, note = %pending.name, %error, "interrupted memory change left as it is");
-                    return Ok(());
+                    warn!(scope = %self.scope, note = %pending.name, %error, "an interrupted memory change waits until its note can be read");
+                    return Ok(false);
                 }
             };
             if on_disk != pending.after {
-                return Ok(());
+                return Ok(true);
             }
             match &pending.before {
                 Some(before) => self.source.replace(&pending.name, before),
                 None => self.source.unlink(&pending.name),
             }
+            .map(|()| true)
         })?;
         if restored > 0 {
             info!(scope = %self.scope, notes = restored, "an interrupted memory change was put back");

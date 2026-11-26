@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_agent::memory::sync::{
-    self, Held, HubSync, MEMORY_SYNC_VERSION, NodeChange, NodeSync, Planned, Refusal, SyncError,
-    SyncFrame, collections, read_frame, write_frame,
+    self, Held, HubSync, MEMORY_SYNC_VERSION, NodeChange, NodeSync, Plan, Planned, Refusal,
+    SyncError, SyncFrame, collections, read_frame, write_frame,
 };
 use caudra_config::LinkService;
 use caudra_link::control::{Control, MEMORY_FEATURE, Message};
@@ -328,9 +328,17 @@ struct HubChannel {
     accepted: BTreeSet<String>,
     offered: BTreeSet<String>,
     /// The newest version of each collection the node was sent, once it
-    /// sent its manifest.
-    heads: HashMap<Collection, u64>,
+    /// sent its manifest, and the epoch of the membership it was sent
+    /// under, which ends what it is sent once it changes.
+    heads: HashMap<Collection, Head>,
     manifests: HashMap<Collection, Pages>,
+}
+
+/// What a node was sent of one collection.
+#[derive(Debug, Clone, Copy)]
+struct Head {
+    version: u64,
+    epoch: u64,
 }
 
 impl HubChannel {
@@ -404,35 +412,65 @@ impl HubChannel {
             let read = collection.clone();
             let (newest, planned) = off(&self.sync, move |sync| {
                 sync.refresh(&read)?;
-                sync.notes_after(&read, head)
+                sync.notes_after(&read, head.version)
             })
             .await?;
-            self.send_planned(&collection, planned, writer).await?;
-            self.heads.insert(collection, newest);
+            if !self
+                .send_planned(&collection, head.epoch, planned, writer)
+                .await?
+            {
+                return self.membership_ended(&collection, writer).await;
+            }
+            self.heads.insert(
+                collection,
+                Head {
+                    version: newest,
+                    epoch: head.epoch,
+                },
+            );
         }
         Ok(())
     }
 
+    /// Forgets what was sent of `collection`, whose membership changed in
+    /// the middle of a send, and welcomes the node again with what it is
+    /// offered now.
+    async fn membership_ended(
+        &mut self,
+        collection: &Collection,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        tracing::debug!(node = %self.node, %collection, "stopped a memory send: the membership changed");
+        self.heads.remove(collection);
+        self.welcome(writer).await
+    }
+
     /// Sends `planned` of `collection`, reading the notes of a few frames at
-    /// a time.
+    /// a time, each batch only while the node's membership is still the
+    /// one of epoch `epoch`. False when it ended first.
     async fn send_planned(
         &self,
         collection: &Collection,
+        epoch: u64,
         planned: Vec<Planned>,
         writer: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(), SyncError> {
+    ) -> Result<bool, SyncError> {
         let planned = Arc::new(planned);
         for start in (0..planned.len()).step_by(FRAME_BATCH) {
-            let (read, batch) = (collection.clone(), Arc::clone(&planned));
+            let (node, read, batch) = (self.node.clone(), collection.clone(), Arc::clone(&planned));
             let frames = off(&self.sync, move |sync| {
-                sync.frames(&read, &batch[start..(start + FRAME_BATCH).min(batch.len())])
+                let end = (start + FRAME_BATCH).min(batch.len());
+                sync.frames(&node, epoch, &read, &batch[start..end])
             })
             .await?;
+            let Some(frames) = frames else {
+                return Ok(false);
+            };
             for frame in &frames {
                 send(writer, frame).await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn receive(
@@ -513,7 +551,13 @@ impl HubChannel {
         pages.bytes += held.keys().chain(&missing).map(String::len).sum::<usize>();
         pages.held.extend(held);
         pages.missing.extend(missing);
-        if pages.held.len() > MAX_MANIFEST_NOTES || pages.bytes > MAX_MANIFEST_BYTES {
+        let (notes, bytes) = self
+            .manifests
+            .values()
+            .fold((0, 0), |(notes, bytes), pages| {
+                (notes + pages.held.len(), bytes + pages.bytes)
+            });
+        if notes > MAX_MANIFEST_NOTES || bytes > MAX_MANIFEST_BYTES {
             return Err(SyncError::Protocol(MANIFEST_TOO_LONG));
         }
         if !done {
@@ -526,13 +570,28 @@ impl HubChannel {
         })
         .await?;
         match answer {
-            Ok((head, planned)) => {
-                self.send_planned(&collection, planned, writer).await?;
+            Ok(Plan {
+                head,
+                epoch,
+                planned,
+            }) => {
+                if !self
+                    .send_planned(&collection, epoch, planned, writer)
+                    .await?
+                {
+                    return self.membership_ended(&collection, writer).await;
+                }
                 let synced = SyncFrame::Synced {
                     collection: collection.to_string(),
                 };
                 write_frame(writer, &synced).await?;
-                self.heads.insert(collection, head);
+                self.heads.insert(
+                    collection,
+                    Head {
+                        version: head,
+                        epoch,
+                    },
+                );
             }
             Err(code) => {
                 tracing::debug!(node = %self.node, ?code, "ignored a memory manifest");
@@ -804,6 +863,7 @@ impl NodeChannel {
                 collection: name,
                 name: note,
                 version,
+                erased,
                 body,
             } => {
                 let collection = collection(&name)?;
@@ -812,7 +872,7 @@ impl NodeChannel {
                 }
                 per_note(
                     off(&self.sync, move |sync| {
-                        sync.apply(&collection, &note, version, body.as_deref())
+                        sync.apply(&collection, &note, version, erased, body.as_deref())
                     })
                     .await,
                 )
@@ -837,9 +897,10 @@ impl NodeChannel {
         }
     }
 
-    /// Sends the changes of `collection` not yet in flight, oldest first. A
-    /// Forget goes alone: once every change before it is answered, and
-    /// nothing after it until it is.
+    /// Sends the changes of `collection` not yet in flight, oldest first.
+    /// A Forget waits until every change of the collection sent before it
+    /// is answered, and once it is sent nothing more of the collection goes
+    /// until it is answered.
     async fn send_outbox(
         &mut self,
         collection: Collection,
@@ -862,11 +923,16 @@ impl NodeChannel {
                 return Ok(());
             }
             let (id, forget) = (change.id, change.forget);
-            let Some(frame) = off(&self.sync, move |sync| sync.freeze(id)).await? else {
+            let read = collection.clone();
+            let Some(frame) = off(&self.sync, move |sync| sync.freeze(&read, id)).await? else {
                 continue;
             };
             if !send(writer, &frame).await? {
-                off(&self.sync, move |sync| sync.settle(id, &Settle::Dropped)).await?;
+                let read = collection.clone();
+                off(&self.sync, move |sync| {
+                    sync.settle(&read, id, &Settle::Dropped)
+                })
+                .await?;
                 continue;
             }
             self.in_flight.insert(
@@ -916,7 +982,8 @@ impl NodeChannel {
                 Settle::Dropped
             }
         };
-        if !off(&self.sync, move |sync| sync.settle(id, &settle)).await? {
+        let read = sent.collection.clone();
+        if !off(&self.sync, move |sync| sync.settle(&read, id, &settle)).await? {
             tracing::debug!(
                 id,
                 "a memory change's collection is no longer accepted from the hub"
