@@ -51,6 +51,8 @@ static VERSION: LazyLock<Regex> =
 static BRANCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bbranch\s+`([^`\s]+)`|`([^`\s]+)`\s+branch\b").expect("branch regex")
 });
+static GIT_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bgit\b").expect("git word regex"));
 static MAKE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^make\s+([A-Za-z0-9][A-Za-z0-9_.-]*)((?:\s+[A-Z][A-Z0-9_]*=\S*)*)\s*$")
         .expect("make regex")
@@ -73,6 +75,8 @@ const MAX_FACT_NAMES: usize = 6;
 /// Files a fact lists where a name is.
 const MAX_FACT_FILES: usize = 3;
 const CALL_SUFFIX: &str = "()";
+/// What a branch name holds and a code name never does.
+const BRANCH_MARKS: &[char] = &['-', '/'];
 const GREP_SEPARATOR: char = '\0';
 
 /// Whether `body` says something that goes stale on its own: a commit hash,
@@ -211,18 +215,43 @@ impl<'a> Anchors<'a> {
             .map(|hash| format!("commit {hash} is on {main} now"))
     }
 
+    /// A branch the body names that is gone. A name before "branch" counts
+    /// only when it holds a `-` or `/` or its line says "git", since "the
+    /// `not_found` branch" is a match arm; and a code name the tracked files
+    /// hold is never a branch.
     fn gone_branch(&self, body: &str) -> Option<String> {
         let git = self.git?;
         BRANCH
             .captures_iter(body)
-            .filter_map(|captures| Some(captures.get(1).or(captures.get(2))?.as_str()))
+            .filter_map(|captures| {
+                if let Some(named) = captures.get(1) {
+                    return Some(named.as_str());
+                }
+                let named = captures.get(2)?;
+                (named.as_str().contains(BRANCH_MARKS)
+                    || GIT_WORD.is_match(line_around(body, named.start())))
+                .then_some(named.as_str())
+            })
             .find(|branch| {
                 self.spend()
                     && git.branch_name(branch).is_ok()
                     && matches!(git.has_branch(branch), Ok(false))
                     && git.commit(&format!("{ORIGIN_PREFIX}{branch}")).is_err()
+                    && !(is_code_name(branch) && self.in_source(branch))
             })
             .map(|branch| format!("branch `{branch}` is gone"))
+    }
+
+    /// Whether the tracked files hold `name` as a whole word, or this cannot
+    /// tell.
+    fn in_source(&self, name: &str) -> bool {
+        let Some(git) = self.git else {
+            return true;
+        };
+        !self.spend()
+            || git
+                .grep_words(&[name])
+                .map_or(true, |found| !found.is_empty())
     }
 
     /// Takes one git command from the budget, false once it is spent or the
@@ -330,6 +359,15 @@ fn listed(paths: &[&str]) -> String {
         0 => shown,
         more => format!("{shown} and {more} more files"),
     }
+}
+
+/// The line of `text` that byte `at` lies on.
+fn line_around(text: &str, at: usize) -> &str {
+    let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let end = text[at..]
+        .find('\n')
+        .map_or(text.len(), |newline| at + newline);
+    &text[start..end]
 }
 
 /// Whether `text` holds `word` with no word character either side of it.
@@ -463,8 +501,15 @@ mod tests {
     #[test_case("Run `make check FAST=1`.", Some("the Makefile never reads `FAST`") ; "a_missing_variable")]
     #[test_case("Work on branch `feature` next.", Some("branch `feature` is gone") ; "a_gone_branch")]
     #[test_case("Work on branch `main` next.", None ; "a_branch_that_exists")]
+    #[test_case("Merge the `main` branch in.", None ; "a_branch_before_the_word_that_exists")]
+    #[test_case("Merge the `ft-serve` branch first.", Some("branch `ft-serve` is gone") ; "a_gone_branch_before_the_word")]
+    #[test_case("Work on branch `rl/RT4` next.", Some("branch `rl/RT4` is gone") ; "a_gone_branch_with_a_slash")]
+    #[test_case("It returns early in the `not_found` branch.", None ; "a_match_arm")]
+    #[test_case("The `handle_ctrl_key` branch handles it.", None ; "a_function")]
+    #[test_case("The `old_topic` branch is in git.", Some("branch `old_topic` is gone") ; "a_branch_its_line_calls_git")]
+    #[test_case("Rebase onto branch `report_growth`.", None ; "a_code_name_the_tracked_files_hold")]
     fn a_check_finds_what_is_gone(body: &str, failed: Option<&str>) {
-        let repository = repository();
+        let repository = code_repository();
 
         assert_eq!(
             Anchors::new(&repository.root).failed(body).as_deref(),
