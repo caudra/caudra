@@ -151,4 +151,7 @@ export const DRAWING_COSTS = {
   /** One pixel of the picture that images cover, up to the picture's pixels: the PNG holds an image's
    * detail, which costs the most to encode. */
   imageCoverPixel: 0.11,
+  /** One byte of the file outside its images' data URLs, which the browser parses. Millions of empty
+   * objects cost the most a byte. */
+  fileByte: 0.11,
 } as const

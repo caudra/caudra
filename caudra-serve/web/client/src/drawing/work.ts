@@ -53,7 +53,7 @@ const PICTURE_RESTORES = 2
 const BINDINGS = ["startBinding", "endBinding"]
 
 /** What a share of a drawing's cost goes to, as a reason names it. */
-export type WorkPart = "elements" | "points" | "text" | "fill patterns" | "dashed outlines" | "outlines" | "overlapping fills" | "images" | "arrow bindings"
+export type WorkPart = "elements" | "points" | "text" | "fill patterns" | "dashed outlines" | "outlines" | "overlapping fills" | "images" | "arrow bindings" | "file size"
 
 /** A drawing's estimated cost to draw, in microseconds, the part that costs the most, and the area
  * of the scene, margins included, whose picture it prices. */
@@ -74,11 +74,12 @@ export interface Frame {
 type Add = (part: WorkPart, cost: number) => void
 
 /** What drawing `elements` costs at the scale a picture of at most `pixels` draws them at, framed on
- * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to. A
- * picture draws the elements restore keeps, each as often as the renderer draws it. Restore still
- * reads each element a picture does not draw, and an editor restores the deleted ones too, copying
- * the points of each path. The elements must have passed `openDrawing`'s checks. */
-export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, pixels: number, frame?: Frame): Work {
+ * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to and
+ * `parsedBytes` the bytes of the file that parsing it costs. A picture draws the elements restore
+ * keeps, each as often as the renderer draws it. Restore still reads each element a picture does not
+ * draw, and an editor restores the deleted ones too, copying the points of each path. The elements
+ * must have passed `openDrawing`'s checks. */
+export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, parsedBytes: number, pixels: number, frame?: Frame): Work {
   const { counts, order, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
   const scale = pictureScale(area.width, area.height, pixels)
@@ -105,6 +106,7 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
   parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
   const longestIndex = elements.reduce((longest, element) => Math.max(longest, typeof element.index === "string" ? element.index.length : 0), 0)
   parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn + elements.length * longestIndex * DRAWING_COSTS.indexCharacter)
+  parts.set("file size", parsedBytes * DRAWING_COSTS.fileByte)
   const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
   const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
   return { total, largest, area }

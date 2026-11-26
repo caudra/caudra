@@ -26,6 +26,7 @@ import {
   OTHER_FILL,
   OTHER_STROKE,
   OUT_OF_BOUNDS,
+  parsedBytesOf,
   readOnlyReasons,
   ROUGHNESS,
   STROKE_WIDTH,
@@ -124,8 +125,10 @@ function drawing(elements: unknown[], fields: Record<string, unknown> = {}): str
   return JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements, appState: {}, files: {}, ...fields })
 }
 
+const sizeOf = (text: string) => new TextEncoder().encode(text).length
+
 function opened(text: string): OpenedDrawing {
-  return openDrawing(text, new TextEncoder().encode(text).length)
+  return openDrawing(text, sizeOf(text))
 }
 
 function scene(text: string) {
@@ -175,11 +178,14 @@ test("a drawing excalidraw.com saves opens whole and writable, sticky note and b
 
 test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))("%s gives what the drawing module expects", (_, limitCase) => {
   const elements = expanded(limitCase.elements ?? []) as Record<string, unknown>[]
-  const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files: expanded(limitCase.files ?? {}) })}`
-  const result = opened(limitCase.bytes === undefined ? text : text.padEnd(limitCase.bytes))
+  const files = expanded(limitCase.files ?? {}) as Record<string, unknown>
+  const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files })}`
+  const padded = limitCase.bytes === undefined ? text : text + " ".repeat(limitCase.bytes - sizeOf(text))
+  const result = opened(padded)
   if (limitCase.total !== undefined) {
-    const images = drawnImages(elements, expanded(limitCase.files ?? {}) as Record<string, unknown>)
-    expect(drawingWork(elements, "images" in images ? images.images : new Map(), DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
+    const images = drawnImages(elements, files)
+    const parsedBytes = parsedBytesOf(sizeOf(padded), files)
+    expect(drawingWork(elements, "images" in images ? images.images : new Map(), parsedBytes, DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
   }
   if (limitCase.expect !== OPENS) {
     if (!("refused" in result)) throw new Error("the file opened")
@@ -320,7 +326,7 @@ test.each([
 
 test("a text's legacy font sets the size it draws at and the family it draws in", () => {
   const big = { ...LABEL, containerId: null, text: "Ж".repeat(50) }
-  const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), DRAWING_LIMITS.pixels).total
+  const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), 0, DRAWING_LIMITS.pixels).total
   expect(work({ font: "300px Virgil", fontSize: 1, fontFamily: 2 })).toBe(work({ fontSize: 300, fontFamily: 1 }))
   expect(work({ font: "300px Lilita One", fontFamily: 7 })).toBe(work({ fontSize: 300, fontFamily: 5 }))
   expect(work({ fontSize: 300 })).toBeGreaterThan(work({ fontSize: 1 }))

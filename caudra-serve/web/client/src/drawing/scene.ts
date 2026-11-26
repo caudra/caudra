@@ -167,8 +167,8 @@ export interface DrawnImage {
 }
 
 /** A drawing's scene as the package's own restore takes it: the elements a picture may draw, with
- * embeds stripped of the data an editor would render, the canvas colour, the images that draw, and
- * the area of the scene the estimate priced its picture for. */
+ * embeds stripped of the data an editor would render, the canvas colour, the images that draw, the
+ * area of the scene the estimate priced its picture for, and the bytes of the file it priced parsing. */
 export interface DrawingScene {
   elements: readonly Fields[]
   /** The canvas colour the file sets. */
@@ -177,6 +177,7 @@ export interface DrawingScene {
   files: Readonly<Record<string, ImageFile>>
   images: ReadonlyMap<string, DrawnImage>
   area: Frame
+  parsedBytes: number
 }
 
 /** A drawing file once opened: its scene, why this build must not write it back, and what a picture
@@ -249,9 +250,11 @@ function opened(text: string, size: number): OpenedDrawing {
   if (elements.length > DRAWING_LIMITS.elements) return { refused: TOO_MANY_ELEMENTS }
   const problem = unknownTypes(elements) ?? firstProblem(elements) ?? crowdedContainer(elements) ?? labelProblem(elements)
   if (problem) return { refused: problem }
-  const images = drawnImages(elements, isFields(files) ? files : {})
+  const records = isFields(files) ? files : {}
+  const images = drawnImages(elements, records)
   if ("refused" in images) return images
-  const work = drawingWork(elements, images.images, DRAWING_LIMITS.pixels)
+  const parsedBytes = parsedBytesOf(size, records)
+  const work = drawingWork(elements, images.images, parsedBytes, DRAWING_LIMITS.pixels)
   if (!withinWork(work.total)) return { refused: `${TOO_COMPLEX} ${work.largest}` }
   const shown = elements.filter((element) => !element.isDeleted)
   const scene = {
@@ -260,6 +263,7 @@ function opened(text: string, size: number): OpenedDrawing {
     files: images.files,
     images: images.images,
     area: work.area,
+    parsedBytes,
   }
   const leftOut = new Map<LeftOut, number>()
   const pages = shown.filter((element) => PAGES.has(kindOf(element)) && drawn(element)).length
@@ -272,9 +276,15 @@ function opened(text: string, size: number): OpenedDrawing {
 
 /** Why a picture of `scene` in at most `pixels`, framed on `frame` or else whole, would take too long
  * to draw, or null. */
-export function overBudget({ elements, images }: DrawingScene, pixels: number, frame?: Frame): string | null {
-  const work = drawingWork(elements, images, pixels, frame)
+export function overBudget({ elements, images, parsedBytes }: DrawingScene, pixels: number, frame?: Frame): string | null {
+  const work = drawingWork(elements, images, parsedBytes, pixels, frame)
   return withinWork(work.total) ? null : `${TOO_COMPLEX} ${work.largest}`
+}
+
+/** The bytes of a file of `size` bytes that cost time to parse. A data URL among its `files`' records
+ * parses at little cost, so its length, in UTF-16 units, is left out. */
+export function parsedBytesOf(size: number, files: Fields): number {
+  return Object.values(files).reduce<number>((bytes, record) => bytes - (isFields(record) && typeof record.dataURL === "string" ? record.dataURL.length : 0), size)
 }
 
 function withinWork(total: number): boolean {
