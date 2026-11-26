@@ -27,8 +27,10 @@ const MIN_GAP = 0.1
 const STROKE_PASSES = 2
 /** The edges of a rectangle, which the measured cost of a fill's scan assumes. */
 const SCAN_EDGES = 4
-/** How far apart the ends of a line or stroke are when the pinned version closes it and fills it. */
-const LOOP_DISTANCE = 8
+/** The square of how far apart the ends of a line or stroke are when the pinned version closes it and
+ * fills it: 8, with room for the last bits its `Math.hypot` may get wrong, so the gate prices a fill
+ * wherever the pin may draw one. */
+const LOOP_DISTANCE_SQUARED = 64.000000000001
 /** A freehand stroke is about this many stroke widths wide. */
 const FREEDRAW_WIDTH = 5
 /** How much `pictureScale` shrinks a scale at a time until the rounded picture fits. */
@@ -251,7 +253,8 @@ function filled(type: string, element: Fields, points: readonly Point[]): boolea
   if (!LINEAR.has(type) && type !== FREEDRAW) return true
   if (points.length < 3) return false
   const [first, last] = [points[0], points[points.length - 1]]
-  return Math.hypot(first[0] - last[0], first[1] - last[1]) <= LOOP_DISTANCE
+  const [across, down] = [first[0] - last[0], first[1] - last[1]]
+  return across * across + down * down <= LOOP_DISTANCE_SQUARED
 }
 
 /** An area within the bounds the export gives `elements`: the boxes of the upright ones and the

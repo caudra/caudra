@@ -121,6 +121,16 @@ test("a text another element lists as its label is priced each time a picture dr
   expect(work([{ ...box, boundElements: [{ type: "text", id: "label" }] }, label])).toBe(work([box, label, { ...label, id: "copy" }]))
 })
 
+test.each([
+  ["is priced with a fill when its ends are 8 apart", 8, true],
+  ["is priced with a fill when its ends are a hair over 8 apart, within the room left for Math.hypot's rounding", 8.00000000000003, true],
+  ["is priced with no fill when its ends are further apart", 8.000001, false]
+])("a line with a background %s", (_, end, fills) => {
+  const line = (backgroundColor: string) => ({ id: "line", type: "line", x: 0, y: 0, width: 50, height: 100, points: [[0, 0], [50, 100], [end, 0]], fillStyle: "solid", backgroundColor })
+  const work = (backgroundColor: string) => drawingWork([line(backgroundColor)], new Map(), DRAWING_LIMITS.pixels).total
+  expect(work("#a5d8ff") > work("transparent")).toBe(fills)
+})
+
 test("a picture whose estimate is no number is too complex, never within the limit", () => {
   const text = JSON.stringify({ type: "excalidraw", version: 2, elements: [SQUARE] })
   const opened = openDrawing(text, text.length)

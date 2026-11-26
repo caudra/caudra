@@ -25,7 +25,7 @@ This file lists what a second implementation must match to reach the same verdic
 | `bytes` | The file's size: pad the JSON with spaces to this many bytes. |
 | `expect` | `opens`, or the key of the refusal (below). |
 | `omitted` | For a drawing that opens, how many elements a picture draws as empty boxes or plain frames, by kind, in the order the note names them. Absent means the picture is whole. |
-| `total` | The work estimate in microseconds, bit for bit. Only the work bound's neighbours have one: pairs of drawings a step of one cost apart, one at most the bound and one past it. |
+| `total` | The work estimate in microseconds, bit for bit. Only the work bound's neighbours have one: pairs of drawings a step of one cost apart, one at most the bound and one past it. In `work_exactly_at_limit`, the total is the bound itself, and its pair's width is the next double. |
 
 Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` copies of `x`. A repeated string joins its copies into one string. A repeated list gives its items `n` times over, in order. Inside a list, a repeated list's copies go in place of the `repeat` object.
 
@@ -135,15 +135,19 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
 - **Squares:** compute `x ** 2` as `x * x`.
 - **Rounding:** `Math.round` rounds half up. Rust's `f64::round` agrees for the positive lengths here.
-- **`Math.hypot`:** engines need not round it correctly. It only decides whether a path's ends are within 8 units, which closes and fills the path.
+- **Loops:** a line or freehand stroke with a background and 3 points or more is closed and filled when `dx * dx + dy * dy <= 64.000000000001`, where `dx` and `dy` are its first point less its last. The pin compares `Math.hypot(dx, dy)` with 8, which engines need not round correctly. Every engine and Rust round the squares alike, and the slack over 64 covers any error in `Math.hypot`, so the gate prices a fill wherever the pin may draw one.
 - **Largest part:** a refusal names the costliest part. A tie goes to the part `work.ts` added to first.
 - **`total` values:** printed as JavaScript prints a double. Parsed as `f64`, they give the same double, so compare them with `==`.
 
 ## JSON and JavaScript values
 
+- **Parsing:** parse the file into `serde_json::Value`, never into a struct that derives `Deserialize`. A struct refuses a duplicate field.
+- **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json::Value` alike.
+- **`float_roundtrip`:** turn this `serde_json` feature on in `caudra-agent/Cargo.toml`, the crate that holds the `drawing` module. Without it, `serde_json` can read a decimal as the double next to the one `JSON.parse` reads, and a total then differs. `workspace-hack` turns it on now only because `jsonschema` asks for it.
+- **Key order:** no verdict depends on the order of an object's keys, so `preserve_order` changes nothing.
+- **Not an object:** a `files` that is not an object counts as `{}`, so each image in the drawing is `elsewhere`. An `appState` that is not an object counts as `{}`. Past what `serde_json` refuses, no verdict reads `appState`.
 - **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
-- **Numbers:** compare by value. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
-- **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json` alike.
+- **Numbers:** compare by value, whether `serde_json` holds a number as an integer or a float. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
 - **What `serde_json` refuses:** a browser parses two kinds of text that `serde_json` refuses, and the gate refuses both (`loneSurrogate` and `numberRange` above):
   - an escape of half a surrogate pair, such as `\ud800`
   - a number past the binary64 range, such as `1e309`
