@@ -37,13 +37,15 @@ use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, TerminateProcess};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, GetCurrentProcess, TerminateProcess,
+};
 
 use super::{Finished, ProcessError, piped};
 
@@ -954,29 +956,11 @@ struct Group(OwnedHandle);
 #[cfg(windows)]
 impl Group {
     fn confine(child: &Child) -> io::Result<Self> {
-        // SAFETY: creates an unnamed job with the default security.
-        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the job was just created, and only this group closes it.
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the job is open, and `limits` is the class it names, at
-        // its own size.
-        let limited = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )
-        };
+        let job = limited_job(&limits)?;
         // SAFETY: both handles are open.
-        if limited == 0
-            || unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
-        {
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(job))
@@ -984,6 +968,63 @@ impl Group {
 
     fn handle(&self) -> GroupHandle {
         self.0.as_raw_handle() as GroupHandle
+    }
+}
+
+/// Holds this process to `bytes` of committed memory from now on, through a
+/// job it joins on the first call, so a commit past the cap fails. A later
+/// call lowers the cap and never raises it.
+#[cfg(windows)]
+pub fn cap_memory(bytes: u64) -> io::Result<()> {
+    static JOB: Mutex<Option<(OwnedHandle, u64)>> = Mutex::new(None);
+    let mut joined = JOB.lock().unwrap_or_else(PoisonError::into_inner);
+    let cap = joined.as_ref().map_or(bytes, |(_, cap)| bytes.min(*cap));
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = usize::try_from(cap).unwrap_or(usize::MAX);
+    if let Some((job, held)) = joined.as_mut() {
+        limit(job, &limits)?;
+        *held = cap;
+        return Ok(());
+    }
+    let job = limited_job(&limits)?;
+    // SAFETY: the job is open, and the pseudo handle names this process.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    *joined = Some((job, cap));
+    Ok(())
+}
+
+/// A new job held to `limits`.
+#[cfg(windows)]
+fn limited_job(limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> io::Result<OwnedHandle> {
+    // SAFETY: creates an unnamed job with the default security.
+    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the job was just created, and only the handle returned closes it.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    limit(&job, limits)?;
+    Ok(job)
+}
+
+#[cfg(windows)]
+fn limit(job: &OwnedHandle, limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> io::Result<()> {
+    // SAFETY: the job is open, and `limits` is the class it names, at its own
+    // size.
+    let limited = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            ptr::from_ref(limits).cast(),
+            size_of_val(limits) as u32,
+        )
+    };
+    match limited {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 

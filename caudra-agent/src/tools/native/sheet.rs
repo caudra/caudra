@@ -1240,7 +1240,7 @@ mod tests {
         KEPT_TERMS, PROMPTLY, SHORT, SLOW, created, endless, holding, slow, summed,
         written_past_the_limit,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
     use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
@@ -2927,7 +2927,7 @@ try {
         assert_ne!(fs::read(project.path(BOOK)).unwrap(), before);
     }
 
-    #[cfg_attr(target_os = "linux", test_case(doubling(), SMALL, SheetError::MemoryLimit(SMALL_MEBIBYTES) ; "past_the_memory_cap"))]
+    #[cfg_attr(any(target_os = "linux", windows), test_case(doubling(), SMALL, SheetError::MemoryLimit(SMALL_MEBIBYTES) ; "past_the_memory_cap"))]
     #[test_case(json!({"Q1!B3": SLOW}), SHORT, SheetError::TimeLimit(SHORT.time.as_secs()) ; "past_the_time_limit")]
     fn a_call_past_an_engine_limit_changes_nothing(
         cells: Value,

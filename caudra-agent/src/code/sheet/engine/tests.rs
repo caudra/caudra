@@ -13,7 +13,7 @@ use super::testing::{
     KEPT_TERMS, PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, set, slow, summed,
     with_rows, with_sheet, written_past_the_limit,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
 use crate::code::sheet::MAX_CELLS;
@@ -238,7 +238,9 @@ fn a_workbook_computing_past_the_time_limit_is_refused() {
     );
 }
 
-#[cfg(target_os = "linux")]
+/// This test binary allocates with the system's allocator, so the arena that caps the engine on
+/// macOS holds nothing here.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_workbook_computing_past_the_memory_cap_is_refused() {
     assert_eq!(
@@ -268,13 +270,19 @@ fn what_the_engine_prints_stays_before_its_answer() {
 }
 
 /// The engine sits in the middle of reading a request larger than a pipe holds once the write of
-/// its first part returns.
+/// its first part returns. One that mimalloc's arena holds, as on macOS, sets no data limit,
+/// which would count the whole arena as used.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request() {
+#[test_case(false ; "under_its_data_limit")]
+#[test_case(true ; "with_no_data_limit_once_the_arena_holds_it")]
+fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request(arena: bool) {
     let mut framed = Vec::new();
     frame::write(&mut framed, &vec![b' '; 2 * PAST_A_PIPE], &[]).unwrap();
-    let mut child = entry_command()
+    let mut command = entry_command();
+    if arena {
+        command.envs(process::arena(&LIMITS));
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -294,8 +302,9 @@ fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request() {
         .find(|line| line.starts_with(DATA_LIMIT))
         .unwrap();
     let memory = LIMITS.memory.to_string();
-    assert!(
+    assert_eq!(
         data.split_whitespace().any(|value| value == memory),
+        !arena,
         "{data}"
     );
 }

@@ -1,5 +1,5 @@
 //! The sheet engine: every job that has IronCalc read a workbook's content runs in a short-lived
-//! child process, `caudra __sheet-engine`, under a time limit and, on Linux, a memory cap. A
+//! child process, `caudra __sheet-engine`, under a time limit and a memory cap. A
 //! workbook that computes without end, or a formula IronCalc recurses on without bound, ends
 //! that process, and the process that asked refuses the workbook with the limit it passed. What
 //! IronCalc prints stays in the child's output, which never reaches this process's own.
@@ -55,6 +55,10 @@ pub enum Engine {
     /// limits given, for tests of the binary with its own allocator. Debug builds only.
     #[cfg(debug_assertions)]
     Binary(PathBuf, Limits),
+    /// [`Self::Binary`] with its memory capped as on macOS, by the arena mimalloc reserves as
+    /// the engine starts, in place of Linux's data limit. Debug builds on Linux only.
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    Arena(PathBuf, Limits),
     /// A process of this test binary's entry test, held to the limits given.
     #[cfg(test)]
     Entry(Limits),
@@ -203,6 +207,14 @@ impl Engine {
             #[cfg(debug_assertions)]
             Self::Binary(binary, limits) => process::run(
                 process::engine_command(binary),
+                limits,
+                job,
+                workbooks,
+                stop,
+            ),
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            Self::Arena(binary, limits) => process::run(
+                process::arena_command(binary, limits),
                 limits,
                 job,
                 workbooks,

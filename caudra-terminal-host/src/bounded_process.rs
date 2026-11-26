@@ -14,6 +14,8 @@ use thiserror::Error;
 use tracing::warn;
 use wait_timeout::ChildExt;
 
+#[cfg(windows)]
+pub use apart::cap_memory;
 use apart::{CHUNK, keep_end};
 pub use apart::{
     GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart, run_detached,

@@ -6,7 +6,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode, ExitStatus};
@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_terminal_host::bounded_process::{self, Fed, ProcessError};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::process::Signal;
 #[cfg(unix)]
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -57,22 +57,34 @@ const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
 /// mimalloc commits an arena of 1 GiB when it reserves one, unless told not to, and the memory
 /// cap counts committed memory, so the engine has it commit only what it uses.
 const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0")];
+/// Has mimalloc take memory only from the arenas it reserved, so an allocation past them fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ARENA_ONLY: (&str, &str) = ("MIMALLOC_DISALLOW_OS_ALLOC", "1");
+/// Has mimalloc reserve an arena of the size given as it starts, before the engine reads a
+/// request. It commits the arena whole, which on macOS takes no memory until it is used.
+#[cfg(any(target_os = "macos", all(debug_assertions, target_os = "linux")))]
+const ARENA: &str = "MIMALLOC_RESERVE_OS_MEMORY";
 /// What an engine keeps of this process's environment: Windows finds its system libraries
 /// through it.
 #[cfg(windows)]
 const KEPT_VARIABLES: &[&str] = &["SystemRoot"];
 /// What Rust's allocator writes to standard error before it aborts on a failed allocation, as
 /// one past the memory cap fails.
-#[cfg(target_os = "linux")]
 const ALLOCATION_FAILED: &[u8] = b"memory allocation of ";
+/// The status a Windows process ends with when Rust's abort ends it, as every fail-fast exit
+/// does: `STATUS_STACK_BUFFER_OVERRUN`.
+#[cfg(windows)]
+const FAST_FAILED: u32 = 0xC000_0409;
 const JOB_THREAD: &str = "sheet-engine";
 const CALL_INPUT: &str = "the call's input";
 const PANICKED: &str = "the spreadsheet engine failed on this workbook";
 #[cfg(not(target_os = "linux"))]
 const NOT_ABSOLUTE: &str = "the path of the running Caudra binary is not absolute";
 
-/// The time and memory a job may take. The time limit holds everywhere, the memory cap on
-/// Linux only.
+/// The time and memory a job may take. Each system holds the engine to the memory cap its own
+/// way: Linux limits its data segment, macOS has mimalloc reserve the cap when the engine starts
+/// and take no more, and Windows limits the memory its job commits. Past the cap an allocation
+/// fails, and the engine aborts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Limits {
     pub time: Duration,
@@ -183,14 +195,19 @@ fn respond() -> Response {
         .map_err(|_| SheetError::EngineFailed(PANICKED.to_owned()))?
 }
 
-/// Holds this process to `limits` from now on: its memory on Linux, its CPU time on Unix, and
-/// its time everywhere, so an engine whose asking process is gone never outlives its deadline by
-/// much. Never raises a limit, and ends the process at its deadline unless `watched`, the
+/// Holds this process to `limits` from now on: its memory on Linux and Windows, its CPU time on
+/// Unix, and its time everywhere, so an engine whose asking process is gone never outlives its
+/// deadline by much. On macOS the arena the asking process named holds its memory from the
+/// start. Never raises a limit, and ends the process at its deadline unless `watched`, the
 /// deadline already set, comes first. Gives the deadline that holds. An engine stopped at its
 /// memory cap aborts, and writes no core file where it ran.
 fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, SheetError> {
     #[cfg(target_os = "linux")]
-    cap(Resource::Data, limits.memory)?;
+    if !arena_caps() {
+        cap(Resource::Data, limits.memory)?;
+    }
+    #[cfg(windows)]
+    bounded_process::cap_memory(limits.memory).map_err(failed)?;
     #[cfg(unix)]
     {
         cap(
@@ -227,6 +244,30 @@ fn lowered(held: Rlimit, limit: u64) -> Rlimit {
         current: lower(held.current),
         maximum: lower(held.maximum),
     }
+}
+
+/// Whether mimalloc's arena caps this engine's memory, as it does on macOS, in place of the
+/// data limit, which would count the whole arena as used. Only tests of the macOS cap name an
+/// arena on Linux, and only debug builds heed one there.
+#[cfg(target_os = "linux")]
+fn arena_caps() -> bool {
+    cfg!(debug_assertions) && env::var_os(ARENA_ONLY.0).is_some()
+}
+
+/// What has mimalloc hold an engine to `limits` as the engine starts, its stack aside, never
+/// past [`LIMITS`]: one arena it reserves, and no memory from anywhere else. An arena never
+/// shrinks, so the cap is named when the engine starts rather than once it reads a request.
+#[cfg(any(target_os = "macos", all(debug_assertions, target_os = "linux")))]
+pub(super) fn arena(limits: &Limits) -> [(&'static str, String); 2] {
+    let bytes = limits
+        .memory
+        .min(LIMITS.memory)
+        .saturating_sub(STACK_BYTES as u64);
+    let (only, on) = ARENA_ONLY;
+    [
+        (only, on.to_owned()),
+        (ARENA, format!("{}MiB", bytes / MEBIBYTE)),
+    ]
 }
 
 /// The head of a request to run `job` held to `limits`, refused past [`MAX_HEAD_BYTES`].
@@ -290,6 +331,8 @@ fn exchange(
     workbooks: &[&[u8]],
     stop: &dyn Fn() -> bool,
 ) -> Response {
+    #[cfg(target_os = "macos")]
+    command.envs(arena(limits));
     let fed = bounded_process::run_fed(
         &mut command,
         limits.time,
@@ -354,18 +397,29 @@ fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits
     }
 }
 
-/// Whether an engine aborted on an allocation that failed, as one past the memory cap does. Only
-/// Linux caps an engine's memory, so elsewhere a failed allocation names no limit.
-#[cfg(target_os = "linux")]
+/// Whether an engine aborted on an allocation that failed, as one past the memory cap does.
 fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
-    status.signal() == Some(Signal::ABORT.as_raw())
+    aborted(status)
         && stderr
             .windows(ALLOCATION_FAILED.len())
             .any(|window| window == ALLOCATION_FAILED)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn out_of_memory(_: ExitStatus, _: &[u8]) -> bool {
+/// Whether Rust's abort ended an engine, which it does with `SIGABRT` on Linux and macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn aborted(status: ExitStatus) -> bool {
+    status.signal() == Some(Signal::ABORT.as_raw())
+}
+
+#[cfg(windows)]
+fn aborted(status: ExitStatus) -> bool {
+    status.code() == Some(FAST_FAILED as i32)
+}
+
+/// Only Linux, macOS and Windows cap an engine's memory, so elsewhere a failed allocation names
+/// no limit.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn aborted(_: ExitStatus) -> bool {
     false
 }
 
@@ -390,6 +444,15 @@ fn own_command() -> Result<Command, SheetError> {
 pub(super) fn engine_command(binary: impl AsRef<OsStr>) -> Command {
     let mut command = command(binary);
     command.arg(ENGINE_COMMAND);
+    command
+}
+
+/// [`engine_command`] for an engine that mimalloc's arena holds to `limits`, as on macOS, in
+/// place of Linux's data limit, for tests of the macOS cap. Debug builds only.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+pub(super) fn arena_command(binary: impl AsRef<OsStr>, limits: &Limits) -> Command {
+    let mut command = engine_command(binary);
+    command.envs(arena(limits));
     command
 }
 
@@ -501,6 +564,32 @@ mod tests {
         );
     }
 
+    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    mod arena_cap {
+        use test_case::test_case;
+
+        use super::*;
+        use crate::code::sheet::engine::testing::SMALL;
+
+        /// [`SMALL`]'s 256 MiB less the stack's 64.
+        const SMALL_ARENA: &str = "192MiB";
+        /// [`LIMITS`]' 1 GiB less the stack's 64 MiB.
+        const LIMITS_ARENA: &str = "960MiB";
+        const NO_ARENA: &str = "0MiB";
+
+        #[test_case(SMALL, SMALL_ARENA ; "what_the_cap_leaves_past_the_stack")]
+        #[test_case(Limits { memory: 2 * LIMITS.memory, ..LIMITS }, LIMITS_ARENA ; "never_past_the_limits")]
+        #[test_case(Limits { memory: STACK_BYTES as u64 / 2, ..LIMITS }, NO_ARENA ; "none_for_a_cap_within_the_stack")]
+        fn an_engine_starts_with_an_arena_of_what_its_cap_leaves_past_its_stack(
+            limits: Limits,
+            reserved: &str,
+        ) {
+            let [(only, on), (reserve, size)] = arena(&limits);
+            assert_eq!((only, on.as_str()), ARENA_ONLY);
+            assert_eq!((reserve, size.as_str()), (ARENA, reserved));
+        }
+    }
+
     #[cfg(unix)]
     mod unix {
         use test_case::test_case;
@@ -511,7 +600,7 @@ mod tests {
         const LOWER: u64 = 10;
         const HIGHER: u64 = 60;
         /// Where a wait status holds an exit code.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         const EXIT_CODE_SHIFT: i32 = 8;
 
         #[test_case(None, None, Some(LIMIT), Some(LIMIT) ; "unlimited")]
@@ -534,7 +623,7 @@ mod tests {
             );
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test_case(Signal::ABORT.as_raw(), ALLOCATION_FAILED, true ; "an_abort_on_a_failed_allocation")]
         #[test_case(Signal::ABORT.as_raw(), b"thread panicked", false ; "another_abort")]
         #[test_case(Signal::KILL.as_raw(), ALLOCATION_FAILED, false ; "killed")]
@@ -542,6 +631,35 @@ mod tests {
         #[test_case(1 << EXIT_CODE_SHIFT, ALLOCATION_FAILED, false ; "an_exit")]
         fn only_an_abort_on_a_failed_allocation_is_past_the_memory_cap(
             status: i32,
+            stderr: &[u8],
+            expected: bool,
+        ) {
+            assert_eq!(
+                out_of_memory(ExitStatus::from_raw(status), stderr),
+                expected
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use std::os::windows::process::ExitStatusExt;
+
+        use test_case::test_case;
+
+        use super::*;
+
+        /// The status a Windows process ends with when its stack overflows.
+        const STACK_OVERFLOW: u32 = 0xC000_00FD;
+        /// The status a process that [`bounded_process`] ended at its deadline exits with.
+        const KILLED: u32 = 1;
+
+        #[test_case(FAST_FAILED, ALLOCATION_FAILED, true ; "an_abort_on_a_failed_allocation")]
+        #[test_case(FAST_FAILED, b"thread panicked", false ; "another_abort")]
+        #[test_case(KILLED, ALLOCATION_FAILED, false ; "killed")]
+        #[test_case(STACK_OVERFLOW, ALLOCATION_FAILED, false ; "a_stack_overflow")]
+        fn only_an_abort_on_a_failed_allocation_is_past_the_memory_cap(
+            status: u32,
             stderr: &[u8],
             expected: bool,
         ) {
