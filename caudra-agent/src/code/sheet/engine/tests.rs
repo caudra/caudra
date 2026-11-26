@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode, Stdio, exit};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::testing::{PATH, SHEET, SHORT, created, set, slow, with_rows, with_sheet};
+use super::testing::{PATH, SHEET, SHEET_PART, SHORT, created, set, slow, with_rows, with_sheet};
 #[cfg(target_os = "linux")]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
@@ -33,7 +33,6 @@ const DATED_CELL: &str = "<c r=\"A1\" t=\"d\"><v>2024-01-31T00:00:00</v></c>";
 /// What `Q1!B3` and a `+` count as IronCalc keeps them in cell A1: `'Q1'!R[2]C[1]+`, the
 /// reference as one character.
 const KEPT_TERM_CHARS: usize = 7;
-const FIRST_SHEET_PART: &str = "xl/worksheets/sheet1.xml";
 /// More than a pipe holds unless its reader enlarged it.
 #[cfg(target_os = "linux")]
 const PAST_A_PIPE: usize = 4 * 1024 * 1024;
@@ -148,7 +147,7 @@ fn a_formula_past_the_limits_as_a_save_writes_it_is_refused() {
         Engine::Entry(LIMITS)
             .call(set(json!({"Q1!A1": typed})), &created(), None)
             .unwrap_err(),
-        SheetError::FormulaTooLong(format!("cell A1 of {FIRST_SHEET_PART}"))
+        SheetError::FormulaTooLong(format!("cell A1 of {SHEET_PART}"))
     );
 }
 

@@ -14,7 +14,7 @@ use crate::code::sheet::{Book, edit};
 
 pub const SHEET: &str = "Q1";
 pub const PATH: &str = "budget.xlsx";
-const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
+pub const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
 /// A formula IronCalc computes by visiting every cell of a sheet but one column, one at a time.
 pub const SLOW: &str = "=COUNTBLANK(B1:XFD1048576)";
 pub const SHORT: Limits = Limits {
