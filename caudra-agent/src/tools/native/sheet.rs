@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
 use crate::agent::tool_dispatch::unasked_read_target;
+use crate::cancel::CancelToken;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
 use crate::code::sheet::edit;
@@ -61,6 +62,7 @@ const CELLS_FIELD: &str = "cells";
 const RANGE_FIELD: &str = "range";
 const FORMAT_FIELDS: &[&str] = &["number", "bold", "italic", "color", "fill", "align"];
 const RACED: &str = "the file changed while this call ran; nothing was written. Retry the call";
+const CANCELLED: &str = "the call was cancelled; nothing was written";
 const DROPPED_SINCE: &str = ", which a save would drop. Nothing was written; open it again";
 const CHANGED_FIELD: &str = "changed";
 const REFUSED_FIELD: &str = "refused";
@@ -511,7 +513,8 @@ impl ToolInvocation for SheetCall {
             };
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
-            let ran = smol::unblock(move || session.run(&self, &target)).await;
+            let cancel = ctx.cancel.clone();
+            let ran = smol::unblock(move || session.run(&self, &target, &cancel)).await;
             match ran {
                 Ok((output, value)) => {
                     if let Some(hosted) = hosted {
@@ -554,6 +557,25 @@ impl Session {
         Ok(media)
     }
 
+    /// Stores `bytes`, has `write` put them in the file at `path`, and counts them as seen there
+    /// with nothing that could fail in between. A call cancelled by then writes nothing: a turn
+    /// that stopped waiting for it would never hear of its edit.
+    fn land(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        cancel: &CancelToken,
+        write: impl FnOnce() -> Result<(), SheetError>,
+    ) -> Result<StoredMedia, SheetError> {
+        let media = self.put(bytes)?;
+        if cancel.is_cancelled() {
+            return Err(SheetError::Invalid(CANCELLED.to_owned()));
+        }
+        write()?;
+        self.versions.see(path, media.sha256.clone());
+        Ok(media)
+    }
+
     /// The stored version `version` names, read under a workbook file's bound, since the store
     /// holds other media too.
     fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
@@ -562,15 +584,21 @@ impl Session {
             .filter(|bytes| MediaHash::of(bytes) == *version)
     }
 
-    fn run(&self, call: &SheetCall, target: &Target) -> Result<(SheetOutput, Value), SheetError> {
+    fn run(
+        &self,
+        call: &SheetCall,
+        target: &Target,
+        cancel: &CancelToken,
+    ) -> Result<(SheetOutput, Value), SheetError> {
         if let Request::Create { sheets } = &call.request {
             let book = Book::create(sheets)?;
             let bytes = book.save()?;
-            if let Some(parent) = target.path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            write_new(&target.path, &bytes, None)?;
-            let media = self.keep(&target.path, &bytes)?;
+            let media = self.land(&target.path, &bytes, cancel, || {
+                if let Some(parent) = target.path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_new(&target.path, &bytes, None)
+            })?;
             let sheets = book.sheet_names();
             let text = format!(
                 "Created {} with sheets {}.",
@@ -631,14 +659,12 @@ impl Session {
             Outcome::Edited(edited) => edited,
         };
         applied.before_media = Some(self.put(&current)?);
-        let bytes = match saved {
-            Some(bytes) => {
-                self.replace(target, &bytes, &current)?;
-                bytes
-            }
-            None => current,
+        let media = match saved {
+            Some(bytes) => self.land(&target.path, &bytes, cancel, || {
+                self.replace(target, &bytes, &current)
+            })?,
+            None => self.keep(&target.path, &current)?,
         };
-        let media = self.keep(&target.path, &bytes)?;
         let text = self.report(call, target, &edited);
         applied.changed = edited.changed;
         applied.more = edited.more;
@@ -1098,7 +1124,7 @@ mod tests {
         fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
             let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
-            self.session.run(&call, &target)
+            self.session.run(&call, &target, &CancelToken::none())
         }
 
         fn created(&self) -> (SheetOutput, Value) {
@@ -1632,9 +1658,31 @@ mod tests {
         fs::rename(project.path(BOOK), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, project.path(BOOK)).unwrap();
         assert!(matches!(
-            project.session.run(&call, &target),
+            project.session.run(&call, &target, &CancelToken::none()),
             Err(SheetError::Io(_))
         ));
+    }
+
+    /// A call cancelled before its write, as when its turn stops during the engine job, writes
+    /// nothing once the job ends and counts no version seen.
+    #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}) ; "an_edit")]
+    #[test_case(json!({"action": "create", "path": COPY, "sheets": ["Q1"]}) ; "a_create")]
+    fn a_call_cancelled_before_it_writes_changes_nothing(input: Value) {
+        let project = Project::new();
+        project.created();
+        let files = || [BOOK, COPY].map(|name| fs::read(project.path(name)).ok());
+        let before = files();
+        let seen = project.session.versions.all();
+        let call = SheetCall::parse(&input).unwrap();
+        let target = locate(&call.raw_path, &project.session.cwd, call.action()).unwrap();
+        let (stop, cancel) = CancelToken::new();
+        stop.cancel();
+        assert_eq!(
+            project.session.run(&call, &target, &cancel).unwrap_err(),
+            SheetError::Invalid(CANCELLED.to_owned())
+        );
+        assert_eq!(files(), before);
+        assert_eq!(project.session.versions.all(), seen);
     }
 
     #[test]
