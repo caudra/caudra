@@ -161,70 +161,35 @@ CREATE TABLE workflow_run_events (
     };
 }
 
-/// Undoes schema 67.
+/// Undoes schema 62.
 #[cfg(test)]
-macro_rules! memory_sync_downgrade {
-    () => {
-        "DROP TABLE memory_sync_members; DROP TABLE memory_sync_heads; \
-         DROP TABLE memory_sync_notes; DROP TABLE memory_sync_applied; \
-         DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
-         DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
-         DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten; \
-         DROP TABLE memory_sync_floors;"
-    };
-}
-
-/// Undoes schema 66.
-#[cfg(test)]
-macro_rules! watermarks_downgrade {
-    () => {
-        "ALTER TABLE memory_nodes DROP COLUMN through_seq; \
-         ALTER TABLE memory_dream_scopes DROP COLUMN forgotten;"
-    };
-}
-
-/// Undoes schema 65.
-#[cfg(test)]
-macro_rules! index_downgrade {
-    () => {
-        "DROP TABLE memory_index;"
-    };
-}
-
-/// Undoes schema 64.
-#[cfg(test)]
-macro_rules! dream_downgrade {
-    () => {
-        "DROP TABLE memory_dream_scopes; DROP TABLE memory_reads; DROP TABLE memory_stable; \
-         DROP TABLE memory_dreamed; \
-         DROP TABLE memory_dream_days; DROP TABLE memory_claims; DROP TABLE memory_cues; \
-         DROP TABLE memory_pending; \
-         ALTER TABLE learning_edits DROP COLUMN op; ALTER TABLE learning_edits DROP COLUMN proposal;"
-    };
-}
-
-/// Undoes schema 63.
-#[cfg(test)]
-macro_rules! provenance_downgrade {
+macro_rules! memory_downgrade {
     () => {
         concat!(
-            "DROP TABLE memory_access;\nDROP INDEX memory_entries_name;\n",
-            "ALTER TABLE memory_entries RENAME TO memory_entries_v62;\n",
+            "DROP TABLE memory_sync_members; DROP TABLE memory_sync_heads; \
+             DROP TABLE memory_sync_notes; DROP TABLE memory_sync_applied; \
+             DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
+             DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
+             DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten; \
+             DROP TABLE memory_sync_floors; \
+             ALTER TABLE memory_nodes DROP COLUMN through_seq; \
+             DROP TABLE memory_index; \
+             DROP TABLE memory_dream_scopes; DROP TABLE memory_reads; DROP TABLE memory_stable; \
+             DROP TABLE memory_dreamed; \
+             DROP TABLE memory_dream_days; DROP TABLE memory_claims; DROP TABLE memory_cues; \
+             DROP TABLE memory_pending; \
+             ALTER TABLE learning_edits DROP COLUMN op; \
+             ALTER TABLE learning_edits DROP COLUMN proposal;\n\
+             DROP TABLE memory_access;\nDROP INDEX memory_entries_name;\n\
+             ALTER TABLE memory_entries RENAME TO memory_entries_v62;\n",
             crate::memory_journal::entries_table_v23!(),
             "INSERT INTO memory_entries \
              (scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body) \
              SELECT scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body \
-             FROM memory_entries_v62;\nDROP TABLE memory_entries_v62;\n"
+             FROM memory_entries_v62;\nDROP TABLE memory_entries_v62;\n\
+             ALTER TABLE learning_runs DROP COLUMN kind; ALTER TABLE learning_runs DROP COLUMN counts; \
+             ALTER TABLE learning_runs DROP COLUMN contradicted;"
         )
-    };
-}
-
-/// Undoes schema 62.
-#[cfg(test)]
-macro_rules! learning_outcomes_downgrade {
-    () => {
-        "ALTER TABLE learning_runs DROP COLUMN kind; ALTER TABLE learning_runs DROP COLUMN counts; \
-         ALTER TABLE learning_runs DROP COLUMN contradicted;"
     };
 }
 
@@ -254,15 +219,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 61 and 60.
+/// Undoes schemas 62 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
-    memory_sync_downgrade!(),
-    watermarks_downgrade!(),
-    index_downgrade!(),
-    dream_downgrade!(),
-    provenance_downgrade!(),
-    learning_outcomes_downgrade!(),
+    memory_downgrade!(),
     turn_invocations_downgrade!(),
     workflows_downgrade!()
 );
@@ -342,18 +302,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 67 to 52, for the tests here and in the modules below that
+/// Undoes schemas 62 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
-            memory_sync_downgrade!(),
-            watermarks_downgrade!(),
-            index_downgrade!(),
-            dream_downgrade!(),
-            provenance_downgrade!(),
-            learning_outcomes_downgrade!(),
+            memory_downgrade!(),
             turn_invocations_downgrade!(),
             workflows_downgrade!(),
             worktree_origins_downgrade!(),
@@ -421,7 +376,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 67;
+const SCHEMA_VERSION: i64 = 62;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1334,32 +1289,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 61,
         to: 62,
-        sql: crate::learning::RUN_OUTCOME_COLUMNS,
-    },
-    Migration {
-        from: 62,
-        to: 63,
-        sql: crate::memory_journal::PROVENANCE_MIGRATION,
-    },
-    Migration {
-        from: 63,
-        to: 64,
-        sql: crate::memory_groups::DREAM_SCHEMA,
-    },
-    Migration {
-        from: 64,
-        to: 65,
-        sql: crate::memory_index::TABLE,
-    },
-    Migration {
-        from: 65,
-        to: 66,
-        sql: crate::memory_journal::WATERMARKS_MIGRATION,
-    },
-    Migration {
-        from: 66,
-        to: 67,
-        sql: crate::memory_sync::TABLES,
+        sql: "",
     },
 ];
 
@@ -1736,7 +1666,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1768,11 +1698,7 @@ fn full_schema() -> String {
         crate::board::TABLES,
         MESSAGING_SCHEMA.concat(),
         crate::worktree_origins::TABLE,
-        crate::learning::RUN_OUTCOME_COLUMNS,
-        crate::memory_groups::DREAM_SCHEMA,
-        crate::memory_index::TABLE,
-        crate::memory_journal::WATERMARKS,
-        crate::memory_sync::TABLES
+        MEMORY_SCHEMA.concat()
     )
 }
 
@@ -1788,6 +1714,28 @@ const MESSAGING_SCHEMA: [&str; 10] = [
     crate::messages::COMMISSIONS_TABLE,
     crate::mail_events::TABLES,
     crate::commission_spans::TABLE,
+];
+
+/// What schema 62 adds for memory, in order: learning run outcomes, dreams,
+/// the topic index, summary watermarks, and hub sync.
+const MEMORY_SCHEMA: [&str; 5] = [
+    crate::learning::RUN_OUTCOME_COLUMNS,
+    crate::memory_groups::DREAM_SCHEMA,
+    crate::memory_index::TABLE,
+    crate::memory_journal::WATERMARKS,
+    crate::memory_sync::TABLES,
+];
+
+/// [`MEMORY_SCHEMA`] for a database at schema 61, which also rebuilds the
+/// journal's entries with their provenance and dates each built summary line
+/// by the entries written before it.
+const MEMORY_MIGRATION: [&str; 6] = [
+    crate::learning::RUN_OUTCOME_COLUMNS,
+    crate::memory_journal::PROVENANCE_MIGRATION,
+    crate::memory_groups::DREAM_SCHEMA,
+    crate::memory_index::TABLE,
+    crate::memory_journal::WATERMARKS_MIGRATION,
+    crate::memory_sync::TABLES,
 ];
 
 /// One turn on its way into [`usage_ledger`](USAGE_LEDGER_TABLE). Borrowed
@@ -7141,6 +7089,11 @@ fn migrate_to_current(
                 transaction.execute_batch(sql)?;
             }
         }
+        if step.to == 62 {
+            for sql in MEMORY_MIGRATION {
+                transaction.execute_batch(sql)?;
+            }
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -8947,64 +8900,22 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!(),
+        memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const LEARNING_OUTCOMES_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!()
-    );
-    const LEARNING_OUTCOMES_PREVIOUS_SCHEMA: i64 = 61;
-    const PROVENANCE_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!()
-    );
-    const PROVENANCE_PREVIOUS_SCHEMA: i64 = 62;
-    const DREAM_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!()
-    );
-    const INDEX_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!()
-    );
-    const INDEX_PREVIOUS_SCHEMA: i64 = 64;
-    const WATERMARKS_DOWNGRADE: &str = concat!(memory_sync_downgrade!(), watermarks_downgrade!());
-    const WATERMARKS_PREVIOUS_SCHEMA: i64 = 65;
-    const MEMORY_SYNC_DOWNGRADE: &str = memory_sync_downgrade!();
-    const MEMORY_SYNC_PREVIOUS_SCHEMA: i64 = 66;
+    const MEMORY_DOWNGRADE: &str = memory_downgrade!();
+    const MEMORY_PREVIOUS_SCHEMA: i64 = 61;
     const BACKFILLED_THROUGH: &str =
-        "a line built before schema 65 must know the entries written by then";
-    const DREAM_PREVIOUS_SCHEMA: i64 = 63;
-    const OLD_EDIT_KEPT: &str = "an edit stored before schema 63 must load with no operation";
+        "a line built before schema 62 must know the entries written by then";
+    const OLD_EDIT_KEPT: &str = "an edit stored before schema 62 must load with no operation";
     const OLD_ENTRY_KEPT: &str =
         "an entry stored before schema 62 must load with its body and no provenance";
-    const OLD_RUN_KEPT: &str = "a run stored before schema 61 must load with empty counts";
+    const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!(),
+        memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -9018,12 +8929,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!(),
+        memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -9033,12 +8939,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!(),
+        memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -9049,12 +8950,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
-        memory_sync_downgrade!(),
-        watermarks_downgrade!(),
-        index_downgrade!(),
-        dream_downgrade!(),
-        provenance_downgrade!(),
-        learning_outcomes_downgrade!(),
+        memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
@@ -16863,13 +16759,14 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn watermarks_migration_dates_built_lines_by_the_entries_written_before_them() {
-        const SCOPE: &str = "projects/watermarks";
+    fn memory_migration_keeps_old_rows_and_dates_built_lines_by_the_entries_before_them() {
+        const SCOPE: &str = "projects/memory";
         const OWNER: &str = "builder";
         const BUILT_MS: i64 = 2_000;
+        const FIRST_NOTE: &str = "a.md";
         let (_temp, state) = state_dir();
         let journal = MemoryJournal::open(&state).unwrap();
-        for (name, created_ms) in [("a.md", 1_000), ("b.md", BUILT_MS), ("c.md", 3_000)] {
+        for (name, created_ms) in [(FIRST_NOTE, 1_000), ("b.md", BUILT_MS), ("c.md", 3_000)] {
             journal
                 .append(
                     SCOPE,
@@ -16896,134 +16793,26 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
         drop(journal);
         let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(MEMORY_DOWNGRADE).unwrap();
         database
             .connection
-            .execute_batch(WATERMARKS_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", WATERMARKS_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
-        let nodes = MemoryJournal::open(&state).unwrap().nodes(SCOPE).unwrap();
-        assert_eq!(nodes[0].through, Some(2), "{BACKFILLED_THROUGH}");
-    }
-
-    #[test]
-    fn memory_sync_migration_adds_empty_tables() {
-        let (_temp, state) = state_dir();
-        let database = SessionDatabase::open_state(&state).unwrap();
-        database
-            .connection
-            .execute_batch(MEMORY_SYNC_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", MEMORY_SYNC_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
-    }
-
-    #[test]
-    fn index_migration_adds_an_empty_index() {
-        let (_temp, state) = state_dir();
-        let database = SessionDatabase::open_state(&state).unwrap();
-        database.connection.execute_batch(INDEX_DOWNGRADE).unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", INDEX_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
-    }
-
-    #[test]
-    fn dream_migration_keeps_old_edits() {
-        let (_temp, state) = state_dir();
-        let database = SessionDatabase::open_state(&state).unwrap();
-        database.connection.execute_batch(DREAM_DOWNGRADE).unwrap();
-        database
-            .connection
-            .execute_batch(
+            .execute(
                 "INSERT INTO learning_runs (id, project, started_ms, from_ms, through_ms, outcome) \
-                 VALUES (1, 'p', 1, 0, 0, 'learned'); \
-                 INSERT INTO learning_edits (run_id, seq, target, path, evidence) \
-                 VALUES (1, 0, 'memory', 'a.md', '[]');",
-            )
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", DREAM_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
-        let edit: (String, Option<i64>) = migrated
-            .connection
-            .query_row("SELECT path, op FROM learning_edits", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(edit, ("a.md".to_owned(), None), "{OLD_EDIT_KEPT}");
-    }
-
-    #[test]
-    fn provenance_migration_keeps_old_entries() {
-        let (_temp, state) = state_dir();
-        let database = SessionDatabase::open_state(&state).unwrap();
-        database
-            .connection
-            .execute_batch(PROVENANCE_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .execute(
-                "INSERT INTO memory_entries \
-                 (scope, seq, kind, name, heading, origin, created_ms, body) \
-                 VALUES ('p', 0, 'note', 'a.md', 'A', 'external', 1, 'body')",
+                 VALUES (1, '/p', 1, 0, 0, 'learned')",
                 [],
             )
             .unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", PROVENANCE_PREVIOUS_SCHEMA)
+            .execute(
+                "INSERT INTO learning_edits (run_id, seq, target, path, evidence) \
+                 VALUES (1, 0, 'memory', ?1, '[]')",
+                [FIRST_NOTE],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MEMORY_PREVIOUS_SCHEMA)
             .unwrap();
         drop(database);
 
@@ -17037,54 +16826,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let row: (String, Option<String>, Option<String>, String) = migrated
-            .connection
-            .query_row(
-                "SELECT name, model, evidence, body FROM memory_entries",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            row,
-            ("a.md".to_owned(), None, None, "body".to_owned()),
-            "{OLD_ENTRY_KEPT}"
-        );
-    }
-
-    #[test]
-    fn learning_outcomes_migration_keeps_old_runs() {
-        let (_temp, state) = state_dir();
-        let database = SessionDatabase::open_state(&state).unwrap();
-        database
-            .connection
-            .execute_batch(LEARNING_OUTCOMES_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .execute(
-                "INSERT INTO learning_runs (project, started_ms, from_ms, through_ms, outcome) \
-                 VALUES ('/p', 1, 0, 0, 'learned')",
-                [],
-            )
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", LEARNING_OUTCOMES_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
-        let row: (String, String, String) = migrated
+        let run: (String, String, String) = migrated
             .connection
             .query_row(
                 "SELECT kind, counts, contradicted FROM learning_runs",
@@ -17093,10 +16835,32 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             )
             .unwrap();
         assert_eq!(
-            row,
+            run,
             ("learn".to_owned(), "{}".to_owned(), "[]".to_owned()),
             "{OLD_RUN_KEPT}"
         );
+        let edit: (String, Option<i64>) = migrated
+            .connection
+            .query_row("SELECT path, op FROM learning_edits", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(edit, (FIRST_NOTE.to_owned(), None), "{OLD_EDIT_KEPT}");
+        let entry: (Option<String>, Option<String>, String) = migrated
+            .connection
+            .query_row(
+                "SELECT model, evidence, body FROM memory_entries WHERE name = ?1",
+                [FIRST_NOTE],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            entry,
+            (None, None, FIRST_NOTE.to_owned()),
+            "{OLD_ENTRY_KEPT}"
+        );
+        let nodes = MemoryJournal::open(&state).unwrap().nodes(SCOPE).unwrap();
+        assert_eq!(nodes[0].through, Some(2), "{BACKFILLED_THROUGH}");
     }
 
     #[test]
@@ -17174,12 +16938,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
-                memory_sync_downgrade!(),
-                watermarks_downgrade!(),
-                index_downgrade!(),
-                dream_downgrade!(),
-                provenance_downgrade!(),
-                learning_outcomes_downgrade!(),
+                memory_downgrade!(),
                 turn_invocations_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),
@@ -17531,15 +17290,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.save(&session, None).unwrap();
         database
             .connection
-            .execute_batch(concat!(
-                memory_sync_downgrade!(),
-                watermarks_downgrade!(),
-                index_downgrade!(),
-                dream_downgrade!(),
-                provenance_downgrade!(),
-                learning_outcomes_downgrade!(),
-                turn_invocations_downgrade!()
-            ))
+            .execute_batch(concat!(memory_downgrade!(), turn_invocations_downgrade!()))
             .unwrap();
         database
             .connection
@@ -18326,11 +18077,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
-                    .replace(crate::memory_sync::TABLES, "")
-                    .replace(crate::memory_journal::WATERMARKS, "")
-                    .replace(crate::memory_index::TABLE, "")
-                    .replace(crate::memory_groups::DREAM_SCHEMA, "")
-                    .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
+                    .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
@@ -18462,11 +18209,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
-                    .replace(crate::memory_sync::TABLES, "")
-                    .replace(crate::memory_journal::WATERMARKS, "")
-                    .replace(crate::memory_index::TABLE, "")
-                    .replace(crate::memory_groups::DREAM_SCHEMA, "")
-                    .replace(crate::learning::RUN_OUTCOME_COLUMNS, "")
+                    .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")

@@ -1268,10 +1268,7 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
-                index_downgrade!(),
-                dream_downgrade!(),
-                provenance_downgrade!(),
-                learning_outcomes_downgrade!(),
+                memory_downgrade!(),
                 turn_invocations_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),

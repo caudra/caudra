@@ -79,8 +79,8 @@ CREATE TABLE learning_edits (
 ) STRICT, WITHOUT ROWID;
 "#;
 
-/// Schema 61: the kind of run, what became of each item it proposed, and the
-/// notes it found contradicted by later history.
+/// Part of schema 62: the kind of run, what became of each item it proposed,
+/// and the notes it found contradicted by later history.
 pub(crate) const RUN_OUTCOME_COLUMNS: &str = r#"
 ALTER TABLE learning_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'learn';
 ALTER TABLE learning_runs ADD COLUMN counts TEXT NOT NULL DEFAULT '{}';

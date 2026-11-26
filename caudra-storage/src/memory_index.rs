@@ -21,7 +21,7 @@ const REPLACE_OPERATION: &str = "memory index replace";
 const DROP_RUN_OPERATION: &str = "memory index drop run";
 const SOURCES_FIELD: &str = "index row notes";
 
-/// Schema 64.
+/// Part of schema 62.
 pub(crate) const TABLE: &str = r#"
 CREATE TABLE memory_index (
     scope    TEXT NOT NULL,

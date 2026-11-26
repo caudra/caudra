@@ -64,7 +64,7 @@ const MIRROR_UPSERT: &str = "INSERT INTO memory_sync_mirror (collection, name, v
 const NEXT_VERSION: &str = "INSERT INTO memory_sync_heads (collection, version) VALUES (?1, 1) \
      ON CONFLICT(collection) DO UPDATE SET version = version + 1 RETURNING version";
 
-/// Schema 66.
+/// Part of schema 62.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE memory_sync_members (
     epoch      INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -191,8 +191,9 @@ pub(crate) const TABLES: &str = concat!(entries_table!(), nodes_table!(), access
 /// The journal as schema 23 added it.
 pub(crate) const TABLES_V23: &str = concat!(entries_table_v23!(), nodes_table!());
 
-/// Schema 62: each entry keeps the model that wrote it and the history it
-/// cites, ahead of the body, and the access counts get a table of their own.
+/// Part of schema 62: each entry keeps the model that wrote it and the history
+/// it cites, ahead of the body, and the access counts get a table of their
+/// own.
 pub(crate) const PROVENANCE_MIGRATION: &str = concat!(
     "DROP INDEX memory_entries_name;\nALTER TABLE memory_entries RENAME TO memory_entries_v61;\n",
     entries_table!(),
@@ -205,14 +206,12 @@ pub(crate) const PROVENANCE_MIGRATION: &str = concat!(
 
 macro_rules! watermark_columns {
     () => {
-        "ALTER TABLE memory_nodes ADD COLUMN through_seq INTEGER;\n\
-         ALTER TABLE memory_dream_scopes ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0;\n"
+        "ALTER TABLE memory_nodes ADD COLUMN through_seq INTEGER;\n"
     };
 }
 
-/// Schema 65: how many entries of its scope the journal held when each
-/// summary line's material was read, and which dreams read a scope a note
-/// was forgotten from since.
+/// Part of schema 62: how many entries of its scope the journal held when
+/// each summary line's material was read.
 pub(crate) const WATERMARKS: &str = watermark_columns!();
 
 /// [`WATERMARKS`] for a database written before them: a built line is taken
