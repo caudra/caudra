@@ -11,11 +11,13 @@ import {
   LEGACY_FONT,
   leftOutText,
   LINE_HEIGHT,
+  LONE_SURROGATE,
   LONG_NAME,
   LONG_TEXT,
   NO_POINTS,
   NO_SIZE,
   NOT_DRAWING,
+  NUMBER_RANGE,
   omissions,
   openDrawing,
   OTHER_BINDINGS,
@@ -54,6 +56,8 @@ const REFUSALS: Readonly<Record<string, string>> = {
   bytes: TOO_LARGE,
   byteOrderMark: BYTE_ORDER,
   depth: TOO_DEEP,
+  loneSurrogate: LONE_SURROGATE,
+  numberRange: NUMBER_RANGE,
   elements: TOO_MANY_ELEMENTS,
   unknownType: UNKNOWN_TYPES,
   coordinate: OUT_OF_BOUNDS,
@@ -100,7 +104,8 @@ const APNG_FRAME_PAST_CANVAS = (() => {
 
 interface LimitCase {
   name: string
-  elements: unknown
+  elements?: unknown
+  text?: string
   files?: object
   prefix?: string
   bytes?: number
@@ -163,8 +168,8 @@ test("a drawing excalidraw.com saves opens whole and writable, sticky note and b
 })
 
 test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))("%s gives what the drawing module expects", (_, limitCase) => {
-  const elements = expanded(limitCase.elements) as Record<string, unknown>[]
-  const text = `${limitCase.prefix ?? ""}${drawing(elements, { files: expanded(limitCase.files ?? {}) })}`
+  const elements = expanded(limitCase.elements ?? []) as Record<string, unknown>[]
+  const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files: expanded(limitCase.files ?? {}) })}`
   const result = opened(limitCase.bytes === undefined ? text : text.padEnd(limitCase.bytes))
   if (limitCase.total !== undefined) expect(drawingWork(elements, new Map(), DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
   if (limitCase.expect !== OPENS) {
@@ -183,6 +188,8 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
   expect(Object.keys(REFUSALS).filter((reason) => !refused.has(reason))).toEqual([])
   expect(Object.keys(REFUSALS).filter((reason) => !(reason in DRAWING_LIMITS))).toEqual([
     "byteOrderMark",
+    "loneSurrogate",
+    "numberRange",
     "unknownType",
     "fillStyle",
     "strokeStyle",

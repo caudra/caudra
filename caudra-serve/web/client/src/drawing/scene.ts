@@ -46,6 +46,27 @@ const OPEN_LIST = 0x5b
 const CLOSE_LIST = 0x5d
 const OPEN_OBJECT = 0x7b
 const CLOSE_OBJECT = 0x7d
+const COMMA = 0x2c
+const COLON = 0x3a
+const LOWER_E = 0x65
+const UPPER_E = 0x45
+const ZERO = 0x30
+const NINE = 0x39
+const ASCII = 0x80
+/** What a character outside strings does to the scan before parsing, by its code. */
+const SCALAR = 0
+const STRING = 1
+const OPENS = 2
+const CLOSES = 3
+const SEPARATES = 4
+const EXPONENT = 5
+const ROLES = characterRoles()
+/** An escape of either half of a UTF-16 surrogate pair, trying a high half followed at once by a low
+ * half first. */
+const SURROGATE_ESCAPES = /\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g
+const ESCAPE_LENGTH = 6
+/** A number of at most this many characters and no exponent is below 10^308, within binary64. */
+const LONGEST_FINITE = 308
 /** The unknown element types a reason names before it counts the rest. */
 const MAX_NAMED_TYPES = 5
 /** The characters of the file's own text a reason quotes before it cuts the rest. */
@@ -61,6 +82,8 @@ const counted = (count: number) => count.toLocaleString("en-US")
 export const TOO_LARGE = `it is over the ${DRAWING_LIMITS.bytes / 1024 / 1024} MiB limit for drawings`
 export const BYTE_ORDER = "it starts with a byte order mark, which the drawing module does not read"
 export const TOO_DEEP = `it nests lists and objects over ${DRAWING_LIMITS.depth} levels deep, which the drawing module does not read`
+export const LONE_SURROGATE = "it escapes half of a surrogate pair, which the drawing module does not read"
+export const NUMBER_RANGE = "it holds a number too large for a 64-bit float, which the drawing module does not read"
 export const NOT_DRAWING = "it is not an Excalidraw drawing"
 export const TOO_MANY_ELEMENTS = `it holds over ${counted(DRAWING_LIMITS.elements)} elements`
 export const UNKNOWN_TYPES = "it holds element types this build does not know"
@@ -181,7 +204,8 @@ export function openDrawing(text: string, size: number): OpenedDrawing {
 function opened(text: string, size: number): OpenedDrawing {
   if (size > DRAWING_LIMITS.bytes) return { refused: TOO_LARGE }
   if (text.charCodeAt(0) === BYTE_ORDER_MARK) return { refused: BYTE_ORDER }
-  if (nestsTooDeep(text)) return { refused: TOO_DEEP }
+  const unparsed = parserRefusal(text)
+  if (unparsed) return { refused: unparsed }
   let document: unknown
   try {
     document = JSON.parse(text)
@@ -451,35 +475,80 @@ function versionText(version: unknown): string {
   return typeof version === "string" ? JSON.stringify(capped(version)) : String(version)
 }
 
-/** Whether lists and objects in the JSON `text` nest deeper than the limit. It reads the text before
- * it is parsed, since parsing millions of nested lists takes over a second. */
-function nestsTooDeep(text: string): boolean {
+/** Why the `drawing` module's JSON parser refuses the JSON `text`, which a browser reads, or null:
+ * lists and objects nested deeper than the limit, an escape of half a surrogate pair, or a number
+ * past the binary64 range. The first the text holds counts, as the parser meets them. It reads the
+ * text before it is parsed, since parsing millions of nested lists takes over a second. */
+function parserRefusal(text: string): string | null {
+  const lone = loneSurrogate(text)
   let depth = 0
+  let scalar = 0
+  let exponent = false
   for (let index = 0; index < text.length; index++) {
-    switch (text.charCodeAt(index)) {
-      case QUOTE:
-        index = closingQuote(text, index)
-        break
-      case OPEN_LIST:
-      case OPEN_OBJECT:
-        if (++depth > DRAWING_LIMITS.depth) return true
-        break
-      case CLOSE_LIST:
-      case CLOSE_OBJECT:
-        depth--
+    const code = text.charCodeAt(index)
+    const role = code < ASCII ? ROLES[code] : SCALAR
+    if (role === SCALAR) continue
+    if (role === EXPONENT) {
+      exponent ||= digit(text.charCodeAt(index - 1))
+      continue
     }
+    if (pastBinary64(text, scalar, index, exponent)) return NUMBER_RANGE
+    exponent = false
+    if (role === STRING) index = closingQuote(text, index)
+    else if (role === OPENS) depth++
+    else if (role === CLOSES) depth--
+    if (depth > DRAWING_LIMITS.depth) return TOO_DEEP
+    if (index >= lone) return LONE_SURROGATE
+    scalar = index + 1
   }
-  return false
+  return pastBinary64(text, scalar, text.length, exponent) ? NUMBER_RANGE : null
+}
+
+/** The role of each ASCII character outside strings: a quote opens a string, punctuation ends a
+ * scalar, and an exponent's letter may make a number past binary64. */
+function characterRoles(): Uint8Array {
+  const roles = new Uint8Array(ASCII)
+  roles[QUOTE] = STRING
+  roles[OPEN_LIST] = roles[OPEN_OBJECT] = OPENS
+  roles[CLOSE_LIST] = roles[CLOSE_OBJECT] = CLOSES
+  roles[COMMA] = roles[COLON] = SEPARATES
+  roles[LOWER_E] = roles[UPPER_E] = EXPONENT
+  return roles
+}
+
+/** Where the first escape of half a surrogate pair in the JSON `text` starts, or the text's length:
+ * a high half that an escape of a low half does not follow at once, or a low half that does not
+ * follow a high one. */
+function loneSurrogate(text: string): number {
+  const escapes = new RegExp(SURROGATE_ESCAPES)
+  for (let match = escapes.exec(text); match !== null; match = escapes.exec(text)) {
+    if (backslashesBefore(text, match.index) % 2 === 1) escapes.lastIndex = match.index + ESCAPE_LENGTH
+    else if (match[0].length === ESCAPE_LENGTH) return match.index
+  }
+  return text.length
+}
+
+/** Whether the scalar from `start` to `end` of the JSON `text` is a number a browser reads as an
+ * infinity. Only one with an exponent or longer than `LONGEST_FINITE` can be. */
+function pastBinary64(text: string, start: number, end: number, exponent: boolean): boolean {
+  return (exponent || end - start > LONGEST_FINITE) && Math.abs(Number(text.slice(start, end))) === Infinity
+}
+
+function digit(code: number): boolean {
+  return code >= ZERO && code <= NINE
 }
 
 /** Where the JSON string that opens at `start` in `text` closes, or the text's length. */
 function closingQuote(text: string, start: number): number {
-  for (let end = text.indexOf('"', start + 1); end !== -1; end = text.indexOf('"', end + 1)) {
-    let escapes = 0
-    while (text.charCodeAt(end - 1 - escapes) === BACKSLASH) escapes++
-    if (escapes % 2 === 0) return end
-  }
+  for (let end = text.indexOf('"', start + 1); end !== -1; end = text.indexOf('"', end + 1)) if (backslashesBefore(text, end) % 2 === 0) return end
   return text.length
+}
+
+/** How many backslashes run in `text` right before `index`. */
+function backslashesBefore(text: string, index: number): number {
+  let count = 0
+  while (text.charCodeAt(index - 1 - count) === BACKSLASH) count++
+  return count
 }
 
 function notDrawing(problem: string): string {

@@ -19,6 +19,7 @@ This file lists what a second implementation must match to reach the same verdic
 | `name` | The case's name. |
 | `elements` | The drawing's `elements` list. |
 | `files` | The drawing's `files` object. Absent means `{}`. |
+| `text` | The whole file, for a file `serde_json` refuses, which this file cannot hold as JSON. It replaces `elements`, `files`, and `prefix`. |
 | `prefix` | Text before the JSON. Only the byte order mark case has one. |
 | `bytes` | The file's size: pad the JSON with spaces to this many bytes. |
 | `expect` | `opens`, or the key of the refusal (below). |
@@ -29,7 +30,7 @@ Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` co
 
 `{"nest": n}` stands for `n` lists, each holding the next, and the innermost one empty. A deep case cannot hold its lists as they are, because this file nests them one level deeper than the drawing does, past what `serde_json` reads.
 
-The file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it.
+Without `text`, the file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it.
 
 ## Refusal keys and their order
 
@@ -37,7 +38,12 @@ A file with several problems gets the first refusal below. Keys named like a fie
 
 1. `bytes`: the file is over 8 MiB.
 2. `byteOrderMark`: its bytes start with EF BB BF.
-3. `depth`: lists and objects nest over 127 levels deep, counting the file's own object, which `serde_json` refuses by default. The gate counts brackets outside strings before it parses the text. So a text that is also not JSON can get this refusal where `serde_json` reports a syntax error first.
+3. What `serde_json` refuses by default, anywhere in the file, in the order the text holds it:
+   - `depth`: lists and objects nest over 127 levels deep, counting the file's own object.
+   - `loneSurrogate`: an escape of half a surrogate pair, in a key or a value. An escape from `\ud800` to `\udbff` must be followed at once by one from `\udc00` to `\udfff`, and one from `\udc00` to `\udfff` must follow one from `\ud800` to `\udbff` at once.
+   - `numberRange`: a number a browser reads as Infinity or -Infinity, such as `1e309` or a 309-digit integer. A number whose magnitude is at least `2^1024 - 2^970` rounds to Infinity. A number that underflows, such as `1e-400`, reads as 0 and passes.
+
+   The gate reads these from the text before it parses it. So a text that is also not JSON can get one of them where `serde_json` reports a syntax error first.
 4. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
 5. `elements`: over 20,000 elements.
 6. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
@@ -124,9 +130,9 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
 - **Numbers:** compare by value. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
 - **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json` alike.
-- **What `serde_json` refuses:** two kinds of file parse in a browser and fail in `serde_json` by default.
-  - A lone surrogate escape such as `\ud800`. The gate counts it as U+FFFD, 3 UTF-8 bytes.
-  - A number past the binary64 range, which a browser reads as Infinity. A bounded field then refuses it, and any other field ignores it.
+- **What `serde_json` refuses:** a browser parses two kinds of text that `serde_json` refuses, and the gate refuses both (`loneSurrogate` and `numberRange` above):
+  - an escape of half a surrogate pair, such as `\ud800`
+  - a number past the binary64 range, such as `1e309`
 
 ## Read-only
 
