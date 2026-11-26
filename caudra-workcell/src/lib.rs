@@ -12352,13 +12352,15 @@ mod code_intel_tool_tests {
 mod background_read_tests {
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::Arc;
 
     use caudra_agent::agent::task_runner::TaskHostContext;
     use caudra_agent::agent::tool_dispatch::{self, Emit};
     use caudra_agent::cancel::{CancelMap, CancelToken};
     use caudra_agent::learning::runner::{OUTSIDE_READ_ROOTS, learner_host};
+    use caudra_agent::learning::targets::canonical_root;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::tools::{
         FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
@@ -12387,6 +12389,11 @@ mod background_read_tests {
     const DOT_DOT_DIR: &str = "../outside";
     const ENV_FILE: &str = ".env";
     const ENV_VALUE: &str = "token-from-dotenv";
+    const GIT: &str = "git";
+    const LINKED_CHECKOUT: &str = "linked";
+    const SUBDIR: &str = "notes";
+    const MAIN_ONLY_FILE: &str = "main-only.md";
+    const MAIN_ONLY_TEXT: &str = "only in the main checkout";
 
     /// A project with a file of its own and a protected one, a secret beside
     /// it, and links from inside the project to the secret and to the
@@ -12411,32 +12418,7 @@ mod background_read_tests {
             fs::write(outside.join(SECRET_FILE), SECRET).expect("secret");
             symlink(outside.join(SECRET_FILE), project.join(LINKED_FILE)).expect("file link");
             symlink(&outside, project.join(LINKED_DIR)).expect("directory link");
-            let (host, registry) = host_and_registry(&project);
-            let manager =
-                PermissionManager::new_nonpersistent(permissions, project, Arc::default());
-            let base = standalone_tool_ctx(
-                &AgentMode::Build,
-                &EventSender::new(flume::unbounded().0, 0),
-                CancelToken::none(),
-                Arc::new(manager),
-                Arc::new(FileReadTracker::new()),
-                None,
-                Arc::clone(&registry),
-            );
-            let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
-            let learner = learner_host(TaskHostContext::from_tool_context(
-                &base,
-                Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
-                Arc::new(|| AgentMode::Build),
-                Arc::new(CancelMap::new()),
-            ));
-            let mut ctx = learner.chat_context(
-                CancelToken::none(),
-                EventSender::new(flume::unbounded().0, 0),
-                CALL_ID,
-            );
-            ctx.tool_filter = ToolFilter::from_config(&ctx.config, &ctx.model, &[])
-                .intersect(&learner.tool_ceiling);
+            let (host, registry, ctx) = learner_at(&project, permissions);
             Self {
                 _root: root,
                 _host: host,
@@ -12447,15 +12429,7 @@ mod background_read_tests {
         }
 
         fn dispatch(&self, tool: &str, input: Value) -> ToolDoneEvent {
-            smol::block_on(tool_dispatch::run(
-                &self.registry,
-                None,
-                CALL_ID.to_owned(),
-                tool,
-                &input,
-                &self.ctx,
-                Emit::Silent,
-            ))
+            dispatch(&self.registry, &self.ctx, tool, input)
         }
 
         fn secret(&self) -> String {
@@ -12465,6 +12439,61 @@ mod background_read_tests {
         fn outside_dir(&self) -> String {
             self.outside.display().to_string()
         }
+    }
+
+    /// The context a learner's launched agent dispatches in, for a session
+    /// working in `cwd`.
+    fn learner_at(
+        cwd: &Path,
+        permissions: PermissionsConfig,
+    ) -> (WorkcellHost, Arc<ToolRegistry>, ToolContext) {
+        let (host, registry) = host_and_registry(cwd);
+        let manager =
+            PermissionManager::new_nonpersistent(permissions, cwd.to_path_buf(), Arc::default());
+        let base = standalone_tool_ctx(
+            &AgentMode::Build,
+            &EventSender::new(flume::unbounded().0, 0),
+            CancelToken::none(),
+            Arc::new(manager),
+            Arc::new(FileReadTracker::new()),
+            None,
+            Arc::clone(&registry),
+        );
+        let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
+        let learner = learner_host(
+            TaskHostContext::from_tool_context(
+                &base,
+                Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+                Arc::new(|| AgentMode::Build),
+                Arc::new(CancelMap::new()),
+            ),
+            &canonical_root(cwd),
+        );
+        let mut ctx = learner.chat_context(
+            CancelToken::none(),
+            EventSender::new(flume::unbounded().0, 0),
+            CALL_ID,
+        );
+        ctx.tool_filter =
+            ToolFilter::from_config(&ctx.config, &ctx.model, &[]).intersect(&learner.tool_ceiling);
+        (host, registry, ctx)
+    }
+
+    fn dispatch(
+        registry: &ToolRegistry,
+        ctx: &ToolContext,
+        tool: &str,
+        input: Value,
+    ) -> ToolDoneEvent {
+        smol::block_on(tool_dispatch::run(
+            registry,
+            None,
+            CALL_ID.to_owned(),
+            tool,
+            &input,
+            ctx,
+            Emit::Silent,
+        ))
     }
 
     fn asks() -> PermissionsConfig {
@@ -12568,5 +12597,71 @@ mod background_read_tests {
         assert!(!searched.is_error, "{text}");
         assert!(!text.contains(SECRET_FILE), "{text}");
         assert!(!text.contains(ENV_VALUE), "{text}");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new(GIT)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A main checkout with a file of its own that its linked worktree lacks,
+    /// and a subdirectory both have. Returns the linked worktree.
+    fn checkouts(root: &Path) -> PathBuf {
+        let main = root.join(PROJECT_DIR);
+        let linked = root.join(LINKED_CHECKOUT);
+        fs::create_dir_all(main.join(SUBDIR)).expect("main");
+        fs::write(main.join(SUBDIR).join(INSIDE_FILE), INSIDE_TEXT).expect("tracked file");
+        git(&main, &["init", "--quiet"]);
+        git(&main, &["add", SUBDIR]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=Caudra",
+                "-c",
+                "user.email=caudra@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message",
+                INSIDE_FILE,
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &linked.display().to_string(),
+            ],
+        );
+        fs::write(main.join(MAIN_ONLY_FILE), MAIN_ONLY_TEXT).expect("main only file");
+        linked
+    }
+
+    #[test_case(|linked| linked.to_path_buf() ; "a_linked_worktree")]
+    #[test_case(|linked| linked.join(SUBDIR) ; "a_subdirectory_of_a_linked_worktree")]
+    fn a_background_run_reads_the_main_checkout(session: fn(&Path) -> PathBuf) {
+        let temp = TempDir::new().expect("tempdir");
+        let linked = checkouts(&temp.path().canonicalize().expect("canonical tempdir"));
+        let (_host, registry, ctx) = learner_at(&session(&linked), allows_by_default());
+
+        let read = dispatch(
+            &registry,
+            &ctx,
+            FILE_READ_TOOL_NAME,
+            json!({ "filePath": MAIN_ONLY_FILE }),
+        );
+
+        assert!(!read.is_error, "{}", read.output.as_text());
+        assert!(read.output.as_text().contains(MAIN_ONLY_TEXT));
     }
 }

@@ -1333,7 +1333,10 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         SubagentTaskMode::Plan => (
             AgentMode::ReadOnly,
             PromptId::Research,
-            crate::prompt::TASK_PLAN_CONTRACT,
+            match ctx.config.background_run {
+                true => crate::prompt::TASK_BACKGROUND_CONTRACT,
+                false => crate::prompt::TASK_PLAN_CONTRACT,
+            },
             ToolAudience::RESEARCH_SUB,
         ),
         SubagentTaskMode::Build => (
@@ -3122,11 +3125,17 @@ mod tests {
 
     /// The mode is the one thing a subagent must not be able to talk itself out
     /// of, so it arrives the same way the main agent's does.
-    #[test_case(SubagentTaskMode::Plan, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
-    #[test_case(SubagentTaskMode::Build, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
-    fn a_task_is_told_the_mode_it_was_granted(mode: SubagentTaskMode, expected: &str) {
+    #[test_case(SubagentTaskMode::Plan, false, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
+    #[test_case(SubagentTaskMode::Build, false, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
+    #[test_case(SubagentTaskMode::Plan, true, crate::prompt::TASK_BACKGROUND_CONTRACT ; "background")]
+    fn a_task_is_told_the_mode_it_was_granted(
+        mode: SubagentTaskMode,
+        background: bool,
+        expected: &str,
+    ) {
         smol::block_on(async {
-            let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            ctx.config.background_run = background;
             let mut subagent = open_task(&ctx, task_options(Some(mode))).await.unwrap();
 
             assert_eq!(subagent.mode_notice.as_deref(), Some(expected));

@@ -285,6 +285,9 @@ pub const TRANSCRIPT_SLOT: &str = "{transcript}";
 pub const TASK_MODE_MARKER: &str = "# Host mode contract";
 pub const TASK_PLAN_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in plan mode. Inspect, reason, and report, but do not modify files, persistent state, or external systems. If implementation is needed, describe the exact changes without applying them.\n</system-reminder>";
 pub const TASK_BUILD_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in build mode. You may modify the workspace using the available tools. Complete the requested work, verify it, and report the result concisely.\n</system-reminder>";
+/// A learner's or dreamer's plan-mode task, which nobody watches and which
+/// reports what it found rather than a plan.
+pub const TASK_BACKGROUND_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in a read-only background run. Read what you need and report what you found. Your tools cannot modify files, persistent state, or external systems, and nobody is there to answer a question.\n</system-reminder>";
 /// Every kind of standing reminder, each named by the markers its blocks
 /// carry, in the order a turn announces them. The latest block of a kind stays
 /// in force until another replaces it, so a compaction that summarizes it away

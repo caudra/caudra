@@ -262,7 +262,11 @@ struct Shared {
     deps: LearnerDeps,
     host: Arc<TaskHostContext>,
     project: HistoryProject,
+    /// The session's own checkout, where the instruction files and skills a
+    /// run writes go, so this checkout's sessions load them.
     root: PathBuf,
+    /// Where runs read and check the project, from any of its checkouts.
+    canonical_root: PathBuf,
     owner: String,
     /// When a dream last ran, or the dream worklist was last looked at
     /// without a learner run prompting it.
@@ -271,10 +275,12 @@ struct Shared {
 
 impl Shared {
     fn new(deps: LearnerDeps) -> Self {
-        let host = Arc::new(runner::learner_host(deps.host.clone()));
+        let canonical_root = targets::canonical_root(&deps.cwd);
+        let host = Arc::new(runner::learner_host(deps.host.clone(), &canonical_root));
         Self {
             project: HistoryProject::local(&deps.cwd),
             root: targets::project_root(&deps.cwd),
+            canonical_root,
             owner: OwnerId::generate().to_string(),
             dream_checked: Mutex::new(None),
             host,

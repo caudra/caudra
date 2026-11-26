@@ -10,6 +10,7 @@
 //! [`LearnerActivity`] to watch live, and its transcript is kept with the run.
 
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -155,11 +156,17 @@ pub const DREAM: Job = Job {
 /// whatever the permission mode or rules allow, no MCP server, no recall or
 /// memory nudges, no global notes it could copy into instructions, nobody to
 /// ask, history held to this project, and a task history of its own that
-/// nothing persists.
-pub fn learner_host(mut host: TaskHostContext) -> TaskHostContext {
+/// nothing persists. When its tools run on this machine, it works in `root`,
+/// whichever checkout or subdirectory of the project the session is in.
+pub fn learner_host(mut host: TaskHostContext, root: &Path) -> TaskHostContext {
+    if host.host_cwd.is_none() {
+        host.permissions = Arc::new(host.permissions.fork_at(root));
+        host.task_environment = host.task_environment.at(root);
+    }
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
     host.config.no_global_memory = true;
+    host.config.background_run = true;
     host.config.memory_nudges = false;
     host.call_allowance = allowance();
     host.mcp = None;
@@ -472,6 +479,7 @@ impl<'a> Watched<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use caudra_config::{DefaultEffect, FeatureFlags, PermissionsConfig};
@@ -481,7 +489,10 @@ mod tests {
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::cancel::CancelMap;
+    use crate::history::HistoryProject;
+    use crate::learning::targets::canonical_root;
     use crate::permissions::PermissionManager;
+    use crate::prompt::CHECKOUT_SLOT;
     use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
     use crate::tools::registry::{Tool, ToolRegistry};
     use crate::tools::test_support::stub_ctx;
@@ -491,19 +502,40 @@ mod tests {
         WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME, native, standalone_tool_ctx,
     };
     use crate::types::ToolDoneEvent;
+    use crate::worktree::git::fixture::{Repository, git};
 
     const CALL_ID: &str = "learn:1";
     const PROJECT: &str = "/tmp";
     const NOTE: &str = "note.md";
+    const SUBDIR: &str = "docs";
+    const LINKED: &str = "linked";
+    const CWD_SLOT: &str = "{cwd}";
 
     fn host_of(base: &ToolContext) -> TaskHostContext {
         let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
-        learner_host(TaskHostContext::from_tool_context(
-            base,
-            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
-            Arc::new(|| AgentMode::Build),
-            Arc::new(CancelMap::new()),
-        ))
+        let root = canonical_root(&base.permissions.project_cwd());
+        learner_host(
+            TaskHostContext::from_tool_context(
+                base,
+                Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+                Arc::new(|| AgentMode::Build),
+                Arc::new(CancelMap::new()),
+            ),
+            &root,
+        )
+    }
+
+    /// A session working in `cwd`.
+    fn session_at(cwd: &Path) -> ToolContext {
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            cwd.to_path_buf(),
+            Arc::default(),
+        ));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.permissions = permissions;
+        ctx.task_environment = ctx.task_environment.at(cwd);
+        ctx
     }
 
     /// The context a learner's or dreamer's launched agent dispatches in,
@@ -557,6 +589,43 @@ mod tests {
             ctx,
             Emit::Silent,
         ))
+    }
+
+    #[test_case(|repository| repository.root.clone() ; "the_main_checkout")]
+    #[test_case(|repository| repository.root.join(SUBDIR) ; "a_subdirectory")]
+    #[test_case(|repository| repository.sibling(LINKED) ; "a_linked_worktree")]
+    #[test_case(|repository| repository.sibling(LINKED).join(SUBDIR) ; "a_subdirectory_of_a_linked_worktree")]
+    fn a_run_works_in_the_main_checkout(session: fn(&Repository) -> PathBuf) {
+        let repository = Repository::new();
+        fs::create_dir(repository.root.join(SUBDIR)).unwrap();
+        fs::write(repository.root.join(SUBDIR).join(NOTE), NOTE).unwrap();
+        git(&repository.root, &["add", SUBDIR]);
+        git(&repository.root, &["commit", "--quiet", "--message", NOTE]);
+        let linked = repository.sibling(LINKED).display().to_string();
+        git(
+            &repository.root,
+            &["worktree", "add", "--quiet", "-b", LINKED, &linked],
+        );
+
+        let cwd = session(&repository);
+
+        let host = host_of(&session_at(&cwd));
+
+        assert_eq!(
+            HistoryProject::local(&cwd).label,
+            repository.root.display().to_string()
+        );
+        assert_eq!(host.permissions.project_cwd(), repository.root);
+        assert_eq!(
+            host.permissions.read_roots().project_root(),
+            repository.root
+        );
+        assert_eq!(
+            host.task_environment.apply(CWD_SLOT),
+            repository.root.display().to_string()
+        );
+        assert_eq!(host.task_environment.apply(CHECKOUT_SLOT), "");
+        assert!(host.config.background_run);
     }
 
     #[test]

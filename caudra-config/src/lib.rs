@@ -3336,6 +3336,11 @@ pub struct AgentConfig {
     #[config(skip, default = false)]
     pub no_memory_recall: bool,
 
+    /// Set on the learner's own runs, whose read-only tasks are told they run
+    /// in the background rather than in plan mode.
+    #[config(skip, default = false)]
+    pub background_run: bool,
+
     /// Set on runs that write a project's `AGENTS.md`, which must never read
     /// a global note: the memory tool refuses the global scope and recall
     /// pools only the project's notes.
@@ -3455,6 +3460,7 @@ impl AgentConfig {
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
             no_memory_recall: false,
+            background_run: false,
             no_global_memory: false,
             max_turns: None,
             allowed_tools: Vec::new(),

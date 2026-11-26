@@ -143,6 +143,20 @@ fn pattern_project_digest(project: &Path) -> [u8; DIGEST_BYTES] {
     Sha256::digest(project.as_os_str().as_encoded_bytes()).into()
 }
 
+/// `cwd` resolved, or why a project there has no policy context.
+fn canonical_project(cwd: &Path) -> (Option<PathBuf>, Option<String>) {
+    match std::fs::canonicalize(cwd) {
+        Ok(project) => (Some(project), None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "cannot canonicalize project {}: {error}",
+                cwd.display()
+            )),
+        ),
+    }
+}
+
 #[derive(Default)]
 struct PatternDiscovery {
     recognizer: Option<PatternRecognizer>,
@@ -337,12 +351,7 @@ impl PermissionManager {
         plugin_rules: Arc<PluginRuleStore>,
         state_dir: StateDir,
     ) -> Self {
-        let canonical_project = std::fs::canonicalize(&cwd)
-            .map_err(|error| format!("cannot canonicalize project {}: {error}", cwd.display()));
-        let (canonical_project, context_error) = match canonical_project {
-            Ok(project) => (Some(project), None),
-            Err(error) => (None, Some(error)),
-        };
+        let (canonical_project, context_error) = canonical_project(&cwd);
         Self::build(
             config,
             cwd,
@@ -477,12 +486,7 @@ impl PermissionManager {
             .write()
             .unwrap_or_else(|error| error.into_inner());
         *revision += 1;
-        let canonical_project = std::fs::canonicalize(cwd)
-            .map_err(|error| format!("cannot canonicalize project {}: {error}", cwd.display()));
-        let (canonical_project, policy_context_error) = match canonical_project {
-            Ok(project) => (Some(project), None),
-            Err(error) => (None, Some(error)),
-        };
+        let (canonical_project, policy_context_error) = canonical_project(cwd);
         *self.project() = ProjectContext::new(
             cwd,
             canonical_project,
@@ -499,12 +503,7 @@ impl PermissionManager {
             .write()
             .unwrap_or_else(|error| error.into_inner());
         *revision += 1;
-        let canonical_project = std::fs::canonicalize(cwd)
-            .map_err(|error| format!("cannot canonicalize project {}: {error}", cwd.display()));
-        let (canonical_project, policy_context_error) = match canonical_project {
-            Ok(project) => (Some(project), None),
-            Err(error) => (None, Some(error)),
-        };
+        let (canonical_project, policy_context_error) = canonical_project(cwd);
         let configured = configured_policy(config, canonical_project.clone());
         *self
             .configured
@@ -567,6 +566,22 @@ impl PermissionManager {
                 .decisions()
                 .map(|service| service.for_session(session)),
         ));
+        manager
+    }
+
+    /// A [`fork`](Self::fork) whose project is `cwd`, for a run that works in
+    /// another directory of the session's project. Unlike
+    /// [`set_project`](Self::set_project), it leaves the session's pending
+    /// decisions alone.
+    pub fn fork_at(&self, cwd: &Path) -> Self {
+        let manager = self.fork();
+        let (canonical_project, policy_context_error) = canonical_project(cwd);
+        *manager.project() = ProjectContext::new(
+            cwd,
+            canonical_project,
+            policy_context_error,
+            manager.state_dir(),
+        );
         manager
     }
 

@@ -9,6 +9,7 @@ use crate::prompt::CHECKOUT_SLOT;
 
 const DETACHED_HEAD: &str = "detached HEAD";
 const CURRENT_DIR: &str = ".";
+const CWD_SLOT: &str = "{cwd}";
 
 pub fn env_vars() -> Vars {
     env_vars_at(&env::current_dir().unwrap_or_else(|_| PathBuf::from(CURRENT_DIR)))
@@ -17,16 +18,10 @@ pub fn env_vars() -> Vars {
 /// [`env_vars`] for a session working in `cwd`, wherever the process is.
 pub fn env_vars_at(cwd: &Path) -> Vars {
     let date = Timestamp::now().strftime("%Y-%m-%d").to_string();
-    let checkout = if crate::scratch::tools_run_locally() {
-        checkout_section(cwd)
-    } else {
-        String::new()
-    };
     Vars::new()
-        .set("{cwd}", cwd.to_string_lossy().into_owned())
+        .at(cwd)
         .set("{platform}", env::consts::OS)
         .set("{date}", date)
-        .set(CHECKOUT_SLOT, checkout)
         .set("{scratch}", crate::scratch::environment_section())
         .set(
             "{task_system_prompt_profiles}",
@@ -67,6 +62,18 @@ impl Vars {
             self.0.push((key, val));
         }
         self
+    }
+
+    /// These variables with the working directory at `cwd`, and the line that
+    /// says which repository a linked worktree there belongs to.
+    pub fn at(self, cwd: &Path) -> Self {
+        let checkout = if crate::scratch::tools_run_locally() {
+            checkout_section(cwd)
+        } else {
+            String::new()
+        };
+        self.set(CWD_SLOT, cwd.to_string_lossy().into_owned())
+            .set(CHECKOUT_SLOT, checkout)
     }
 
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {
