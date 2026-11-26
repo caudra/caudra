@@ -30,6 +30,11 @@ evidence. If it bears on a note, list the note under `unresolved` and say so.
   what you could not settle. Never retire a note because you found nothing about it.
 - A failed check shown with a note is reason to revise it: the path, target or branch it names is
   gone, or the commit it calls unpushed is on the main branch. It is not reason enough to retire it.
+- A failed check may come with facts about the code names the note gives, found in the files git
+  tracks: where each is defined now, where it appears, or that it appears nowhere. Use them to fix
+  the note: point a moved name at the file a fact gives. Say a name is gone only when a fact says it
+  appears nowhere. Never write a guess at where something went, and never tell a later session to
+  go and find it.
 
 ## Operations
 

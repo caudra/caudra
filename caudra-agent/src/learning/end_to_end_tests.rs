@@ -676,9 +676,12 @@ const CAP_BODY: &str = "# Release notes word cap\nThe release notes file stays u
 const CAP_TWIN_BODY: &str = "# Release notes word cap\nThe release notes file is capped at 3,000 words; trim an equal number elsewhere.";
 const CAP_MERGED: &str = "# Release notes word cap\nThe release notes file stays under 3,000 words: trim older bullets, an equal number of words, before adding one.";
 const WRITER_NOTE: &str = "storage-writer.md";
-const WRITER_BODY: &str = "# Storage writer\nSession rows are written by `src/storage_writer.rs`.";
-const WRITER_REVISED: &str = "# Storage writer\nSession rows are written by `src/writer.rs`.";
+const WRITER_BODY: &str = "# Storage writer\nSession rows are written by `report_session_growth` in `src/storage_writer.rs`.";
+const WRITER_REVISED: &str =
+    "# Storage writer\nSession rows are written by `report_session_growth` in `src/writer.rs`.";
 const RENAMED_TO: &str = "src/writer.rs";
+const RENAMED_TEXT: &str = "pub fn report_session_growth() {}\n";
+const MOVED_FACT: &str = "`report_session_growth` is defined in src/writer.rs";
 const WIP_NOTE: &str = "proxy-wip.md";
 const PORT_NOTE: &str = "dev-port.md";
 const PORT_BODY: &str = "# Dev server\nThe dev server listens on port 4000.";
@@ -754,7 +757,7 @@ impl Fixture {
 fn plant_repository(project: &Path) -> String {
     let src = project.join("src");
     fs::create_dir(&src).unwrap();
-    fs::write(project.join(RENAMED_TO), "").unwrap();
+    fs::write(project.join(RENAMED_TO), RENAMED_TEXT).unwrap();
     for args in [
         &["init", "--quiet", "--initial-branch=main"][..],
         &["config", "user.email", "caudra@example.com"],
@@ -815,6 +818,18 @@ fn a_dream_repairs_a_seeded_store_and_reverts() {
     assert_eq!(dream.summary, DREAMED);
     let counts: RunCounts = serde_json::from_str(&dream.counts).unwrap();
     assert_eq!((counts.proposed, counts.applied), (DREAM_OPS, DREAM_OPS));
+    let shown_fact = fixture
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|message| {
+            message.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains(MOVED_FACT)),
+            )
+        });
+    assert!(shown_fact, "the dream was not told where the code moved");
     assert_eq!(
         fixture.body(CAP_NOTE).as_deref(),
         Some(format!("{CAP_MERGED}\n").as_str())

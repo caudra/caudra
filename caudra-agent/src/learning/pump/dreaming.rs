@@ -198,7 +198,9 @@ impl Shared {
             Some(decisions) => self.judge_volatile(decisions, candidates, &ground).await,
             None => candidates,
         };
-        let mut picked = worklist::pick(&candidates, &ground.held);
+        let mut picked = self
+            .with_code_facts(worklist::pick(&candidates, &ground.held), &ground.notes)
+            .await;
         if let Some(decisions) = &decisions {
             self.relate(decisions, &mut picked, &ground).await;
             self.file_decision_spend(decisions).await;
@@ -293,6 +295,30 @@ impl Shared {
                 })));
         }
         Ok(more)
+    }
+
+    /// `picked` with what the project's tracked files say of the code each
+    /// note whose check failed names.
+    async fn with_code_facts(&self, mut picked: Vec<Candidate>, notes: &[Note]) -> Vec<Candidate> {
+        let bodies: HashMap<String, String> = notes
+            .iter()
+            .map(|note| (note.address(), note))
+            .filter(|(address, _)| {
+                picked.iter().any(|candidate| {
+                    candidate.source == Source::FailedCheck && candidate.address == *address
+                })
+            })
+            .map(|(address, note)| (address, note.entry.body.clone()))
+            .collect();
+        if bodies.is_empty() {
+            return picked;
+        }
+        let root = self.root.clone();
+        smol::unblock(move || {
+            worklist::add_code_facts(&mut picked, &bodies, &root);
+            picked
+        })
+        .await
     }
 
     /// The project's index as the dream is shown it, read again now that

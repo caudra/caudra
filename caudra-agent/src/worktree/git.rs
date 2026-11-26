@@ -115,6 +115,21 @@ const STATUS_ARGS: [&str; 5] = [
     "--ignore-submodules=none",
 ];
 const NUL_SEPARATED: &str = "-z";
+const GREP: &str = "grep";
+/// Whole fixed words in tracked text files, each hit as path, line number
+/// and text separated by NUL, whatever the repository's config shows.
+const GREP_WORDS_ARGS: [&str; 9] = [
+    GREP,
+    "--no-color",
+    "--no-column",
+    "--full-name",
+    "-I",
+    "-n",
+    NUL_SEPARATED,
+    "-w",
+    "-F",
+];
+const GREP_PATTERN: &str = "-e";
 /// Each branch `for-each-ref` lists and the ref it tracks, separated by NUL.
 /// A pattern names every branch below it too.
 const UPSTREAM_FORMAT: &str = "--format=%(refname)%00%(upstream)";
@@ -354,6 +369,22 @@ impl<'a> Git<'a> {
             QUERY_TIMEOUT,
         )
         .map_err(invalid_branch)
+    }
+
+    /// Each line of a tracked text file that holds one of `words` as a whole
+    /// word, as its path, a NUL, its line number, a NUL and its text, in path
+    /// order. Empty when no file holds any.
+    pub fn grep_words(&self, words: &[&str]) -> Result<String, GitError> {
+        let mut args = GREP_WORDS_ARGS.to_vec();
+        for word in words {
+            args.extend([GREP_PATTERN, word]);
+        }
+        let finished = self.run(GREP, &args, QUERY_TIMEOUT)?;
+        match finished.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&finished.stdout).into_owned()),
+            Some(MISSING_EXIT_CODE) => Ok(String::new()),
+            _ => Err(failure(GREP, &finished)),
+        }
     }
 
     pub fn has_branch(&self, name: &str) -> Result<bool, GitError> {

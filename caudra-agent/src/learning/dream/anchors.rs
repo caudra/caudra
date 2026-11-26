@@ -2,7 +2,9 @@
 //! directory that is gone, a commit called unpushed that the main branch
 //! already holds, a branch that is gone, a make target or variable the
 //! Makefile no longer has. Each runs locally, never on the network, and git
-//! runs a bounded number of times per worklist.
+//! runs a bounded number of times per worklist. For a note a dream rereads
+//! because a check failed, one `git grep` finds where the code it names lives
+//! now.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -13,6 +15,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use tracing::warn;
 
 use crate::worktree::git::Git;
 
@@ -54,6 +57,23 @@ static MAKE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MAKE_VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([A-Z][A-Z0-9_]*)=").expect("make variable regex"));
+/// A name only code uses: snake_case, SCREAMING_CASE or camelCase with at
+/// least two parts, never a plain word.
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+|[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+)$",
+    )
+    .expect("identifier regex")
+});
+/// The keywords that open a definition of the name after them, in the
+/// languages a project most likely holds.
+const DEFINITION_KEYWORDS: &str = "fn|struct|enum|trait|type|const|static|mod|union|macro_rules!|class|interface|def|function|func";
+/// Code names one note's facts look up.
+const MAX_FACT_NAMES: usize = 6;
+/// Files a fact lists where a name is.
+const MAX_FACT_FILES: usize = 3;
+const CALL_SUFFIX: &str = "()";
+const GREP_SEPARATOR: char = '\0';
 
 /// Whether `body` says something that goes stale on its own: a commit hash,
 /// a work-in-progress status, or a version number.
@@ -214,6 +234,115 @@ impl<'a> Anchors<'a> {
     }
 }
 
+/// The code names `body` gives in backticks, at most [`MAX_FACT_NAMES`], each
+/// once: of a `path::name`, the last part that is a code name, and without a
+/// call's `()`. Paths, flags, commands and plain words are left out.
+pub fn code_names(body: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for captures in SPAN.captures_iter(body) {
+        let Some(span) = captures.get(1) else {
+            continue;
+        };
+        let span = span.as_str().trim();
+        if span.contains('/') {
+            continue;
+        }
+        let span = span.strip_suffix(CALL_SUFFIX).unwrap_or(span);
+        let Some(name) = span
+            .rsplit(SYMBOL_SEPARATOR)
+            .find(|part| is_code_name(part))
+        else {
+            continue;
+        };
+        if !names.contains(&name) {
+            names.push(name);
+            if names.len() == MAX_FACT_NAMES {
+                break;
+            }
+        }
+    }
+    names
+}
+
+pub fn is_code_name(name: &str) -> bool {
+    IDENTIFIER.is_match(name)
+}
+
+/// What the files git tracks in `root` say of each code name `body` gives: where
+/// it is defined, else the first files it appears in, else that it appears
+/// nowhere. One git command, and none when the note names no code or `root`
+/// is no repository.
+pub fn code_facts(root: &Path, body: &str) -> Vec<String> {
+    let names = code_names(body);
+    if names.is_empty() || !root.join(".git").exists() {
+        return Vec::new();
+    }
+    let found = match Git::offline(root).grep_words(&names) {
+        Ok(found) => found,
+        Err(error) => {
+            warn!(%error, "code names not looked up");
+            return Vec::new();
+        }
+    };
+    let hits: Vec<(&str, &str)> = found
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, GREP_SEPARATOR);
+            let path = fields.next()?;
+            Some((path, fields.nth(1)?))
+        })
+        .collect();
+    names.into_iter().map(|name| fact(name, &hits)).collect()
+}
+
+/// What `hits`, each a path and a line of it, say of `name`.
+fn fact(name: &str, hits: &[(&str, &str)]) -> String {
+    let definition = Regex::new(&format!(
+        r"(?:^|[^A-Za-z0-9_])(?:{DEFINITION_KEYWORDS})\s+{name}(?:[^A-Za-z0-9_]|$)|^{name}\s*(?:[:?+]?=)",
+        name = regex::escape(name)
+    ))
+    .ok();
+    let mut defined: Vec<&str> = Vec::new();
+    let mut appears: Vec<&str> = Vec::new();
+    for (path, text) in hits.iter().filter(|(_, text)| holds_word(text, name)) {
+        if !appears.contains(path) {
+            appears.push(path);
+        }
+        if definition
+            .as_ref()
+            .is_some_and(|definition| definition.is_match(text))
+            && !defined.contains(path)
+        {
+            defined.push(path);
+        }
+    }
+    match (defined.is_empty(), appears.is_empty()) {
+        (false, _) => format!("`{name}` is defined in {}", listed(&defined)),
+        (true, false) => format!("`{name}` appears in {}", listed(&appears)),
+        (true, true) => format!("`{name}` appears nowhere in the tracked files"),
+    }
+}
+
+/// The first [`MAX_FACT_FILES`] of `paths`, and how many more there are.
+fn listed(paths: &[&str]) -> String {
+    let shown = paths[..paths.len().min(MAX_FACT_FILES)].join(", ");
+    match paths.len().saturating_sub(MAX_FACT_FILES) {
+        0 => shown,
+        more => format!("{shown} and {more} more files"),
+    }
+}
+
+/// Whether `text` holds `word` with no word character either side of it.
+fn holds_word(text: &str, word: &str) -> bool {
+    let is_word = |character: Option<char>| {
+        character.is_some_and(|character| character.is_alphanumeric() || character == '_')
+    };
+    text.match_indices(word).any(|(start, _)| {
+        !is_word(text[..start].chars().next_back())
+            && !is_word(text[start + word.len()..].chars().next())
+    })
+}
+
 /// The Makefile, the `.mk` files beside it or under `scripts/`, and the files
 /// they include, joined. `None` when an include names a file this cannot
 /// read, so no check claims a target or variable is gone.
@@ -301,6 +430,12 @@ mod tests {
     use crate::worktree::git::fixture::{Repository, git};
 
     const MAKEFILE_TEXT: &str = ".PHONY: check\ncheck:\n\tcargo check $(ARGS)\nlint test: check\ntest-%:\n\tcargo test $*\n";
+    const KEPT: &str = "src/kept.rs";
+    const WRITER: &str = "src/writer.rs";
+    const WRITER_TEXT: &str = "pub fn report_growth() {}\n";
+    const CALLER_TEXT: &str = "fn main() {\n    report_growth(GROWTH_LIMIT);\n}\n";
+    const UNTRACKED: &str = "src/scratch.rs";
+    const UNTRACKED_TEXT: &str = "const MAINLINE_MODEL: u8 = 0;\n";
 
     fn repository() -> Repository {
         let repository = Repository::new();
@@ -367,6 +502,45 @@ mod tests {
         let found = Anchors::new(root).failed("Run `make site`.");
 
         assert_eq!(found.as_deref(), failed);
+    }
+
+    fn code_repository() -> Repository {
+        let repository = repository();
+        let root = &repository.root;
+        fs::write(root.join(WRITER), WRITER_TEXT).unwrap();
+        fs::write(root.join(KEPT), CALLER_TEXT).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "--message", "code"]);
+        fs::write(root.join(UNTRACKED), UNTRACKED_TEXT).unwrap();
+        repository
+    }
+
+    #[test_case("Call `report_growth()` from `src/gone.rs`.", &["`report_growth` is defined in src/writer.rs"] ; "a_definition_elsewhere")]
+    #[test_case("See `writer::report_growth`.", &["`report_growth` is defined in src/writer.rs"] ; "a_qualified_name")]
+    #[test_case("`GROWTH_LIMIT` caps it.", &["`GROWTH_LIMIT` appears in src/kept.rs"] ; "a_name_only_used")]
+    #[test_case("`MAINLINE_MODEL` picks it.", &["`MAINLINE_MODEL` appears nowhere in the tracked files"] ; "a_name_only_an_untracked_file_holds")]
+    #[test_case("`report_grow` is a prefix.", &["`report_grow` appears nowhere in the tracked files"] ; "a_part_of_a_word")]
+    #[test_case("`ToolFilter::Reads` gates it.", &["`ToolFilter` appears nowhere in the tracked files"] ; "the_code_part_of_a_path")]
+    #[test_case("Run `make check` with `--fast` on `main` in `src/kept.rs`.", &[] ; "no_code_name")]
+    fn code_facts_say_where_names_are(body: &str, expected: &[&str]) {
+        let repository = code_repository();
+
+        assert_eq!(code_facts(&repository.root, body), expected);
+    }
+
+    #[test]
+    fn code_names_are_capped() {
+        let body: String = (0..=MAX_FACT_NAMES)
+            .map(|index| format!("`name_{index}` "))
+            .collect();
+
+        assert_eq!(code_names(&body).len(), MAX_FACT_NAMES);
+    }
+
+    #[test_case(&["a.rs", "b.rs"], "a.rs, b.rs" ; "few")]
+    #[test_case(&["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"], "a.rs, b.rs, c.rs and 2 more files" ; "many")]
+    fn listed_files(paths: &[&str], expected: &str) {
+        assert_eq!(listed(paths), expected);
     }
 
     #[test_case("Commit 1a2b3c4 is the fix.", true ; "a_hash")]
