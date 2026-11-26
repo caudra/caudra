@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use async_io::Timer;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::script_runs::ScriptRunStatus;
+use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::script_runs::{ScriptRunStatus, ScriptSurface};
 use caudra_storage::sessions::SessionDatabase;
 use futures_lite::future;
 use serde_json::{Value, json};
@@ -905,6 +905,43 @@ fn the_gateway_serves_help_and_refuses_what_permissions_deny() {
             .is_some_and(|message| message.starts_with(PERMISSION_DENIED_PREFIX)),
         "{result}"
     );
+}
+
+/// A learner's or dreamer's run belongs to no stored conversation, so it keeps no journal: one
+/// under a session that is not saved, or was deleted while the run went on, still runs, and one
+/// under a saved session leaves nothing in it.
+#[test_case(false ; "an_unsaved_session")]
+#[test_case(true ; "a_saved_session")]
+fn a_background_run_keeps_no_journal(saved: bool) {
+    install(Arc::new(JsRunner::default()));
+    let state = StateDir::resolve().unwrap();
+    let session = match saved {
+        true => {
+            let mut session = StoredSession::new(MODEL, CWD);
+            session.save(&state).unwrap();
+            session.id
+        }
+        false => SessionId::generate(),
+    };
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.session_id = Some(SessionRef::from_id(session));
+    ctx.tool_use_id = Some(CRASHED_CALL.to_owned());
+    ctx.config.background_run = true;
+
+    let output = smol::block_on(gateway::run(
+        &ctx,
+        OTHER_SNIPPET.to_owned(),
+        false,
+        DEADLINE,
+    ));
+
+    assert_eq!(output.outcome, CodeOutcome::Completed, "{output:?}");
+    assert_eq!(output.result.as_deref(), Some("2"));
+    let stored = SessionDatabase::open(&state)
+        .unwrap()
+        .newest_script_store(session, ScriptSurface::Code, &[CRASHED_CALL.to_owned()])
+        .unwrap();
+    assert_eq!(stored, None);
 }
 
 #[test]

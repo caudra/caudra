@@ -281,8 +281,12 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
     modules
 }
 
-/// Where a run of a stored conversation is kept; `None` for an ephemeral or unsaved one.
+/// Where a run of a stored conversation is kept; `None` for an ephemeral or unsaved one, and for
+/// a learner's or dreamer's, whose conversation lives in memory only and whose session may be gone.
 fn run_record(ctx: &ToolContext) -> Option<RunRecord> {
+    if ctx.config.background_run {
+        return None;
+    }
     let session = ctx.session_id.as_ref()?;
     let tool_use_id = ctx.tool_use_id.clone()?;
     let state_dir = StateDir::resolve()

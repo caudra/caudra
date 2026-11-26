@@ -506,11 +506,13 @@ mod tests {
     };
     use super::super::{HistoryQuery, HistoryStream, ProjectScope};
     use super::*;
+    use crate::StateDir;
 
     const DOCS: &str = "SELECT count(*) FROM history_search_docs";
     const TERM_ROWS: &str =
         "SELECT count(*) FROM history_search WHERE history_search MATCH 'zebra'";
     const AGENT: &str = "toolu_agent";
+    const HOLD_WRITE_LOCK: &str = "BEGIN IMMEDIATE";
     const UNINDEXED_SESSIONS: usize = 3;
     const MIN_SQLITE: (u32, u32) = (3, 43);
     const SYNTHETIC_ITEMS: usize = 100_000;
@@ -642,6 +644,36 @@ mod tests {
 
         assert_eq!(catch_up(&database, &HistoryScope::All).indexed_items, 2);
         assert_eq!(count(&database, TERM_ROWS), 1);
+    }
+
+    /// Another writer holding the lock leaves what changed pending, and the search answers from
+    /// what is indexed instead of failing.
+    #[test]
+    fn a_held_write_lock_leaves_the_catch_up_pending() {
+        let (temp, mut database) = database();
+        database
+            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+            .unwrap();
+        catch_up(&database, &HistoryScope::All);
+        database
+            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+            .unwrap();
+        let writer =
+            SessionDatabase::open_state(&StateDir::from_path(temp.path().to_path_buf())).unwrap();
+        writer.connection().execute_batch(HOLD_WRITE_LOCK).unwrap();
+
+        let progress = database
+            .catch_up_history(&HistoryScope::All, Instant::now())
+            .unwrap();
+
+        assert_eq!(
+            progress,
+            CatchUp {
+                indexed_items: 0,
+                pending_sessions: 1
+            }
+        );
+        assert_eq!(search(&database, "zebra"), [HistoryKind::User]);
     }
 
     #[test_case(false; "new_index")]
