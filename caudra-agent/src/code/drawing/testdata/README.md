@@ -59,8 +59,8 @@ A file with several problems gets the first refusal below. Keys named like a fie
    8. `strokeStyle`: a `strokeStyle` that is not null and not `solid`, `dashed`, or `dotted`.
    9. `strokeWidth`, then `roughness`: a value that is not null and not a number from 0 to 100, then from 0 to 10.
    10. `textBytes`: a `text`, `originalText`, or `link` that is not null and is not a string of at most 64 KiB.
-   11. `frameName`: a frame's `name` that is not null and is not a string of at most 1,000 characters.
-   12. `index`: an `index` over 200 characters.
+   11. `frameName`: a frame's `name` that is not null and is not a string of at most 800 characters.
+   12. `index`: an `index` over 300 characters.
    13. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
    14. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
 8. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
@@ -131,7 +131,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
   - Each draw of a code point adds `servedCharacter` or `unservedCharacter` at `px`, by whether it is served.
   - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
 - **Undrawn paths:** after the `text` part, `points` adds `restorePoint` times the points of every `line`, `draw`, `arrow`, and `freedraw` that is not drawn, counted as the file lists them.
-- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn.
+- **Restore work:** bindings are priced over all elements, then twice over live ones. Elbow routes are priced over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn, then the count of all elements, deleted ones included, times the length of the longest `index`, times `indexCharacter`.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `arrow bindings` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
 - **Squares:** compute `x ** 2` as `x * x`.

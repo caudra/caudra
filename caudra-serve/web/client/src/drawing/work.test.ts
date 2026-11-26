@@ -174,6 +174,12 @@ test("a deleted path is priced for each point restore copies", () => {
   expect(copies).toBeCloseTo((ZIGZAG.length - 2) * DRAWING_COSTS.restorePoint, 6)
 })
 
+test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {
+  const LONGEST = "a0".padEnd(50, "V")
+  const indexed = (index: string | null) => sceneWork([{ ...SQUARE, index: "a0" }, { ...SQUARE, id: "gone", isDeleted: true, index }])
+  expect(indexed(LONGEST) - indexed(null)).toBeCloseTo(2 * (LONGEST.length - 2) * DRAWING_COSTS.indexCharacter, 6)
+})
+
 test.each([
   ["drawn", false],
   ["deleted", true]

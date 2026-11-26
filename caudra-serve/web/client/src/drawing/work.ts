@@ -98,7 +98,8 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
   const opening = restoreWork(elements)
   const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
   parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
-  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn)
+  const longestIndex = elements.reduce((longest, element) => Math.max(longest, typeof element.index === "string" ? element.index.length : 0), 0)
+  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn + elements.length * longestIndex * DRAWING_COSTS.indexCharacter)
   const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
   const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
   return { total, largest, area }
