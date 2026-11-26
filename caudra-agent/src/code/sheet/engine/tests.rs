@@ -9,10 +9,11 @@ use std::process::{Command, ExitCode, Stdio, exit};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::testing::{PATH, SHEET, SHORT, created, set, slow, with_sheet};
+use super::testing::{PATH, SHEET, SHORT, created, set, slow, with_rows, with_sheet};
 #[cfg(target_os = "linux")]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
+use crate::code::sheet::MAX_CELLS;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
 /// The environment variable that has [`the_engine_process`] run the engine.
@@ -131,6 +132,35 @@ fn a_formula_kept_deeper_than_the_limits_is_refused() {
             .unwrap_err(),
         SheetError::FormulaTooDeep(format!("{SHEET}!A1"))
     );
+}
+
+/// A workbook with a cell fewer than the bound lets in, nearly all of them in one array formula
+/// down column B, opens, takes an edit of A1 and saves, the bounds checking the file it loads
+/// and the one it saves. The file holds either a cell for each the formula fills, as Excel writes
+/// it, or the formula's alone, whose range IronCalc fills when it computes it and then saves a
+/// cell for each.
+#[test_case(true ; "a_cell_for_each")]
+#[test_case(false ; "the_formula_alone")]
+fn a_workbook_within_the_cell_bound_with_a_large_array_formula_opens_and_saves(every_cell: bool) {
+    let last = MAX_CELLS - 2;
+    let filled: String = match every_cell {
+        true => (2..=last)
+            .map(|row| format!("<row r=\"{row}\"><c r=\"B{row}\"><v>{row}</v></c></row>"))
+            .collect(),
+        false => String::new(),
+    };
+    let rows = format!(
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B{last}\">ROW(C1:C{last})</f><v>1</v></c></row>{filled}"
+    );
+    let (called, saved) = Engine::InProcess
+        .call(
+            set(json!({"Q1!A1": 2})),
+            &with_rows(&created(), &rows),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(called.outcome, Outcome::Edited(_)), "{called:?}");
+    assert!(saved.is_some());
 }
 
 #[test]

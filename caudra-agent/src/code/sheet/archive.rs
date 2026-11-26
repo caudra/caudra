@@ -227,11 +227,18 @@ const DEFAULT: &str = "Default";
 const EXTENSION: &str = "Extension";
 const CONTENT_TYPE: &str = "ContentType";
 const WORKSHEET_PREFIX: &str = "xl/worksheets/";
-/// The part that holds the workbook's defined names.
+/// The part that holds the workbook's defined names and its sheets.
 const WORKBOOK_PART: &str = "xl/workbook.xml";
+/// The element of the workbook part for a sheet, and the local name of its attribute naming the
+/// relationship to the part IronCalc loads the sheet from.
+const SHEET: &str = "sheet";
+const SHEET_RELATIONSHIP: &str = "id";
+/// Why a part two sheets load from refuses the workbook: IronCalc would read it once for each.
+const SHARED_SHEET_PART: &str = "two sheets are read from this one part";
 /// The part that names the parts IronCalc loads the worksheets from.
 const WORKBOOK_RELATIONSHIPS: &str = "xl/_rels/workbook.xml.rels";
 const RELATIONSHIP: &str = "Relationship";
+const RELATIONSHIP_ID: &str = "Id";
 const RELATIONSHIP_TYPE: &str = "Type";
 const RELATIONSHIP_TARGET: &str = "Target";
 /// The end of the type of a relationship IronCalc loads a worksheet from.
@@ -272,8 +279,9 @@ const SPILL_RANGE: &str = "ref";
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
 /// each once, in the order first met. A formula of a worksheet or a defined name past Excel's
-/// limits refuses the workbook, as do worksheets holding more than [`MAX_CELLS`] cells, before
-/// IronCalc makes any of them. Runs in the engine's process only: another asks
+/// limits refuses the workbook before IronCalc makes any of them, as do two sheets loaded from
+/// one part, and worksheets holding more than [`MAX_CELLS`] cells or array formulas filling more.
+/// Runs in the engine's process only: another asks
 /// [`Engine::inspect`](super::engine::Engine::inspect).
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -289,11 +297,14 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
         return Err(SheetError::TooManyParts);
     }
     let worksheets = worksheet_parts(&mut archive)?;
+    let sheet_parts: HashSet<&str> = worksheets.values().map(String::as_str).collect();
+    let mut loaded = HashSet::new();
     let mut dropped = Vec::new();
     let mut names = Vec::with_capacity(archive.len());
     let mut content_types = ContentTypes::default();
     let mut unpacked = 0u64;
     let mut cells = 0u64;
+    let mut filled = 0u64;
     for index in 0..archive.len() {
         let mut part = archive
             .by_index(index)
@@ -304,7 +315,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
             .into_owned();
         let remaining = MAX_UNPACKED_BYTES - unpacked;
         let mut limited = (&mut part).take(remaining + 1);
-        let worksheet = name.starts_with(WORKSHEET_PREFIX) || worksheets.contains(&name);
+        let worksheet = name.starts_with(WORKSHEET_PREFIX) || sheet_parts.contains(name.as_str());
         let formulas = worksheet || name == WORKBOOK_PART;
         let relationships = extension(&name)
             .is_some_and(|found| found.eq_ignore_ascii_case(RELATIONSHIPS_EXTENSION));
@@ -314,13 +325,23 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
                 let mut markup = Vec::new();
                 limited.read_to_end(&mut markup)?;
                 if formulas {
+                    let mut shared = None;
                     formula::check_part(&name, &markup, |element| {
-                        if worksheet {
-                            cells = cells.saturating_add(cells_of(element));
+                        let local = element.local_name();
+                        match (worksheet, local.as_ref()) {
+                            (true, CELL) => cells += 1,
+                            (true, FORMULA) => filled = filled.saturating_add(filled_by(element)),
+                            (false, SHEET) => {
+                                shared = shared.or(loaded_again(element, &worksheets, &mut loaded));
+                            }
+                            _ => {}
                         }
                         note_element(&mut dropped, element, worksheet);
                     })?;
-                    if cells > MAX_CELLS as u64 {
+                    if let Some(part) = shared {
+                        return Err(unreadable(part, &SHARED_SHEET_PART));
+                    }
+                    if cells.max(filled) > MAX_CELLS as u64 {
                         return Err(SheetError::TooManyCells);
                     }
                 }
@@ -418,13 +439,16 @@ fn note_type(dropped: &mut Vec<&'static str>, kind: &str) {
     }
 }
 
-/// The parts IronCalc loads worksheets from: the target of each worksheet relationship of the
-/// workbook, from the archive's root when it starts with `/` and from `xl/` otherwise.
-fn worksheet_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<HashSet<String>, SheetError> {
+/// The parts IronCalc loads worksheets from, by the workbook's relationship naming each: the
+/// target of each worksheet relationship, from the archive's root when it starts with `/` and
+/// from `xl/` otherwise.
+fn worksheet_parts(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+) -> Result<HashMap<String, String>, SheetError> {
     let Ok(part) = archive.by_name(WORKBOOK_RELATIONSHIPS) else {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     };
-    let mut parts = HashSet::new();
+    let mut parts = HashMap::new();
     let markup = BufReader::new(part.take(MAX_UNPACKED_BYTES));
     each_element(WORKBOOK_RELATIONSHIPS, markup, |element| {
         let value = |key| attribute(WORKBOOK_RELATIONSHIPS, element, key);
@@ -433,15 +457,40 @@ fn worksheet_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<HashSet<St
         {
             return Ok(());
         }
-        if let Some(target) = value(RELATIONSHIP_TARGET)? {
-            parts.insert(match target.strip_prefix(ROOT) {
+        if let (Some(id), Some(target)) = (value(RELATIONSHIP_ID)?, value(RELATIONSHIP_TARGET)?) {
+            let part = match target.strip_prefix(ROOT) {
                 Some(path) => path.to_owned(),
                 None => format!("{TARGET_BASE}{target}"),
-            });
+            };
+            parts.insert(id.into_owned(), part);
         }
         Ok(())
     })?;
     Ok(parts)
+}
+
+/// The part the workbook's sheet `element` loads from, when a sheet before it loaded from that
+/// part already. `loaded` holds the parts sheets before it load from.
+fn loaded_again<'a>(
+    element: &BytesStart,
+    worksheets: &'a HashMap<String, String>,
+    loaded: &mut HashSet<&'a str>,
+) -> Option<&'a str> {
+    let mut again = None;
+    for attribute in element.attributes().flatten() {
+        if attribute.key.local_name().as_ref() != SHEET_RELATIONSHIP {
+            continue;
+        }
+        let Ok(id) = attribute.normalized_value(XmlVersion::Implicit1_0) else {
+            continue;
+        };
+        if let Some(part) = worksheets.get(id.as_ref())
+            && !loaded.insert(part.as_str())
+        {
+            again = Some(part.as_str());
+        }
+    }
+    again
 }
 
 /// Hands `seen` each element the XML part `part` holding `markup` opens, in order.
@@ -486,9 +535,10 @@ fn unreadable(part: &str, error: &dyn Display) -> SheetError {
     SheetError::Archive(format!("{part}: {error}"))
 }
 
-/// The cells IronCalc makes or marks for a worksheet's `element`: one for a cell, and for an
-/// array formula, each cell its range spills into.
-fn cells_of(element: &BytesStart) -> u64 {
+/// The cells a worksheet's formula `element` spans when it is an array formula, which IronCalc
+/// marks while it reads the sheet and fills when it computes it. Excel writes a cell for each,
+/// so they count apart from the sheet's cells.
+fn filled_by(element: &BytesStart) -> u64 {
     let value = |key| {
         let attribute = element.try_get_attribute(key).ok().flatten()?;
         attribute
@@ -496,13 +546,12 @@ fn cells_of(element: &BytesStart) -> u64 {
             .ok()
             .map(Cow::into_owned)
     };
-    match element.local_name().as_ref() {
-        CELL => 1,
-        FORMULA if value(FORMULA_KIND).as_deref() == Some(ARRAY_FORMULA) => value(SPILL_RANGE)
-            .and_then(|range| Address::parse(&range).ok()?.rect)
-            .map_or(0, |rect| rect.cells()),
-        _ => 0,
+    if value(FORMULA_KIND).as_deref() != Some(ARRAY_FORMULA) {
+        return 0;
     }
+    value(SPILL_RANGE)
+        .and_then(|range| Address::parse(&range).ok()?.rect)
+        .map_or(0, |rect| rect.cells())
 }
 
 fn note(dropped: &mut Vec<&'static str>, feature: &'static str) {
@@ -812,21 +861,64 @@ pub(super) mod tests {
 
     /// A worksheet holding `cells`.
     fn sheet_with(cells: &str) -> Vec<u8> {
-        archive(&[(
-            SHEET_PART,
-            format!("<worksheet><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>")
-                .as_bytes(),
-        )])
+        archive(&[(SHEET_PART, worksheet(cells).as_bytes())])
+    }
+
+    /// The markup of a worksheet holding `cells`.
+    fn worksheet(cells: &str) -> String {
+        format!("<worksheet><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>")
     }
 
     #[test_case(&EMPTY_CELL.repeat(MAX_CELLS), Ok(Vec::new()) ; "at_the_bound")]
     #[test_case(&EMPTY_CELL.repeat(MAX_CELLS + 1), Err(SheetError::TooManyCells) ; "past_the_bound")]
     #[test_case("<c r=\"A1\"><f t=\"array\" ref=\"A1:XFD1048576\">1</f></c>", Err(SheetError::TooManyCells) ; "an_array_formula_spilling_past_the_bound")]
+    #[test_case(&format!("<c r=\"A1\"><f t=\"array\" ref=\"A1:A{MAX_CELLS}\">1</f></c>{}", EMPTY_CELL.repeat(MAX_CELLS - 1)), Ok(Vec::new()) ; "an_array_formula_over_cells_the_file_holds")]
     fn inspection_counts_the_cells_ironcalc_would_make(
         cells: &str,
         expected: Result<Vec<&str>, SheetError>,
     ) {
         assert_eq!(inspect(&sheet_with(cells)), expected);
+    }
+
+    /// A workbook whose sheets name the relationships `sheets`, of `relationships`, each an id
+    /// and a target, with [`SHEET_PART`] holding more than half the cells the bound lets in.
+    fn sheets_loading(sheets: &[&str], relationships: &[(&str, &str)]) -> Vec<u8> {
+        let sheets: String = sheets
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                format!("<sheet name=\"S{index}\" sheetId=\"{index}\" r:id=\"{id}\"/>")
+            })
+            .collect();
+        let book = format!(
+            "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{sheets}</sheets></workbook>"
+        );
+        let relationships: String = relationships
+            .iter()
+            .map(|(id, target)| {
+                format!("<Relationship Id=\"{id}\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"{target}\"/>")
+            })
+            .collect();
+        let relationships = format!("<Relationships>{relationships}</Relationships>");
+        let cells = worksheet(&EMPTY_CELL.repeat(MAX_CELLS / 2 + 1));
+        archive(&[
+            (WORKBOOK_PART, book.as_bytes()),
+            (WORKBOOK_RELATIONSHIPS, relationships.as_bytes()),
+            (SHEET_PART, cells.as_bytes()),
+        ])
+    }
+
+    /// IronCalc reads a sheet's part once for each sheet that names it, so sheets sharing one
+    /// would make more cells than the archive's bounds counted.
+    #[test_case(&["rId1", "rId2"], &[("rId1", "worksheets/sheet1.xml"), ("rId2", "/xl/worksheets/sheet1.xml")], Err(unreadable(SHEET_PART, &SHARED_SHEET_PART)) ; "two_relationships_with_one_target")]
+    #[test_case(&["rId1", "rId1"], &[("rId1", "worksheets/sheet1.xml")], Err(unreadable(SHEET_PART, &SHARED_SHEET_PART)) ; "one_relationship_named_twice")]
+    #[test_case(&["rId1", "rId2"], &[("rId1", "worksheets/sheet1.xml"), ("rId2", "worksheets/sheet2.xml")], Ok(Vec::new()) ; "parts_of_their_own")]
+    fn sheets_read_from_one_part_are_refused(
+        sheets: &[&str],
+        relationships: &[(&str, &str)],
+        expected: Result<Vec<&str>, SheetError>,
+    ) {
+        assert_eq!(inspect(&sheets_loading(sheets, relationships)), expected);
     }
 
     #[test]

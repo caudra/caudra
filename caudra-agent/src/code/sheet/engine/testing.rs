@@ -68,8 +68,13 @@ pub fn slow(xlsx: &[u8]) -> Vec<u8> {
 
 /// `xlsx` with its first sheet's part replaced by one holding `cells`, a row of `<c>` elements.
 pub fn with_sheet(xlsx: &[u8], cells: &str) -> Vec<u8> {
+    with_rows(xlsx, &format!("<row r=\"1\">{cells}</row>"))
+}
+
+/// `xlsx` with its first sheet's part replaced by one holding `rows`, `<row>` elements.
+pub fn with_rows(xlsx: &[u8], rows: &str) -> Vec<u8> {
     let markup = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData></worksheet>"
     );
     let mut source = ZipArchive::new(Cursor::new(xlsx)).unwrap();
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
