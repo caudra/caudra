@@ -114,7 +114,7 @@ export const LONG_INDEX = `has an index over ${counted(DRAWING_LIMITS.index)} ch
 export const CROWDED = `has over ${counted(DRAWING_LIMITS.bindings)} elements bound to it`
 export const OTHER_FILL = "uses a fill style this Excalidraw version does not draw"
 export const OTHER_STROKE = "uses a stroke style this Excalidraw version does not draw"
-export const UNACCEPTED = "field this build does not accept"
+export const UNACCEPTED = "field set to a value this build does not accept"
 export const LEGACY_FONT = "has a legacy font that does not start with its size in pixels"
 export const FONT_SIZE = `has a font size of 0 or less, or over ${counted(DRAWING_LIMITS.coordinate)}`
 export const LINE_HEIGHT = `has a line height outside ${DRAWING_LIMITS.leastLineHeight} to ${DRAWING_LIMITS.lineHeight}`
@@ -321,7 +321,7 @@ function firstProblem(elements: readonly Fields[]): string | null {
 function elementProblem(element: Fields): string | null {
   const type = kindOf(element)
   const untyped = TYPED.find(([key, check, types]) => (types === undefined || types.has(type)) && element[key] !== undefined && !check(element[key]))
-  if (untyped) return `has a ${untyped[0]} ${UNACCEPTED}`
+  if (untyped) return `has its ${untyped[0]} ${UNACCEPTED}`
   if (BINDING_LISTS.some((key) => Array.isArray(element[key]) && (element[key] as unknown[]).length > DRAWING_LIMITS.bindings)) return CROWDED
   if (GEOMETRY.some((key) => !withinBounds(element[key])) || (PATHS.has(type) && !validPoints(element.points))) return OUT_OF_BOUNDS
   if (POINTED.has(type) && !Array.isArray(element.points)) return NO_POINTS

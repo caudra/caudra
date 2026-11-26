@@ -330,7 +330,7 @@ test("a drawing in the project draws in a Files tab, read-only with why, and as 
   await expect(viewer.getByRole("img")).toHaveCount(0)
 
   await openInFiles(page, CUT_FILE)
-  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`element "${UNREAD_FONT.id}" has a font ${UNACCEPTED}`))
+  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`element "${UNREAD_FONT.id}" has its font ${UNACCEPTED}`))
   await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${UNREAD_FONT.id}"`)
   await expect(viewer.getByRole("img")).toHaveCount(0)
   expectFontsServed(fonts)

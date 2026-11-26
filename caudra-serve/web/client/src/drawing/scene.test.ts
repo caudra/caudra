@@ -293,7 +293,7 @@ test.each([
   ["endIsSpecial", ARROW, 1],
   ["simulatePressure", STROKE, "yes"]
 ])("an element whose %s holds a value of another type keeps the drawing from opening", (key, element, value) => {
-  expect(opened(drawing([{ ...element, [key]: value }]))).toEqual({ refused: `element "${element.id}" has a ${key} ${UNACCEPTED}` })
+  expect(opened(drawing([{ ...element, [key]: value }]))).toEqual({ refused: `element "${element.id}" has its ${key} ${UNACCEPTED}` })
 })
 
 test("an index over the limit keeps the drawing from opening, even one too long for restore to make keys beside, and one at the limit opens", () => {
