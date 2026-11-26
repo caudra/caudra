@@ -1,10 +1,11 @@
-//! Cheap checks of what a note names: a path in the repository or the home
+//! Cheap checks of what a note names: a path in the project or the home
 //! directory that is gone, a commit called unpushed that the main branch
 //! already holds, a branch that is gone, a make target or variable the
 //! Makefile no longer has. Each runs locally, never on the network, and git
 //! runs a bounded number of times per worklist. For a note a dream rereads
 //! because a check failed, one `git grep` finds where the code it names lives
-//! now.
+//! now. In a folder that is no repository, the checks that need git, and
+//! the code facts, are skipped.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -14,9 +15,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use caudra_storage::paths::canonicalize_clean;
 use regex::Regex;
 use tracing::warn;
 
+use crate::permissions::ReadRoots;
 use crate::worktree::git::Git;
 
 /// Most git commands one worklist runs.
@@ -24,6 +27,7 @@ const MAX_GIT_CHECKS: usize = 48;
 /// Longest the git checks of one worklist take together.
 const GIT_DEADLINE: Duration = Duration::from_secs(10);
 const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+const GIT_MARKER: &str = ".git";
 const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
 const MAKEFILE: &str = "Makefile";
 const MAKE_INCLUDE_SUFFIX: &str = ".mk";
@@ -115,7 +119,7 @@ pub struct Anchors<'a> {
 impl<'a> Anchors<'a> {
     pub fn new(root: &'a Path) -> Self {
         let git_deadline = Instant::now() + GIT_DEADLINE;
-        let git = root.join(".git").exists().then(|| Git::offline(root));
+        let git = root.join(GIT_MARKER).exists().then(|| Git::offline(root));
         let main = git.and_then(|git| {
             MAIN_BRANCHES
                 .into_iter()
@@ -307,7 +311,7 @@ pub fn is_code_name(name: &str) -> bool {
 /// is no repository.
 pub fn code_facts(root: &Path, body: &str) -> Vec<String> {
     let names = code_names(body);
-    if names.is_empty() || !root.join(".git").exists() {
+    if names.is_empty() || !root.join(GIT_MARKER).exists() {
         return Vec::new();
     }
     let found = match Git::offline(root).grep_words(&names) {
@@ -356,11 +360,24 @@ fn fact(name: &str, hits: &[(&str, &str)]) -> String {
     }
 }
 
-/// Of `paths`, each from `root`, the files git tracks there. Empty when
-/// `root` is no repository.
-pub fn tracked(root: &Path, paths: &[&str]) -> HashSet<String> {
-    if paths.is_empty() || !root.join(".git").exists() {
+/// Of `paths`, each from `root`, the files a dream may cite: the files git
+/// tracks there, or in a folder that is no repository, its regular files a
+/// background run may read, so never a protected file such as `.env` or a
+/// link out of the folder.
+pub fn citable(root: &Path, paths: &[&str]) -> HashSet<String> {
+    if paths.is_empty() {
         return HashSet::new();
+    }
+    if !root.join(GIT_MARKER).exists() {
+        let readable = ReadRoots::project(canonicalize_clean(root));
+        return paths
+            .iter()
+            .filter(|path| {
+                let file = root.join(path);
+                file.is_file() && readable.admits(&file)
+            })
+            .map(|path| (*path).to_owned())
+            .collect();
     }
     let mut args = vec![LITERAL_PATHSPECS, LS_FILES, NUL_SEPARATED, END_OF_OPTIONS];
     args.extend_from_slice(paths);
@@ -487,6 +504,7 @@ fn has_target(make: &str, target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -499,6 +517,15 @@ mod tests {
     const CALLER_TEXT: &str = "fn main() {\n    report_growth(GROWTH_LIMIT);\n}\n";
     const UNTRACKED: &str = "src/scratch.rs";
     const UNTRACKED_TEXT: &str = "const MAINLINE_MODEL: u8 = 0;\n";
+    const FOLDER: &str = "research";
+    const OUTSIDE: &str = "outside.md";
+    const NOTES: &str = "notes.md";
+    const CHAPTERS: &str = "chapters";
+    const CHAPTER: &str = "chapters/one.md";
+    const PROTECTED: &str = ".env";
+    const ESCAPE: &str = "escape.md";
+    const MISSING: &str = "missing.md";
+    const FOLDER_BODY: &str = "Commit 1a2b3c4 is unpushed on branch `draft-chapter`.\n`report_growth` is in `chapters/one.md`.";
 
     fn repository() -> Repository {
         let repository = Repository::new();
@@ -611,6 +638,41 @@ mod tests {
     #[test_case(&["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"], "a.rs, b.rs, c.rs and 2 more files" ; "many")]
     fn listed_files(paths: &[&str], expected: &str) {
         assert_eq!(listed(paths), expected);
+    }
+
+    /// A folder of notes that is no repository, with a protected file, a
+    /// link out of it, and a subdirectory.
+    fn folder() -> (TempDir, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().join(FOLDER);
+        fs::create_dir_all(root.join(CHAPTERS)).unwrap();
+        for file in [NOTES, CHAPTER, PROTECTED] {
+            fs::write(root.join(file), file).unwrap();
+        }
+        fs::write(temp.path().join(OUTSIDE), OUTSIDE).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join(OUTSIDE), root.join(ESCAPE)).unwrap();
+        (temp, root)
+    }
+
+    #[test_case(NOTES => true ; "a_file")]
+    #[test_case(CHAPTER => true ; "a_file_in_a_subdirectory")]
+    #[test_case(PROTECTED => false ; "a_protected_file")]
+    #[test_case(CHAPTERS => false ; "a_directory")]
+    #[test_case(MISSING => false ; "a_missing_file")]
+    #[cfg_attr(unix, test_case(ESCAPE => false ; "a_link_out"))]
+    fn a_folder_cites_the_files_a_run_may_read(path: &str) -> bool {
+        let (_temp, root) = folder();
+
+        citable(&root, &[path]).contains(path)
+    }
+
+    #[test]
+    fn a_folder_makes_no_git_finding() {
+        let (_temp, root) = folder();
+
+        assert_eq!(Anchors::new(&root).failed(FOLDER_BODY), None);
+        assert!(code_facts(&root, FOLDER_BODY).is_empty());
     }
 
     #[test_case("Commit 1a2b3c4 is the fix.", true ; "a_hash")]

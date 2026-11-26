@@ -362,8 +362,8 @@ fn dropped(item: &str, reason: &str) -> Dropped {
 }
 
 /// Checks one operation. `files` holds the file references the report cites
-/// that name a tracked file, which back a `revise` or `confirm` as history
-/// does.
+/// that [`citable`](super::anchors::citable) admits, which back a `revise` or
+/// `confirm` as history does.
 fn check(
     op: &Op,
     shown: &HashMap<String, ShownNote>,

@@ -340,8 +340,8 @@ impl Shared {
         Ok(more)
     }
 
-    /// The file references `report` cites that name a file the project's
-    /// git tracks.
+    /// The file references `report` cites that
+    /// [`citable`](anchors::citable) admits.
     async fn cited_files(&self, report: &DreamReport) -> HashSet<String> {
         let cited: Vec<String> = report
             .cited()
@@ -357,11 +357,11 @@ impl Shared {
                 .iter()
                 .filter_map(|reference| report::file_reference(reference))
                 .collect();
-            let tracked = anchors::tracked(&root, &paths);
+            let citable = anchors::citable(&root, &paths);
             cited
                 .iter()
                 .filter(|reference| {
-                    report::file_reference(reference).is_some_and(|path| tracked.contains(path))
+                    report::file_reference(reference).is_some_and(|path| citable.contains(path))
                 })
                 .cloned()
                 .collect()

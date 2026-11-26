@@ -12394,6 +12394,7 @@ mod background_read_tests {
     const SUBDIR: &str = "notes";
     const MAIN_ONLY_FILE: &str = "main-only.md";
     const MAIN_ONLY_TEXT: &str = "only in the main checkout";
+    const NOTES_GLOB: &str = "*.md";
 
     /// A project with a file of its own and a protected one, a secret beside
     /// it, and links from inside the project to the secret and to the
@@ -12582,6 +12583,23 @@ mod background_read_tests {
 
         assert!(refused.is_error);
         assert_eq!(refused.output.as_text(), OUTSIDE_READ_ROOTS);
+    }
+
+    #[test_case(FILE_READ_TOOL_NAME, json!({ "filePath": INSIDE_FILE }), INSIDE_TEXT ; "read")]
+    #[test_case(FILE_GLOB_TOOL_NAME, json!({ "pattern": NOTES_GLOB }), INSIDE_FILE ; "glob")]
+    #[test_case(FILE_GREP_TOOL_NAME, json!({ "pattern": INSIDE_TEXT }), INSIDE_FILE ; "grep")]
+    fn a_background_run_reads_a_folder_that_is_no_repository(
+        tool: &str,
+        input: Value,
+        found: &str,
+    ) {
+        let background = Background::new(asks());
+
+        let read = background.dispatch(tool, input);
+
+        let text = read.output.as_text();
+        assert!(!read.is_error, "{text}");
+        assert!(text.contains(found), "{text}");
     }
 
     #[test]
