@@ -166,7 +166,7 @@ mod tests {
     #[test_case(DecisionError::Refused; "refused")]
     #[test_case(DecisionError::Invalid(ERROR); "invalid")]
     #[test_case(DecisionError::Rejected(ERROR); "rejected")]
-    #[test_case(DecisionError::Http { status: 503 }; "http")]
+    #[test_case(DecisionError::Http { status: 503, retry_after: None }; "http")]
     fn errors_fail_open(error: DecisionError) {
         let mut outcome = outcome(1.0);
         outcome.result = Err(error);

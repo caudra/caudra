@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use async_trait::async_trait;
@@ -74,8 +74,12 @@ pub enum DecisionError {
     Unreachable,
     #[error("decision engine deadline exceeded")]
     Timeout,
+    /// `retry_after` is the wait the server asked for, when it named one.
     #[error("decision engine returned HTTP {status}")]
-    Http { status: u16 },
+    Http {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
     #[error("decision engine refused the request")]
     Refused,
     #[error("invalid decision response: {0}")]
