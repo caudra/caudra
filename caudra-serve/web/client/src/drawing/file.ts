@@ -1,4 +1,4 @@
-import { Refused, type Send } from "@/lib/api"
+import { bodyWithin, Refused, type Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import type { DrawingMedia } from "@/media/model"
 import { mediaHashSchema } from "@/media/schema"
@@ -71,28 +71,4 @@ async function drawingFile(response: Response, hash: string): Promise<DrawingFil
     throw new Error(NOT_TEXT)
   }
   return { text, bytes: bytes.byteLength, hash }
-}
-
-/** The body of `response`, or null once it runs past `limit` bytes, where the read stops. */
-async function bodyWithin(response: Response, limit: number): Promise<Uint8Array | null> {
-  const reader = response.body?.getReader()
-  if (!reader) return new Uint8Array(0)
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    for (let read = await reader.read(); !read.done; read = await reader.read()) {
-      length += read.value.byteLength
-      if (length > limit) return null
-      chunks.push(read.value)
-    }
-  } finally {
-    void reader.cancel()
-  }
-  const bytes = new Uint8Array(length)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return bytes
 }

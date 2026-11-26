@@ -2,6 +2,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
+import { nestedScope } from "@/chat/child-calls"
 import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type SheetPreview, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -56,6 +57,12 @@ export type SheetMedia = { kind: "sheet"; title: string; source: MediaSource; pa
 export type DrawingMedia = { kind: "drawing"; title: string; source: MediaSource; path?: string; camera?: DrawingCamera }
 export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia | SheetMedia | DrawingMedia
 export type PreviewKind = MediaItem["kind"]
+/** Media a card shows, and the scope the card is drawn under: the key of its transcript item, or
+ * the nested scope of a call that a batch or snippet there ran. */
+export interface ShownMedia {
+  media: MediaItem
+  scope: string
+}
 const EXTENSIONS: Record<string, PreviewKind> = {
   csv: "csv",
   tsv: "tsv",
@@ -127,8 +134,8 @@ export const MEDIA_CAPABILITIES: Readonly<Record<PreviewKind, MediaCapabilities>
   drawing: { label: "Drawing", annotate: null, edit: false, attach: "image", save: true }
 }
 export const HTML_TITLE = "HTML preview"
-const NO_MEDIA: readonly MediaItem[] = []
-const TOOL_MEDIA = new WeakMap<ChatItem, readonly MediaItem[]>()
+const NO_MEDIA: readonly ShownMedia[] = []
+const ITEM_MEDIA = new WeakMap<ChatItem, readonly ShownMedia[]>()
 const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
 const mediaMetaSchema = z.object({
   caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
@@ -187,8 +194,29 @@ export function mediaKey(item: MediaItem): string {
   }
 }
 
-export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
+export function outputMedia(output: ToolOutput): MediaItem[] {
+  return shownMedia(output, "").map(({ media }) => media)
+}
+
+/** The media `output` shows, its own under `scope` and those of each call a batch or snippet ran
+ * under that call's nested scope. */
+function shownMedia(output: ToolOutput, scope: string, depth = 0): ShownMedia[] {
   if (depth > 8) return []
+  const children =
+    "Code" in output
+      ? (output.Code.calls ?? []).map((call) => call.hosted?.output)
+      : "Batch" in output
+        ? output.Batch.entries.map((entry) => entry.output)
+        : null
+  if (children === null) return ownMedia(output).map((media) => ({ media, scope }))
+  return children.flatMap((value, index) => {
+    const parsed = toolOutputSchema.safeParse(value)
+    return parsed.success ? shownMedia(parsed.data, nestedScope(scope, index), depth + 1) : []
+  })
+}
+
+/** The media `output` shows itself, as an output that runs no calls of its own. */
+function ownMedia(output: ToolOutput): MediaItem[] {
   if ("Image" in output) {
     const { source, text } = output.Image
     const kind = previewKind({ declared: "image", contentType: source.media_type })
@@ -222,16 +250,7 @@ export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
     return [{ kind: "sheet", title: baseName(path), source: { type: "media", ...media }, path, preview }]
   }
   if ("Drawing" in output) return [drawingMedia(output.Drawing)]
-  const children =
-    "Code" in output
-      ? output.Code.calls?.map((call) => call.hosted?.output)
-      : "Batch" in output
-        ? output.Batch.entries.map((entry) => entry.output)
-        : []
-  return (children ?? []).flatMap((value) => {
-    const parsed = toolOutputSchema.safeParse(value)
-    return parsed.success ? outputMedia(parsed.data, depth + 1) : []
-  })
+  return []
 }
 
 /** The version a `drawing` call read or wrote, as a version of the drawing at its path. */
@@ -278,24 +297,25 @@ export function promptMedia(block: ContentBlock, meta?: unknown): MediaItem[] {
     : documents
 }
 
-/** The media one transcript item shows. Items never change in place, so each is read once. */
-export function itemMedia(item: ChatItem): readonly MediaItem[] {
-  if (item.type === "message") return item.media ?? NO_MEDIA
-  if (item.type !== "tool") return NO_MEDIA
-  const known = TOOL_MEDIA.get(item)
+/** The media one transcript item shows, each under the scope of the card that shows it. Items never
+ * change in place, so each is read once. */
+export function itemMedia(item: ChatItem): readonly ShownMedia[] {
+  if (item.type !== "message" && item.type !== "tool") return NO_MEDIA
+  const known = ITEM_MEDIA.get(item)
   if (known) return known
-  const structured = item.call.structured
-  const media = [
-    ...(structured?.output && !("deferred" in structured.output) ? outputMedia(structured.output) : []),
-    ...documentMedia(structured?.documents)
+  const output = item.type === "tool" ? item.call.structured?.output : undefined
+  const own = item.type === "message" ? (item.media ?? []) : documentMedia(item.call.structured?.documents)
+  const shown = [
+    ...(output && !("deferred" in output) ? shownMedia(output, item.key) : []),
+    ...own.map((media) => ({ media, scope: item.key }))
   ]
-  TOOL_MEDIA.set(item, media)
-  return media
+  ITEM_MEDIA.set(item, shown)
+  return shown
 }
 
 export function sessionMedia(items: ChatItem[]): MediaItem[] {
   const unique = new Map<string, MediaItem>()
-  for (const item of items) for (const entry of itemMedia(item)) unique.set(mediaKey(entry), entry)
+  for (const item of items) for (const { media } of itemMedia(item)) unique.set(mediaKey(media), media)
   return [...unique.values()]
 }
 

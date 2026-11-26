@@ -220,10 +220,13 @@ test("a drawing whose picture is over the bytes an image may hold attaches drawn
   expect(attachments[0].size).toBeLessThanOrEqual(MAX_IMAGE_BYTES)
 })
 
-test("a drawing attaches with a note on what its picture shows as empty boxes, which the user reads too", async () => {
+test("a drawing attaches with a note on what its picture shows as empty boxes or plain frames, which the user reads too", async () => {
   const shown = toastsFromNow()
-  const { attachments } = await attached([{ id: "page", type: "embeddable", width: 100, height: 60, link: "https://example.com" }])
-  const note = pictureNote([leftOutText("embeds", 1)])
+  const { attachments } = await attached([
+    { id: "page", type: "embeddable", width: 100, height: 60, link: "https://example.com" },
+    { id: "ai", type: "magicframe", width: 100, height: 60 }
+  ])
+  const note = pictureNote([leftOutText("embeds", 1), leftOutText("aiFrames", 1)])
 
   expect(attachments).toMatchObject([{ kind: "image", note }])
   expect(shown()).toMatchObject([{ type: "success", description: note }])

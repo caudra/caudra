@@ -30,10 +30,10 @@ import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { EDIT } from "#web/diff/fixtures"
-import type { ChatEvent } from "@/chat/types"
+import type { ChatEvent, ChatItem } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
 import { couldNotCopy } from "#web/lib/clipboard"
-import { ARTIFACTS_PANEL } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, selectArtifact, sessionArtifacts } from "@/media/artifacts"
 import { appRouter } from "#web/router"
 import { leftOutText, OTHER_FILL } from "@/drawing/scene"
 import { CARD_PIXELS } from "#web/media/drawing-render"
@@ -55,6 +55,8 @@ const BACKTRACKING_RUN = 64
 const PROMPT_MS = 500
 const ANSWER_NOTE = "Ship it on Friday."
 const NOT_FOUND = 404
+/** A stored version other than the one a fixture names. */
+const OTHER_VERSION = "f".repeat(64)
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -325,21 +327,33 @@ describe("bodies", () => {
     expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `sheet:${output.Sheet.path}`, media: output.Sheet.media.sha256, origin: "sheet" })
   })
 
-  test("a sheet call inside a batch opens the version that the batch's row showed", async () => {
-    const output: ToolOutput = JSON.parse(readFileSync(new URL("Sheet.json", fixtures), "utf8")).output
-    const row = "tool:batch"
-    const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
-    await router.load()
-    const container = mount(
-      <RouterContextProvider router={router}>
-        <CallDecisionContext value={{ key: row, id: "batch", decisions: [] }}>
-          <OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, tool: "sheet", output }], text: "" } }} scope={row} />
-        </CallDecisionContext>
-      </RouterContextProvider>
-    )
-    await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
+  describe("a call inside a batch", () => {
+    afterEach(restoreIntersections)
 
-    expect(router.state.location.search).toMatchObject({ origin: row })
+    test.each(["Sheet", "Drawing"] as const)("of %s opens the version its own card showed, among versions alike the batch's calls showed", async (kind) => {
+      const output = JSON.parse(readFileSync(new URL(`${kind}.json`, fixtures), "utf8")).output
+      const other = { [kind]: { ...output[kind], media: { ...output[kind].media, sha256: OTHER_VERSION } } } as ToolOutput
+      const batch: ToolOutput = { Batch: { entries: [output, other, output].map((shown) => ({ ...READ_ENTRY, tool: kind.toLowerCase(), output: shown })), text: "" } }
+      const row = { type: "tool", key: "tool:batch", id: "batch", call: { structured: { output: batch } } } as unknown as ChatItem
+      const history = sessionArtifacts([row])
+      fakeIntersections()
+      const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+      await router.load()
+      const container = mount(
+        <RouterContextProvider router={router}>
+          <CallDecisionContext value={{ key: row.key, id: "batch", decisions: [] }}>
+            <OutputBody output={batch} scope={row.key} />
+          </CallDecisionContext>
+        </RouterContextProvider>
+      )
+      const opened: (number | undefined)[] = []
+      for (const open of [...container.querySelectorAll("button")].filter((found) => found.textContent === OPEN_IN_ARTIFACTS)) {
+        await act(async () => open.click())
+        opened.push(selectArtifact(history, router.state.location.search)?.version)
+      }
+
+      expect(opened).toEqual([0, 1, 2])
+    })
   })
 
   describe("a drawing call", () => {
@@ -423,16 +437,19 @@ describe("bodies", () => {
       expect([...container.querySelectorAll("button")].map((found) => found.textContent)).not.toContain(RETRY)
     })
 
-    test("names what its picture shows as empty boxes, images this browser could not decode among them", async () => {
+    test("names what its picture shows as empty boxes or plain frames, images this browser could not decode among them", async () => {
       const files = {
         photo: { id: "photo", dataURL: "https://example.com/photo.png" },
         broken: { id: "broken", dataURL: BROKEN_PNG_URL }
       }
       const photos = ["photo", "broken"].map((id) => ({ ...box, id, type: "image", fileId: id }))
-      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, ...photos], files })
+      const frame = { ...box, id: "ai", type: "magicframe" }
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, frame, ...photos], files })
       await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
 
-      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(`${leftOutText("elsewhere", 1)}; ${leftOutText("unread", 1)}`)
+      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(
+        [leftOutText("aiFrames", 1), leftOutText("elsewhere", 1), leftOutText("unread", 1)].join("; ")
+      )
     })
   })
 

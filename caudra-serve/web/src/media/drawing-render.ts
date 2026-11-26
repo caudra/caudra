@@ -7,6 +7,7 @@ import { DRAWING_LIMITS } from "@/drawing/limits"
 import { kindOf, textOf, type Fields } from "@/drawing/restore"
 import { capped, omissions, openDrawing, overBudget, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
 import { pictureScale } from "@/drawing/work"
+import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
 import { mediaRequest } from "./client"
@@ -82,8 +83,7 @@ export class EmptyDrawing extends Error {
 }
 
 let excalidraw: Promise<Excalidraw> | null = null
-let queue: Promise<unknown> = Promise.resolve()
-let waiting = 0
+const drawings = turns(MAX_WAITING, BUSY)
 /** What each picture draws in place of what it leaves out, kept as long as the page keeps the picture. */
 const leftOuts = new WeakMap<Blob, LeftOutCounts>()
 
@@ -188,27 +188,6 @@ function lostElements(elements: readonly Fields[], restored: readonly Excalidraw
   return `${RESTORE_CUTS} ${count === 1 ? "1 element" : `${count} elements`}${named.length > 0 ? `: ${named.join(", ")}` : ""}${named.length > 0 && rest > 0 ? `, and ${rest} more` : ""}`
 }
 
-/** `draw` once every drawing queued before it has drawn, so the page answers between them, or never
- * once `callers` aborts first. At most `MAX_WAITING` drawings wait at once. */
-function inTurn(draw: () => Promise<Picture>, callers: AbortSignal): Promise<Picture> {
-  if (waiting >= MAX_WAITING) return Promise.reject(new Error(BUSY))
-  waiting++
-  let counted = true
-  const leave = () => {
-    if (counted) waiting--
-    counted = false
-  }
-  callers.addEventListener("abort", leave, { once: true })
-  const drawn = queue.then(() => {
-    leave()
-    callers.removeEventListener("abort", leave)
-    callers.throwIfAborted()
-    return draw()
-  })
-  queue = drawn.catch(() => undefined)
-  return drawn
-}
-
 /** The key the page keeps the picture of the drawing whose file hashes to `hash` under. */
 export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera }: PictureOptions): string {
   const frame = camera ? `:${camera.x},${camera.y},${camera.width},${camera.height}` : ""
@@ -221,7 +200,7 @@ export function drawingPicture(hash: string, drawing: DrawableDrawing, options: 
   return images.read(
     pictureKey(hash, options),
     async (callers) => {
-      const { blob, leftOut } = await inTurn(() => picture(drawing, options), callers)
+      const { blob, leftOut } = await drawings.run(() => picture(drawing, options), callers)
       leftOuts.set(blob, leftOut)
       return { blob, etag: null }
     },

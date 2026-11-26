@@ -1,8 +1,9 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
+import { clip } from "@/lib/clip"
 import { SignedOut } from "@/store/shell"
-import { changedSince, downloadFile, frameTicket, mediaError, rangedUrl, UNAVAILABLE } from "./client"
+import { changedSince, downloadFile, frameTicket, MAX_ERROR_CHARS, MAX_REFUSAL_BYTES, mediaError, mediaRequest, rangedUrl, UNAVAILABLE } from "./client"
 import { framePath } from "@/lib/node"
 import type { FileSource } from "@/media/model"
 import { frameTicketUrl, mediaUrl } from "@/media/schema"
@@ -12,6 +13,8 @@ const VERSION = "c".repeat(32)
 const STREAMED: FileSource = { type: "file", path: "big report.pdf", worktreeId: "tree" }
 const PREVIEW = "/api/n/self/worktrees/tree/preview?path=big+report.pdf"
 const DOWNLOAD = `/f/self/worktrees/tree/download?path=big+report.pdf&ticket=${"x".repeat(43)}`
+const SERVER_ERROR = 500
+const SERVER_ERROR_TEXT = "Internal Server Error"
 
 afterEach(() => mock.restore())
 
@@ -52,6 +55,19 @@ test.each([404, 410])("missing media status %s has a stable placeholder", (statu
 test("expired sign-in and failed reads are not called missing media", () => {
   expect(mediaError(new SignedOut())).toBe("Sign in to view this media.")
   expect(mediaError(new Error("Network unavailable"))).toBe("Network unavailable")
+})
+
+test("a read that failed at length shows only the start of why", () => {
+  const why = "x".repeat(MAX_ERROR_CHARS * 2)
+
+  expect(mediaError(new Error(why))).toBe(clip(why, MAX_ERROR_CHARS))
+})
+
+test("a read the server refused at length is read no further and shows its status", async () => {
+  spyOn(globalThis, "fetch").mockResolvedValue(new Response("x".repeat(MAX_REFUSAL_BYTES + 1), { status: SERVER_ERROR, statusText: SERVER_ERROR_TEXT }))
+  const refused = await mediaRequest(mediaUrl(HASH)).catch((error: unknown) => error)
+
+  expect(mediaError(refused)).toBe(`${SERVER_ERROR} ${SERVER_ERROR_TEXT}`)
 })
 
 test.each<[string, unknown, boolean]>([

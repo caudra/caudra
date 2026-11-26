@@ -200,6 +200,14 @@ test("a picture that shows images as empty boxes says which, and keeps the drawi
   expect(shownDrawings.pictures[0].data.elements.map(({ id }) => id)).toEqual([BOX.id, "photo"])
 })
 
+test("a picture that draws AI frames as plain frames says how many, and keeps the drawing read-only", async () => {
+  const frames = ["first", "second"].map((id) => ({ ...BOX, id, type: "magicframe" }))
+  mount(FILE_ITEM, snapshot(drawing([BOX, ...frames])))
+  await settled(() => pictures().length === 1)
+
+  expect(status()).toBe(readOnlyText([leftOutText("aiFrames", frames.length)]))
+})
+
 test("a picture leaves out an image this browser does not decode whole, says so, and hands the package only what it reads of the rest", async () => {
   const files = {
     broken: { id: "broken", mimeType: "image/png", dataURL: BROKEN_PNG_URL },

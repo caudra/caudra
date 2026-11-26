@@ -8,8 +8,8 @@ export interface ArtifactVersion {
   /** The stored media's content hash, which a link pins the version by. Null for a project file,
    * which shows the file as it is now. */
   hash: string | null
-  /** The keys of the transcript items that showed it while it was the latest, the one that made it
-   * first. */
+  /** The scopes of the cards that showed it while it was the latest, the one that made it first: a
+   * transcript item's key, or the nested scope of a call that a batch or snippet there ran. */
   origins: string[]
 }
 
@@ -26,8 +26,9 @@ export interface Artifact {
 }
 
 /** Which artifact and version a panel shows: a `media` hash pins a version, of `artifact` when it
- * names one, and among versions alike the one the transcript item `origin` showed. An `artifact` id
- * alone follows that artifact's latest version, and neither follows the artifact changed last. */
+ * names one, and among versions alike the one the card drawn under the scope `origin` showed. An
+ * `artifact` id alone follows that artifact's latest version, and neither follows the artifact
+ * changed last. */
 export interface ArtifactChoice {
   artifact?: string
   media?: string
@@ -113,16 +114,16 @@ export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
   const byId = new Map<string, Artifact>()
   const changed = new Map<string, number>()
   items.forEach((entry, position) => {
-    for (const item of itemMedia(entry)) {
+    for (const { media: item, scope } of itemMedia(entry)) {
       const id = artifactId(item)
       if (id === null) continue
       const hash = item.source?.type === "media" ? item.source.sha256 : null
-      const version = { item, hash, origins: [entry.key] }
+      const version = { item, hash, origins: [scope] }
       const known = byId.get(id)
       const latest = known?.versions.at(-1)
       if (!known) byId.set(id, { id, kind: item.kind, title: item.title, versions: [version] })
       else if (hash !== null && latest?.hash !== hash) known.versions.push(version)
-      else if (latest?.origins.at(-1) !== entry.key) latest?.origins.push(entry.key)
+      else if (latest?.origins.at(-1) !== scope) latest?.origins.push(scope)
       changed.set(id, position)
     }
   })
@@ -143,7 +144,7 @@ export function selectArtifact(artifacts: readonly Artifact[], { artifact, media
   return null
 }
 
-/** The choice that shows the version of `item` that the transcript item `origin` showed. */
+/** The choice that shows the version of `item` that the card drawn under the scope `origin` showed. */
 export function shownChoice(item: MediaItem, origin: string): ArtifactChoice {
   return { artifact: artifactId(item) ?? undefined, media: item.source?.type === "media" ? item.source.sha256 : undefined, origin }
 }
@@ -169,7 +170,7 @@ export function watchArtifacts(
   const shown = new Map<string, MediaItem>()
   for (const key of turn?.items ?? []) {
     const entry = entities[key]
-    if (entry?.type === "tool") for (const item of itemMedia(entry)) if (artifactId(item) !== null) shown.set(mediaKey(item), item)
+    if (entry?.type === "tool") for (const { media } of itemMedia(entry)) if (artifactId(media) !== null) shown.set(mediaKey(media), media)
   }
   const next = { session, turn: turn?.id ?? null, seen: new Set(shown.keys()) }
   const known = watch?.session === session && ready ? (watch.turn === next.turn ? watch.seen : new Set<string>()) : null

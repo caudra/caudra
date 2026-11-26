@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { ToolOutput } from "@/acp/structured"
+import { nestedScope } from "@/chat/child-calls"
 import { NO_USAGE, type Turn } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
 import {
@@ -28,6 +29,8 @@ const BOOK_PATH = "/project/budget.xlsx"
 const OTHER_BOOK_PATH = "/project/forecast.xlsx"
 const FLOW_PATH = "/project/flow.excalidraw"
 const MAP_PATH = "/project/map.excalidraw"
+const ROW = "tool:batch"
+const NESTED_TOOL = "drawing"
 const OPEN: AutoOpen = { enabled: true, phone: false, panel: "chat", busy: false, dismissed: false }
 
 function tool(key: string, output: ToolOutput): ChatItem {
@@ -42,12 +45,29 @@ function image(key: string, sha256: string): ChatItem {
   return tool(key, { Image: { source: { type: "media", media_type: "image/png", sha256, bytes: 1 }, text: "Chart" } })
 }
 
+function sheetOutput(sha256: string, path = BOOK_PATH): ToolOutput {
+  return { Sheet: { action: "set", path, media: { sha256, bytes: 1 }, sheets: ["Q1"], text: "" } }
+}
+
+function drawingOutput(sha256: string, path = FLOW_PATH, action: "add" | "read" = "add"): ToolOutput {
+  return { Drawing: { action, path, media: { sha256, bytes: 1 }, text: "" } }
+}
+
 function sheet(key: string, sha256: string, path = BOOK_PATH): ChatItem {
-  return tool(key, { Sheet: { action: "set", path, media: { sha256, bytes: 1 }, sheets: ["Q1"], text: "" } })
+  return tool(key, sheetOutput(sha256, path))
 }
 
 function drawing(key: string, sha256: string, path = FLOW_PATH, action: "add" | "read" = "add"): ChatItem {
-  return tool(key, { Drawing: { action, path, media: { sha256, bytes: 1 }, text: "" } })
+  return tool(key, drawingOutput(sha256, path, action))
+}
+
+function batch(outputs: ToolOutput[]): ToolOutput {
+  return { Batch: { entries: outputs.map((output) => ({ tool: NESTED_TOOL, effect: "mutating", summary: "", status: "Success", output })), text: "" } }
+}
+
+function snippet(outputs: ToolOutput[]): ToolOutput {
+  const calls = outputs.map((output) => ({ server: NESTED_TOOL, tool: NESTED_TOOL, input: null, status: "success" as const, hosted: { tool: NESTED_TOOL, effect: "mutating" as const, output } }))
+  return { Code: { code: "", calls, outcome: { status: "completed" } } }
 }
 
 function turn(id: string, items: string[]): Turn {
@@ -133,12 +153,12 @@ describe("selectArtifact", () => {
       ["one read again unchanged", "4", 2]
     ])("opens at its own place in the history: %s", (_, key, version) => {
       const entry = back.find((item) => item.key === key)!
-      expect(selectArtifact(history, shownChoice(itemMedia(entry)[0], key))).toMatchObject({ version, pinned: true })
+      expect(selectArtifact(history, shownChoice(itemMedia(entry)[0].media, key))).toMatchObject({ version, pinned: true })
     })
 
     test("opens in its own artifact when another holds the same bytes", () => {
       const twins = [drawing("1", FIRST), drawing("2", FIRST, MAP_PATH)]
-      const choice = shownChoice(itemMedia(twins[0])[0], "1")
+      const choice = shownChoice(itemMedia(twins[0])[0].media, "1")
       expect(selectArtifact(sessionArtifacts(twins), choice)).toMatchObject({ artifact: { id: `drawing:${FLOW_PATH}` }, version: 0 })
     })
 
@@ -146,6 +166,25 @@ describe("selectArtifact", () => {
       const [artifact] = history
       expect(artifact.versions.map((_, version) => selectArtifact(history, versionChoice(artifact, version))?.version)).toEqual([0, 1, 2])
       expect(versionChoice(artifact, 2)).toEqual({ artifact: artifact.id, media: undefined, origin: undefined })
+    })
+  })
+
+  describe.each([
+    ["drawing", drawingOutput],
+    ["sheet", sheetOutput]
+  ])("a %s version that a call inside a batch or snippet showed", (_, version) => {
+    test.each([
+      ["a batch", batch],
+      ["a snippet", snippet]
+    ])("opens at its own place in the history of %s's calls that showed versions alike", (_, runs) => {
+      const row = tool(ROW, runs([version(FIRST), version(SECOND), runs([version(FIRST)])]))
+      const scopes = [nestedScope(ROW, 0), nestedScope(ROW, 1), nestedScope(nestedScope(ROW, 2), 0)]
+      const history = sessionArtifacts([row])
+      const [artifact] = history
+
+      expect(itemMedia(row).map(({ scope }) => scope)).toEqual(scopes)
+      expect(itemMedia(row).map(({ media }, shown) => selectArtifact(history, shownChoice(media, scopes[shown]))?.version)).toEqual([0, 1, 2])
+      expect(artifact.versions.map((_, shown) => selectArtifact(history, versionChoice(artifact, shown))?.version)).toEqual([0, 1, 2])
     })
   })
 })
