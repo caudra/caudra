@@ -75,6 +75,7 @@ mod hunk;
 mod intel;
 mod overview;
 mod preview;
+#[cfg(debug_assertions)]
 mod sheets;
 mod upload;
 mod write_bytes;
