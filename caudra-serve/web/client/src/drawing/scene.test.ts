@@ -26,6 +26,7 @@ import {
   ROUGHNESS,
   STROKE_WIDTH,
   TOO_COMPLEX,
+  TOO_DEEP,
   TOO_LARGE,
   TOO_LONG,
   TOO_MANY_ELEMENTS,
@@ -52,6 +53,7 @@ const LIMIT_CASES: LimitCase[] = JSON.parse(
 const REFUSALS: Readonly<Record<string, string>> = {
   bytes: TOO_LARGE,
   byteOrderMark: BYTE_ORDER,
+  depth: TOO_DEEP,
   elements: TOO_MANY_ELEMENTS,
   unknownType: UNKNOWN_TYPES,
   coordinate: OUT_OF_BOUNDS,
@@ -85,6 +87,8 @@ const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0I
 const HELD_IMAGE: ImageFile = { id: "photo", mimeType: "image/png", dataURL: PNG_URL }
 const GENERATED_PAGE = { generationData: { status: "done", html: "<p>hi</p>" } }
 const PROTOTYPE_NAMES = ["__proto__", "constructor", "toString"]
+/** The levels a drawing nests an element's fields in: the file, its elements, and the element. */
+const FIELD_DEPTH = 3
 /** A GIF of a 1 by 1 screen whose one frame is 4,000 by 4,001 pixels. */
 const GIF_FRAME_PAST_SCREEN = Buffer.from([...Buffer.from("GIF89a"), 1, 0, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 0xa0, 0x0f, 0xa1, 0x0f, 0, 2, 1, 0, 0, 0x3b])
 /** A PNG of 1 by 1 pixels with an APNG frame of 4,001 by 4,000 pixels after its header. */
@@ -120,10 +124,12 @@ function scene(text: string) {
 }
 
 /** `value` with each `{ repeat, times }` in it replaced by `times` copies of `repeat` joined: a text
- * repeated, or the items of a list repeated in order, spliced into the list that holds them. */
+ * repeated, or the items of a list repeated in order, spliced into the list that holds them. Each
+ * `{ nest }` becomes that many lists, each holding the next. */
 function expanded(value: unknown): unknown {
   if (Array.isArray(value)) return value.flatMap((item) => (repeat(item) && Array.isArray(item.repeat) ? (expanded(item) as unknown[]) : [expanded(item)]))
   if (typeof value !== "object" || value === null) return value
+  if ("nest" in value && typeof value.nest === "number") return Array.from({ length: value.nest - 1 }).reduce<unknown[]>((inner) => [inner], [])
   if (repeat(value)) {
     const repeated = expanded(value.repeat)
     return typeof repeated === "string" ? repeated.repeat(value.times) : Array.from({ length: value.times }, () => repeated).flat()
@@ -208,6 +214,12 @@ test.each([
   const result = opened(text)
   if (!("refused" in result)) throw new Error("the file opened")
   expect(result.refused).toStartWith(reason)
+})
+
+test("brackets inside strings count toward no depth, past an escaped quote or a closing backslash", () => {
+  const atLimit = expanded({ nest: DRAWING_LIMITS.depth - FIELD_DEPTH })
+  expect(opened(drawing([{ ...BOX, link: `"${"[{".repeat(DRAWING_LIMITS.depth)}` }, { ...BOX, id: "end", link: "a\\", customData: atLimit }]))).not.toHaveProperty("refused")
+  expect(opened(drawing([{ ...BOX, link: "a\\", customData: [atLimit] }]))).toEqual({ refused: TOO_DEEP })
 })
 
 test("element types the pinned editor drops keep the whole drawing from drawing, a few named in the order the file holds them", () => {

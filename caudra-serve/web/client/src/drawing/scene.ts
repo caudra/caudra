@@ -40,6 +40,12 @@ const TEXT = "text"
 const ARROW = "arrow"
 const FREEDRAW = "freedraw"
 const BYTE_ORDER_MARK = 0xfeff
+const QUOTE = 0x22
+const BACKSLASH = 0x5c
+const OPEN_LIST = 0x5b
+const CLOSE_LIST = 0x5d
+const OPEN_OBJECT = 0x7b
+const CLOSE_OBJECT = 0x7d
 /** The unknown element types a reason names before it counts the rest. */
 const MAX_NAMED_TYPES = 5
 /** The characters of the file's own text a reason quotes before it cuts the rest. */
@@ -54,6 +60,7 @@ const counted = (count: number) => count.toLocaleString("en-US")
 
 export const TOO_LARGE = `it is over the ${DRAWING_LIMITS.bytes / 1024 / 1024} MiB limit for drawings`
 export const BYTE_ORDER = "it starts with a byte order mark, which the drawing module does not read"
+export const TOO_DEEP = `it nests lists and objects over ${DRAWING_LIMITS.depth} levels deep, which the drawing module does not read`
 export const NOT_DRAWING = "it is not an Excalidraw drawing"
 export const TOO_MANY_ELEMENTS = `it holds over ${counted(DRAWING_LIMITS.elements)} elements`
 export const UNKNOWN_TYPES = "it holds element types this build does not know"
@@ -174,6 +181,7 @@ export function openDrawing(text: string, size: number): OpenedDrawing {
 function opened(text: string, size: number): OpenedDrawing {
   if (size > DRAWING_LIMITS.bytes) return { refused: TOO_LARGE }
   if (text.charCodeAt(0) === BYTE_ORDER_MARK) return { refused: BYTE_ORDER }
+  if (nestsTooDeep(text)) return { refused: TOO_DEEP }
   let document: unknown
   try {
     document = JSON.parse(text)
@@ -441,6 +449,37 @@ function versionText(version: unknown): string {
   if (Array.isArray(version)) return "a list"
   if (isFields(version)) return "an object"
   return typeof version === "string" ? JSON.stringify(capped(version)) : String(version)
+}
+
+/** Whether lists and objects in the JSON `text` nest deeper than the limit. It reads the text before
+ * it is parsed, since parsing millions of nested lists takes over a second. */
+function nestsTooDeep(text: string): boolean {
+  let depth = 0
+  for (let index = 0; index < text.length; index++) {
+    switch (text.charCodeAt(index)) {
+      case QUOTE:
+        index = closingQuote(text, index)
+        break
+      case OPEN_LIST:
+      case OPEN_OBJECT:
+        if (++depth > DRAWING_LIMITS.depth) return true
+        break
+      case CLOSE_LIST:
+      case CLOSE_OBJECT:
+        depth--
+    }
+  }
+  return false
+}
+
+/** Where the JSON string that opens at `start` in `text` closes, or the text's length. */
+function closingQuote(text: string, start: number): number {
+  for (let end = text.indexOf('"', start + 1); end !== -1; end = text.indexOf('"', end + 1)) {
+    let escapes = 0
+    while (text.charCodeAt(end - 1 - escapes) === BACKSLASH) escapes++
+    if (escapes % 2 === 0) return end
+  }
+  return text.length
 }
 
 function notDrawing(problem: string): string {

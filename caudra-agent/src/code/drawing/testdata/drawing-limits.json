@@ -2,6 +2,8 @@
   {"name":"file_at_byte_limit","elements":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60}],"bytes":8388608,"expect":"opens"},
   {"name":"file_past_byte_limit","elements":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60}],"bytes":8388609,"expect":"bytes"},
   {"name":"file_with_byte_order_mark","elements":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60}],"prefix":"\ufeff","expect":"byteOrderMark"},
+  {"name":"nesting_at_limit","elements":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60,"customData":{"nest":124}}],"expect":"opens"},
+  {"name":"nesting_past_limit","elements":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60,"customData":{"nest":125}}],"expect":"depth"},
   {"name":"elements_at_limit","elements":{"repeat":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60,"isDeleted":true}],"times":20000},"expect":"opens"},
   {"name":"elements_past_limit","elements":{"repeat":[{"id":"box","type":"rectangle","x":0,"y":0,"width":100,"height":60,"isDeleted":true}],"times":20001},"expect":"elements"},
   {"name":"unknown_element_type","elements":[{"id":"box","type":"widget","x":0,"y":0,"width":100,"height":60}],"expect":"unknownType"},

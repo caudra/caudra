@@ -27,6 +27,8 @@ This file lists what a second implementation must match to reach the same verdic
 
 Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` copies of `x`. A repeated string joins its copies into one string. A repeated list gives its items `n` times over, in order. Inside a list, a repeated list's copies go in place of the `repeat` object.
 
+`{"nest": n}` stands for `n` lists, each holding the next, and the innermost one empty. A deep case cannot hold its lists as they are, because this file nests them one level deeper than the drawing does, past what `serde_json` reads.
+
 The file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it.
 
 ## Refusal keys and their order
@@ -35,10 +37,11 @@ A file with several problems gets the first refusal below. Keys named like a fie
 
 1. `bytes`: the file is over 8 MiB.
 2. `byteOrderMark`: its bytes start with EF BB BF.
-3. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
-4. `elements`: over 20,000 elements.
-5. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
-6. The first element in file order with a problem, deleted elements included. For that element, the first of:
+3. `depth`: lists and objects nest over 127 levels deep, counting the file's own object, which `serde_json` refuses by default. The gate counts brackets outside strings before it parses the text. So a text that is also not JSON can get this refusal where `serde_json` reports a syntax error first.
+4. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
+5. `elements`: over 20,000 elements.
+6. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
+7. The first element in file order with a problem, deleted elements included. For that element, the first of:
    1. `fieldType`: a field of another type, checked in the order of `TYPED` in `scene.ts`.
    2. `bindings`: a `boundElements` or `boundElementIds` list over 1,000 entries.
    3. `coordinate`: `x`, `y`, `width`, `height`, `angle`, `fontSize`, `baseHeight`, or `maxHeight` is not a number within ±100,000, or a path's `points` holds anything but pairs of such numbers.
@@ -52,10 +55,10 @@ A file with several problems gets the first refusal below. Keys named like a fie
    11. `frameName`: a frame's `name` that is not null and is not a string of at most 1,000 characters.
    12. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
    13. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
-7. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
-8. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
-9. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
-10. `work`: the estimate is not finite, or is over 1,500,000.
+8. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
+9. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
+10. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
+11. `work`: the estimate is not finite, or is over 1,500,000.
 
 ## What restore fills in
 
@@ -121,9 +124,8 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
 - **Numbers:** compare by value. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
 - **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json` alike.
-- **What `serde_json` refuses:** three kinds of file parse in a browser and fail in `serde_json` by default.
+- **What `serde_json` refuses:** two kinds of file parse in a browser and fail in `serde_json` by default.
   - A lone surrogate escape such as `\ud800`. The gate counts it as U+FFFD, 3 UTF-8 bytes.
-  - Nesting deeper than 128 levels.
   - A number past the binary64 range, which a browser reads as Infinity. A bounded field then refuses it, and any other field ignores it.
 
 ## Read-only

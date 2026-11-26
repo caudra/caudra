@@ -4,6 +4,9 @@
 export const DRAWING_LIMITS = {
   /** The largest file, the bound the `drawing` module and the workbench read files within. */
   bytes: 8 * 1024 * 1024,
+  /** The most levels lists and objects nest, the file's own object included: the `drawing`
+   * module's JSON parser reads no deeper. */
+  depth: 127,
   /** The most elements, as the `drawing` module bounds them. */
   elements: 20_000,
   /** The largest position, size, angle, font size, or point, in scene units either way. */
