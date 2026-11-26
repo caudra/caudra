@@ -617,7 +617,8 @@ impl Session {
     /// Runs `call` on `target` as a call of the `code` run that shares `run`: a call compares the
     /// file with what the run's last call on it left, naming that version as its output's
     /// `after`, and an edit merges with it and is refused once a call of the run told what the
-    /// other side changed in the file. Refused as [`SheetError::Cancelled`], with nothing
+    /// other side changed in the file it loads or writes, so a read of an original refuses the
+    /// first edit of its copy. Refused as [`SheetError::Cancelled`], with nothing
     /// written, once `stop` answers true while the engine computes or before the write's rename.
     fn run(
         &self,
@@ -651,7 +652,7 @@ impl Session {
         let current = read_workbook(&target.source)?;
         let act = call.request.act()?;
         let edits = matches!(act, Act::Edit(_));
-        if edits && run.told(&target.path) {
+        if edits && (run.told(&target.path) || run.told(&target.source)) {
             return Err(SheetError::Invalid(TOLD_EARLIER.to_owned()));
         }
         let after = run.left(&target.path).filter(|_| target.in_place());
@@ -1308,6 +1309,13 @@ const read = await sheet.read("budget.xlsx", "Q1!B6");
 await sheet.set("budget.xlsx", { "Q1!B6": "=B4*0.2" });
 return read.values;"#;
     const EDIT_TWICE: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 1 });
+try {
+  await sheet.set("budget.xlsx", { "Q1!D3": 2 });
+  return null;
+} catch (error) {
+  return (error as Error).message;
+}"#;
+    const READ_THEN_EDIT: &str = r#"await sheet.read("budget.xlsx", "Q1!A1");
 try {
   await sheet.set("budget.xlsx", { "Q1!D3": 2 });
   return null;
@@ -2242,6 +2250,28 @@ try {
             "{run:?}"
         );
         assert_eq!(project.values("Q1!D2:D3"), json!([[1.0], [null]]));
+    }
+
+    /// A read of a workbook whose edits go to a copy told what the user changed in it, so the
+    /// snippet's first edit of the copy, which starts from that workbook, is refused too.
+    #[test]
+    fn the_first_edit_of_a_copy_is_refused_after_its_original_told_in_the_same_snippet() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK), rule(Effect::Allow, COPY)]);
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let lossy = with_parts(&fs::read(project.path(BOOK)).unwrap(), &[CHART_PART]);
+        fs::write(project.path(BOOK), lossy).unwrap();
+        let done = project.snippet(READ_THEN_EDIT, SNIPPET_SECS);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert!(
+            run.result
+                .as_deref()
+                .is_some_and(|result| result.contains(TOLD_EARLIER)),
+            "{run:?}"
+        );
+        assert!(!project.path(COPY).exists());
     }
 
     /// The other side inserted a row above the cell the edit names. Refused, the edit counts
