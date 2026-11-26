@@ -48,6 +48,7 @@ mod qr;
 pub use qr::pairing_qr;
 mod remote_media;
 mod removals;
+mod restart;
 mod roots;
 mod route;
 mod routes;
@@ -178,6 +179,7 @@ pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;
 pub use removals::{Holders, HostClaim, IdleClose};
+pub use restart::{BinaryCheck, RestartQuestion, Restarts};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
@@ -259,6 +261,8 @@ const CHANGES_NOTICED_AFTER: Duration = Duration::from_secs(1);
 /// How long the git of the worktree changes a stop cut short has to end once
 /// killed, so none runs on once the lock is let go.
 const GIT_KILLED_WITHIN: Duration = Duration::from_secs(2);
+const KEEPS_SERVING: &str =
+    "The server keeps running. To stop it without a restart, press Ctrl+C and answer n.";
 const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the server stops; this can take a few minutes. Press Ctrl-C again to stop now and leave it unfinished";
 /// Every request a client of this server makes takes milliseconds, so a
 /// connection that is still open after this long is winding down: one that
@@ -333,6 +337,10 @@ pub enum ServeError {
     Unpublished { path: PathBuf, budget: Duration },
     #[error("the Caudra server (PID {pid}) was asked to stop but still runs after {budget:?}")]
     StillServing { pid: u32, budget: Duration },
+    #[error(
+        "the Caudra server (PID {pid}) stopped to restart but did not answer again within {budget:?}; check its terminal or log, or start it with caudra serve"
+    )]
+    NotBack { pid: u32, budget: Duration },
     #[error("the Caudra server (PID {pid}) did not answer: {source}")]
     Unreachable { pid: u32, source: io::Error },
     /// `said` is the body of the answer, empty when it had none.
@@ -548,6 +556,8 @@ pub struct Access {
     /// Keeps the global memory collections the server shares in step with
     /// its nodes: off while `[memory] global_dir` holds the collections.
     pub memory: bool,
+    /// How the server restarts in place, `None` when it cannot.
+    pub restarts: Option<Restarts>,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
@@ -773,6 +783,7 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
             cause.clone(),
+            access.restarts.clone(),
         ));
         let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
             auth: Arc::clone(&auth),
@@ -811,6 +822,8 @@ impl Server {
             docs,
             integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
+            cause: cause.clone(),
+            restarts: access.restarts,
             sockets,
             nodes: Nodes::new(own_node, links),
             events,
@@ -1025,12 +1038,15 @@ fn finish_worktree_changes(changing: &Changing) -> Result<(), ServeError> {
 
 /// Stops the server at the first stop request, which `cause` keeps unless
 /// the server was already stopping, and ends its wait for the worktree
-/// changes at any after it.
+/// changes at any after it. With a question in `restarts`, Ctrl+C first
+/// asks whether the server restarts, and a second stop request answers no.
+/// A restart whose binary does not run keeps the server serving.
 async fn hear_stop_requests(
     mut requests: impl StopRequests,
     stop: CancellationToken,
     changing: Arc<Changing>,
     cause: StopCause,
+    restarts: Option<Restarts>,
 ) {
     loop {
         let request = requests.recv().await;
@@ -1042,8 +1058,40 @@ async fn hear_stop_requests(
             changing.cut_short();
             return;
         }
-        tracing::info!(%request, "stop requested");
-        cause.0.get_or_init(|| request);
+        let question = restarts
+            .as_ref()
+            .and_then(|restarts| restarts.ask.as_ref())
+            .filter(|_| request.asks_first());
+        let restart = match question {
+            None => false,
+            Some(ask) => {
+                tracing::info!(%request, "stop requested; asking whether to restart");
+                console::unpin();
+                tokio::select! {
+                    biased;
+                    restart = ask() => restart,
+                    again = requests.recv() => {
+                        print_warning("");
+                        tracing::info!(request = %again, "stop requested again while asking; not restarting");
+                        false
+                    }
+                    () = stop.cancelled() => continue,
+                }
+            }
+        };
+        if restart
+            && let Some(restarts) = &restarts
+            && let Err(reason) = restarts.checked().await
+        {
+            tracing::warn!(%reason, "not restarting, as the binary does not run");
+            print_warning(format_args!("{reason} {KEEPS_SERVING}"));
+            continue;
+        }
+        tracing::info!(%request, restart, "stop requested");
+        cause.0.get_or_init(|| Stopped {
+            signal: Some(request),
+            restart,
+        });
         stop.cancel();
     }
 }
@@ -1086,15 +1134,52 @@ impl Display for StopSignal {
     }
 }
 
-/// The signal that stopped a server or node, kept for after the stop. A
-/// stop asked for any other way, such as `--replace`, `POST /api/shutdown`,
-/// or [`Server::stop`], has none.
+impl StopSignal {
+    /// Ctrl+C, the one stop someone at the server's terminal asks for, who
+    /// can answer whether it restarts.
+    fn asks_first(self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Interrupt => true,
+            #[cfg(windows)]
+            Self::CtrlC => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stopped {
+    signal: Option<StopSignal>,
+    restart: bool,
+}
+
+/// The signal that stopped a server or node, and whether it restarts, kept
+/// for after the stop. A stop asked for any other way, such as `--replace`,
+/// `POST /api/shutdown`, `POST /api/restart`, or [`Server::stop`], has no
+/// signal.
 #[derive(Clone, Debug, Default)]
-pub struct StopCause(Arc<OnceLock<StopSignal>>);
+pub struct StopCause(Arc<OnceLock<Stopped>>);
 
 impl StopCause {
     pub fn signal(&self) -> Option<StopSignal> {
-        self.0.get().copied()
+        self.0.get().and_then(|stopped| stopped.signal)
+    }
+
+    /// Whether the process starts its binary again once the server stopped.
+    pub fn restarts(&self) -> bool {
+        self.0.get().is_some_and(|stopped| stopped.restart)
+    }
+
+    /// Records a restart asked for without a signal, `false` when another
+    /// stop came first.
+    pub(crate) fn restart(&self) -> bool {
+        self.0
+            .set(Stopped {
+                signal: None,
+                restart: true,
+            })
+            .is_ok()
     }
 }
 
@@ -1393,8 +1478,9 @@ fn connect_builder() -> AutoBuilder<TokioExecutor> {
 /// Runs `connection` until it ends, or until `lifetime` ends or a stop
 /// comes, when `shut_down` asks it to finish what it carries and take
 /// nothing more: an HTTP/2 one sends GOAWAY, even while its sockets hold it.
-/// Whatever it still carries once the drain budget passed and no request or
-/// socket holds it is dropped, and a stop drops every socket an HTTP/2
+/// Whatever it still carries once no request or socket holds it and the
+/// drain budget passed, counted again from the last that let go, is
+/// dropped, and a stop drops every socket an HTTP/2
 /// connection carries once the budget passed.
 async fn drive<C, E>(
     connection: C,
@@ -1432,8 +1518,9 @@ pub(crate) async fn ending(lifetime: &Lifetime, stop: &CancellationToken) {
     }
 }
 
-/// Waits until a connection asked to wind down may be dropped: the drain
-/// budget passed and no request holds it, or the budget passed after a stop.
+/// Waits until a connection asked to wind down may be dropped: no request
+/// holds it and the drain budget passed since the last let go, or the
+/// budget passed after a stop.
 pub(crate) async fn wound_down(lifetime: &Lifetime, stop: &CancellationToken) {
     let stopped = async {
         stop.cancelled().await;
@@ -1674,22 +1761,27 @@ impl StopRequests for StopSignals {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     #[cfg(unix)]
     use std::env;
     use std::future;
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
 
-    use axum::body::Body;
+    use axum::Extension;
+    use axum::body::{Body, to_bytes};
     use axum::extract::Request;
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process;
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, StreamExt, stream};
     use http::Method;
     use http::header::SEC_WEBSOCKET_VERSION;
+    use hyper::body::Incoming;
+    use hyper::client::conn::http1;
     use hyper::client::conn::http2::{self, SendRequest};
     use hyper::ext::Protocol;
     use hyper::upgrade::Upgraded;
@@ -1703,6 +1795,7 @@ mod tests {
 
     use super::*;
     use crate::auth::LoginCode;
+    use crate::lifetime::Hold;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
     use crate::websocket::{self, WEBSOCKET};
 
@@ -1724,6 +1817,11 @@ mod tests {
     const SOCKET_OUTLIVED_STOP: &str = "a socket outlived the stop and the drain budget";
     const STREAM_AFTER_GOAWAY: &str =
         "a connection held by its sockets took a stream past its lifetime";
+    const FIRST_CHUNK: &str = "event: info\n\n";
+    const LAST_CHUNK: &str = "event: renew\n\n";
+    const BEFORE_THE_LAST_CHUNK: Duration = Duration::from_millis(10);
+    const ANSWER_CUT_SHORT: &str = "the connection dropped before its answer was written out";
+    const NEVER_CLOSED: &str = "the connection outlived the answer it was held for";
 
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
@@ -1738,6 +1836,11 @@ mod tests {
     const HEARD_WITHIN: Duration = Duration::from_secs(30);
     #[cfg(unix)]
     const STOP_REQUEST: StopSignal = StopSignal::Interrupt;
+    #[cfg(unix)]
+    const UNASKED_STOP: StopSignal = StopSignal::Terminate;
+    #[cfg(windows)]
+    const UNASKED_STOP: StopSignal = StopSignal::ConsoleClosed;
+    const BINARY_FAILS: &str = "Not restarting: the binary failed.";
     #[cfg(windows)]
     const STOP_REQUEST: StopSignal = StopSignal::CtrlC;
     const ANSWERED_EARLY: &str = "answered while every slot was held";
@@ -1837,17 +1940,15 @@ mod tests {
         response
     }
 
-    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
-    /// client on its other end.
-    async fn http2_to(
+    /// One connection served with `router` as `ingress` for `lifetime`, and
+    /// its client's end.
+    fn served_with(
+        router: Router,
         ingress: Ingress,
         lifetime: Duration,
         stop: &CancellationToken,
-    ) -> (SendRequest<Body>, JoinHandle<()>) {
+    ) -> (DuplexStream, JoinHandle<()>) {
         let (client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(H2_TEST_BUFFER);
-        let router = Router::new()
-            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
-            .fallback(get(|| async { StatusCode::OK }));
         let served = tokio::spawn(serve_connection(
             TokioIo::new(server),
             router,
@@ -1857,11 +1958,86 @@ mod tests {
             lifetime,
             stop.clone(),
         ));
+        (client, served)
+    }
+
+    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
+    /// client on its other end.
+    async fn http2_to(
+        ingress: Ingress,
+        lifetime: Duration,
+        stop: &CancellationToken,
+    ) -> (SendRequest<Body>, JoinHandle<()>) {
+        let router = Router::new()
+            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
+            .fallback(get(|| async { StatusCode::OK }));
+        let (client, served) = served_with(router, ingress, lifetime, stop);
         let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
             .await
             .unwrap();
         tokio::spawn(connection);
         (sender, served)
+    }
+
+    /// The answer to a page asked for over `client`: HTTP/1.1 on a plaintext
+    /// listener, HTTP/2 on the tunnel's.
+    async fn asked_on(ingress: Ingress, client: DuplexStream) -> http::Response<Incoming> {
+        let io = TokioIo::new(client);
+        match ingress {
+            Ingress::Direct => {
+                let (mut sender, connection) = http1::handshake(io).await.unwrap();
+                tokio::spawn(connection);
+                sender.send_request(page(false)).await.unwrap()
+            }
+            Ingress::Connect => {
+                let (mut sender, connection) =
+                    http2::handshake(TokioExecutor::new(), io).await.unwrap();
+                tokio::spawn(connection);
+                sender.send_request(page(false)).await.unwrap()
+            }
+        }
+    }
+
+    /// An event stream at its age lets go of its connection as it queues
+    /// its last event, before hyper writes it and the end of the answer, so
+    /// a connection past its lifetime still sends them.
+    #[test_case(Ingress::Direct ; "http1")]
+    #[test_case(Ingress::Connect ; "http2")]
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_whose_hold_lets_go_before_it_is_written_reaches_its_end(ingress: Ingress) {
+        let (handed, mut held) = unbounded_channel();
+        let router =
+            Router::new().fallback(get(move |Extension(lifetime): Extension<Lifetime>| {
+                let handed = handed.clone();
+                async move {
+                    let (chunks, written) = unbounded_channel::<&'static str>();
+                    handed.send((lifetime.hold_open(), chunks)).unwrap();
+                    Body::from_stream(stream::unfold(written, |mut written| async move {
+                        let chunk = written.recv().await?;
+                        Some((Ok::<_, Infallible>(chunk), written))
+                    }))
+                }
+            }));
+        let stop = CancellationToken::new();
+        let (client, served) = served_with(router, ingress, SHORT_LIFETIME, &stop);
+        let answer = asked_on(ingress, client).await;
+        let (hold, chunks): (Hold, _) = held.recv().await.unwrap();
+        chunks.send(FIRST_CHUNK).unwrap();
+        time::sleep(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+
+        drop(hold);
+        time::sleep(BEFORE_THE_LAST_CHUNK).await;
+        chunks.send(LAST_CHUNK).expect(ANSWER_CUT_SHORT);
+        drop(chunks);
+
+        let body = to_bytes(Body::new(answer.into_body()), usize::MAX)
+            .await
+            .expect(ANSWER_CUT_SHORT);
+        assert_eq!(body, format!("{FIRST_CHUNK}{LAST_CHUNK}"));
+        time::timeout(DRAIN_BUDGET, served)
+            .await
+            .expect(NEVER_CLOSED)
+            .unwrap();
     }
 
     fn page(oversized: bool) -> http::Request<Body> {
@@ -2114,6 +2290,7 @@ mod tests {
             stop,
             Arc::default(),
             cause.clone(),
+            None,
         ));
 
         request.send(STOP_REQUEST).unwrap();
@@ -2138,6 +2315,7 @@ mod tests {
             stop.clone(),
             Arc::clone(&changing),
             StopCause::default(),
+            None,
         ));
         let (finished, finishing) = mpsc::channel();
 
@@ -2159,6 +2337,93 @@ mod tests {
             matches!(ended, Ok(Err(ServeError::ChangesUnfinished))),
             "{ended:?}"
         );
+    }
+
+    /// What a stop request leads to once `answer`, `None` for a question
+    /// still open, answers Ctrl+C's question, and how often it was asked.
+    fn stopped_by(
+        requests: &[StopSignal],
+        answer: Option<bool>,
+        checks: Vec<Result<(), String>>,
+    ) -> (StopCause, usize) {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let stop = CancellationToken::new();
+        let cause = StopCause::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let ask: RestartQuestion = {
+            let asked = Arc::clone(&asked);
+            Arc::new(move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                match answer {
+                    Some(restart) => Box::pin(future::ready(restart)),
+                    None => Box::pin(future::pending()),
+                }
+            })
+        };
+        let checks = Arc::new(Mutex::new(checks.into_iter()));
+        let restarts = Restarts {
+            check: Arc::new(move || checks.lock().unwrap().next().unwrap_or(Ok(()))),
+            ask: Some(ask),
+        };
+        let (request, received) = unbounded_channel();
+        let _hearing = runtime.spawn(hear_stop_requests(
+            received,
+            stop.clone(),
+            Arc::default(),
+            cause.clone(),
+            Some(restarts),
+        ));
+
+        for sent in requests {
+            request.send(*sent).unwrap();
+        }
+        runtime.block_on(stop.cancelled());
+
+        (cause, asked.load(Ordering::Relaxed))
+    }
+
+    #[test_case(Some(true), true ; "yes_restarts")]
+    #[test_case(Some(false), false ; "no_only_stops")]
+    fn ctrl_c_asks_whether_the_server_restarts(answer: Option<bool>, restarts: bool) {
+        let (cause, asked) = stopped_by(&[STOP_REQUEST], answer, Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(STOP_REQUEST), restarts, 1)
+        );
+    }
+
+    #[test]
+    fn a_second_ctrl_c_while_asking_stops_without_a_restart() {
+        let (cause, asked) = stopped_by(&[STOP_REQUEST, STOP_REQUEST], None, Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(STOP_REQUEST), false, 1)
+        );
+    }
+
+    #[test]
+    fn a_stop_signal_other_than_ctrl_c_stops_without_asking() {
+        let (cause, asked) = stopped_by(&[UNASKED_STOP], Some(true), Vec::new());
+
+        assert_eq!(
+            (cause.signal(), cause.restarts(), asked),
+            (Some(UNASKED_STOP), false, 0)
+        );
+    }
+
+    /// The first Ctrl+C asks for a restart on a binary that fails, so the
+    /// server keeps serving, and the next asks again.
+    #[test]
+    fn a_restart_whose_binary_fails_keeps_the_server_serving() {
+        let (cause, asked) = stopped_by(
+            &[STOP_REQUEST, STOP_REQUEST],
+            Some(true),
+            vec![Err(BINARY_FAILS.to_owned())],
+        );
+
+        assert_eq!((cause.restarts(), asked), (true, 2));
     }
 
     #[test]

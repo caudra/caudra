@@ -369,6 +369,21 @@ version = 8
 # Type: u32.
 # work_nudge_compactions = 2
 
+# Successful file edits or build-mode task delegations, across at least two
+# files, since the latest request before Caudra reminds the main agent to start
+# a todo list. Caudra sends it once per request, and never after the agent
+# called `todo_write` for that request or while the list has open items. 0
+# disables this trigger.
+# Type: u32.
+# todo_nudge_edits = 3
+
+# Tool-call responses since the latest request before Caudra reminds the main
+# agent to start a todo list, whatever the tools did. Parallel calls and a
+# `batch` count as one. Shares the once-per-request limit of
+# `todo_nudge_edits`. 0 disables this trigger.
+# Type: u32.
+# todo_nudge_rounds = 8
+
 # Minutes a background shell may run before Caudra asks the agent waiting on it
 # whether to keep waiting or to check whether the command hangs. Repeated at
 # every further interval while it runs. Foreground shells are never nudged. 0
@@ -491,8 +506,9 @@ version = 8
 # Type: string[].
 # learning_targets = ["project", "local", "global", "memory"]
 
-# Tools to withhold from the model: built-in names, `server.tool`, or
-# `server.*` for a whole MCP server. A project list extends the global one.
+# Tools to withhold from the model: built-in names, Lua plugin tools,
+# `server.tool`, or `server.*` for a whole MCP server. A project list extends
+# the global one.
 # Type: string[].
 # disabled_tools = []
 
@@ -1221,6 +1237,15 @@ version = 8
 # Type: string.
 # memory_scope = "advise"
 
+# Judge whether a new user message asks for work of several distinct steps.
+# Shadow only records the score. In `advise`, a score at or above
+# `thresholds.todo_nudge` lets the todo-list reminder
+# (`agent.todo_nudge_edits`) go in after one successful edit instead of the
+# configured count across two files. Sends redacted excerpts of the message
+# and, when it is short, of the request before it. Modes: off, shadow, advise.
+# Type: string.
+# todo_nudge = "shadow"
+
 # During compaction, keep the tool results most relevant to the active goal,
 # open todos, and latest request instead of only the newest, and keep the most
 # relevant part of a long result. Sends redacted goal, todo, and request
@@ -1330,6 +1355,12 @@ version = 8
 # or uncertainty never reopen the turn.
 # Type: float.
 # question_tool_nudge = 0.85
+
+# Minimum noul score for treating a request as multi-step work, which lets the
+# todo-list reminder go in after one edit. It applies only in `advise`. Errors
+# and lower scores leave the configured edit count in force.
+# Type: float.
+# todo_nudge = 0.85
 
 # Relevance probability below which an enforcing rerank feature prunes or
 # demotes a candidate. Memory search omits it, compaction retention keeps a
@@ -1748,7 +1779,7 @@ version = 8
 #
 # Full reference: https://caudra.ai/docs/permissions/#toml-policy
 
-version = 2
+version = 3
 
 # What a call that no rule matches does: `allow`, `deny`, or `prompt`. `allow`
 # acts as `prompt` and waits in /permissions for review, and a project cannot
@@ -1783,6 +1814,13 @@ version = 2
 # Type: string. Default: unset.
 # default = <string>
 
+# Vouches that this plugin tool changes nothing, so it runs in plan mode and
+# read-only agents. Only your global file counts, and it applies once you
+# approve it in /permissions. Ask and deny rules still apply. It has no effect
+# on Caudra's own tools.
+# Type: bool.
+# read_only = false
+
 # [mcp.github]
 # Each [mcp.SERVER] table holds the rules for the tools of one MCP server, such
 # as [mcp.github] here. Name each tool as the server does, without the
@@ -1806,6 +1844,13 @@ version = 2
 # `deny`, or `prompt`. Unset follows the top-level `default`.
 # Type: string. Default: unset.
 # default = <string>
+
+# Tools you vouch change nothing, in the same forms as `allow`, so they run in
+# plan mode and read-only agents. Only your global file counts, and only for
+# the server defined in your global mcp.toml. It applies once you approve it in
+# /permissions, and ask and deny rules still apply.
+# Type: bool | string | string[]. Default: unset.
+# read_only = <bool | string | string[]>
 ```
 
 ## mcp.toml

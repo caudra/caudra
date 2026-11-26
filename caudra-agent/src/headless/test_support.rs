@@ -76,6 +76,7 @@ use crate::session::control::{
     LeaveOrder, ModeModel, PlanChoice, QueueItem, QueueOutcome, QueuePrompt, QueueRequest,
     SessionCommand, SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
 };
+use crate::session::hooks::SessionHooks;
 use crate::session::queue::QueueReceiver;
 use crate::session::transition::{BoundarySwap, Swap};
 use crate::session::turn::{ModelSlot, PromptSlotSource};
@@ -502,6 +503,7 @@ pub(super) struct TestSession {
     pub(super) registry: Arc<ToolRegistry>,
     pub(super) titles: bool,
     pub(super) slots: Arc<dyn PromptSlotSource>,
+    pub(super) hooks: Option<Arc<dyn SessionHooks>>,
     pub(super) system_override: Option<String>,
     pub(super) append_system: Option<String>,
     pub(super) profile: Option<Arc<SystemPromptProfile>>,
@@ -552,6 +554,7 @@ impl TestSession {
             registry: Arc::new(ToolRegistry::default()),
             titles: false,
             slots: Arc::new(ResolvedSlots::default()),
+            hooks: None,
             system_override: None,
             append_system: None,
             profile: None,
@@ -676,6 +679,7 @@ impl TestSession {
             change_stores: ChangeStores::default(),
             timeouts: Timeouts::default(),
             prompt_slots: Arc::clone(&self.slots),
+            session_hooks: self.hooks.clone(),
             thinking: crate::ThinkingConfig::default(),
             fast: false,
             system_prompt_profile: self.profile.clone(),

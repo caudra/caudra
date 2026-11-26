@@ -962,7 +962,7 @@ fn write_decisions_section(out: &mut String) {
          listed below, never permission grants or relaxed executor restrictions. \
          Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, \
          and permission-related shell-effect checks. Content screening, tool search, skill and code module \
-         selection, goal prescreening, subagent routing, the question-tool nudge, and the \
+         selection, goal prescreening, subagent routing, the question-tool and todo-list nudges, and the \
          reranking features still follow their feature settings in YOLO. Deterministic denies and \
          hard restrictions still apply.\n\n\
          | Feature | Default | Supported modes | Behavior beyond shadow |\n\

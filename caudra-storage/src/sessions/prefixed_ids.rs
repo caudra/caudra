@@ -1272,6 +1272,7 @@ mod tests {
                 dream_downgrade!(),
                 provenance_downgrade!(),
                 learning_outcomes_downgrade!(),
+                turn_invocations_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),
                 messaging_downgrade!(),

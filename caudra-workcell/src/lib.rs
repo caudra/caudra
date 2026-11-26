@@ -5540,6 +5540,7 @@ mod tests {
                 &DescriptionContext {
                     filter: &ToolFilter::Only(vec![SHELL_TOOL_NAME.into()]),
                     audience: ToolAudience::MAIN,
+                    permissions: None,
                 },
                 false,
             );
@@ -9140,6 +9141,7 @@ mod tests {
                 &DescriptionContext {
                     filter: &caudra_agent::tools::ToolFilter::All,
                     audience,
+                    permissions: None,
                 },
                 false,
             );

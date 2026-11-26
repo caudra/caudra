@@ -153,6 +153,7 @@ impl DecisionFeature {
             Self::QuestionToolNudge => deciding("checking question", "no nudge"),
             Self::MemoryNudge => deciding("checking for a correction", "no correction"),
             Self::MemoryScope => deciding("judging where the note belongs", "no suggestion"),
+            Self::TodoNudge => deciding("sizing the request", "sized"),
             Self::CompactionRetention => deciding("picking results to keep", "kept as is"),
             Self::LearningSalience => deciding("screening history", "nothing screened out"),
             Self::MemoryVolatility => deciding("checking whether a note dates", "lasting"),
@@ -175,6 +176,7 @@ impl DecisionFeature {
                 | Self::GoalPrescreen
                 | Self::QuestionToolNudge
                 | Self::MemoryNudge
+                | Self::TodoNudge
                 | Self::CompactionRetention
         )
     }

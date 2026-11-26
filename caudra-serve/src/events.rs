@@ -31,7 +31,7 @@ use caudra_link::todos::TodoSummary;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::{StateDir, StorageError};
-use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{PaneMode, PaneShell, PaneState, PaneSubagent};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -120,6 +120,8 @@ pub struct Activity {
     /// tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos: Option<TodoSummary>,
+    #[serde(default)]
+    pub mode: PaneMode,
 }
 
 /// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
@@ -151,6 +153,7 @@ impl Activity {
             shells: shells.len(),
             running_shells: listed_shells(shells),
             todos: None,
+            mode: PaneMode::Build,
         }
     }
 }
@@ -340,6 +343,10 @@ pub(crate) struct SessionStatus {
     /// the holder does not say, as a terminal or a node too old to tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos: Option<TodoSummary>,
+    /// Whether the main agent builds or plans. `None` where the holder does
+    /// not say, as a terminal or a node too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PaneMode>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -460,8 +467,9 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more, shells, running_shells, todos) =
-            activity.map_or((None, Vec::new(), 0, None, Vec::new(), None), |activity| {
+        let (state, subagents, more, shells, running_shells, todos, mode) = activity.map_or(
+            (None, Vec::new(), 0, None, Vec::new(), None, None),
+            |activity| {
                 (
                     Some(activity.state),
                     activity.subagents,
@@ -469,8 +477,10 @@ impl SessionStatus {
                     Some(activity.shells),
                     activity.running_shells,
                     activity.todos,
+                    Some(activity.mode),
                 )
-            });
+            },
+        );
         Self {
             session,
             node: SELF_NODE.to_owned(),
@@ -480,6 +490,7 @@ impl SessionStatus {
             shells,
             running_shells,
             todos,
+            mode,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -509,6 +520,7 @@ impl SessionStatus {
             shells: None,
             running_shells: Vec::new(),
             todos: None,
+            mode: None,
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -530,8 +542,8 @@ impl SessionStatus {
     }
 
     /// What a linked node told its session runs: `subagents`, as many
-    /// `more` it does not list, `shells`, the newest of them it lists, and
-    /// its `todos`, held to the bounds a list told here keeps.
+    /// `more` it does not list, `shells`, the newest of them it lists, its
+    /// `todos`, held to the bounds a list told here keeps, and its `mode`.
     pub(crate) fn running(
         self,
         subagents: Vec<PaneSubagent>,
@@ -539,6 +551,7 @@ impl SessionStatus {
         shells: usize,
         running_shells: Vec<PaneShell>,
         todos: Option<TodoSummary>,
+        mode: Option<PaneMode>,
     ) -> Self {
         let (subagents, unlisted) = listed(subagents);
         Self {
@@ -547,6 +560,7 @@ impl SessionStatus {
             shells: Some(shells),
             running_shells: listed_shells(running_shells),
             todos,
+            mode,
             ..self
         }
     }
@@ -562,6 +576,7 @@ impl SessionStatus {
             shells: None,
             running_shells: Vec::new(),
             todos: None,
+            mode: None,
             holder: None,
             stopping: false,
             held_by: None,
@@ -1813,6 +1828,33 @@ mod tests {
 
         assert_eq!(opened.todos, Some(started));
         assert_eq!(events.change(&server).todos, Some(moved_on));
+    }
+
+    #[test]
+    fn a_stream_tells_when_a_hosted_session_starts_planning() {
+        let own = SessionId::generate();
+        let (server, feed) = serve(vec![own], SERVE_LIMITS);
+        feed.hosted(own, working());
+        let mut events = Events::open(&server);
+        let [opened] = events.snapshot(&server).try_into().unwrap();
+
+        feed.hosted(
+            own,
+            Activity {
+                mode: PaneMode::Plan,
+                ..working()
+            },
+        );
+
+        assert_eq!(opened.mode, Some(PaneMode::Build));
+        assert_eq!(events.change(&server).mode, Some(PaneMode::Plan));
+    }
+
+    #[test]
+    fn a_session_whose_holder_tells_nothing_carries_no_mode() {
+        let status = SessionStatus::new(SessionId::generate(), Holder::Terminal, None);
+
+        assert!(serde_json::to_value(&status).unwrap().get("mode").is_none());
     }
 
     #[test]

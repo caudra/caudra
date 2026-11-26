@@ -34,15 +34,22 @@ use crate::websearch::WebsearchConfig;
 pub const PROJECT_DIR: &str = ".caudra";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
-pub const PERMISSIONS_VERSION: u32 = 2;
+pub const PERMISSIONS_VERSION: u32 = 3;
 pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
     file: PERMISSIONS_FILE,
     latest: PERMISSIONS_VERSION,
-    steps: &[Step {
-        from: 1,
-        why: None,
-        apply: upgrade_permissions_from_1,
-    }],
+    steps: &[
+        Step {
+            from: 1,
+            why: None,
+            apply: upgrade_permissions_from_1,
+        },
+        Step {
+            from: 2,
+            why: None,
+            apply: upgrade_permissions_from_2,
+        },
+    ],
     requires_version: false,
 };
 const PYTHON_EXECUTION_RENAMED: &str = "the `python_execution` tool is now `code`";
@@ -52,6 +59,8 @@ const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
 /// An `[mcp.SERVER]` rule entry that covers every tool of the server.
 const MCP_WHOLE_SERVER: &str = "*";
+/// The permissions key that vouches a plugin or MCP tool changes nothing.
+const READ_ONLY_KEY: &str = "read_only";
 /// Tools whose card never opens on its own. A truncated prefix of one of
 /// these bodies carries nothing: a read and a fetch are windows into a
 /// document, and a glob, a grep and an index are ordered by path or by source
@@ -164,6 +173,8 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_BACKGROUND_REMINDER_TURNS: u32 = 0;
 pub const DEFAULT_WORK_NUDGE_COMPACTIONS: u32 = 2;
+pub const DEFAULT_TODO_NUDGE_EDITS: u32 = 3;
+pub const DEFAULT_TODO_NUDGE_ROUNDS: u32 = 8;
 pub const DEFAULT_SHELL_WAIT_NUDGE_MINUTES: u32 = 30;
 const SECS_PER_MINUTE: u64 = 60;
 pub const DEFAULT_SHELL_FOREGROUND_LIMIT_SECS: u64 = 600;
@@ -557,27 +568,38 @@ fn plugin_tools(plugin: &str) -> &'static [&'static str] {
     }
 }
 
-/// A disabled list accepts a built-in tool name, an MCP `server.tool`, or a
-/// whole server as `server.*`. A bare `*` is refused: silently dropping every
-/// tool is never what a config meant to say.
-pub fn is_disableable_tool(tool: &str) -> bool {
+/// A tool list accepts a built-in tool name, a tool a Lua plugin registered
+/// (`plugin_tools`), an MCP `server.tool`, or a whole server as `server.*`. A
+/// bare `*` is refused: silently dropping every tool is never what a config
+/// meant to say.
+pub fn is_disableable_tool(tool: &str, plugin_tools: &[String]) -> bool {
     match ToolKey::parse(tool) {
-        Ok(ToolKey::Native(name)) => is_builtin_tool(&name),
+        Ok(ToolKey::Native(name)) => {
+            is_builtin_tool(&name) || plugin_tools.iter().any(|tool| **tool == *name)
+        }
         Ok(ToolKey::McpTool { .. } | ToolKey::McpServer { .. }) => true,
         Ok(ToolKey::Wildcard) | Err(_) => false,
     }
 }
 
-fn validate_disabled_tool(tool: &str) -> Result<(), ConfigError> {
+/// The names a tool list accepts besides MCP tools, sorted for an error message.
+pub fn valid_tool_names(plugin_tools: &[String]) -> String {
+    let mut names: Vec<&str> = all_builtin_tool_names();
+    names.extend(plugin_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.join(", ")
+}
+
+fn validate_disabled_tool(tool: &str, plugin_tools: &[String]) -> Result<(), ConfigError> {
     if tool == CODE_TOOL_NAME {
         return Err(ConfigError::CodeRequired);
     }
-    if is_disableable_tool(tool) {
+    if is_disableable_tool(tool, plugin_tools) {
         return Ok(());
     }
     Err(ConfigError::UnknownTool {
         tool: tool.to_owned(),
-        valid: all_builtin_tool_names().join(", "),
+        valid: valid_tool_names(plugin_tools),
     })
 }
 
@@ -792,7 +814,7 @@ pub enum ConfigError {
     UnknownPlugin { plugin: String, valid: String },
     #[error(
         "invalid config: agent.disabled_tools: no tool is named \"{tool}\" \
-         (built-in tools: {valid}; MCP tools use `server.tool` or `server.*`)"
+         (valid tools: {valid}; MCP tools use `server.tool` or `server.*`)"
     )]
     UnknownTool { tool: String, valid: String },
     #[error("invalid config: agent.disabled_tools: {}", CODE_REQUIRED)]
@@ -1127,7 +1149,17 @@ impl RawConfig {
         }
     }
 
-    pub fn into_config(mut self, no_rtk: bool) -> Result<Config, ConfigError> {
+    pub fn into_config(self, no_rtk: bool) -> Result<Config, ConfigError> {
+        self.into_config_with_plugin_tools(no_rtk, &[])
+    }
+
+    /// `plugin_tools` are the tools Lua plugins registered, which
+    /// `agent.disabled_tools` may name alongside the built-in ones.
+    pub fn into_config_with_plugin_tools(
+        mut self,
+        no_rtk: bool,
+        plugin_tools: &[String],
+    ) -> Result<Config, ConfigError> {
         if let Some(field) = self.project_permission_mode_override {
             return Err(ConfigError::ProjectPermissionMode(field));
         }
@@ -1180,7 +1212,7 @@ impl RawConfig {
         let index_max_file_size_mb = self.index_max_file_size_mb()?;
         let task_max_concurrent = self.task_max_concurrent()?;
         let builtin_skills = self.builtin_skills()?;
-        let disabled_tools = self.resolve_disabled_tools()?;
+        let disabled_tools = self.resolve_disabled_tools(plugin_tools)?;
         let config = Config {
             models: self.models.resolve()?,
             decisions: self.decisions.resolve()?,
@@ -1250,10 +1282,10 @@ impl RawConfig {
     /// One resolved kill switch: what `agent.disabled_tools` names, plus every
     /// plugin turned off in the `plugins` table mapped to the names its tools
     /// are actually registered under.
-    fn resolve_disabled_tools(&self) -> Result<Vec<String>, ConfigError> {
+    fn resolve_disabled_tools(&self, lua_tools: &[String]) -> Result<Vec<String>, ConfigError> {
         let mut disabled: Vec<String> = Vec::new();
         for tool in self.agent.disabled_tools.iter().flatten() {
-            validate_disabled_tool(tool)?;
+            validate_disabled_tool(tool, lua_tools)?;
             if !disabled.contains(tool) {
                 disabled.push(tool.clone());
             }
@@ -1760,6 +1792,8 @@ pub struct AgentFileConfig {
     pub background_reminder_turns: Option<u32>,
     pub todo_reminder: Option<bool>,
     pub work_nudge_compactions: Option<u32>,
+    pub todo_nudge_edits: Option<u32>,
+    pub todo_nudge_rounds: Option<u32>,
     pub shell_wait_nudge_minutes: Option<u32>,
     pub task_model_choice: Option<bool>,
     pub deferred_questions: Option<bool>,
@@ -1809,6 +1843,8 @@ impl AgentFileConfig {
             background_reminder_turns,
             todo_reminder,
             work_nudge_compactions,
+            todo_nudge_edits,
+            todo_nudge_rounds,
             shell_wait_nudge_minutes,
             task_model_choice,
             deferred_questions,
@@ -2059,6 +2095,8 @@ pub struct McpPermissionRule {
 pub struct McpPermissions {
     pub rules: Vec<McpPermissionRule>,
     pub defaults: HashMap<ToolKey, DefaultEffect>,
+    /// The tools `read_only` vouches for: whole servers or single tools.
+    pub read_only: Vec<ToolKey>,
 }
 
 #[derive(Debug, Error)]
@@ -2145,6 +2183,16 @@ impl ToolPermissions {
             choices: &[],
             description: "What a call of this tool that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools",
+        },
     ];
 }
 
@@ -2190,6 +2238,16 @@ impl McpPermissions {
             choices: &[],
             description: "What a call to a tool of this server that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
         },
+        ConfigField {
+            name: READ_ONLY_KEY,
+            ty: "bool | string | string[]",
+            default: ConfigValue::Unset,
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply",
+        },
     ];
 }
 
@@ -2209,6 +2267,12 @@ fn upgrade_permissions_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), Migration
     upgrade
         .because(BASH_RENAMED)
         .rename_key(&[], "bash", "shell")
+}
+
+/// Version 3 added `read_only`, which older builds reject as an unknown key.
+/// Raising the version makes them refuse the file as newer instead.
+fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
@@ -2260,6 +2324,7 @@ struct ToolPermissions {
     ask: Option<ScopeSet>,
     deny: Option<ScopeSet>,
     default: Option<DefaultEffect>,
+    read_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2479,6 +2544,9 @@ pub struct PermissionsConfig {
     /// Project denies and asks bind trust to the effective project allow boundary.
     pub project_restrictive_rules: Vec<PermissionRule>,
     pub review_candidates: Vec<PermissionReviewCandidate>,
+    /// The plugin tools and MCP tools or servers the global file vouches
+    /// change nothing. Each counts only once approved in /permissions.
+    pub read_only_tools: Vec<ToolKey>,
     pub loaded_sources: Vec<LoadedPermissionSource>,
     pub yolo: bool,
 }
@@ -3098,6 +3166,18 @@ pub struct AgentConfig {
     pub work_nudge_compactions: u32,
 
     #[config(
+        default = DEFAULT_TODO_NUDGE_EDITS,
+        desc = "Successful file edits or build-mode task delegations, across at least two files, since the latest request before Caudra reminds the main agent to start a todo list. Caudra sends it once per request, and never after the agent called `todo_write` for that request or while the list has open items. 0 disables this trigger"
+    )]
+    pub todo_nudge_edits: u32,
+
+    #[config(
+        default = DEFAULT_TODO_NUDGE_ROUNDS,
+        desc = "Tool-call responses since the latest request before Caudra reminds the main agent to start a todo list, whatever the tools did. Parallel calls and a `batch` count as one. Shares the once-per-request limit of `todo_nudge_edits`. 0 disables this trigger"
+    )]
+    pub todo_nudge_rounds: u32,
+
+    #[config(
         default = DEFAULT_SHELL_WAIT_NUDGE_MINUTES,
         desc = "Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables"
     )]
@@ -3275,7 +3355,7 @@ pub struct AgentConfig {
         ty = "string[]",
         default = "Vec::new()",
         default_doc = "[]",
-        desc = "Tools to withhold from the model: built-in names, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
+        desc = "Tools to withhold from the model: built-in names, Lua plugin tools, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one"
     )]
     pub disabled_tools: Vec<String>,
 
@@ -3343,6 +3423,8 @@ impl AgentConfig {
             work_nudge_compactions: file
                 .work_nudge_compactions
                 .unwrap_or(DEFAULT_WORK_NUDGE_COMPACTIONS),
+            todo_nudge_edits: file.todo_nudge_edits.unwrap_or(DEFAULT_TODO_NUDGE_EDITS),
+            todo_nudge_rounds: file.todo_nudge_rounds.unwrap_or(DEFAULT_TODO_NUDGE_ROUNDS),
             shell_wait_nudge_minutes: file
                 .shell_wait_nudge_minutes
                 .unwrap_or(DEFAULT_SHELL_WAIT_NUDGE_MINUTES),
@@ -4421,9 +4503,10 @@ impl McpPermissions {
         };
         for (key, value) in table {
             let effect = match key.as_str() {
-                "allow" => Effect::Allow,
-                "ask" => Effect::Ask,
-                "deny" => Effect::Deny,
+                "allow" => Some(Effect::Allow),
+                "ask" => Some(Effect::Ask),
+                "deny" => Some(Effect::Deny),
+                READ_ONLY_KEY => None,
                 "default" => {
                     let default = value
                         .clone()
@@ -4467,7 +4550,10 @@ impl McpPermissions {
                 } else {
                     ToolKey::parse(&format!("{server}.{tool}"))?
                 };
-                self.rules.push(McpPermissionRule { tool, effect });
+                match effect {
+                    Some(effect) => self.rules.push(McpPermissionRule { tool, effect }),
+                    None => self.read_only.push(tool),
+                }
             }
         }
         Ok(())
@@ -4604,9 +4690,51 @@ fn build_permissions(
         project_allow_rules,
         project_restrictive_rules,
         review_candidates,
+        read_only_tools: read_only_tools(&global, &project),
         loaded_sources,
         yolo: false,
     }
+}
+
+/// The global file's vouches. A project's would let a repository grant
+/// itself plan mode, so they are ignored.
+fn read_only_tools(
+    global: &PermissionsFileConfig,
+    project: &PermissionsFileConfig,
+) -> Vec<ToolKey> {
+    if project
+        .tools
+        .values()
+        .any(|tool| tool.read_only == Some(true))
+        || !project.mcp.read_only.is_empty()
+    {
+        warn!(
+            "ignoring `read_only` in the project permissions.toml; only the global file can vouch for a tool"
+        );
+    }
+    let mut tools: Vec<ToolKey> = global
+        .tools
+        .iter()
+        .filter(|(_, tool)| tool.read_only == Some(true))
+        .filter_map(|(name, _)| match ToolKey::native(name) {
+            ToolKey::Wildcard => {
+                warn!("ignoring [\"*\"].read_only; name each tool you vouch for");
+                None
+            }
+            _ if is_builtin_tool(name) => {
+                warn!(
+                    tool = name,
+                    "ignoring read_only on a built-in tool; Caudra already knows what it changes"
+                );
+                None
+            }
+            key => Some(key),
+        })
+        .chain(global.mcp.read_only.iter().cloned())
+        .collect();
+    tools.sort_by_key(ToString::to_string);
+    tools.dedup();
+    tools
 }
 
 fn has_invalid_shell_patterns(config: &PermissionsFileConfig) -> bool {
@@ -5075,6 +5203,8 @@ mod tests {
     const TASK_MODEL_CHOICE_FIELD: &str = "task_model_choice";
     const DEFERRED_QUESTIONS_FIELD: &str = "deferred_questions";
     const WORK_NUDGE_FIELD: &str = "work_nudge_compactions";
+    const TODO_NUDGE_EDITS_FIELD: &str = "todo_nudge_edits";
+    const TODO_NUDGE_ROUNDS_FIELD: &str = "todo_nudge_rounds";
     const SHELL_WAIT_NUDGE_FIELD: &str = "shell_wait_nudge_minutes";
     const BOOLEAN_EXPECTED_ERROR: &str = "expected a boolean";
     const SHELL_LIMIT_FIELD: &str = "shell_foreground_limit_secs";
@@ -5108,6 +5238,7 @@ mod tests {
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
     const DECISION_ENDPOINT_NAME: &str = "typesafe";
     const DECISION_BASE_URL: &str = "https://decisions.example.test";
+    const PLUGIN_TOOL: &str = "probe_tool";
 
     #[test_case(b"", EMPTY_SOURCE_DIGEST; "empty_source")]
     #[test_case(b"abc", ABC_SOURCE_DIGEST; "known_source")]
@@ -6908,6 +7039,70 @@ mod tests {
         );
     }
 
+    #[test_case("", DEFAULT_TODO_NUDGE_EDITS, DEFAULT_TODO_NUDGE_ROUNDS ; "enabled_by_default")]
+    #[test_case("todo_nudge_edits = 0\ntodo_nudge_rounds = 0", 0, 0 ; "disabled")]
+    #[test_case("todo_nudge_edits = 5\ntodo_nudge_rounds = 12", 5, 12 ; "custom")]
+    fn todo_nudge_config(source: &str, edits: u32, rounds: u32) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{source}")).unwrap();
+        let config = raw.into_config(false).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            (
+                config.agent.todo_nudge_edits,
+                config.agent.todo_nudge_rounds
+            ),
+            (edits, rounds)
+        );
+        let json = serde_json::to_value(&config.agent).unwrap();
+        assert_eq!(json[TODO_NUDGE_EDITS_FIELD], edits);
+        assert_eq!(json[TODO_NUDGE_ROUNDS_FIELD], rounds);
+    }
+
+    #[test_case(Some(0), None, 0 ; "omitted_overlay_keeps_disabled")]
+    #[test_case(Some(0), Some(3), 3 ; "overlay_reenables")]
+    #[test_case(None, Some(0), 0 ; "overlay_disables")]
+    fn todo_nudge_config_merge(base: Option<u32>, overlay: Option<u32>, expected: u32) {
+        let layer = |count| RawConfig {
+            agent: AgentFileConfig {
+                todo_nudge_edits: count,
+                todo_nudge_rounds: count,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = layer(base);
+        raw.merge(layer(overlay));
+        let agent = raw.into_config(false).unwrap().agent;
+        assert_eq!(
+            (agent.todo_nudge_edits, agent.todo_nudge_rounds),
+            (expected, expected)
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, "-1" ; "negative_edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, "\"off\"" ; "string_rounds")]
+    fn todo_nudge_config_rejects_non_count(field: &str, value: &str) {
+        let source = format!("[agent]\n{field} = {value}");
+        let error = toml::from_str::<RawConfig>(&source).unwrap_err();
+        assert!(
+            error.to_string().contains(UNSIGNED_REMINDER_ERROR),
+            "{error}"
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, DEFAULT_TODO_NUDGE_EDITS ; "edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, DEFAULT_TODO_NUDGE_ROUNDS ; "rounds")]
+    fn todo_nudge_metadata_matches_runtime_default(name: &str, runtime: u32) {
+        let field = AgentConfig::FIELDS
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.ty, "u32");
+        assert_eq!(field.default.format_default(), runtime.to_string());
+        let json = serde_json::to_value(AgentConfig::default()).unwrap();
+        assert_eq!(json[name], runtime);
+    }
+
     const WRONG_TOUCH: &str = "touch mode consulted the terminal when it was told not to";
 
     #[test_case(TouchMode::Auto, true,  true  ; "auto follows a terminal that reports touch")]
@@ -7449,7 +7644,7 @@ allow = [\"list_issues\"]
 # Team permissions
 
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 2
+version = 3
 
 default = \"prompt\"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -8737,6 +8932,29 @@ allow = [\"list_issues\"]
         assert!(error.contains("no tool is named"), "{error}");
     }
 
+    #[test_case(&[PLUGIN_TOOL.to_owned()], true ; "registered_plugin_tool")]
+    #[test_case(&[], false ; "plugins_off")]
+    fn agent_disabled_tools_accepts_a_plugin_tool(plugin_tools: &[String], accepted: bool) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[agent]\ndisabled_tools = [\"{PLUGIN_TOOL}\"]\n")).unwrap();
+        let result = raw.into_config_with_plugin_tools(false, plugin_tools);
+        assert_eq!(
+            result.map(|config| config.agent.disabled_tools).ok(),
+            accepted.then(|| vec![PLUGIN_TOOL.to_owned()])
+        );
+    }
+
+    #[test]
+    fn unknown_tool_error_lists_plugin_tools() {
+        let raw: RawConfig = toml::from_str("[agent]\ndisabled_tools = [\"file_wrte\"]\n").unwrap();
+        let error = raw
+            .into_config_with_plugin_tools(false, &[PLUGIN_TOOL.to_owned()])
+            .err()
+            .expect("unknown tool")
+            .to_string();
+        assert!(error.contains(PLUGIN_TOOL), "{error}");
+    }
+
     #[test_case("[agent]\ndisabled_tools = [\"code\"]\n", None ; "global")]
     #[test_case("[agent]\ndisabled_tools = [\"shell\"]\n", Some("[agent]\ndisabled_tools = [\"code\"]\n") ; "project")]
     fn disabling_code_names_why_it_is_required(global: &str, project: Option<&str>) {
@@ -9105,5 +9323,84 @@ allow = [\"list_issues\"]
                 "{BUDGET_DRIFT}: {name} is not listed"
             );
         }
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n", &["probe_tool"] ; "plugin_tool")]
+    #[test_case("[probe_tool]\nread_only = false\n", &[] ; "plugin_tool_false")]
+    #[test_case("[mcp.context7]\nread_only = true\n", &["context7.*"] ; "whole_server")]
+    #[test_case("[mcp.context7]\nread_only = \"*\"\n", &["context7.*"] ; "whole_server_star")]
+    #[test_case("[mcp.context7]\nread_only = \"resolve\"\n", &["context7.resolve"] ; "one_mcp_tool")]
+    #[test_case("[mcp.context7]\nread_only = [\"resolve\", \"docs\"]\n", &["context7.docs", "context7.resolve"] ; "mcp_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = false\n", &[] ; "mcp_false")]
+    #[test_case("[shell]\nread_only = true\n", &[] ; "built_in_tool")]
+    #[test_case("[\"*\"]\nread_only = true\n", &[] ; "every_tool")]
+    fn global_read_only_vouches(global_file: &str, expected: &[&str]) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(
+            permissions
+                .read_only_tools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(permissions.rules.is_empty());
+        assert!(permissions.review_candidates.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = \"yes\"\n" ; "plugin_tool_string")]
+    #[test_case("[probe_tool]\nread_only = [\"probe_tool\"]\n" ; "plugin_tool_list")]
+    #[test_case("[mcp.context7]\nread_only = 1\n" ; "mcp_number")]
+    #[test_case("[mcp.context7]\nread_only = [1]\n" ; "mcp_list_of_numbers")]
+    #[test_case("[mcp.context7]\nread_only = [\"res*\"]\n" ; "mcp_partial_glob")]
+    fn an_invalid_read_only_vouch_fails_closed(global_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_file);
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Deny);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test_case("[probe_tool]\nread_only = true\n" ; "plugin_tool")]
+    #[test_case("[mcp.context7]\nread_only = true\n" ; "mcp_server")]
+    fn a_project_read_only_vouch_is_ignored(project_file: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "");
+        let project_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join(PERMISSIONS_FILE), project_file).unwrap();
+
+        let permissions = load_permissions_inner(dir.path(), Some(global.as_path()));
+
+        assert_eq!(permissions.default, DefaultEffect::Prompt);
+        assert!(permissions.read_only_tools.is_empty());
+    }
+
+    #[test]
+    fn a_version_2_permissions_file_upgrades_unchanged() {
+        const RULES: &str = "[shell]\ndeny = [\"git push *\"]\n";
+        let text = migration::migrate(
+            &format!("{CONFIG_VERSION_KEY} = 2\n{RULES}"),
+            &PERMISSIONS_FORMAT,
+            &migration::test_stamp(),
+        )
+        .unwrap()
+        .text
+        .unwrap();
+
+        assert!(
+            text.contains(&format!("{CONFIG_VERSION_KEY} = {PERMISSIONS_VERSION}\n")),
+            "{text}"
+        );
+        assert!(text.ends_with(RULES), "{text}");
     }
 }

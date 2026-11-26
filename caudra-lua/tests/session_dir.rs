@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::agent::tool_dispatch::{self, Emit};
 use caudra_agent::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
+use caudra_agent::session::hooks::{SessionHooks, TURN_END};
 use caudra_agent::tools::test_support::{stub_ctx, stub_ctx_asking};
 use caudra_agent::tools::{ToolContext, ToolRegistry};
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -33,6 +34,7 @@ const OUTSIDE_PROCESS_DIR: &str = "the session must run outside the process dire
 const COMMAND: &str = "/where";
 const NO_ACTION: &str = "the handler never reported its directory";
 const ACTION_DEADLINE: Duration = Duration::from_secs(5);
+const UNSETTLED: &str = "the event callbacks never finished";
 
 fn plugin(writer: &str) -> String {
     format!(
@@ -220,8 +222,7 @@ caudra.api.register_tool({{
 }
 
 /// A plugin whose `record` resolves `FILE` when `trigger` runs it, and whose
-/// probe tool returns what it resolved. Event callbacks cannot yield, so
-/// `record` sticks to calls that do not.
+/// probe tool returns what it resolved.
 fn recorder(trigger: &str) -> String {
     format!(
         r#"
@@ -258,6 +259,7 @@ fn session_host(session: &TempDir) -> (Arc<ToolRegistry>, PluginHost) {
         Arc::clone(&registry),
         true,
         Some(session.path().to_path_buf()),
+        true,
     )
     .unwrap();
     (registry, host)
@@ -275,10 +277,40 @@ fn plugin_code_outside_a_call_resolves_paths_in_its_hosts_session(trigger: &str,
     host.load_source(PLUGIN, &recorder(trigger)).unwrap();
 
     if fire {
-        host.event_handle().fire_autocmd(EVENT, json!({}));
+        let events = host.event_handle();
+        events.fire_autocmd(EVENT, json!({}));
+        assert!(events.settle_autocmds(ACTION_DEADLINE), "{UNSETTLED}");
     }
 
     assert_eq!(probe(&registry), session.path().join(FILE));
+}
+
+/// A session's turn events reach plugins wherever it runs, and their callbacks may await, as
+/// a write does.
+#[test]
+fn an_event_callback_writes_into_the_session_it_is_about() {
+    let session = TempDir::new().unwrap();
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(
+        PLUGIN,
+        &format!(
+            r#"caudra.api.create_autocmd("{TURN_END}", {{ callback = function()
+    local _, err = caudra.fs.write("{FILE}", "{CONTENT}")
+    assert(not err, err)
+end }})"#
+        ),
+    )
+    .unwrap();
+
+    let events = host.event_handle();
+    events.fire(TURN_END, json!({}), Some(session.path().to_path_buf()));
+
+    assert!(events.settle_autocmds(ACTION_DEADLINE), "{UNSETTLED}");
+    assert_eq!(
+        fs::read_to_string(session.path().join(FILE)).unwrap(),
+        CONTENT
+    );
+    assert!(!Path::new(FILE).exists(), "{STRAY_WRITE}");
 }
 
 #[test]
@@ -321,6 +353,7 @@ fn an_event_resolves_paths_in_the_session_it_is_about(about_a_session: bool) {
     } else {
         events.fire_autocmd(EVENT, json!({}));
     }
+    assert!(events.settle_autocmds(ACTION_DEADLINE), "{UNSETTLED}");
 
     let expected = if about_a_session {
         session.path().to_path_buf()

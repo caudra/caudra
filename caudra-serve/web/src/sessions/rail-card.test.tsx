@@ -85,7 +85,8 @@ test("a loaded session's card names its first subagents, counts the rest and its
   )
   expect(subagents.textContent).toContain(moreSubagents(LISTED - CARD_SUBAGENTS + UNLISTED))
   expect(shown.querySelector(`[${SHELL_LINE}] button`)?.textContent).toBe(shellsLabel(SHELLS))
-  expect(shown.textContent).toContain(planProgress(1, 3))
+  expect(shown.querySelector('[data-testid="card-plan-progress"]')?.textContent).toBe(planProgress(1, 3))
+  expect([...shown.querySelectorAll(".plan-lineage-step")].map((step) => step.getAttribute("data-status"))).toEqual(["completed", "in_progress", "pending"])
   expect(shown.innerHTML).toContain(CONTEXT_LINE)
 })
 

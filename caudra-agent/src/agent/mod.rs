@@ -29,6 +29,7 @@ pub mod subagent;
 mod surface;
 pub mod task_runner;
 pub mod title;
+mod todo_nudge;
 mod tool_body;
 mod tool_delegation;
 pub mod tool_dispatch;

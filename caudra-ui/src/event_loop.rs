@@ -1835,6 +1835,7 @@ impl SpawnCtx {
                 ..TabRuntime::default()
             },
             prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
+            session_hooks: Some(Arc::new(self.lua_event_handle.clone())),
             host_lua: Some(Arc::new(TabLua {
                 session: app.state.session.id,
                 lua: self.lua_event_handle.clone(),

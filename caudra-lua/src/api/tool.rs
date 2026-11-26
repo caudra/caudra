@@ -42,6 +42,7 @@ use crate::runtime::{
     HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, Request, command_depth,
     working_dir,
 };
+use crate::tool_guard::ToolGuards;
 
 const TOOL_NAME_MAX: usize = 64;
 const TOOL_HANDLER_RETURN_ERR: &str =
@@ -692,7 +693,7 @@ fn parse_hint_content(lua: &Lua, spec: &Table) -> LuaResult<HintContent> {
 ///                                                      `max_lines` and `max_bytes` are required positive
 ///                                                      integers. Overrides the agent defaults.
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
-///   effect          (string)   Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
+///   effect          (string)   Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored: list the tool under `read_only` in your global permissions.toml to run it in plan mode and read-only agents.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
@@ -820,6 +821,40 @@ fn register_permission_rule(
     Ok(())
 }
 
+/// Hold every tool call to `guard` before Caudra runs it. That covers native
+/// tools, Lua tools, session-local tools, and every call a `code` snippet
+/// makes, MCP tools included.
+///
+/// Guards run before permission rules, prompts, and the decision engine. A
+/// denial wins over everything, allow rules and YOLO mode included, and the
+/// model reads `Denied by plugin <name>: <reason>` as the tool's result.
+/// Passing a call changes nothing: the usual permission rules still apply.
+///
+/// A guard fails closed. A guard that raises, returns anything other than nil
+/// or a denial, or has not answered within 2 seconds denies the call. A guard
+/// runs on every call, so keep it quick. UI calls such as `caudra.model` and
+/// `caudra.ui` return `nil, "not available in a tool guard"` inside it, and
+/// the tool calls it makes are guarded too.
+///
+/// Guards live as long as the plugin is loaded. A reload drops the old ones.
+///
+/// @param guard function `function(call)` returning nil to let the call through, or `{ decision = "deny", reason = "..." }` to refuse it. `call.tool` is the tool's name, such as `"edit"`, or `"<module>:<call>"` for a call from `code`, such as `"mcp:github.create_issue"` or `"history:search"`. `call.input` is the call's input, `call.model` the session's model as `"provider/model"`, `call.audience` `"main"`, `"research_sub"`, or `"general_sub"`, `call.mode` `"build"`, `"plan"`, or `"read_only"`, `call.session_id` the session's id or nil, and `call.called_as` the call as a `code` snippet wrote it, or nil.
+/// @return
+/// @example
+/// caudra.api.register_tool_guard(function(call)
+///   if call.tool:match("^mcp:private%.") and not call.model:match("opus") then
+///     return { decision = "deny", reason = "the private server is for opus only" }
+///   end
+/// end)
+#[lua_fn]
+fn register_tool_guard(lua: &Lua, #[ctx] plugin: Arc<str>, guard: Function) -> LuaResult<()> {
+    let key = lua.create_registry_value(guard)?;
+    lua.app_data_mut::<ToolGuards>()
+        .ok_or_else(|| mlua::Error::runtime("register_tool_guard: not initialized"))?
+        .add(plugin, key);
+    Ok(())
+}
+
 /// Register a slash-command that appears in the user input bar.
 ///
 /// Slash commands let the user trigger plugin actions by typing `/name` in the
@@ -929,7 +964,7 @@ async fn run_command(
 ) -> LuaResult<Pair<bool>> {
     let depth = command_depth(&lua).saturating_add(1);
     let reply = try_pair!(
-        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {
+        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::RunCommand {
             cmdline,
             depth,
             reply_tx,
@@ -949,15 +984,31 @@ async fn run_command(
 ///
 /// Throws if you pass a singleton slot name.
 ///
+/// A content function runs while the session builds its prompt, and the UI
+/// may be waiting for it. Calls that go through the UI, such as
+/// `caudra.model`, `caudra.session`, `caudra.task`, `caudra.api.run_command`,
+/// and `caudra.ui.open_editor`, return `nil, "not available in a prompt hint"`
+/// there. Read the model and mode from `ctx` instead, and pick the audience
+/// with `prompt`.
+///
 /// @param spec table Hint specification:
 ///   slot    (string)         Required. Aggregate slot name (e.g. "tool_usage", "general").
-///   content (string|function) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+///   content (string|function) Required. Static text, or a `function(config, ctx)` that returns a string or nil. `config` is the effective agent config. `ctx.model` is the session's model as `"provider/model"`, and `ctx.mode` is `"build"`, `"plan"`, or `"read_only"`. Max 1 MiB.
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids (e.g. "system").
 /// @return
 /// @example
 /// caudra.api.register_prompt_hint({
 ///   slot = "tool_usage",
 ///   content = "- Prefer **grep** over reading entire files.",
+/// })
+/// caudra.api.register_prompt_hint({
+///   slot = "general",
+///   prompt = "system",
+///   content = function(_, ctx)
+///     if ctx.mode == "plan" then
+///       return "- Keep the plan short."
+///     end
+///   end,
 /// })
 #[lua_fn]
 fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> {
@@ -996,7 +1047,7 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
 ///
 /// @param spec table Spec fields mirror `register_prompt_hint`:
 ///   slot    (string)         Required. Singleton slot name (e.g. "identity", "tone").
-///   content (string|function) Required. Static text, or a `function(config)` that receives the effective agent config and returns a string or nil. Max 1 MiB.
+///   content (string|function) Required. Static text, or a `function(config, ctx)` that returns a string or nil, called as in `register_prompt_hint`. Max 1 MiB.
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids.
 /// @return
 /// @example
@@ -1147,7 +1198,7 @@ lua_table! {
     /// caudra.api.register_prompt_hint({ slot = "tool_usage", content = "..." })
     /// ```
     extend "caudra.api" => pub(crate) fn add_tool_fns(pending: PendingTools, pending_rules: PendingRules, rule_policy: PermissionRulePolicy, plugin: Arc<str>, opts: PluginOpts), DOCS [
-        register_tool(pending), register_permission_rule(pending_rules, rule_policy), register_command(plugin),
+        register_tool(pending), register_permission_rule(pending_rules, rule_policy), register_tool_guard(plugin), register_command(plugin),
         register_prompt_hint(plugin), register_options(plugin, opts), set_prompt(plugin),
         get_tools, get_tool, tool_header,
         manual run_command,
@@ -2119,6 +2170,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
+            permissions: None,
         };
         assert_eq!(tool.description(&ctx), "test");
     }

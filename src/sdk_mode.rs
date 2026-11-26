@@ -38,6 +38,7 @@ use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
 use caudra_agent::session::control::ModeModel;
+use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -1475,6 +1476,7 @@ pub struct SdkParams {
     pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: ResolvedSlots,
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub fast: bool,
     pub thinking: ThinkingConfig,
@@ -1570,6 +1572,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         change_stores,
         timeouts,
         prompt_slots,
+        session_hooks,
         prompt_profiles,
         fast,
         thinking,
@@ -1728,6 +1731,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         change_stores,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
+        session_hooks,
         thinking: thinking.clone(),
         fast,
         system_prompt_profile,

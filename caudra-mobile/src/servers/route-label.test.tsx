@@ -20,9 +20,9 @@ afterEach(() => {
   socketTransports.setState({}, true)
 })
 
-async function showLabel(route: Route | null, nearbyHost: string | null = null) {
+async function showLabel(route: Route | null, nearbyHost: string | null = null, reconnect: () => Promise<void> = async () => undefined) {
   const store = createStore<Route | null>(() => route)
-  await render(<RouteLabel connection={{ route: store, nearbyHost: createStore<string | null>(() => nearbyHost) }} />)
+  await render(<RouteLabel connection={{ route: store, nearbyHost: createStore<string | null>(() => nearbyHost), reconnect }} />)
   return store
 }
 
@@ -110,4 +110,18 @@ test("sockets on the Tailscale route that fell back to a WebSocket at its addres
   expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(ROUTE_PATHS.tailscale)
   await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
   expect(screen.getByTestId(ROUTE_SHEET)).toHaveTextContent(PROTOCOLS.websocket, { exact: false })
+})
+
+test("Reconnect in the sheet picks the route again, and the sheet closes once it has", async () => {
+  const reconnected = Promise.withResolvers<void>()
+  const reconnect = jest.fn(() => reconnected.promise)
+  await showLabel({ url: RELAY_URL, kind: "connect", reach: "relay-only" }, null, reconnect)
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+
+  await fireEvent.press(screen.getByTestId("route-reconnect"))
+  expect(reconnect).toHaveBeenCalledTimes(1)
+  expect(screen.getByTestId("route-reconnect")).toBeDisabled()
+
+  await act(async () => reconnected.resolve())
+  expect(screen.queryByTestId(ROUTE_SHEET)).toBeNull()
 })

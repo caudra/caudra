@@ -11,6 +11,7 @@ use caudra_agent::AgentMode;
 use caudra_agent::decisions::{remove_decision_endpoint, save_decision_endpoint};
 use caudra_agent::mcp::{McpSession, config as mcp_config, oauth as mcp_oauth};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+use caudra_agent::session::turn::SlotContext;
 use caudra_agent::template::{self, Vars};
 use caudra_agent::tools::native::skill::{
     self, SkillDirCandidate, SkillInventoryEntry, SkillServe,
@@ -1296,7 +1297,7 @@ pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
     let config = super::load_settings(&host, &cli.startup, &cwd, runtime.is_remote())?
-        .into_config(false)
+        .into_config_with_plugin_tools(false, &host.tool_names())
         .context("invalid config")?;
     if jobs {
         return print_model_jobs(cli.model.as_deref(), &config);
@@ -1521,6 +1522,7 @@ fn builtin_rows(
     let ctx = DescriptionContext {
         filter,
         audience: ToolAudience::MAIN,
+        permissions: None,
     };
     let mut rows: Vec<ToolRow> = registry
         .iter()
@@ -1675,7 +1677,7 @@ fn inspection_mcp(
     });
     handle.map(|handle| {
         McpSession::new(handle)
-            .with_disabled_tools(&config.disabled_tools)
+            .with_config_tools(config)
             .with_profile_policy(policy, ceiling)
     })
 }
@@ -1759,6 +1761,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
     let ctx = DescriptionContext {
         filter: &filter,
         audience: ToolAudience::MAIN,
+        permissions: None,
     };
     let vars = if runtime.is_remote() {
         template::env_vars()
@@ -1782,10 +1785,11 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         &AgentMode::Build,
     );
 
+    let plugin_tools = host.tool_names();
     let cli_disallowed = cli
         .disallowed_tools
         .iter()
-        .map(|tool| normalize_tool_name(tool))
+        .map(|tool| normalize_tool_name(tool, &plugin_tools))
         .collect::<Result<Vec<_>>>()?;
     let mut builtin = builtin_rows(
         reg,
@@ -1983,7 +1987,6 @@ pub fn prompt(
     } else {
         load_instruction_text(&cwd_str)
     };
-    let slots = host.event_handle().collect_prompt_slots(&config.agent);
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = cli
         .system_prompt_profile
@@ -2023,6 +2026,7 @@ pub fn prompt(
     let ctx = DescriptionContext {
         filter: &filter,
         audience,
+        permissions: None,
     };
     let definitions = inspection_definitions(
         reg,
@@ -2050,6 +2054,9 @@ pub fn prompt(
         return Ok(());
     }
 
+    let slots = host
+        .event_handle()
+        .collect_prompt_slots(&config.agent, &SlotContext::new(&model, &mode));
     let slots = execution::execution_slots(
         &slots,
         &config.agent,
@@ -2549,6 +2556,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             },
             &config.agent,
             &model,
@@ -2606,6 +2614,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             },
             &config.agent,
             &model,
@@ -2648,6 +2657,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience,
+                permissions: None,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2699,6 +2709,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             },
             &config,
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2731,6 +2742,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &ToolFilter::All,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             },
             &AgentConfig::default(),
             &Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap(),
@@ -2763,6 +2775,7 @@ Title     default       provider/title\n"
             &DescriptionContext {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             },
             &config.agent,
             &model,

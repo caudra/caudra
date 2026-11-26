@@ -1,5 +1,5 @@
 import type { LucideIcon } from "lucide-react-native"
-import { useEffect, useMemo, useState } from "react"
+import { useContext, useEffect, useMemo, useState } from "react"
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, SectionList, Text, TextInput, View } from "react-native"
 import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
@@ -12,7 +12,7 @@ import { organize, shownOrder } from "@/sessions/organization"
 import { GROUPING_LABELS, GROUPINGS, groupRows, TRIAGE_FILTERS, TRIAGE_LABELS, type Grouping, type TriageFilter } from "@/sessions/triage"
 import { useOrganized } from "@/sessions/use-organized"
 import { useTriage } from "@/sessions/use-triage"
-import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
+import { nodeLabel, projectsOf, StoreContext, useApp, type AppState } from "@/store"
 import { useServerName } from "~/servers/use-server-name"
 import { chatHref, NEW_SESSION_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
@@ -102,7 +102,8 @@ function SearchResults({ matches, indexing, error }: { matches: SessionMatch[] |
 /** The home's triage: what needs the user, what works, what finished since
  * anyone looked, and every session, searchable and grouped by project or
  * machine. Until the server lists its sessions, the ones the app saved of it. */
-export function SessionList({ connection }: { connection: Pick<ServerConnection, "wake"> }) {
+export function SessionList({ connection }: { connection: Pick<ServerConnection, "reconnect"> }) {
+  const store = useContext(StoreContext)
   const serverName = useServerName()
   const online = useApp((state) => state.connection === "online")
   const unlisted = useApp((state) => state.listed === null)
@@ -155,7 +156,8 @@ export function SessionList({ connection }: { connection: Pick<ServerConnection,
   async function refresh() {
     setRefreshing(true)
     try {
-      await (online ? Promise.all([refreshSessions(), refreshLooked(), refreshNotifications(deviceTimeZone()), refreshTerminals()]) : connection.wake())
+      await connection.reconnect()
+      if (store?.getState().connection === "online") await Promise.all([refreshSessions(), refreshLooked(), refreshNotifications(deviceTimeZone()), refreshTerminals()])
     } finally {
       setRefreshing(false)
     }
@@ -169,7 +171,7 @@ export function SessionList({ connection }: { connection: Pick<ServerConnection,
   return (
     <View className="flex-1">
       {saved !== null && <SavedCopyNote savedAt={saved.savedAt} />}
-      {saved === null && online && !statusLive && !unlisted && (
+      {saved === null && online && !statusLive && !unlisted && !refreshing && (
         <Notice testID="status-stale" className={SCREEN_NOTICE} text={STATUS_STALE} />
       )}
       <View className="flex-row items-center gap-2 border-b border-border px-4">

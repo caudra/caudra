@@ -13,6 +13,9 @@ use crate::mux::TerminalMux;
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 const TMUX: &str = "tmux";
 const ALLOW_PASSTHROUGH: &str = "allow-passthrough";
+/// Set to `1` by `caudra serve` on every terminal it runs.
+const WEB_TERMINAL_ENV: &str = "CAUDRA_WEB_TERMINAL";
+const WEB_TERMINAL_ON: &str = "1";
 
 #[derive(Default)]
 struct TerminalEnvironment<'a> {
@@ -122,6 +125,12 @@ pub fn tmux_passes_kitty_graphics() -> bool {
 /// Whether Caudra runs inside tmux, which answers terminal queries itself.
 pub fn inside_tmux() -> bool {
     TerminalMux::detect() == TerminalMux::Tmux
+}
+
+/// Whether Caudra runs in a terminal of `caudra serve`'s page or app, which
+/// may be on another machine than the shell.
+pub fn inside_web_terminal() -> bool {
+    env::var(WEB_TERMINAL_ENV).is_ok_and(|value| value == WEB_TERMINAL_ON)
 }
 
 /// Whether Caudra runs in a Herdr pane, which composes its own grid.

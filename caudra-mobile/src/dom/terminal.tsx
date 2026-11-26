@@ -12,16 +12,15 @@ import { fromBase64 } from "@/lib/base64"
 import type { TerminalSize } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
 import type { Progress } from "@/terminal/signals"
-import { COPY, PASTE, SELECT_ALL } from "#web/terminal/clipboard"
+import { PASTE } from "#web/terminal/clipboard"
 import { APP_FN_KEY, APP_KEY_ROWS, HIDE_KEYBOARD, isLatch, SHOW_KEYBOARD, type AppKey, type KeyPress, type Latch } from "#web/terminal/extra-keys"
 import { renderService } from "#web/terminal/measure"
 import type { TerminalNotification } from "#web/terminal/osc"
-import { openTerminalSession, type SelectionEnd, type TerminalSession } from "#web/terminal/session"
-import type { Point } from "#web/terminal/touch"
+import { pointerless, SelectionOverlay } from "#web/terminal/selection-overlay"
+import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
 import { composedSteps } from "~/terminal/compose"
 import { startKeyGesture, type KeyGesture, type KeyHold, type Schedule } from "~/terminal/key-gesture"
 import { marksOf } from "~/terminal/output-batch"
-import { OPEN_LINK, selectedTarget } from "~/terminal/targets"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
 const KEY_CLASS =
@@ -44,16 +43,6 @@ const COMPOSE_FIELD = "Text for the terminal"
 const COMPOSE_ACTIONS = [{ label: "Insert", enter: false }, { label: "Send", enter: true }]
 const ENTER_KEY = "Enter"
 const SEND_HINT = "send"
-const SELECTION = "Selection"
-const OPEN_FILE = "Open file"
-const SELECTION_BAR_CLASS = "pointer-events-auto absolute left-1/2 flex -translate-x-1/2 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md"
-const SELECTION_ACTION_CLASS = "flex min-h-11 items-center px-3 text-sm whitespace-nowrap active:bg-accent"
-const HANDLE_CLASS = "pointer-events-auto absolute size-11 touch-none"
-const HANDLE_DROP_CLASS = "absolute top-0 size-5 rounded-full bg-primary"
-/** A handle's touch target, which hangs below the selection's end, as wide and tall as its class's `size-11`. */
-const HANDLE_PX = 44
-/** Room the selection's bar takes, with its gap to the selection. */
-const BAR_SPACE_PX = 52
 /** The rows while volume up holds Fn, which shows beside the other latches until the next key. */
 const FN_ROWS = APP_KEY_ROWS.map((row) => row.flatMap((entry) => (latchOf(entry) === "Alt" ? [entry, APP_FN_KEY] : [entry])))
 
@@ -69,23 +58,6 @@ function holdOf(entry: AppKey): KeyHold {
 const schedule: Schedule = (ms, fire) => {
   const timer = window.setTimeout(fire, ms)
   return () => window.clearTimeout(timer)
-}
-
-/** Where the selection's handles and bar show inside the screen: the bottom left of its first cell, the bottom right of its last. */
-interface SelectionMarks {
-  start: Point
-  end: Point
-  barTop: number
-}
-
-function sameMarks(one: SelectionMarks | null, other: SelectionMarks | null): boolean {
-  return one === other || (one !== null && other !== null && one.start.x === other.start.x && one.start.y === other.start.y && one.end.x === other.end.x && one.end.y === other.end.y && one.barTop === other.barTop)
-}
-
-/** The bar goes above the selection where it fits, else below its end handle, and always inside the screen. */
-function barTop(top: number, endBottom: number, height: number): number {
-  const above = top - BAR_SPACE_PX
-  return Math.min(Math.max(above >= 0 ? above : endBottom + HANDLE_PX, 0), Math.max(height - BAR_SPACE_PX, 0))
 }
 
 function isCount(value: unknown): value is number {
@@ -194,11 +166,7 @@ export default function TerminalDom({
   const keyboardBeforeCompose = useRef(false)
   const hold = (latch: Latch) => (down: boolean, locked: boolean) =>
     setHeld((latches) => (latches[latch].held === down && latches[latch].locked === locked ? latches : { ...latches, [latch]: { held: down, locked } }))
-  const screenFrame = useRef<HTMLDivElement>(null)
-  const [selectionMarks, setSelectionMarks] = useState<SelectionMarks | null>(null)
-  const [selectionTarget, setSelectionTarget] = useState<ReturnType<typeof selectedTarget>>(null)
-  // The finger on a selection handle, and how far the middle of the cell the handle holds is from it.
-  const handleDrag = useRef<{ pointer: number; grab: Point } | null>(null)
+  const [session, setSession] = useState<TerminalSession | null>(null)
 
   useDOMImperativeHandle(
     ref,
@@ -235,7 +203,7 @@ export default function TerminalDom({
   useEffect(() => {
     const element = host.current
     if (element === null) return
-    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true, touchSelects: true, appearance: latestAppearance.current }, {
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true, touchSelects: true, touchScrollsSideways: true, advertisesClipboard: true, appearance: latestAppearance.current }, {
       input: (data, binary) => callbacks.current.onInput(data, binary),
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),
@@ -243,7 +211,7 @@ export default function TerminalDom({
       controlHeld: hold("Control"),
       altHeld: hold("Alt"),
       fnHeld: hold("Fn"),
-      selectionStarted: () => void callbacks.current.onHaptic(),
+      longPressed: () => void callbacks.current.onHaptic(),
       title: (title) => void callbacks.current.onTitle?.(title),
       cwd: (path) => void callbacks.current.onCwd?.(path),
       notify: (notification) => void callbacks.current.onNotify?.(notification),
@@ -258,27 +226,8 @@ export default function TerminalDom({
       openFile: (file) => void callbacks.current.onOpenFile?.(file),
     })
     terminal.current = session
+    setSession(session)
     keyboardGone()
-    const placeSelection = () => {
-      const cells = session.selectionCells()
-      const frame = screenFrame.current?.getBoundingClientRect()
-      const next = cells && frame
-        ? {
-            start: { x: cells.first.left - frame.left, y: cells.first.bottom - frame.top },
-            end: { x: cells.last.right - frame.left, y: cells.last.bottom - frame.top },
-            barTop: barTop(cells.first.top - frame.top, cells.last.bottom - frame.top, frame.height),
-          }
-        : null
-      setSelectionMarks((shown) => (sameMarks(shown, next) ? shown : next))
-    }
-    const selectionWatch = [
-      session.xterm.onSelectionChange(() => {
-        placeSelection()
-        setSelectionTarget(selectedTarget(session.xterm.getSelection()))
-      }),
-      session.xterm.onRender(placeSelection),
-      session.xterm.onScroll(placeSelection),
-    ]
     // The page losing the window, as the app leaves the screen, must not take the keyboard back with it
     // when the field regains the focus. The native side's word of it can come too late.
     const away = () => {
@@ -291,8 +240,8 @@ export default function TerminalDom({
     return () => {
       window.removeEventListener("blur", away)
       gesture.current?.keys.cancel()
-      for (const watch of selectionWatch) watch.dispose()
       terminal.current = null
+      setSession(null)
       session.dispose()
     }
   }, [])
@@ -410,98 +359,19 @@ export default function TerminalDom({
     else current.keys.cancel()
   }
 
-  const grabHandle = (end: SelectionEnd, event: PointerEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    const session = terminal.current
-    const cells = session?.selectionCells()
-    if (!session || !cells) return
-    event.currentTarget.setPointerCapture(event.pointerId)
-    session.grabSelection(end)
-    const cell = end === "start" ? cells.first : cells.last
-    handleDrag.current = { pointer: event.pointerId, grab: { x: (cell.left + cell.right) / 2 - event.clientX, y: (cell.top + cell.bottom) / 2 - event.clientY } }
-  }
-  const dragHandle = (event: PointerEvent) => {
-    const drag = handleDrag.current
-    if (drag?.pointer === event.pointerId) terminal.current?.dragSelection({ x: event.clientX + drag.grab.x, y: event.clientY + drag.grab.y })
-  }
-  const dropHandle = (event: PointerEvent) => {
-    if (handleDrag.current?.pointer === event.pointerId) handleDrag.current = null
-  }
-  const clearSelection = () => terminal.current?.xterm.clearSelection()
-  const selectionActions = [
-    {
-      label: COPY,
-      act: () => {
-        const text = terminal.current?.xterm.getSelection()
-        if (text) void callbacks.current.onClipboard?.(text, "selection")
-        clearSelection()
-      },
-    },
-    {
-      label: PASTE,
-      act: () => {
-        clearSelection()
-        void callbacks.current.onPaste()
-      },
-    },
-    { label: SELECT_ALL, act: () => terminal.current?.xterm.selectAll() },
-    ...(selectionTarget === null
-      ? []
-      : [
-          {
-            label: "url" in selectionTarget ? OPEN_LINK : OPEN_FILE,
-            act: () => {
-              if ("url" in selectionTarget) void callbacks.current.onOpenUrl?.(selectionTarget.url)
-              else void callbacks.current.onOpenFile?.(selectionTarget.file)
-              clearSelection()
-            },
-          },
-        ]),
-  ]
-
   return (
     <DomPage dark={dark}>
-      <div ref={screenFrame} className="relative min-h-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black" data-testid="terminal-screen">
+      <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
         <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
-        {/* Always there: the WebView's Android accessibility tree misses an element added beside the others later. */}
-        <div role="group" aria-label={SELECTION} className="pointer-events-none absolute inset-0">
-          {selectionMarks && (
-            <>
-              {(["start", "end"] as const).map((end) => (
-                <div
-                  key={end}
-                  aria-hidden
-                  className={HANDLE_CLASS}
-                  style={{ left: end === "start" ? selectionMarks.start.x - HANDLE_PX : selectionMarks.end.x, top: selectionMarks[end].y }}
-                  onPointerDown={(event) => grabHandle(end, event)}
-                  onPointerMove={dragHandle}
-                  onPointerUp={dropHandle}
-                  onPointerCancel={dropHandle}
-                  onLostPointerCapture={dropHandle}
-                >
-                  <span className={`${HANDLE_DROP_CLASS} ${end === "start" ? "right-0 rounded-tr-none" : "left-0 rounded-tl-none"}`} />
-                </div>
-              ))}
-              <div className={SELECTION_BAR_CLASS} style={{ top: selectionMarks.barTop }}>
-                {selectionActions.map(({ label, act }) => (
-                  <button
-                    key={label}
-                    type="button"
-                    className={SELECTION_ACTION_CLASS}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => {
-                      void callbacks.current.onHaptic()
-                      act()
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+        <SelectionOverlay
+          session={session}
+          onCopy={(text) => void callbacks.current.onClipboard?.(text, "selection")}
+          onPaste={() => void callbacks.current.onPaste()}
+          onOpenUrl={(url) => void callbacks.current.onOpenUrl?.(url)}
+          onOpenFile={(file) => void callbacks.current.onOpenFile?.(file)}
+          onAct={() => void callbacks.current.onHaptic()}
+        />
       </div>
       <div role="group" aria-label="Terminal keys" className="relative z-10 flex shrink-0 flex-col border-t bg-background">
         {/* Inside the group: the WebView's Android accessibility tree never shows an element added beside it, so
@@ -566,9 +436,8 @@ export default function TerminalDom({
                       onPointerUp={(event) => keyUp(event, true)}
                       onPointerCancel={(event) => keyUp(event, false)}
                       onLostPointerCapture={(event) => keyUp(event, false)}
-                      // A screen reader's activation clicks with no pointer. A finger's click follows its gesture.
                       onClick={(event) => {
-                        if (!(event.nativeEvent as { pointerType?: string }).pointerType) send(entry.press)
+                        if (pointerless(event)) send(entry.press)
                       }}
                     >
                       <span className="relative">

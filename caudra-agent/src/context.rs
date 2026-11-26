@@ -542,6 +542,7 @@ impl BuiltinToolsInput<'_> {
                     &DescriptionContext {
                         filter: self.filter,
                         audience: self.audience,
+                        permissions: None,
                     },
                     self.session_plan,
                 );

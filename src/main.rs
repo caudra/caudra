@@ -107,7 +107,7 @@ fn run() -> ExitCode {
     drop(held);
     match finish {
         cmd::Finish::Exit(code) => code,
-        cmd::Finish::Restart(command) => cmd::restart(command),
+        cmd::Finish::Restart(restart) => cmd::restart(restart),
     }
 }
 

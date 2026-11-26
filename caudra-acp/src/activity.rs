@@ -1,6 +1,7 @@
 //! What each session a shared host runs is doing, told to whoever shows it:
 //! a turn running, a question or permission request waiting on an answer,
-//! the subagents still running, and the main agent's todo list.
+//! the subagents still running, the main agent's todo list, and whether it
+//! plans or builds.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_link::todos::TodoSummary;
-use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent};
 
 /// What one session is doing, as it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct SessionActivity {
     /// The list the main agent last committed, `None` while it never wrote
     /// one. An emptied list is an empty summary.
     pub todos: Option<TodoSummary>,
+    pub mode: PaneMode,
 }
 
 /// What a sink hears of one session: what it does each time that changes,
@@ -49,8 +51,8 @@ pub(crate) struct Activity {
     /// background, by task id.
     modes: HashMap<String, bool>,
     told: Option<(PaneState, Vec<PaneShell>)>,
-    /// Whether a subagent started or ended, or the todo list changed, since
-    /// the sink was last told.
+    /// Whether a subagent started or ended, or the todo list or the mode
+    /// changed, since the sink was last told.
     moved: bool,
 }
 
@@ -66,7 +68,7 @@ impl Activity {
         }
     }
 
-    pub(crate) fn todos_changed(&mut self) {
+    pub(crate) fn listed_changed(&mut self) {
         self.moved = true;
     }
 
@@ -105,13 +107,15 @@ impl Activity {
         self.moved |= self.subagents.len() != before;
     }
 
-    /// Tells the sink `state`, the `shells` that run and `todos`, unless it
-    /// was told the first two already and nothing it lists moved since.
+    /// Tells the sink `state`, the `shells` that run, `todos` and `mode`,
+    /// unless it was told the first two already and nothing it lists moved
+    /// since.
     pub(crate) fn tell(
         &mut self,
         state: PaneState,
         shells: &[PaneShell],
         todos: Option<&TodoSummary>,
+        mode: PaneMode,
     ) {
         if self
             .told
@@ -129,6 +133,7 @@ impl Activity {
             subagents: self.subagents.clone(),
             shells: shells.to_vec(),
             todos: todos.cloned(),
+            mode,
         }));
     }
 
@@ -227,18 +232,18 @@ mod tests {
         );
 
         activity.subagent_started(EARLY, NAME);
-        activity.tell(PaneState::Working, &[], None);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
         assert_eq!(told_modes(&told), [None]);
 
         activity.subagent_modes(HashMap::from([
             (EARLY.to_owned(), true),
             (LATE.to_owned(), false),
         ]));
-        activity.tell(PaneState::Working, &[], None);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
         assert_eq!(told_modes(&told), [Some(true)]);
 
         activity.subagent_started(LATE, NAME);
-        activity.tell(PaneState::Working, &[], None);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
         assert_eq!(told_modes(&told), [Some(true), Some(false)]);
     }
 }

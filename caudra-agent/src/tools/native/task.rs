@@ -760,6 +760,7 @@ mod tests {
             "description": TaskTool.description(&DescriptionContext {
                 filter: &crate::tools::ToolFilter::All,
                 audience: ToolAudience::MAIN,
+                permissions: None,
             }),
             "input_schema": TaskTool.schema(),
         }]);

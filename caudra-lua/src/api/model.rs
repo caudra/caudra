@@ -92,7 +92,9 @@ lua_table! {
     /// The model behind the focused session. Good for a keybind that flips
     /// between your two go-to models, or lifts thinking for one hard question.
     /// Without an interactive UI every function returns
-    /// `nil, "no interactive UI attached"`.
+    /// `nil, "no interactive UI attached"`. Inside a prompt hint's content
+    /// function every one returns `nil, "not available in a prompt hint"`.
+    /// Read the hint's `ctx.model` there instead.
     "caudra.model" => pub(crate) fn create_model_table(tx: Option<flume::Sender<UiAction>>),
     DOCS [get(tx), available(tx), set(tx)]
 }

@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type IDisposable, type IFunctionIdentifier, type ILink } from "@xterm/xterm"
+import { Terminal as XTerm, type IDisposable, type IFunctionIdentifier, type ILink, type IMarker } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 
 import type { TerminalSize } from "@/terminal/api"
@@ -11,17 +11,18 @@ import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
-import { measuredSize, renderService } from "#web/terminal/measure"
-import { attachOsc, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
+import { coreMouseService, measuredSize, renderService } from "#web/terminal/measure"
+import { attachOsc, capabilityAnswers, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
 import { cellAt, cellBox, spanning, wordAt, type CellBox, type ScreenGeometry, type Span } from "#web/terminal/selection"
-import { attachTouch, REDUCED_MOTION, SCREEN, scrollsBack, turnWheel, type Point, type TouchSelection } from "#web/terminal/touch"
+import { attachTouch, REDUCED_MOTION, reportsWheel, SCREEN, scrollsBack, turnWheel, type ButtonAction, type Point, type TouchButton, type TouchSelection } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000
 const STYLE_TAG = "style"
 const NONCE_ATTRIBUTE = "nonce"
+const ISOLATE = "isolate"
 /** Emoji take two cells, as they do in the shell's own idea of widths. */
 const UNICODE_VERSION = "11"
 /** The megabytes of decoded pictures each terminal keeps, oldest dropped
@@ -69,6 +70,8 @@ const QUERY_CSIS: IFunctionIdentifier[] = [
   { prefix: ">", final: "q" },
 ]
 const SETTING_QUERY: IFunctionIdentifier = { intermediates: "$", final: "q" }
+/** XTGETTCAP, which asks for terminfo capabilities by name. */
+const CAPABILITY_QUERY: IFunctionIdentifier = { intermediates: "+", final: "q" }
 /** The palette, foreground, background and cursor colours. */
 const COLOUR_OSCS = [4, 10, 11, 12]
 const QUERY_MARK = "?"
@@ -76,6 +79,14 @@ const OFF_LATCH = "off"
 /** Held for the next key only. */
 const ONCE_LATCH = "once"
 const LOCKED_LATCH = "locked"
+/** xterm's `CoreMouseButton.LEFT` and `WHEEL`, and its `CoreMouseAction`s for the wheel's sideways turns and the
+ * button's press, drag and release. */
+const LEFT_BUTTON = 0
+const WHEEL_BUTTON = 4
+const WHEEL_LEFT = 2
+const WHEEL_RIGHT = 3
+const BUTTON_ACTIONS: Record<ButtonAction, number> = { press: 1, drag: 32, release: 0 }
+const NO_MOUSE = "none"
 
 type LatchState = typeof OFF_LATCH | typeof ONCE_LATCH | typeof LOCKED_LATCH
 
@@ -86,11 +97,23 @@ interface SessionOptions {
   predict?: PredictSetting
   /** Types a keyboard app's keys from their input events instead of xterm's field timer. */
   keyboardAppKeys?: boolean
-  /** A long press selects the word under the finger, and a tap clears the selection. */
+  /** A long press selects the word under the finger, a tap clears the selection, and a change of rows keeps it. */
   touchSelects?: boolean
+  /** Reports `OSC 52` through XTGETTCAP's `Ms`, so programs such as Neovim copy and paste through
+   * it, and answers a clipboard read the host refuses with an empty clipboard, so they never wait. */
+  advertisesClipboard?: boolean
+  /** A sideways drag turns the wheel sideways for a program that takes wheel reports, and sends
+   * Left or Right arrows on the alternate screen otherwise. */
+  touchScrollsSideways?: boolean
 }
 
 type InputSequence = number | null | void
+
+interface KeptSelection {
+  span: Span
+  cols: number
+  first: IMarker
+}
 
 /** Which end of the selection a handle holds. */
 export type SelectionEnd = "start" | "end"
@@ -106,11 +129,11 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   altHeld?: (held: boolean, locked: boolean) => void
   /** Only the app, which holds Fn from its volume up key, says it. */
   fnHeld?: (held: boolean, locked: boolean) => void
-  /** A long press selected a word, where `touchSelects`. */
-  selectionStarted?: () => void
+  /** A long press selected a word, or pressed the mouse button of a program that takes the mouse, where `touchSelects`. */
+  longPressed?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
-  /** The clipboard's text for a program that asked to read `targets`, or `null` to leave it unanswered.
-   * Only the app reads it for programs. */
+  /** The clipboard's text for a program that asked to read `targets`, or `null` to refuse, which
+   * leaves it unanswered unless `advertisesClipboard`. Only the app reads it for programs. */
   clipboardRead?: (targets: string) => Promise<string | null>
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -267,6 +290,9 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   xterm.loadAddon(new ImageAddon({ storageLimit: IMAGE_STORAGE_MB }))
   const fit = new FitAddon()
   xterm.loadAddon(fit)
+  // xterm's layers stack up to z-index 11, and WebGL's link layer is a full-size canvas that takes pointers, so
+  // without a stacking context of their own they would cover what the page draws after the element.
+  element.style.isolation = ISOLATE
   withStyleNonce(() => xterm.open(element))
   drawWithWebgl(xterm)
   element.style.setProperty("--terminal-font", fontFamily)
@@ -342,6 +368,13 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       reportsChanges = false
       return false
     }),
+    ...(options.advertisesClipboard
+      ? [xterm.parser.registerDcsHandler(CAPABILITY_QUERY, (data) => {
+          const answers = capabilityAnswers(data)
+          if (live && answers !== "") void host.input(answers, false)
+          return true
+        })]
+      : []),
     // xterm tries the newest handler first, so replay swallows even the scheme query.
     ...quietQueries(xterm, () => !live),
   ]
@@ -350,7 +383,8 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   const answerClipboard = async (read: (targets: string) => Promise<string | null>, targets: string, terminator: Promise<OscTerminator>) => {
     const generationAsked = generation
     const [text, ending] = await Promise.all([read(targets), terminator])
-    const answer = text === null ? null : clipboardAnswer(targets, text, ending)
+    const given = text === null ? null : clipboardAnswer(targets, text, ending)
+    const answer = given ?? (options.advertisesClipboard ? clipboardAnswer(targets, "", ending) : null)
     if (answer !== null && generationAsked === generation) void host.input(answer, false)
   }
   const readClipboard = host.clipboardRead
@@ -375,12 +409,36 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     if (rtt !== null) predict({ kind: "rtt", srtt: rtt })
     predict({ kind: "tick", now: performance.now() })
   }, PREDICT_TICK_MS)
+  const selectedSpan = (): Span | null => {
+    const range = xterm.getSelectionPosition()
+    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
+  }
+  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
+  const selectionWatchers = new Set<() => void>()
+  /** The selection, with a marker that follows its first line as a resize trims the top of a full scrollback. */
+  const keepSelection = (): KeptSelection | null => {
+    const span = selectedSpan()
+    const buffer = xterm.buffer.active
+    if (span === null || buffer.type === ALTERNATE_BUFFER) return null
+    return { span, cols: xterm.cols, first: xterm.registerMarker(Math.floor(span.start / xterm.cols) - buffer.baseY - buffer.cursorY) }
+  }
+  /** xterm clears the selection whenever the row count changes, though rows alone move no line on the normal screen,
+   * so the same cells are selected again. New columns reflow the lines, so the selection then stays cleared. */
+  const restoreSelection = ({ span, cols, first }: KeptSelection) => {
+    if (cols === xterm.cols && !xterm.hasSelection() && !first.isDisposed) {
+      xterm.select(span.start % cols, first.line, span.end - span.start)
+      for (const watcher of selectionWatchers) watcher()
+    }
+    first.dispose()
+  }
   let size = ""
   const refit = () => {
     if (element.clientWidth === 0 || element.clientHeight === 0) {
       return
     }
+    const kept = options.touchSelects ? keepSelection() : null
     fit.fit()
+    if (kept) restoreSelection(kept)
     const next = measuredSize(xterm)
     const key = JSON.stringify(next)
     if (key !== size) {
@@ -405,11 +463,6 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     const { left, top } = screen.getBoundingClientRect()
     return { left, top, cellWidth: cell.width, cellHeight: cell.height, cols: xterm.cols, rows: xterm.rows }
   }
-  const selectedSpan = (): Span | null => {
-    const range = xterm.getSelectionPosition()
-    return range ? { start: range.start.y * xterm.cols + range.start.x, end: range.end.y * xterm.cols + range.end.x } : null
-  }
-  const selectSpan = ({ start, end }: Span) => xterm.select(start % xterm.cols, Math.floor(start / xterm.cols), end - start)
   // The cells a drag keeps selected wherever the finger goes: the word a long press chose, or the end a handle did not hold.
   let anchor: Span | null = null
   const dragSelection = (at: Point) => {
@@ -429,12 +482,46 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const word = wordAt(line, screen.cols, cell.col, xterm.options.wordSeparator ?? "")
       anchor = { start: row * screen.cols + word.start, end: row * screen.cols + word.end }
       selectSpan(anchor)
-      host.selectionStarted?.()
+      for (const watcher of selectionWatchers) watcher()
+      host.longPressed?.()
     },
     extend: dragSelection,
     clear: () => {
       anchor = null
       xterm.clearSelection()
+    },
+  }
+  /** Has xterm's encoder tell the program of `button`'s `action` at the cell and pixel under `at`, as the mouse would. */
+  const reportMouse = (button: number, action: number, at: Point) => {
+    const screen = screenGeometry()
+    if (screen === null) return
+    const { col, row } = cellAt(at, screen)
+    const pixel = (offset: number, extent: number) => Math.floor(Math.min(Math.max(offset, 0), extent - 1))
+    const x = pixel(at.x - screen.left, screen.cols * screen.cellWidth)
+    const y = pixel(at.y - screen.top, screen.rows * screen.cellHeight)
+    coreMouseService(xterm).triggerMouseEvent({ col, row, x, y, button, action, ctrl: false, alt: false, shift: false })
+  }
+  // xterm's own wheel reports ignore `deltaX`, so the sideways turn goes to its encoder directly.
+  const scrollSideways = (columns: number, at: Point) => {
+    const turns = Math.abs(columns)
+    if (reportsWheel(xterm.modes.mouseTrackingMode)) {
+      const action = columns > 0 ? WHEEL_RIGHT : WHEEL_LEFT
+      for (let turned = 0; turned < turns; turned++) reportMouse(WHEEL_BUTTON, action, at)
+    } else if (xterm.buffer.active.type === ALTERNATE_BUFFER) {
+      const modes = { applicationCursor: xterm.modes.applicationCursorKeysMode, control: false, alt: false }
+      const arrow = extraKeyBytes(columns > 0 ? "ArrowRight" : "ArrowLeft", modes)
+      for (let turned = 0; turned < turns; turned++) xterm.input(arrow, true)
+    }
+  }
+  // The encoder sends only what the program's mouse mode asks for: X10 only the press, VT200 no drag.
+  const touchButton: TouchButton = {
+    taken: () => xterm.modes.mouseTrackingMode !== NO_MOUSE,
+    report: (action, at) => {
+      if (action === "press") {
+        touchSelection.clear()
+        host.longPressed?.()
+      }
+      reportMouse(LEFT_BUTTON, BUTTON_ACTIONS[action], at)
     },
   }
   const touches = attachTouch(element, {
@@ -446,7 +533,8 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     },
     resize: setFontSize,
     resized: host.fontSizeSettled,
-    ...(options.touchSelects ? { selection: touchSelection } : {}),
+    ...(options.touchSelects ? { selection: touchSelection, button: touchButton } : {}),
+    ...(options.touchScrollsSideways ? { scrollSideways } : {}),
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
@@ -519,6 +607,18 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       anchor = span && (end === "end" ? { start: span.start, end: span.start + 1 } : { start: span.end - 1, end: span.end })
     },
     dragSelection,
+    /** Calls `listener` as the selection changes, and as a long press or a resize selects again even where xterm tells
+     * of no change: it tells only of a span other than the last it told of, which clearing the selection never resets. */
+    onSelectionChange: (listener: () => void): IDisposable => {
+      const changed = xterm.onSelectionChange(listener)
+      selectionWatchers.add(listener)
+      return {
+        dispose: () => {
+          changed.dispose()
+          selectionWatchers.delete(listener)
+        },
+      }
+    },
     /** The first and last selected cells on the page, or null with nothing selected. */
     selectionCells: (): { first: CellBox; last: CellBox } | null => {
       const span = selectedSpan()

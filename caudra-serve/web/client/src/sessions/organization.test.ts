@@ -1,33 +1,48 @@
 import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
-import type { Ask } from "@/chat/types"
+import type { Ask, ChatSession } from "@/chat/types"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { listedSession, type ListedSession } from "@/sessions/api"
 import {
   activity,
   age,
   attention,
+  attentionLabel,
   byWorkingOrder,
   JUST_NOW,
   organize,
   pinOrder,
-  PLACE_HUES,
-  placeHue,
+  hiddenSteps,
+  lineageWindow,
+  MAX_LINEAGE_STEPS,
+  planLine,
   planOf,
+  planWindow,
+  stackMarks,
+  stepRange,
   railRows,
   recentGroup,
   recentGroups,
   rollUp,
   section,
+  sessionMode,
   shownOrder,
   stepped,
+  workingLabel,
   workingOrder,
+  PLANNING,
+  ATTENTION_LABELS,
   type Attention,
+  type PlanLine,
+  type PlanMetrics,
+  type PlanWindow,
   type RecentGroup,
   type Section,
 } from "@/sessions/organization"
-import type { BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
+import { focusOf } from "@/chat/todos/model"
+import type { AgentMode, BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
+import { MODE_OPTION } from "@/acp/wire"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({
@@ -65,6 +80,38 @@ test("approval wins over working, failure and unseen completion, and an unfinish
   expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
 })
 
+const modeOption = (currentValue: string) => ({
+  id: MODE_OPTION,
+  name: "Mode",
+  type: "select" as const,
+  currentValue,
+  options: [
+    { value: "build", name: "Build" },
+    { value: "plan", name: "Plan" },
+  ],
+})
+
+test.each<[string, AgentMode | undefined, Partial<ChatSession> | null, AgentMode]>([
+  ["the status's mode while the chat is not loaded", "plan", null, "plan"],
+  ["build where nothing says", undefined, null, "build"],
+  ["the loaded chat's selected mode over the status's", "build", { configOptions: [modeOption("plan")] }, "plan"],
+  ["the mode in force while a switch waits", "plan", { configOptions: [modeOption("plan")], inForce: "build" }, "build"],
+  ["the status's mode where the loaded chat lists no mode", "plan", {}, "plan"],
+])("a session's mode reads %s", (_, told, loaded, expected) => {
+  const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), ...loaded } } : {}
+
+  expect(sessionMode({ statuses: { [ROW.id]: { ...status("working"), mode: told } }, sessions }, ROW.id)).toBe(expected)
+})
+
+test.each<[AgentMode, string]>([
+  ["build", ATTENTION_LABELS.working],
+  ["plan", PLANNING],
+])("a session working in %s mode is said to be %s", (mode, expected) => {
+  expect(workingLabel(mode)).toBe(expected)
+  expect(attentionLabel("working", mode)).toBe(expected)
+  expect(attentionLabel("approval", mode)).toBe(ATTENTION_LABELS.approval)
+})
+
 const TOLD_TODOS: TodoSummary = {
   items: [
     { text: "Read", status: "completed" },
@@ -93,6 +140,114 @@ test.each<[string, Partial<SessionStatus>, boolean, { done: number; total: numbe
   const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
 
   expect(planOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toEqual(expected)
+})
+
+const LONG_PLAN_STEPS = 20
+const LONG_PLAN_FOCUS = 15
+const longPlan = Array.from({ length: LONG_PLAN_STEPS }, (_, index) => ({
+  content: `Step ${index}`,
+  priority: "high" as const,
+  status: index < LONG_PLAN_FOCUS ? ("completed" as const) : index === LONG_PLAN_FOCUS ? ("in_progress" as const) : ("pending" as const),
+}))
+const loadedWith = (plan: ChatSession["plan"]) => ({ [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan } })
+
+test("a loaded plan's line names its steps, and keeps one object while the list stays", () => {
+  const state = { statuses: { [ROW.id]: { ...status("working"), todos: TOLD_TODOS } }, sessions: loadedWith(LOADED_PLAN) }
+  const line = planLine(state, ROW.id)
+
+  expect(line).toEqual({
+    steps: [
+      { text: "Review", status: "completed" },
+      { text: "Merge", status: "pending" },
+    ],
+    before: 0,
+    after: 0,
+    done: 1,
+    total: 2,
+  })
+  expect(planLine(state, ROW.id)).toBe(line!)
+})
+
+test("a long loaded plan's line holds every step, and its lineage a window around the step in progress", () => {
+  const line = planLine({ statuses: {}, sessions: loadedWith(longPlan) }, ROW.id)!
+  const lineage = lineageWindow(line)
+
+  expect([line.steps.length, line.before, line.after, line.done]).toEqual([LONG_PLAN_STEPS, 0, 0, LONG_PLAN_FOCUS])
+  expect(lineage).toEqual({ first: LONG_PLAN_STEPS - MAX_LINEAGE_STEPS, count: MAX_LINEAGE_STEPS })
+})
+
+const METRICS: PlanMetrics = { dot: 10, link: 5, stack: 20 }
+const STACK_ROOM = METRICS.stack + METRICS.link
+const dotsWidth = (count: number) => count * METRICS.dot + (count - 1) * METRICS.link
+const planOfSteps = (steps: number, focus: number, told: Partial<PlanLine> = {}): PlanLine => ({
+  steps: Array.from({ length: steps }, (_, index) => ({
+    text: `Step ${index}`,
+    status: index < focus ? "completed" : index === focus ? "in_progress" : "pending",
+  })),
+  before: 0,
+  after: 0,
+  done: focus,
+  total: steps,
+  ...told,
+})
+
+test.each<[string, PlanLine, number, PlanWindow]>([
+  ["every step when they all fit", planOfSteps(20, 15), dotsWidth(20), { first: 0, count: 20 }],
+  ["the step in focus mid-window, with a stack at each end", planOfSteps(21, 10), dotsWidth(5) + 2 * STACK_ROOM, { first: 8, count: 5 }],
+  ["no stack before a focus near the start, its room spent on a step", planOfSteps(21, 1), dotsWidth(5) + 2 * STACK_ROOM, { first: 0, count: 6 }],
+  ["one step short of all, the stack taking its room and more", planOfSteps(20, 15), dotsWidth(20) - 1, { first: 2, count: 18 }],
+  ["a stack for steps the status left out, though the window starts at the first known", planOfSteps(4, 1, { before: 3, total: 7 }), dotsWidth(4) + STACK_ROOM, { first: 0, count: 4 }],
+  ["the step in focus alone when nothing else fits", planOfSteps(20, 15), 1, { first: 15, count: 1 }],
+  ["a few steps around the focus before the line is measured", planOfSteps(30, 20), 0, { first: 15, count: 12 }],
+])("a plan line shows %s", (_, line, width, expected) => {
+  const window = planWindow(line, width, METRICS)
+
+  expect(window).toEqual(expected)
+  expect(window.first <= focusOf(line.steps)! && focusOf(line.steps)! < window.first + window.count).toBe(true)
+})
+
+test("the steps a window hides at each end say where they sit, and how many this page never saw", () => {
+  const line = planOfSteps(6, 3, { before: 2, after: 4, total: 12 })
+  const window = { first: 2, count: 3 }
+
+  expect(hiddenSteps(line, window, "before")).toEqual({ steps: line.steps.slice(0, 2), unknown: 2, from: 1, to: 4 })
+  expect(hiddenSteps(line, window, "after")).toEqual({ steps: line.steps.slice(5), unknown: 4, from: 8, to: 12 })
+  expect(hiddenSteps(planOfSteps(3, 0), { first: 0, count: 3 }, "before")).toBeNull()
+  expect(hiddenSteps(planOfSteps(3, 0), { first: 0, count: 3 }, "after")).toBeNull()
+})
+
+test("a stack draws the hidden steps nearest the window first, then those this page never saw", () => {
+  const line = planOfSteps(6, 3, { before: 2, after: 1, total: 9 })
+  const window = { first: 2, count: 3 }
+
+  expect(stackMarks(hiddenSteps(line, window, "before")!, "before", 3)).toEqual(["completed", "completed", "unknown"])
+  expect(stackMarks(hiddenSteps(line, window, "after")!, "after", 3)).toEqual(["pending", "unknown"])
+})
+
+test.each([
+  [1, 5, 20, "Steps 1–5 of 20"],
+  [7, 7, 9, "Step 7 of 9"],
+])("steps %i to %i of %i read %s", (from, to, total, expected) => {
+  expect(stepRange(from, to, total)).toBe(expected)
+})
+
+test.each<[string, Partial<TodoSummary>, number, number]>([
+  ["at the start", { first: 0, total: 4 }, 0, 0],
+  ["in the middle", { first: 3, total: 10 }, 3, 3],
+])("a told plan's line %s keeps what the status windowed", (_, window, before, after) => {
+  const todos = { ...TOLD_TODOS, ...window }
+  const line = planLine({ statuses: { [ROW.id]: { ...status("working"), todos } }, sessions: {} }, ROW.id)!
+
+  expect(line.steps.map((step) => step.text)).toEqual(["Read", "Edit", "Test", "Ship"])
+  expect([line.before, line.after, line.done, line.total]).toEqual([before, after, TOLD_TODOS.done, window.total!])
+})
+
+test.each<[string, Partial<SessionStatus>]>([
+  ["a holder that went offline", { todos: TOLD_TODOS, offline: true }],
+  ["an emptied list", { todos: { ...TOLD_TODOS, items: [], total: 0 } }],
+  ["no list", {}],
+])("%s draws no plan line", (_, told) => {
+  expect(planLine({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions: {} }, ROW.id)).toBeNull()
 })
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
@@ -328,15 +483,6 @@ test.each<[string | null, -1 | 1, string]>([
 
   expect(stepped(rows, from, direction)?.id).toBe(expected)
   expect(stepped([], from, direction)).toBeNull()
-})
-
-const CHECKOUTS = 64
-
-test("a checkout gets the same colour every time, and many checkouts use every colour", () => {
-  const roots = Array.from({ length: CHECKOUTS }, (_, index) => `/work/project-${index}`)
-
-  expect(roots.map((root) => placeHue("self", root))).toEqual(roots.map((root) => placeHue("self", root)))
-  expect(new Set(roots.map((root) => placeHue("self", root))).size).toBe(PLACE_HUES.length)
 })
 
 const LOCAL_NOW = new Date(2026, 10, 16, 0, 30).getTime()

@@ -18,10 +18,11 @@ use caudra_agent::headless::{HeadlessHandle, HeadlessParams};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::turn::SlotContext;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
-    AgentConfig, AgentEvent, DoneReason, Envelope, GoalHandle, GoalVerdict, ImageSource,
+    AgentConfig, AgentEvent, AgentMode, DoneReason, Envelope, GoalHandle, GoalVerdict, ImageSource,
     PermissionsConfig,
 };
 use caudra_config::decisions::DecisionsConfig;
@@ -365,7 +366,8 @@ pub fn run(
     config.generate_titles = false;
     // A scripted run keeps to its prompt, so nothing asks it to save notes.
     config.memory_nudges = false;
-    let prompt_slots = lua_handle.collect_prompt_slots(&config);
+    let prompt_slots =
+        lua_handle.collect_prompt_slots(&config, &SlotContext::new(model, &AgentMode::Build));
 
     let cwd = remote_environment.as_ref().map_or_else(
         || std::env::current_dir().unwrap_or_else(|_| ".".into()),
@@ -409,6 +411,7 @@ pub fn run(
         thinking,
         images,
         prompt_slots,
+        session_hooks: Some(Arc::new(lua_handle)),
         system_prompt_profile,
         prompt_profiles,
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],

@@ -53,6 +53,7 @@ const OWNER_ONLY: u32 = 0o700;
 const CONFIG_HOME: &str = "config";
 const STATE_HOME: &str = "state";
 const SERVE_ANY_PORT: [&str; 3] = ["serve", "--port", "0"];
+const SERVE_RESTART: [&str; 2] = ["serve", "restart"];
 const SERVE_PAIR: [&str; 2] = ["serve", "pair"];
 const PAIR_AT_NO_INTERFACE: [&str; 4] = ["serve", "pair", "--interface", NO_SUCH_INTERFACE];
 const NO_SUCH_INTERFACE: &str = "nowhere0";
@@ -550,6 +551,9 @@ fn pair_at_an_interface_the_server_lacks_names_the_ones_it_has_and_fails() {
 enum Restart {
     Replace,
     Kill,
+    /// `caudra serve restart`, which has the server start its binary again
+    /// in its own process.
+    InPlace,
 }
 
 impl Home {
@@ -744,6 +748,7 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 /// and a new terminal never takes the id of one closed before the restart.
 #[test_case(Restart::Replace ; "replace")]
 #[test_case(Restart::Kill ; "kill")]
+#[test_case(Restart::InPlace ; "in_place")]
 fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
     let runtime = Runtime::new().expect("runtime");
     let home = Home::in_short_dir();
@@ -765,6 +770,20 @@ fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
         Restart::Kill => {
             first.stop(libc::SIGKILL);
             home.started(home.serve(), Some(&browser.token))
+        }
+        Restart::InPlace => {
+            let restarted = Home::output(home.caudra(&SERVE_RESTART));
+            let stdout = String::from_utf8_lossy(&restarted.stdout);
+            assert!(
+                restarted.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&restarted.stderr)
+            );
+            assert!(stdout.contains(&pid_line(first.child.id())), "{stdout}");
+            while first.next_line() != READY_LINE {}
+            let login = first.next_line();
+            let browser = Browser::signed_in(&login, Some(&browser.token));
+            (first, browser)
         }
     };
 

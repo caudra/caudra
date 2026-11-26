@@ -735,6 +735,7 @@ impl ToolsPreviewSource {
             excluded: &[],
             profile: &self.profile,
             background_available: self.background_available,
+            permissions: None,
         }
         .definitions(model, vars, mode, session_plan, bindings)
     }

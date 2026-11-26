@@ -76,6 +76,7 @@ open = { workspace = true }
 rpassword = { workspace = true }
 jiff = { workspace = true }
 include_dir = { workspace = true }
+wait-timeout = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
@@ -84,7 +85,6 @@ async-lock = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
-wait-timeout = { workspace = true }
 
 [workspace]
 exclude = [

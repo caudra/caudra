@@ -16,14 +16,15 @@ use serde_json::Value;
 use caudra_agent::peers::script::{DEFAULT_LABEL, parse_label};
 use caudra_agent::peers::topics::{parse_pattern, parse_topic};
 use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
-use caudra_agent::tools::all_builtin_tool_names;
 use caudra_automation::args::ArgsError;
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_automation::request::ProfileArming;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
-use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
+use caudra_config::{
+    Feature, FeatureDisabled, FeatureFlags, is_disableable_tool, valid_tool_names,
+};
 use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
@@ -1563,6 +1564,9 @@ pub enum ServeAction {
     },
     /// Stop the login service and remove it
     Uninstall,
+    /// Restart the running server in place, on the binary it started from,
+    /// such as a newer build at the same path
+    Restart,
     /// Print a one-time link that signs another device in to the running server
     Pair {
         /// Print a one-time `caudra link` command that pairs another Caudra
@@ -2338,9 +2342,13 @@ pub enum AuthMethod {
     Import,
 }
 
-/// MCP names arrive already qualified (`server.tool`, `server.*`) and are
-/// case-sensitive, so only bare built-in names get the PascalCase rewrite.
-pub fn normalize_tool_name(name: &str) -> Result<String> {
+/// MCP names arrive already qualified (`server.tool`, `server.*`) and plugin
+/// names may hold capitals, so both match exactly: only the remaining bare
+/// names get the PascalCase rewrite.
+pub fn normalize_tool_name(name: &str, plugin_tools: &[String]) -> Result<String> {
+    if plugin_tools.iter().any(|tool| tool == name) {
+        return Ok(name.to_owned());
+    }
     let result = if name.contains('.') {
         name.to_owned()
     } else {
@@ -2357,11 +2365,11 @@ pub fn normalize_tool_name(name: &str) -> Result<String> {
         }
         result
     };
-    if !is_disableable_tool(&result) {
+    if !is_disableable_tool(&result, plugin_tools) {
         bail!(
             "unknown tool '{}'. Valid tools: {} (MCP tools use `server.tool` or `server.*`)",
             name,
-            all_builtin_tool_names().join(", ")
+            valid_tool_names(plugin_tools)
         );
     }
     Ok(result)
@@ -2414,6 +2422,8 @@ mod tests {
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
     const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
+    const PLUGIN_TOOL: &str = "probe_tool";
+    const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
 
     #[test]
     fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
@@ -2482,6 +2492,7 @@ mod tests {
     #[test_case(&["caudra", "serve", "pair", "--interface", "tailscale0"], ServeAction::Pair { node: false, interface: Some("tailscale0".to_owned()) } ; "pair_device_at_an_interface")]
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
+    #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart ; "restart")]
     #[test_case(
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
@@ -2816,7 +2827,27 @@ mod tests {
     #[test_case("ExecutionEnvironment", "execution_environment")]
     #[test_case("image_generate", "image_generate"; "snake_passthrough")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
-        assert_eq!(normalize_tool_name(input).unwrap(), expected);
+        assert_eq!(normalize_tool_name(input, &[]).unwrap(), expected);
+    }
+
+    #[test_case(PLUGIN_TOOL; "plugin_tool")]
+    #[test_case(CAPITALIZED_PLUGIN_TOOL; "plugin_tool_keeps_its_capitals")]
+    fn normalize_tool_name_accepts_plugin_tools(name: &str) {
+        let plugin_tools = [PLUGIN_TOOL.to_owned(), CAPITALIZED_PLUGIN_TOOL.to_owned()];
+        assert_eq!(normalize_tool_name(name, &plugin_tools).unwrap(), name);
+    }
+
+    #[test]
+    fn normalize_tool_name_refuses_a_plugin_tool_with_plugins_off() {
+        assert!(normalize_tool_name(PLUGIN_TOOL, &[]).is_err());
+    }
+
+    #[test]
+    fn normalize_tool_name_error_lists_plugin_tools() {
+        let error = normalize_tool_name("NonExistentTool", &[PLUGIN_TOOL.to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(PLUGIN_TOOL), "{error}");
     }
 
     #[test]
@@ -2990,7 +3021,7 @@ mod tests {
 
     #[test]
     fn normalize_tool_name_rejects_unknown() {
-        let result = normalize_tool_name("NonExistentTool");
+        let result = normalize_tool_name("NonExistentTool", &[]);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unknown tool"));
     }
@@ -2998,7 +3029,7 @@ mod tests {
     #[test_case("MultiEdit"; "removed_lua_tool")]
     #[test_case("PythonExecution"; "folded_into_code")]
     fn normalize_tool_name_rejects_removed_tools(name: &str) {
-        assert!(normalize_tool_name(name).is_err());
+        assert!(normalize_tool_name(name, &[]).is_err());
     }
 
     #[test]

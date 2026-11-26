@@ -158,6 +158,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryStillTrue,
     MemoryIndex,
     SkillCandidate,
+    TodoNudge,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

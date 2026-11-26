@@ -35,7 +35,7 @@ import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions
 import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
 import { RENAME_KEY } from "#web/sessions/rename-form"
-import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "#web/sessions/session-row"
+import { ARCHIVE, ARCHIVE_KEY, MODE_TONES, PIN_DRAG_TYPE } from "#web/sessions/session-row"
 import { NOT_LISTED, useActiveOutside, useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "#web/status/session-status"
 import type { ChatTarget } from "@/chat/reveal"
@@ -517,6 +517,19 @@ test("the working shelf stays folded as the user left it", async () => {
   }
 })
 
+test("a working session's spinner takes the colour of the mode its agent works in", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("builds", APP), listedIn("plans", DOCS)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { builds: statusOf("builds", "working"), plans: { ...statusOf("plans", "working"), mode: "plan" } } })
+
+  const container = mount(store, <SessionList />)
+
+  const spinner = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"] [data-testid="status-spinner"]`)!
+  expect(spinner("builds").dataset.mode).toBe("build")
+  expect(spinner("plans").dataset.mode).toBe("plan")
+  expect(spinner("plans").getAttribute("class")).toContain(MODE_TONES.plan)
+})
+
 test("switching to a session in the folded working shelf opens it, and the sidebar scrolls as little as it takes to show the row", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("idle", DOCS)]))
   await store.getState().refreshSessions()
@@ -559,6 +572,11 @@ const SUBAGENTS = 2
 const SHELLS = 3
 const PLAN_DONE = 3
 const PLAN_TOTAL = 7
+const PLAN_ITEMS = Array.from({ length: PLAN_TOTAL }, (_, index) => ({
+  text: `step ${index}`,
+  status: index < PLAN_DONE ? ("completed" as const) : index === PLAN_DONE ? ("in_progress" as const) : ("pending" as const),
+}))
+const PLAN_LINE = '[data-testid="session-plan-line"]'
 const SUBAGENT_COUNT = '[data-testid="subagent-count"]'
 const SHELL_COUNT = '[data-testid="shell-count"]'
 const SR_ONLY = ".sr-only"
@@ -572,7 +590,7 @@ test("a row says where its session works, what it does in a word, and how many s
     projectTree: PROJECTS,
     statuses: {
       busy: statusOf("busy", "working", SUBAGENTS, SHELLS),
-      planned: { ...statusOf("planned", "working"), todos: { items: [], first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
+      planned: { ...statusOf("planned", "working"), todos: { items: PLAN_ITEMS, first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
       ending: { ...statusOf("ending", "working", 0, 0), stopping: true },
       quiet: statusOf("quiet", "idle"),
     },
@@ -585,6 +603,9 @@ test("a row says where its session works, what it does in a word, and how many s
   expect(row("busy").getAttribute("data-attention")).toBe("working")
   expect(row("busy").querySelector('[data-testid="attention-pill"], [data-testid="session-age"]')).toBeNull()
   expect(row("planned").querySelector('[data-testid="session-plan"]')?.textContent).toBe(planSteps(PLAN_DONE, PLAN_TOTAL))
+  expect(row("planned").querySelectorAll('[data-testid="plan-dot"]')).toHaveLength(PLAN_TOTAL)
+  expect(row("planned").querySelector('[data-testid="session-age"], [data-testid="attention-pill"]')).toBeNull()
+  for (const id of ["busy", "quiet"]) expect(row(id).querySelector(PLAN_LINE)).toBeNull()
   expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
   expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
   for (const id of ["ending", "quiet"]) {
@@ -602,7 +623,6 @@ test("a row says where its session works, what it does in a word, and how many s
 
 const FIRST_PROMPT = "fix the flaky login test"
 const LAST_PROMPT = "now run the whole suite"
-const MARKER = '[data-testid="session-marker"]'
 const MODEL_ID = "anthropic/claude-opus-5-5"
 
 test("a row leaves its prompts and model to its card", () => {
@@ -614,22 +634,6 @@ test("a row leaves its prompts and model to its card", () => {
 
   expect(text).not.toContain(FIRST_PROMPT)
   expect(text).not.toContain("claude-opus-5-5")
-})
-
-test("rows from one checkout have no place dot, and rows from several have one each", () => {
-  const rows = [listedIn("main", APP), listedIn("nested", `${APP}/src`), listedIn("linked", WORKTREE)]
-  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
-  store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
-  const container = mount(store, <SessionList />)
-  const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
-  expect(container.querySelector(MARKER)).toBeNull()
-
-  act(() => store.setState({ listed: rows }))
-
-  const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
-  expect(hue("main")).toMatch(/^\d$/)
-  expect(hue("nested")).toBe(hue("main")!)
-  expect(hue("linked")).toMatch(/^\d$/)
 })
 
 const RECENT_DIVIDER = '[data-testid="recent-divider"]'

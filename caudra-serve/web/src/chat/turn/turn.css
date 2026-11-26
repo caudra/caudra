@@ -1,6 +1,6 @@
 .chat-lane {
   container-type: inline-size;
-  max-width: 46rem;
+  max-width: 52rem;
   margin-inline: auto;
 }
 
@@ -67,7 +67,7 @@
   background: var(--background);
 }
 @media (pointer: fine) {
-  @container timeline (width >= 48rem) {
+  @container timeline (width >= 54rem) {
     .timeline-row :is(.chat-prompt, .chat-reply) > .row-details[data-placement="gutter"] {
       top: 0;
       translate: none;

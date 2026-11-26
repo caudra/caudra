@@ -15,7 +15,6 @@ import {
 import { cn } from "cn"
 import { DropdownMenu } from "radix-ui"
 import {
-  createContext,
   lazy,
   memo,
   Suspense,
@@ -41,22 +40,22 @@ import { useClock } from "#web/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "#web/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "#web/lib/scroller"
-import { placeLabel, placeOf } from "@/projects/api"
+import { placeLabel } from "@/projects/api"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
+import { PlanDots } from "#web/sessions/plan-line"
 import { RailCard } from "#web/sessions/rail-card"
 import RenameSession, { RENAME_KEY } from "#web/sessions/rename-form"
 import {
   age,
   ATTENTION_LABELS,
   needsUser,
-  PLACE_HUES,
-  placeHue,
   pinOrder,
-  planOf,
-  planSteps,
+  planLine,
   sessionAttention,
+  sessionMode,
   type Attention,
 } from "@/sessions/organization"
+import type { AgentMode } from "@/events/stream"
 import { SelectionContext } from "#web/sessions/selection"
 import {
   SessionHolder,
@@ -81,23 +80,6 @@ export const ARCHIVE_KEY = "e"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
 
-/** Whether the rows a list shows work in more than one checkout, so that
- * marks telling them apart say something. */
-export interface RowHints {
-  places: boolean
-}
-export const RowHintsContext = createContext<RowHints>({ places: false })
-
-/** The checkout `session` works in, else its own directory. */
-export function placeRoot(state: AppState, session: ListedSession): string {
-  return placeOf(session.cwd, projectsOf(state, nodeOf(session)) ?? [])?.root ?? session.cwd
-}
-
-export function rowHints(state: AppState, rows: ListedSession[]): RowHints {
-  const places = new Set(rows.map((row) => `${nodeOf(row)}\n${placeRoot(state, row)}`))
-  return { places: places.size > 1 }
-}
-
 /** What a row calls `model`: its name in `catalog`, else its id without the provider. */
 export function modelShortName(model: string, catalog: ModelCatalog | null): string {
   return catalog?.models.find((entry) => entry.id === model)?.name ?? model.slice(model.lastIndexOf("/") + 1)
@@ -107,13 +89,19 @@ export function actionFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not change the session")
 }
 
+/** The colour of a working session's spinner, by the mode its agent works in, as the TUI marks them. */
+export const MODE_TONES: Record<AgentMode, string> = {
+  build: "text-violet-600 dark:text-violet-400",
+  plan: "text-pink-600 dark:text-pink-400",
+}
+
 export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   secret: "text-teal-600 dark:text-teal-400",
   input: "text-sky-600 dark:text-sky-400",
   plan: "text-fuchsia-600 dark:text-fuchsia-400",
   failed: "text-destructive",
-  working: "text-violet-600 dark:text-violet-400",
+  working: MODE_TONES.build,
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
 /** Leaves room for the row's actions button, and hides the word it covers
@@ -138,7 +126,7 @@ export function middleClickOpens(open: (session: ListedSession, where: "tab") =>
   }
 }
 
-export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
+export function Glyph({ pill, pinned, mode = "build" }: { pill: Attention | null; pinned: boolean; mode?: AgentMode }) {
   const tone = pill ? TONES[pill] : undefined
   switch (pill) {
     case "approval":
@@ -152,7 +140,7 @@ export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolea
     case "failed":
       return <CircleAlertIcon aria-hidden className={tone} />
     case "working":
-      return <LoaderCircleIcon aria-hidden className={cn(tone, "animate-spin")} data-testid="status-spinner" />
+      return <LoaderCircleIcon aria-hidden className={cn(MODE_TONES[mode], "animate-spin motion-reduce:animate-none")} data-testid="status-spinner" data-mode={mode} />
     case "unseen":
       return <CircleIcon aria-hidden className={cn(tone, "scale-50 fill-current")} />
     case null:
@@ -329,14 +317,10 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const blocked = useApp((state) => state.sessionActionBusy || !machineReachable(state, nodeOf(session), session.id))
   const { move } = usePinMove(session)
   const title = useSessionLabel(session)
-  const hints = useContext(RowHintsContext)
-  const hue = useApp((state) => (hints.places ? placeHue(nodeOf(session), placeRoot(state, session)) : null))
-  const steps = useApp((state) => {
-    const plan = pill === "working" ? planOf(state, session.id) : null
-    return plan && planSteps(plan.done, plan.total)
-  })
   const attentive = stopping || needsUser(pill)
-  const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? steps : updated
+  const mode = useApp((state) => sessionMode(state, session.id))
+  const plan = useApp((state) => (attentive || pill === "working" ? planLine(state, session.id) : null))
+  const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? null : updated
   const content = (
     <SidebarMenuButton
       ref={button}
@@ -380,7 +364,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
-          <Glyph pill={pill} pinned={session.pinned === true} />
+          <Glyph pill={pill} pinned={session.pinned === true} mode={mode} />
           <span className={cn("min-w-0 flex-1 truncate", (needsUser(pill) || pill === "unseen") && "font-medium")}>
             {title}
           </span>
@@ -391,34 +375,27 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
                 attentive && pill ? TONES[pill] : "text-muted-foreground",
                 !touch && UNDER_ACTIONS
               )}
-              data-testid={attentive ? "attention-pill" : steps ? "session-plan" : "session-age"}
+              data-testid={attentive ? "attention-pill" : "session-age"}
             >
               {word}
             </span>
           )}
         </span>
         <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {(hue !== null || place !== scope) && (
-            <span className="flex min-w-0 items-center gap-1.5">
-              {hue !== null && (
-                <span
-                  aria-hidden
-                  className={cn("size-1.5 shrink-0 rounded-full opacity-70", PLACE_HUES[hue])}
-                  data-testid="session-marker"
-                  data-hue={hue}
-                />
-              )}
-              {place !== scope && (
-                <span className="truncate" data-testid="session-place">
-                  {place}
-                </span>
-              )}
+          {place !== scope && (
+            <span className="truncate" data-testid="session-place">
+              {place}
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
         </span>
+        {plan && (
+          <span className="flex min-w-0 pl-6 text-xs font-normal text-muted-foreground">
+            <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />
+          </span>
+        )}
       </span>
     </SidebarMenuButton>
   )

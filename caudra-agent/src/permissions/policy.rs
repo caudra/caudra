@@ -5,8 +5,8 @@ use super::{
     PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
     PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, ReadRoots,
     RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
-    StructuredPermissionRule, command_pattern, hex_encode, normalize_configured_selector,
-    permission_rules_cover_request,
+    StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
+    normalize_configured_selector, permission_rules_cover_request,
 };
 use crate::tools::native;
 use crate::tools::native::memory::{self, LOCAL_MEMORY_RESOURCE};
@@ -247,8 +247,9 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
 }
 
 /// Permission rules declared by Lua plugins via
-/// `caudra.api.register_permission_rule`, keyed by plugin name. Shared between
-/// the Lua runtime (writer, on plugin load/unload) and every
+/// `caudra.api.register_permission_rule`, keyed by plugin name, and the tool
+/// guard their `caudra.api.register_tool_guard` calls answer through. Shared
+/// between the Lua runtime (writer, on plugin load/unload) and every
 /// [`PermissionManager`] (reader).
 #[derive(Default)]
 pub struct PluginRuleStore {
@@ -256,6 +257,7 @@ pub struct PluginRuleStore {
     pub(super) brokers: Mutex<Vec<Weak<PermissionBroker>>>,
     pub(super) edit_revision: RwLock<u64>,
     sources: Mutex<HashMap<Arc<str>, VerifiedLocalSourceLocator>>,
+    guard: RwLock<Option<Arc<dyn ToolGuard>>>,
 }
 
 impl PluginRuleStore {
@@ -306,6 +308,21 @@ impl PluginRuleStore {
 
     pub fn remove(&self, plugin: &str) {
         self.replace(plugin, Vec::new());
+    }
+
+    /// Holds every later tool call of every session to `guard`.
+    pub fn set_guard(&self, guard: Arc<dyn ToolGuard>) {
+        *self
+            .guard
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(guard);
+    }
+
+    pub fn guard(&self) -> Option<Arc<dyn ToolGuard>> {
+        self.guard
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub(super) fn observe(&self, broker: &Arc<PermissionBroker>) {
@@ -372,6 +389,7 @@ pub(super) struct ConfiguredPolicy {
     pub(super) project_config_digest: Option<String>,
     pub(super) project_config_root: Option<PathBuf>,
     pub(super) review_candidates: Vec<PermissionReviewCandidate>,
+    pub(super) read_only_tools: Vec<ToolKey>,
     pub(super) default: DefaultEffect,
     pub(super) tool_defaults: HashMap<ToolKey, DefaultEffect>,
     pub(super) remote_allow_rules: Vec<PermissionRule>,
@@ -661,6 +679,7 @@ pub(super) fn configured_policy(
         project_config_digest,
         project_config_root,
         review_candidates: config.review_candidates,
+        read_only_tools: config.read_only_tools,
         default: config.default,
         tool_defaults: config.tool_defaults,
         remote_allow_rules: Vec::new(),

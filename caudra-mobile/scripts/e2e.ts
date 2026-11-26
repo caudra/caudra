@@ -657,6 +657,7 @@ try {
     await maestro("terminal-restore-finish")
     await maestro("terminal-switch")
     await maestro("terminal-osc")
+    await maestro("terminal-sideways")
     await maestro("home-terminal")
     await terminalKeyboard(maestro)
     await maestro("handoff-start")

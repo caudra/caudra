@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 
 import type { SubagentReport } from "@/acp/meta"
 import { emptySession, guidanceQueuedText, itemsOf, reduce } from "@/chat/reducer"
+import { turnFacts } from "@/chat/turn/facts"
 import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
@@ -20,6 +21,8 @@ const FIRST_GUIDANCE = "Look in the tests too."
 const SECOND_GUIDANCE = "Skip the vendored code."
 const THIRD_GUIDANCE = "Skip vendor/ and dist/."
 const NOW = 1_000
+const ENDED_AT = 4_500
+const PROMPT_KEY = "user:prompt"
 
 const fixtureTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../../../src/sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
 
@@ -27,9 +30,9 @@ function spawned(more: Partial<SubagentReport> = {}): ChatEvent {
   return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", ...more } }
 }
 
-/** The parent after `events`, as the machine applies them: the reducer, then the children. */
-function after(events: readonly ChatEvent[], session: ChatSession = emptySession(PARENT, null)): ChatSession {
-  return reduceChildren(reduce(session, events, NOW), events, NOW, session.readiness === "ready")
+/** The parent after `events` at `now`, as the machine applies them: the reducer, then the children. */
+function after(events: readonly ChatEvent[], session: ChatSession = emptySession(PARENT, null), now = NOW): ChatSession {
+  return reduceChildren(reduce(session, events, now), events, now, session.readiness === "ready")
 }
 
 /** A whole saved transcript of one message that the read `read` got. */
@@ -74,6 +77,16 @@ describe("a parent's children", () => {
     session = after([spawned({ state: "completed" })], session)
 
     expect(childReads(session).reads.map(({ subagentId }) => subagentId)).toEqual([CHILD])
+  })
+
+  test("a child's prompt runs its turn from when it streamed until the child ends", () => {
+    const prompt: ChatEvent = { type: "child", subagentId: CHILD, event: { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "prompt", content: { type: "text", text: LABEL } } } }
+    const ready: ChatSession = { ...emptySession(PARENT, null), readiness: "ready" }
+    const running = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL }), prompt], ready)
+    const ended = after([spawned({ state: "completed" })], running, ENDED_AT)
+
+    expect(turnFacts(running.childConversations[CHILD].shown, PROMPT_KEY)).toMatchObject({ running: true, sentAt: NOW })
+    expect(turnFacts(ended.childConversations[CHILD].shown, PROMPT_KEY)).toMatchObject({ running: false, durationMs: ENDED_AT - NOW })
   })
 
   test("the task list gives a child its start by the server's clock, how it ended, and what it reported", () => {

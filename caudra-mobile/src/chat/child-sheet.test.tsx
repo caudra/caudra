@@ -4,7 +4,7 @@ import { useState } from "react"
 import { Alert } from "react-native"
 
 import { NO_RUNTIME, RETRY_NOW_FEATURE, type TaskQueueChanged } from "@/acp/controls"
-import { applyLive, newConversation } from "@/chat/children/reconcile"
+import { applyEnd, applyLive, newConversation } from "@/chat/children/reconcile"
 import { childStanding } from "@/chat/children/standing"
 import { BACK_TO_MAIN, BACKGROUND_CHILD, LOAD_EARLIER, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, DOCK_REASONS, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, STOP_KEEPS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
@@ -30,6 +30,8 @@ const SIBLING: Subagent = { ...CHILD, id: "child-2", label: "Update the docs" }
 const GUIDANCE = "Check the lexer first"
 const QUEUED: QueuedGuidance = { id: 1, text: GUIDANCE }
 const MOVE_REFUSED = "Only a running agent can move."
+const PROMPTED_AT = 10_000
+const ENDED_AT = 14_000
 
 const mockList: { props: { onStartReached?: () => void } } = { props: {} }
 jest.mock("@legendapp/list/react-native", () => ({
@@ -291,6 +293,24 @@ test("facts follow the child, use its live usage and show final elapsed time onl
   await setChild(store, { ...child, state: "completed" })
   expect(screen.getByText(formatElapsed(child.durationMs))).toBeOnTheScreen()
   expect(screen.queryByRole("progressbar")).toBeNull()
+})
+
+test.each<[string, boolean, string, string | null]>([
+  ["a turn the child still runs says nothing of its time yet", false, "turn-footer", null],
+  ["a turn the child ended says how long it ran", true, "turn-usage", formatElapsed(ENDED_AT - PROMPTED_AT)],
+])("%s", async (_name, ended, testID, said) => {
+  const store = storeWith([], { ...CHILD, state: ended ? "completed" : "working" })
+  let conversation = newConversation(CHILD.id, CHILD.id, null, false)
+  for (const [role, text] of [["user", GUIDANCE], ["agent", MOVE_REFUSED]] as const) {
+    const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk"
+    conversation = applyLive(conversation, { type: "update", update: { sessionUpdate, messageId: role, content: { type: "text", text } } }, PROMPTED_AT)
+  }
+  if (ended) conversation = applyEnd(conversation, ENDED_AT)
+  store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, childConversations: { [CHILD.id]: conversation } } } })
+  await renderSheet(store)
+  const footer = screen.getByTestId(testID)
+  if (said === null) expect(within(footer).queryByText(/\d/)).toBeNull()
+  else expect(within(footer).getByText(said)).toBeOnTheScreen()
 })
 
 test("a working child shows a bare clock that advances from its start", async () => {

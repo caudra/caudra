@@ -454,6 +454,8 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `background_reminder_turns` | u32 | `0` | - | Committed main-agent response groups between unchanged active background-work reminders. 0 disables only the periodic refresh and keeps state-change and post-compaction reminders |
 | `todo_reminder` | bool | `true` | - | Before the main agent hands control back with pending or in-progress todos and no background work running, remind it once per run, repeating the full todo list, to verify the work and update the list |
 | `work_nudge_compactions` | u32 | `2` | - | Compactions within one request, with no work started since it, before Caudra reminds the agent to act: make a change or delegate one in build mode, write the plan or ask in plan mode, report in a read-only task. Repeated at every compaction after that. 0 disables |
+| `todo_nudge_edits` | u32 | `3` | - | Successful file edits or build-mode task delegations, across at least two files, since the latest request before Caudra reminds the main agent to start a todo list. Caudra sends it once per request, and never after the agent called `todo_write` for that request or while the list has open items. 0 disables this trigger |
+| `todo_nudge_rounds` | u32 | `8` | - | Tool-call responses since the latest request before Caudra reminds the main agent to start a todo list, whatever the tools did. Parallel calls and a `batch` count as one. Shares the once-per-request limit of `todo_nudge_edits`. 0 disables this trigger |
 | `shell_wait_nudge_minutes` | u32 | `30` | - | Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables |
 | `task_model_choice` | bool | `true` | - | Let the main agent choose a model and reasoning level for each `task` call, such as when you ask it to run work on a named model. When off, `task` has no `model` or `thinking` argument and tasks run on the Subagent model or a profile's pin |
 | `deferred_questions` | bool | `true` | - | Let the main agent ask a `question` without waiting for the answer, so it keeps working while the form waits for you. The answer reaches it later, and you can also put a waiting question off with F4. When off, every question waits for its answer |
@@ -474,7 +476,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `resume_max_age_hours` | u64 | `24` | 1 | Hours after which `resume_interrupted = "auto"` asks before resuming interrupted work instead of resuming it |
 | `continual_learning` | bool | `true` | - | Learn from your conversations in the background: after enough new prompts, the Learn model reads them and keeps durable conventions, setup facts and preferences in the instruction files and memory notes. A project config can turn it off, never on |
 | `learning_targets` | string[] | `["project", "local", "global", "memory"]` | - | Where continual learning may write: `project` (the committed AGENTS.md), `local` (AGENTS.local.md), `global` (~/.config/caudra/AGENTS.md), `memory` (memory notes). A project list can only narrow the global one |
-| `disabled_tools` | string[] | `[]` | - | Tools to withhold from the model: built-in names, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one |
+| `disabled_tools` | string[] | `[]` | - | Tools to withhold from the model: built-in names, Lua plugin tools, `server.tool`, or `server.*` for a whole MCP server. A project list extends the global one |
 
 ### `agent.messaging`
 
@@ -814,7 +816,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 
 #### `decisions.features`
 
-`off` disables the feature. `shadow` collects predictions without applying them. `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior listed below, never permission grants or relaxed executor restrictions. Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, and permission-related shell-effect checks. Content screening, tool search, skill and code module selection, goal prescreening, subagent routing, the question-tool nudge, and the reranking features still follow their feature settings in YOLO. Deterministic denies and hard restrictions still apply.
+`off` disables the feature. `shadow` collects predictions without applying them. `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior listed below, never permission grants or relaxed executor restrictions. Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, and permission-related shell-effect checks. Content screening, tool search, skill and code module selection, goal prescreening, subagent routing, the question-tool and todo-list nudges, and the reranking features still follow their feature settings in YOLO. Deterministic denies and hard restrictions still apply.
 
 | Feature | Default | Supported modes | Behavior beyond shadow |
 |---------|---------|-----------------|------------------------|
@@ -833,6 +835,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `memory_duplicates` | `advise` | `off`, `shadow`, `advise` | When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes. |
 | `memory_nudge` | `off` | `off`, `shadow`, `advise` | Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it. |
 | `memory_scope` | `advise` | `off`, `shadow`, `advise` | When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on. |
+| `todo_nudge` | `shadow` | `off`, `shadow`, `advise` | Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it. |
 | `compaction_retention` | `enforce` | `off`, `shadow`, `enforce` | During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts. |
 | `output_pointers` | `advise` | `off`, `shadow`, `advise` | When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines. |
 | `source_code_context` | `enforce` | `off`, `shadow`, `enforce` | In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text. |
@@ -856,6 +859,7 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 | `goal_skip_below` | float | `0.05` | Skip an evaluator at or below this completion probability, within the continuation budget. |
 | `shell_writes` | float | unset | Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold. |
 | `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
+| `todo_nudge` | float | `0.85` | Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force. |
 | `relevance_floor` | float | `0.1` | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
 | `recall_confidence` | float | `0.75` | Relevance probability a note needs before memory recall names it in a reminder. |
 | `index_confidence` | float | `0.5` | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
@@ -1114,7 +1118,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
 | `caudra.toml` | 8 | Read as version 1 | Caudra stops with an error |
-| `permissions.toml` | 2 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
+| `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 1 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |

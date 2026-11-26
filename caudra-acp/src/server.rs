@@ -22,6 +22,7 @@ use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{
     ControlError, Departed, ForkedSession, HostImplemented, Leave, SessionCommand,
 };
+use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::turn::PromptSlotSource;
@@ -459,6 +460,8 @@ pub struct TabParams {
     pub runtime: TabRuntime,
     /// Collected again for every turn, so a change reaches the next prompt the session builds.
     pub prompt_slots: Option<Arc<dyn PromptSlotSource>>,
+    /// Hears the session's turns and tool calls, such as the tab's plugin autocmds.
+    pub session_hooks: Option<Arc<dyn SessionHooks>>,
     /// Runs what only the tab's Lua runs for a controller across a link.
     pub host_lua: Option<Arc<dyn HostLua>>,
     pub mcp: Option<TabMcp>,

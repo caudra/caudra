@@ -7,7 +7,8 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/u
 import { useHeldCard, useHoverCard } from "#web/hooks/use-hover-cards"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "#web/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
+import type { AgentMode } from "@/events/stream"
+import { attentionLabel, railRows, sessionAttention, sessionMode, shownOrder, type Attention } from "@/sessions/organization"
 import { RailCard } from "#web/sessions/rail-card"
 import { Glyph, middleClickOpens, useRevealedWhileActive, useSessionLabel } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
@@ -26,9 +27,9 @@ const GROUP = "gap-1 not-first:border-t not-first:pt-1"
 const CUTOUT = "ring-2 ring-sidebar group-hover/menu-button:ring-sidebar-accent group-data-active/menu-button:ring-sidebar-accent"
 
 /** What the marker of `title` says: its status, then what it runs, after its title. */
-export function markerLabel(title: string, pill: Attention | null, subagents = 0, shells: number | null = null): string {
+export function markerLabel(title: string, pill: Attention | null, subagents = 0, shells: number | null = null, mode: AgentMode = "build"): string {
   const parts = [
-    pill && ATTENTION_LABELS[pill],
+    pill && attentionLabel(pill, mode),
     subagents > 0 && subagentsLabel(subagents),
     shells !== null && shells > 0 && shellsLabel(shells),
   ].filter(Boolean)
@@ -45,7 +46,8 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const active = useApp((state) => state.activeSessionId === session.id)
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
-  const label = markerLabel(useSessionLabel(session), pill, subagents, shells)
+  const mode = useApp((state) => sessionMode(state, session.id))
+  const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode)
   const [card, setCard] = useHoverCard(session.id)
   const marker = useRef<HTMLButtonElement>(null)
   const cardHold = useHeldCard(marker, card, () => setCard(false))
@@ -74,7 +76,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
               {pill === null && !session.pinned ? (
                 <MessageSquareIcon aria-hidden className="text-muted-foreground" />
               ) : (
-                <Glyph pill={pill} pinned={session.pinned === true} />
+                <Glyph pill={pill} pinned={session.pinned === true} mode={mode} />
               )}
               {shells !== null && shells > 0 && (
                 <span

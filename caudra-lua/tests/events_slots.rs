@@ -1,9 +1,14 @@
+use std::fs;
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_agent::tools::ToolRegistry;
 use caudra_lua::PluginHost;
+use tempfile::TempDir;
 
 const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProperties = false }"#;
+const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
+const UNSETTLED: &str = "the event callbacks never finished";
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
@@ -227,9 +232,41 @@ end }})
         probe_tool("probe_turn_end", "return table.concat(log, \";\")")
     );
     load(&host, "listener", &listener);
-    host.event_handle()
-        .fire_autocmd("TurnEnd", serde_json::json!({ "k": "v" }));
+    let events = host.event_handle();
+    events.fire_autocmd("TurnEnd", serde_json::json!({ "k": "v" }));
+    assert!(events.settle_autocmds(SETTLE_DEADLINE), "{UNSETTLED}");
     assert_eq!(exec_tool(&reg, "probe_turn_end"), "TurnEnd|nil|v");
+}
+
+/// A callback that awaits finishes before the next event's callbacks start, so plugins hear
+/// events in the order they happened.
+#[test]
+fn host_events_run_their_callbacks_in_order_across_awaits() {
+    let (reg, host) = host();
+    let scratch = TempDir::new().unwrap();
+    let file = scratch.path().join("awaited.txt");
+    let listener = format!(
+        r#"
+local log = {{}}
+caudra.api.create_autocmd("ToolStart", {{ callback = function(ev)
+    local _, err = caudra.fs.write({file:?}, ev.data.tool)
+    assert(not err, err)
+    log[#log + 1] = ev.event
+end }})
+caudra.api.create_autocmd("ToolDone", {{ callback = function(ev)
+    log[#log + 1] = ev.event
+end }})
+{}
+"#,
+        probe_tool("probe_order", "return table.concat(log, \";\")")
+    );
+    load(&host, "listener", &listener);
+    let events = host.event_handle();
+    events.fire_autocmd("ToolStart", serde_json::json!({ "tool": "shell" }));
+    events.fire_autocmd("ToolDone", serde_json::json!({ "tool": "shell" }));
+    assert!(events.settle_autocmds(SETTLE_DEADLINE), "{UNSETTLED}");
+    assert_eq!(exec_tool(&reg, "probe_order"), "ToolStart;ToolDone");
+    assert_eq!(fs::read_to_string(file).unwrap(), "shell");
 }
 
 #[test]

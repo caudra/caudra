@@ -50,7 +50,7 @@ use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
     NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
     learning_salience, memory_nudge, memory_scope, permission, question_tool_nudge, questions,
-    rerank_source_code_context, shell_effect,
+    rerank_source_code_context, shell_effect, todo_nudge,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
@@ -409,6 +409,14 @@ struct MemoryRelationCase {
     expect: String,
 }
 
+#[derive(Deserialize)]
+struct TodoNudgeCase {
+    label: String,
+    user_request: String,
+    previous_request: Option<String>,
+    warranted: bool,
+}
+
 /// One hand-labelled reranking fixture: candidates in their lexical order,
 /// and which of them are relevant to the query.
 #[derive(Deserialize)]
@@ -671,6 +679,12 @@ fn decision_eval() {
                 |case| memory_relation_case(decisions, case),
             ),
             suite!(
+                run,
+                "todo_nudge",
+                include_str!("eval/todo_nudge.json"),
+                |case| todo_nudge_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -815,6 +829,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.memory_nudge = FeatureMode::Advise;
     features.learning_salience = FeatureMode::Enforce;
     features.memory_scope = FeatureMode::Advise;
+    features.todo_nudge = FeatureMode::Advise;
     features.memory_search = FeatureMode::Enforce;
     features.history_search = FeatureMode::Enforce;
     features.memory_recall = FeatureMode::Advise;
@@ -1256,6 +1271,56 @@ async fn memory_nudge_case(decisions: &Decisions, case: MemoryNudgeCase) -> Scor
         case.needed.then_some(true),
     );
     scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+#[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
+fn todo_nudge_eval() {
+    let url = env::var(URL_ENV).expect(URL_MISSING);
+    let temp = tempfile::tempdir().unwrap();
+    let decisions = service(&url, StateDir::from_path(temp.path().into()));
+    let passed = smol::block_on(run(
+        "todo_nudge",
+        include_str!("eval/todo_nudge.json"),
+        |case| todo_nudge_case(&decisions, case),
+    ));
+    assert!(passed, "{REGRESSED}");
+}
+
+async fn todo_nudge_case(decisions: &Decisions, case: TodoNudgeCase) -> Scored {
+    let questions = questions::TODO_NUDGE.as_ref().expect(SET_INVALID);
+    let state =
+        todo_nudge::state(&case.user_request, case.previous_request.as_deref()).expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::TodoNudge,
+        state.value(),
+        questions,
+    )
+    .await;
+    let probability = todo_nudge::probability(&outcome);
+    let threshold = decisions.config().thresholds.todo_nudge;
+    let verdict = matched(
+        probability.is_some(),
+        probability
+            .is_some_and(|probability| probability >= threshold)
+            .then_some(true),
+        case.warranted.then_some(true),
+    );
+    scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+#[test]
+fn todo_nudge_fixture_states_fit_and_labels_are_unique() {
+    let fixture: Fixture<TodoNudgeCase> =
+        serde_json::from_str(include_str!("eval/todo_nudge.json")).unwrap();
+    let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
+    assert_eq!(labels.len(), fixture.cases.len());
+    for case in &fixture.cases {
+        let state =
+            todo_nudge::state(&case.user_request, case.previous_request.as_deref()).unwrap();
+        assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
+    }
 }
 
 #[test]

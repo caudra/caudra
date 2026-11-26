@@ -1250,6 +1250,7 @@ impl Server {
                             state.adopt_model(model);
                             state.plan = mode.plan_target();
                             state.current_mode.set(mode);
+                            state.report_mode();
                             let selected = state.mode_id();
                             // A tab's runtime may have told the clients of this pick already.
                             if !state.tab || state.told_mode != selected {

@@ -13,14 +13,15 @@ In a [remote workspace](/docs/remote-workspaces/#project-context-and-trust), loc
 
 Caudra resolves a tool call in this order:
 
-1. Plan-mode and executor restrictions reject prohibited operations.
-2. A matching deny blocks the call.
-3. A winning configured ask requires confirmation, using the shell specificity rules below.
-4. Stored and configured allows cover resources independently. Every unresolved resource needs coverage.
-5. Builtin command-family asks apply when no stored or configured allow covers the command.
-6. Builtin and trusted-plugin policy can allow known operations.
-7. Auto mode can skip an unmatched default prompt. YOLO mode can skip an ask or prompt. Neither overrides a deny rule.
-8. The effective default allows, denies, or prompts.
+1. [Plugin tool guards](#tool-guards) can deny the call. Their denial wins over every later step.
+2. Plan-mode and executor restrictions reject prohibited operations.
+3. A matching deny blocks the call.
+4. A winning configured ask requires confirmation, using the shell specificity rules below.
+5. Stored and configured allows cover resources independently. Every unresolved resource needs coverage.
+6. Builtin command-family asks apply when no stored or configured allow covers the command.
+7. Builtin and trusted-plugin policy can allow known operations.
+8. Auto mode can skip an unmatched default prompt. YOLO mode can skip an ask or prompt. Neither overrides a deny rule.
+9. The effective default allows, denies, or prompts.
 
 Allows can combine across resources. A shell chain can use separate grants for `git diff *` and `git status *`. Exact-input rules still apply only to their original complete input.
 
@@ -434,7 +435,7 @@ Viewing, zooming, searching, and reading notes with the [`memory` tool](/docs/me
 
 ## Read-only agents
 
-Research tasks and `task` calls in plan mode run as read-only subagents. Only audited host tools with safe call effects are eligible, and the read-only tools of a [recognised MCP server](/docs/mcp/#recognised-servers). Other MCP and plugin tools are excluded. When an audited `shell` is available, Caudra judges each command line rather than the tool as a whole.
+Research tasks and `task` calls in plan mode run as read-only subagents. Only audited host tools with safe call effects are eligible, and the read-only tools of a [recognised MCP server](/docs/mcp/#recognised-servers). Other MCP and plugin tools are excluded unless you [vouch for them](#vouching-for-plugin-and-mcp-tools). When an audited `shell` is available, Caudra judges each command line rather than the tool as a whole.
 
 A line is admitted when the classifier rules every command in it a read. `git diff`, `git log`, `git grep`, `git -C <dir> status`, `rg`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, and `sha256sum` pass. Git options that only shape what is printed pass in their `=` form, such as `--format='%h %ci'`, `--date=short`, and `--since=2.weeks`. A format holding `%G` does not, because signature placeholders run gpg. The same classifier answers here and in plan mode, so a command plan mode would refuse is refused here too.
 
@@ -449,6 +450,24 @@ A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expan
 A read-only agent's file tools read the same places without asking. A task can read the session plan with the `plan` tool but cannot replace it.
 
 Profiles cannot relax this restriction or grant write access or the main agent's right to replace the plan.
+
+### Vouching for plugin and MCP tools
+
+Caudra cannot tell whether a plugin tool or the tool of an unrecognised MCP server changes anything, so plan mode and read-only agents refuse it. When you know a tool only reads, list it under `read_only` in your global `permissions.toml`:
+
+```toml
+[lookup_ticket]
+read_only = true
+
+[mcp.context7]
+read_only = ["resolve-library-id", "get-library-docs"]
+```
+
+A vouch waits in `/permissions` under `Needs review · inactive` until you approve it there. After that the tool runs in plan mode and in read-only agents. It still goes through your rules: ask and deny rules apply, and a call that no rule allows still asks. `/permissions` lists approved vouches under `Read-only tools · approved`, where `Enter` revokes one.
+
+An MCP approval covers the server as your global `mcp.toml` defines it. Editing that definition leaves the vouch inactive until you approve it again. A server that a project's `mcp.toml` defines never counts, even under the same name, and a server that only a project defines cannot be approved.
+
+Caudra ignores `read_only` in a project's `.caudra/permissions.toml`, so a repository cannot vouch for a tool. It also ignores `read_only` on Caudra's own tools, which plan mode judges by what each call does.
 
 ## Stored rules
 
@@ -572,7 +591,7 @@ A checkout of a git repository also accepts trust granted at the same place in a
 
 An unreadable or malformed permissions file fails closed. Caudra disables inherited allows and denies tool calls until the file is fixed.
 
-The file starts with `version = 2`. A file without it counts as version 1, which Caudra upgrades as it reads it. A version newer than this build reads fails closed the same way, so an older Caudra never applies rules it would misread. See [Config file versions](/docs/configuration/#config-file-versions).
+The file starts with `version = 3`. A file without it counts as version 1, which Caudra upgrades as it reads it. A version newer than this build reads fails closed the same way, so an older Caudra never applies rules it would misread. See [Config file versions](/docs/configuration/#config-file-versions).
 
 A project `prompt` default cannot weaken a global `deny` default, including per-tool and MCP defaults.
 
@@ -619,6 +638,7 @@ deny = ["admin_delete"]
 | `ask` | bool \| string[] | unset | Scopes that always ask, such as `["git push *"]`, or `true` for every call |
 | `deny` | bool \| string[] | unset | Scopes the tool may never use, such as `["rm -rf *"]`, or `true` for every call. A deny in either file blocks the whole call |
 | `default` | string | unset | What a call of this tool that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default` |
+| `read_only` | bool | `false` | Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools |
 
 #### `[mcp.SERVER]`
 
@@ -628,6 +648,7 @@ deny = ["admin_delete"]
 | `ask` | bool \| string \| string[] | unset | Tools that always ask, in the same forms as `allow` |
 | `deny` | bool \| string \| string[] | unset | Tools the model may never call, in the same forms as `allow`. `false` in any of the three adds nothing |
 | `default` | string | unset | What a call to a tool of this server that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default` |
+| `read_only` | bool \| string \| string[] | unset | Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply |
 
 `caudra config example permissions` prints every `permissions.toml` key with its default, all commented out. [Reference configs](/docs/reference-configs/#permissions-toml) shows the same text.
 
@@ -715,7 +736,7 @@ Caudra applies specific policies to a [recognised server](/docs/mcp/#recognised-
 - **Home Assistant devices.** A call whose `domain` names `lock`, `alarm_control_panel`, `cover`, or `valve` always asks, at critical risk. No rule covers it, Auto leaves it to you, and autopilot never allows it. The prompt says which devices, such as `Home Assistant lock devices always ask`.
 - **Executor approvals.** An Executor `resume` call that accepts a paused run always asks in the same way. The prompt shows what the run is waiting for, such as `Executor run waiting for: Deploy to prod? · deploy.run({"env":"prod"})`. A run Caudra did not see pause shows as `Executor run <id>: not a run Caudra saw pause`. Caudra remembers the last 64 paused runs of each server.
 
-[YOLO mode](#yolo-mode) runs these calls without asking, as it runs every forced prompt. Recognition uses the name a server reports. A server that reports one of these names gains only its read-only tools in plan mode, and they still ask. Any other server's tools stay blocked in plan mode and in read-only agents, whatever annotations they carry.
+[YOLO mode](#yolo-mode) runs these calls without asking, as it runs every forced prompt. Recognition uses the name a server reports. A server that reports one of these names gains only its read-only tools in plan mode, and they still ask. Any other server's tools stay blocked in plan mode and in read-only agents, whatever annotations they carry, unless you [vouch for them](#vouching-for-plugin-and-mcp-tools).
 
 ## Session history
 
@@ -817,6 +838,12 @@ Plugin rules apply only while Lua plugins run, which needs `experimental.lua_plu
 Bundled plugins can declare trusted host policy for resources they own. Builtin allows apply only to implementations marked as bundled by the loader. User plugins do not inherit native or bundled trust. Global user plugins need a valid `plugin.toml` before they can register allow policy. Project plugins can register deny rules only. Remembered Lua decisions bind to the plugin name, tool name, entry source, required Lua modules, description, and schema. A reload during review cannot switch the approved handler generation.
 
 Lua plugin API capabilities remain separate. `plugin.toml` controls whether plugin code may call filesystem, network, process, and environment APIs. Tool-call permissions control whether the agent may invoke a registered tool.
+
+### Tool guards
+
+A plugin can hold every tool call to a guard function with [`caudra.api.register_tool_guard`](/docs/lua-api/#caudra-api-register_tool_guard). That includes session-local tools and every call a `code` snippet makes, MCP tools among them. The guard sees the tool, its input, the model, the agent's audience and mode, and the session.
+
+Guards run before permission rules, prompts, and the decision engine. A denial wins over every allow and over YOLO mode. Letting a call through changes nothing, so the usual rules still decide it. Guards fail closed: a guard that raises, returns something other than nil or a denial, or has not answered within 2 seconds denies the call.
 
 ## Auto mode
 

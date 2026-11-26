@@ -23,11 +23,11 @@ export const COPY_CODE = "Copy code"
 const UNNAMED = new Set([PLAIN, "plaintext", "txt"])
 const LANGUAGE_NAMES: Record<string, string> = { [COMMAND_LANGUAGE]: "shell" }
 /** Where a mouse points, the header's buttons show on hover or focus, and stay while they say something. */
-const ON_HOVER =
+export const ON_HOVER =
   "transition-opacity motion-reduce:transition-none pointer-fine:opacity-0 group-hover/code:opacity-100 group-focus-within/code:opacity-100 aria-pressed:opacity-100 data-copied:opacity-100"
 
 /** Buttons that sit over the code's first line where a mouse points keep it legible beneath them. */
-const OVER_CODE = "pointer-fine:bg-background/80 pointer-fine:backdrop-blur-sm"
+export const OVER_CODE = "pointer-fine:bg-background/80 pointer-fine:backdrop-blur-sm"
 
 const loadHighlight = () => import("#web/chat/highlight")
 

@@ -1,5 +1,6 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use caudra_terminal_host::status::PaneMode;
 use futures::{
     future::poll_fn,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -313,8 +314,8 @@ pub struct StatusShell {
 
 /// What a session runs beside its state: the subagents it lists, oldest
 /// first, how many more it runs, how many shell commands it runs, the newest
-/// of those it lists, oldest first, and its todo list. Nodes before the shell
-/// list send none.
+/// of those it lists, oldest first, its todo list, and whether its main agent
+/// builds or plans. Nodes before the shell list send none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusActivity {
     pub subagents: Vec<StatusSubagent>,
@@ -326,6 +327,9 @@ pub struct StatusActivity {
     /// wrote a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos: Option<TodoSummary>,
+    /// Absent from a node too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PaneMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

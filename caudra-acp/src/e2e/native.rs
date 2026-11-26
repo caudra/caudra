@@ -19,7 +19,7 @@ use caudra_agent::peers::{PeerDescriptor, PeerHost};
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::control::{ControlError, ControlReply, QueueRequest, SessionCommand};
-use caudra_agent::session::turn::PromptSlotSource;
+use caudra_agent::session::turn::{PromptSlotSource, SlotContext};
 use caudra_agent::types::{AgentEvent, Answerer};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::decisions::DecisionsConfig;
@@ -447,6 +447,7 @@ impl PromptSlotSource for LiveSlots {
     fn collect<'a>(
         &'a self,
         _: &'a AgentConfig,
+        _: &'a SlotContext,
     ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
         let mut slots = ResolvedSlots::default();
         slots.insert(

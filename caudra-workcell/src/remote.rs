@@ -6960,6 +6960,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
+            permissions: None,
         };
         for spec in crate::canonical_remote_specs() {
             let Some(kind) = ToolKind::from_name(spec.name) else {

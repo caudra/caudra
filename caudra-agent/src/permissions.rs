@@ -90,6 +90,15 @@ use diagnostics::{
     PROMPT_REASON_PROTECTED, PROMPT_REASON_UNCOVERED,
 };
 mod paths;
+mod read_only_vouch;
+pub use read_only_vouch::ReadOnlyVouch;
+mod tool_guard;
+pub(crate) use tool_guard::guard_tool_call;
+#[cfg(test)]
+pub(crate) use tool_guard::testing;
+pub use tool_guard::{
+    GuardCall, GuardDenial, TOOL_GUARD_DENIED_PREFIX, TOOL_GUARD_TIMEOUT, ToolGuard,
+};
 mod read_roots;
 pub use read_roots::ReadRoots;
 pub mod rebind;

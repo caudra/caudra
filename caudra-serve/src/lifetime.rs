@@ -3,7 +3,9 @@
 //! the drain budget; one that runs git over a whole tree holds the
 //! connection open until it answers, up to as long as git may take, and an
 //! event stream or a socket holds it until it ends. An HTTP/2 connection
-//! carries many requests and sockets at once, so each holds it apart.
+//! carries many requests and sockets at once, so each holds it apart. A
+//! request that lets go may not have written all of its answer yet, so the
+//! connection then has the drain budget again to finish it.
 
 use std::future;
 use std::sync::Arc;
@@ -67,11 +69,13 @@ impl Lifetime {
         time::sleep_until(self.ends).await;
     }
 
-    /// Waits until `budget` from now has passed and no request holds the
-    /// connection, so a request that took its hold only once the lifetime
-    /// ended still finishes.
+    /// Waits until no request holds the connection and `budget` has passed
+    /// since the wait began and since a hold was last taken or let go, so a
+    /// request that took its hold only once the lifetime ended still
+    /// finishes, and one that lets go before its answer is written out, as
+    /// an event stream at its age does, still sends the rest of it.
     pub(crate) async fn drained(&self, budget: Duration) {
-        let ends = Instant::now() + budget;
+        let mut ends = Instant::now() + budget;
         let mut holds = self.holds.subscribe();
         loop {
             let until =
@@ -90,8 +94,9 @@ impl Lifetime {
             };
             tokio::select! {
                 () = passed => return,
-                changed = holds.changed() => if changed.is_err() {
-                    return;
+                changed = holds.changed() => match changed {
+                    Ok(()) => ends = Instant::now() + budget,
+                    Err(_) => return,
                 },
             }
         }
@@ -177,7 +182,7 @@ mod tests {
         );
         if dropped {
             drop(hold);
-            assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
+            drains_a_budget_after_the_last_hold(drained).await;
         } else {
             assert!(
                 timeout(HOLD - BUDGET * 2 - TICK, &mut drained)
@@ -187,6 +192,17 @@ mod tests {
             );
             assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
         }
+    }
+
+    /// A request lets go of its hold before hyper has written all of its
+    /// answer, so the connection waits the budget out again before it drops.
+    async fn drains_a_budget_after_the_last_hold(drained: impl Future<Output = ()>) {
+        let mut drained = pin!(drained);
+        assert!(
+            timeout(BUDGET - TICK, &mut drained).await.is_err(),
+            "{DRAINED_EARLY}"
+        );
+        assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
     }
 
     /// One HTTP/2 connection carries a socket and requests at once, so a
@@ -210,6 +226,6 @@ mod tests {
             "{DRAINED_DESPITE_HOLD}"
         );
         drop(last);
-        assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
+        drains_a_budget_after_the_last_hold(drained).await;
     }
 }

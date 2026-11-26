@@ -72,6 +72,7 @@ const SHELL: Shell = {
   openWebhooks: mock(),
   openInbox: mock(),
   openIssues: mock(),
+  askRestart: mock(),
 }
 
 declare global {
@@ -457,12 +458,13 @@ test.each([
 })
 
 test.each([
-  ["nothing", null, 0, null, "fix"],
-  ["a status", "working", 0, null, "fix · Working"],
-  ["what it runs", "working", 1, 1, "fix · Working, 1 subagent, 1 shell running"],
-  ["no shells", null, 3, 0, "fix · 3 subagents"],
-] as const)("a marker's label tells %s", (_, pill, subagents, shells, label) => {
-  expect(markerLabel("fix", pill, subagents, shells)).toBe(label)
+  ["nothing", null, 0, null, "build", "fix"],
+  ["a status", "working", 0, null, "build", "fix · Working"],
+  ["a session that plans", "working", 0, null, "plan", "fix · Planning"],
+  ["what it runs", "working", 1, 1, "build", "fix · Working, 1 subagent, 1 shell running"],
+  ["no shells", null, 3, 0, "build", "fix · 3 subagents"],
+] as const)("a marker's label tells %s", (_, pill, subagents, shells, mode, label) => {
+  expect(markerLabel("fix", pill, subagents, shells, mode)).toBe(label)
 })
 
 test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {

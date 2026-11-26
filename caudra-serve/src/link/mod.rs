@@ -989,6 +989,7 @@ impl LinkHub {
                             activity.shells,
                             activity.running_shells.iter().map(pane_shell).collect(),
                             activity.todos.clone(),
+                            activity.mode,
                         ),
                         None => status,
                     };

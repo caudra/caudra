@@ -904,6 +904,7 @@ mod tests {
     const TURN_TOKENS: u64 = 12;
     const TURN_COST_USD: f64 = 0.75;
     const TURN_DURATION_MS: u64 = 900;
+    const SUBAGENT_RUN: &str = "subagent-run";
     const TURN_PROVIDER: &str = "provider";
     const SOURCE_PLAN: &str = "/source/plan.md";
     const FORK_LEVEL: &str = "high";
@@ -1777,7 +1778,8 @@ mod tests {
     }
 
     /// A fork keeps the totals of the turns it copies, under the prompts it
-    /// copies them as, and none of the turn it leaves behind.
+    /// copies them as, and none of the turn it leaves behind or of any
+    /// subagent run, whose tasks stay with the source.
     #[test_case(false; "rebased")]
     #[test_case(true; "keeping_item_ids")]
     fn a_fork_keeps_the_totals_of_the_turns_it_copies(keeps_item_ids: bool) {
@@ -1796,6 +1798,7 @@ mod tests {
         };
         source.set_turn_totals(copied, turn_spend(Some(TURN_COST_USD)));
         source.set_turn_totals(later, turn_spend(None));
+        source.add_subagent_turn_request(SUBAGENT_RUN, MessageId::generate(), turn_spend(None));
         let target_id = SessionRef::generate();
 
         fork_stored_session_at(
@@ -1820,6 +1823,7 @@ mod tests {
             fork.turn_totals(),
             &HashMap::from([(prompt, turn_spend(Some(TURN_COST_USD)))])
         );
+        assert!(fork.subagent_turn_totals().is_empty());
         assert_eq!(prompt == copied, keeps_item_ids);
     }
 

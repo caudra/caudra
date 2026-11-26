@@ -6,6 +6,7 @@ import { SidebarProvider } from "#web/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "#web/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
+import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const ID = "s1"
@@ -14,6 +15,18 @@ const NOT_LISTED = 3
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const NODE_SHORT = "rrrrrrrr…"
 const NODE_NAME = 'data-testid="status-node"'
+const LOCAL_NODE: LinkedNode = {
+  id: NODE,
+  label: "This machine",
+  kind: "local",
+  online: true,
+  instances: [],
+  sessions: { total: 1, offline: 0 },
+  scopes: ["sessions"],
+  created_at: null,
+  last_seen: null,
+  revoked_at: null,
+}
 
 function store(statuses: Record<string, Status>, held: Record<string, number | null> = {}, statusLive = false): AppStore {
   const app = createAppStore({
@@ -87,6 +100,16 @@ test("a session a linked node holds names that node until the hub lists its labe
   expect(markup).toContain(IN_TERMINAL)
   expect(markup).toContain(NODE_NAME)
   expect(markup).toContain(NODE_SHORT)
+})
+
+test("a terminal of the server's own machine marks the terminal and names no machine", () => {
+  const app = store(heldOnNode("working", "tui"))
+  app.setState({ nodeListing: { kind: "listed", nodes: [LOCAL_NODE] } })
+
+  const markup = render(app, <SessionHolder id={ID} node={SELF_NODE} />)
+
+  expect(markup).toContain(IN_TERMINAL)
+  expect(markup).not.toContain(NODE_NAME)
 })
 
 test("a linked node's session whose holder went offline says only that", () => {

@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use caudra_agent::StoredSession;
 use caudra_agent::peers::NO_HUB;
+use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START};
 use caudra_config::CODE_TOOL_NAME;
-use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
+use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, INIT_LUA_FILE};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Value, json};
@@ -67,6 +68,11 @@ const NO_EXIT: &str = "caudra did not exit in time";
 const FAILED: i32 = 1;
 const SESSION_ID: &str = "session_id";
 const IS_ERROR: &str = "is_error";
+const LUA_PLUGINS: &str = "lua_plugins";
+/// Grants the global init.lua beside it every permission, writes among them.
+const PLUGIN_MANIFEST: &str = "plugin.toml";
+const HOOK_LOG: &str = "hooks.log";
+const ANSWER_SNIPPET: &str = "return 1";
 const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its failure before it stores the turn, so the turn keeps its length";
 
 fn answer(content: Value, stop_reason: &str) -> Value {
@@ -183,6 +189,51 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
         matches!(turns.as_slice(), [turn]
             if turn.input_tokens == REQUEST_TOKENS && turn.duration_ms.is_some()),
         "{FAILED_TURN_KEEPS_ITS_LENGTH}: {turns:?}"
+    );
+}
+
+/// A print run has no TUI, yet each turn and tool event reaches plugin autocmds once, and a
+/// callback may await a write before the process exits.
+#[test]
+fn a_print_run_fires_each_turn_and_tool_autocmd_once() {
+    let home = home_with(&[LUA_PLUGINS]);
+    let config = home.path().join(CONFIG_HOME).join(NAMESPACE);
+    fs::write(config.join(PLUGIN_MANIFEST), "").expect("plugin manifest");
+    let events = [TURN_START, TOOL_START, TOOL_DONE, TURN_END, TURN_ERROR];
+    fs::write(
+        config.join(INIT_LUA_FILE),
+        format!(
+            r#"
+local heard = {{}}
+for _, event in ipairs({{ "{}" }}) do
+    caudra.api.create_autocmd(event, {{ callback = function(ev)
+        heard[#heard + 1] = ev.event
+        local _, err = caudra.fs.write("{HOOK_LOG}", table.concat(heard, "\n"))
+        assert(not err, err)
+    end }})
+end
+"#,
+            events.join(r#"", ""#)
+        ),
+    )
+    .expect("init.lua");
+    write_cassette(
+        home.path(),
+        &[
+            calling(CODE_TOOL_NAME, json!({"code": ANSWER_SNIPPET})),
+            answer(json!([{"type": "text", "text": DONE}]), END_TURN),
+        ],
+    );
+
+    let output = print_run(home.path(), JSON, &[YOLO]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let log = fs::read_to_string(home.path().join(WORK_DIR).join(HOOK_LOG)).expect("hook log");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [TURN_START, TOOL_START, TOOL_DONE, TURN_END],
+        "{said}"
     );
 }
 

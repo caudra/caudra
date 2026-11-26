@@ -54,7 +54,7 @@ use crate::code::CodeSession;
 use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
 use crate::permissions::PermissionManager;
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
@@ -81,6 +81,9 @@ use caudra_workspace::WorkspaceSession;
 pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
     pub audience: ToolAudience,
+    /// Whose approved `read_only` vouches admit a plugin tool to a read-only
+    /// agent, or `None` to admit none.
+    pub permissions: Option<&'a PermissionManager>,
 }
 
 impl DescriptionContext<'_> {
@@ -314,7 +317,7 @@ impl ToolFilter {
                 config
                     .allowed_tools
                     .iter()
-                    .filter(|s| is_builtin_tool(s))
+                    .filter(|name| !name.contains(MCP_SEPARATOR))
                     .cloned()
                     .collect(),
             )
@@ -423,6 +426,9 @@ pub fn is_container_tool(name: &str) -> bool {
 pub const CHILD_GATED_TOOL_NAMES: &[&str] = &[BATCH_TOOL_NAME, CODE_TOOL_NAME];
 
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
+/// Why plan mode refused a plugin or MCP tool that registered no read-only
+/// effect Caudra can trust, and how the user can vouch for it.
+pub const PLAN_UNVOUCHED_RESTRICTED: &str = "write restricted to plan file in plan mode. To vouch that this tool changes nothing, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 pub const READ_ONLY_TOOL_RESTRICTED: &str = "tool is not available in strict read-only mode";
 /// Appended when the tool is listed but this one call is refused, so the model
 /// narrows the call instead of concluding the tool is gone. The prefix above
@@ -1227,6 +1233,24 @@ pub mod test_support {
         )
     }
 
+    /// A manager that holds every call to `guard`, then applies `default`.
+    #[cfg(test)]
+    pub(crate) fn guarded_permissions(
+        guard: Arc<dyn crate::permissions::ToolGuard>,
+        default: caudra_config::DefaultEffect,
+    ) -> Arc<PermissionManager> {
+        let plugins = Arc::new(crate::permissions::PluginRuleStore::default());
+        plugins.set_guard(guard);
+        Arc::new(PermissionManager::new_nonpersistent(
+            caudra_config::PermissionsConfig {
+                default,
+                ..Default::default()
+            },
+            std::path::PathBuf::from(TEST_ROOT),
+            plugins,
+        ))
+    }
+
     /// A context with a user to ask: its permission prompts go out on `event_tx`, for a test to
     /// answer through `permissions`.
     pub fn stub_ctx_asking(
@@ -1353,6 +1377,19 @@ mod tests {
             &config.disabled_tools,
             TOOL_OUTPUT_TOOL_NAME
         ));
+    }
+
+    #[test_case("probe_tool", true ; "plugin_tool")]
+    #[test_case("ProbeTool", true ; "plugin_tool_with_capitals")]
+    #[test_case("github.create_issue", false ; "mcp_tool_is_left_to_the_mcp_session")]
+    fn ceiling_keeps_every_allowed_registry_name(name: &str, kept: bool) {
+        let config = AgentConfig {
+            allowed_tools: vec![SHELL_TOOL_NAME.into(), name.into()],
+            ..Default::default()
+        };
+        let filter = ToolFilter::ceiling_from_config(&config, &[]);
+        assert_eq!(filter.matches(name), kept);
+        assert!(filter.matches(SHELL_TOOL_NAME));
     }
 
     #[test]

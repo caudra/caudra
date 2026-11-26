@@ -19,6 +19,7 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::agent::mention_preamble::test_support::register_text_read;
 use caudra_agent::prompt::TITLE_SYSTEM;
+use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::native::view_image::ViewImage;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
@@ -575,6 +576,28 @@ fn reading_files(mut params: AcpParams) -> AcpParams {
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let runtime = resolve(cwd.clone(), stored)?;
         register_text_read(&runtime.registry, &cwd);
+        Ok(runtime)
+    });
+    params
+}
+
+/// Hooks that keep each event they hear, in order, with the directory it names.
+#[derive(Default)]
+struct HeardHooks(Mutex<Vec<(String, Option<PathBuf>)>>);
+
+impl SessionHooks for HeardHooks {
+    fn fire(&self, event: &str, _: Value, dir: Option<PathBuf>) {
+        locked(&self.0).push((event.to_owned(), dir));
+    }
+}
+
+/// `params` whose sessions fire `hooks`.
+fn hooked(mut params: AcpParams, hooks: &Arc<HeardHooks>) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    let hooks = Arc::clone(hooks);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd, stored)?;
+        runtime.session_hooks = Some(Arc::clone(&hooks) as Arc<dyn SessionHooks>);
         Ok(runtime)
     });
     params
@@ -1361,6 +1384,7 @@ mod tests {
     use caudra_agent::headless::PickHold;
     use caudra_agent::prompt::PLAN_MODE_MARKER;
     use caudra_agent::restart::NUDGE_OPEN;
+    use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_START};
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::ToolRegistry;
     use caudra_agent::worktree::CLOSING_WITHIN;
@@ -1389,13 +1413,13 @@ mod tests {
     use url::Url;
 
     use super::{
-        Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
-        OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
+        Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeardHooks, HeldStart, Host, INPUT_TOKENS,
+        Models, OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
         SESSION_TITLE, SESSION_UPDATE, SUBAGENT_PROMPT, Script, SlowStops, StopsReadingAt,
-        bound_apart, delegated, delegating, is_response, isolated, isolated_with, lease_is_free,
-        methods, option_of_kind, orca_initialize, params, parse, prompt_params, reading_files,
-        resuming_interrupted, script_for, stopping_slowly, titling, update_kind, updates,
-        viewing_images, writing_files,
+        bound_apart, delegated, delegating, hooked, is_response, isolated, isolated_with,
+        lease_is_free, methods, option_of_kind, orca_initialize, params, parse, prompt_params,
+        reading_files, resuming_interrupted, script_for, stopping_slowly, titling, update_kind,
+        updates, viewing_images, writing_files,
     };
     use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
@@ -1440,7 +1464,7 @@ mod tests {
         DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_MESSAGE_ID,
         META_PLAN_CHOICE, META_RUN_ID, PLAN_CHOICE_STOP,
     };
-    use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
+    use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, locked};
 
     const PROJECT: &str = "project";
     const SIDE_SPEND_GOAL: &str = "Finish the change";
@@ -1777,6 +1801,38 @@ mod tests {
                 result.0.starts_with(&format!("[image: {SESSION_IMAGE} ")),
                 "{}",
                 result.0
+            );
+        });
+    }
+
+    /// No TUI runs an ACP client's session, so the session fires its own hooks: each turn and
+    /// tool once, in order, in the session's directory.
+    #[test]
+    fn an_acp_session_fires_its_hooks_once_per_turn_and_tool() {
+        isolated(|| {
+            let hooks = Arc::new(HeardHooks::default());
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                hooked(params(SELECTED_SPEC, models), &hooks)
+            });
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            script.reply(Reply::Text(REPLY));
+            let id = client.prompt(&sid, PROMPT);
+
+            client.turn(id, ALLOW_ONCE);
+            host.shutdown();
+
+            let heard = locked(&hooks.0).clone();
+            let events: Vec<&str> = heard.iter().map(|(event, _)| event.as_str()).collect();
+            assert_eq!(events, [TURN_START, TOOL_START, TOOL_DONE, TURN_END]);
+            let session_dir = fs::canonicalize(&cwd).unwrap();
+            assert!(
+                heard.iter().all(|(_, dir)| dir
+                    .as_ref()
+                    .is_some_and(|dir| fs::canonicalize(dir).unwrap() == session_dir)),
+                "{heard:?}"
             );
         });
     }

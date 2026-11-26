@@ -1,6 +1,7 @@
 use caudra_agent::permissions::{
     ActivePolicyRule, PermissionArgumentConstraint, PermissionResourceKind, PermissionRuleRecord,
-    PermissionSubject, RuleOrigin, StructuredPermissionEffect, VerifiedLocalSourceLocator,
+    PermissionSubject, ReadOnlyVouch, RuleOrigin, StructuredPermissionEffect,
+    VerifiedLocalSourceLocator,
     pattern_recognition::{
         CandidateEvidence, MAX_RECOGNIZER_SUGGESTIONS, ObservationProvenance, PatternCandidate,
         RecognizerLimits,
@@ -83,6 +84,17 @@ const PROJECT_CONFIG_SECTION: &str = "Project configuration";
 const STORED_SECTION: &str = "Stored permissions";
 const POLICY_SECTION: &str = "Active policy · read-only";
 const REVIEW_SECTION: &str = "Needs review · inactive";
+const VOUCH_SECTION: &str = "Read-only tools · approved";
+/// The effect column of a `read_only` vouch's row.
+const VOUCH_WORD: &str = "Read";
+const VOUCH_TITLE: &str = "Read-only";
+const APPROVED: &str = "approved";
+const VOUCH_ABOUT: &str = "Your global permissions.toml vouches that it changes nothing, so it can run in plan mode and in read-only agents. Ask and deny rules still apply.";
+const VOUCH_ACTIVE: &str = "Approved. Enter revokes it.";
+const VOUCH_PENDING: &str = "Not applied until you approve it. Enter reviews it.";
+const VOUCH_UNDEFINED: &str = "Your global mcp.toml does not define this server, so it cannot be approved. A server a project defines never counts.";
+const APPROVE_VOUCH_MESSAGE: &str = "Let this tool run in plan mode and read-only agents? Approve only a tool that changes nothing. Press Enter or y to confirm, or Esc to cancel.";
+const REVOKE_VOUCH_MESSAGE: &str = "Stop treating this tool as read-only? Plan mode and read-only agents refuse it again. Press Enter or y to confirm, or Esc to cancel.";
 /// The one place the manager says a suggestion grants nothing yet.
 const NOT_ACTIVE: &str = "Not active. Ctrl-E drafts a permission you review before saving.";
 const COVERS: &str = "Covers these commands";
@@ -175,6 +187,8 @@ pub(crate) enum PermissionsPickerAction {
     Revoke(String),
     TrustProjectConfig,
     RevokeProjectConfigTrust,
+    ApproveReadOnlyVouch(ReadOnlyVouch),
+    RevokeReadOnlyVouch(ToolKey),
     DismissSuggestion(SuggestedPatternTarget),
     SnoozeSuggestion(SuggestedPatternTarget),
     RefreshDiscovery,
@@ -266,6 +280,7 @@ enum PickerEntry {
         locator: Option<VerifiedLocalSourceLocator>,
     },
     Review(PermissionReviewCandidate),
+    ReadOnlyVouch(ReadOnlyVouch),
     ProjectConfig,
 }
 
@@ -288,7 +303,9 @@ impl PermissionEntry {
             PickerEntry::Stored(record) => Some(record.rule.effect.clone()),
             PickerEntry::Policy { rule, .. } => Some(configured_effect(&rule.effect)),
             PickerEntry::Review(_) => Some(StructuredPermissionEffect::Allow),
-            PickerEntry::Discovered(_) | PickerEntry::ProjectConfig => None,
+            PickerEntry::Discovered(_)
+            | PickerEntry::ReadOnlyVouch(_)
+            | PickerEntry::ProjectConfig => None,
         }
     }
 }
@@ -346,7 +363,12 @@ impl PickerItem for PermissionEntry {
     }
 
     fn section(&self) -> Option<&str> {
-        Some(if self.suggestion.is_some() {
+        Some(if let PickerEntry::ReadOnlyVouch(vouch) = &self.source {
+            match vouch.approved {
+                true => VOUCH_SECTION,
+                false => REVIEW_SECTION,
+            }
+        } else if self.suggestion.is_some() {
             SUGGESTED_SECTION
         } else if self.project_config_action.is_some() {
             PROJECT_CONFIG_SECTION
@@ -365,6 +387,7 @@ pub(crate) struct PermissionsPicker {
     entries: Vec<PermissionEntry>,
     pending_revoke: Option<String>,
     pending_project_config_action: Option<ProjectConfigAction>,
+    pending_vouch: Option<ReadOnlyVouch>,
     discovery: DiscoveryState,
     mode: PermissionsMode,
     other_selection: usize,
@@ -428,6 +451,7 @@ impl PermissionsPicker {
             entries: Vec::new(),
             pending_revoke: None,
             pending_project_config_action: None,
+            pending_vouch: None,
             discovery: DiscoveryState::Idle,
             mode: PermissionsMode::Rules,
             other_selection: 0,
@@ -452,6 +476,7 @@ impl PermissionsPicker {
         effective_policy: &[ActivePolicyRule],
         needs_project_config_trust: bool,
         project_config_trusted: bool,
+        read_only_vouches: &[ReadOnlyVouch],
     ) {
         self.entries = needs_project_config_trust
             .then(|| project_config_entry(ProjectConfigAction::Trust))
@@ -466,10 +491,12 @@ impl PermissionsPicker {
                     .map(|record| entry(Arc::new(record), self.current_project.as_deref())),
             )
             .chain(review_candidates.iter().map(review_entry))
+            .chain(read_only_vouches.iter().map(vouch_entry))
             .chain(effective_policy.iter().map(policy_entry))
             .collect();
         self.pending_revoke = None;
         self.pending_project_config_action = None;
+        self.pending_vouch = None;
         self.notice = None;
         self.detail = DetailScroll::new();
         self.detail_focused = false;
@@ -661,6 +688,23 @@ impl PermissionsPicker {
                 _ => PermissionsPickerAction::Consumed,
             };
         }
+        if let Some(vouch) = self.pending_vouch.clone() {
+            return match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    self.pending_vouch = None;
+                    match vouch.approved {
+                        true => PermissionsPickerAction::RevokeReadOnlyVouch(vouch.tool),
+                        false => PermissionsPickerAction::ApproveReadOnlyVouch(vouch),
+                    }
+                }
+                KeyCode::Esc => {
+                    self.pending_vouch = None;
+                    self.notice = None;
+                    PermissionsPickerAction::Consumed
+                }
+                _ => PermissionsPickerAction::Consumed,
+            };
+        }
         if let Some(id) = self.pending_revoke.clone() {
             return match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -735,6 +779,9 @@ impl PermissionsPicker {
             if let Some(entry) = self.picker.selected_item() {
                 if let Some(action) = entry.project_config_action {
                     self.confirm_project_config_action(action);
+                } else if let PickerEntry::ReadOnlyVouch(vouch) = &entry.source {
+                    let vouch = vouch.clone();
+                    self.confirm_vouch(vouch);
                 } else {
                     self.detail_focused = true;
                     self.discovery_view = false;
@@ -1226,6 +1273,8 @@ impl PermissionsPicker {
                 self.picker.select_item_by(|candidate| candidate == &entry);
                 if let Some(action) = entry.project_config_action {
                     self.confirm_project_config_action(action);
+                } else if let PickerEntry::ReadOnlyVouch(vouch) = entry.source {
+                    self.confirm_vouch(vouch);
                 }
                 PermissionsPickerAction::Consumed
             }
@@ -1247,6 +1296,21 @@ impl PermissionsPicker {
         self.detail.scroll.reset();
     }
 
+    /// Asks before approving or revoking `vouch`, or says why nothing can
+    /// approve it.
+    fn confirm_vouch(&mut self, vouch: ReadOnlyVouch) {
+        self.notice = Some(
+            match (vouch.approvable(), vouch.approved) {
+                (false, _) => VOUCH_UNDEFINED,
+                (true, true) => REVOKE_VOUCH_MESSAGE,
+                (true, false) => APPROVE_VOUCH_MESSAGE,
+            }
+            .into(),
+        );
+        self.pending_vouch = vouch.approvable().then_some(vouch);
+        self.detail.scroll.reset();
+    }
+
     fn confirm_revoke(&mut self, id: String) {
         self.pending_revoke = Some(id);
         self.notice = Some(format!("{CONFIRM_REVOKE_MESSAGE}\n{REVOKE_CAUTION}"));
@@ -1259,7 +1323,9 @@ impl PermissionsPicker {
     }
 
     fn has_pending_confirmation(&self) -> bool {
-        self.pending_revoke.is_some() || self.pending_project_config_action.is_some()
+        self.pending_revoke.is_some()
+            || self.pending_project_config_action.is_some()
+            || self.pending_vouch.is_some()
     }
 
     fn manage(&mut self, launch: EditorLaunch) -> PermissionsPickerAction {
@@ -1365,6 +1431,7 @@ impl Overlay for PermissionsPicker {
     fn close(&mut self) {
         self.pending_revoke = None;
         self.pending_project_config_action = None;
+        self.pending_vouch = None;
         self.toolbar_hits = FooterHits::default();
         self.tabs_hits = FooterHits::default();
         self.picker.close();
@@ -1853,6 +1920,19 @@ fn summary_lines(entry: &PermissionEntry, current: Option<&Path>) -> Vec<Line<'s
             )),
             plain(INACTIVE_ALLOW),
         ],
+        PickerEntry::ReadOnlyVouch(vouch) => vec![
+            title(format!("{VOUCH_TITLE} {}", vouch.tool)),
+            plain(VOUCH_ABOUT),
+            Line::default(),
+            muted(
+                match (vouch.approvable(), vouch.approved) {
+                    (false, _) => VOUCH_UNDEFINED,
+                    (true, true) => VOUCH_ACTIVE,
+                    (true, false) => VOUCH_PENDING,
+                }
+                .into(),
+            ),
+        ],
         PickerEntry::ProjectConfig => vec![
             title(PROJECT_CONFIG.into()),
             plain(match entry.project_config_action {
@@ -1973,6 +2053,27 @@ fn review_entry(candidate: &PermissionReviewCandidate) -> PermissionEntry {
     }
 }
 
+fn vouch_entry(vouch: &ReadOnlyVouch) -> PermissionEntry {
+    PermissionEntry {
+        source: PickerEntry::ReadOnlyVouch(vouch.clone()),
+        id: None,
+        label: display_text(
+            &format!("{VOUCH_WORD:<EFFECT_WIDTH$}{EFFECT_GAP}{}", vouch.tool),
+            MAX_DISPLAY_CHARS,
+        ),
+        status: Some(row_status(
+            match vouch.approved {
+                true => APPROVED,
+                false => INACTIVE,
+            },
+            CONFIG,
+        )),
+        read_only_policy: false,
+        project_config_action: None,
+        suggestion: None,
+    }
+}
+
 fn policy_entry(policy: &ActivePolicyRule) -> PermissionEntry {
     PermissionEntry {
         source: PickerEntry::Policy {
@@ -2034,12 +2135,13 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
+    use std::slice;
     use std::sync::Arc;
 
     use caudra_agent::permissions::{
         ActivePolicyRule, PermissionArgumentConstraint, PermissionLifetime, PermissionRequest,
         PermissionResourceKind, PermissionResourceSelector, PermissionReviewSource,
-        PermissionRuleRecord, RuleOrigin, StructuredPermissionEffect,
+        PermissionRuleRecord, ReadOnlyVouch, RuleOrigin, StructuredPermissionEffect,
         pattern_recognition::{
             CandidateEvidence, InvocationOutcome, ObservationProvenance, PatternCandidate,
             SupportCount, TupleSupport,
@@ -2077,17 +2179,21 @@ mod tests {
     use crate::{PatternDiscoveryOutcome, test_pattern_discovery_report, theme};
 
     use super::{
-        ALWAYS_ASKS, CONFIRM_REVOKE_MESSAGE, COVERS, DISCOVERY_CANCELLED, DISCOVERY_CLOSING,
-        DISCOVERY_EMPTY, DISCOVERY_IDLE, DISCOVERY_LOADING, DISCOVERY_UNVERIFIED, DiscoveryState,
-        FIXED_INPUT, INACTIVE, INACTIVE_ALLOW, MAX_DISPLAY_CHARS, MAX_FIELD_CHARS, NOT_ACTIVE,
-        NOT_TRUSTED, OMITTED, OTHER_VALUES, PROJECT_CONFIG, PermissionEntry, PermissionsMode,
-        PermissionsPicker, PermissionsPickerAction, PickerAction, PickerEntry, ProjectConfigAction,
-        REVIEW_SECTION, REVOKE_CAUTION, SCROLLBAR_WIDTH, STILL_ASKS, STORED_SECTION,
-        SUGGESTED_SECTION, TRUST_HINT, TRUST_MESSAGE, UNTRUSTED_CONFIG, display_text, entry,
-        project_config_entry, suggestion_entry, summary_lines,
+        ALWAYS_ASKS, APPROVE_VOUCH_MESSAGE, CONFIRM_REVOKE_MESSAGE, COVERS, DISCOVERY_CANCELLED,
+        DISCOVERY_CLOSING, DISCOVERY_EMPTY, DISCOVERY_IDLE, DISCOVERY_LOADING,
+        DISCOVERY_UNVERIFIED, DiscoveryState, FIXED_INPUT, INACTIVE, INACTIVE_ALLOW,
+        MAX_DISPLAY_CHARS, MAX_FIELD_CHARS, NOT_ACTIVE, NOT_TRUSTED, OMITTED, OTHER_VALUES,
+        PROJECT_CONFIG, PermissionEntry, PermissionsMode, PermissionsPicker,
+        PermissionsPickerAction, PickerAction, PickerEntry, ProjectConfigAction, REVIEW_SECTION,
+        REVOKE_CAUTION, REVOKE_VOUCH_MESSAGE, SCROLLBAR_WIDTH, STILL_ASKS, STORED_SECTION,
+        SUGGESTED_SECTION, TRUST_HINT, TRUST_MESSAGE, UNTRUSTED_CONFIG, VOUCH_SECTION,
+        VOUCH_UNDEFINED, display_text, entry, project_config_entry, suggestion_entry,
+        summary_lines,
     };
 
     const ROOT: &str = "/project";
+    const VOUCHED_TOOL: &str = "probe_tool";
+    const UNDEFINED_SERVER: &str = "missing.*";
     const FILE: &str = "/project/src/main.rs";
     const PATTERN: &str = "**/*.{rs,toml}";
     const COMMAND: &str = "git status --short";
@@ -2245,7 +2351,7 @@ mod tests {
 
     fn suggested_picker() -> PermissionsPicker {
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record()], &[], &[], false, false);
+        picker.open(vec![record()], &[], &[], false, false, &[]);
         picker.set_suggestions(Path::new(ROOT), SUGGESTION_REVISION, &[suggestion()]);
         picker.show_discovery();
         assert!(
@@ -2377,7 +2483,7 @@ mod tests {
         };
         let mut picker = PermissionsPicker::new();
         picker.set_current_project(Some(ROOT.into()));
-        picker.open(rules, &[], &[], false, false);
+        picker.open(rules, &[], &[], false, false, &[]);
         if panel.starts_with("active-") {
             return picker;
         }
@@ -2723,7 +2829,7 @@ mod tests {
 
     fn navigation_picker() -> PermissionsPicker {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[], &[], false, false);
+        picker.open(Vec::new(), &[], &[], false, false, &[]);
         picker.entries = NAV_LABELS
             .iter()
             .enumerate()
@@ -2891,7 +2997,7 @@ mod tests {
         expected: &str,
     ) {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[], &[], false, false);
+        picker.open(Vec::new(), &[], &[], false, false, &[]);
         picker.set_discovery(state);
         picker.show_discovery();
         let details = read_details(&mut picker, NARROW_WIDTH, SHORT_HEIGHT);
@@ -3250,7 +3356,7 @@ mod tests {
         let mut picker = PermissionsPicker::new();
         let record = record();
         let id = record.id.clone();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         picker.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
         picker.set_suggestions(Path::new(ROOT), SUGGESTION_REVISION, &[suggestion()]);
         assert!(matches!(
@@ -3316,6 +3422,7 @@ mod tests {
             ],
             false,
             false,
+            &[],
         );
         picker
     }
@@ -3365,7 +3472,7 @@ mod tests {
         picker.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
         capture("revoke", &mut picker);
         let mut trust = PermissionsPicker::new();
-        trust.open(Vec::new(), &[], &[], true, false);
+        trust.open(Vec::new(), &[], &[], true, false, &[]);
         trust.handle_key(KeyEvent::from(KeyCode::Enter));
         capture("trust", &mut trust);
         let mut discover = suggested_picker();
@@ -3424,7 +3531,7 @@ mod tests {
         };
         let digest = digest.clone();
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         let screen = compact(&buffer_text(&export_buffer(&mut picker, 100, 24)))
             + read_details(&mut picker, 100, 24).as_str();
         assert!(screen.contains(&compact(COMMAND)));
@@ -3448,7 +3555,7 @@ mod tests {
     #[test]
     fn shows_inactive_legacy_allows_for_review() {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[legacy_allow()], &[], false, false);
+        picker.open(Vec::new(), &[legacy_allow()], &[], false, false, &[]);
         let screen = compact(&buffer_text(&export_buffer(&mut picker, 100, 16)))
             + read_details(&mut picker, 100, 16).as_str();
         for text in [
@@ -3462,10 +3569,63 @@ mod tests {
         }
     }
 
+    #[test_case(false, APPROVE_VOUCH_MESSAGE ; "pending")]
+    #[test_case(true, REVOKE_VOUCH_MESSAGE ; "approved")]
+    fn a_read_only_vouch_changes_only_after_confirmation(approved: bool, message: &str) {
+        let tool = ToolKey::native(VOUCHED_TOOL);
+        let vouch = ReadOnlyVouch::fixture(tool.clone(), true, approved);
+        let mut picker = PermissionsPicker::new();
+        picker.open(Vec::new(), &[], &[], false, false, slice::from_ref(&vouch));
+        let section = if approved {
+            VOUCH_SECTION
+        } else {
+            REVIEW_SECTION
+        };
+        let screen = compact(&buffer_text(&export_buffer(&mut picker, 120, 16)));
+        assert!(
+            screen.contains(&compact(section)),
+            "missing {section}: {screen}"
+        );
+
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert!(matches!(
+            picker.handle_key(enter),
+            PermissionsPickerAction::Consumed
+        ));
+        let screen = read_details(&mut picker, 120, 16);
+        assert!(
+            screen.contains(&compact(message)),
+            "missing {message}: {screen}"
+        );
+
+        let action = picker.handle_key(enter);
+        if approved {
+            assert!(
+                matches!(action, PermissionsPickerAction::RevokeReadOnlyVouch(revoked) if revoked == tool)
+            );
+        } else {
+            assert!(
+                matches!(action, PermissionsPickerAction::ApproveReadOnlyVouch(approved) if approved == vouch)
+            );
+        }
+    }
+
+    #[test]
+    fn a_vouch_for_an_undefined_server_cannot_be_approved() {
+        let vouch = ReadOnlyVouch::fixture(ToolKey::parse(UNDEFINED_SERVER).unwrap(), false, false);
+        let mut picker = PermissionsPicker::new();
+        picker.open(Vec::new(), &[], &[], false, false, &[vouch]);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        picker.handle_key(enter);
+        let screen = read_details(&mut picker, 120, 16);
+        assert!(screen.contains(&compact(VOUCH_UNDEFINED)), "{screen}");
+        assert!(picker.pending_vouch.is_none());
+    }
+
     #[test]
     fn project_config_trust_requires_confirmation_and_can_be_cancelled() {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[], &[], true, false);
+        picker.open(Vec::new(), &[], &[], true, false, &[]);
         let screen = compact(&buffer_text(&export_buffer(&mut picker, 120, 18)))
             + read_details(&mut picker, 120, 18).as_str();
         for text in [PROJECT_CONFIG, UNTRUSTED_CONFIG, NOT_TRUSTED, TRUST_HINT] {
@@ -3497,7 +3657,7 @@ mod tests {
     #[test]
     fn mouse_selection_keeps_project_trust_confirmation_open() {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[], &[], true, false);
+        picker.open(Vec::new(), &[], &[], true, false, &[]);
         picker.picker.close();
 
         assert!(matches!(
@@ -3532,7 +3692,7 @@ mod tests {
             PermissionReviewSource::Approved,
         ));
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         let screen = compact(&buffer_text(&export_buffer(&mut picker, 70, 16)))
             + read_details(&mut picker, 70, 16).as_str();
         for text in [COMMAND_PATTERN, COMMAND_PATTERN_SENTENCE] {
@@ -3543,7 +3703,7 @@ mod tests {
     #[test]
     fn trusted_project_config_can_be_revoked() {
         let mut picker = PermissionsPicker::new();
-        picker.open(Vec::new(), &[], &[], false, true);
+        picker.open(Vec::new(), &[], &[], false, true, &[]);
 
         let enter = KeyEvent::from(KeyCode::Enter);
         assert!(matches!(
@@ -3561,7 +3721,7 @@ mod tests {
     fn displays_named_first_party_input(tool: &str, input: Value, expected: &str) {
         let record = reviewed_record(tool, input.clone(), &[FILE]);
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
         terminal
             .draw(|frame| {
@@ -3692,7 +3852,7 @@ mod tests {
         let record = record();
         let id = record.id.clone();
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         assert!(matches!(
             picker.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
             PermissionsPickerAction::Consumed
@@ -3717,7 +3877,7 @@ mod tests {
         let selected_id = record.id.clone();
         let selected = entry(Arc::new(record.clone()), None);
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], true, false);
+        picker.open(vec![record], &[], &[], true, false, &[]);
 
         assert!(matches!(
             picker.map_action(PickerAction::Select(selected)),
@@ -3745,7 +3905,7 @@ mod tests {
         let record = record();
         let expected = record.clone();
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         let action = picker.handle_key(KeyEvent::new(
             KeyCode::Char(shortcut),
             KeyModifiers::CONTROL,
@@ -3823,7 +3983,7 @@ mod tests {
             suggested_picker()
         } else {
             let mut picker = PermissionsPicker::new();
-            picker.open(vec![record()], &[], &[], false, false);
+            picker.open(vec![record()], &[], &[], false, false, &[]);
             picker
         };
         export_buffer(&mut picker, width, MANAGER_TEST_HEIGHT);
@@ -3866,7 +4026,7 @@ mod tests {
             .as_ref()
             .map(|value| value.replace(COMMAND, &COMMAND.repeat(EXPORT_LONG_GRANTS)));
         let mut picker = PermissionsPicker::new();
-        picker.open(vec![record], &[], &[], false, false);
+        picker.open(vec![record], &[], &[], false, false, &[]);
         picker.handle_key(KeyEvent::from(KeyCode::Enter));
         export_buffer(&mut picker, width, MANAGER_TEST_HEIGHT);
         let selected = picker.picker.selected_index();

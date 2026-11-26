@@ -18,9 +18,11 @@ use event_listener::Event;
 
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::permissions::{
-    PluginRuleStore, VerifiedLocalSourceLocator, canonical_json_sha256,
+    GuardCall, GuardDenial, PluginRuleStore, VerifiedLocalSourceLocator, canonical_json_sha256,
 };
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use caudra_agent::session::hooks::TURN_END;
+use caudra_agent::session::turn::SlotContext;
 use caudra_agent::tools::{
     DOOM_LOOP_MESSAGE, HeaderResult, PLAN_WRITE_RESTRICTED, PermissionScopes,
     READ_ONLY_TOOL_RESTRICTED, RegistryError, Tool, ToolEffect, ToolFailure, ToolLive,
@@ -34,7 +36,7 @@ use serde_json::{Value, json};
 
 use caudra_config::{AgentConfig, RawConfig};
 
-use crate::api::autocmd::AutocmdStore;
+use crate::api::autocmd::{AutocmdStore, Listener, make_ev_table, take_listeners};
 use crate::api::create_caudra_global;
 use crate::api::r#fn::{JobEvent, JobOwner, JobStore, deliver_job_event};
 use crate::api::keymap::KeymapReader;
@@ -49,7 +51,7 @@ use crate::api::ui::HintStore;
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
-    CompletionRequest, LuaCommandReader, LuaCommandWriter, LuaCompletion, UiAction,
+    CompletionRequest, LuaCommandReader, LuaCommandWriter, LuaCompletion, PROMPT_HINT_ERR, UiAction,
 };
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
@@ -57,6 +59,7 @@ use crate::api::util::setup::ConfigStore;
 use crate::docs_render;
 use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
+use crate::tool_guard::{ToolGuards, run_tool_guards};
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
@@ -99,6 +102,8 @@ const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 const RESTORE_SPAWN_ROUNDS: usize = 8;
 /// Keeps a buggy plugin's restore task from freezing the lua loop.
 const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
+const HINT_CONTEXT_MODEL: &str = "model";
+const HINT_CONTEXT_MODE: &str = "mode";
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static SPAWNED_RUNTIMES: AtomicU64 = AtomicU64::new(0);
 /// Hard cap on one whole restore item. The watchdog interrupt only lands
@@ -108,7 +113,6 @@ static SPAWNED_RUNTIMES: AtomicU64 = AtomicU64::new(0);
 /// seconds on a loaded debug build, and a wrongly killed restore loses the
 /// tool's rendered output.
 const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
-const TURN_END_EVENT: &str = "TurnEnd";
 
 fn plugin_implementation_digest(source: &str, plugin_dir: Option<&Path>) -> io::Result<String> {
     fn collect(
@@ -236,7 +240,14 @@ pub enum Request {
     },
     CollectPromptSlots {
         config: Box<AgentConfig>,
+        context: SlotContext,
         reply: flume::Sender<ResolvedSlots>,
+    },
+    /// Runs every tool guard on `call` beside other work, so a guard on a
+    /// call a Lua tool makes never waits for that tool.
+    RunToolGuards {
+        call: Box<GuardCall>,
+        reply: flume::Sender<Result<(), GuardDenial>>,
     },
     Shutdown,
     RestoreToolAsync {
@@ -251,6 +262,10 @@ pub enum Request {
         data: Value,
         /// The directory of the session the event is about; `None` for a global UI event.
         session_dir: Option<PathBuf>,
+    },
+    /// Answered once the callbacks of every autocmd fired before it have finished.
+    SettleAutocmds {
+        reply: flume::Sender<()>,
     },
     ClickTool {
         tool_use_id: String,
@@ -434,6 +449,10 @@ pub(crate) struct TaskCell {
     /// tool call, where [`working_dir`] falls back to the host's directory.
     pub(crate) session_dir: Option<PathBuf>,
     read_only: bool,
+    /// Why UI calls fail in this task instead of waiting on the UI: a prompt
+    /// hint the UI may be waiting for, or a tool guard on a call's hot path.
+    /// Tasks it spawns inherit it.
+    ui_refusal: Option<&'static str>,
 }
 
 impl TaskCell {
@@ -460,6 +479,7 @@ impl TaskCell {
             command_depth: 0,
             session_dir: None,
             read_only: false,
+            ui_refusal: None,
         }
     }
 
@@ -919,6 +939,21 @@ impl TaskScope {
         scope
     }
 
+    /// A scope for a task that ends at `deadline`, whose UI calls fail with
+    /// `refusal`.
+    pub(crate) fn without_ui(lua: &Lua, deadline: Instant, refusal: &'static str) -> Self {
+        let mut cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
+        cell.ui_refusal = Some(refusal);
+        Self::new(lua, cell)
+    }
+
+    /// [`Self::detached`] for a prompt hint's content function.
+    fn prompt_hint(lua: &Lua) -> Self {
+        let scope = Self::detached(lua);
+        lock_cell(&scope.handle).ui_refusal = Some(PROMPT_HINT_ERR);
+        scope
+    }
+
     pub(crate) fn handle(&self) -> &TaskHandle {
         &self.handle
     }
@@ -985,7 +1020,7 @@ pub(crate) async fn run_command_scoped<F: Future>(
     run_scoped(lua, scope, fut).await
 }
 
-async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
+pub(crate) async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
     let handle = Arc::clone(scope.handle());
     let pump = async {
         let mut event_buf = Vec::new();
@@ -1109,6 +1144,12 @@ pub(crate) fn active_task_is_read_only(lua: &Lua) -> bool {
         .is_some_and(|handle| lock_cell(&handle).read_only)
 }
 
+/// Why UI calls fail in the running task, if they do.
+pub(crate) fn active_task_ui_refusal(lua: &Lua) -> Option<&'static str> {
+    lua.app_data_ref::<TaskHandle>()
+        .and_then(|handle| lock_cell(&handle).ui_refusal)
+}
+
 /// Slash-command hops that led to the running task; 0 outside a command
 /// handler, so a keybind or tool calling `caudra.api.run_command` starts fresh.
 pub(crate) fn command_depth(lua: &Lua) -> u8 {
@@ -1120,23 +1161,61 @@ pub(crate) fn command_depth(lua: &Lua) -> u8 {
 /// outside a tool call. Absent on a host that serves the whole process.
 struct HostSessionDir(PathBuf);
 
-/// Runs `f` with `session_dir`, when there is one, as the directory code without a task scope
-/// of its own resolves paths in, such as an autocmd callback.
-fn with_session_dir<R>(lua: &Lua, session_dir: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
-    let Some(dir) = session_dir else {
-        return f();
-    };
-    let host = lua.set_app_data(HostSessionDir(dir));
-    let out = f();
-    match host {
-        Some(host) => {
-            lua.set_app_data(host);
-        }
-        None => {
-            lua.remove_app_data::<HostSessionDir>();
+/// What the autocmd lane works through, in the order the host sent it.
+enum AutocmdJob {
+    Fire {
+        event: String,
+        data: Value,
+        session_dir: Option<PathBuf>,
+    },
+    Settle(flume::Sender<()>),
+}
+
+/// Runs the callbacks of host events one event at a time, so a callback that awaits still
+/// finishes before the next event's callbacks start.
+async fn run_autocmd_lane(lua: Lua, jobs: flume::Receiver<AutocmdJob>) {
+    while let Ok(job) = jobs.recv_async().await {
+        match job {
+            AutocmdJob::Fire {
+                event,
+                data,
+                session_dir,
+            } => {
+                fire_host_autocmd(&lua, &event, &data, session_dir).await;
+                if event == TURN_END {
+                    lua.gc_collect().ok();
+                }
+            }
+            AutocmdJob::Settle(reply) => {
+                let _ = reply.send(());
+            }
         }
     }
-    out
+}
+
+/// Runs each callback of `event` as a task of its own in `session_dir`, so it may await and its
+/// failure stays its own.
+async fn fire_host_autocmd(lua: &Lua, event: &str, data: &Value, session_dir: Option<PathBuf>) {
+    let listeners = take_listeners(lua, event, None);
+    if listeners.is_empty() {
+        return;
+    }
+    let data = json_to_lua(lua, data).unwrap_or(LuaValue::Nil);
+    for Listener {
+        id,
+        plugin,
+        callback,
+    } in listeners
+    {
+        let run = async {
+            let ev = make_ev_table(lua, id, event, None, &data)?;
+            lua.create_thread(callback)?.into_async::<()>(ev)?.await
+        };
+        let scope = TaskScope::in_session(lua, session_dir.clone());
+        if let Err(error) = run_scoped(lua, scope, run).await {
+            tracing::warn!(event, %plugin, error = %strip_traceback(&error), "autocmd callback failed");
+        }
+    }
 }
 
 /// Where a relative path resolves: the session directory of the tool call
@@ -1157,6 +1236,14 @@ pub(crate) fn job_task_id(lua: &Lua) -> Option<u64> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
     let cell = lock_cell(&handle);
     cell.owns_jobs.then_some(cell.id)
+}
+
+/// The `ctx` table a prompt hint's content function receives.
+fn slot_context_table(lua: &Lua, context: &SlotContext) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set(HINT_CONTEXT_MODEL, context.model.as_str())?;
+    table.set(HINT_CONTEXT_MODE, context.mode.name())?;
+    Ok(table)
 }
 
 pub(crate) fn with_task_bufs<R>(lua: &Lua, f: impl FnOnce(&mut BufferStore) -> R) -> R {
@@ -1186,7 +1273,7 @@ pub(crate) fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Opti
 
 pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), mlua::Error> {
     let handle = lua.app_data_ref::<TaskHandle>();
-    let (cancel, live_ctx, command_depth, session_dir) = match &handle {
+    let (cancel, live_ctx, command_depth, session_dir, ui_refusal) = match &handle {
         Some(h) => {
             let cell = lock_cell(h);
             (
@@ -1194,9 +1281,10 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
                 cell.live.clone(),
                 cell.command_depth,
                 cell.session_dir.clone(),
+                cell.ui_refusal,
             )
         }
-        None => (CancelToken::none(), None, 0, None),
+        None => (CancelToken::none(), None, 0, None, None),
     };
 
     let mut task = PendingAsyncTask {
@@ -1207,6 +1295,7 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
         owner: None,
         command_depth,
         session_dir,
+        ui_refusal,
     };
 
     if let Some(h) = &handle {
@@ -1363,6 +1452,7 @@ pub(crate) struct PendingAsyncTask {
     pub owner: Option<Arc<BufsClaim>>,
     pub command_depth: u8,
     pub session_dir: Option<PathBuf>,
+    pub ui_refusal: Option<&'static str>,
 }
 
 /// Shared ownership of a task's `bufs`: the scope holds one clone, each
@@ -1404,7 +1494,7 @@ impl SpawnQueue {
 /// its own, because a task parked in an await runs no Lua to interrupt and
 /// renews its grace at every yield. `or`, not `race`: a handler that
 /// finished in the same slice deserves to have its result reported.
-async fn until_abandoned(
+pub(crate) async fn until_abandoned(
     fut: impl Future<Output = Result<LuaValue, mlua::Error>>,
     handle: &TaskHandle,
 ) -> Result<LuaValue, mlua::Error> {
@@ -1473,6 +1563,7 @@ fn spawn_async_task(
         let mut cell = TaskCell::new(task.cancel.clone(), task.deadline, task.live_ctx.clone());
         cell.command_depth = task.command_depth;
         cell.session_dir = task.session_dir.clone();
+        cell.ui_refusal = task.ui_refusal;
         let scope = TaskScope::new(&lua, cell);
         let handle = Arc::clone(scope.handle());
         let result = scope
@@ -1613,6 +1704,9 @@ impl LuaRuntime {
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
+        let guards = ToolGuards::default();
+        plugin_rules.set_guard(Arc::new(guards.answered_by(tx.clone())));
+        lua.set_app_data(guards);
         if let Some(dir) = session_dir {
             lua.set_app_data(HostSessionDir(dir));
         }
@@ -1692,6 +1786,13 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SlotStore>() {
             store.clear_plugin(name);
         }
+        if let Some(mut guards) = self.lua.app_data_mut::<ToolGuards>() {
+            for key in guards.clear_plugin(name) {
+                if let Err(e) = self.lua.remove_registry_value(key) {
+                    tracing::warn!(plugin = name, error = %e, "failed to drop tool guard key");
+                }
+            }
+        }
         if let Some(keys) = self.plugins.borrow_mut().remove(name) {
             for (_, tk) in keys {
                 if let Err(e) = self.lua.remove_registry_value(tk.handler) {
@@ -1753,17 +1854,23 @@ impl LuaRuntime {
         plugin: &str,
         func: Function,
         config: &AgentConfig,
+        context: &SlotContext,
     ) -> Option<String> {
-        let config = match self.lua.to_value(config) {
-            Ok(config) => config,
+        let args = self
+            .lua
+            .to_value(config)
+            .and_then(|config| Ok((config, slot_context_table(&self.lua, context)?)));
+        let args = match args {
+            Ok(args) => args,
             Err(e) => {
-                tracing::warn!(plugin, error = %e, "failed to serialize prompt hint config");
+                tracing::warn!(plugin, error = %e, "failed to build prompt hint arguments");
                 return None;
             }
         };
-        let result: mlua::Result<LuaValue> = run_detached(&self.lua, async {
+        let scope = TaskScope::prompt_hint(&self.lua);
+        let result: mlua::Result<LuaValue> = run_scoped(&self.lua, scope, async {
             let thread = self.lua.create_thread(func)?;
-            thread.into_async::<LuaValue>(config)?.await
+            thread.into_async::<LuaValue>(args)?.await
         })
         .await;
         match result {
@@ -1780,7 +1887,11 @@ impl LuaRuntime {
         }
     }
 
-    async fn collect_prompt_slots(&self, config: &AgentConfig) -> ResolvedSlots {
+    async fn collect_prompt_slots(
+        &self,
+        config: &AgentConfig,
+        context: &SlotContext,
+    ) -> ResolvedSlots {
         struct Pending {
             plugin: Arc<str>,
             prompts: Option<Vec<PromptId>>,
@@ -1825,7 +1936,8 @@ impl LuaRuntime {
             let content = match item.content {
                 PendingContent::Static(s) => Some(s),
                 PendingContent::Callback(func) => {
-                    self.run_hint_callback(&item.plugin, func, config).await
+                    self.run_hint_callback(&item.plugin, func, config, context)
+                        .await
                 }
             };
             let Some(content) = content else { continue };
@@ -2642,7 +2754,7 @@ async fn dispatch_async(
     }
 }
 
-fn strip_traceback(err: &mlua::Error) -> String {
+pub(crate) fn strip_traceback(err: &mlua::Error) -> String {
     match err {
         mlua::Error::CallbackError { cause, .. } => {
             let mut inner = cause;
@@ -2906,6 +3018,7 @@ pub(crate) struct LuaThread {
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
+    pub registry: Arc<ToolRegistry>,
 }
 
 /// How many Lua runtimes this process has started, so a test can prove a path
@@ -2917,12 +3030,16 @@ pub fn spawned_runtimes() -> u64 {
 
 /// Lua lives on its own OS thread (no Send needed). `smol::block_on`
 /// drives async, load/clear requests wait for in-flight tools.
+///
+/// `ui` says an interactive UI drains `ui_action_rx`. Without one, UI calls
+/// fail at once instead of waiting for an answer that never comes.
 pub fn spawn(
     registry: Arc<ToolRegistry>,
     lib: &'static Dir<'static>,
     jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
     session_dir: Option<PathBuf>,
+    ui: bool,
 ) -> Result<LuaThread, PluginError> {
     SPAWNED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = flume::unbounded::<Request>();
@@ -2935,16 +3052,17 @@ pub fn spawn(
     let (command_writer, command_reader) = LuaCommandWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
+    let thread_registry = Arc::clone(&registry);
 
     let handle = thread::Builder::new()
         .name("caudra-lua".to_owned())
         .spawn(move || {
             let mut rt = match LuaRuntime::new(
-                registry,
+                thread_registry,
                 tx_clone,
                 shutdown_thread,
                 lib,
-                Some(ui_action_tx),
+                ui.then_some(ui_action_tx),
                 command_writer,
                 keymap_writer,
                 hint_writer,
@@ -2988,6 +3106,8 @@ pub fn spawn(
                 })
                 .detach();
             }
+            let (autocmd_tx, autocmd_rx) = flume::unbounded();
+            ex.spawn(run_autocmd_lane(rt.lua.clone(), autocmd_rx)).detach();
             let gate = Rc::new(InflightGate::new(rt.lua.clone()));
             let restores = Rc::new(RestoreTracker::default());
             let spawn_rx = rt
@@ -3203,9 +3323,20 @@ pub fn spawn(
                             let res = rt.run_init_lua(&source, &source_name, plugin_dir, rule_policy, local_source).await;
                             let _ = reply.send(res);
                         }
-                        Request::CollectPromptSlots { config, reply } => {
-                            let slots = rt.collect_prompt_slots(&config).await;
+                        Request::CollectPromptSlots {
+                            config,
+                            context,
+                            reply,
+                        } => {
+                            let slots = rt.collect_prompt_slots(&config, &context).await;
                             let _ = reply.send(slots);
+                        }
+                        Request::RunToolGuards { call, reply } => {
+                            let lua = rt.lua.clone();
+                            ex.spawn(async move {
+                                let _ = reply.send(run_tool_guards(&lua, &call).await);
+                            })
+                            .detach();
                         }
                         Request::RestoreToolAsync { item, event_tx } => {
                             spawn_restore(&ex, &gate, &restores, &rt, *item, event_tx);
@@ -3261,13 +3392,14 @@ pub fn spawn(
                             data,
                             session_dir,
                         } => {
-                            let data = json_to_lua(&rt.lua, &data).unwrap_or(LuaValue::Nil);
-                            with_session_dir(&rt.lua, session_dir, || {
-                                crate::api::autocmd::dispatch(&rt.lua, &event, None, data);
+                            let _ = autocmd_tx.send(AutocmdJob::Fire {
+                                event,
+                                data,
+                                session_dir,
                             });
-                            if event == TURN_END_EVENT {
-                                rt.lua.gc_collect().ok();
-                            }
+                        }
+                        Request::SettleAutocmds { reply } => {
+                            let _ = autocmd_tx.send(AutocmdJob::Settle(reply));
                         }
                         Request::Describe {
                             plugin,
@@ -3358,12 +3490,14 @@ pub fn spawn(
         keymap_reader,
         hint_reader,
         ui_action_rx,
+        registry,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::r#fn::StdinMode;
     use crate::api::tool::ToolCallReply;
     use caudra_agent::cancel::CancelTrigger;
     use futures_lite::future::poll_once;
@@ -3453,6 +3587,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
             store
@@ -3466,6 +3601,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
         });
@@ -3801,6 +3937,7 @@ mod tests {
             owner: None,
             command_depth: 0,
             session_dir: None,
+            ui_refusal: None,
         }
     }
 
@@ -4075,6 +4212,7 @@ mod tests {
                     None,
                     Some(exit),
                     false,
+                    StdinMode::Null,
                 )
                 .unwrap();
         });
@@ -4388,6 +4526,7 @@ mod tests {
             owner: None,
             command_depth: 0,
             session_dir: None,
+            ui_refusal: None,
         };
 
         let ex = Rc::new(smol::LocalExecutor::new());
@@ -4447,6 +4586,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    StdinMode::Null,
                 )
             })
             .unwrap();

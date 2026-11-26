@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
-    PermissionAuthorityProfile, PermissionExecutorKind, PermissionResource, PermissionRisk,
-    PermissionSubject, RemotePermissionIdentity,
+    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
+    PermissionRisk, PermissionSubject, RemotePermissionIdentity,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -804,6 +804,17 @@ impl RegisteredTool {
             && self.is_audited_host()
     }
 
+    /// Whether the user vouched in /permissions that this external plugin
+    /// tool changes nothing, which admits it where reads run. Its effect,
+    /// rules and prompts stay as it registered them.
+    pub fn vouched_read_only(&self, permissions: &PermissionManager) -> bool {
+        matches!(self.source, ToolSource::Lua { bundled: false, .. })
+            && self
+                .source
+                .permission_identity(self.name(), None)
+                .is_some_and(|(subject, _)| permissions.vouches_read_only(&subject))
+    }
+
     fn is_audited_host(&self) -> bool {
         matches!(
             self.source,
@@ -1155,6 +1166,15 @@ impl ToolRegistry {
             .unwrap_or_else(|| name.to_owned())
     }
 
+    pub fn lua_tool_names(&self) -> Vec<String> {
+        self.tools
+            .load()
+            .iter()
+            .filter(|t| matches!(t.source, ToolSource::Lua { .. }))
+            .map(|t| t.name().to_owned())
+            .collect()
+    }
+
     pub fn names(&self) -> Vec<Arc<str>> {
         self.tools
             .load()
@@ -1496,6 +1516,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
+            permissions: None,
         };
         let vars = Vars::new();
         let defs = reg.definitions(&vars, &ctx, false);
@@ -1665,6 +1686,7 @@ mod tests {
             let ctx = DescriptionContext {
                 filter: &filter,
                 audience,
+                permissions: None,
             };
             reg.definitions(&vars, &ctx, false)
                 .as_array()
@@ -1759,6 +1781,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
+            permissions: None,
         };
         let names: Vec<_> = reg
             .definitions(&Vars::new(), &ctx, false)
@@ -1801,6 +1824,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &crate::tools::ToolFilter::All,
             audience: ToolAudience::RESEARCH_SUB,
+            permissions: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);
@@ -1826,6 +1850,7 @@ mod tests {
         let ctx = DescriptionContext {
             filter: &filter,
             audience: ToolAudience::MAIN,
+            permissions: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);

@@ -76,7 +76,8 @@ import { baseName } from "@/lib/paths"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import { NO_PROJECTS } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
-import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
+import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
+import { MODE_TONES } from "#web/sessions/session-row"
 import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
@@ -191,6 +192,7 @@ export function useTabFace(tab: CenterTab): TabFace {
     tab.kind === "browser" || tab.kind === "browser-new" ? (projectsOf(state, tab.node)?.find((project) => project.id === tab.project)?.root ?? null) : null
   )
   const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
+  const mode = useApp((state) => (tab.kind === "chat" ? sessionMode(state, tab.session) : "build"))
   const scopeName = useApp((state) => (tab.kind === "home" && state.group !== null ? baseName(state.group.root) : null))
   const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useApp((state) =>
@@ -207,7 +209,12 @@ export function useTabFace(tab: CenterTab): TabFace {
       return { icon: <HouseIcon aria-hidden />, label: HOME_LABEL, data: { "data-testid": "home-tab" }, place: [scopeName] }
     case "chat":
       return {
-        icon: pill === "working" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <MessageSquareIcon aria-hidden />,
+        icon:
+          pill === "working" ? (
+            <LoaderCircleIcon aria-hidden className={cn(MODE_TONES[mode], "animate-spin motion-reduce:animate-none")} />
+          ) : (
+            <MessageSquareIcon aria-hidden />
+          ),
         label: sessionTitle({ title: chatTitle }),
         title: [chatTitle || UNTITLED_SESSION, machine, chatCwd].filter((line) => line !== null).join("\n"),
         extra: (
