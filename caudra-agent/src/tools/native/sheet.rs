@@ -1336,6 +1336,15 @@ try {
     const NOTES_A1: &str = "Notes!A1";
     const NOTES_A2: &str = "Notes!A2";
     const NOTES_A1_A2: &str = "Notes!A1:A2";
+    /// A workbook's sheets that the other side renames before it puts [`NOTES`] first.
+    const DRAFTS: [&str; 4] = [Q1, "Draft 1", "Draft 2", "Draft 3"];
+    /// Sheets the other side adds before it puts [`NOTES`] first, more than a diff has room to
+    /// name.
+    const CROWDING_SHEETS: usize = 100;
+    /// What the names of renamed and added sheets start with, before the digits that make them as
+    /// long as a sheet's name may be.
+    const RENAMED_PREFIX: &str = "Renamed forecast ";
+    const ADDED_PREFIX: &str = "Added forecast ";
     /// A cell without a sheet name.
     const A1: &str = "A1";
     const MINE: &str = "mine";
@@ -2260,11 +2269,34 @@ try {
         assert_eq!(project.values("Q1!B4:B5"), json!([[310.0], [1560.0]]));
     }
 
+    /// Renames the sheets after [`Q1`] in [`DRAFTS`] and adds [`CROWDING_SHEETS`] more, each
+    /// named as long as a sheet's name may be, so that their lines alone outgrow a diff, then
+    /// puts [`NOTES`] first.
+    fn crowd_then_put_notes_first(model: &mut Model<'static>) {
+        let longest = |prefix: &str, index: usize| {
+            format!(
+                "{prefix}{index:0>digits$}",
+                digits = MAX_NEW_SHEET_NAME_CHARS - prefix.len()
+            )
+        };
+        for (index, draft) in DRAFTS.iter().skip(1).enumerate() {
+            model
+                .rename_sheet(draft, &longest(RENAMED_PREFIX, index))
+                .unwrap();
+        }
+        for index in 0..CROWDING_SHEETS {
+            model.add_sheet(&longest(ADDED_PREFIX, index)).unwrap();
+        }
+        model.insert_sheet(NOTES, 0, None).unwrap();
+    }
+
     /// The other side put another sheet first, one it added or one it moved there, and filled
     /// its `A1`: an edit of `A1` without a sheet name still lands in the sheet the agent saw
-    /// first, and the call and the turn start both tell which sheet is first now.
+    /// first, and the call and the turn start both tell which sheet is first now, however many
+    /// lines the other changes take.
     #[test_case(&[Q1], |model| model.insert_sheet(NOTES, 0, None).unwrap() ; "a_sheet_added_first")]
     #[test_case(&[Q1, NOTES], |model| model.move_sheet(1, 0).unwrap() ; "the_sheets_reordered")]
+    #[test_case(&DRAFTS, crowd_then_put_notes_first ; "a_sheet_added_first_behind_more_lines_than_a_diff_shows")]
     fn an_edit_without_a_sheet_name_keeps_to_the_sheet_seen_first(
         sheets: &[&str],
         arrange: fn(&mut Model<'static>),

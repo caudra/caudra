@@ -240,6 +240,10 @@ impl BookDiff {
     pub fn render(&self, heading: &str, path: &str) -> String {
         let mut text = format!("{heading}\n{DATA_NOTE}\n");
         let mut budget = Budget::after(&text);
+        if let Some(name) = &self.first_now {
+            let name = named(&shown_sheet(name));
+            budget.summary(&mut text, format!("Sheet {name} {FIRST_NOW}"));
+        }
         for (old, new) in &self.renamed {
             let (old, new) = (quoted(&shown_sheet(old)), quoted(&shown_sheet(new)));
             budget.summary(&mut text, format!("Sheet {old} renamed to {new}"));
@@ -263,10 +267,6 @@ impl BookDiff {
                 &mut text,
                 format!("{sheets} {before} became {now}, {UNFOLLOWED}"),
             );
-        }
-        if let Some(name) = &self.first_now {
-            let name = named(&shown_sheet(name));
-            budget.summary(&mut text, format!("Sheet {name} {FIRST_NOW}"));
         }
         let mut values = Vec::new();
         let mut omitted: Vec<(String, usize, Rect)> = Vec::new();
@@ -1234,7 +1234,7 @@ pub(crate) mod tests {
 
     #[test_case("Q1", "Data2", 1, &[r#"Sheet "Q1" renamed to "Data2""#, r#"Data2!A1 "a" → "b""#] ; "by_the_id_a_rename_keeps")]
     #[test_case("Ä", "ä", 2, &[r#"Sheet "Ä" renamed to "ä""#, r#""'ä'!A1" "a" → "b""#] ; "by_a_name_in_another_case_of_a_letter_outside_ascii")]
-    #[test_case("Q1", "Data2", 2, &[r#"Sheet "Data2" added"#, r#"Sheet "Q1" removed"#, "Sheet Data2 is first now, so an address without a sheet name means it"] ; "neither_by_name_nor_by_id")]
+    #[test_case("Q1", "Data2", 2, &["Sheet Data2 is first now, so an address without a sheet name means it", r#"Sheet "Data2" added"#, r#"Sheet "Q1" removed"#] ; "neither_by_name_nor_by_id")]
     fn a_sheet_is_followed_across_versions(
         name: &str,
         new_name: &str,
@@ -1280,8 +1280,8 @@ pub(crate) mod tests {
         assert_eq!(
             changes.render(HEADING, PATH),
             body(&[
-                &format!("{became}, {UNFOLLOWED}"),
                 &format!("Sheet Notes {FIRST_NOW}"),
+                &format!("{became}, {UNFOLLOWED}"),
             ])
         );
         assert_eq!(changes.first, None);
