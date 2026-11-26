@@ -6,7 +6,7 @@ import { emit, flush, type Ctx } from "@/chat/machine/ctx"
 import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { handleLink } from "@/chat/machine/links"
-import { handleLoad, openSession, shownPlacement } from "@/chat/machine/loads"
+import { followServer, handleLoad, openSession } from "@/chat/machine/loads"
 import { adoptHeld } from "@/chat/machine/outbox"
 import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
 import { reconcileSockets } from "@/chat/machine/sockets"
@@ -14,17 +14,6 @@ import { reconcileSockets } from "@/chat/machine/sockets"
 export interface Updated {
   model: ChatModel
   effects: readonly Effect[]
-}
-
-/** Routes each loaded session to the process the status says holds it,
- * once it is known, unless that process is offline. */
-function routeOwners(ctx: Ctx) {
-  for (const session of Object.values(ctx.m.sessions)) {
-    const status = ctx.world.statuses[session.id]
-    const owner = status?.held_by
-    if (!owner || status.offline || session.instance !== undefined) continue
-    openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance }, shownPlacement(ctx, session.id))
-  }
 }
 
 /** Loads, in the background, each session a held prompt waits for that the
@@ -55,7 +44,7 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   const ctx: Ctx = { m: { ...model }, world, fx: [], now, urgent: false }
   if (msg.type === "FlushDue") flush(ctx)
   else if (msg.type === "WorldChanged") {
-    routeOwners(ctx)
+    for (const sessionId in ctx.m.sessions) followServer(ctx, sessionId)
     openHeld(ctx)
   } else if (msg.type === "AdoptedHeld") {
     adoptHeld(ctx, msg.prompts)

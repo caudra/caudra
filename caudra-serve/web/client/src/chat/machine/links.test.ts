@@ -33,6 +33,7 @@ import {
   SELF,
   selfReady,
   SESSION,
+  shownSession,
   staysPut,
   world,
 } from "@/chat/machine/fixtures"
@@ -391,6 +392,59 @@ test("an instance that comes back opens its socket again and loads its sessions"
     effects.resolve("AskDirectory", ({ restoration }) => ({ type: "DirectoryAnswered", restoration, cwd: null })),
     effects.expect("Load", { key: LINKED_KEY, channel: 2, sessionId: SESSION, cwd: DIR }),
     effects.ignore("RefreshProjects")
+  )
+})
+
+const RESTARTED_TUI = {
+  nodeListing: listing(linkedNode([instanceRow(SECOND_INSTANCE, { process_kind: "tui", pid: 2 })])),
+  statuses: { [SESSION]: heldBy(SESSION, LINKED, SECOND_INSTANCE) },
+}
+
+test("a session whose TUI restarted as another instance loads there", () => {
+  chatStory(
+    given({}, TWO_TUIS),
+    ...linkedReady(SESSION, INSTANCE),
+    world(RESTARTED_TUI),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    opens(SECOND_KEY),
+    staysPut(SESSION),
+    effects.expect("Load", { key: SECOND_KEY, channel: 2, sessionId: SESSION }),
+    effects.ignore("RefreshProjects"),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: SECOND_INSTANCE, readiness: "loading" }))
+  )
+})
+
+test("a saved session of an instance that is gone loads where the status says it is held now", () => {
+  chatStory(
+    given({}, RESTARTED_TUI),
+    message({ type: "OpenedSaved", session: { ...shownSession(SESSION, LINKED, INSTANCE), readiness: "ready" } }),
+    opens(SECOND_KEY),
+    staysPut(SESSION),
+    effects.expect("Load", { key: SECOND_KEY, sessionId: SESSION }),
+    effects.ignore("RefreshProjects"),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ instance: SECOND_INSTANCE, readiness: "loading" }))
+  )
+})
+
+test("a session whose TUI quit loads on the server, which serves it now", () => {
+  chatStory(
+    given({}, TWO_TUIS),
+    ...linkedReady(SESSION, INSTANCE),
+    world({ ...ONLINE, nodeListing: RESTARTED_TUI.nodeListing, statuses: { [SESSION]: { ...heldBy(SESSION, SELF, INSTANCE), held_by: undefined, holder: "server" } } }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    opens(SELF),
+    effects.ignore("SetServerFeatures"),
+    staysPut(SESSION),
+    effects.expect("Load", { key: SELF, sessionId: SESSION }),
+    effects.ignore("RefreshProjects"),
+    model((current) => {
+      expect(current.sessions[SESSION]).toMatchObject({ node: SELF, readiness: "loading" })
+      expect(current.sessions[SESSION]?.instance).toBeUndefined()
+    })
   )
 })
 
