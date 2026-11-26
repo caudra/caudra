@@ -15,6 +15,7 @@ use super::{MAX_CELLS, MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError
 
 const TABLES: &str = "tables";
 const DATA_VALIDATION: &str = "data validation";
+const WORKBOOK_PROTECTION: &str = "workbook protection";
 
 /// A feature IronCalc does not write back that lives in parts of its own: found by the path
 /// prefixes its parts usually have, and wherever they live by the relationship types and content
@@ -42,16 +43,6 @@ const DROPPED_PARTS: &[DroppedPart] = &[
         types: &[
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml",
-        ],
-    },
-    DroppedPart {
-        feature: "drawings and images",
-        prefixes: &["xl/drawings/"],
-        types: &[
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing",
-            "application/vnd.openxmlformats-officedocument.drawing+xml",
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing",
-            "application/vnd.openxmlformats-officedocument.vmlDrawing",
         ],
     },
     DroppedPart {
@@ -213,6 +204,37 @@ const DROPPED_PARTS: &[DroppedPart] = &[
         ],
     },
 ];
+/// Drawings, found as the parts above are. They count only once a part of theirs places
+/// something on a sheet, since a program may write an empty drawing part for every sheet.
+const DRAWINGS: DroppedPart = DroppedPart {
+    feature: "drawings and images",
+    prefixes: &["xl/drawings/"],
+    types: &[
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing",
+        "application/vnd.openxmlformats-officedocument.drawing+xml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing",
+        "application/vnd.openxmlformats-officedocument.vmlDrawing",
+    ],
+};
+/// The elements of a drawing part that place something on a sheet: DrawingML's anchors,
+/// including those of a chart's drawing, and VML's shapes.
+const DRAWN: &[&str] = &[
+    "twoCellAnchor",
+    "oneCellAnchor",
+    "absoluteAnchor",
+    "relSizeAnchor",
+    "absSizeAnchor",
+    "shape",
+    "rect",
+    "roundrect",
+    "oval",
+    "line",
+    "polyline",
+    "curve",
+    "arc",
+    "image",
+    "group",
+];
 /// The part that gives every other part its content type, by its name or by its extension.
 const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
 /// The extension of the parts that list the relationships of another.
@@ -246,6 +268,12 @@ const WORKSHEET_TYPE: &str = "worksheet";
 /// Where a relationship's target is found unless it starts at the archive's root.
 const TARGET_BASE: &str = "xl/";
 const ROOT: char = '/';
+const SEPARATOR: &str = "/";
+/// The folder holding the relationships of the parts in the folder above it, and the segments of
+/// a path naming the folder they are in and the one above.
+const RELATIONSHIPS_FOLDER: &str = "_rels/";
+const CURRENT_FOLDER: &str = ".";
+const PARENT_FOLDER: &str = "..";
 /// Elements of a worksheet whose feature IronCalc does not write back, by local name under any
 /// namespace prefix, so an extension's form such as `x14:dataValidations` counts too.
 const DROPPED_SHEET_ELEMENTS: &[(&str, &str)] = &[
@@ -253,20 +281,24 @@ const DROPPED_SHEET_ELEMENTS: &[(&str, &str)] = &[
     ("autoFilter", "filters"),
     ("dataValidations", DATA_VALIDATION),
     ("sparklineGroups", "sparklines"),
-    ("sheetProtection", "sheet protection"),
     ("protectedRanges", "protected ranges"),
     ("scenarios", "scenarios"),
 ];
+/// Settings of a worksheet that IronCalc does not write back, by element and attribute. A sheet
+/// is protected only once its protection sets `sheet`.
+const DROPPED_SHEET_SETTINGS: &[(&str, &str, &str)] =
+    &[("sheetProtection", "sheet", "sheet protection")];
 /// Elements of the workbook part whose feature IronCalc does not write back.
-const DROPPED_BOOK_ELEMENTS: &[(&str, &str)] = &[
-    ("workbookProtection", "workbook protection"),
-    ("fileSharing", "write protection"),
-];
+const DROPPED_BOOK_ELEMENTS: &[(&str, &str)] = &[("fileSharing", "write protection")];
 /// Settings of the workbook part that IronCalc neither reads nor writes back, by element and
-/// attribute: once set, each changes what the cells compute or show.
+/// attribute: once set, each changes what the cells compute or show, or locks the workbook.
+/// LibreOffice writes a `workbookProtection` that sets none of its locks into every workbook.
 const DROPPED_BOOK_SETTINGS: &[(&str, &str, &str)] = &[
     ("workbookPr", "date1904", "the 1904 date system"),
     ("calcPr", "iterate", "iterative calculation"),
+    ("workbookProtection", "lockStructure", WORKBOOK_PROTECTION),
+    ("workbookProtection", "lockWindows", WORKBOOK_PROTECTION),
+    ("workbookProtection", "lockRevision", WORKBOOK_PROTECTION),
 ];
 /// The values that set a boolean attribute.
 const SET: &[&str] = &["1", "true"];
@@ -278,10 +310,10 @@ const ARRAY_FORMULA: &str = "array";
 const SPILL_RANGE: &str = "ref";
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
-/// each once, in the order first met. A formula of a worksheet or a defined name past Excel's
-/// limits refuses the workbook before IronCalc makes any of them, as do two sheets loaded from
-/// one part, and worksheets holding more than [`MAX_CELLS`] cells or array formulas filling more.
-/// Runs in the engine's process only: another asks
+/// each once, in the order first met, drawings last. A formula of a worksheet or a defined name
+/// past Excel's limits refuses the workbook before IronCalc makes any of them, as do two sheets
+/// loaded from one part, and worksheets holding more than [`MAX_CELLS`] cells or array formulas
+/// filling more. Runs in the engine's process only: another asks
 /// [`Engine::inspect`](super::engine::Engine::inspect).
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -300,6 +332,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     let sheet_parts: HashSet<&str> = worksheets.values().map(String::as_str).collect();
     let mut loaded = HashSet::new();
     let mut dropped = Vec::new();
+    let mut drawings = HashSet::new();
     let mut names = Vec::with_capacity(archive.len());
     let mut content_types = ContentTypes::default();
     let mut unpacked = 0u64;
@@ -347,10 +380,16 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
                 }
                 if relationships {
                     each_element(&name, markup.as_slice(), |element| {
-                        if element.local_name().as_ref() == RELATIONSHIP
-                            && let Some(kind) = attribute(&name, element, RELATIONSHIP_TYPE)?
-                        {
-                            note_type(&mut dropped, &kind);
+                        if element.local_name().as_ref() != RELATIONSHIP {
+                            return Ok(());
+                        }
+                        match attribute(&name, element, RELATIONSHIP_TYPE)? {
+                            Some(kind) if DRAWINGS.declares(&kind) => {
+                                let target = attribute(&name, element, RELATIONSHIP_TARGET)?;
+                                drawings.insert(target_part(&name, &target.unwrap_or_default()));
+                            }
+                            Some(kind) => note_type(&mut dropped, &kind),
+                            None => {}
                         }
                         Ok(())
                     })?;
@@ -366,20 +405,41 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
         if unpacked > MAX_UNPACKED_BYTES {
             return Err(SheetError::Unpacked);
         }
-        for held in DROPPED_PARTS
-            .iter()
-            .filter(|held| held.prefixes.iter().any(|prefix| name.starts_with(prefix)))
-        {
+        if DRAWINGS.holds(&name) && !relationships {
+            drawings.insert(name.to_ascii_lowercase());
+        }
+        for held in DROPPED_PARTS.iter().filter(|held| held.holds(&name)) {
             note(&mut dropped, held.feature);
         }
         names.push(name);
     }
     for name in &names {
-        if let Some(kind) = content_types.of(name) {
-            note_type(&mut dropped, kind);
+        match content_types.of(name) {
+            Some(kind) if DRAWINGS.declares(kind) => {
+                drawings.insert(name.to_ascii_lowercase());
+            }
+            Some(kind) => note_type(&mut dropped, kind),
+            None => {}
         }
     }
+    if !drawings.is_empty() && anything_drawn(&mut archive, &names, &drawings)? {
+        note(&mut dropped, DRAWINGS.feature);
+    }
     Ok(dropped)
+}
+
+impl DroppedPart {
+    /// Whether the part named `name` is where this feature's parts usually are.
+    fn holds(&self, name: &str) -> bool {
+        self.prefixes.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// Whether `kind` is a relationship type or a content type of this feature's parts.
+    fn declares(&self, kind: &str) -> bool {
+        self.types
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(kind))
+    }
 }
 
 /// The content types `[Content_Types].xml` gives parts: by name, else by extension. Both are
@@ -430,12 +490,76 @@ fn extension(name: &str) -> Option<&str> {
 
 /// Notes the feature whose parts have the relationship or content type `kind`.
 fn note_type(dropped: &mut Vec<&'static str>, kind: &str) {
-    if let Some(held) = DROPPED_PARTS.iter().find(|held| {
-        held.types
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(kind))
-    }) {
+    if let Some(held) = DROPPED_PARTS.iter().find(|held| held.declares(kind)) {
         note(dropped, held.feature);
+    }
+}
+
+/// The part, in ASCII lowercase, that a relationship of the relationships part `relationships`
+/// names by `target`. A target starting with `/` starts at the archive's root, and any other
+/// at the folder holding the `_rels` folder of `relationships`.
+fn target_part(relationships: &str, target: &str) -> String {
+    let folder = match target.starts_with(ROOT) {
+        true => "",
+        false => relationships
+            .rsplit_once(RELATIONSHIPS_FOLDER)
+            .map_or("", |(folder, _)| folder),
+    };
+    let mut segments = Vec::new();
+    for segment in folder.split(ROOT).chain(target.split(ROOT)) {
+        match segment {
+            "" | CURRENT_FOLDER => {}
+            PARENT_FOLDER => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    segments.join(SEPARATOR).to_ascii_lowercase()
+}
+
+/// Whether a part that `drawings` names, in ASCII lowercase, places something on a sheet.
+/// `names` names the parts of `archive` in order. A drawing none of them names counts too, as
+/// what it would draw is unknown.
+fn anything_drawn(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    names: &[String],
+    drawings: &HashSet<String>,
+) -> Result<bool, SheetError> {
+    let mut missing: HashSet<&str> = drawings.iter().map(String::as_str).collect();
+    for (index, name) in names.iter().enumerate() {
+        let name = name.to_ascii_lowercase();
+        if !drawings.contains(&name) {
+            continue;
+        }
+        missing.remove(name.as_str());
+        let part = archive
+            .by_index(index)
+            .map_err(|error| SheetError::Archive(error.to_string()))?;
+        if draws(BufReader::new(part.take(MAX_UNPACKED_BYTES))) {
+            return Ok(true);
+        }
+    }
+    Ok(!missing.is_empty())
+}
+
+/// Whether the drawing part holding `markup` places something on a sheet. Markup that does not
+/// read counts, as what it would draw is unknown.
+fn draws(markup: impl BufRead) -> bool {
+    let mut reader = Reader::from_reader(markup);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Eof) => return false,
+            Ok(Event::Start(element) | Event::Empty(element))
+                if DRAWN.contains(&element.local_name().as_ref()) =>
+            {
+                return true;
+            }
+            Ok(_) => {}
+            Err(_) => return true,
+        }
     }
 }
 
@@ -565,17 +689,14 @@ fn note(dropped: &mut Vec<&'static str>, feature: &'static str) {
 fn note_element(dropped: &mut Vec<&'static str>, element: &BytesStart, worksheet: bool) {
     let local = element.local_name();
     let local = local.as_ref();
-    let elements = match worksheet {
-        true => DROPPED_SHEET_ELEMENTS,
-        false => DROPPED_BOOK_ELEMENTS,
+    let (elements, settings) = match worksheet {
+        true => (DROPPED_SHEET_ELEMENTS, DROPPED_SHEET_SETTINGS),
+        false => (DROPPED_BOOK_ELEMENTS, DROPPED_BOOK_SETTINGS),
     };
     if let Some((_, feature)) = elements.iter().find(|(name, _)| *name == local) {
         note(dropped, feature);
     }
-    for (_, setting, feature) in DROPPED_BOOK_SETTINGS
-        .iter()
-        .filter(|(owner, _, _)| !worksheet && *owner == local)
-    {
+    for (_, setting, feature) in settings.iter().filter(|(owner, _, _)| *owner == local) {
         let set = element.attributes().flatten().any(|attribute| {
             attribute.key.local_name().as_ref() == *setting
                 && attribute
@@ -636,6 +757,29 @@ pub(super) mod tests {
     const NAME: &str = "workbook";
     const LOCALE: &str = "en";
     const TIMEZONE: &str = "UTC";
+    const DRAWING_PART: &str = "xl/drawings/drawing1.xml";
+    /// The drawing part as the relationship of the sheet drawn on names it, and one the archive
+    /// lacks.
+    const DRAWING_TARGET: &str = "../drawings/drawing1.xml";
+    const LACKING_DRAWING_TARGET: &str = "../drawings/drawing9.xml";
+    /// Where a drawing is outside `xl/drawings/`, as its sheet's relationship names it in another
+    /// case, and as a part.
+    const MOVED_DRAWING_TARGET: &str = "../other/Drawing1.xml";
+    const MOVED_DRAWING_PART: &str = "xl/other/drawing1.xml";
+    const DRAWING_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
+    const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
+    /// A drawing part with nothing on it, which Google Sheets may write for every sheet.
+    const EMPTY_DRAWING: &str = "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>";
+    /// A drawing part placing an image over `B2`.
+    const IMAGE_DRAWING: &str = "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx=\"952500\" cy=\"952500\"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"2\" name=\"Picture 1\"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"rId1\"/></xdr:blipFill><xdr:spPr/></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>";
+    const VML_PART: &str = "xl/drawings/vmlDrawing1.vml";
+    /// A VML drawing holding its layout and the type of a note's shape, but no shape.
+    const EMPTY_VML: &str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"1\"/></o:shapelayout><v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype></xml>";
+    /// A VML drawing holding the shape of a note on `A1`.
+    const NOTE_VML: &str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><v:shape id=\"_x0000_s1025\" type=\"#_x0000_t202\"><x:ClientData ObjectType=\"Note\"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>";
+    const COMMENTS_PART: &str = "xl/comments1.xml";
+    const COMMENTS: &str = "comments";
 
     /// An archive holding `parts`, each a name and its contents.
     pub fn archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -713,7 +857,7 @@ pub(super) mod tests {
     }
 
     #[test_case(&[("xl/workbook.xml", b"<workbook/>")], &[] ; "plain")]
-    #[test_case(&[("xl/charts/chart1.xml", b"<c/>"), ("xl/drawings/drawing1.xml", b"<d/>")], &["charts", "drawings and images"] ; "chart")]
+    #[test_case(&[("xl/charts/chart1.xml", b"<c/>"), (DRAWING_PART, b"<xdr:wsDr><xdr:twoCellAnchor/></xdr:wsDr>")], &["charts", DRAWINGS.feature] ; "chart")]
     #[test_case(&[("xl/vbaProject.bin", b"\0")], &["macros"] ; "macros")]
     #[test_case(&[("xl/pivotTables/p1.xml", b"<p/>"), ("xl/pivotCache/c1.xml", b"<c/>")], &["pivot tables"] ; "pivot_named_once")]
     #[test_case(&[("xl/tables/table1.xml", b"<table/>")], &[TABLES] ; "a_table")]
@@ -724,12 +868,20 @@ pub(super) mod tests {
     #[test_case(&[(SHEET_PART, b"<x:worksheet><x:dataValidations count=\"1\"/></x:worksheet>")], &[DATA_VALIDATION] ; "validation_under_a_prefix")]
     #[test_case(&[(SHEET_PART, b"<worksheet><extLst><ext><x14:sparklineGroups/></ext></extLst></worksheet>")], &["sparklines"] ; "sparklines")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"1\"/></worksheet>")], &["sheet protection"] ; "a_protected_sheet")]
+    #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"true\" password=\"CC3D\" objects=\"true\"/></worksheet>")], &["sheet protection"] ; "a_sheet_libreoffice_protected")]
+    #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"0\" objects=\"1\" scenarios=\"1\"/></worksheet>")], &[] ; "a_sheet_protection_leaving_the_sheet_unprotected")]
+    #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection selectLockedCells=\"1\"/></worksheet>")], &[] ; "a_sheet_protection_without_its_switch")]
     #[test_case(&[(SHEET_PART, b"<worksheet><protectedRanges><protectedRange sqref=\"A1\"/></protectedRanges></worksheet>")], &["protected ranges"] ; "a_protected_range")]
     #[test_case(&[(SHEET_PART, b"<worksheet><scenarios/></worksheet>")], &["scenarios"] ; "scenarios")]
     #[test_case(&[("xl/richData/rdrichvalue.xml", b"<rvData/>")], &["images in cells and data types"] ; "rich_values")]
     #[test_case(&[("xl/model/item.data", b"\0")], &["a data model"] ; "a_data_model")]
     #[test_case(&[("xl/featurePropertyBag/featurePropertyBag.xml", b"<FeaturePropertyBags/>")], &["checkboxes"] ; "checkboxes")]
-    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection lockStructure=\"1\"/></workbook>")], &["workbook protection"] ; "a_protected_workbook")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection lockStructure=\"1\"/></workbook>")], &[WORKBOOK_PROTECTION] ; "a_protected_workbook")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection/></workbook>")], &[] ; "the_workbook_protection_libreoffice_always_writes")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection lockWindows=\"false\" lockStructure=\"true\" workbookPassword=\"CC3D\"/></workbook>")], &[WORKBOOK_PROTECTION] ; "a_workbook_libreoffice_protected")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection lockWindows=\"1\"/></workbook>")], &[WORKBOOK_PROTECTION] ; "locked_windows")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection lockRevision=\"1\"/></workbook>")], &[WORKBOOK_PROTECTION] ; "locked_revisions")]
+    #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookProtection workbookPassword=\"CC3D\" lockStructure=\"0\"/></workbook>")], &[] ; "a_password_locking_nothing")]
     #[test_case(&[(WORKBOOK_PART, b"<workbook><fileSharing readOnlyRecommended=\"1\"/></workbook>")], &["write protection"] ; "write_protection")]
     #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookPr date1904=\" true \"/></workbook>")], &["the 1904 date system"] ; "dates_from_1904")]
     #[test_case(&[(WORKBOOK_PART, b"<workbook><workbookPr date1904=\"0\"/></workbook>")], &[] ; "dates_from_1900")]
@@ -746,6 +898,26 @@ pub(super) mod tests {
     #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(MODEL_EXTENSION, MODEL_TYPE)).as_bytes())], &[] ; "an_extension_no_part_has")]
     #[test_case(&[(CONTENT_TYPES_PART, content_types(&(default_entry(MODEL_EXTENSION, MODEL_TYPE) + &override_entry(MOVED_MODEL_PART, XML_TYPE))).as_bytes()), (MOVED_MODEL_PART, b"\0")], &[] ; "a_part_its_override_gives_another_type")]
     fn inspection_names_what_a_save_would_drop(parts: &[(&str, &[u8])], expected: &[&str]) {
+        assert_eq!(inspect(&archive(parts)).unwrap(), expected);
+    }
+
+    /// A drawing part counts once it places something on a sheet, however it is found: by its
+    /// folder, by the relationship of the sheet drawn on, or by its content type. One the archive
+    /// lacks counts, as does one whose markup does not read.
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, DRAWING_TARGET).as_bytes()), (DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[] ; "an_empty_drawing_a_sheet_references")]
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, DRAWING_TARGET).as_bytes()), (DRAWING_PART, IMAGE_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "an_image_a_sheet_references")]
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, MOVED_DRAWING_TARGET).as_bytes()), (MOVED_DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[] ; "an_empty_drawing_only_its_relationship_declares")]
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, MOVED_DRAWING_TARGET).as_bytes()), (MOVED_DRAWING_PART, IMAGE_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "an_image_only_its_relationship_declares")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&override_entry(MOVED_DRAWING_PART, DRAWING_TYPE)).as_bytes()), (MOVED_DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[] ; "an_empty_drawing_only_its_content_type_declares")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&override_entry(MOVED_DRAWING_PART, DRAWING_TYPE)).as_bytes()), (MOVED_DRAWING_PART, IMAGE_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "an_image_only_its_content_type_declares")]
+    #[test_case(&[(VML_PART, EMPTY_VML.as_bytes())], &[] ; "vml_without_a_shape")]
+    #[test_case(&[(COMMENTS_PART, b"<comments/>"), (VML_PART, NOTE_VML.as_bytes())], &[COMMENTS, DRAWINGS.feature] ; "the_vml_of_a_note")]
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, LACKING_DRAWING_TARGET).as_bytes()), (DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "a_drawing_the_archive_lacks")]
+    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr><")], &[DRAWINGS.feature] ; "a_drawing_that_does_not_read")]
+    fn a_drawing_counts_once_it_places_something_on_a_sheet(
+        parts: &[(&str, &[u8])],
+        expected: &[&str],
+    ) {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }
 
