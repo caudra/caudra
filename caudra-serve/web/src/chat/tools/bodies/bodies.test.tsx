@@ -37,7 +37,8 @@ import { ARTIFACTS_PANEL } from "@/media/artifacts"
 import { appRouter } from "#web/router"
 import { leftOutText, OTHER_FILL } from "@/drawing/scene"
 import { CARD_PIXELS } from "#web/media/drawing-render"
-import { notDrawn } from "#web/media/drawing-words"
+import { notDrawn, RETRY } from "#web/media/drawing-words"
+import { UNAVAILABLE } from "#web/media/client"
 import { images } from "#web/media/image-store"
 import { shownDrawings } from "#web/test/excalidraw"
 import { fakeIntersections, FakeObserver, restoreIntersections } from "#web/test/intersection"
@@ -53,6 +54,7 @@ const BACKTRACKING_RUN = 64
 /** Well under the second the engine backtracks for before it gives up on a match. */
 const PROMPT_MS = 500
 const ANSWER_NOTE = "Ship it on Friday."
+const NOT_FOUND = 404
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -353,9 +355,10 @@ describe("bodies", () => {
       images.clear()
     })
 
-    /** The call's card once it comes near the visible timeline, the stored version it names holding `file`. */
-    async function shown(file: object) {
-      const fetch = spyOn(globalThis, "fetch").mockImplementation((async () => Response.json(file)) as unknown as typeof globalThis.fetch)
+    /** The call's card once it comes near the visible timeline, the stored version it names holding
+     * `file`, which each read gets as `respond` answers. */
+    async function shown(file: object, respond = () => Response.json(file)) {
+      const fetch = spyOn(globalThis, "fetch").mockImplementation((async () => respond()) as unknown as typeof globalThis.fetch)
       spies.push(fetch)
       fakeIntersections()
       const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
@@ -399,6 +402,25 @@ describe("bodies", () => {
       await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(`element "box" ${OTHER_FILL}`))
 
       expect(shownDrawings.pictures).toEqual([])
+    })
+
+    test("a version it could not read yet draws on Retry once the session holds it", async () => {
+      const file = { type: "excalidraw", version: 2, elements: [box] }
+      let saved = false
+      const { container } = await shown(file, () => (saved ? Response.json(file) : new Response(null, { status: NOT_FOUND })))
+      const thumbnail = () => container.querySelector('[data-testid="drawing-thumbnail"]')
+      await settled(() => thumbnail()?.textContent?.startsWith(UNAVAILABLE) === true)
+      saved = true
+
+      await act(async () => button(container, RETRY).click())
+      await settled(() => thumbnail()?.querySelector("img") != null)
+    })
+
+    test("offers no Retry for a version that does not draw", async () => {
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, fillStyle: "dots" }] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(`element "box" ${OTHER_FILL}`))
+
+      expect([...container.querySelectorAll("button")].map((found) => found.textContent)).not.toContain(RETRY)
     })
 
     test("names what its picture shows as empty boxes", async () => {

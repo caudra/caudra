@@ -5,8 +5,8 @@ import { useResolvedTheme } from "#web/components/theme"
 import type { DrawingMedia } from "@/media/model"
 import { mediaError } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
-import { CARD_PIXELS, itemPicture, NotDrawn, pictureKey, pictureOmissions, usePicture } from "./drawing-render"
-import { LOADING_DRAWING, notDrawn } from "./drawing-words"
+import { CARD_PIXELS, EmptyDrawing, itemPicture, NotDrawn, pictureKey, pictureOmissions, usePicture } from "./drawing-render"
+import { LOADING_DRAWING, notDrawn, RETRY } from "./drawing-words"
 import { images } from "./image-store"
 
 const ASPECT = 4 / 3
@@ -25,7 +25,8 @@ export default function DrawingThumbnail({ item, hash }: { item: DrawingMedia; h
   const key = pictureKey(hash, options)
   const url = usePicture(key)
   const omitted = url === undefined ? [] : pictureOmissions(images.peek(key))
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
+  const [failure, setFailure] = useState<{ key: string; error: unknown } | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const shown = useRef({ item, options })
   shown.current = { item, options }
   useEffect(() => {
@@ -33,17 +34,29 @@ export default function DrawingThumbnail({ item, hash }: { item: DrawingMedia; h
     const controller = new AbortController()
     itemPicture(shown.current.item, { tree: worktree(), node, instance, session }, shown.current.options, controller.signal).catch(
       (error: unknown) => {
-        if (!controller.signal.aborted) setFailure({ key, message: error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error) })
+        if (!controller.signal.aborted) setFailure({ key, error })
       }
     )
     return () => controller.abort()
-  }, [key, url, near, worktree, node, instance, session])
+  }, [key, url, near, worktree, node, instance, session, attempt])
+  const error = failure?.key === key ? failure.error : null
+  const retry = () => {
+    setFailure(null)
+    setAttempt((count) => count + 1)
+  }
   return (
     <span ref={ref} className="media-thumbnail" style={{ aspectRatio: ASPECT }} data-testid="drawing-thumbnail">
       {url !== undefined ? (
         <img src={url} alt={item.title} decoding="async" draggable={false} />
       ) : (
-        <span className="media-placeholder">{failure?.key === key ? failure.message : LOADING_DRAWING}</span>
+        <span className="media-placeholder">
+          {error === null ? LOADING_DRAWING : error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}
+          {error !== null && !(error instanceof NotDrawn || error instanceof EmptyDrawing) && (
+            <button className="media-action" onClick={retry}>
+              {RETRY}
+            </button>
+          )}
+        </span>
       )}
       {omitted.length > 0 && (
         <span className="self-end truncate bg-background/80 px-2 py-0.5 text-xs text-muted-foreground" title={omitted.join("\n")} data-testid="drawing-omitted">
