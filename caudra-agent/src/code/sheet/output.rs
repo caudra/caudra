@@ -2,7 +2,7 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text, tells? }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
 //! `before_media` is the version an edit started from, also in the media store. Each of
 //! `changed` and `refused` is a list of at most [`MAX_LISTED_CELLS`] [`SheetCell`]s, and `more`
@@ -12,8 +12,11 @@
 //! `{ input, shown }`, absent when the cell was empty. `preview` is a
 //! [`SheetPreview`], `{ sheet, range, rows }`: the top-left block of the sheet the call named,
 //! or of the first sheet, as its cells show, which a card draws without loading the workbook. A
-//! sheet with no cells has none.
+//! sheet with no cells has none. `tells`, present only when true, says `text` tells what the
+//! other side changed.
 
+#[cfg(test)]
+use caudra_storage::media::MediaHash;
 use caudra_storage::media::StoredMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,6 +185,11 @@ pub struct SheetOutput {
     pub preview: Option<SheetPreview>,
     /// What the model read.
     pub text: String,
+    /// Whether `text` tells what the other side changed since the version last seen, or cells the
+    /// call left as the other side changed them, which the model must read before the version
+    /// counts as seen.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tells: bool,
 }
 
 /// The top-left block of one sheet's cells as the sheet shows them, at most [`PREVIEW_ROWS`] by
@@ -245,6 +253,38 @@ fn marked(text: &str) -> String {
 
 fn is_zero(count: &usize) -> bool {
     *count == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[cfg(test)]
+impl SheetOutput {
+    /// What a `sheet.write` that left the workbook at `path` holding `contents` answered, telling
+    /// `told` of the other side's changes.
+    pub fn left(path: &str, contents: &[u8], told: Option<&str>) -> Self {
+        Self {
+            action: SheetAction::Write,
+            path: path.to_owned(),
+            media: StoredMedia {
+                sha256: MediaHash::of(contents),
+                bytes: contents.len() as u64,
+                width: None,
+                height: None,
+            },
+            before_media: None,
+            sheets: Vec::new(),
+            changed: Vec::new(),
+            more: 0,
+            refused: Vec::new(),
+            more_refused: 0,
+            copied_from: None,
+            preview: None,
+            text: told.unwrap_or_default().to_owned(),
+            tells: told.is_some(),
+        }
+    }
 }
 
 #[cfg(test)]

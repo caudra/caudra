@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use caudra_providers::{HistoryItem, HistoryItemKind};
 use caudra_storage::media::MediaHash;
 
+use crate::code::hosted::{holds, seen_once_committed};
 use crate::types::ToolOutput;
 
 /// How long after a file last changed a check of it counts: FAT keeps a file's time in steps of
@@ -95,6 +96,13 @@ impl SheetVersions {
         versions.note(&path, &version);
         versions.refused.remove(path.as_ref());
         versions.last.insert(path.into_owned(), version);
+    }
+
+    /// Sees each of `seen`, a path's version, in order, as a committed result's calls left them.
+    pub fn see_all(&self, seen: Vec<(String, MediaHash)>) {
+        for (path, version) in seen {
+            self.see(Path::new(&path), version);
+        }
     }
 
     /// Every workbook seen, with its version, in the order turn starts compare them: from the
@@ -192,7 +200,8 @@ impl SheetVersions {
 
 /// The version each workbook's last `sheet` call in `transcript` left or read, which is what a
 /// conversation taken back to an earlier point had seen there. `output` finds a call's stored
-/// output. A turn-start reminder leaves no output, so a change one reported after the workbook's
+/// output. A call counts as its commit counted it, only while the result's text holds what it
+/// told. A turn-start reminder leaves no output, so a change one reported after the workbook's
 /// last call counts as unseen again.
 pub fn retraced<'o>(
     transcript: &[HistoryItem],
@@ -200,90 +209,80 @@ pub fn retraced<'o>(
 ) -> BTreeMap<String, MediaHash> {
     let mut versions = BTreeMap::new();
     for item in transcript {
-        if let HistoryItemKind::ToolResult { call_id, .. } = &item.kind
+        if let HistoryItemKind::ToolResult {
+            call_id, content, ..
+        } = &item.kind
             && let Some(output) = output(call_id)
         {
-            retrace(output, &mut versions);
+            for observed in seen_once_committed(output, &|told| holds(content, told)) {
+                versions.insert(observed.path.to_owned(), observed.version.clone());
+            }
         }
     }
     versions
 }
 
-/// Keeps the version of each sheet call in `output`, in the order they ran: the call itself, a
-/// `code` run's hosted calls, or a batch's children.
-fn retrace(output: &ToolOutput, versions: &mut BTreeMap<String, MediaHash>) {
-    match output {
-        ToolOutput::Sheet(sheet) => {
-            versions.insert(sheet.path.clone(), sheet.media.sha256.clone());
-        }
-        ToolOutput::Code(run) => run
-            .calls
-            .iter()
-            .filter_map(|call| call.hosted.as_ref()?.output.as_ref())
-            .for_each(|output| retrace(output, versions)),
-        ToolOutput::Batch { entries, .. } => entries
-            .iter()
-            .filter_map(|entry| entry.output.as_ref())
-            .for_each(|output| retrace(output, versions)),
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use caudra_providers::{ContentBlock, Message, Role, expand_message};
-    use caudra_storage::media::StoredMedia;
     use test_case::test_case;
 
     use super::*;
     use crate::code::output::{CodeCall, CodeOutput, HostedResult};
-    use crate::code::sheet::{SheetAction, SheetOutput};
+    use crate::code::sheet::SheetOutput;
     use crate::tools::{CODE_TOOL_NAME, ToolEffect};
     use crate::types::{BatchToolEntry, BatchToolStatus, ToolAccounting};
 
     const BOOK: &str = "/project/budget.xlsx";
+    const OTHER_BOOK: &str = "/project/forecast.xlsx";
     const CALL: &str = "code-call";
     const CREATED: &[u8] = b"created";
     const WRITTEN: &[u8] = b"written";
+    /// What one call told and the result shows, and what another told that it does not.
+    const TOLD: &str = "Q1!B2    1200 → 1350";
+    const UNTOLD: &str = "Q1!C3    (empty) → 9";
 
-    /// What a `sheet` call that left the workbook holding `contents` answered.
-    fn sheet(contents: &[u8]) -> ToolOutput {
-        ToolOutput::Sheet(SheetOutput {
-            action: SheetAction::Write,
-            path: BOOK.to_owned(),
-            media: StoredMedia {
-                sha256: MediaHash::of(contents),
-                bytes: contents.len() as u64,
-                width: None,
-                height: None,
-            },
-            before_media: None,
-            sheets: Vec::new(),
-            changed: Vec::new(),
-            more: 0,
-            refused: Vec::new(),
-            more_refused: 0,
-            copied_from: None,
-            preview: None,
-            text: String::new(),
+    /// A `code` run's call of `sheet` that left the workbook at `path` holding `contents`, telling
+    /// `told` of the other side's changes.
+    fn sheet_call(path: &str, contents: &[u8], told: Option<&str>) -> CodeCall {
+        CodeCall {
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::Sheet(SheetOutput::left(path, contents, told))),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        }
+    }
+
+    fn code_run(calls: Vec<CodeCall>) -> ToolOutput {
+        ToolOutput::Code(CodeOutput {
+            calls,
+            ..CodeOutput::default()
         })
     }
 
     /// A `code` run whose snippet created the workbook, then wrote to it.
     fn created_then_written() -> ToolOutput {
-        let calls = [CREATED, WRITTEN]
-            .map(|contents| CodeCall {
-                hosted: Some(Box::new(HostedResult {
-                    output: Some(sheet(contents)),
-                    ..HostedResult::default()
-                })),
-                ..CodeCall::default()
-            })
-            .into();
-        ToolOutput::Code(CodeOutput {
-            calls,
-            ..CodeOutput::default()
-        })
+        code_run(
+            [CREATED, WRITTEN]
+                .map(|contents| sheet_call(BOOK, contents, None))
+                .into(),
+        )
+    }
+
+    /// A transcript holding one committed result whose text is `content`.
+    fn committed(content: &str) -> Vec<HistoryItem> {
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.to_owned(),
+                content: content.to_owned(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Message::default()
+        };
+        expand_message(&result, None)
     }
 
     fn in_a_batch(output: ToolOutput) -> ToolOutput {
@@ -310,19 +309,29 @@ mod tests {
     #[test_case(created_then_written() ; "a_code_run")]
     #[test_case(in_a_batch(created_then_written()) ; "a_code_run_in_a_batch")]
     fn a_workbook_retraces_to_the_version_its_last_sheet_call_left(output: ToolOutput) {
-        let result = Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: CALL.to_owned(),
-                content: String::new(),
-                is_error: false,
-                output_ref: None,
-            }],
-            ..Message::default()
-        };
-        let transcript = expand_message(&result, None);
+        let versions = retraced(&committed(""), |call_id| {
+            (call_id == CALL).then_some(&output)
+        });
 
-        let versions = retraced(&transcript, |call_id| (call_id == CALL).then_some(&output));
+        assert_eq!(
+            versions,
+            BTreeMap::from([(BOOK.to_owned(), MediaHash::of(WRITTEN))])
+        );
+    }
+
+    /// In a run, a workbook's calls count up to the first whose told text the committed result
+    /// lacks, since the calls after it started from the version it left, while another
+    /// workbook's calls count on.
+    #[test]
+    fn a_run_counts_a_workbook_up_to_its_first_call_the_result_did_not_tell() {
+        let output = code_run(vec![
+            sheet_call(BOOK, CREATED, Some(TOLD)),
+            sheet_call(OTHER_BOOK, CREATED, Some(UNTOLD)),
+            sheet_call(OTHER_BOOK, WRITTEN, None),
+            sheet_call(BOOK, WRITTEN, None),
+        ]);
+
+        let versions = retraced(&committed(TOLD), |_| Some(&output));
 
         assert_eq!(
             versions,

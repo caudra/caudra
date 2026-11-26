@@ -22,6 +22,7 @@ use tempfile::NamedTempFile;
 
 use crate::agent::tool_dispatch::unasked_read_target;
 use crate::cancel::CancelToken;
+use crate::code::hosted::HostedRun;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
 use crate::code::sheet::edit;
@@ -82,6 +83,8 @@ const REMINDER_CLOSE: &str = "\n</system-reminder>";
 pub(crate) const CHANGED_HEADING: &str = "# Sheet changed: ";
 const CHANGED_SINCE: &str = " (since your last sheet call)";
 const UNREADABLE_CHANGE: &str = "The file changed, and the version you last saw could not be compared with it. Read it again with sheet.read before you edit it.";
+const UNSHOWN_CHANGE: &str = "The file changed since the version you last saw. Caudra no longer stores that version, so it cannot show what changed.";
+const TOLD_EARLIER: &str = "an earlier call in this snippet found that the file changed since the version you last saw, and its answer tells what changed. Nothing was written. Read that answer, then make this edit in a new code call";
 const MORE_CHANGED: &str = "Their changes show at the start of a later turn. Read a workbook with sheet.read before you edit it.";
 const ERRORS_SEPARATOR: &str = ", ";
 const REFUSED_SEPARATOR: &str = "; ";
@@ -522,14 +525,19 @@ impl ToolInvocation for SheetCall {
             let session = Session::new(ctx, store);
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
+            let run = hosted
+                .as_ref()
+                .map(|hosted| hosted.run().clone())
+                .unwrap_or_default();
             let cancel = ctx.cancel.clone();
-            let versions = session.versions.clone();
             let path = target.path.clone();
-            let ran = smol::unblock(move || session.run(&self, &target, &cancel)).await;
+            let ran = {
+                let run = run.clone();
+                smol::unblock(move || session.run(&self, &target, &run, &cancel)).await
+            };
             match ran {
                 Ok((output, value)) => {
-                    // Counted once the result is handed back, which a dropped call never reaches.
-                    versions.see(&path, output.media.sha256.clone());
+                    run.leave(&path, output.media.sha256.clone(), output.tells);
                     if let Some(hosted) = hosted {
                         hosted.offer(value);
                     }
@@ -577,8 +585,9 @@ impl Session {
 
     /// Stores `bytes` and has `write` put them in the file, unless the call was cancelled by then:
     /// a turn that stopped waiting for it would never hear of its edit. Like every version a call
-    /// leaves, they count as seen only once its result is handed back, so the edit of a call whose
-    /// turn stopped later shows in the next turn's reminder.
+    /// leaves, they count as seen only once the `code` result that tells them is in the
+    /// conversation, so the edit of a call whose turn stopped later shows in the next turn's
+    /// reminder.
     fn land<T>(
         &self,
         bytes: &[u8],
@@ -600,10 +609,14 @@ impl Session {
             .filter(|bytes| MediaHash::of(bytes) == *version)
     }
 
+    /// Runs `call` on `target` as a call of the `code` run that shares `run`: an edit merges with
+    /// what the run's last call on the file left, and is refused once a call of the run told what
+    /// the other side changed in it.
     fn run(
         &self,
         call: &SheetCall,
         target: &Target,
+        run: &HostedRun,
         cancel: &CancelToken,
     ) -> Result<(SheetOutput, Value), SheetError> {
         if let Request::Create { sheets } = &call.request {
@@ -630,9 +643,13 @@ impl Session {
         }
         let current = read_workbook(&target.source)?;
         let act = call.request.act()?;
-        let base = match act {
-            Act::Edit(_) => self.base(call, target, &current)?,
-            Act::Open | Act::Read(_) => None,
+        let edits = matches!(act, Act::Edit(_));
+        if edits && run.told(&target.path) {
+            return Err(SheetError::Invalid(TOLD_EARLIER.to_owned()));
+        }
+        let (base, unshown) = match self.base(call, target, &current, run) {
+            Err(SheetError::UnknownBase) if !edits => (None, true),
+            base => (base?, false),
         };
         let job = CallJob {
             act,
@@ -641,23 +658,31 @@ impl Session {
             in_place: target.in_place(),
         };
         let (called, saved) = self.engine.call(job, &current, base.as_deref())?;
+        let theirs = called
+            .theirs
+            .or_else(|| unshown.then(|| UNSHOWN_CHANGE.to_owned()));
         let mut applied = Applied {
             sheets: called.sheets,
             preview: called.preview,
+            tells: theirs.is_some(),
             ..Applied::default()
         };
         let edited = match called.outcome {
             Outcome::Opened(used) => {
                 let media = self.put(&current)?;
-                let text = self.describe(target, &applied.sheets, &used, &called.dropped);
+                let opened = self.describe(target, &applied.sheets, &used, &called.dropped);
+                let text = told(opened, theirs);
                 return Ok(self.finish(call, target, media, applied, text));
             }
             Outcome::Read(read) => {
                 let media = self.put(&current)?;
-                let text = format!(
-                    "Read {} of {}.",
-                    named(read[RANGE_FIELD].as_str().unwrap_or_default()),
-                    quoted(&self.shown(&target.path))
+                let text = told(
+                    format!(
+                        "Read {} of {}.",
+                        named(read[RANGE_FIELD].as_str().unwrap_or_default()),
+                        quoted(&self.shown(&target.path))
+                    ),
+                    theirs,
                 );
                 applied.read = Some(read);
                 return Ok(self.finish(call, target, media, applied, text));
@@ -678,7 +703,8 @@ impl Session {
             None => (before.clone(), None),
         };
         applied.before_media = Some(before);
-        let text = self.report(call, target, &edited, unconfirmed);
+        applied.tells |= edited.refused.len() + edited.more_refused > 0;
+        let text = self.report(call, target, &edited, unconfirmed, theirs);
         applied.changed = edited.changed;
         applied.more = edited.more;
         applied.refused = edited.refused;
@@ -686,28 +712,30 @@ impl Session {
         Ok(self.finish(call, target, media, applied, text))
     }
 
-    /// The stored version an edit merges with: the one this agent last saw of the file, else the
-    /// one its handle names, when the file holds another now. A merge shows the cells of that
-    /// version, so it must be one this agent saw of the same file.
+    /// The stored version a call tells and merges with what changed since: the one the last call
+    /// of `run` on the file left, else the one this agent last saw, else the one its handle
+    /// names, when the file holds another now. A merge shows the cells of that version, so it
+    /// must be one this agent saw of the same file.
     fn base(
         &self,
         call: &SheetCall,
         target: &Target,
         current: &[u8],
+        run: &HostedRun,
     ) -> Result<Option<Vec<u8>>, SheetError> {
-        let seen = self
-            .versions
-            .seen(&target.path)
+        let left = run.left(&target.path);
+        let seen = left
+            .clone()
+            .or_else(|| self.versions.seen(&target.path))
             .or_else(|| call.handle_version.clone())
             .filter(|_| target.in_place());
         match seen {
-            Some(seen) if seen != MediaHash::of(current) => self
-                .versions
-                .saw(&target.path, &seen)
-                .then(|| self.stored(&seen))
-                .flatten()
-                .map(Some)
-                .ok_or(SheetError::UnknownBase),
+            Some(seen) if seen != MediaHash::of(current) => (left.as_ref() == Some(&seen)
+                || self.versions.saw(&target.path, &seen))
+            .then(|| self.stored(&seen))
+            .flatten()
+            .map(Some)
+            .ok_or(SheetError::UnknownBase),
             _ => Ok(None),
         }
     }
@@ -822,6 +850,7 @@ impl Session {
         target: &Target,
         edited: &Edited,
         unconfirmed: Option<String>,
+        theirs: Option<String>,
     ) -> String {
         let verb = match call.action() {
             SheetAction::Format => "Formatted",
@@ -867,7 +896,7 @@ impl Session {
                 noted(&cells, refused - cells.len(), REFUSED_SEPARATOR)
             ));
         }
-        lines.extend(edited.theirs.clone());
+        lines.extend(theirs);
         lines.join("\n")
     }
 
@@ -885,6 +914,9 @@ impl Session {
             Some(mut read) => {
                 read[PATH_FIELD] = json!(shown);
                 read[VERSION_FIELD] = json!(version);
+                if applied.tells {
+                    read[NOTE_FIELD] = json!(text);
+                }
                 read
             }
             None => json!({
@@ -912,8 +944,17 @@ impl Session {
                 .map(|(original, _)| original.display().to_string()),
             preview: applied.preview,
             text,
+            tells: applied.tells,
         };
         (output, value)
+    }
+}
+
+/// `text`, then what the other side changed, when a call tells it.
+fn told(text: String, theirs: Option<String>) -> String {
+    match theirs {
+        Some(theirs) => format!("{text}\n{theirs}"),
+        None => text,
     }
 }
 
@@ -976,6 +1017,9 @@ struct Applied {
     more_refused: usize,
     /// The version an edit started from.
     before_media: Option<StoredMedia>,
+    /// Whether the text tells what the other side changed, or cells an edit left as they changed
+    /// them.
+    tells: bool,
 }
 
 /// What a turn start found in the file of a workbook that no longer holds the version seen.
@@ -1152,8 +1196,12 @@ mod tests {
     use zip::{ZipArchive, ZipWriter};
 
     use super::*;
+    use crate::agent::History;
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::hosted::HostedCall;
+    use crate::code::js::JsRunner;
+    use crate::code::output::{CodeCallStatus, CodeOutcome};
+    use crate::code::runner::install;
     use crate::code::sheet::diff::ChangeKind;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::engine::testing::{SHORT, SLOW, created, slow};
@@ -1163,6 +1211,8 @@ mod tests {
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
+    use crate::tools::CODE_TOOL_NAME;
+    use crate::tools::native::code::{CODE_FIELD, TIMEOUT_FIELD};
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::ToolDoneEvent;
 
@@ -1191,6 +1241,41 @@ mod tests {
     const UNSETTLED: i64 = 3_600;
     /// The line a reminder shows for the other side's change of `Q1!B2` to 1350.
     const THEIR_CHANGE: &str = "Q1!B2    1200 → 1350";
+    /// The line a call shows for the other side's new `Q1!D10`.
+    const FAR_CHANGE: &str = "Q1!D10   (empty) → 7";
+    const CODE_CALL_ID: &str = "code-call";
+    /// Longer than any test snippet runs.
+    const SNIPPET_SECS: u64 = 60;
+    /// Long enough for a warm runtime to start a snippet and edit, and short enough for a loop to
+    /// run past it well before the runtime's compute budget stops it, as in the runtime's own
+    /// deadline tests.
+    const SPIN_SECS: u64 = 3;
+    /// Loads the runtime and the type checker, so a timed snippet spends its time on its own work.
+    const WARM_SNIPPET: &str = "return null;";
+    /// The cell the snippets below edit, which an uncommitted run's next turn reports.
+    const SNIPPET_CELL: &str = "Q1!D2";
+    const EDIT_SNIPPET: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 5 });"#;
+    const EDIT_THEN_SPIN: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 5 });
+while (true) {}"#;
+    const WRITE_READ_FIX: &str = r#"await sheet.write("budget.xlsx", "Q1!A6", "Tax,=B4*0.1");
+const read = await sheet.read("budget.xlsx", "Q1!B6");
+await sheet.set("budget.xlsx", { "Q1!B6": "=B4*0.2" });
+return read.values;"#;
+    const EDIT_TWICE: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 1 });
+try {
+  await sheet.set("budget.xlsx", { "Q1!D3": 2 });
+  return null;
+} catch (error) {
+  return (error as Error).message;
+}"#;
+    /// Cells of quotes whose read, escaped as JSON, is larger than a snippet may receive, though
+    /// their text is within what one read may hold.
+    const QUOTE: &str = "\"";
+    const QUOTES_PER_CELL: usize = 32_000;
+    const QUOTED_CELLS: usize = 140;
+    const QUOTED_COLUMN: &str = "Q1!E";
+    const READ_TOO_LARGE: &str =
+        r#"try { await sheet.read("budget.xlsx", "Q1!E1:E140"); } catch {}"#;
     /// Bytes the engine refuses to compare with a workbook, and others as long.
     const REFUSED_BYTES: &[u8] = b"no workbook";
     const OTHER_REFUSED_BYTES: &[u8] = b"no notebook";
@@ -1296,6 +1381,37 @@ mod tests {
             ))
         }
 
+        /// Runs `snippet` as the model's `code` call, on the embedded runtime and the real
+        /// gateway, stopped past `timeout_secs`: what dispatch hands back, not yet committed.
+        fn snippet(&self, snippet: &str, timeout_secs: u64) -> ToolDoneEvent {
+            install(Arc::new(JsRunner::default()));
+            smol::block_on(tool_dispatch::run(
+                &self.ctx.registry,
+                None,
+                CODE_CALL_ID.to_owned(),
+                CODE_TOOL_NAME,
+                &json!({CODE_FIELD: snippet, TIMEOUT_FIELD: timeout_secs}),
+                &self.ctx,
+                Emit::Silent,
+            ))
+        }
+
+        /// Puts `done` in the conversation, as a turn does once its calls' results are in.
+        fn commit(&self, done: ToolDoneEvent) {
+            let seen = History::default().record_results(&[done]);
+            self.session.versions.see_all(seen);
+        }
+
+        /// The version of [`BOOK`] last seen.
+        fn seen(&self) -> Option<MediaHash> {
+            self.session.versions.seen(&self.path(BOOK))
+        }
+
+        /// The version [`BOOK`]'s file holds.
+        fn version(&self) -> MediaHash {
+            MediaHash::of(&fs::read(self.path(BOOK)).unwrap())
+        }
+
         fn path(&self, name: &str) -> PathBuf {
             self.session.cwd.join(name)
         }
@@ -1314,7 +1430,8 @@ mod tests {
         fn dropped(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
             let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
-            self.session.run(&call, &target, &CancelToken::none())
+            self.session
+                .run(&call, &target, &HostedRun::default(), &CancelToken::none())
         }
 
         fn created(&self) -> (SheetOutput, Value) {
@@ -1824,20 +1941,162 @@ mod tests {
         assert!(project.changed().is_empty());
     }
 
-    /// The version a call's result names counts as seen once dispatch hands the result back.
+    /// The version a call's result names counts as seen once the result is in the conversation,
+    /// not when dispatch hands it back.
     #[test]
-    fn a_dispatched_call_counts_the_version_it_answers_with_as_seen() {
+    fn a_dispatched_call_counts_its_version_as_seen_once_committed() {
         let project = Project::new();
         project.created();
+        let seen = project.session.versions.all();
         project.edit_elsewhere(json!({"Q1!B2": 1350}));
         let done = project.dispatched(json!({"action": "read", "book": BOOK}));
         assert!(!done.is_error, "{:?}", done.output);
-        let file = fs::read(project.path(BOOK)).unwrap();
-        assert_eq!(
-            project.session.versions.seen(&project.path(BOOK)),
-            Some(MediaHash::of(&file))
-        );
+        assert_eq!(project.session.versions.all(), seen);
+        project.commit(done);
+        assert_eq!(project.seen(), Some(project.version()));
         assert!(project.changed().is_empty());
+    }
+
+    /// A snippet edits after the user changed the workbook and drops the answer: the model still
+    /// reads what the user changed, and the version the edit left counts as seen once the result
+    /// is in the conversation.
+    #[test]
+    fn an_edit_whose_answer_the_snippet_dropped_still_tells_the_model() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let seen = project.session.versions.all();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let done = project.snippet(EDIT_SNIPPET, SNIPPET_SECS);
+        let text = done.composed_model_output();
+        assert!(text.contains(THEIR_CHANGE), "{text}");
+        assert_eq!(project.session.versions.all(), seen);
+        project.commit(done);
+        assert_eq!(project.seen(), Some(project.version()));
+        assert!(project.changed().is_empty());
+    }
+
+    /// A `code` call whose result never reaches the conversation, as when its turn stopped,
+    /// counts nothing as seen, its own write included: an edit still leaves the user's cell as
+    /// they set it, and the next turn reports the change.
+    #[test]
+    fn a_code_call_never_committed_counts_nothing_as_seen() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let seen = project.session.versions.all();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        drop(project.snippet(EDIT_SNIPPET, SNIPPET_SECS));
+        assert_eq!(project.session.versions.all(), seen);
+        let (reminders, _) = project.undelivered();
+        assert!(
+            reminders
+                .iter()
+                .any(|reminder| reminder.contains(THEIR_CHANGE) && reminder.contains(SNIPPET_CELL)),
+            "{reminders:?}"
+        );
+        let (output, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}))
+            .unwrap();
+        assert_eq!(output.refused.len(), 1, "{}", output.text);
+        assert_eq!(project.values("Q1!B2"), json!([[1350.0]]));
+    }
+
+    /// A snippet that edits after the user's change, then runs past its time limit: its output is
+    /// lost, and the model still reads what the edit told.
+    #[test]
+    fn a_snippet_that_times_out_after_an_edit_still_tells_the_model() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        project.snippet(WARM_SNIPPET, SNIPPET_SECS);
+        let done = project.snippet(EDIT_THEN_SPIN, SPIN_SECS);
+        assert!(
+            matches!(&done.output, ToolOutput::Code(run) if matches!(run.outcome, CodeOutcome::TimedOut { .. })),
+            "{:?}",
+            done.output
+        );
+        let text = done.composed_model_output();
+        assert!(text.contains(THEIR_CHANGE), "{text}");
+    }
+
+    /// A read whose answer is too large for a snippet to receive: the model reads what it told,
+    /// and its version counts once the result is in the conversation.
+    #[test]
+    fn a_read_too_large_for_the_snippet_still_tells_the_model() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let quotes = json!(QUOTE.repeat(QUOTES_PER_CELL));
+        let cells: Map<String, Value> = (1..=QUOTED_CELLS)
+            .map(|row| (format!("{QUOTED_COLUMN}{row}"), quotes.clone()))
+            .collect();
+        project
+            .call(json!({"action": "set", "book": BOOK, "cells": cells}))
+            .unwrap();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let done = project.snippet(READ_TOO_LARGE, SNIPPET_SECS);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert_eq!(run.calls[0].status, CodeCallStatus::Error, "{run:?}");
+        let text = done.composed_model_output();
+        assert!(text.contains(THEIR_CHANGE), "{text}");
+        project.commit(done);
+        assert_eq!(project.seen(), Some(project.version()));
+    }
+
+    /// A read of one cell tells what the other side changed anywhere in the workbook since the
+    /// version last seen, as an open does.
+    #[test_case(json!({"action": "read", "book": BOOK, "range": "Q1!A1"}) ; "a_read")]
+    #[test_case(json!({"action": "open", "path": BOOK}) ; "an_open")]
+    fn a_read_tells_what_changed_outside_its_range(input: Value) {
+        let project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!D10": 7}));
+        let (output, value) = project.call(input).unwrap();
+        assert!(output.tells);
+        assert!(output.text.contains(FAR_CHANGE), "{}", output.text);
+        assert_eq!(value[NOTE_FIELD], json!(output.text));
+    }
+
+    /// A snippet that writes, reads back and fixes its own cells merges each call with what the
+    /// one before it left, so none of its own edits is refused.
+    #[test]
+    fn a_snippet_that_writes_reads_back_and_fixes_is_never_refused() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let done = project.snippet(WRITE_READ_FIX, SNIPPET_SECS);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert_eq!(run.outcome, CodeOutcome::Completed, "{run:?}");
+        assert!(
+            run.calls
+                .iter()
+                .all(|call| call.status == CodeCallStatus::Success),
+            "{run:?}"
+        );
+        let read: Value = serde_json::from_str(run.result.as_deref().unwrap()).unwrap();
+        assert_eq!(read, json!([[150]]));
+        assert_eq!(project.values("Q1!B6"), json!([[300.0]]));
+    }
+
+    /// Once a call of a snippet told what the user changed in a workbook, its later edits of
+    /// that workbook are refused, with nothing written, until the model has read the answer.
+    #[test]
+    fn an_edit_after_a_call_that_told_is_refused_in_the_same_snippet() {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        let done = project.snippet(EDIT_TWICE, SNIPPET_SECS);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert!(
+            run.result
+                .as_deref()
+                .is_some_and(|result| result.contains(TOLD_EARLIER)),
+            "{run:?}"
+        );
+        assert_eq!(project.values("Q1!D2:D3"), json!([[1.0], [null]]));
     }
 
     /// The other side inserted a row above the cell the edit names. Refused, the edit counts
@@ -2162,7 +2421,9 @@ mod tests {
         fs::rename(project.path(BOOK), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, project.path(BOOK)).unwrap();
         assert!(matches!(
-            project.session.run(&call, &target, &CancelToken::none()),
+            project
+                .session
+                .run(&call, &target, &HostedRun::default(), &CancelToken::none()),
             Err(SheetError::Io(_))
         ));
     }
@@ -2213,7 +2474,10 @@ mod tests {
         let (stop, cancel) = CancelToken::new();
         stop.cancel();
         assert_eq!(
-            project.session.run(&call, &target, &cancel).unwrap_err(),
+            project
+                .session
+                .run(&call, &target, &HostedRun::default(), &cancel)
+                .unwrap_err(),
             SheetError::Invalid(CANCELLED.to_owned())
         );
         assert_eq!(files(), before);

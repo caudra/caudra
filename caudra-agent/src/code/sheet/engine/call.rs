@@ -44,6 +44,9 @@ pub struct Called {
     pub dropped: Vec<String>,
     pub sheets: Vec<String>,
     pub preview: Option<SheetPreview>,
+    /// What the other side changed since the version the call started from, told for the model:
+    /// none without that version or when nothing changed.
+    pub theirs: Option<String>,
     pub outcome: Outcome,
 }
 
@@ -75,12 +78,10 @@ pub struct Edited {
     /// The cells left as the other side changed them first, as they are now.
     pub refused: Vec<SheetCell>,
     pub more_refused: usize,
-    /// What the other side changed since the version the call started from, told for the model.
-    pub theirs: Option<String>,
 }
 
-/// Runs `job` on the workbook `current`, merging with what changed since `base`. Gives the
-/// `.xlsx` file an edit saved: none when it changed nothing in the file it loaded.
+/// Runs `job` on the workbook `current`, telling and merging with what changed since `base`.
+/// Gives the `.xlsx` file an edit saved: none when it changed nothing in the file it loaded.
 pub(super) fn run(
     job: CallJob,
     current: &[u8],
@@ -88,10 +89,18 @@ pub(super) fn run(
 ) -> Result<(Called, Option<Vec<u8>>), SheetError> {
     let mut book = Book::load(current)?;
     let dropped: Vec<String> = book.dropped().iter().map(ToString::to_string).collect();
-    let (outcome, saved) = match job.act {
-        Act::Open => (Outcome::Opened(used(&book)), None),
-        Act::Read(range) => (Outcome::Read(edit::read(&book, range.as_deref())?), None),
-        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None),
+    let (outcome, saved, theirs) = match job.act {
+        Act::Open => (
+            Outcome::Opened(used(&book)),
+            None,
+            told(&book, base, &job.path)?,
+        ),
+        Act::Read(range) => (
+            Outcome::Read(edit::read(&book, range.as_deref())?),
+            None,
+            told(&book, base, &job.path)?,
+        ),
+        Act::Edit(_) if job.in_place && !dropped.is_empty() => (Outcome::Lossy, None, None),
         Act::Edit(edits) => edit_book(&mut book, &edits, base, &job.path, job.in_place)?,
     };
     let sheet = book.sheet(job.sheet.as_deref()).unwrap_or_default();
@@ -103,6 +112,7 @@ pub(super) fn run(
             .map(|name| shown_sheet(name).into_owned())
             .collect(),
         preview: SheetPreview::of(&book, sheet),
+        theirs,
         outcome,
     };
     Ok((called, saved))
@@ -115,28 +125,47 @@ fn used(book: &Book) -> Vec<Option<String>> {
         .collect()
 }
 
+/// What the other side changed in `book` since `base`, told for the model: none without a base
+/// or when nothing changed.
+fn told(book: &Book, base: Option<&[u8]>, path: &str) -> Result<Option<String>, SheetError> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    Ok(rendered(
+        &diff(&Book::load(base)?.snapshot()?, &book.snapshot()?),
+        path,
+    ))
+}
+
+fn rendered(theirs: &BookDiff, path: &str) -> Option<String> {
+    (!theirs.is_empty()).then(|| theirs.render(OTHER_SIDE, path))
+}
+
+/// What an act did: its outcome, the `.xlsx` file an edit saved, and what the other side changed
+/// since the base, told for the model.
+type Acted = (Outcome, Option<Vec<u8>>, Option<String>);
+
+/// Applies `edits` to `book`, merging with what changed since `base`.
 fn edit_book(
     book: &mut Book,
     edits: &[Planned],
     base: Option<&[u8]>,
     path: &str,
     in_place: bool,
-) -> Result<(Outcome, Option<Vec<u8>>), SheetError> {
+) -> Result<Acted, SheetError> {
     let before = book.snapshot()?;
     let theirs = match base {
         Some(base) => Some(diff(&Book::load(base)?.snapshot()?, &before)),
         None => None,
     };
-    let told = theirs
-        .as_ref()
-        .map(|theirs| theirs.render(OTHER_SIDE, path));
+    let told = theirs.as_ref().and_then(|theirs| rendered(theirs, path));
     let refused = match edit::apply(book, edits, theirs.as_ref()) {
         Err(error @ SheetError::Moved(_)) => {
             let message = match told {
                 Some(told) => format!("{error}\n\n{told}"),
                 None => error.to_string(),
             };
-            return Ok((Outcome::Moved(message), None));
+            return Ok((Outcome::Moved(message), None, None));
         }
         refused => refused?,
     };
@@ -145,10 +174,10 @@ fn edit_book(
         true => None,
         false => Some(super::reopenable(book.save()?)?),
     };
-    Ok((Outcome::Edited(edited(book, &ours, &refused, told)), saved))
+    Ok((Outcome::Edited(edited(book, &ours, &refused)), saved, told))
 }
 
-fn edited(book: &Book, ours: &BookDiff, refused: &[Refused], theirs: Option<String>) -> Edited {
+fn edited(book: &Book, ours: &BookDiff, refused: &[Refused]) -> Edited {
     let cells = ours.sheets.iter().flat_map(|sheet| {
         sheet
             .cells
@@ -189,7 +218,6 @@ fn edited(book: &Book, ours: &BookDiff, refused: &[Refused], theirs: Option<Stri
             .map(|refused| refused_cell(book, refused))
             .collect(),
         more_refused,
-        theirs,
     }
 }
 

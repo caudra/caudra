@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
@@ -8,10 +9,11 @@ use caudra_providers::{
     ContentBlock, HistoryItem, HistoryItemKind, HistoryProjectionError, ItemId, Message, MessageId,
     Role, UserOrigin, expand_message, expand_message_in, project_messages,
 };
-use caudra_storage::media::MediaStore;
+use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::next_epoch;
 use tracing::warn;
 
+use crate::code::hosted::{holds, seen_once_committed};
 use crate::tools::native::batch;
 use crate::types::{TodoItem, ToolDoneEvent, ToolOutput};
 
@@ -156,11 +158,13 @@ impl History {
         self.todos_call.as_deref()
     }
 
-    /// Keeps the list the last todo update among `results` set, and notes a
-    /// plan write. Called with the results about to be committed, while their
-    /// typed outputs still exist: committing reduces each to the text the
-    /// model reads.
-    pub(crate) fn record_results(&mut self, results: &[ToolDoneEvent]) {
+    /// Keeps the list the last todo update among `results` set, notes a plan
+    /// write, and gives the file versions the results' hosted calls left or
+    /// read that count as seen once they are committed: each whose told text
+    /// the model text holds. Called with the results about to be committed,
+    /// while their typed outputs still exist: committing reduces each to the
+    /// text the model reads.
+    pub(crate) fn record_results(&mut self, results: &[ToolDoneEvent]) -> Vec<(String, MediaHash)> {
         if let Some((call, items)) = results.iter().rev().find_map(|done| {
             let (entry, items) = done.output.todo_update_at(done.is_error)?;
             let call = match entry {
@@ -173,6 +177,18 @@ impl History {
             self.todos_call = Some(call);
         }
         self.plan_written |= results.iter().any(ToolDoneEvent::wrote_plan);
+        results
+            .iter()
+            .flat_map(|done| {
+                let text = OnceCell::new();
+                let delivered =
+                    |told: &str| holds(text.get_or_init(|| done.composed_model_output()), told);
+                seen_once_committed(&done.output, &delivered)
+                    .into_iter()
+                    .map(|observed| (observed.path.to_owned(), observed.version.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Whether a plan write was committed since [`Self::take_plan_written`]

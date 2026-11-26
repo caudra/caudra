@@ -875,6 +875,7 @@ mod tests {
             copied_from: None,
             preview: None,
             text: String::new(),
+            tells: false,
         })
     }
 
