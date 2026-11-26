@@ -1,5 +1,7 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 
 use caudra_agent::code::sheet::book::{Book, CellInput};
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
@@ -26,6 +28,11 @@ const OUTSIDE_BOOK: &str = "../outside.xlsx";
 const OPENDOCUMENT_BOOK: &str = "budget.ods";
 const MISSING_BOOK: &str = "missing.xlsx";
 const FOLDER_BOOK: &str = "folder.xlsx";
+#[cfg(unix)]
+const LINKED_BOOK: &str = "linked.xlsx";
+#[cfg(unix)]
+const DANGLING_BOOK: &str = "dangling.xlsx";
+const BELOW_A_FILE_BOOK: &str = "budget.xlsx/inside.xlsx";
 const PATH_FIELD: &str = "path";
 const EXPECTED_HASH_FIELD: &str = "expected_hash";
 const SHEET: &str = "sheet";
@@ -258,10 +265,15 @@ fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
 }
 
 /// A save checks the file before the engine reads the body, so a body it cannot read never hides
-/// a missing file, a stale hash or a file in the way of a copy.
+/// a missing file, a stale hash, an entry in the way of a copy or a path no copy can take.
 #[test_case(MISSING_BOOK, Some(STALE_HASH), StatusCode::NOT_FOUND, None ; "a_missing_file")]
 #[test_case(BOOK, Some(STALE_HASH), StatusCode::PRECONDITION_FAILED, Some(STALE) ; "a_stale_hash")]
 #[test_case(BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_file_in_the_way_of_a_copy")]
+#[test_case(FOLDER_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_folder_in_the_way_of_a_copy")]
+#[cfg_attr(unix, test_case(LINKED_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_link_in_the_way_of_a_copy"))]
+#[cfg_attr(unix, test_case(DANGLING_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_dangling_link_in_the_way_of_a_copy"))]
+#[test_case(BELOW_A_FILE_BOOK, None, StatusCode::BAD_REQUEST, None ; "a_copy_below_a_file")]
+#[test_case(OUTSIDE_BOOK, None, StatusCode::FORBIDDEN, None ; "a_copy_outside_the_worktree")]
 fn a_save_checks_the_file_before_the_engine_reads_the_body(
     path: &str,
     expected_hash: Option<&str>,
@@ -269,8 +281,15 @@ fn a_save_checks_the_file_before_the_engine_reads_the_body(
     message: Option<&str>,
 ) {
     let fixture = Fixture::new();
+    let root = fixture.root.path();
     let xlsx = workbook();
-    fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
+    fs::write(root.join(BOOK), &xlsx).unwrap();
+    fs::create_dir(root.join(FOLDER_BOOK)).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(BOOK, root.join(LINKED_BOOK)).unwrap();
+        symlink(MISSING_BOOK, root.join(DANGLING_BOOK)).unwrap();
+    }
     let unreadable = vec![NOT_ENGINE];
 
     let reply = match expected_hash {

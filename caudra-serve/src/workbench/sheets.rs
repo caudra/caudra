@@ -2,6 +2,8 @@
 //! version a `sheet` call stored, converted to and from IronCalc's own encoding off the async
 //! runtime by the `sheet` module's engine, under its bounds and limits.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::sync::Arc;
 
 use axum::Json;
@@ -10,7 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::sheet::engine::Engine;
 use caudra_agent::code::sheet::{SheetError, require_xlsx};
-use caudra_files::fs::confined::{Root, Target};
+use caudra_files::fs::confined::{self, Root};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
@@ -187,12 +189,13 @@ pub(super) async fn save(
 }
 
 /// The file a save replaces once it holds the version the viewer loaded, or none for a save that
-/// makes a new file where no file is. Blocks.
+/// makes a new file where nothing is, below folders it may still have to make. Blocks.
 fn replaced(root: &Root, query: &SaveQuery) -> Result<Option<Vec<u8>>, ApiError> {
     let Some(expected) = &query.expected_hash else {
-        return match root.upload_target(&query.path) {
-            Target::Exists => Err(ApiError::new(StatusCode::CONFLICT, TAKEN)),
-            Target::Free | Target::Blocked(_) => Ok(None),
+        return match fs::symlink_metadata(root.entry_path(&query.path, true)?) {
+            Ok(_) => Err(ApiError::new(StatusCode::CONFLICT, TAKEN)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(confined::Error::Io(error).into()),
         };
     };
     require_file(root, &query.path, query.include_ignored)?;
