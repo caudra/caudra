@@ -16,6 +16,9 @@ use super::{MAX_CELLS, MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError
 const TABLES: &str = "tables";
 const DATA_VALIDATION: &str = "data validation";
 const WORKBOOK_PROTECTION: &str = "workbook protection";
+/// What a relationships part or the content types part whose markup does not read counts as. A
+/// save writes neither back, and what either says of the other parts is unknown.
+const UNREADABLE_PARTS: &str = "unreadable parts";
 
 /// A feature IronCalc does not write back that lives in parts of its own: found by the path
 /// prefixes its parts usually have, and wherever they live by the relationship types and content
@@ -310,11 +313,13 @@ const ARRAY_FORMULA: &str = "array";
 const SPILL_RANGE: &str = "ref";
 
 /// Unpacks every part of `bytes` under the bounds and names the features a save would drop,
-/// each once, in the order first met, drawings last. A formula of a worksheet or a defined name
-/// past Excel's limits refuses the workbook before IronCalc makes any of them, as do two sheets
-/// loaded from one part, and worksheets holding more than [`MAX_CELLS`] cells or array formulas
-/// filling more. Runs in the engine's process only: another asks
-/// [`Engine::inspect`](super::engine::Engine::inspect).
+/// each once, in the order first met, drawings last. A relationships part or the content types
+/// part whose markup does not read counts as [`UNREADABLE_PARTS`], beside what it declared
+/// before that, unless it is the workbook's relationships, which refuse the workbook. A formula
+/// of a worksheet or a defined name past Excel's limits refuses the workbook before IronCalc
+/// makes any of them, as do two sheets loaded from one part, and worksheets holding more than
+/// [`MAX_CELLS`] cells or array formulas filling more. Runs in the engine's process only:
+/// another asks [`Engine::inspect`](super::engine::Engine::inspect).
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(SheetError::TooLarge {
@@ -348,10 +353,11 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
             .into_owned();
         let remaining = MAX_UNPACKED_BYTES - unpacked;
         let mut limited = (&mut part).take(remaining + 1);
-        let worksheet = name.starts_with(WORKSHEET_PREFIX) || sheet_parts.contains(name.as_str());
-        let formulas = worksheet || name == WORKBOOK_PART;
         let relationships = extension(&name)
             .is_some_and(|found| found.eq_ignore_ascii_case(RELATIONSHIPS_EXTENSION));
+        let worksheet = sheet_parts.contains(name.as_str())
+            || (name.starts_with(WORKSHEET_PREFIX) && !relationships);
+        let formulas = worksheet || name == WORKBOOK_PART;
         let types = name.eq_ignore_ascii_case(CONTENT_TYPES_PART);
         let size = match formulas || relationships || types {
             true => {
@@ -379,7 +385,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
                     }
                 }
                 if relationships {
-                    each_element(&name, markup.as_slice(), |element| {
+                    let read = each_element(&name, markup.as_slice(), |element| {
                         if element.local_name().as_ref() != RELATIONSHIP {
                             return Ok(());
                         }
@@ -392,10 +398,13 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
                             None => {}
                         }
                         Ok(())
-                    })?;
+                    });
+                    if read.is_err() {
+                        note(&mut dropped, UNREADABLE_PARTS);
+                    }
                 }
-                if types {
-                    content_types.add(&name, &markup)?;
+                if types && content_types.add(&name, &markup).is_err() {
+                    note(&mut dropped, UNREADABLE_PARTS);
                 }
                 markup.len() as u64
             }
@@ -565,7 +574,8 @@ fn draws(markup: impl BufRead) -> bool {
 
 /// The parts IronCalc loads worksheets from, by the workbook's relationship naming each: the
 /// target of each worksheet relationship, from the archive's root when it starts with `/` and
-/// from `xl/` otherwise.
+/// from `xl/` otherwise. Markup that does not read refuses the workbook, since IronCalc reads
+/// every attribute of this part with the same XML reader and could not load the workbook either.
 fn worksheet_parts(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
 ) -> Result<HashMap<String, String>, SheetError> {
@@ -800,6 +810,11 @@ pub(super) mod tests {
     const JPEG_EXTENSION: &str = "jpeg";
     const JPEG_TYPE: &str = "image/jpeg";
     const JPEG: &[u8] = b"\xff\xd8\xff";
+    const DRAWING_RELATIONSHIPS: &str = "xl/drawings/_rels/drawing1.xml.rels";
+    /// Markup that ends inside a tag.
+    const UNREADABLE_MARKUP: &str = "<Relationships><";
+    /// A reference to an entity that no part declares.
+    const UNKNOWN_ENTITY: &str = "&bogus;";
 
     /// An archive holding `parts`, each a name and its contents.
     pub fn archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -839,6 +854,7 @@ pub(super) mod tests {
 
     #[test_case(MOVED_SHEET_TARGET, MOVED_SHEET_PART ; "from_xl")]
     #[test_case("/data/q1.xml", "data/q1.xml" ; "from_the_root")]
+    #[test_case("worksheets/_rels/sheet1.xml.rels", SHEET_RELATIONSHIPS ; "in_a_part_named_as_relationships")]
     fn a_formula_is_checked_where_its_sheet_relationship_points(target: &str, part: &str) {
         let sheet = format!(
             "<worksheet><sheetData><row r=\"3\"><c r=\"B3\"><f>{}1</f></c></row></sheetData></worksheet>",
@@ -952,6 +968,26 @@ pub(super) mod tests {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }
 
+    /// A relationships part or the content types part whose markup does not read counts as a
+    /// feature a save drops, beside what it declared before that, rather than refusing the
+    /// workbook.
+    #[test_case(PACKAGE_RELATIONSHIPS, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "relationships_ending_inside_a_tag")]
+    #[test_case(PACKAGE_RELATIONSHIPS, &relationships(UNKNOWN_ENTITY, THUMBNAIL_PART), &[UNREADABLE_PARTS] ; "a_relationship_type_naming_an_unknown_entity")]
+    #[test_case(DRAWING_RELATIONSHIPS, &(relationships(IMAGE_RELATIONSHIP, MOVED_IMAGE_TARGET) + "<"), &[IMAGES, UNREADABLE_PARTS] ; "relationships_declaring_an_image_first")]
+    #[test_case(SHEET_RELATIONSHIPS, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "the_relationships_of_a_sheet")]
+    #[test_case(CONTENT_TYPES_PART, UNREADABLE_MARKUP, &[UNREADABLE_PARTS] ; "content_types_ending_inside_a_tag")]
+    #[test_case(CONTENT_TYPES_PART, &content_types(&override_entry(MOVED_MODEL_PART, UNKNOWN_ENTITY)), &[UNREADABLE_PARTS] ; "a_content_type_naming_an_unknown_entity")]
+    fn a_part_whose_markup_does_not_read_counts_as_a_feature_a_save_drops(
+        part: &str,
+        markup: &str,
+        expected: &[&str],
+    ) {
+        assert_eq!(
+            inspect(&archive(&[(part, markup.as_bytes())])).unwrap(),
+            expected
+        );
+    }
+
     /// Where a workbook holds a feature.
     #[derive(Clone, Copy, Debug)]
     enum Held {
@@ -961,7 +997,7 @@ pub(super) mod tests {
         Data,
         /// Markup at the end of its workbook part.
         Book,
-        /// A part of its own, named by the marker.
+        /// A part of its own, named by the marker, in place of any part of that name.
         Part,
     }
 
@@ -993,6 +1029,7 @@ pub(super) mod tests {
             *contents = markup.into_bytes();
         }
         if let Held::Part = held {
+            files.retain(|(name, _)| name != marker);
             files.push((marker.to_owned(), markup.as_bytes().to_vec()));
         }
         let parts: Vec<(&str, &[u8])> = files
@@ -1062,6 +1099,27 @@ pub(super) mod tests {
         }
     }
 
+    /// A workbook opens past a relationships part or the content types part whose markup does
+    /// not read, which keeps a save from going over the file, unless IronCalc reads that part to
+    /// load the workbook.
+    #[test_case(PACKAGE_RELATIONSHIPS, true ; "the_package_relationships")]
+    #[test_case(CONTENT_TYPES_PART, true ; "the_content_types")]
+    #[test_case(DRAWING_RELATIONSHIPS, true ; "the_relationships_of_a_drawing")]
+    #[test_case(WORKBOOK_RELATIONSHIPS, false ; "the_workbook_relationships")]
+    #[test_case(SHEET_RELATIONSHIPS, false ; "the_relationships_of_a_sheet")]
+    fn a_workbook_opens_past_a_part_that_does_not_read_unless_ironcalc_reads_it(
+        part: &str,
+        opens: bool,
+    ) {
+        let xlsx = holding(Held::Part, UNREADABLE_MARKUP, part);
+        assert_eq!(
+            load_from_xlsx_bytes(&xlsx, NAME, LOCALE, TIMEZONE).is_ok(),
+            opens
+        );
+        let opened = Book::load(&xlsx).ok().map(|book| book.dropped().to_vec());
+        assert_eq!(opened, opens.then_some(vec![UNREADABLE_PARTS]));
+    }
+
     /// A worksheet holding `cells`.
     fn sheet_with(cells: &str) -> Vec<u8> {
         archive(&[(SHEET_PART, worksheet(cells).as_bytes())])
@@ -1124,10 +1182,15 @@ pub(super) mod tests {
         assert_eq!(inspect(&sheets_loading(sheets, relationships)), expected);
     }
 
-    #[test]
-    fn a_part_that_unpacks_past_the_bound_is_refused() {
-        let zeros = vec![0u8; usize::try_from(MAX_UNPACKED_BYTES).unwrap() + 1];
-        let bomb = archive(&[("xl/sharedStrings.xml", &zeros)]);
+    /// A part past the bound refuses the workbook whether or not the inspection reads its
+    /// markup, which here, cut at the bound, does not read.
+    #[test_case("xl/sharedStrings.xml" ; "a_part_only_counted")]
+    #[test_case(PACKAGE_RELATIONSHIPS ; "relationships")]
+    #[test_case(CONTENT_TYPES_PART ; "the_content_types")]
+    fn a_part_that_unpacks_past_the_bound_is_refused(part: &str) {
+        let mut markup = vec![0u8; usize::try_from(MAX_UNPACKED_BYTES).unwrap() + 1];
+        markup[0] = b'<';
+        let bomb = archive(&[(part, &markup)]);
         assert!((bomb.len() as u64) < MAX_FILE_BYTES);
         assert_eq!(inspect(&bomb), Err(SheetError::Unpacked));
     }
