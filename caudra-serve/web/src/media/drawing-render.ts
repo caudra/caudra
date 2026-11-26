@@ -27,8 +27,7 @@ declare global {
   var __excalidrawPaintErrors: number | undefined
 }
 
-/** The pixels a viewer's picture of a drawing holds at most, which drawing it within the limits a
- * drawing opens within keeps under 2 s. */
+/** The pixels a viewer's picture of a drawing holds at most, the `pixels` the limits are measured at. */
 export const VIEW_PIXELS = DRAWING_LIMITS.pixels
 /** The pixels a card's picture of a drawing holds at most. */
 export const CARD_PIXELS = 500_000

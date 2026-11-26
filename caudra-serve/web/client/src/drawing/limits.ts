@@ -1,6 +1,8 @@
 /** Every bound a drawing keeps to open as a picture. `openDrawing` refuses a file past any of them,
  * and `testdata/drawing-limits.json` in the `drawing` module holds the inputs both sides test them
- * with. A file within them draws in under 2 s in headless Chromium at `pixels`. */
+ * with. Of 228 files from the reviews and the cost measurements, the slowest the gate admits took
+ * 1.5 s to open and draw at `pixels` in headless Chromium, and 2.7 s in headless Firefox, as the
+ * median of three runs. */
 export const DRAWING_LIMITS = {
   /** The largest file, the bound the `drawing` module and the workbench read files within. */
   bytes: 8 * 1024 * 1024,
