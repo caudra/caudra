@@ -262,7 +262,7 @@ describe("what the person holds on a question", () => {
   })
 
   test("of a question put off where nothing shows it at once waits aside, and showing it keeps what was picked", () => {
-    const picked = { answers: [], note: NOTE, noting: false, aside: true, reviewing: false }
+    const picked = { answers: [], note: NOTE, noting: false, aside: true, reviewing: false, folded: false }
     chatStory(
       given(),
       ...selfReady(),

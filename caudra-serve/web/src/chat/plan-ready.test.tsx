@@ -9,6 +9,8 @@ import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
 const CARD = '[data-testid="plan-ready"]'
+const CHOICES = `${CARD} [data-slot="card-footer"]`
+const FOLD = '[data-testid="plan-fold"]'
 const FRESH = "fresh-session"
 const WARNING = "the plan's images stayed behind"
 const PLAN_WAITS: PaneState = { blocked: "plan" }
@@ -47,7 +49,7 @@ async function shown(features: string[]): Promise<[AppStore, OwnerAgent]> {
 }
 
 function choice(text: string): HTMLButtonElement {
-  return [...document.querySelectorAll<HTMLButtonElement>(`${CARD} button`)].find((button) => button.textContent?.startsWith(text))!
+  return [...document.querySelectorAll<HTMLButtonElement>(`${CHOICES} button`)].find((button) => button.textContent?.startsWith(text))!
 }
 
 /** Implements the plan as the choice `text` does, until the owner answered and the card settled. */
@@ -65,7 +67,7 @@ async function implement(store: AppStore, text: string) {
 test("a finished plan offers the TUI's three choices, each with its hint", async () => {
   await shown([IMPLEMENT_PLAN_FEATURE])
 
-  expect([...document.querySelectorAll(`${CARD} button`)].map((button) => button.textContent)).toEqual([
+  expect([...document.querySelectorAll(`${CHOICES} button`)].map((button) => button.textContent)).toEqual([
     PLAN_READY_TEXTS.implement + PLAN_READY_TEXTS.implementHint,
     PLAN_READY_TEXTS.clear + PLAN_READY_TEXTS.clearHint,
     PLAN_READY_TEXTS.refine + PLAN_READY_TEXTS.refineHint,
@@ -96,6 +98,28 @@ test("clearing the context opens the fresh session the owner started", async () 
   await implement(store, PLAN_READY_TEXTS.clear)
 
   await until(() => agent.requests("session/load").some((params) => params.sessionId === FRESH))
+})
+
+test("folding hides the choices under the card's title until unfolded, and the next plan arrives unfolded", async () => {
+  const [store] = await shown([IMPLEMENT_PLAN_FEATURE])
+  const fold = () => document.querySelector<HTMLButtonElement>(FOLD)!
+  const choices = () => document.querySelector<HTMLElement>(CHOICES)!
+
+  act(() => fold().click())
+  expect({ hidden: choices().hidden, expanded: fold().getAttribute("aria-expanded"), label: fold().getAttribute("aria-label") }).toEqual({
+    hidden: true,
+    expanded: "false",
+    label: PLAN_READY_TEXTS.unfold,
+  })
+  expect(document.querySelector(CARD)?.textContent).toContain(PLAN_READY_TEXTS.title)
+
+  act(() => fold().click())
+  expect(choices().hidden).toBe(false)
+
+  act(() => fold().click())
+  told(store, "working")
+  told(store, PLAN_WAITS)
+  expect(choices().hidden).toBe(false)
 })
 
 test("refining hides the card for the message box until the plan stops waiting", async () => {

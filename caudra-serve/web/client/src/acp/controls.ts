@@ -159,6 +159,8 @@ export const PLAN_READY_TEXTS = {
   clearHint: "New session with only the plan",
   refine: "Refine plan",
   refineHint: "Keep editing the plan",
+  fold: "Collapse choices",
+  unfold: "Expand choices",
   failed: "Could not implement the plan",
 } as const
 /** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */

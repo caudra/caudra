@@ -1,10 +1,10 @@
-import { ClipboardListIcon } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { ChevronDownIcon, ChevronUpIcon, ClipboardListIcon } from "lucide-react"
+import { useEffect, useId, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS } from "@/acp/controls"
 import { Button } from "#web/components/ui/button"
-import { Card, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Card, CardAction, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
 import "#web/chat/attention-seat.css"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { sessionAttention } from "@/sessions/organization"
@@ -23,9 +23,13 @@ export function PlanReady({ sessionId }: { sessionId: string }) {
   const implementPlan = useApp((state) => state.implementPlan)
   const [refining, setRefining] = useState(false)
   const [implementing, setImplementing] = useState(false)
+  const [folded, setFolded] = useState(false)
   const card = useRef<HTMLDivElement>(null)
+  const choicesId = useId()
   useEffect(() => {
-    if (!waiting) setRefining(false)
+    if (waiting) return
+    setRefining(false)
+    setFolded(false)
   }, [waiting])
   if (!waiting || !offered || refining) return null
 
@@ -59,8 +63,23 @@ export function PlanReady({ sessionId }: { sessionId: string }) {
           <ClipboardListIcon aria-hidden className="size-4" />
           {PLAN_READY_TEXTS.title}
         </CardTitle>
+        <CardAction>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="pointer-coarse:size-11"
+            aria-label={folded ? PLAN_READY_TEXTS.unfold : PLAN_READY_TEXTS.fold}
+            aria-expanded={!folded}
+            aria-controls={choicesId}
+            onClick={() => setFolded(!folded)}
+            data-testid="plan-fold"
+          >
+            {folded ? <ChevronUpIcon /> : <ChevronDownIcon />}
+          </Button>
+        </CardAction>
       </CardHeader>
-      <CardFooter className="flex flex-col items-stretch gap-2">
+      <CardFooter id={choicesId} hidden={folded} className="flex flex-col items-stretch gap-2">
         {choices.map(({ label, hint, choose, testId }, index) => (
           <Button
             key={label}

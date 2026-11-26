@@ -15,6 +15,7 @@ import {
   BACK,
   DEFERRED_QUESTION,
   DISMISS,
+  FOLD_ASK,
   LATER,
   MORE_ASK_ACTIONS,
   NEXT_ASK,
@@ -26,6 +27,7 @@ import {
   STOP_AGENT,
   SUBMIT,
   UNANSWERED_MARK,
+  UNFOLD_ASK,
 } from "@/chat/ask-words"
 import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "#web/chat/attention"
 import { clarification } from "#web/chat/clarify"
@@ -91,6 +93,10 @@ function lateAsk(subagentId: string): Ask {
   return { kind: "permission", requestId: 5, toolCall: { toolCallId: "elsewhere", title: "Run rm", _meta: { caudra: { subagentId } } }, options: [ALLOW, REJECT] }
 }
 
+function fold(container: HTMLElement): HTMLButtonElement {
+  return container.querySelector<HTMLButtonElement>('[data-testid="ask-fold"]')!
+}
+
 const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
@@ -141,6 +147,50 @@ describe("the attention seat", () => {
     act(() => next.click())
 
     expect(shown().querySelector("input")!.value).toBe(DRAFT)
+  })
+
+  test("folding a request leaves its line, keeps what was typed, and another request shows open", () => {
+    const { container, shown } = seat([form, permission])
+    const next = () => act(() => container.querySelector<HTMLElement>(`[aria-label="${NEXT_ASK}"]`)!.click())
+    type(shown().querySelector("input")!, DRAFT)
+
+    act(() => fold(container).click())
+    expect({ hidden: shown().hidden, expanded: fold(container).getAttribute("aria-expanded"), label: fold(container).getAttribute("aria-label"), line: container.querySelector(".attention-summary")?.textContent }).toEqual({
+      hidden: true,
+      expanded: "false",
+      label: UNFOLD_ASK,
+      line: form.message,
+    })
+    next()
+    expect(shown().hidden).toBe(false)
+    expect(container.querySelector(".attention-summary")).toBeNull()
+    next()
+    act(() => fold(container).click())
+
+    expect(shown().hidden).toBe(false)
+    expect(fold(container).getAttribute("aria-label")).toBe(FOLD_ASK)
+    expect(shown().querySelector("input")!.value).toBe(DRAFT)
+  })
+
+  test("a digit picks nothing from a folded request", () => {
+    const { container, answers, shown, press } = seat([permission])
+
+    act(() => fold(container).click())
+    press(shown().querySelector("button")!, "2")
+    expect(answers).toEqual([])
+    act(() => fold(container).click())
+    press(shown().querySelector("button")!, "2")
+
+    expect(answers).toEqual([[permission.requestId, { outcome: { outcome: "selected", optionId: REJECT.optionId } }]])
+  })
+
+  test("a call's Review unfolds its folded request", () => {
+    const { container, shown } = seat([permission])
+    act(() => fold(container).click())
+
+    act(() => attend(permission.requestId))
+
+    expect(shown().hidden).toBe(false)
   })
 
   test("a digit picks a choice only from inside the seat, and never from a field", () => {

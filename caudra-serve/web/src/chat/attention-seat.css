@@ -37,6 +37,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.attention-summary {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.attention-fold {
+  flex: none;
+  margin-left: auto;
+}
+.attention-summary ~ .attention-fold,
+.attention-steps + .attention-fold {
+  margin-left: 0;
+}
 @container (max-width: 28rem) {
   .attention-asker-by {
     display: none;
