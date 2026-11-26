@@ -323,6 +323,8 @@ macro_rules! session_arrangement_downgrade {
     };
 }
 
+#[path = "checkpointer.rs"]
+mod checkpointer;
 #[path = "fresh_database.rs"]
 mod fresh_database;
 #[path = "media_payloads.rs"]
@@ -334,6 +336,7 @@ mod runtime_pool;
 #[path = "source_code_rename.rs"]
 mod source_code_rename;
 
+pub use checkpointer::{CheckpointStall, take_checkpoint_stall};
 pub use runtime_pool::RuntimeDatabase;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
@@ -406,7 +409,6 @@ const USAGE_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO usage_riders";
 const USAGE_SAVEPOINT_RELEASE: &str = "RELEASE usage_riders";
 const RUNTIME_OWNER_CHECKPOINT: &str = "job owner checkpoint";
 const INITIALIZATION_LOCKED: &str = "session database initialization is locked";
-const WAL_AUTO_CHECKPOINT_PAGES: i64 = 1000;
 /// What `journal_size_limit` keeps. The WAL is a ring buffer that a checkpoint
 /// resets rather than shrinks, and this limit only truncates it back down to
 /// itself, so this is a floor for the observed `-wal` size after any burst, not
@@ -2079,9 +2081,9 @@ struct RootRow {
 /// Where one write spent its time, logged on drop when any phase reaches
 /// [`SLOW_WRITE_THRESHOLD`]: preparing rows before `BEGIN IMMEDIATE`, waiting
 /// for it, running statements, then `COMMIT`. `hold` is statements plus
-/// commit, the time inside the transaction. SQLite runs an automatic
-/// checkpoint after the writer lock is released but before `COMMIT`
-/// returns, so `hold` bounds lock ownership from above rather than proving it.
+/// commit, the time inside the transaction. `COMMIT` can also run a
+/// checkpoint after releasing the writer lock (see [`checkpointer`]), so
+/// `hold` bounds lock ownership from above rather than proving it.
 pub(crate) struct WriteTiming {
     operation: &'static str,
     session_id: Option<SessionId>,
@@ -6449,6 +6451,7 @@ fn open_writable_connection(
         migration_lock.lock_shared().map_err(StorageError::from)?;
     }
     retry.run(|| configure(&connection))?;
+    checkpointer::watch(&mut connection, state_dir)?;
     if let ConnectionRetry::Runtime(retry) = retry {
         retry.check(RUNTIME_CONNECTION_SETUP)?;
     }
@@ -6737,12 +6740,11 @@ fn configure(connection: &Connection) -> Result<(), SessionError> {
     // FULL preserves the prior sync-before-ack durability intent. The journal
     // size limit trims WAL retention after checkpoints and must never justify
     // deleting live sidecars.
-    connection.execute_batch(&format!(
+    connection.execute_batch(
         "PRAGMA foreign_keys = ON;\
          PRAGMA synchronous = FULL;\
-         PRAGMA wal_autocheckpoint = {WAL_AUTO_CHECKPOINT_PAGES};\
-         PRAGMA trusted_schema = OFF;"
-    ))?;
+         PRAGMA trusted_schema = OFF;",
+    )?;
     Ok(())
 }
 

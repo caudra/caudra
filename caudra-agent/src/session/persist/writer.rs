@@ -34,7 +34,8 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
     SLOW_WRITE_THRESHOLD, SessionCursor, SessionDatabase, SessionError, SessionRecreation,
-    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here, take_sync_time,
+    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here, take_checkpoint_stall,
+    take_sync_time,
 };
 use caudra_storage::state::{WorkspaceTabs, write_workspace_tabs};
 use caudra_storage::token_calibration::StoredCalibration;
@@ -60,8 +61,6 @@ const WAL_WARNING_BYTES: u64 = 2 * WAL_RETENTION_LIMIT_BYTES;
 /// ceiling it stops loading, so the warning has to arrive with enough room left
 /// to act on it.
 const SESSION_LOAD_WARNING_PERCENT: usize = 80;
-const CHECKPOINT_COMMIT_INTERVAL: u32 = 128;
-const CHECKPOINT_STALL_WARNING_COUNT: u32 = 2;
 const CHECKPOINT_STALLED: &str = "Session WAL checkpoint made no progress";
 const CHECKPOINT_LOCK_HELD: &str = "another process holds the checkpoint";
 const WRITER_UNAVAILABLE: &str = "storage writer unavailable";
@@ -356,8 +355,6 @@ impl SessionWriter {
                     size_warning_level: 0,
                     session_size_warned: HashSet::new(),
                     wal_warning_active: false,
-                    commits_since_checkpoint: 0,
-                    checkpoint_stalls: 0,
                     generation: writer_generation,
                     permission_mutations: permission_mutations_rx,
                 };
@@ -1092,8 +1089,6 @@ struct Writer {
     /// keeps growing says so once rather than once per save.
     session_size_warned: HashSet<SessionId>,
     wal_warning_active: bool,
-    commits_since_checkpoint: u32,
-    checkpoint_stalls: u32,
     generation: Arc<AtomicU64>,
     permission_mutations: flume::Receiver<PermissionWrite>,
 }
@@ -1212,7 +1207,7 @@ impl Writer {
                         if let Some(recreation) = recreation {
                             self.keep_recreation(id, recreation);
                         }
-                        self.checkpoint(true);
+                        self.checkpoint();
                     } else {
                         lock(&self.failing).insert(id);
                     }
@@ -1673,8 +1668,7 @@ impl Writer {
         }
         self.report_session_growth(session.id, saved.logical_bytes());
         self.cursors.insert(session.id, saved);
-        self.commits_since_checkpoint = self.commits_since_checkpoint.saturating_add(1);
-        self.checkpoint(false);
+        self.report_checkpoint_stall();
         self.report_storage_growth();
         Ok(())
     }
@@ -1734,11 +1728,7 @@ impl Writer {
         }
     }
 
-    fn checkpoint(&mut self, force: bool) {
-        if !force && self.commits_since_checkpoint < CHECKPOINT_COMMIT_INTERVAL {
-            return;
-        }
-        self.commits_since_checkpoint = 0;
+    fn checkpoint(&self) {
         let Some(database) = &self.database else {
             return;
         };
@@ -1752,33 +1742,17 @@ impl Writer {
                 "slow session database passive checkpoint"
             );
         }
-        match checkpointed {
-            Ok(result) => {
-                tracing::debug!(
-                    busy = result.busy,
-                    log_frames = result.frames.map(|frames| frames.logged),
-                    checkpointed_frames = result.frames.map(|frames| frames.checkpointed),
-                    "session database passive checkpoint"
-                );
-                let stalled = result.busy
-                    || result
-                        .frames
-                        .is_some_and(|frames| frames.logged > 0 && frames.checkpointed == 0);
-                if stalled {
-                    self.checkpoint_stalls = self.checkpoint_stalls.saturating_add(1);
-                    if self.checkpoint_stalls == CHECKPOINT_STALL_WARNING_COUNT {
-                        self.notify(match result.frames {
-                            Some(frames) => {
-                                format!("{CHECKPOINT_STALLED} ({} frames remain)", frames.logged)
-                            }
-                            None => format!("{CHECKPOINT_STALLED} ({CHECKPOINT_LOCK_HELD})"),
-                        });
-                    }
-                } else {
-                    self.checkpoint_stalls = 0;
-                }
-            }
-            Err(error) => warn!(%error, "session database passive checkpoint failed"),
+        if let Err(error) = checkpointed {
+            warn!(%error, "session database passive checkpoint failed");
+        }
+    }
+
+    fn report_checkpoint_stall(&self) {
+        if let Some(stall) = take_checkpoint_stall(&self.dir) {
+            self.notify(match stall.frames {
+                Some(frames) => format!("{CHECKPOINT_STALLED} ({} frames remain)", frames.logged),
+                None => format!("{CHECKPOINT_STALLED} ({CHECKPOINT_LOCK_HELD})"),
+            });
         }
     }
 
@@ -2340,8 +2314,6 @@ mod tests {
             size_warning_level: 0,
             session_size_warned: HashSet::new(),
             wal_warning_active: false,
-            commits_since_checkpoint: 0,
-            checkpoint_stalls: 0,
             generation: Arc::default(),
             permission_mutations: flume::bounded(PERMISSION_QUEUE_CAPACITY).1,
         }

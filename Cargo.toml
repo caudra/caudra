@@ -241,7 +241,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 semver = "1.0.28"
-rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "limits"] }
+rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "hooks", "limits"] }
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }

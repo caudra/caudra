@@ -616,11 +616,12 @@ fn settle_plugin_autocmds(plugin_host: &PluginHost) {
     }
 }
 
-/// One indexing pass over every session, returning how many still have history to index.
+/// One indexing pass over every session, returning how many still have history to index. None
+/// are left to this process while another one indexes.
 fn index_history(storage: &StateDir) -> Result<usize, SessionError> {
     let progress = SessionDatabase::open_state(storage)?
-        .catch_up_history(&HistoryScope::All, Instant::now() + HISTORY_INDEX_PASS)?;
-    Ok(progress.pending_sessions)
+        .catch_up_history_alone(&HistoryScope::All, Instant::now() + HISTORY_INDEX_PASS)?;
+    Ok(progress.map_or(0, |progress| progress.pending_sessions))
 }
 
 /// One generation of the app: everything torn down and rebuilt on `/reload`.
