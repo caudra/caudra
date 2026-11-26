@@ -329,13 +329,25 @@ A drawing opens as a picture with zoom controls in a **Files** tab and in **Arti
 The toolbar says when a drawing is read-only and why. A stored version is read-only, and so is a file that the `drawing` module refuses to edit, such as one with arrow bindings from another Excalidraw version. Web embeds draw as empty boxes, and their pages never load. AI frames draw as plain frames. The picture also draws an image as an empty box in these cases:
 
 - The file does not hold the image itself.
-- The image is not a whole PNG, JPEG, GIF, or WebP file, or the browser cannot decode it.
+- The image is not a whole PNG, JPEG, GIF, or WebP file, or the browser fails to decode or load it.
 - The image is over 16 megapixels. A GIF, or an animated PNG or WebP, counts as large as its frames reach.
 - The image would bring the drawing's images over 32 megapixels together.
 
-The toolbar names what shows as empty boxes or plain frames, and the card names it along the bottom of its picture. A drawing with empty boxes or plain frames is read-only.
+An animated image shows its first frame. The toolbar names what shows as empty boxes or plain frames, and the card names it along the bottom of its picture. A drawing with empty boxes or plain frames is read-only.
 
-A file that cannot draw whole shows as text, up to its first 2 MiB, with the reason. Its card shows the reason in place of a picture. This applies to a file that is not an Excalidraw drawing. It applies to a file that the `drawing` module refuses too: one that starts with a byte order mark, or that nests lists and objects more than 127 levels deep. It applies to a file with over 20,000 elements or with element types that Caudra's Excalidraw version does not know. It also applies to a file with an element past the viewer's limits, such as a position beyond ±100,000 or a text over 64 KiB, or with a field of the wrong type. The same goes for an element that Caudra's Excalidraw version would leave out or would not draw as the file describes it, such as a second label in one shape. The reason names the element. A drawing that Caudra's Excalidraw version fails to draw, even in part, shows as text too. Caudra also estimates how long a drawing takes to draw, and a drawing over the time limit shows as text, with a reason that names what costs the most, such as fill patterns or points. A diagram of a few thousand elements, such as labelled shapes and arrows, is under the limit. A drawing over 8 MiB does not open.
+A file that cannot draw whole shows as text, up to its first 2 MiB, with the reason. Its card shows the reason in place of a picture. A file cannot draw whole in these cases:
+
+- It is not an Excalidraw drawing.
+- The `drawing` module refuses it, because it starts with a byte order mark or nests lists and objects more than 127 levels deep.
+- It holds a lone surrogate escape, such as `\ud800` without its pair, or a number too large for a 64-bit float, such as `1e309`. The `drawing` module refuses these too.
+- It has over 20,000 elements, or element types that Caudra's Excalidraw version does not know.
+- An element is past the viewer's limits, such as a position beyond ±100,000, a text over 64 KiB, or a fractional `index` over 300 characters.
+- A field has the wrong type or is out of range, such as an `opacity` over 100 or an unknown arrowhead.
+- Caudra's Excalidraw version would leave out an element or would not draw it as the file describes it, such as a second label in one shape.
+- Caudra's Excalidraw version fails to draw it, even in part.
+- Caudra estimates that it takes too long to draw. The reason names what costs the most, such as fill patterns or text. A diagram of a few thousand elements, such as labelled shapes and arrows, is under the limit, and so is one with 1,000 labels of up to 20 Chinese or Japanese characters.
+
+When an element is at fault, the reason names it. A drawing over 8 MiB does not open.
 
 Files and conversation media rows use the same viewers. Conversation rows include previewable files that an agent reads or writes. A file-backed row reads the current file in the session's worktree, so it shows the latest version rather than the version from when the agent read or wrote it.
 
