@@ -140,7 +140,7 @@ pub enum SheetError {
     #[error("computing the workbook took longer than the {0}-second limit. Nothing was changed")]
     TimeLimit(u64),
     #[error(
-        "computing the workbook needed more than the {0} MiB memory limit. Nothing was changed"
+        "computing the workbook needed more memory than the engine could get within its {0} MiB limit. Nothing was changed"
     )]
     MemoryLimit(u64),
     #[error("the spreadsheet engine stopped without an answer: {0}")]

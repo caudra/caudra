@@ -6,17 +6,19 @@
 use std::env;
 use std::ffi::OsStr;
 use std::io;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode, ExitStatus};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_terminal_host::bounded_process::{self, Fed, ProcessError};
+#[cfg(target_os = "linux")]
+use rustix::process::Signal;
 #[cfg(unix)]
-use rustix::process::{Resource, Rlimit, Signal, getrlimit, setrlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -61,7 +63,7 @@ const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0
 const KEPT_VARIABLES: &[&str] = &["SystemRoot"];
 /// What Rust's allocator writes to standard error before it aborts on a failed allocation, as
 /// one past the memory cap fails.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const ALLOCATION_FAILED: &[u8] = b"memory allocation of ";
 const JOB_THREAD: &str = "sheet-engine";
 const CALL_INPUT: &str = "the call's input";
@@ -286,15 +288,19 @@ pub(super) fn run(
             }
         }
         Err(ProcessError::Timeout(_)) => Err(SheetError::TimeLimit(limits.time.as_secs())),
-        Err(ProcessError::Spawn(error)) => Err(unstarted(error, STARTS_FROM_PATH)),
+        Err(ProcessError::Spawn(error)) => Err(unstarted(
+            error,
+            STARTS_FROM_PATH.then(|| Path::new(command.get_program())),
+        )),
         Err(error) => Err(failed(error)),
     }
 }
 
-/// Why an engine did not start. No binary at the path it starts from is what an upgrade leaves,
-/// which a restart mends.
-fn unstarted(error: io::Error, from_path: bool) -> SheetError {
-    match from_path && error.kind() == io::ErrorKind::NotFound {
+/// Why an engine did not start. `path` is the binary it starts from where an upgrade can remove
+/// it, and only when no file is there does a restart mend it. A file there that still does not
+/// start, such as a script whose interpreter is missing, answers as a failure.
+fn unstarted(error: io::Error, path: Option<&Path>) -> SheetError {
+    match error.kind() == io::ErrorKind::NotFound && path.is_some_and(|path| !path.exists()) {
         true => SheetError::Restart,
         false => failed(ProcessError::Spawn(error)),
     }
@@ -311,8 +317,9 @@ fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits
     }
 }
 
-/// Whether an engine aborted on an allocation that failed, as one past the memory cap does.
-#[cfg(unix)]
+/// Whether an engine aborted on an allocation that failed, as one past the memory cap does. Only
+/// Linux caps an engine's memory, so elsewhere a failed allocation names no limit.
+#[cfg(target_os = "linux")]
 fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
     status.signal() == Some(Signal::ABORT.as_raw())
         && stderr
@@ -320,7 +327,7 @@ fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
             .any(|window| window == ALLOCATION_FAILED)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn out_of_memory(_: ExitStatus, _: &[u8]) -> bool {
     false
 }
@@ -378,20 +385,36 @@ fn executable() -> Result<PathBuf, SheetError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
 
-    #[test_case(io::ErrorKind::NotFound, true, true ; "a_binary_gone_from_its_path")]
-    #[test_case(io::ErrorKind::NotFound, false, false ; "the_running_binary_out_of_reach")]
-    #[test_case(io::ErrorKind::PermissionDenied, true, false ; "a_binary_it_may_not_run")]
+    const BINARY: &str = "caudra";
+    const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
+
+    /// A start that finds nothing at the engine's path asks for a restart. A file there that
+    /// fails to start answers `NotFound` too, as execve(2) does for a missing script or ELF
+    /// interpreter, and is a failure no restart mends.
+    #[test_case(io::ErrorKind::NotFound, Some(false), true ; "a_binary_gone_from_its_path")]
+    #[test_case(io::ErrorKind::NotFound, Some(true), false ; "a_binary_whose_interpreter_is_gone")]
+    #[test_case(io::ErrorKind::NotFound, None, false ; "the_running_binary_out_of_reach")]
+    #[test_case(io::ErrorKind::PermissionDenied, Some(false), false ; "a_binary_it_may_not_run")]
     fn an_engine_asks_for_a_restart_only_when_its_binary_is_gone(
         kind: io::ErrorKind,
-        from_path: bool,
+        there: Option<bool>,
         restart: bool,
     ) {
+        let directory = TempDir::new().unwrap();
+        let binary = directory.path().join(BINARY);
+        if there == Some(true) {
+            fs::write(&binary, MISSING_INTERPRETER).unwrap();
+        }
+        let path = there.map(|_| binary.as_path());
         assert_eq!(
-            unstarted(io::Error::from(kind), from_path) == SheetError::Restart,
+            unstarted(io::Error::from(kind), path) == SheetError::Restart,
             restart
         );
     }
@@ -417,6 +440,7 @@ mod tests {
         const LOWER: u64 = 10;
         const HIGHER: u64 = 60;
         /// Where a wait status holds an exit code.
+        #[cfg(target_os = "linux")]
         const EXIT_CODE_SHIFT: i32 = 8;
 
         #[test_case(None, None, Some(LIMIT), Some(LIMIT) ; "unlimited")]
@@ -439,9 +463,11 @@ mod tests {
             );
         }
 
+        #[cfg(target_os = "linux")]
         #[test_case(Signal::ABORT.as_raw(), ALLOCATION_FAILED, true ; "an_abort_on_a_failed_allocation")]
         #[test_case(Signal::ABORT.as_raw(), b"thread panicked", false ; "another_abort")]
         #[test_case(Signal::KILL.as_raw(), ALLOCATION_FAILED, false ; "killed")]
+        #[test_case(Signal::SEGV.as_raw(), ALLOCATION_FAILED, false ; "a_segmentation_fault")]
         #[test_case(1 << EXIT_CODE_SHIFT, ALLOCATION_FAILED, false ; "an_exit")]
         fn only_an_abort_on_a_failed_allocation_is_past_the_memory_cap(
             status: i32,
