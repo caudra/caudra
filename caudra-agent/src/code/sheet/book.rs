@@ -18,7 +18,7 @@ use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, Form};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
-    MAX_NUMBER_FORMAT_CHARS, SheetError, archive,
+    MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named,
 };
 
 const BOOK_NAME: &str = "workbook";
@@ -279,10 +279,8 @@ impl Book {
             .position(|sheet| sheet.eq_ignore_ascii_case(name))
             .and_then(|index| u32::try_from(index).ok())
             .ok_or_else(|| {
-                let names: Vec<String> = names
-                    .iter()
-                    .map(|name| shown_sheet(name).into_owned())
-                    .collect();
+                let names: Vec<String> =
+                    names.iter().map(|name| named(&shown_sheet(name))).collect();
                 SheetError::NoSheet(name.to_owned(), names.join(", "))
             })
     }
@@ -317,7 +315,9 @@ impl Book {
         }
         .map_err(engine)?;
         match self.kept_formula(sheet, row, column) {
-            Some(kept) => formula::check(kept, Form::Engine).map_err(|excess| excess.at(at(self))),
+            Some(kept) => {
+                formula::check(kept, Form::Engine).map_err(|excess| excess.at(named(&at(self))))
+            }
             None => Ok(()),
         }
     }
@@ -477,7 +477,7 @@ fn style_key(style: &Style) -> String {
 fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
     for name in &workbook.defined_names {
         formula::check(&name.formula, Form::A1)
-            .map_err(|excess| excess.at(format!("the defined name {}", name.name)))?;
+            .map_err(|excess| excess.at(format!("the defined name {}", named(&name.name))))?;
     }
     for sheet in &workbook.worksheets {
         for (index, shared) in sheet.shared_formulas.iter().enumerate() {
@@ -487,7 +487,10 @@ fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
         for format in &sheet.conditional_formatting {
             for text in rule_formulas(&format.cf_rule) {
                 formula::check(text, Form::A1).map_err(|excess| {
-                    excess.at(format!("a conditional format of sheet {}", sheet.name))
+                    excess.at(format!(
+                        "a conditional format of sheet {}",
+                        named(&sheet.name)
+                    ))
                 })?;
             }
         }
@@ -507,8 +510,8 @@ fn refused_cell(sheet: &Worksheet, index: usize, excess: Excess) -> SheetError {
         })
         .map(|(row, column, _)| Rect::cell(row, column));
     excess.at(match cell {
-        Some(cell) => qualified(&sheet.name, &cell),
-        None => format!("a cell of sheet {}", sheet.name),
+        Some(cell) => named(&qualified(&sheet.name, &cell)),
+        None => format!("a cell of sheet {}", named(&sheet.name)),
     })
 }
 

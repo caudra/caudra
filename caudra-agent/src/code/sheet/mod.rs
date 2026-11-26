@@ -21,6 +21,7 @@ use caudra_files::fs::confined;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::background_reminder::quote;
 use crate::code::gateway::MAX_RESULT_BYTES;
 use formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
@@ -31,6 +32,12 @@ pub use versions::{SheetVersions, retraced};
 const WORKBOOK: &str = "the workbook";
 pub const XLSX_EXTENSION: &str = "xlsx";
 const ODS_EXTENSION: &str = "ods";
+/// The most bytes a path, a sheet name or other text of a workbook takes in a call's text or a
+/// reminder, quotes and escapes included.
+const MAX_QUOTED_BYTES: usize = 1024;
+/// What a sheet name, an address or a part's name may hold besides ASCII letters and digits and
+/// still show bare.
+const PLAIN_MARKS: [char; 6] = ['_', '.', '!', ':', '$', '/'];
 
 /// The largest workbook file a call reads or writes: the workbench's file bound, so a workbook
 /// the agent can edit is one the web workbench can read and save too.
@@ -88,36 +95,44 @@ pub enum SheetError {
     #[error("a new workbook starts with at most {MAX_NEW_SHEETS} sheets, as in Excel")]
     TooManySheets,
     #[error(
-        "{0:?} is not a sheet name Excel takes: a name holds 1 to {MAX_NEW_SHEET_NAME_CHARS} characters, none of them \\ / * ? : [ ], and does not start or end with '"
+        "{} is not a sheet name Excel takes: a name holds 1 to {MAX_NEW_SHEET_NAME_CHARS} characters, none of them \\ / * ? : [ ], and does not start or end with '",
+        quoted(.0)
     )]
     SheetName(String),
-    #[error("the sheet name {0:?} comes twice; names that differ only in case name one sheet")]
+    #[error(
+        "the sheet name {} comes twice; names that differ only in case name one sheet",
+        quoted(.0)
+    )]
     SameSheetName(String),
     #[error(
-        "a read returns at most {MAX_READ_CELLS} cells; {range} has {cells}. Read a smaller range"
+        "a read returns at most {MAX_READ_CELLS} cells; {} has {cells}. Read a smaller range",
+        named(range)
     )]
     TooManyReadCells { range: String, cells: u64 },
     #[error(
-        "the cells of {0} hold more than {MAX_READ_BYTES} bytes of text, more than a snippet can receive. Read a smaller range"
+        "the cells of {} hold more than {MAX_READ_BYTES} bytes of text, more than a snippet can receive. Read a smaller range",
+        named(.0)
     )]
     TooMuchReadText(String),
     #[error(
         "the workbook's cells hold more than {MAX_CELL_TEXT_BYTES} bytes of text, more than sheet can compare"
     )]
     TooMuchCellText,
-    #[error("not a readable .xlsx workbook: {0}")]
+    #[error("not a readable .xlsx workbook: {}", quoted(.0))]
     Archive(String),
-    #[error("{0}")]
+    #[error("the spreadsheet engine refused: {}", quoted(.0))]
     Engine(String),
     #[error("`{text}` is not a cell or range: {reason}")]
     Address {
         text: String,
         reason: Cow<'static, str>,
     },
+    /// Where the formula is, as prose shows it.
     #[error(
         "the formula in {0} is longer than {MAX_FORMULA_CHARS} characters, Excel's limit for one formula"
     )]
     FormulaTooLong(String),
+    /// Where the formula is, as prose shows it.
     #[error(
         "the formula in {0} nests parentheses and braces more than {MAX_FORMULA_NESTING} levels deep, Excel's limit for one formula"
     )]
@@ -140,22 +155,25 @@ pub enum SheetError {
     Restart,
     #[error("grid text: {0}")]
     Grid(String),
-    #[error("the workbook has no sheet named {0:?}; it has {1}")]
+    /// The name a call gave, and the names of the workbook's sheets as prose shows them.
+    #[error("the workbook has no sheet named {}; it has {}", quoted(.0), .1)]
     NoSheet(String, String),
-    #[error("{0} does not exist; create it with sheet.create")]
+    #[error("{} does not exist; create it with sheet.create", quoted(.0))]
     Missing(String),
-    #[error("{0} already exists; open it with sheet.open")]
+    #[error("{} already exists; open it with sheet.open", quoted(.0))]
     Exists(String),
     #[error(
-        "{0} is an OpenDocument spreadsheet, which sheet cannot read yet. Convert it to .xlsx first, for example with `soffice --headless --convert-to xlsx`"
+        "{} is an OpenDocument spreadsheet, which sheet cannot read yet. Convert it to .xlsx first, for example with `soffice --headless --convert-to xlsx`",
+        quoted(.0)
     )]
     Ods(String),
-    #[error("{0} is not an .xlsx workbook")]
+    #[error("{} is not an .xlsx workbook", quoted(.0))]
     NotXlsx(String),
-    #[error("{0} is not a regular file")]
+    #[error("{} is not a regular file", quoted(.0))]
     NotAFile(String),
     #[error(
-        "rows of sheet {0:?} were inserted or deleted since the version this call started from, so its addresses may name other cells now. Nothing was written; read the sheet again and retry"
+        "rows of sheet {} were inserted or deleted since the version this call started from, so its addresses may name other cells now. Nothing was written; read the sheet again and retry",
+        named(.0)
     )]
     Moved(String),
     #[error(
@@ -171,6 +189,26 @@ pub enum SheetError {
 impl From<io::Error> for SheetError {
     fn from(error: io::Error) -> Self {
         Self::Io(error.to_string())
+    }
+}
+
+/// Text of a workbook, or a path, as a call's text or a reminder shows it: quoted and escaped, so
+/// it reads as data and can neither close a reminder nor start a line, and bounded.
+pub fn quoted(text: &str) -> String {
+    quote(text, MAX_QUOTED_BYTES)
+}
+
+/// A sheet name, an address or a part's name as a call's text or a reminder shows it: bare when it
+/// holds only ASCII letters, digits and [`PLAIN_MARKS`], else [`quoted`].
+pub fn named(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text.len() <= MAX_QUOTED_BYTES
+        && text
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || PLAIN_MARKS.contains(&char));
+    match plain {
+        true => text.to_owned(),
+        false => quoted(text),
     }
 }
 

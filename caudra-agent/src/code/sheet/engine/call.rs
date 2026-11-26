@@ -4,12 +4,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::code::sheet::address::{cell_a1, sheet_prefix, shown_sheet};
+use crate::code::sheet::address::{Rect, qualified, shown_sheet};
 use crate::code::sheet::book::Book;
 use crate::code::sheet::diff::{BookDiff, ChangeKind, Computed, changes, diff};
 use crate::code::sheet::edit::{self, Planned, Refused};
 use crate::code::sheet::output::MAX_LISTED_CELLS;
-use crate::code::sheet::{SheetCell, SheetError, SheetPreview};
+use crate::code::sheet::{SheetCell, SheetError, SheetPreview, named, quoted};
 
 /// The heading under which a call tells what the other side changed since the version it
 /// started from.
@@ -69,7 +69,7 @@ pub struct Edited {
     /// The cells whose content, value or formatting changed.
     pub changed: Vec<SheetCell>,
     pub more: usize,
-    /// The changed cells that compute to an error, as `Q1!B3 #DIV/0!`.
+    /// The changed cells that compute to an error, as `Q1!B3 "#DIV/0!"`.
     pub errors: Vec<String>,
     pub more_errors: usize,
     /// The cells left as the other side changed them first, as they are now.
@@ -177,9 +177,9 @@ fn edited(book: &Book, ours: &BookDiff, refused: &[Refused], theirs: Option<Stri
             .into_iter()
             .map(|(sheet, cell, code)| {
                 format!(
-                    "{}!{} {code}",
-                    sheet_prefix(sheet),
-                    cell_a1(cell.row, cell.column)
+                    "{} {}",
+                    named(&qualified(sheet, &Rect::cell(cell.row, cell.column))),
+                    quoted(code)
                 )
             })
             .collect(),

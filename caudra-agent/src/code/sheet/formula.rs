@@ -15,7 +15,7 @@ use std::mem;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::SheetError;
+use super::{SheetError, named};
 
 /// The most characters a formula may hold, as in Excel.
 pub const MAX_FORMULA_CHARS: usize = 8_192;
@@ -57,7 +57,7 @@ pub enum Excess {
 }
 
 impl Excess {
-    /// The refusal of the formula in `at`, such as `Q1!B3`.
+    /// The refusal of the formula in `at`, such as `Q1!B3`, as prose shows it.
     pub fn at(self, at: String) -> SheetError {
         match self {
             Self::Length => SheetError::FormulaTooLong(at),
@@ -292,7 +292,7 @@ pub fn check_typed(text: &str, at: impl FnOnce() -> String) -> Result<(), SheetE
         None if text.starts_with(SIGNS) => text,
         None => return Ok(()),
     };
-    check(formula, Form::A1).map_err(|excess| excess.at(at()))
+    check(formula, Form::A1).map_err(|excess| excess.at(named(&at())))
 }
 
 /// The formula an element of an XML part holds as its text, scanned as the text comes.
@@ -408,9 +408,9 @@ impl PartScan<'_> {
         };
         held.scan.feed(text).map_err(|excess| {
             excess.at(match (&held.name, &self.cell) {
-                (Some(name), _) => format!("the defined name {name}"),
-                (None, Some(cell)) => format!("cell {cell} of {}", self.part),
-                (None, None) => self.part.to_owned(),
+                (Some(name), _) => format!("the defined name {}", named(name)),
+                (None, Some(cell)) => format!("cell {} of {}", named(cell), named(self.part)),
+                (None, None) => named(self.part),
             })
         })
     }
@@ -424,7 +424,7 @@ impl PartScan<'_> {
         }
         match self.attribute(element, THRESHOLD_VALUE)? {
             Some(formula) => {
-                check(&formula, Form::A1).map_err(|excess| excess.at(self.part.to_owned()))
+                check(&formula, Form::A1).map_err(|excess| excess.at(named(self.part)))
             }
             None => Ok(()),
         }
