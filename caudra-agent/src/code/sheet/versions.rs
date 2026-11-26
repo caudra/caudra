@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use caudra_providers::{HistoryItem, HistoryItemKind};
 use caudra_storage::media::MediaHash;
 
+use crate::agent::is_stand_in_result;
 use crate::code::hosted::{holds, seen_once_committed};
 use crate::types::ToolOutput;
 
@@ -201,8 +202,10 @@ impl SheetVersions {
 /// The version each workbook's last `sheet` call in `transcript` left or read, which is what a
 /// conversation taken back to an earlier point had seen there. `output` finds a call's stored
 /// output. Each result counts what its commit counted, as [`seen_once_committed`] finds it from
-/// the result's text. A turn-start reminder leaves no output, so a change one reported after the
-/// workbook's last call counts as unseen again.
+/// the result's text, and a stand-in the harness wrote for a result that never reached the
+/// conversation counts nothing, though the call's output was kept as it finished. A turn-start
+/// reminder leaves no output, so a change one reported after the workbook's last call counts as
+/// unseen again.
 pub fn retraced<'o>(
     transcript: &[HistoryItem],
     output: impl Fn(&str) -> Option<&'o ToolOutput>,
@@ -210,8 +213,12 @@ pub fn retraced<'o>(
     let mut versions = BTreeMap::new();
     for item in transcript {
         if let HistoryItemKind::ToolResult {
-            call_id, content, ..
+            call_id,
+            content,
+            is_error,
+            ..
         } = &item.kind
+            && !is_stand_in_result(content, *is_error)
             && let Some(output) = output(call_id)
         {
             for observed in seen_once_committed(output, &|told| holds(content, told)) {
@@ -230,7 +237,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::History;
+    use crate::agent::{CANCEL_MARKER, History, SHUTDOWN_MARKER, UNAVAILABLE_RESULT};
     use crate::code::output::{CodeCall, CodeOutput, HostedResult};
     use crate::code::sheet::SheetOutput;
     use crate::tools::{CODE_TOOL_NAME, ToolEffect};
@@ -273,14 +280,14 @@ mod tests {
         ])
     }
 
-    /// A transcript holding one committed result whose text is `content`.
-    fn committed(content: &str) -> Vec<HistoryItem> {
+    /// A transcript holding one result of [`CALL`] whose text is `content`.
+    fn transcript(content: &str, is_error: bool) -> Vec<HistoryItem> {
         let result = Message {
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: CALL.to_owned(),
                 content: content.to_owned(),
-                is_error: false,
+                is_error,
                 output_ref: None,
             }],
             ..Message::default()
@@ -312,7 +319,7 @@ mod tests {
     #[test_case(created_then_written() ; "a_code_run")]
     #[test_case(in_a_batch(created_then_written()) ; "a_code_run_in_a_batch")]
     fn a_workbook_retraces_to_the_version_its_last_sheet_call_left(output: ToolOutput) {
-        let versions = retraced(&committed(""), |call_id| {
+        let versions = retraced(&transcript("", false), |call_id| {
             (call_id == CALL).then_some(&output)
         });
 
@@ -320,6 +327,19 @@ mod tests {
             versions,
             BTreeMap::from([(BOOK.to_owned(), MediaHash::of(WRITTEN))])
         );
+    }
+
+    /// A call whose result never reached the conversation counts nothing, though the session kept
+    /// its output as it finished: no commit counted the stand-in the harness closed it with.
+    #[test_case(CANCEL_MARKER ; "a_cancel")]
+    #[test_case(SHUTDOWN_MARKER ; "a_shutdown")]
+    #[test_case(UNAVAILABLE_RESULT ; "a_repaired_transcript")]
+    fn a_call_closed_with_a_stand_in_retraces_to_nothing(stand_in: &str) {
+        let output = created_then_written();
+
+        let versions = retraced(&transcript(stand_in, true), |_| Some(&output));
+
+        assert_eq!(versions, BTreeMap::new());
     }
 
     /// A run's calls in the order they began, as calls running at once leave them: the first
@@ -366,7 +386,9 @@ mod tests {
         };
         let versions = SheetVersions::default();
         versions.see_all(History::default().record_results(slice::from_ref(&done)));
-        let restored = retraced(&committed(&done.composed_model_output()), |_| Some(output));
+        let restored = retraced(&transcript(&done.composed_model_output(), false), |_| {
+            Some(output)
+        });
         (versions.stored(), restored)
     }
 

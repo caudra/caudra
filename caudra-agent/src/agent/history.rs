@@ -30,6 +30,14 @@ pub(crate) const RUN_FAILED_PREFIX: &str = "[Run failed: ";
 const RUN_FAILED_SUFFIX: &str = "]";
 const MARKER_REASON_CHARS: usize = 200;
 pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
+/// What the harness writes as the result of a call whose own result never reached the
+/// conversation, besides a failed run's marker.
+const STAND_IN_RESULTS: [&str; 4] = [
+    CANCEL_MARKER,
+    SHUTDOWN_MARKER,
+    GUIDED_MARKER,
+    UNAVAILABLE_RESULT,
+];
 
 pub type HistorySnapshot = caudra_storage::sessions::HistorySnapshot<HistoryItem>;
 pub type SharedHistory = Arc<ArcSwap<HistorySnapshot>>;
@@ -877,6 +885,12 @@ fn is_run_marker(m: &Message) -> bool {
 /// mid-run from one that never started and offer the resume that picks it back up.
 pub fn is_run_failure_marker(text: &str) -> bool {
     text.starts_with(RUN_FAILED_PREFIX) && text.ends_with(RUN_FAILED_SUFFIX)
+}
+
+/// Whether a tool result is one the harness wrote for a call whose own result never reached the
+/// conversation: what closes a call a run left dangling, or what a repaired transcript gives it.
+pub(crate) fn is_stand_in_result(content: &str, is_error: bool) -> bool {
+    is_error && (STAND_IN_RESULTS.contains(&content) || is_run_failure_marker(content))
 }
 
 fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {

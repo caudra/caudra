@@ -56,6 +56,7 @@ pub(crate) use goal::{
     JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, next_goal_revision,
     resolve_evaluator,
 };
+pub(crate) use history::is_stand_in_result;
 #[cfg(test)]
 pub(crate) use history::{CANCEL_MARKER, SHUTDOWN_MARKER};
 pub use history::{
