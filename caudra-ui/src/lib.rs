@@ -344,6 +344,13 @@ pub enum RunOutcome {
         attached: Vec<SessionAddress>,
         channel: UpdateChannel,
     },
+    /// Every session is saved and stopped so the caller can start this
+    /// Caudra again on them.
+    Restart {
+        tabs: Vec<SessionTab>,
+        focused: usize,
+        attached: Vec<SessionAddress>,
+    },
     Relocate {
         tabs: Vec<SessionTab>,
         focused: usize,
@@ -492,6 +499,11 @@ fn finish_run(report: ShutdownReport, default_mode: StoredMode) -> RunOutcome {
             focused: report.focused,
             attached: report.attached,
             channel,
+        },
+        components::ExitRequest::Restart => RunOutcome::Restart {
+            tabs: report.tabs,
+            focused: report.focused,
+            attached: report.attached,
         },
         exit => {
             let summary = report

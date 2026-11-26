@@ -373,7 +373,12 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/reload`**: read every config file again, run `init.lua` again, and rebuild plugins without leaving the app. It also rebuilds the tool definitions and system prompt the model sees from the current configuration. When they changed, the next request reads the whole conversation at full price, see [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Most edits apply without it, see [Hot reload](/docs/configuration/#hot-reload). The `[experimental]` switches apply from startup, so changing them needs a restart."
+        "- **`/reload`**: read every config file again, run `init.lua` again, and rebuild plugins without leaving the app. It also rebuilds the tool definitions and system prompt the model sees from the current configuration. When they changed, the next request reads the whole conversation at full price, see [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Most edits apply without it, see [Hot reload](/docs/configuration/#hot-reload). The `[experimental]` switches apply from startup, so changing them needs `/restart`."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--sandbox`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
     )
     .unwrap();
     writeln!(

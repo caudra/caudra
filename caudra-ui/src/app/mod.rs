@@ -318,6 +318,8 @@ const MEMORY_USAGE: &str = "Usage: /memory [accept|leave <collection>]";
 const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
 const STASH_USAGE: &str = "Usage: /stash [pop|list]";
 const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
+const EPHEMERAL_NO_RESTART: &str =
+    "An ephemeral run cannot restart, because its sessions end with it.";
 const MODEL_USAGE: &str = "Usage: /model [next|refresh|images]";
 const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
@@ -6897,6 +6899,11 @@ impl App {
             }
             "/exit" => self.quit(),
             "/reload" => self.quit_with(ExitRequest::Reload),
+            "/restart" if self.storage.is_ephemeral() => {
+                self.flash(EPHEMERAL_NO_RESTART.into());
+                vec![]
+            }
+            "/restart" => self.quit_with(ExitRequest::Restart),
             "/workbench" => self.run_builtin(BuiltinAction::Workbench),
             name if name.starts_with("/project:") || name.starts_with("/user:") => {
                 self.execute_custom_command(name, &cmd.args)

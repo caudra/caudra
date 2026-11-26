@@ -115,6 +115,8 @@ const UPDATE_FAILED: &str = "Update not installed";
 const UPDATE_NOT_NEWER: &str = "GitHub lists no newer release for this channel";
 const UPDATE_NO_RESTART: &str =
     "Updated, but could not restart Caudra; run `caudra --continue` to reopen your sessions";
+const RELAUNCH_UNKNOWN: &str =
+    "Not restarting: the path Caudra started from is unknown. Exit and run it again.";
 const RELOCATION_PLANS_DETACHED: &str = "Active source plans and approvals were detached";
 const RELOCATION_APPROVALS_DETACHED: &str =
     "Approvals were detached; plans stay attached, since both directories share project state";
@@ -1580,6 +1582,7 @@ fn after_runtime_release<T, U>(
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
+    let invoked = restart::invoked_binary();
     caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
@@ -2294,6 +2297,37 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                             }
                             _ => ExitCode::SUCCESS.into(),
                         });
+                    }
+                }
+            }
+            RunOutcome::Restart {
+                tabs: stopped,
+                focused: stopped_focus,
+                attached,
+            } => {
+                attach = attached;
+                let relaunch = invoked
+                    .as_deref()
+                    .ok_or_else(|| RELAUNCH_UNKNOWN.to_owned())
+                    .and_then(|binary| {
+                        restart::binary_runs(binary)?;
+                        Restart::relaunching(binary, env::args_os(), &attach)
+                            .map_err(|error| error.to_string())
+                    });
+                match relaunch {
+                    Err(reason) => {
+                        warnings.push(reason);
+                        (stopped, stopped_focus, None, None)
+                    }
+                    Ok(relaunch) => {
+                        drop(stopped);
+                        drop(sweeper);
+                        drop(stack);
+                        teardown.join();
+                        if let Some(reporter) = host_reporter.take() {
+                            reporter.release();
+                        }
+                        return Ok(Finish::Restart(relaunch));
                     }
                 }
             }
