@@ -483,7 +483,7 @@ fn executable() -> Result<PathBuf, SheetError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use std::fs;
 

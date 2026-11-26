@@ -348,7 +348,7 @@ fn reads_as_escape(bytes: &[u8]) -> bool {
     matches!(bytes, [b'_', b'x', a, b, c, d, b'_', ..] if [a, b, c, d].iter().all(|digit| digit.is_ascii_hexdigit()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use ironcalc::base::cf_types::ConditionalFormatting;
     use ironcalc::base::types::DefinedName;

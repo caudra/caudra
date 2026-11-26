@@ -59,12 +59,12 @@ pub enum Engine {
     /// the engine starts, in place of Linux's data limit. Debug builds on Linux only.
     #[cfg(all(debug_assertions, target_os = "linux"))]
     Arena(PathBuf, Limits),
-    /// A process of this test binary's entry test, held to the limits given.
-    #[cfg(test)]
+    /// A process of this test binary's entry test, held to the limits given. Debug builds only.
+    #[cfg(all(test, debug_assertions))]
     Entry(Limits),
     /// None: every job is refused with the error given, as when no place for an engine frees up
-    /// in time or no engine starts, for tests.
-    #[cfg(test)]
+    /// in time or no engine starts, for tests. Debug builds only.
+    #[cfg(all(test, debug_assertions))]
     Refusing(fn() -> SheetError),
 }
 
@@ -221,11 +221,11 @@ impl Engine {
                 workbooks,
                 stop,
             ),
-            #[cfg(test)]
+            #[cfg(all(test, debug_assertions))]
             Self::Entry(limits) => {
                 process::run(tests::entry_command(), limits, job, workbooks, stop)
             }
-            #[cfg(test)]
+            #[cfg(all(test, debug_assertions))]
             Self::Refusing(refusal) => Err(refusal()),
         }
     }
@@ -300,5 +300,5 @@ fn reopenable(book: &Book) -> Result<Vec<u8>, SheetError> {
     Ok(xlsx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests;
