@@ -2,9 +2,9 @@
 //! bound, the features IronCalc would drop on save, and formulas within Excel's limits.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -15,31 +15,217 @@ use super::{MAX_CELLS, MAX_FILE_BYTES, MAX_PARTS, MAX_UNPACKED_BYTES, SheetError
 
 const TABLES: &str = "tables";
 const DATA_VALIDATION: &str = "data validation";
-/// Parts whose feature IronCalc does not write back, by path prefix.
-const DROPPED_PARTS: &[(&str, &str)] = &[
-    ("xl/charts/", "charts"),
-    ("xl/chartsheets/", "chart sheets"),
-    ("xl/drawings/", "drawings and images"),
-    ("xl/media/", "images"),
-    ("xl/pivotTables/", "pivot tables"),
-    ("xl/pivotCache/", "pivot tables"),
-    ("xl/vbaProject.bin", "macros"),
-    ("xl/externalLinks/", "external links"),
-    ("xl/comments", "comments"),
-    ("xl/threadedComments/", "comments"),
-    ("xl/slicers/", "slicers"),
-    ("xl/slicerCaches/", "slicers"),
-    ("xl/timelines/", "timelines"),
-    ("xl/ctrlProps/", "form controls"),
-    ("xl/activeX/", "ActiveX controls"),
-    ("xl/embeddings/", "embedded objects"),
-    ("xl/queryTables/", "queries"),
-    ("xl/connections.xml", "data connections"),
-    ("xl/tables/", TABLES),
-    ("xl/richData/", "images in cells and data types"),
-    ("xl/model/", "a data model"),
-    ("xl/featurePropertyBag/", "checkboxes"),
+
+/// A feature IronCalc does not write back that lives in parts of its own: found by the path
+/// prefixes its parts usually have, and wherever they live by the relationship types and content
+/// types ECMA-376 and [MS-XLSX] give them, which compare without case.
+struct DroppedPart {
+    feature: &'static str,
+    prefixes: &'static [&'static str],
+    types: &'static [&'static str],
+}
+
+const DROPPED_PARTS: &[DroppedPart] = &[
+    DroppedPart {
+        feature: "charts",
+        prefixes: &["xl/charts/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+            "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+            "http://schemas.microsoft.com/office/2014/relationships/chartEx",
+            "application/vnd.ms-office.chartex+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "chart sheets",
+        prefixes: &["xl/chartsheets/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "drawings and images",
+        prefixes: &["xl/drawings/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing",
+            "application/vnd.openxmlformats-officedocument.drawing+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing",
+            "application/vnd.openxmlformats-officedocument.vmlDrawing",
+        ],
+    },
+    DroppedPart {
+        feature: "images",
+        prefixes: &["xl/media/"],
+        types: &["http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"],
+    },
+    DroppedPart {
+        feature: "pivot tables",
+        prefixes: &["xl/pivotTables/", "xl/pivotCache/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "macros",
+        prefixes: &["xl/vbaProject.bin"],
+        types: &[
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "application/vnd.ms-office.vbaProject",
+        ],
+    },
+    DroppedPart {
+        feature: "external links",
+        prefixes: &["xl/externalLinks/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "comments",
+        prefixes: &["xl/comments", "xl/threadedComments/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
+            "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+            "application/vnd.ms-excel.threadedcomments+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "slicers",
+        prefixes: &["xl/slicers/", "xl/slicerCaches/"],
+        types: &[
+            "http://schemas.microsoft.com/office/2007/relationships/slicer",
+            "application/vnd.ms-excel.slicer+xml",
+            "http://schemas.microsoft.com/office/2007/relationships/slicerCache",
+            "application/vnd.ms-excel.slicerCache+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "timelines",
+        prefixes: &["xl/timelines/"],
+        types: &[
+            "http://schemas.microsoft.com/office/2011/relationships/timeline",
+            "http://schemas.microsoft.com/office/2010/relationships/Timeline",
+            "application/vnd.ms-excel.timeline+xml",
+            "http://schemas.microsoft.com/office/2011/relationships/timelineCache",
+            "http://schemas.microsoft.com/office/2010/relationships/TimelineCache",
+            "application/vnd.ms-excel.timelineCache+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "form controls",
+        prefixes: &["xl/ctrlProps/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/ctrlProp",
+            "application/vnd.ms-excel.controlproperties+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "ActiveX controls",
+        prefixes: &["xl/activeX/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control",
+            "http://schemas.microsoft.com/office/2006/relationships/activeXControlBinary",
+            "application/vnd.ms-office.activeX+xml",
+            "application/vnd.ms-office.activeX",
+        ],
+    },
+    DroppedPart {
+        feature: "embedded objects",
+        prefixes: &["xl/embeddings/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package",
+            "application/vnd.openxmlformats-officedocument.oleObject",
+        ],
+    },
+    DroppedPart {
+        feature: "queries",
+        prefixes: &["xl/queryTables/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "data connections",
+        prefixes: &["xl/connections.xml"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml",
+        ],
+    },
+    DroppedPart {
+        feature: TABLES,
+        prefixes: &["xl/tables/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableSingleCells",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "images in cells and data types",
+        prefixes: &["xl/richData/"],
+        types: &[
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValue",
+            "application/vnd.ms-excel.rdrichvalue+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueStructure",
+            "application/vnd.ms-excel.rdrichvaluestructure+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdArray",
+            "application/vnd.ms-excel.rdarray+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/richStyles",
+            "application/vnd.ms-excel.richstyles+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdSupportingPropertyBag",
+            "application/vnd.ms-excel.rdsupportingpropertybag+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdSupportingPropertyBagStructure",
+            "application/vnd.ms-excel.rdsupportingpropertybagstructure+xml",
+            "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueTypes",
+            "application/vnd.ms-excel.rdrichvaluetypes+xml",
+            "http://schemas.microsoft.com/office/2020/07/relationships/rdRichValueWebImage",
+            "application/vnd.ms-excel.rdrichvaluewebimage+xml",
+            "http://schemas.microsoft.com/office/2022/10/relationships/richValueRel",
+            "application/vnd.ms-excel.richvaluerel+xml",
+        ],
+    },
+    DroppedPart {
+        feature: "a data model",
+        prefixes: &["xl/model/"],
+        types: &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/powerPivotData",
+            "application/vnd.openxmlformats-officedocument.model+data",
+        ],
+    },
+    DroppedPart {
+        feature: "checkboxes",
+        prefixes: &["xl/featurePropertyBag/"],
+        types: &[
+            "http://schemas.microsoft.com/office/2022/11/relationships/FeaturePropertyBag",
+            "application/vnd.ms-excel.featurepropertybag+xml",
+        ],
+    },
 ];
+/// The part that gives every other part its content type, by its name or by its extension.
+const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+/// The extension of the parts that list the relationships of another.
+const RELATIONSHIPS_EXTENSION: &str = "rels";
+const EXTENSION_SEPARATOR: char = '.';
+/// The element giving the content type of the part it names, and its attribute naming the part.
+const OVERRIDE: &str = "Override";
+const PART_NAME: &str = "PartName";
+/// The element giving the content type of the parts with an extension that no override names,
+/// and its attribute naming the extension.
+const DEFAULT: &str = "Default";
+const EXTENSION: &str = "Extension";
+const CONTENT_TYPE: &str = "ContentType";
 const WORKSHEET_PREFIX: &str = "xl/worksheets/";
 /// The part that holds the workbook's defined names.
 const WORKBOOK_PART: &str = "xl/workbook.xml";
@@ -104,6 +290,8 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     }
     let worksheets = worksheet_parts(&mut archive)?;
     let mut dropped = Vec::new();
+    let mut names = Vec::with_capacity(archive.len());
+    let mut content_types = ContentTypes::default();
     let mut unpacked = 0u64;
     let mut cells = 0u64;
     for index in 0..archive.len() {
@@ -117,18 +305,37 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
         let remaining = MAX_UNPACKED_BYTES - unpacked;
         let mut limited = (&mut part).take(remaining + 1);
         let worksheet = name.starts_with(WORKSHEET_PREFIX) || worksheets.contains(&name);
-        let size = match worksheet || name == WORKBOOK_PART {
+        let formulas = worksheet || name == WORKBOOK_PART;
+        let relationships = extension(&name)
+            .is_some_and(|found| found.eq_ignore_ascii_case(RELATIONSHIPS_EXTENSION));
+        let types = name.eq_ignore_ascii_case(CONTENT_TYPES_PART);
+        let size = match formulas || relationships || types {
             true => {
                 let mut markup = Vec::new();
                 limited.read_to_end(&mut markup)?;
-                formula::check_part(&name, &markup, |element| {
-                    if worksheet {
-                        cells = cells.saturating_add(cells_of(element));
+                if formulas {
+                    formula::check_part(&name, &markup, |element| {
+                        if worksheet {
+                            cells = cells.saturating_add(cells_of(element));
+                        }
+                        note_element(&mut dropped, element, worksheet);
+                    })?;
+                    if cells > MAX_CELLS as u64 {
+                        return Err(SheetError::TooManyCells);
                     }
-                    note_element(&mut dropped, element, worksheet);
-                })?;
-                if cells > MAX_CELLS as u64 {
-                    return Err(SheetError::TooManyCells);
+                }
+                if relationships {
+                    each_element(&name, markup.as_slice(), |element| {
+                        if element.local_name().as_ref() == RELATIONSHIP
+                            && let Some(kind) = attribute(&name, element, RELATIONSHIP_TYPE)?
+                        {
+                            note_type(&mut dropped, &kind);
+                        }
+                        Ok(())
+                    })?;
+                }
+                if types {
+                    content_types.add(&name, &markup)?;
                 }
                 markup.len() as u64
             }
@@ -138,13 +345,77 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
         if unpacked > MAX_UNPACKED_BYTES {
             return Err(SheetError::Unpacked);
         }
-        for (prefix, feature) in DROPPED_PARTS {
-            if name.starts_with(prefix) {
-                note(&mut dropped, feature);
-            }
+        for held in DROPPED_PARTS
+            .iter()
+            .filter(|held| held.prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        {
+            note(&mut dropped, held.feature);
+        }
+        names.push(name);
+    }
+    for name in &names {
+        if let Some(kind) = content_types.of(name) {
+            note_type(&mut dropped, kind);
         }
     }
     Ok(dropped)
+}
+
+/// The content types `[Content_Types].xml` gives parts: by name, else by extension. Both are
+/// kept in ASCII lowercase, as names and extensions compare without case.
+#[derive(Default)]
+struct ContentTypes {
+    overrides: HashMap<String, String>,
+    defaults: HashMap<String, String>,
+}
+
+impl ContentTypes {
+    /// Adds what the content types part `part` holding `markup` gives.
+    fn add(&mut self, part: &str, markup: &[u8]) -> Result<(), SheetError> {
+        each_element(part, markup, |element| {
+            let (given, key) = match element.local_name().as_ref() {
+                OVERRIDE => (&mut self.overrides, PART_NAME),
+                DEFAULT => (&mut self.defaults, EXTENSION),
+                _ => return Ok(()),
+            };
+            if let (Some(key), Some(kind)) = (
+                attribute(part, element, key)?,
+                attribute(part, element, CONTENT_TYPE)?,
+            ) {
+                given.insert(
+                    key.trim_start_matches(ROOT).to_ascii_lowercase(),
+                    kind.into_owned(),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// The content type of the part named `name`.
+    fn of(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.overrides
+            .get(&name)
+            .or_else(|| self.defaults.get(extension(&name)?))
+            .map(String::as_str)
+    }
+}
+
+/// What follows the last `.` of a part's name.
+fn extension(name: &str) -> Option<&str> {
+    name.rsplit_once(EXTENSION_SEPARATOR)
+        .map(|(_, extension)| extension)
+}
+
+/// Notes the feature whose parts have the relationship or content type `kind`.
+fn note_type(dropped: &mut Vec<&'static str>, kind: &str) {
+    if let Some(held) = DROPPED_PARTS.iter().find(|held| {
+        held.types
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(kind))
+    }) {
+        note(dropped, held.feature);
+    }
 }
 
 /// The parts IronCalc loads worksheets from: the target of each worksheet relationship of the
@@ -153,45 +424,66 @@ fn worksheet_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<HashSet<St
     let Ok(part) = archive.by_name(WORKBOOK_RELATIONSHIPS) else {
         return Ok(HashSet::new());
     };
-    let unreadable =
-        |error: &dyn Display| SheetError::Archive(format!("{WORKBOOK_RELATIONSHIPS}: {error}"));
-    let mut reader = Reader::from_reader(BufReader::new(part.take(MAX_UNPACKED_BYTES)));
-    let mut buffer = Vec::new();
     let mut parts = HashSet::new();
-    loop {
-        buffer.clear();
-        let element = match reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| unreadable(&error))?
+    let markup = BufReader::new(part.take(MAX_UNPACKED_BYTES));
+    each_element(WORKBOOK_RELATIONSHIPS, markup, |element| {
+        let value = |key| attribute(WORKBOOK_RELATIONSHIPS, element, key);
+        if element.local_name().as_ref() != RELATIONSHIP
+            || !value(RELATIONSHIP_TYPE)?.is_some_and(|kind| kind.ends_with(WORKSHEET_TYPE))
         {
-            Event::Eof => return Ok(parts),
-            Event::Start(element) | Event::Empty(element) => element,
-            _ => continue,
-        };
-        if element.local_name().as_ref() != RELATIONSHIP {
-            continue;
+            return Ok(());
         }
-        let attribute = |key| -> Result<Option<Cow<str>>, SheetError> {
-            element
-                .try_get_attribute(key)
-                .map_err(|error| unreadable(&error))?
-                .map(|value| {
-                    value
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .map_err(|error| unreadable(&error))
-                })
-                .transpose()
-        };
-        if !attribute(RELATIONSHIP_TYPE)?.is_some_and(|kind| kind.ends_with(WORKSHEET_TYPE)) {
-            continue;
-        }
-        if let Some(target) = attribute(RELATIONSHIP_TARGET)? {
+        if let Some(target) = value(RELATIONSHIP_TARGET)? {
             parts.insert(match target.strip_prefix(ROOT) {
                 Some(path) => path.to_owned(),
                 None => format!("{TARGET_BASE}{target}"),
             });
         }
+        Ok(())
+    })?;
+    Ok(parts)
+}
+
+/// Hands `seen` each element the XML part `part` holding `markup` opens, in order.
+fn each_element(
+    part: &str,
+    markup: impl BufRead,
+    mut seen: impl FnMut(&BytesStart) -> Result<(), SheetError>,
+) -> Result<(), SheetError> {
+    let mut reader = Reader::from_reader(markup);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader
+            .read_event_into(&mut buffer)
+            .map_err(|error| unreadable(part, &error))?
+        {
+            Event::Eof => return Ok(()),
+            Event::Start(element) | Event::Empty(element) => seen(&element)?,
+            _ => {}
+        }
     }
+}
+
+/// The value of the attribute `key` of `element`, of the XML part `part`.
+fn attribute<'a>(
+    part: &str,
+    element: &'a BytesStart,
+    key: &str,
+) -> Result<Option<Cow<'a, str>>, SheetError> {
+    element
+        .try_get_attribute(key)
+        .map_err(|error| unreadable(part, &error))?
+        .map(|value| {
+            value
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|error| unreadable(part, &error))
+        })
+        .transpose()
+}
+
+fn unreadable(part: &str, error: &dyn Display) -> SheetError {
+    SheetError::Archive(format!("{part}: {error}"))
 }
 
 /// The cells IronCalc makes or marks for a worksheet's `element`: one for a cell, and for an
@@ -271,6 +563,24 @@ pub(super) mod tests {
     /// Where a worksheet outside `xl/worksheets/` is, as its relationship names it and as a part.
     const MOVED_SHEET_TARGET: &str = "data/q1.xml";
     const MOVED_SHEET_PART: &str = "xl/data/q1.xml";
+    /// Where a data model's part is outside `xl/model/`, as a relationship names it and as a part.
+    const MOVED_MODEL_TARGET: &str = "other/item.data";
+    const MOVED_MODEL_PART: &str = "xl/other/item.data";
+    const MODEL_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/powerPivotData";
+    const MODEL_TYPE: &str = "application/vnd.openxmlformats-officedocument.model+data";
+    const MODEL_EXTENSION: &str = "data";
+    /// Where a table's part is outside `xl/tables/`, as its sheet's relationship names it and as
+    /// a part.
+    const MOVED_TABLE_TARGET: &str = "../other/table1.xml";
+    const MOVED_TABLE_PART: &str = "xl/other/table1.xml";
+    const TABLE_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+    const SHEET_RELATIONSHIPS: &str = "xl/worksheets/_rels/sheet1.xml.rels";
+    const MOVED_TIMELINE_PART: &str = "xl/other/timeline1.xml";
+    /// The content type of a timeline as [MS-XLSX] spells it, in other case than Excel writes it.
+    const TIMELINE_TYPE: &str = "application/vnd.ms-excel.Timeline+xml";
+    const XML_TYPE: &str = "application/xml";
     const BOOK_END: &str = "</workbook>";
     /// The namespaces of Excel's extensions to a worksheet.
     const EXTENSIONS: &str = "xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"";
@@ -290,11 +600,28 @@ pub(super) mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    /// The workbook's relationships, naming one worksheet at `target`.
-    fn relationships(target: &str) -> String {
+    /// Relationships holding one of `kind` to `target`.
+    fn relationships(kind: &str, target: &str) -> String {
         format!(
-            "<Relationships><Relationship Id=\"rId1\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"{target}\"/></Relationships>"
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{kind}\" Target=\"{target}\"/></Relationships>"
         )
+    }
+
+    /// The content types part holding `entries`.
+    fn content_types(entries: &str) -> String {
+        format!(
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{entries}</Types>"
+        )
+    }
+
+    /// The entry giving the part `part` the content type `kind`.
+    fn override_entry(part: &str, kind: &str) -> String {
+        format!("<Override PartName=\"/{part}\" ContentType=\"{kind}\"/>")
+    }
+
+    /// The entry giving the parts with `extension` the content type `kind`.
+    fn default_entry(extension: &str, kind: &str) -> String {
+        format!("<Default Extension=\"{extension}\" ContentType=\"{kind}\"/>")
     }
 
     #[test_case(MOVED_SHEET_TARGET, MOVED_SHEET_PART ; "from_xl")]
@@ -305,7 +632,10 @@ pub(super) mod tests {
             "(".repeat(MAX_FORMULA_NESTING + 1)
         );
         let xlsx = archive(&[
-            (WORKBOOK_RELATIONSHIPS, relationships(target).as_bytes()),
+            (
+                WORKBOOK_RELATIONSHIPS,
+                relationships(WORKSHEET_RELATIONSHIP, target).as_bytes(),
+            ),
             (part, sheet.as_bytes()),
         ]);
         assert_eq!(
@@ -357,8 +687,15 @@ pub(super) mod tests {
     #[test_case(&[(WORKBOOK_PART, b"<workbook><calcPr iterate=\"1\"/></workbook>")], &["iterative calculation"] ; "iterative_calculation")]
     #[test_case(&[(WORKBOOK_PART, b"<workbook><sheetProtection sheet=\"1\"/></workbook>")], &[] ; "a_worksheet_element_elsewhere")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetPr><tabColor rgb=\"FFFF0000\"/></sheetPr><pageMargins left=\"0.7\"/></worksheet>")], &[] ; "layout_and_look")]
-    #[test_case(&[(WORKBOOK_RELATIONSHIPS, relationships(MOVED_SHEET_TARGET).as_bytes()), (MOVED_SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &["filters"] ; "a_sheet_where_its_relationship_points")]
+    #[test_case(&[(WORKBOOK_RELATIONSHIPS, relationships(WORKSHEET_RELATIONSHIP, MOVED_SHEET_TARGET).as_bytes()), (MOVED_SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &["filters"] ; "a_sheet_where_its_relationship_points")]
     #[test_case(&[(MOVED_SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &[] ; "a_part_no_relationship_points_to")]
+    #[test_case(&[(WORKBOOK_RELATIONSHIPS, relationships(MODEL_RELATIONSHIP, MOVED_MODEL_TARGET).as_bytes()), (MOVED_MODEL_PART, b"\0")], &["a data model"] ; "a_data_model_its_relationship_declares")]
+    #[test_case(&[(SHEET_RELATIONSHIPS, relationships(TABLE_RELATIONSHIP, MOVED_TABLE_TARGET).as_bytes()), (MOVED_TABLE_PART, b"<table/>")], &[TABLES] ; "a_table_its_relationship_declares")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&override_entry(MOVED_MODEL_PART, MODEL_TYPE)).as_bytes()), (MOVED_MODEL_PART, b"\0")], &["a data model"] ; "a_data_model_its_content_type_declares")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(&MODEL_EXTENSION.to_ascii_uppercase(), MODEL_TYPE)).as_bytes()), (MOVED_MODEL_PART, b"\0")], &["a data model"] ; "a_data_model_its_extension_declares")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&override_entry(MOVED_TIMELINE_PART, TIMELINE_TYPE)).as_bytes()), (MOVED_TIMELINE_PART, b"<timelines/>")], &["timelines"] ; "a_content_type_in_another_case")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&default_entry(MODEL_EXTENSION, MODEL_TYPE)).as_bytes())], &[] ; "an_extension_no_part_has")]
+    #[test_case(&[(CONTENT_TYPES_PART, content_types(&(default_entry(MODEL_EXTENSION, MODEL_TYPE) + &override_entry(MOVED_MODEL_PART, XML_TYPE))).as_bytes()), (MOVED_MODEL_PART, b"\0")], &[] ; "a_part_its_override_gives_another_type")]
     fn inspection_names_what_a_save_would_drop(parts: &[(&str, &[u8])], expected: &[&str]) {
         assert_eq!(inspect(&archive(parts)).unwrap(), expected);
     }

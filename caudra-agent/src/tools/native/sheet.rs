@@ -1141,6 +1141,21 @@ mod tests {
     const WORKBOOK_PART: &str = "xl/workbook.xml";
     const Q1: &str = "Q1";
     const BOOK_END: &str = "</workbook>";
+    const BOOK_RELATIONSHIPS_PART: &str = "xl/_rels/workbook.xml.rels";
+    const RELATIONSHIPS_END: &str = "</Relationships>";
+    const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+    const CONTENT_TYPES_END: &str = "</Types>";
+    /// Parts outside the folders their features' parts usually have, with the relationship and
+    /// the content type that declare them.
+    const MOVED_MODEL_PART: &str = "xl/other/item.data";
+    const MODEL_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/powerPivotData";
+    const MODEL_TYPE: &str = "application/vnd.openxmlformats-officedocument.model+data";
+    const MOVED_TABLE_PART: &str = "xl/other/table1.xml";
+    const TABLE_RELATIONSHIP: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+    const TABLE_TYPE: &str =
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
     /// Where the reminder below shows [`FORGED`]: the path in its heading, the sheet's name on
     /// each of its four lines, the text and the formula typed, the text the formula computes, and
     /// the number shown before and after under a format holding it.
@@ -1316,6 +1331,33 @@ mod tests {
         .into_inner()
     }
 
+    /// `xlsx` with a part at `part` that only a relationship of `kind` from the workbook and an
+    /// override giving it `content_type` declare.
+    fn declared(xlsx: &[u8], part: &str, kind: &str, content_type: &str) -> Vec<u8> {
+        let mut writer = rebuilt(xlsx, |name, contents| {
+            let (end, entry) = match name {
+                BOOK_RELATIONSHIPS_PART => (
+                    RELATIONSHIPS_END,
+                    format!("<Relationship Id=\"rId99\" Type=\"{kind}\" Target=\"/{part}\"/>"),
+                ),
+                CONTENT_TYPES_PART => (
+                    CONTENT_TYPES_END,
+                    format!("<Override PartName=\"/{part}\" ContentType=\"{content_type}\"/>"),
+                ),
+                _ => return contents,
+            };
+            String::from_utf8(contents)
+                .unwrap()
+                .replace(end, &format!("{entry}{end}"))
+                .into_bytes()
+        });
+        writer
+            .start_file(part, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"<x/>").unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
     #[test]
     fn a_created_workbook_computes_its_formulas() {
         let project = Project::new();
@@ -1451,6 +1493,32 @@ mod tests {
         assert!(output.text.contains("charts, macros"), "{}", output.text);
         let book = Book::load(&fs::read(copy).unwrap()).unwrap();
         assert_eq!(book.state(0, 4, 2).unwrap().shown, "1510");
+    }
+
+    /// A part outside the folder its feature's parts usually have, which only its relationship
+    /// and its content type declare, is named on open and keeps an edit from saving over the file.
+    #[test_case(MOVED_MODEL_PART, MODEL_RELATIONSHIP, MODEL_TYPE, "a data model" ; "a_data_model")]
+    #[test_case(MOVED_TABLE_PART, TABLE_RELATIONSHIP, TABLE_TYPE, "tables" ; "a_table")]
+    fn a_feature_declared_outside_its_folder_is_edited_as_a_copy(
+        part: &str,
+        kind: &str,
+        content_type: &str,
+        feature: &str,
+    ) {
+        let project = Project::new();
+        project.created();
+        let path = project.path(BOOK);
+        let lossy = declared(&fs::read(&path).unwrap(), part, kind, content_type);
+        fs::write(&path, &lossy).unwrap();
+        let (opened, _) = project
+            .call(json!({"action": "open", "path": BOOK}))
+            .unwrap();
+        assert!(opened.text.contains(feature), "{}", opened.text);
+        let (edited, _) = project
+            .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
+            .unwrap();
+        assert_eq!(edited.path, project.path(COPY).display().to_string());
+        assert_eq!(fs::read(&path).unwrap(), lossy);
     }
 
     #[test]
