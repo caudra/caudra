@@ -160,6 +160,22 @@ test.each([
 
 const sceneWork = (elements: Record<string, unknown>[]) => drawingWork(elements, new Map(), DRAWING_LIMITS.pixels).total
 
+/** `count` images `side` wide on an outlined square, which sets the picture's area and scale. */
+const covering = (side: number, count = 1) => [{ ...SQUARE, backgroundColor: "transparent" }, ...Array.from({ length: count }, (_, index) => ({ id: `${index}`, type: "image", x: 0, y: 0, width: side, height: side, fileId: "photo" }))]
+const COVERED_AREA = drawingWork(covering(SQUARE.width), new Map(), DRAWING_LIMITS.pixels).area
+const COVERED_SCALE = pictureScale(COVERED_AREA.width, COVERED_AREA.height, DRAWING_LIMITS.pixels)
+const coveredPixels = (side: number) => side * side * COVERED_SCALE * COVERED_SCALE
+
+test("an image is priced for each pixel of the picture it covers, which the PNG holds", () => {
+  const { coverPixel, imageCoverPixel } = DRAWING_COSTS
+  expect(sceneWork(covering(SQUARE.width / 2)) - sceneWork(covering(SQUARE.width / 4))).toBeCloseTo((coveredPixels(SQUARE.width / 2) - coveredPixels(SQUARE.width / 4)) * (coverPixel + imageCoverPixel), 6)
+})
+
+test("images that cover the picture many times over are priced for its pixels once", () => {
+  const drawn = DRAWING_COSTS.element.image + coveredPixels(SQUARE.width) * DRAWING_COSTS.coverPixel
+  expect(sceneWork(covering(SQUARE.width, 4)) - sceneWork(covering(SQUARE.width, 2))).toBeCloseTo(2 * drawn, 6)
+})
+
 test.each([
   ["a deleted element", { ...SQUARE, id: "gone", isDeleted: true }],
   ["an element of no size", { ...SQUARE, id: "dot", width: 0, height: 0 }],

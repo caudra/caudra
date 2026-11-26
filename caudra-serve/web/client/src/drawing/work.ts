@@ -84,14 +84,19 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
   const scale = pictureScale(area.width, area.height, pixels)
   const parts = new Map<WorkPart, number>([["elements", 0]])
   const decoded = new Set<string>()
+  let covered = 0
   for (const [element, draws] of counts) {
     elementWork(element, scale, pixels, (part, cost) => parts.set(part, (parts.get(part) ?? 0) + cost * draws))
+    if (kindOf(element) !== IMAGE || draws === 0) continue
+    const { width, height } = boxOf(element)
+    covered += width * height * scale * scale * draws
     const fileId = element.fileId
-    if (kindOf(element) !== IMAGE || draws === 0 || typeof fileId !== "string" || decoded.has(fileId)) continue
+    if (typeof fileId !== "string" || decoded.has(fileId)) continue
     decoded.add(fileId)
     const image = images.get(fileId)
     if (image) parts.set("images", (parts.get("images") ?? 0) + imageWork(image.size))
   }
+  parts.set("images", (parts.get("images") ?? 0) + Math.min(covered, pixels) * DRAWING_COSTS.imageCoverPixel)
   parts.set("text", (parts.get("text") ?? 0) + glyphWork(order, scale))
   const undrawn = elements.filter((element) => !drawn(element))
   parts.set("points", (parts.get("points") ?? 0) + undrawn.reduce((sum, element) => sum + pathPoints(element), 0) * DRAWING_COSTS.restorePoint)

@@ -148,4 +148,7 @@ export const DRAWING_COSTS = {
   frame: 1.3,
   /** The square of an animated WebP's frames. */
   webpFrameSquared: 0.0056,
+  /** One pixel of the picture that images cover, up to the picture's pixels: the PNG holds an image's
+   * detail, which costs the most to encode. */
+  imageCoverPixel: 0.11,
 } as const
