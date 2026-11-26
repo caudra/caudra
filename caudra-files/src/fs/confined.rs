@@ -328,7 +328,7 @@ impl Root {
         if contents.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::TooLarge);
         }
-        read::replace_snapshot(&path, contents, expected, MAX_FILE_BYTES, None)?;
+        read::replace_snapshot(&path, contents, expected, MAX_FILE_BYTES, None, || false)?;
         Ok(())
     }
 

@@ -21,7 +21,6 @@ use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
 use crate::agent::tool_dispatch::unasked_read_target;
-use crate::cancel::CancelToken;
 use crate::code::hosted::HostedRun;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
@@ -69,7 +68,6 @@ const RACED: &str = "the file changed while this call ran; nothing was written. 
 #[cfg(unix)]
 const LOCKED: &str =
     "another save or program holds a lock on the file; nothing was written. Retry the call";
-const CANCELLED: &str = "the call was cancelled; nothing was written";
 #[cfg(unix)]
 const UNCONFIRMED: &str = "The save replaced the file but could not confirm it: ";
 const DROPPED_SINCE: &str = ", which a save would drop. Nothing was written; open it again";
@@ -533,7 +531,8 @@ impl ToolInvocation for SheetCall {
             let path = target.path.clone();
             let ran = {
                 let run = run.clone();
-                smol::unblock(move || session.run(&self, &target, &run, &cancel)).await
+                smol::unblock(move || session.run(&self, &target, &run, &|| cancel.is_cancelled()))
+                    .await
             };
             match ran {
                 Ok((output, value)) => {
@@ -583,20 +582,24 @@ impl Session {
             .map_err(|error| SheetError::Io(error.to_string()))
     }
 
-    /// Stores `bytes` and has `write` put them in the file, unless the call was cancelled by then:
-    /// a turn that stopped waiting for it would never hear of its edit. Like every version a call
-    /// leaves, they count as seen only once the `code` result that tells them is in the
-    /// conversation, so the edit of a call whose turn stopped later shows in the next turn's
-    /// reminder.
+    /// Stores `bytes`, then has `write` put them in the file unless `stop` answers true first: a
+    /// turn that stopped waiting for the call would never hear of its edit. `write` asks `stop`
+    /// again right before its rename, the last point at which it can still write nothing. The
+    /// version is stored before the file changes, since chat cards replay it.
+    ///
+    /// A stop after the rename cannot undo the write, and the call's answer may then never reach
+    /// the model. That is safe: like every version a call leaves, this one counts as seen only once
+    /// the `code` result that tells it is in the conversation, so the next turn's reminder shows
+    /// the edit.
     fn land<T>(
         &self,
         bytes: &[u8],
-        cancel: &CancelToken,
+        stop: &dyn Fn() -> bool,
         write: impl FnOnce() -> Result<T, SheetError>,
     ) -> Result<(StoredMedia, T), SheetError> {
         let media = self.put(bytes)?;
-        if cancel.is_cancelled() {
-            return Err(SheetError::Invalid(CANCELLED.to_owned()));
+        if stop() {
+            return Err(SheetError::Cancelled);
         }
         Ok((media, write()?))
     }
@@ -611,22 +614,23 @@ impl Session {
 
     /// Runs `call` on `target` as a call of the `code` run that shares `run`: an edit merges with
     /// what the run's last call on the file left, and is refused once a call of the run told what
-    /// the other side changed in it.
+    /// the other side changed in it. Refused as [`SheetError::Cancelled`], with nothing written,
+    /// once `stop` answers true while the engine computes or before the write's rename.
     fn run(
         &self,
         call: &SheetCall,
         target: &Target,
         run: &HostedRun,
-        cancel: &CancelToken,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(SheetOutput, Value), SheetError> {
         if let Request::Create { sheets } = &call.request {
             let book = Book::create(sheets)?;
             let bytes = book.save()?;
-            let (media, ()) = self.land(&bytes, cancel, || {
+            let (media, ()) = self.land(&bytes, stop, || {
                 if let Some(parent) = target.path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                write_new(&target.path, &bytes, None)
+                write_new(&target.path, &bytes, None, stop)
             })?;
             let sheets = book.sheet_names();
             let names: Vec<String> = sheets.iter().map(|name| named(name)).collect();
@@ -657,7 +661,7 @@ impl Session {
             path: call.raw_path.clone(),
             in_place: target.in_place(),
         };
-        let (called, saved) = self.engine.call(job, &current, base.as_deref())?;
+        let (called, saved) = self.engine.call(job, &current, base.as_deref(), stop)?;
         let theirs = called
             .theirs
             .or_else(|| unshown.then(|| UNSHOWN_CHANGE.to_owned()));
@@ -699,7 +703,9 @@ impl Session {
         };
         let before = self.put(&current)?;
         let (media, unconfirmed) = match saved {
-            Some(bytes) => self.land(&bytes, cancel, || self.replace(target, &bytes, &current))?,
+            Some(bytes) => self.land(&bytes, stop, || {
+                self.replace(target, &bytes, &current, stop)
+            })?,
             None => (before.clone(), None),
         };
         applied.before_media = Some(before);
@@ -790,17 +796,19 @@ impl Session {
     }
 
     /// Writes `bytes` to the target atomically: over the file it loaded while that still holds
-    /// `current`, checked again right before the rename, or as the new copy of that file. Gives
-    /// the [`saved`] note of a save it could not confirm.
+    /// `current`, checked again right before the rename, or as the new copy of that file, unless
+    /// `stop` answers true before the rename. Gives the [`saved`] note of a save it could not
+    /// confirm.
     fn replace(
         &self,
         target: &Target,
         bytes: &[u8],
         current: &[u8],
+        stop: &dyn Fn() -> bool,
     ) -> Result<Option<String>, SheetError> {
         within_bound(bytes.len() as u64)?;
         if !target.in_place() {
-            return write_new(&target.path, bytes, Some(&target.source)).map(|()| None);
+            return write_new(&target.path, bytes, Some(&target.source), stop).map(|()| None);
         }
         saved(replace_snapshot(
             &target.path,
@@ -808,6 +816,7 @@ impl Session {
             current,
             MAX_FILE_BYTES,
             None,
+            stop,
         ))
     }
 
@@ -970,6 +979,7 @@ fn saved(answer: Result<Option<SystemTime>, SaveError>) -> Result<Option<String>
             quoted(&source.to_string())
         ))),
         Err(SaveError::Stale(_)) => Err(SheetError::Invalid(RACED.to_owned())),
+        Err(SaveError::Stopped(_)) => Err(SheetError::Cancelled),
         #[cfg(unix)]
         Err(SaveError::Busy(_)) => Err(SheetError::Invalid(LOCKED.to_owned())),
         Err(SaveError::Io { source, .. }) => Err(SheetError::Io(source.to_string())),
@@ -1147,7 +1157,13 @@ async fn changed_since_seen_with(
 
 /// Writes a file that must not exist yet, atomically, with the permissions of `like`, the file it
 /// copies, or for a new workbook, open to its owner only, as the file tools write a new file.
-fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), SheetError> {
+/// Writes nothing when `stop` answers true right before the rename.
+fn write_new(
+    path: &Path,
+    bytes: &[u8],
+    like: Option<&Path>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), SheetError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -1165,6 +1181,9 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
     }
     #[cfg(not(unix))]
     let _ = like;
+    if stop() {
+        return Err(SheetError::Cancelled);
+    }
     temp.persist_noclobber(path)
         .map_err(|error| match error.error.kind() {
             std::io::ErrorKind::AlreadyExists => SheetError::Exists(path.display().to_string()),
@@ -1175,6 +1194,7 @@ fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> Result<(), Sheet
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
@@ -1185,7 +1205,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
@@ -1205,10 +1225,10 @@ mod tests {
     use crate::code::runner::install;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::diff::{ChangeKind, FIRST_NOW};
-    use crate::code::sheet::engine::testing::{SHORT, SLOW, created, slow};
+    use crate::code::sheet::engine::testing::{PROMPTLY, SHORT, SLOW, created, endless, slow};
     #[cfg(target_os = "linux")]
     use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
-    use crate::code::sheet::engine::{Limits, OTHER_SIDE, UNCOMPARED};
+    use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
@@ -1283,6 +1303,7 @@ try {
     /// A part IronCalc neither reads nor drops.
     const UNREAD_PART: &str = "docProps/custom.xml";
     const WORKBOOK_PART: &str = "xl/workbook.xml";
+    const CHART_PART: &str = "xl/charts/chart1.xml";
     const Q1: &str = "Q1";
     const Q1_A1: &str = "Q1!A1";
     /// A sheet the other side adds, or moves first.
@@ -1427,6 +1448,25 @@ try {
             self.session.cwd.join(name)
         }
 
+        /// What the project's folder holds.
+        fn entries(&self) -> Vec<PathBuf> {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&self.session.cwd)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        /// The version a write staged in a file of the project's folder beside `entries`, once
+        /// there is one.
+        fn staged(&self, entries: &[PathBuf]) -> Option<MediaHash> {
+            self.entries()
+                .into_iter()
+                .find(|entry| entry.is_file() && !entries.contains(entry))
+                .map(|staged| MediaHash::of(&fs::read(staged).unwrap()))
+        }
+
         /// Runs `input`, its result handed back, as `execute` runs a call.
         fn call(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
             let (output, value) = self.dropped(input)?;
@@ -1439,10 +1479,19 @@ try {
         /// Runs `input` to its end, its result never handed back, as for a call whose turn
         /// stopped while it ran.
         fn dropped(&self, input: Value) -> Result<(SheetOutput, Value), SheetError> {
+            self.stopped(input, &|| false)
+        }
+
+        /// Runs `input`, as `execute` runs a call, until `stop` answers true.
+        fn stopped(
+            &self,
+            input: Value,
+            stop: &dyn Fn() -> bool,
+        ) -> Result<(SheetOutput, Value), SheetError> {
             let call = SheetCall::parse(&input).unwrap();
             let target = locate(&call.raw_path, &self.session.cwd, call.action())?;
             self.session
-                .run(&call, &target, &HostedRun::default(), &CancelToken::none())
+                .run(&call, &target, &HostedRun::default(), stop)
         }
 
         fn created(&self) -> (SheetOutput, Value) {
@@ -1692,7 +1741,7 @@ try {
         let project = Project::new();
         project.created();
         let original = fs::read(project.path(BOOK)).unwrap();
-        let lossy = with_parts(&original, &["xl/charts/chart1.xml", "xl/vbaProject.bin"]);
+        let lossy = with_parts(&original, &[CHART_PART, "xl/vbaProject.bin"]);
         fs::write(project.path(BOOK), &lossy).unwrap();
         let (output, value) = project
             .call(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}))
@@ -1736,10 +1785,7 @@ try {
     fn an_edit_never_overwrites_a_copy_that_gained_what_a_save_drops() {
         let project = Project::new();
         project.created();
-        let lossy = with_parts(
-            &fs::read(project.path(BOOK)).unwrap(),
-            &["xl/charts/chart1.xml"],
-        );
+        let lossy = with_parts(&fs::read(project.path(BOOK)).unwrap(), &[CHART_PART]);
         fs::write(project.path(BOOK), lossy).unwrap();
         let set = json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}});
         project.call(set.clone()).unwrap();
@@ -1775,7 +1821,7 @@ try {
 
     #[cfg(unix)]
     #[test_case(&[], BOOK ; "the_file_it_replaces")]
-    #[test_case(&["xl/charts/chart1.xml"], COPY ; "the_copy_it_writes")]
+    #[test_case(&[CHART_PART], COPY ; "the_copy_it_writes")]
     fn an_edit_keeps_the_permissions_of_the_file_it_loaded(parts: &[&str], written: &str) {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1806,10 +1852,7 @@ try {
     ) {
         let project = Project::under(rules);
         project.created();
-        let lossy = with_parts(
-            &fs::read(project.path(BOOK)).unwrap(),
-            &["xl/charts/chart1.xml"],
-        );
+        let lossy = with_parts(&fs::read(project.path(BOOK)).unwrap(), &[CHART_PART]);
         fs::write(project.path(BOOK), &lossy).unwrap();
         let done =
             project.dispatched(json!({"action": "set", "book": BOOK, "cells": {"Q1!B3": 310}}));
@@ -1865,10 +1908,7 @@ try {
     fn the_first_edit_of_a_copy_started_from_the_original() {
         let project = Project::new();
         project.created();
-        let lossy = with_parts(
-            &fs::read(project.path(BOOK)).unwrap(),
-            &["xl/charts/chart1.xml"],
-        );
+        let lossy = with_parts(&fs::read(project.path(BOOK)).unwrap(), &[CHART_PART]);
         fs::write(project.path(BOOK), &lossy).unwrap();
         let edit = |cost: u32| {
             project
@@ -2437,7 +2477,10 @@ try {
         project.edit_elsewhere(json!({"Q1!A5": "Insurance"}));
         let theirs = fs::read(&path).unwrap();
         assert_eq!(
-            project.session.replace(&target, &read, &read).unwrap_err(),
+            project
+                .session
+                .replace(&target, &read, &read, &|| false)
+                .unwrap_err(),
             SheetError::Invalid(RACED.to_owned())
         );
         assert_eq!(fs::read(&path).unwrap(), theirs);
@@ -2456,11 +2499,17 @@ try {
         let held = File::open(&path).unwrap();
         held.lock().unwrap();
         assert_eq!(
-            project.session.replace(&target, &read, &read).unwrap_err(),
+            project
+                .session
+                .replace(&target, &read, &read, &|| false)
+                .unwrap_err(),
             SheetError::Invalid(LOCKED.to_owned())
         );
         drop(held);
-        assert_eq!(project.session.replace(&target, &read, &read), Ok(None));
+        assert_eq!(
+            project.session.replace(&target, &read, &read, &|| false),
+            Ok(None)
+        );
     }
 
     fn climbing(project: &Project) -> &'static str {
@@ -2539,7 +2588,7 @@ try {
         assert!(matches!(
             project
                 .session
-                .run(&call, &target, &HostedRun::default(), &CancelToken::none()),
+                .run(&call, &target, &HostedRun::default(), &|| false),
             Err(SheetError::Io(_))
         ));
     }
@@ -2576,7 +2625,7 @@ try {
     }
 
     /// A call cancelled before its write, as when its turn stops during the engine job, writes
-    /// nothing once the job ends and counts no version seen.
+    /// nothing and counts no version seen.
     #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}) ; "an_edit")]
     #[test_case(json!({"action": "create", "path": COPY, "sheets": ["Q1"]}) ; "a_create")]
     fn a_call_cancelled_before_it_writes_changes_nothing(input: Value) {
@@ -2585,19 +2634,96 @@ try {
         let files = || [BOOK, COPY].map(|name| fs::read(project.path(name)).ok());
         let before = files();
         let seen = project.session.versions.all();
-        let call = SheetCall::parse(&input).unwrap();
-        let target = locate(&call.raw_path, &project.session.cwd, call.action()).unwrap();
-        let (stop, cancel) = CancelToken::new();
-        stop.cancel();
         assert_eq!(
-            project
-                .session
-                .run(&call, &target, &HostedRun::default(), &cancel)
-                .unwrap_err(),
-            SheetError::Invalid(CANCELLED.to_owned())
+            project.stopped(input, &|| true).unwrap_err(),
+            SheetError::Cancelled
         );
         assert_eq!(files(), before);
         assert_eq!(project.session.versions.all(), seen);
+    }
+
+    /// A cancel that comes once a write staged and synced the new contents, right before the
+    /// rename, still writes nothing and leaves no temporary file. The version stays stored. The
+    /// workbook a create writes has a sheet the project's own lacks, so its version is new to the
+    /// store.
+    #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}), false ; "an_edit")]
+    #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}), true ; "an_edit_written_as_a_copy")]
+    #[test_case(json!({"action": "create", "path": COPY, "sheets": ["Q1", "Q2"]}), false ; "a_create")]
+    fn a_call_cancelled_right_before_its_rename_writes_nothing(input: Value, lossy: bool) {
+        let project = Project::new();
+        project.created();
+        if lossy {
+            let original = fs::read(project.path(BOOK)).unwrap();
+            fs::write(project.path(BOOK), with_parts(&original, &[CHART_PART])).unwrap();
+        }
+        let files = || [BOOK, COPY].map(|name| fs::read(project.path(name)).ok());
+        let before = files();
+        let entries = project.entries();
+        let staged = RefCell::new(None);
+        let stop = || match project.staged(&entries) {
+            Some(version) => {
+                staged.replace(Some(version));
+                true
+            }
+            None => false,
+        };
+        assert_eq!(
+            project.stopped(input, &stop).unwrap_err(),
+            SheetError::Cancelled
+        );
+        assert_eq!(files(), before);
+        assert_eq!(project.entries(), entries);
+        let version = staged.take().unwrap();
+        assert!(project.session.stored(&version).is_some());
+    }
+
+    /// The version a write leaves is in the media store by the time the write renames it into
+    /// place, since chat cards replay it.
+    #[test_case(json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}) ; "an_edit")]
+    #[test_case(json!({"action": "create", "path": COPY, "sheets": ["Q1", "Q2"]}) ; "a_create")]
+    fn a_write_stores_its_version_before_the_file_changes(input: Value) {
+        let project = Project::new();
+        project.created();
+        let entries = project.entries();
+        let stored = Cell::new(None);
+        let stop = || {
+            if let Some(version) = project.staged(&entries) {
+                stored.set(Some(project.session.stored(&version).is_some()));
+            }
+            false
+        };
+        let (output, _) = project.stopped(input, &stop).unwrap();
+        assert_eq!(stored.get(), Some(true));
+        assert_eq!(
+            MediaHash::of(&fs::read(&output.path).unwrap()),
+            output.media.sha256
+        );
+    }
+
+    /// A cancel while the engine computes a workbook that would take its whole time limit ends
+    /// the engine: the call returns long before the limit, having changed nothing.
+    #[test]
+    fn a_call_cancelled_while_the_engine_computes_returns_at_once() {
+        let mut project = Project::new();
+        project.created();
+        project.session.engine = Engine::Entry(LIMITS);
+        let path = project.path(BOOK);
+        let before = endless(&fs::read(&path).unwrap());
+        fs::write(&path, &before).unwrap();
+        let stored = project.session.store.usage();
+        let started = Instant::now();
+        assert_eq!(
+            project
+                .stopped(
+                    json!({"action": "set", "book": BOOK, "cells": {"Q1!B2": 999}}),
+                    &|| true
+                )
+                .unwrap_err(),
+            SheetError::Cancelled
+        );
+        assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(project.session.store.usage(), stored);
     }
 
     #[test]

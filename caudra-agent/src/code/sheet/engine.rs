@@ -117,7 +117,7 @@ impl Engine {
 
     /// `xlsx` in the engine's encoding, once it passed the bounds.
     pub fn open(&self, xlsx: &[u8]) -> Result<Opened, SheetError> {
-        match self.run(Job::Open, &[xlsx])? {
+        match self.run(Job::Open, &[xlsx], &never)? {
             (Answer::Opened(dropped), Some(encoded)) => Ok(Opened { encoded, dropped }),
             _ => Err(mismatched()),
         }
@@ -125,7 +125,7 @@ impl Engine {
 
     /// The features of `xlsx` a save would drop, once its archive passed the bounds.
     pub fn inspect(&self, xlsx: &[u8]) -> Result<Vec<String>, SheetError> {
-        match self.run(Job::Inspect, &[xlsx])? {
+        match self.run(Job::Inspect, &[xlsx], &never)? {
             (Answer::Inspected(dropped), None) => Ok(dropped),
             _ => Err(mismatched()),
         }
@@ -134,22 +134,25 @@ impl Engine {
     /// The `.xlsx` file a workbook in the engine's encoding saves to, once the workbook passed
     /// the bounds and the file is one they let open again.
     pub fn save(&self, encoded: &[u8]) -> Result<Vec<u8>, SheetError> {
-        match self.run(Job::Save, &[encoded])? {
+        match self.run(Job::Save, &[encoded], &never)? {
             (Answer::Saved, Some(xlsx)) => Ok(xlsx),
             _ => Err(mismatched()),
         }
     }
 
     /// Runs an agent's call on `current`, merging with what changed since `base` when the file
-    /// changed since the version the call started from. Gives the `.xlsx` file it saved, if any.
+    /// changed since the version the call started from, and refuses it as
+    /// [`SheetError::Cancelled`] once `stop` answers true while the engine computes, which ends
+    /// the engine. Gives the `.xlsx` file it saved, if any.
     pub fn call(
         &self,
         job: CallJob,
         current: &[u8],
         base: Option<&[u8]>,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(Called, Option<Vec<u8>>), SheetError> {
         let workbooks: Vec<&[u8]> = [Some(current), base].into_iter().flatten().collect();
-        match self.run(Job::Call(job), &workbooks)? {
+        match self.run(Job::Call(job), &workbooks, stop)? {
             (Answer::Called(called), saved) => Ok((*called, saved)),
             _ => Err(mismatched()),
         }
@@ -168,27 +171,38 @@ impl Engine {
             heading: heading.to_owned(),
             path: path.to_owned(),
         };
-        match self.run(job, &[seen, current])? {
+        match self.run(job, &[seen, current], &never)? {
             (Answer::Changed(changes), None) => Ok(changes),
             _ => Err(mismatched()),
         }
     }
 
-    fn run(&self, job: Job, workbooks: &[&[u8]]) -> Response {
+    /// Runs `job` on `workbooks`, ending a child process that runs it once `stop` answers true.
+    fn run(&self, job: Job, workbooks: &[&[u8]], stop: &dyn Fn() -> bool) -> Response {
         match self {
-            Self::Own => process::run_own(job, workbooks),
+            Self::Own => process::run_own(job, workbooks, stop),
             #[cfg(debug_assertions)]
             Self::InProcess => answer(job, workbooks),
             #[cfg(debug_assertions)]
-            Self::Binary(binary, limits) => {
-                process::run(process::engine_command(binary), limits, job, workbooks)
-            }
+            Self::Binary(binary, limits) => process::run(
+                process::engine_command(binary),
+                limits,
+                job,
+                workbooks,
+                stop,
+            ),
             #[cfg(test)]
-            Self::Entry(limits) => process::run(tests::entry_command(), limits, job, workbooks),
+            Self::Entry(limits) => {
+                process::run(tests::entry_command(), limits, job, workbooks, stop)
+            }
             #[cfg(test)]
             Self::Busy => Err(SheetError::Busy),
         }
     }
+}
+
+fn never() -> bool {
+    false
 }
 
 fn mismatched() -> SheetError {

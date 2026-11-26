@@ -84,6 +84,8 @@ pub enum SaveError {
         #[source]
         source: std::io::Error,
     },
+    #[error("the save was stopped before it replaced {0}")]
+    Stopped(PathBuf),
 }
 
 /// Why a file cannot be edited, which is also what its tab says instead of
@@ -241,7 +243,7 @@ pub fn save_local_source(
     #[cfg(unix)]
     {
         fits(path, contents.as_bytes(), MAX_EDITABLE_BYTES)?;
-        source.save(path, contents.as_bytes())
+        source.save(path, contents.as_bytes(), || false)
     }
     #[cfg(not(unix))]
     {
@@ -263,6 +265,7 @@ pub fn save_snapshot(
         expected.as_bytes(),
         MAX_EDITABLE_BYTES,
         source,
+        || false,
     )
 }
 
@@ -271,12 +274,17 @@ pub fn save_snapshot(
 /// right before the atomic rename, so a write landing in between is refused
 /// as stale instead of lost. Neither `contents` nor `expected` may pass
 /// `limit`, so the file is compared whole without reading past it.
+///
+/// Once `contents` are staged and synced and the file checked, `stop` is asked
+/// right before the rename: when it answers true, the save removes what it
+/// staged and answers [`SaveError::Stopped`], the file untouched.
 pub fn replace_snapshot(
     path: &Path,
     contents: &[u8],
     expected: &[u8],
     limit: u64,
     source: Option<&mut Source>,
+    stop: impl Fn() -> bool,
 ) -> Result<Option<SystemTime>, SaveError> {
     fits(path, contents, limit)?;
     fits(path, expected, limit)?;
@@ -295,7 +303,7 @@ pub fn replace_snapshot(
         if source.bytes != expected {
             return Err(stale());
         }
-        source.save(&absolute, contents)
+        source.save(&absolute, contents, stop)
     }
     #[cfg(not(unix))]
     {
@@ -308,7 +316,7 @@ pub fn replace_snapshot(
         if current != expected {
             return Err(stale());
         }
-        save(path, contents, Some(modified))
+        save_unless(path, contents, Some(modified), stop)
     }
 }
 
@@ -389,31 +397,46 @@ pub fn save(
     }
     #[cfg(not(unix))]
     {
-        if let Some(expected) = expected {
-            let current = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            if current.is_some_and(|current| current != expected) {
-                return Err(SaveError::Stale(path.to_path_buf()));
-            }
-        }
-        let io = |source| SaveError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let directory = path.parent().unwrap_or(Path::new("."));
-        let mut file = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .tempfile_in(directory)
-            .map_err(io)?;
-        file.write_all(contents.as_ref()).map_err(io)?;
-        if let Ok(metadata) = fs::metadata(path) {
-            file.as_file()
-                .set_permissions(metadata.permissions())
-                .map_err(io)?;
-        }
-        file.as_file().sync_all().map_err(io)?;
-        let file = file.persist(path).map_err(|error| io(error.error))?;
-        Ok(file.metadata().map_err(io)?.modified().ok())
+        save_unless(path, contents.as_ref(), expected, || false)
     }
+}
+
+/// [`save`], which writes nothing when `stop` answers true right before the
+/// rename, as [`replace_snapshot`] asks it.
+#[cfg(not(unix))]
+fn save_unless(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<SystemTime>,
+    stop: impl Fn() -> bool,
+) -> Result<Option<SystemTime>, SaveError> {
+    if let Some(expected) = expected {
+        let current = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if current.is_some_and(|current| current != expected) {
+            return Err(SaveError::Stale(path.to_path_buf()));
+        }
+    }
+    let io = |source| SaveError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(directory)
+        .map_err(io)?;
+    file.write_all(contents).map_err(io)?;
+    if let Ok(metadata) = fs::metadata(path) {
+        file.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(io)?;
+    }
+    file.as_file().sync_all().map_err(io)?;
+    if stop() {
+        return Err(SaveError::Stopped(path.to_path_buf()));
+    }
+    let file = file.persist(path).map_err(|error| io(error.error))?;
+    Ok(file.metadata().map_err(io)?.modified().ok())
 }
 
 #[cfg(unix)]
@@ -701,16 +724,24 @@ mod anchored {
             Ok(())
         }
 
+        /// Writes `contents` over the file while it still holds what was read,
+        /// unless `stop` answers true at a check, the last of them right
+        /// before the rename.
         pub(super) fn save(
             &mut self,
             path: &Path,
             contents: &[u8],
+            stop: impl Fn() -> bool,
         ) -> Result<Option<SystemTime>, SaveError> {
             let (file, metadata) =
                 self.parent
                     .write(path, contents, Some(self.metadata.permissions()), || {
                         self.validate(path)
-                            .map_err(|_| SaveError::Stale(path.to_path_buf()))
+                            .map_err(|_| SaveError::Stale(path.to_path_buf()))?;
+                        match stop() {
+                            true => Err(SaveError::Stopped(path.to_path_buf())),
+                            false => Ok(()),
+                        }
                     })?;
             self.file = file;
             self.metadata = metadata;
@@ -1185,7 +1216,7 @@ mod tests {
         let path = tmp.path().canonicalize().unwrap().join(PICTURE);
         fs::write(&path, BEFORE).unwrap();
 
-        replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, None).unwrap();
+        replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, None, || false).unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), AFTER, "{ATOMIC}");
         assert_eq!(names(tmp.path()), [PICTURE], "{ATOMIC}");
@@ -1203,7 +1234,8 @@ mod tests {
         let path = tmp.path().canonicalize().unwrap().join(PICTURE);
         fs::write(&path, on_disk).unwrap();
 
-        let error = replace_snapshot(&path, contents, expected, BYTES_LIMIT, None).unwrap_err();
+        let error =
+            replace_snapshot(&path, contents, expected, BYTES_LIMIT, None, || false).unwrap_err();
 
         assert_eq!(fs::read(&path).unwrap(), on_disk, "{STALE}");
         assert_eq!(names(tmp.path()), [PICTURE], "{STALE}");
@@ -1241,7 +1273,9 @@ mod tests {
         let mut source = Source::open(&path, BYTES_LIMIT).unwrap();
 
         change(&path);
-        let result = replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, Some(&mut source));
+        let result = replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, Some(&mut source), || {
+            false
+        });
 
         assert!(matches!(result, Err(SaveError::Stale(_))), "{STALE}");
         assert_eq!(fs::read(&path).ok().as_deref(), left, "{STALE}");

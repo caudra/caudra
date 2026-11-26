@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::panic;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tracing::warn;
@@ -21,6 +21,9 @@ pub use apart::{
 #[cfg(debug_assertions)]
 pub use apart::{KillsIgnored, stderr_tail_of};
 
+/// How often [`run_fed`] asks whether to stop the process it waits for.
+const STOP_CHECK: Duration = Duration::from_millis(50);
+
 #[derive(Debug, Error)]
 pub enum ProcessError {
     #[error("could not start: {0}")]
@@ -31,6 +34,8 @@ pub enum ProcessError {
     Wait(#[source] io::Error),
     #[error("not started: its process groups were stopped")]
     Stopped,
+    #[error("stopped before it ended, as its caller asked")]
+    Cancelled,
     #[error("started, then stopped: it could not be put in a job of its own: {0}")]
     Unconfined(#[source] io::Error),
     #[error(
@@ -75,11 +80,13 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Finished, Process
 
 /// Runs `command` while `feed` writes its standard input and `read` reads its standard output,
 /// each on a thread of its own, keeping only the end of standard error, and stops it at
-/// `timeout`. Standard input closes once `feed` returns, and standard output once `read` does,
-/// so a process still writing then fails with a broken pipe.
+/// `timeout`, or as [`ProcessError::Cancelled`] once `stop`, asked every [`STOP_CHECK`], answers
+/// true. Standard input closes once `feed` returns, and standard output once `read` does, so a
+/// process still writing then fails with a broken pipe.
 pub fn run_fed<T: Send>(
     command: &mut Command,
     timeout: Duration,
+    stop: impl Fn() -> bool,
     feed: impl FnOnce(&mut dyn Write) + Send,
     read: impl FnOnce(&mut dyn Read) -> T + Send,
 ) -> Result<Fed<T>, ProcessError> {
@@ -102,7 +109,7 @@ pub fn run_fed<T: Send>(
             None => read(&mut io::empty()),
         });
         let stderr = scope.spawn(move || tail(stderr));
-        let status = wait(&mut child, timeout);
+        let status = wait_unless(&mut child, timeout, stop);
         (
             status,
             stdout
@@ -185,11 +192,36 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ProcessError
         Ok(None) => ProcessError::Timeout(timeout),
         Err(error) => ProcessError::Wait(error),
     };
+    end(child);
+    Err(error)
+}
+
+/// [`wait`], asking `stop` every [`STOP_CHECK`] whether to end `child` before `timeout`.
+fn wait_unless(
+    child: &mut Child,
+    timeout: Duration,
+    stop: impl Fn() -> bool,
+) -> Result<ExitStatus, ProcessError> {
+    let deadline = Instant::now() + timeout;
+    let error = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match child.wait_timeout(left.min(STOP_CHECK)) {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if left <= STOP_CHECK => break ProcessError::Timeout(timeout),
+            Ok(None) if stop() => break ProcessError::Cancelled,
+            Ok(None) => {}
+            Err(error) => break ProcessError::Wait(error),
+        }
+    };
+    end(child);
+    Err(error)
+}
+
+fn end(child: &mut Child) {
     if let Err(error) = child.kill() {
         warn!(%error, "failed to stop child");
     }
     if let Err(error) = child.wait() {
         warn!(%error, "failed to reap child");
     }
-    Err(error)
 }

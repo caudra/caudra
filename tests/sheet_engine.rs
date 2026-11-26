@@ -26,6 +26,7 @@ fn a_workbook_round_trips_through_the_binarys_engine() {
             set(json!({"Q1!A1": 2, "Q1!A2": "=A1*21"})),
             &created(),
             None,
+            &|| false,
         )
         .unwrap();
     assert!(
@@ -51,7 +52,7 @@ fn a_workbook_computing_past_the_time_limit_is_refused() {
 fn a_workbook_computing_past_the_memory_cap_is_refused() {
     assert_eq!(
         engine(SMALL)
-            .call(set(doubling()), &created(), None)
+            .call(set(doubling()), &created(), None, &|| false)
             .unwrap_err(),
         SheetError::MemoryLimit(SMALL_MEBIBYTES)
     );

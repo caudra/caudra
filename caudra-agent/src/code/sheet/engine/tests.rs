@@ -89,7 +89,12 @@ fn every_job_runs_in_the_engine_process() {
     let engine = Engine::Entry(LIMITS);
     let created = created();
     let (called, saved) = engine
-        .call(set(json!({"Q1!A1": 2, "Q1!A2": "=A1*21"})), &created, None)
+        .call(
+            set(json!({"Q1!A1": 2, "Q1!A2": "=A1*21"})),
+            &created,
+            None,
+            &never,
+        )
         .unwrap();
     let Outcome::Edited(edited) = called.outcome else {
         panic!("the call edited nothing: {:?}", called.outcome);
@@ -120,7 +125,7 @@ fn every_job_runs_in_the_engine_process() {
 fn the_deepest_formulas_within_the_limits_compute_save_and_open_again(formula: &str) {
     let engine = Engine::Entry(LIMITS);
     let (_, saved) = engine
-        .call(set(json!({"Q1!A1": formula})), &created(), None)
+        .call(set(json!({"Q1!A1": formula})), &created(), None, &never)
         .unwrap();
     engine.open(&saved.unwrap()).unwrap();
 }
@@ -131,7 +136,7 @@ fn a_formula_kept_deeper_than_the_limits_is_refused() {
     let chain = format!("={}1", "1^".repeat(MAX_FORMULA_NESTING + 2));
     assert_eq!(
         Engine::Entry(LIMITS)
-            .call(set(json!({"Q1!A1": chain})), &created(), None)
+            .call(set(json!({"Q1!A1": chain})), &created(), None, &never)
             .unwrap_err(),
         SheetError::FormulaTooDeep(format!("{SHEET}!A1"))
     );
@@ -145,7 +150,7 @@ fn a_formula_past_the_limits_as_a_save_writes_it_is_refused() {
     let typed = format!("={}", terms.join("+"));
     assert_eq!(
         Engine::Entry(LIMITS)
-            .call(set(json!({"Q1!A1": typed})), &created(), None)
+            .call(set(json!({"Q1!A1": typed})), &created(), None, &never)
             .unwrap_err(),
         SheetError::FormulaTooLong(format!("cell A1 of {SHEET_PART}"))
     );
@@ -174,6 +179,7 @@ fn a_workbook_within_the_cell_bound_with_a_large_array_formula_opens_and_saves(e
             set(json!({"Q1!A1": 2})),
             &with_rows(&created(), &rows),
             None,
+            &never,
         )
         .unwrap();
     assert!(matches!(called.outcome, Outcome::Edited(_)), "{called:?}");
@@ -193,7 +199,7 @@ fn a_workbook_computing_past_the_time_limit_is_refused() {
 fn a_workbook_computing_past_the_memory_cap_is_refused() {
     assert_eq!(
         Engine::Entry(SMALL)
-            .call(set(doubling()), &created(), None)
+            .call(set(doubling()), &created(), None, &never)
             .unwrap_err(),
         SheetError::MemoryLimit(SMALL_MEBIBYTES)
     );
@@ -259,7 +265,7 @@ fn a_request_of_another_build_is_answered_with_a_restart() {
 
 #[test]
 fn an_engine_that_ends_without_an_answer_fails_the_job() {
-    let error = process::run(entry(CRASH), &LIMITS, Job::Open, &[&created()]).unwrap_err();
+    let error = process::run(entry(CRASH), &LIMITS, Job::Open, &[&created()], &never).unwrap_err();
     let SheetError::EngineFailed(message) = error else {
         panic!("{error}");
     };

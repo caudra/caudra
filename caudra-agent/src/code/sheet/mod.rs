@@ -149,6 +149,8 @@ pub enum SheetError {
         "the spreadsheet engine stayed busy with other workbooks. Nothing was changed; try again shortly"
     )]
     Busy,
+    #[error("the call was cancelled; nothing was written")]
+    Cancelled,
     #[error(
         "the Caudra binary on disk is missing or a different version from the one running. Restart Caudra to compute workbooks"
     )]

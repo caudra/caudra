@@ -21,12 +21,22 @@ pub const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: LIMITS.memory,
 };
+/// How long a job stopped while it computes may take to end, its start included: far less than
+/// the time [`LIMITS`] allow, even on a busy machine.
+pub const PROMPTLY: Duration = Duration::from_secs(10);
 pub const SMALL_MEBIBYTES: u64 = 256;
 /// A memory cap a test reaches in a moment.
 pub const SMALL: Limits = Limits {
     time: LIMITS.time,
     memory: SMALL_MEBIBYTES * MEBIBYTE,
 };
+/// A count of 163,830 empty cells. A formula that sums [`ENDLESS_TERMS`] of them visits each cell
+/// that often, while what IronCalc records of the cells it visited stays small.
+const ENDLESS_TERM: &str = "COUNTBLANK(B1:XFD10)";
+const ENDLESS_TERMS: usize = 100;
+/// Cells of that formula down column A. One took a debug build 1.7 s, so they take any machine
+/// far longer than [`LIMITS`] allow.
+const ENDLESS_ROWS: usize = 200;
 /// The characters `REPT` starts a text that doubles each row with.
 const REPEATED: usize = 30_000;
 /// Rows of doubling text: the last holds far more than [`SMALL`] lets the engine hold.
@@ -64,6 +74,17 @@ pub fn doubling() -> Value {
 pub fn slow(xlsx: &[u8]) -> Vec<u8> {
     let formula = SLOW.trim_start_matches('=');
     with_sheet(xlsx, &format!("<c r=\"A1\"><f>{formula}</f></c>"))
+}
+
+/// `xlsx` with its first sheet computing far longer than [`LIMITS`] allow, in little memory, as
+/// another program saved it. [`slow`] is slow only within [`SHORT`]: past a second, the memory
+/// it takes grows quickly.
+pub fn endless(xlsx: &[u8]) -> Vec<u8> {
+    let formula = vec![ENDLESS_TERM; ENDLESS_TERMS].join("+");
+    let rows: String = (1..=ENDLESS_ROWS)
+        .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><f>{formula}</f></c></row>"))
+        .collect();
+    with_rows(xlsx, &rows)
 }
 
 /// `xlsx` with its first sheet's part replaced by one holding `cells`, a row of `<c>` elements.

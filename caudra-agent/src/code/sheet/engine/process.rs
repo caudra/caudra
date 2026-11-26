@@ -247,29 +247,53 @@ pub(super) fn request(limits: &Limits, job: Job) -> Result<Vec<u8>, SheetError> 
 }
 
 /// Runs `job` on `workbooks` in this binary's engine, held to [`LIMITS`], once one of the
-/// [`MAX_ENGINES`] places is free.
-pub(super) fn run_own(job: Job, workbooks: &[&[u8]]) -> Response {
-    let command = own_command()?;
+/// [`MAX_ENGINES`] places is free, and ends it once `stop` answers true.
+pub(super) fn run_own(job: Job, workbooks: &[&[u8]], stop: &dyn Fn() -> bool) -> Response {
+    placed(&SLOTS, own_command()?, job, workbooks, stop)
+}
+
+/// Runs `job` as [`run_own`] does, in the child process `command` starts, once one of the places
+/// among `slots` is free.
+fn placed(
+    slots: &Slots,
+    command: Command,
+    job: Job,
+    workbooks: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response {
     let head = request(&LIMITS, job)?;
-    let _slot = SLOTS.take(LIMITS.time)?;
-    exchange(command, &LIMITS, &head, workbooks)
+    let _slot = slots.take(LIMITS.time)?;
+    exchange(command, &LIMITS, &head, workbooks, stop)
 }
 
 /// Runs `job` on `workbooks` in a child process that `command` starts, held to `limits`, for
 /// tests. It takes none of the places [`run_own`] waits for, so tests that run at once in one
 /// binary never spend a time limit waiting for one another. Debug builds only.
 #[cfg(debug_assertions)]
-pub(super) fn run(command: Command, limits: &Limits, job: Job, workbooks: &[&[u8]]) -> Response {
+pub(super) fn run(
+    command: Command,
+    limits: &Limits,
+    job: Job,
+    workbooks: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response {
     let head = request(limits, job)?;
-    exchange(command, limits, &head, workbooks)
+    exchange(command, limits, &head, workbooks, stop)
 }
 
 /// Feeds the request `head` and `workbooks` to a child process that `command` starts, held to
-/// `limits`, and reads its answer.
-fn exchange(mut command: Command, limits: &Limits, head: &[u8], workbooks: &[&[u8]]) -> Response {
+/// `limits`, and reads its answer, unless `stop` answers true first, which ends the child.
+fn exchange(
+    mut command: Command,
+    limits: &Limits,
+    head: &[u8],
+    workbooks: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response {
     let fed = bounded_process::run_fed(
         &mut command,
         limits.time,
+        stop,
         |stdin| {
             if let Err(error) = frame::write(stdin, head, workbooks) {
                 debug!(%error, "the spreadsheet engine took no request");
@@ -300,6 +324,7 @@ fn exchange(mut command: Command, limits: &Limits, head: &[u8], workbooks: &[&[u
             }
         }
         Err(ProcessError::Timeout(_)) => Err(SheetError::TimeLimit(limits.time.as_secs())),
+        Err(ProcessError::Cancelled) => Err(SheetError::Cancelled),
         Err(ProcessError::Spawn(error)) => Err(unstarted(
             error,
             STARTS_FROM_PATH.then(|| Path::new(command.get_program())),
@@ -404,7 +429,8 @@ mod tests {
 
     use super::*;
     use crate::code::sheet::engine::Engine;
-    use crate::code::sheet::engine::testing::{SHORT, created, slow};
+    use crate::code::sheet::engine::testing::{PROMPTLY, SHORT, created, endless, slow};
+    use crate::code::sheet::engine::tests::entry_command;
 
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
@@ -441,6 +467,24 @@ mod tests {
             .collect();
         assert_eq!(slots.take(Duration::ZERO).err(), Some(SheetError::Busy));
         drop(taken);
+        slots.take(Duration::ZERO).unwrap();
+    }
+
+    /// A job stopped while it computes a workbook that would take its whole time limit ends at
+    /// once and gives its place back, so the next job takes one without waiting.
+    #[test]
+    fn a_stopped_job_ends_at_once_and_frees_its_place() {
+        let slots = Slots::new();
+        let _others: Vec<Slot> = (1..MAX_ENGINES)
+            .map(|_| slots.take(Duration::ZERO).unwrap())
+            .collect();
+        let endless = endless(&created());
+        let started = Instant::now();
+        assert_eq!(
+            placed(&slots, entry_command(), Job::Open, &[&endless], &|| true).err(),
+            Some(SheetError::Cancelled)
+        );
+        assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
         slots.take(Duration::ZERO).unwrap();
     }
 
