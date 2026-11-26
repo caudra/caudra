@@ -787,7 +787,12 @@ impl Session {
         };
         let changes = match self.engine.changed(&base, current, &heading, &shown) {
             Ok(changes) => changes,
-            Err(SheetError::Busy | SheetError::Restart) => return Some(failed(false)),
+            Err(
+                SheetError::Busy
+                | SheetError::Restart
+                | SheetError::Io(_)
+                | SheetError::EngineFailed(_),
+            ) => return Some(failed(false)),
             Err(_) => return Some(failed(true)),
         };
         self.put(current).ok()?;
@@ -1051,7 +1056,8 @@ enum Comparison {
     Compared(Option<String>),
     /// The reminder that the change could not be computed, and whether the engine refused the
     /// versions for what they hold, which another try refuses alike, rather than answering busy
-    /// or out of date, or never getting the version seen, which the store lost.
+    /// or out of date, not starting, stopping without an answer, or never getting the version
+    /// seen, which the store lost.
     Failed { reminder: String, refused: bool },
 }
 
@@ -1237,11 +1243,11 @@ mod tests {
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
     use crate::code::sheet::diff::{ChangeKind, FIRST_NOW, UNFOLLOWED};
     use crate::code::sheet::engine::testing::{
-        KEPT_TERMS, PROMPTLY, SHORT, SLOW, created, endless, holding, slow, summed,
-        written_past_the_limit,
+        KEPT_TERMS, PROMPTLY, SHORT, SLOW, SMALL_MEBIBYTES, created, endless, holding, slow,
+        summed, written_past_the_limit,
     };
     #[cfg(any(target_os = "linux", windows))]
-    use crate::code::sheet::engine::testing::{SMALL, SMALL_MEBIBYTES, doubling};
+    use crate::code::sheet::engine::testing::{SMALL, doubling};
     use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
@@ -3193,20 +3199,26 @@ try {
     }
 
     /// A comparison that failed for a reason the file's bytes do not give, an engine busy with
-    /// other workbooks or a version seen that the store lost, is tried again by the next turn,
-    /// which reports the change once the engine is free or the version is back.
-    #[test_case(true ; "an_engine_busy_with_other_workbooks")]
-    #[test_case(false ; "a_version_seen_the_store_lost")]
-    fn a_comparison_that_failed_for_no_reason_of_the_files_is_tried_again_next_turn(busy: bool) {
+    /// other workbooks, out of date, not started or stopped without an answer, or a version seen
+    /// that the store lost, is tried again by the next turn, which reports the change once the
+    /// engine answers or the version is back.
+    #[test_case(Some(|| SheetError::Busy) ; "an_engine_busy_with_other_workbooks")]
+    #[test_case(Some(|| SheetError::Restart) ; "an_engine_of_another_build")]
+    #[test_case(Some(|| SheetError::Io(String::new())) ; "an_engine_that_did_not_start")]
+    #[test_case(Some(|| SheetError::EngineFailed(String::new())) ; "an_engine_that_stopped_without_an_answer")]
+    #[test_case(None ; "a_version_seen_the_store_lost")]
+    fn a_comparison_that_failed_for_no_reason_of_the_files_is_tried_again_next_turn(
+        refusal: Option<fn() -> SheetError>,
+    ) {
         let mut project = Project::new();
         project.created();
         let (_, seen) = project.session.versions.all().remove(0);
         let stored = project.session.store.path(&seen);
         let base = fs::read(&stored).unwrap();
         project.edit_elsewhere(json!({"Q1!B2": 1350}));
-        match busy {
-            true => project.session.engine = Engine::Busy,
-            false => fs::remove_file(&stored).unwrap(),
+        match refusal {
+            Some(refusal) => project.session.engine = Engine::Refusing(refusal),
+            None => fs::remove_file(&stored).unwrap(),
         }
         assert_eq!(project.changed(), [unreadable_change()]);
         project.session.engine = Engine::current();
@@ -3214,6 +3226,22 @@ try {
         let reminders = project.changed();
         assert_eq!(reminders.len(), 1);
         assert!(reminders[0].contains(THEIR_CHANGE), "{}", reminders[0]);
+    }
+
+    /// An engine ended at its time or memory limit would end there again on the same bytes: the
+    /// failed comparison is told once while the file holds that version.
+    #[test_case(|| SheetError::TimeLimit(SHORT.time.as_secs()) ; "past_the_time_limit")]
+    #[test_case(|| SheetError::MemoryLimit(SMALL_MEBIBYTES) ; "past_the_memory_cap")]
+    fn a_comparison_past_an_engine_limit_is_told_once_while_the_file_holds_that_version(
+        refusal: fn() -> SheetError,
+    ) {
+        let mut project = Project::new();
+        project.created();
+        project.edit_elsewhere(json!({"Q1!B2": 1350}));
+        project.session.engine = Engine::Refusing(refusal);
+        assert_eq!(project.changed(), [unreadable_change()]);
+        project.session.engine = Engine::current();
+        assert_eq!(project.changed(), Vec::<String>::new());
     }
 
     /// Comparisons that keep failing for a reason the next turn may not have, here versions seen
