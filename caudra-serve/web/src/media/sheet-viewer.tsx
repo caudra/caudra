@@ -36,7 +36,7 @@ import { gated, type Refusal } from "./sheet-gate"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { ViewEngine } from "./sheet-instance"
-import { forgetStop, rememberStop, stoppedBefore } from "./sheet-stops"
+import { forgetStop, hold, release, rememberStop, settle, stoppedBefore } from "./sheet-stops"
 import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
@@ -96,6 +96,17 @@ export const RELOAD_DELAY_MS = 300
 const LANGUAGE = "en"
 const PRECONDITION_FAILED = 412
 const NO_PATHS: ReadonlySet<string> = new Set()
+/** Resolves in a later task, by which Chromium has taken the page storage writes made before. */
+function nextTask(): Promise<void> {
+  const { port1, port2 } = new MessageChannel()
+  return new Promise((resolve) => {
+    port1.onmessage = () => {
+      port1.close()
+      resolve()
+    }
+    port2.postMessage(null)
+  })
+}
 /** IronCalc, drawn again only when its props change: each draw starts it on an empty editing
  * state, which closes the cell a person is typing in and drops what they typed. */
 const Engine = memo(IronCalc)
@@ -184,6 +195,9 @@ export default function SheetViewer({
   const forced = useRef(false)
   const delay = useRef<ReturnType<typeof setTimeout>>(undefined)
   const gateKey = useId()
+  const noteKey = useId()
+  /** What the view's note names: the workbook its engine holds, by file and version. */
+  const noteNames = useRef<{ file: string; hash: string } | null>(null)
   const current = loaded?.key === key ? loaded : null
   const workbook = current !== null && "model" in current ? current : null
   const halted = stopped || sharedStopped
@@ -196,15 +210,22 @@ export default function SheetViewer({
   /** The workbook the view shows, as the page remembers the ones that stopped an engine. */
   const bookFile = () => (live ? pageKey(live) : (item.path ?? item.title))
 
+  /** The version of the workbook the view's engine holds: the one it last saved, or else opened. */
+  const heldVersion = useCallback(() => (live && saver.version) || opening.current?.hash, [live, saver])
+
   /** Stops the view on its engine's fault. The fault can come while IronCalc draws, when React takes
    * no update to another component, and no save or poll runs before the next microtask. */
   const halt = useCallback(() => {
     queueMicrotask(() => {
-      if (opening.current) rememberStop(opening.current.file, opening.current.hash)
+      const hash = heldVersion()
+      if (opening.current && hash) rememberStop(opening.current.file, hash)
       saver.halt()
       setStopped(true)
     })
-  }, [saver])
+  }, [saver, heldVersion])
+
+  /** Writes the view's note as `noteNames` names it, or takes it away. */
+  const renote = () => (noteNames.current ? hold(noteKey, noteNames.current.file, noteNames.current.hash) : release(noteKey))
 
   /** Starts the view's engine, unless it has one. A start that failed is tried again by the next load. */
   const startEngine = () => {
@@ -222,8 +243,11 @@ export default function SheetViewer({
     const where = target()
     const book = bookFile()
     loadWorkbook(opened, where, mediaRequest, controller.signal)
-      .then(async (loaded) => ({ loaded, started: stoppedBefore(book, loaded.hash) ? null : await startEngine() }))
-      .then(({ loaded: { bytes, hash, dropped, saveRefused, readOnly }, started }) => {
+      .then(async (loaded) => {
+        await settle()
+        return { loaded, started: stoppedBefore(book, loaded.hash) ? null : await startEngine() }
+      })
+      .then(async ({ loaded: { bytes, hash, dropped, saveRefused, readOnly }, started }) => {
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
@@ -231,6 +255,9 @@ export default function SheetViewer({
           setLoaded({ key, held: hash })
           return
         }
+        hold(noteKey, book, hash)
+        await nextTask()
+        if (controller.signal.aborted) return renote()
         opening.current = { file: book, hash }
         const next = gated(started.open(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
@@ -238,6 +265,7 @@ export default function SheetViewer({
         setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
       })
       .catch((error: unknown) => {
+        renote()
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
       })
     return () => controller.abort()
@@ -311,7 +339,8 @@ export default function SheetViewer({
   }
   /** Loads the file again on a new engine, in place of the one that stopped. */
   const restart = () => {
-    if (opening.current) forgetStop(opening.current.file, opening.current.hash)
+    const hash = heldVersion()
+    if (opening.current && hash) forgetStop(opening.current.file, hash)
     engine.current = null
     last.current = null
     setLoaded(null)
@@ -319,6 +348,25 @@ export default function SheetViewer({
     reloadNow()
   }
   useEffect(() => () => clearTimeout(delay.current), [])
+
+  const heldHash = model === null ? undefined : heldVersion()
+  useEffect(() => {
+    noteNames.current = heldHash !== undefined && opening.current !== null ? { file: opening.current.file, hash: heldHash } : null
+    renote()
+  }, [heldHash])
+  useEffect(() => () => release(noteKey), [noteKey])
+
+  const showing = workbook !== null
+  useEffect(() => {
+    if (sharedStopped && showing && !stopped) halt()
+  }, [sharedStopped, showing, stopped, halt])
+
+  /** The version the view kept from its engine, which it checks again once the file moves on. */
+  const heldBack = current !== null && "held" in current ? current.held : null
+  const onDisk = live?.hash
+  useEffect(() => {
+    if (heldBack !== null && onDisk !== undefined && onDisk !== heldBack) reloadSoon()
+  }, [heldBack, onDisk, reloadSoon])
 
   const heard = useCallback(
     (hash: string) => {

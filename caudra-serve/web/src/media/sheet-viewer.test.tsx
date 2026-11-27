@@ -30,7 +30,7 @@ import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/sto
 import { WorkbenchError } from "@/workbench/client"
 import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
-import { ENGINE_STOPS_KEY } from "./sheet-stops"
+import { ENGINE_NOTE_KEY, ENGINE_STOPS_KEY, NOTE_ANSWER_MS } from "./sheet-stops"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
@@ -169,6 +169,7 @@ afterEach(async () => {
   shownEngine.freed = 0
   shownEngine.escapes = 0
   localStorage.removeItem(ENGINE_STOPS_KEY)
+  for (const [key] of engineNotes()) localStorage.removeItem(key)
   setTheme("system")
 })
 
@@ -320,6 +321,8 @@ const heldNotice = () => document.querySelector('[data-testid="sheet-held"]')
 const stoppedText = () => stoppedPanel()?.querySelector("p")?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
+/** The notes of views holding a workbook in their engines that page storage keeps, by key. */
+const engineNotes = () => Object.entries(localStorage).filter(([key]) => key.startsWith(ENGINE_NOTE_KEY))
 
 function button(text: string, within: ParentNode = document): HTMLButtonElement {
   const found = [...within.querySelectorAll("button")].find((candidate) => candidate.textContent === text)
@@ -882,6 +885,73 @@ test("a workbook that stopped its engine opens as usual once the file changes", 
   expect([status(), heldNotice(), shownModel()?.bytes]).toEqual([SAVED, null, new Uint8Array(OUTSIDE_EDIT)])
 })
 
+test("a held version opens as usual once the file moves on while the view shows it", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const show = mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownModel()?.bytes]).toEqual([SAVED, null, new Uint8Array(OUTSIDE_EDIT)])
+})
+
+test("an engine that stops after a save holds back the version the save wrote", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  await trapIn(0)
+  await settle()
+  act(() => mounted.pop()!.unmount())
+
+  mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  expect(status()).toBe(NOT_OPENED)
+})
+
+test("a view notes a version before its engine opens it, keeps the note on the version it last saved, and takes it away as it goes", async () => {
+  const disk = new Disk()
+  const notedAtOpen: number[] = []
+  const push = shownEngine.models.push.bind(shownEngine.models)
+  spies.push(
+    spyOn(shownEngine.models, "push").mockImplementation((...models) => {
+      notedAtOpen.push(engineNotes().length)
+      return push(...models)
+    })
+  )
+  await opened(disk)
+  const notedHash = () => JSON.parse(engineNotes()[0]![1]).hash
+
+  expect([notedAtOpen, notedHash()]).toEqual([[1], disk.hash()])
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect([disk.saves.length, notedHash()]).toEqual([1, disk.hash()])
+  act(() => mounted.pop()!.unmount())
+  expect(engineNotes()).toEqual([])
+})
+
+test("the version a page that ended left a note of opens to a notice, and Open anyway opens it", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const [[, note]] = engineNotes()
+  act(() => mounted.pop()!.unmount())
+  localStorage.setItem(`${ENGINE_NOTE_KEY}ended-page:view`, note!)
+  const starts = shownEngine.started
+
+  mountLive(disk.hash())
+  await settled(() => {
+    jest.advanceTimersByTime(NOTE_ANSWER_MS)
+    return heldNotice() !== null
+  })
+  expect([status(), engine(), shownEngine.started, engineNotes()]).toEqual([NOT_OPENED, null, starts, []])
+
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect(status()).toBe(SAVED)
+})
+
 test("once the engine every view shares stops, every view says so and only a page reload helps", async () => {
   let stopped = false
   const listeners: (() => void)[] = []
@@ -905,6 +975,8 @@ test("once the engine every view shares stops, every view says so and only a pag
     [true, null],
     [true, null],
   ])
+  await settle()
+  expect(JSON.parse(localStorage.getItem(ENGINE_STOPS_KEY)!).map(({ hash }: { hash: string }) => hash)).toEqual([disk.hash()])
 })
 
 test.each<[string, (disk: Disk) => void, string]>([

@@ -1,12 +1,9 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
-import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { expect, test } from "@playwright/test"
+import { readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { promisify } from "node:util"
 
 import { NOT_OPENED, OPEN_ANYWAY, READ_ONLY_COPY, RELOAD, SAVED, STOPPED } from "../src/media/sheet-words"
-import { startSession } from "./actions"
-import { enter, expectSaved, SHEET, status, WORKBOOK } from "./workbook"
+import { enter, expectSaved, inFiles, opened, SHEET, status, trap, WORKBOOK } from "./workbook"
 import { workbook, type Cell } from "./xlsx"
 
 /** The browser the spec runs in, `chromium` unless `E2E_BROWSER` names `firefox`. Firefox takes
@@ -16,9 +13,6 @@ const BROWSER = process.env.E2E_BROWSER === "firefox" ? "firefox" : "chromium"
 const PAST_THE_ENGINE = 4_095
 /** Terms of a sum a person types, past what the viewer hands its engine. */
 const TYPED_TERMS = 1_200
-/** A wasm address past any memory an engine of the page holds, which the spec points one view's
- * model at so the next call into it traps, as a formula that runs the engine out of stack does. */
-const OUTSIDE_MEMORY = 0x7fff_fff0
 const ONES = (terms: number) => Array.from({ length: terms }, () => "1").join("+")
 const VALUES: Cell[] = [
   { at: "A1", value: 1 },
@@ -29,47 +23,8 @@ const VALUES: Cell[] = [
  * in full Chromium, which raises the trap in the page as a browser does. */
 const CHANNEL = BROWSER === "chromium" ? { channel: "chromium" } : {}
 const PHONE_READS = "a phone opens every workbook read-only"
-const exec = promisify(execFile)
 
 test.use({ browserName: BROWSER, ...CHANNEL })
-
-/** A repository named `name` holding `books`, signed into, with a session in it. */
-async function opened(page: Page, name: string, books: Record<string, Buffer>): Promise<string> {
-  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const root = join(runtime.project, `${name}-${BROWSER}`)
-  await mkdir(root, { recursive: true })
-  for (const [path, bytes] of Object.entries(books)) await writeFile(join(root, path), bytes)
-  await exec("git", ["init", "-b", "main"], { cwd: root, env: runtime.env })
-  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await startSession(page, root)
-  return root
-}
-
-/** Loads the session's page with `path` in a Files tab, and answers its viewer. */
-async function inFiles(page: Page, path: string): Promise<Locator> {
-  await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
-  return page.getByTestId("center-pane").getByTestId("sheet-viewer").filter({ visible: true })
-}
-
-/** Points the model of the view IronCalc draws in `viewer` outside its engine's memory and calls
- * it, and answers what the call threw. */
-async function trap(viewer: Locator): Promise<string> {
-  return viewer.locator(WORKBOOK).evaluate((grid, outside) => {
-    const fiberKey = Object.keys(grid).find((key) => key.startsWith("__reactFiber$"))!
-    type Fiber = { memoizedProps?: { model?: Record<string, unknown> & { getSelectedView(): unknown } }; return: Fiber | null }
-    let fiber: Fiber | null = (grid as unknown as Record<string, Fiber>)[fiberKey]
-    while (fiber !== null && !fiber.memoizedProps?.model) fiber = fiber.return
-    const model = fiber!.memoizedProps!.model!
-    model.__wbg_ptr = outside
-    try {
-      model.getSelectedView()
-      return "no trap"
-    } catch (error) {
-      return (error as Error).constructor.name
-    }
-  }, OUTSIDE_MEMORY)
-}
 
 test.describe(`the browser's spreadsheet engine in ${BROWSER}`, () => {
   const readOnly: [string, string, Buffer][] = [
