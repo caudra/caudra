@@ -8493,7 +8493,7 @@ impl App {
                 vec![]
             }
             PlanFormAction::AskBtw => {
-                self.open_btw_prompt();
+                self.open_plan_btw();
                 vec![]
             }
             PlanFormAction::Implement => self.implement_plan(false),

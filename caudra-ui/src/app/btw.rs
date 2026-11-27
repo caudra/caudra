@@ -9,7 +9,7 @@ use std::time::Duration;
 use caudra_agent::AgentEvent;
 use caudra_agent::agent::aside::{
     AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideStep, AsideStepKind,
-    ConversationMark, catch_up_question,
+    ConversationMark, SUGGEST_HEADER, Suggestion, catch_up_question,
 };
 #[cfg(test)]
 use caudra_agent::agent::aside::{AsideThread, message_text};
@@ -28,14 +28,16 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
 use crate::chat::Chat;
-use crate::components::command::{ASIDE_CATCHUP, ASIDE_NEW, CommandAction};
+use crate::components::command::{ASIDE_CATCHUP, ASIDE_NEW, ASIDE_SUMMARIZE, CommandAction};
 use crate::components::input::{InputBox, InputState, Submission, image_chip_label};
 use crate::components::keybindings::key;
 use crate::components::paste_editor::PasteEditorTarget;
-use crate::components::side_transcript::{MOVED_ON_NOTE, SideAction, SideFooter, SideTranscript};
+use crate::components::side_transcript::{
+    BtwOrigin, BtwResult, MOVED_ON_NOTE, SideAction, SideFooter, SideTranscript,
+};
 use crate::components::status_bar::context_share;
 use crate::components::tooltip::Tip;
-use crate::components::{DisplayMessage, DisplayRole, Overlay};
+use crate::components::{DisplayMessage, DisplayRole, Overlay, counted};
 use crate::image::try_parse_image_path;
 use crate::inline_image::ImageRef;
 use crate::input_document::{InputDraft, PasteId};
@@ -77,6 +79,18 @@ pub(super) const FORKED_PREFIX: &str = "Forked from ";
 pub(super) const MOVED_ON_SUFFIX: &str = " has moved on since";
 
 pub(super) const NOTHING_TO_CATCH_UP: &str = "Nothing to catch up on yet";
+pub(super) const NOTHING_TO_SUMMARIZE: &str =
+    "Nothing to summarize yet. Ask a question first, then wait for its answer";
+pub(super) const NO_SUGGESTION: &str =
+    "The answer did not match the form, so it cannot fill it. Copy it instead.";
+pub(super) const UNSUGGESTABLE: &str = "/btw cannot suggest answers to this form";
+pub(super) const FORM_GONE: &str = "The question form is gone, so there is nothing to fill";
+pub(super) const NOTHING_FILLED: &str = "The suggestion changed no answer on the form";
+pub(super) const FILLED_PREFIX: &str = "Filled ";
+pub(super) const FILLED_SUFFIX: &str = " on the form, unsubmitted";
+pub(super) const ANSWER_NOUN: &str = "answer";
+/// Between a draft the composer already held and a summary put after it.
+pub(super) const DRAFT_SEPARATOR: &str = "\n\n";
 
 /// How often a run nobody is watching is drained.
 pub(super) const BACKGROUND_POLL: Duration = Duration::from_millis(250);
@@ -243,8 +257,9 @@ impl RunOwner {
 struct AsideRun {
     id: u64,
     owner: RunOwner,
-    /// This screen asked it, so its window already shows where it forked.
-    asked_here: bool,
+    /// What this screen asked it for, whose window already shows where it
+    /// forked. `None` for a run another front end asked.
+    asked: Option<Purpose>,
     /// The approvals it waits on, which go with it.
     approvals: HashSet<String>,
 }
@@ -269,11 +284,22 @@ enum HeldAside {
     Step(AsideStep),
 }
 
+/// What a question this screen asks is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Question,
+    CatchUp,
+    /// The summary that fits where `/btw` was opened, which its window then
+    /// offers to use.
+    Summary(BtwOrigin),
+}
+
 /// A question this screen asked the runtime, to show once the runtime took it.
 struct Asking {
     header: String,
     images: Arc<[ImageSource]>,
     owner: RunOwner,
+    purpose: Purpose,
     unasked: Unasked,
 }
 
@@ -550,7 +576,8 @@ impl App {
         self.selection_state = None;
         let context = self.question_form.clarification_context();
         if self.btw.side.is_none() {
-            let window = self.btw_window(CLARIFICATION_TITLE, SideFooter::Clarify);
+            let mut window = self.btw_window(CLARIFICATION_TITLE, SideFooter::Clarify);
+            window.set_origin(BtwOrigin::Question);
             self.btw.side = Some(SideQuestion::new(asker, window));
         }
         let Some(side) = self.btw.side.as_mut() else {
@@ -587,6 +614,15 @@ impl App {
             Err(error) => self.status_bar.flash(error),
         }
         let _ = self.refresh_btw_header();
+    }
+
+    /// `F2` on the plan waiting for approval: the conversation's own thread,
+    /// whose summary is revisions to the plan.
+    pub(super) fn open_plan_btw(&mut self) {
+        self.open_btw_prompt();
+        if let Some(side) = self.btw.side.as_mut() {
+            side.window.set_origin(BtwOrigin::Plan);
+        }
     }
 
     pub(super) fn discard_question_btw(&mut self) {
@@ -797,6 +833,9 @@ impl App {
     fn submit_btw(&mut self, submission: Submission) {
         let line = submission.text.clone();
         let unsent = InputState::new(submission.draft.clone(), submission.images.clone());
+        if line.trim() == ASIDE_SUMMARIZE {
+            return self.summarize_typed(unsent);
+        }
         if self.btw.is_clarifying() || !line.starts_with('/') {
             let question = aside_question(&submission, line.clone());
             return self.continue_btw(line, question, Some(unsent));
@@ -811,7 +850,7 @@ impl App {
                     self.active_subagent_id().map(str::to_owned),
                     header,
                     question,
-                    true,
+                    Purpose::CatchUp,
                     Some(unsent),
                 );
             }
@@ -894,7 +933,77 @@ impl App {
             SideAction::OpenImage(index) => self.open_btw_image(index),
             SideAction::Clear => self.clear_btw_thread(),
             SideAction::Interrupt => self.stop_btw_run(),
+            SideAction::Summarize(origin) => self.summarize_btw(origin),
+            SideAction::Use(result) => self.use_btw_result(result),
         }
+    }
+
+    /// `/summarize` typed in the composer, which asks what the summary
+    /// control would, or puts the line back and says why it cannot.
+    fn summarize_typed(&mut self, unsent: InputState) {
+        match self.btw.window().map(SideTranscript::summarize) {
+            Some(SideAction::Summarize(origin)) => self.summarize_btw(origin),
+            _ => {
+                self.flash(NOTHING_TO_SUMMARIZE.into());
+                self.restore_btw_draft(unsent);
+            }
+        }
+    }
+
+    /// Asks the shown thread for the summary `origin` takes: a message for
+    /// the main chat, revisions to the plan, or answers to the form.
+    fn summarize_btw(&mut self, origin: BtwOrigin) {
+        let ask = match origin {
+            BtwOrigin::Chat => AsideAsk::summary(),
+            BtwOrigin::Plan => AsideAsk::refine_plan(),
+            BtwOrigin::Question => AsideAsk::from(SUGGEST_HEADER),
+        };
+        let unasked = Unasked {
+            draft: None,
+            fresh_window: false,
+        };
+        self.ask_btw(ask.header, ask.question, Purpose::Summary(origin), unasked);
+    }
+
+    /// Puts a summary where `/btw` was opened. Nothing is sent or submitted.
+    fn use_btw_result(&mut self, result: BtwResult) {
+        match result {
+            BtwResult::Message(text) => self.hand_btw_to_composer(&text),
+            BtwResult::Plan(text) => {
+                if self.plan_form.is_visible() {
+                    self.plan_form.hide();
+                    self.arm_autopilot_stop();
+                }
+                self.hand_btw_to_composer(&text);
+            }
+            BtwResult::Suggestion(suggestion) => self.apply_btw_suggestion(&suggestion),
+        }
+    }
+
+    fn hand_btw_to_composer(&mut self, text: &str) {
+        self.close_btw();
+        let buffer = &mut self.input_box.buffer;
+        buffer.move_to_end();
+        if !buffer.display_text().trim_end().is_empty() {
+            buffer.insert_text(DRAFT_SEPARATOR);
+        }
+        buffer.insert_text(text);
+    }
+
+    /// Fills the form with `suggestion` and goes back to it.
+    fn apply_btw_suggestion(&mut self, suggestion: &Suggestion) {
+        if !self.question_form.is_open() {
+            return self.flash(FORM_GONE.into());
+        }
+        let filled = self.question_form.apply_suggestion(suggestion);
+        self.discard_question_btw();
+        self.flash(match filled {
+            0 => NOTHING_FILLED.to_owned(),
+            filled => format!(
+                "{FILLED_PREFIX}{}{FILLED_SUFFIX}",
+                counted(filled, ANSWER_NOUN)
+            ),
+        });
     }
 
     /// `Ctrl+L`: forgets the thread the window shows and leaves an empty
@@ -965,6 +1074,7 @@ impl App {
             },
         };
         side.window.open();
+        side.window.set_origin(BtwOrigin::Chat);
         if side.thread.is_some() && !current {
             side.note_moved_on();
         }
@@ -1133,7 +1243,7 @@ impl App {
             ..InputDraft::default()
         };
         let unsent = InputState::new(draft, Vec::new());
-        self.open_btw(task, question, asked, false, Some(unsent));
+        self.open_btw(task, question, asked, Purpose::Question, Some(unsent));
     }
 
     /// A `/btw` with a canned question, headed by a short label rather than
@@ -1144,20 +1254,20 @@ impl App {
             self.active_subagent_id().map(str::to_owned),
             header,
             AsideQuestion::text(question),
-            true,
+            Purpose::CatchUp,
             None,
         );
     }
 
     /// Asks `question` in the thread the target conversation kept, or in a
-    /// new one, as a catch-up when `catch_up` says so. When it was not asked,
-    /// the reason is flashed and `unsent` goes back in the window.
+    /// new one, for `purpose`. When it was not asked, the reason is flashed
+    /// and `unsent` goes back in the window.
     fn open_btw(
         &mut self,
         task: Option<String>,
         header: String,
         question: AsideQuestion,
-        catch_up: bool,
+        purpose: Purpose,
         unsent: Option<InputState>,
     ) {
         let kept = Unasked {
@@ -1184,7 +1294,7 @@ impl App {
             fresh_window: !resumed,
             ..kept
         };
-        self.ask_btw(header, question, catch_up, unasked);
+        self.ask_btw(header, question, purpose, unasked);
     }
 
     /// Says why a question was not asked, and puts back what it took.
@@ -1219,7 +1329,7 @@ impl App {
             draft: unsent,
             fresh_window: false,
         };
-        self.ask_btw(header, question, false, unasked);
+        self.ask_btw(header, question, Purpose::Question, unasked);
     }
 
     /// Has the session's runtime answer `question` in the shown window's
@@ -1231,7 +1341,7 @@ impl App {
         &mut self,
         header: String,
         question: AsideQuestion,
-        catch_up: bool,
+        purpose: Purpose,
         unasked: Unasked,
     ) {
         if self.btw.admitting.is_some() {
@@ -1250,23 +1360,28 @@ impl App {
             header: header.clone(),
             question,
         };
-        let prompt = if owner.clarifying {
-            AsidePrompt::Clarify {
+        let prompt = match purpose {
+            Purpose::Summary(BtwOrigin::Question) => match self.question_form.suggest_form() {
+                Some(form) => AsidePrompt::Suggest {
+                    context: self.question_form.suggestion_context(),
+                    form,
+                },
+                None => return self.unasked(UNSUGGESTABLE.into(), unasked),
+            },
+            _ if owner.clarifying => AsidePrompt::Clarify {
                 ask,
                 context: self.question_form.clarification_context(),
-            }
-        } else if catch_up {
-            AsidePrompt::CatchUp(ask)
-        } else if fresh {
-            AsidePrompt::NewThread(ask)
-        } else {
-            AsidePrompt::Question(ask)
+            },
+            Purpose::CatchUp => AsidePrompt::CatchUp(ask),
+            _ if fresh => AsidePrompt::NewThread(ask),
+            _ => AsidePrompt::Question(ask),
         };
         let task_id = owner.task.clone();
         let asking = Asking {
             header,
             images,
             owner,
+            purpose,
             unasked,
         };
         self.btw.admitting = Some(Vec::new());
@@ -1305,6 +1420,7 @@ impl App {
             header,
             images,
             owner,
+            purpose,
             ..
         } = asking;
         self.renew_question_wait();
@@ -1337,7 +1453,7 @@ impl App {
         self.btw.run = Some(AsideRun {
             id: run_id,
             owner: owner.clone(),
-            asked_here: true,
+            asked: Some(purpose),
             approvals: HashSet::new(),
         });
         if behind != Some(false) {
@@ -1409,7 +1525,7 @@ impl App {
         self.btw.run = Some(AsideRun {
             id: aside_id,
             owner: RunOwner::of(side),
-            asked_here: false,
+            asked: None,
             approvals: HashSet::new(),
         });
         if fresh {
@@ -1444,7 +1560,21 @@ impl App {
             return;
         };
         match end.outcome {
-            AsideOutcome::Answered => {}
+            AsideOutcome::Answered => match (run.asked, end.answer, end.suggestion) {
+                (Some(Purpose::Summary(BtwOrigin::Question)), _, Some(suggestion)) => {
+                    side.window.offer(BtwResult::Suggestion(suggestion));
+                }
+                (Some(Purpose::Summary(BtwOrigin::Question)), _, None) => {
+                    self.status_bar.flash(NO_SUGGESTION.into());
+                }
+                (Some(Purpose::Summary(BtwOrigin::Chat)), Some(answer), _) => {
+                    side.window.offer(BtwResult::Message(answer));
+                }
+                (Some(Purpose::Summary(BtwOrigin::Plan)), Some(answer), _) => {
+                    side.window.offer(BtwResult::Plan(answer));
+                }
+                _ => {}
+            },
             AsideOutcome::Failed => {
                 let error = end.error.unwrap_or_else(|| RUN_LOST.to_owned());
                 side.window
@@ -1505,7 +1635,7 @@ impl App {
             return;
         };
         let owner = run.owner.clone();
-        let caught_up = rebased && !run.asked_here;
+        let caught_up = rebased && run.asked.is_none();
         let fork = self.btw_fork_point(owner.task.as_deref(), model.clone());
         let shown = self.btw.runs_shown();
         let Some(side) = self.btw.owner_mut(&owner) else {

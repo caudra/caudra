@@ -19,6 +19,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 use url::Url;
 
+use caudra_agent::agent::aside::{SuggestForm, SuggestQuestion, Suggestion};
 use caudra_agent::mcp::elicitation::{REQUIRED, describe_answer, validate_answer};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::secrets::{SecretScope, SecretValue};
@@ -489,11 +490,104 @@ impl QuestionForm {
         self.note.text().trim().to_owned()
     }
 
+    /// The question in view, or every question while they are reviewed.
     pub(crate) fn clarification_context(&self) -> String {
+        self.described(|index| self.mode == Mode::Confirming || index == self.tab)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answers(&self) -> &[Vec<String>] {
+        &self.answers
+    }
+
+    /// Every question, numbered as [`Self::clarification_context`] numbers
+    /// them, which is how a suggestion's answers name them.
+    pub(crate) fn suggestion_context(&self) -> String {
+        self.described(|_| true)
+    }
+
+    /// What a suggestion may answer, question by question. `None` for a form
+    /// it cannot fill: a secret, or a consent with no questions.
+    pub(crate) fn suggest_form(&self) -> Option<SuggestForm> {
+        if self.questions.is_empty() || self.is_secret() {
+            return None;
+        }
+        let questions = self
+            .questions
+            .iter()
+            .map(|question| SuggestQuestion {
+                labels: question
+                    .options
+                    .iter()
+                    .map(|option| option.label.clone())
+                    .collect(),
+                multiple: question.multiple,
+                typed: question.answer.is_typed(),
+            })
+            .collect();
+        Some(SuggestForm { questions })
+    }
+
+    /// Fills the answers `suggestion` gives, as the user could have picked
+    /// them: a single answer replaces the pick, a multiple one adds to it,
+    /// and a typed answer, or words of the user's own where the form takes
+    /// them, fill the answer box. Nothing advances or submits. How many
+    /// questions changed.
+    pub(crate) fn apply_suggestion(&mut self, suggestion: &Suggestion) -> usize {
+        self.keep_draft();
+        let offers_custom = self.offers_custom();
+        let mut filled = 0;
+        for answer in &suggestion.answers {
+            let Some(index) = answer.question.checked_sub(1) else {
+                continue;
+            };
+            let Some(question) = self.questions.get(index) else {
+                continue;
+            };
+            let offered =
+                |label: &String| question.options.iter().any(|option| &option.label == label);
+            let typed = question.answer.is_typed();
+            let custom = answer
+                .custom
+                .as_deref()
+                .map(str::trim)
+                .filter(|custom| !custom.is_empty() && (typed || offers_custom))
+                .map(str::to_owned);
+            let picks = answer.pick.iter().filter(|label| offered(label)).cloned();
+            let mut next: Vec<String> = match question.multiple && !typed {
+                true => self.answers[index].clone(),
+                false => Vec::new(),
+            };
+            if !typed {
+                for pick in picks {
+                    if !next.contains(&pick) {
+                        next.push(pick);
+                    }
+                }
+            }
+            if let Some(custom) = custom.filter(|_| question.multiple || next.is_empty()) {
+                next.retain(|pick| offered(pick));
+                next.push(custom);
+            }
+            if !next.is_empty() && next != self.answers[index] {
+                self.answers[index] = next;
+                filled += 1;
+            }
+        }
+        if filled > 0 {
+            self.touched = true;
+            if self.mode != Mode::Confirming {
+                self.enter(self.tab);
+            }
+        }
+        filled
+    }
+
+    fn described(&self, shown: impl Fn(usize) -> bool) -> String {
         self.questions
             .iter()
             .enumerate()
-            .filter(|(index, _)| self.mode == Mode::Confirming || *index == self.tab)
+            .filter(|(index, _)| shown(*index))
             .map(|(index, question)| {
                 let options = question
                     .options
@@ -1922,6 +2016,7 @@ mod tests {
     use super::*;
     use crate::components::key as key_event;
     use crate::components::tooltip::Anchor;
+    use caudra_agent::agent::aside::SuggestedAnswer;
     use caudra_agent::mcp::elicitation::{
         ABOVE_MAXIMUM, ElicitForm, NO_LABEL, NOT_A_WHOLE_NUMBER, YES_LABEL,
     };
@@ -4362,5 +4457,96 @@ mod tests {
             press(&mut form, KeyCode::Esc),
             QuestionFormAction::Dismiss
         ));
+    }
+
+    const SUGGESTED: &str = "only on Fridays";
+    const UNOFFERED: &str = "Maybe";
+
+    fn suggested(question: usize, pick: &[&str], custom: Option<&str>) -> Suggestion {
+        Suggestion {
+            answers: vec![SuggestedAnswer {
+                question,
+                pick: pick.iter().map(|&label| label.to_owned()).collect(),
+                custom: custom.map(str::to_owned),
+            }],
+            why: None,
+        }
+    }
+
+    #[test_case(false, &[], &[YES], None, 1, &[YES] ; "a_single_pick")]
+    #[test_case(false, &[NO], &[YES], None, 1, &[YES] ; "a_single_pick_replaces")]
+    #[test_case(true, &[NO], &[YES], None, 1, &[NO, YES] ; "a_multiple_pick_adds")]
+    #[test_case(false, &[], &[UNOFFERED], None, 0, &[] ; "an_unoffered_label_is_dropped")]
+    #[test_case(false, &[], &[], Some(SUGGESTED), 1, &[SUGGESTED] ; "words_of_its_own")]
+    #[test_case(false, &[], &[YES], Some(SUGGESTED), 1, &[YES] ; "a_single_pick_beats_words")]
+    #[test_case(true, &[], &[YES], Some(SUGGESTED), 1, &[YES, SUGGESTED] ; "a_multiple_takes_both")]
+    #[test_case(false, &[YES], &[YES], None, 0, &[YES] ; "the_same_answer_changes_nothing")]
+    fn a_suggestion_fills_the_form_as_the_user_could(
+        multiple: bool,
+        picked: &[&str],
+        pick: &[&str],
+        custom: Option<&str>,
+        filled: usize,
+        answers: &[&str],
+    ) {
+        let mut form = opened(vec![question(HEADER, multiple)]);
+        form.answers[0] = picked.iter().map(|&label| label.to_owned()).collect();
+        assert_eq!(form.apply_suggestion(&suggested(1, pick, custom)), filled);
+        assert_eq!(form.answers[0], answers);
+    }
+
+    #[test_case(0 ; "numbered_from_one")]
+    #[test_case(2 ; "past_the_last")]
+    fn a_suggestion_for_no_such_question_is_ignored(question_number: usize) {
+        let mut form = opened(vec![question(HEADER, false)]);
+        assert_eq!(
+            form.apply_suggestion(&suggested(question_number, &[YES], None)),
+            0
+        );
+        assert!(form.answers[0].is_empty());
+    }
+
+    #[test]
+    fn a_typed_question_takes_the_words() {
+        let mut form = opened(vec![note_question()]);
+        assert_eq!(
+            form.apply_suggestion(&suggested(1, &[], Some(SUGGESTED))),
+            1
+        );
+        assert_eq!(form.answers[0], [SUGGESTED]);
+    }
+
+    #[test]
+    fn a_server_form_takes_no_words_of_its_own() {
+        let mut form = asked_by_server(vec![question(HEADER, false)]);
+        assert_eq!(
+            form.apply_suggestion(&suggested(1, &[], Some(SUGGESTED))),
+            0
+        );
+    }
+
+    #[test]
+    fn the_suggest_form_says_what_each_question_takes() {
+        let form = opened(vec![question(HEADER, true), note_question()]);
+        let expected = SuggestForm {
+            questions: vec![
+                SuggestQuestion {
+                    labels: vec![YES.into(), NO.into()],
+                    multiple: true,
+                    typed: false,
+                },
+                SuggestQuestion {
+                    labels: Vec::new(),
+                    multiple: false,
+                    typed: true,
+                },
+            ],
+        };
+        assert_eq!(form.suggest_form(), Some(expected));
+    }
+
+    #[test]
+    fn a_secret_cannot_be_suggested() {
+        assert_eq!(secret_card().suggest_form(), None);
     }
 }
