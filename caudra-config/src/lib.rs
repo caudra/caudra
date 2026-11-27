@@ -1606,8 +1606,8 @@ pub enum ShellNativeRedirect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheWarmingMode {
-    #[default]
     Off,
+    #[default]
     Running,
     Idle,
 }
@@ -3287,9 +3287,9 @@ pub struct AgentConfig {
     pub memory: MemoryConfig,
 
     #[config(
-        default = CacheWarmingMode::Off,
+        default = CacheWarmingMode::Running,
         ty = "string",
-        default_doc = "off",
+        default_doc = "running",
         desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only",
         choices = ["off", "running", "idle"],
     )]
@@ -5885,7 +5885,8 @@ mod tests {
         }
     }
 
-    #[test_case("", CacheWarmingMode::Off; "default_off")]
+    #[test_case("", CacheWarmingMode::Running; "default_running")]
+    #[test_case("cache_warming = 'off'", CacheWarmingMode::Off; "off")]
     #[test_case("cache_warming = 'running'", CacheWarmingMode::Running; "running")]
     #[test_case("cache_warming = 'idle'", CacheWarmingMode::Idle; "idle")]
     fn global_layers_set_cache_warming(option: &str, expected: CacheWarmingMode) {

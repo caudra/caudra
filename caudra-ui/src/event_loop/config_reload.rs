@@ -1223,7 +1223,9 @@ pub(super) mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::super::tests::{idle_runtime_with_context, quiet_event_loop, undrawn_terminal};
+    use super::super::tests::{
+        idle_runtime_configured, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
+    };
     use super::{
         Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR, LIVE_SUFFIX,
         NOW_SUFFIX, RELOAD_SUFFIX, RELOADED, RESTART_SUFFIX, Report, SEPARATOR, SETTINGS_FILE,
@@ -1529,7 +1531,8 @@ pub(super) mod tests {
     fn a_tabs_settings_change_reaches_its_runtime_warmer(mode: CacheWarmingMode, sends: bool) {
         let global = TempDir::new().unwrap();
         let mut terminal = undrawn_terminal();
-        let (first_tab, ctx) = idle_runtime_with_context();
+        let (first_tab, ctx) =
+            idle_runtime_configured(|ctx| ctx.config.cache_warming = CacheWarmingMode::Off);
         let session = AppSession::clone(&first_tab.app.state.session);
         first_tab.handles.cancel();
         let (asked, asks) = flume::unbounded();
