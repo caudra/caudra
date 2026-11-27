@@ -125,7 +125,7 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
         json!({"Code": {
-            "code": "const book = await sheet.set(\"budget.xlsx\", \"Q1!C2\", \"=B2*1.2\")\nconsole.log(await github.create_issue({ title: \"Budget\" }))\nawait decisions.decide(book, [])\nreturn book",
+            "code": "const book = await sheet.set(\"budget.xlsx\", \"Q1!C2\", \"=B2*1.2\")\nconsole.log(await github.create_issue({ title: \"Budget\" }))\nawait decisions.decide(book, [])\nawait assets.fetch_logo({ name: \"logo\" })\nreturn book",
             "calls": [
                 {
                     "server": "sheet", "tool": "set", "called_as": "sheet.set", "title": "set budget.xlsx",
@@ -152,6 +152,23 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
                 {
                     "server": "decisions", "tool": "decide", "called_as": "decisions.decide", "input": {"questions": []},
                     "status": "refused", "error": "The session does not allow this call.", "failure": "denied", "helper": "decide"
+                },
+                {
+                    "server": "assets", "tool": "fetch_logo", "called_as": "assets.fetch_logo", "input": {"name": "logo"}, "status": "success", "duration_ms": 88,
+                    "output": {
+                        "blocks": [
+                            {"kind": "image", "mime_type": "image/png", "bytes": 5},
+                            {"kind": "audio", "mime_type": "audio/wav", "bytes": 44},
+                            {"kind": "resource", "uri": "file:///project/logo.svg", "mime_type": "image/svg+xml", "text": "<svg/>", "bytes": 6},
+                            {"kind": "resource_link", "uri": "file:///project/brand.md", "name": "brand.md", "mime_type": "text/markdown"},
+                            {"kind": "excerpt", "text": "The logo, cut here: the rest is in the output store."}
+                        ],
+                        "structured": {"name": "logo", "width": "wide"},
+                        "kind": "executor",
+                        "title": "Fetch a logo",
+                        "interactions": [{"message": "Which size?", "action": "decline"}],
+                        "schema_mismatch": "width: expected a number"
+                    }
                 }
             ],
             "stdout": "Issues are disabled for this repository.\n",
