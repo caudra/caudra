@@ -242,3 +242,13 @@ test.each([
   const arrows = Array.from({ length: 30 }, (_, index) => ({ id: `${index}`, type: "arrow", x: 0, y: 0, points: [[0, 0], [100, 100]], startBinding: LEGACY_BINDING, endBinding: LEGACY_BINDING, isDeleted }))
   expect(refusal([line, ...arrows])).toBe(`${TOO_COMPLEX} arrow bindings`)
 })
+
+test.each([
+  ["a live arrow's for an editor's restore and the picture's two", false, 3],
+  ["a deleted arrow's for an editor's restore alone", true, 1]
+])("each binding of the old schema is priced for each restore that rewrites it, %s", (_, isDeleted, restores) => {
+  const line = { id: "line", type: "line", x: 0, y: 0, points: ZIGZAG }
+  const arrow = (binding: object) => ({ id: "arrow", type: "arrow", x: 0, y: 0, points: [[0, 0], [100, 100]], startBinding: binding, endBinding: binding, isDeleted })
+  const rewrite = DRAWING_COSTS.bindingRepair + ZIGZAG.length * DRAWING_COSTS.bindingPoint
+  expect(sceneWork([line, arrow(LEGACY_BINDING)]) - sceneWork([line, arrow({ ...LEGACY_BINDING, mode: "orbit" })])).toBeCloseTo(2 * restores * rewrite, 3)
+})
