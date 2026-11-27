@@ -9,6 +9,7 @@ use std::io::Cursor;
 use ironcalc::base::Model;
 use ironcalc::base::cell::CellValue;
 use ironcalc::base::cf_types::{CfRule, Cfvo, ConditionalFormatting};
+use ironcalc::base::locale::get_locale;
 use ironcalc::base::types::{
     Cell, CellType, Color, FormulaValue, HorizontalAlignment, SpillValue, Style, Workbook,
     Worksheet,
@@ -57,6 +58,13 @@ const COPY_VALUES: &str = "Leaving them out changes how other formulas read, so 
 /// How many times the web viewer's copy is measured again, after it left out what the last
 /// measure refused, before every cell of it holds its value instead.
 const MAX_COPY_PASSES: usize = 4;
+/// The decimal separator of the locales whose typed formulas the web viewer checks as IronCalc
+/// reads them, with `,` between arguments: a locale changes how IronCalc reads a formula by its
+/// decimal separator alone (ironcalc_base 0.9.1 `expressions/lexer/mod.rs:230-250`,
+/// `expressions/parser/mod.rs:394-403`).
+const VIEWER_DECIMAL: &str = ".";
+const LOCALE_NOTICE: &str = "This workbook uses the locale";
+const LOCALE_KEPT: &str = "The browser checks typed formulas only under a locale with a decimal point, so this copy is read-only. The file on disk is unchanged.";
 
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,6 +199,11 @@ fn checked(bytes: &[u8]) -> Result<Workbook, SheetError> {
     replace_unnamed_formulas(&mut workbook);
     check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
     Ok(workbook)
+}
+
+/// Whether the web viewer checks formulas typed under `locale` as IronCalc reads them.
+fn viewer_reads(locale: &str) -> bool {
+    get_locale(locale).is_ok_and(|locale| locale.numbers.symbols.decimal == VIEWER_DECIMAL)
 }
 
 /// The formula of `refusal`, in `workbook`, as prose names it.
@@ -540,8 +553,17 @@ impl Book {
     /// names them. None when it holds none. Leaving out a defined name changes how IronCalc reads
     /// each formula that spells it (ironcalc_base 0.9.1 `expressions/parser/mod.rs:1005-1017`,
     /// `parser/lambda.rs:60-80`), so the copy is measured again until it holds none; past
-    /// [`MAX_COPY_PASSES`] every cell holds its value, and the copy holds no formula.
+    /// [`MAX_COPY_PASSES`] every cell holds its value, and the copy holds no formula. A workbook
+    /// whose locale reads typed formulas otherwise than the viewer checks them is a copy as it is,
+    /// read-only, whatever it holds. The viewer opens every workbook in the language `en`.
     pub fn browser_copy(&self) -> Result<Option<BrowserCopy>, SheetError> {
+        let locale = &self.model.workbook.settings.locale;
+        if !viewer_reads(locale) {
+            return Ok(Some(BrowserCopy {
+                encoded: self.to_bytes(),
+                notice: format!("{LOCALE_NOTICE} {}. {LOCALE_KEPT}", super::named(locale)),
+            }));
+        }
         let mut refused = depth::refused(&self.model);
         if refused.is_empty() {
             return Ok(None);
@@ -1380,6 +1402,27 @@ pub(super) mod tests {
     #[test]
     fn a_workbook_the_web_viewers_engine_takes_needs_no_copy() {
         assert!(book(&[(1, 1, "=SUM(1)")]).browser_copy().unwrap().is_none());
+    }
+
+    #[test_case("en-GB", false ; "a decimal point")]
+    #[test_case("de", true ; "a decimal comma")]
+    fn a_workbook_is_a_read_only_copy_as_it_is_only_while_its_locale_reads_typed_formulas_with(
+        locale: &str,
+        copied: bool,
+    ) {
+        let mut book = book(&[(1, 1, "=SUM(1)")]);
+        book.model().workbook.settings.locale = locale.to_owned();
+        let copy = book.browser_copy().unwrap();
+        assert_eq!(
+            copy.map(|copy| (copy.encoded == book.to_bytes(), copy.notice)),
+            copied.then(|| (
+                true,
+                format!(
+                    "{LOCALE_NOTICE} {}. {LOCALE_KEPT}",
+                    crate::code::sheet::named(locale)
+                )
+            ))
+        );
     }
 
     /// A workbook of [`SHEET`] with the global defined names `names`, each with its formula, and

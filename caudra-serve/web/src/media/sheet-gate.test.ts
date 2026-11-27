@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import type { CfRuleInput, ClipboardCell, DefinedName, Link, Model } from "@ironcalc/wasm"
 
 import { BROWSER_FORMULA_DEPTH, tooDeep } from "@/sheet/depth"
-import { callerRefused, csvFields, gated, type Refusal } from "./sheet-gate"
+import { callerRefused, csvFields, gated, READ_LANGUAGES, READ_LOCALES, settingRefused, UNREAD_SETTINGS, type Refusal } from "./sheet-gate"
 
 const DEEP = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, index) => `A${index + 1}`).join("+")}`
 const SHALLOW = "=A1+A2"
@@ -15,6 +15,10 @@ const CALLER = `=${NAME}(1)`
 const SHALLOW_LAMBDA = "=LAMBDA(n,n)"
 /** What IronCalc's dialogs read before a message they show under the formula. */
 const FORMULA_ERROR = "Formula: "
+const READ_LOCALE = "en"
+const READ_LANGUAGE = "en"
+const DECIMAL_COMMA_LOCALE = "de"
+const OTHER_LANGUAGE = "es"
 
 /** A cell of the engine's first sheet: its row, its column and what it holds. */
 type Cell = [number, number, string]
@@ -23,6 +27,8 @@ type Cell = [number, number, string]
  * `cells`. */
 class Engine {
   readonly calls: string[] = []
+  locale = READ_LOCALE
+  language = READ_LANGUAGE
   private readonly names: DefinedName[]
   private readonly cells: Cell[]
   constructor(names: DefinedName[] = [], cells: Cell[] = []) {
@@ -31,6 +37,20 @@ class Engine {
   }
   getDefinedNameList() {
     return this.names
+  }
+  getLocale() {
+    return this.locale
+  }
+  getLanguage() {
+    return this.language
+  }
+  setLocale(locale: string) {
+    this.calls.push("setLocale")
+    this.locale = locale
+  }
+  setLanguage(language: string) {
+    this.calls.push("setLanguage")
+    this.language = language
   }
   getWorksheetsProperties() {
     return [{}]
@@ -117,7 +137,32 @@ test.each(ENTRIES)("%s keeps a formula past the bound from the engine", (_name, 
   const { engine, refusals, model } = open()
   expect(() => call(model, DEEP)).toThrow()
   expect(engine.calls).toEqual([])
-  expect(refusals.map(({ text }) => text)).toEqual(heard ? [DEEP] : [])
+  expect(refusals.map((refusal) => ("text" in refusal ? refusal.text : null))).toEqual(heard ? [DEEP] : [])
+})
+
+test.each(ENTRIES)("%s keeps every formula from the engine while the workbook's locale reads formulas otherwise than the check", (_name, call, heard) => {
+  const { engine, refusals, model } = open()
+  engine.locale = DECIMAL_COMMA_LOCALE
+  expect(() => call(model, SHALLOW)).toThrow(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
+  expect(engine.calls).toEqual([])
+  expect(refusals.map((refusal) => ("reason" in refusal ? refusal.reason : null))).toEqual(heard ? [UNREAD_SETTINGS] : [])
+})
+
+test("deleting a defined name is kept from the engine while the workbook's language reads formulas otherwise than the check", () => {
+  const { engine, model } = open([{ name: NAME, formula: SHALLOW_LAMBDA }])
+  engine.language = OTHER_LANGUAGE
+  expect(() => model.deleteDefinedName(NAME, null)).toThrow(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
+  expect(engine.calls).toEqual([])
+})
+
+test.each([
+  ["setLocale", (model: Model, setting: string) => model.setLocale(setting), [...READ_LOCALES], DECIMAL_COMMA_LOCALE],
+  ["setLanguage", (model: Model, setting: string) => model.setLanguage(setting), [...READ_LANGUAGES], OTHER_LANGUAGE],
+] as const)("%s reaches the engine only with a setting the check reads formulas under", (name, call, read, unread) => {
+  const { engine, refusals, model } = open()
+  for (const setting of read) call(model, setting)
+  expect(() => call(model, unread)).toThrow(settingRefused(unread))
+  expect([engine.calls, refusals]).toEqual([read.map(() => name), [{ setting: unread }]])
 })
 
 test("a call of a defined name that calls itself is kept from the engine", () => {

@@ -30,6 +30,7 @@ import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/sto
 import { WorkbenchError } from "@/workbench/client"
 import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
+import { settingRefused } from "./sheet-gate"
 import { ENGINE_NOTE_KEY, ENGINE_STOPS_KEY, NOTE_ANSWER_MS } from "./sheet-stops"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
@@ -90,6 +91,7 @@ const EXISTS = "A file is already there."
 /** Why the server refuses to save the workbook while it holds a formula too long to save. */
 const SAVE_REFUSAL = "the formula in Q1!A1 is 9359 characters as a save writes it, longer than 8192, Excel's limit for one formula"
 const PAYLOAD_TOO_LARGE = 413
+const DECIMAL_COMMA_LOCALE = "de"
 const DEEP_FORMULA = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, index) => `A${index + 1}`).join("+")}`
 const READ_ONLY_NOTICE = "These formulas nest or recurse too deeply for the browser's spreadsheet engine: Q1!A1."
 const SETTLE_ROUNDS = 50
@@ -805,6 +807,14 @@ test("a formula past what the browser's engine takes never reaches it, and the v
   expect(shownModel()!.getCellContent(0, 1, 1)).toBe("")
   await act(async () => button(DISMISS).click())
   expect(formulaRefused()).toBeUndefined()
+})
+
+test("a switch to a locale the viewer can't check formulas under never reaches the engine, and the view says why without a formula to copy", async () => {
+  await opened(new Disk())
+  act(() => expect(() => shownModel()!.setLocale(DECIMAL_COMMA_LOCALE)).toThrow())
+
+  expect(formulaRefused()).toBe(`${settingRefused(DECIMAL_COMMA_LOCALE)}.`)
+  expect([...document.querySelectorAll('[data-testid="sheet-formula-refused"] button')].map((shown) => shown.textContent)).toEqual([DISMISS])
 })
 
 test("a view whose engine traps says so in place of the grid, never says Saved for edits the engine kept, and Reload opens the file on a new engine", async () => {

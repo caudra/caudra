@@ -10,6 +10,8 @@ type Cell = { input: string; shown: string }
 /** The sheets every stand-in workbook has, by name. */
 export const STAND_IN_SHEETS = ["Q1", "Q2"]
 const TRAP = "unreachable"
+const STAND_IN_LOCALE = "en"
+const STAND_IN_LANGUAGE = "en"
 const FIRST_CELL: SelectedView = { sheet: 0, row: 1, column: 1, range: [1, 1, 1, 1], top_row: 1, left_column: 1 }
 
 /** A model the stand-in engine made: the bytes it came from, the edits made in it after, the cells
@@ -66,6 +68,16 @@ export class StandInModel {
   getDefinedNameList() {
     return []
   }
+
+  getLocale() {
+    return STAND_IN_LOCALE
+  }
+
+  getLanguage() {
+    return STAND_IN_LANGUAGE
+  }
+
+  setLocale(_locale: string) {}
 
   getCellContent(sheet: number, row: number, column: number) {
     return this.cells.get(`${sheet}:${row}:${column}`)?.input ?? ""

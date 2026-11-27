@@ -32,7 +32,7 @@ import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey 
 import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
 import { sharedEngine, stopping } from "./sheet-faults"
-import { gated, type Refusal } from "./sheet-gate"
+import { gated, settingRefused, type Refusal } from "./sheet-gate"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { ViewEngine } from "./sheet-instance"
@@ -562,11 +562,13 @@ export default function SheetViewer({
       )}
       {refusal && (
         <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-formula-refused">
-          <p>{`${FORMULA_REFUSED} ${refusal.reason}.`}</p>
+          <p>{"setting" in refusal ? `${settingRefused(refusal.setting)}.` : `${FORMULA_REFUSED} ${refusal.reason}.`}</p>
           <div className="flex flex-wrap">
-            <button className="media-action" onClick={() => void copyText(refusal.text).catch((error: unknown) => toast.error(mediaError(error)))}>
-              {COPY_FORMULA}
-            </button>
+            {"text" in refusal && (
+              <button className="media-action" onClick={() => void copyText(refusal.text).catch((error: unknown) => toast.error(mediaError(error)))}>
+                {COPY_FORMULA}
+              </button>
+            )}
             <button className="media-action" onClick={() => setRefusal(null)}>
               {DISMISS}
             </button>
