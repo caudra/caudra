@@ -1,10 +1,10 @@
 {
-  "protocol": 3,
+  "protocol": 4,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 3,
+      "protocol": 4,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -30,6 +30,27 @@
           },
           "fileChooser": {
             "mode": "selectMultiple"
+          },
+          "driving": null
+        },
+        {
+          "id": "8A20",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "agent",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": {
+            "run": "brn_1",
+            "goal": "Sign up for the newsletter",
+            "paused": true,
+            "waiting": "the page shows a human check"
           }
         }
       ],
@@ -102,6 +123,38 @@
       "x": 120.5,
       "y": 64.0,
       "action": "click"
+    },
+    {
+      "type": "runStep",
+      "tab": "8A1F",
+      "run": "brn_1",
+      "op": "click",
+      "target": [
+        12.0,
+        40.0,
+        96.0,
+        32.0
+      ],
+      "top": [
+        {
+          "label": "click \"Subscribe\"",
+          "probability": 0.82
+        },
+        {
+          "label": "scroll_down page",
+          "probability": 0.08
+        }
+      ],
+      "status": "acting"
+    },
+    {
+      "type": "runStep",
+      "tab": "8A1F",
+      "run": "brn_1",
+      "op": null,
+      "target": null,
+      "top": [],
+      "status": "waiting"
     },
     {
       "type": "needSwitch",
@@ -184,7 +237,7 @@
     },
     {
       "type": "hello",
-      "protocol": 3,
+      "protocol": 4,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -384,6 +437,19 @@
     },
     {
       "type": "release"
+    },
+    {
+      "type": "steer",
+      "text": "use the work address"
+    },
+    {
+      "type": "pause"
+    },
+    {
+      "type": "resume"
+    },
+    {
+      "type": "step"
     },
     {
       "type": "ping",
@@ -850,6 +916,12 @@
     "blocked",
     "failed"
   ],
+  "runStepStatuses": [
+    "acting",
+    "waiting",
+    "stopped",
+    "done"
+  ],
   "domFallbackReasons": [
     "tooLarge",
     "noSnapshot",
@@ -900,7 +972,8 @@
         },
         "fileChooser": {
           "mode": "selectMultiple"
-        }
+        },
+        "driving": null
       }
     ],
     "install": {

@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -20,6 +20,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
+use crate::codrive::{self, CoDrive, NOT_DRIVEN, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
@@ -152,6 +153,7 @@ pub(crate) struct Tab {
     pub sources: Sources,
     /// The frames of the page below its main one, which a download names.
     frames: HashSet<String>,
+    pub(crate) codrive: CoDrive,
 }
 
 pub(crate) struct Request {
@@ -198,6 +200,7 @@ impl Tab {
             captures: Arc::default(),
             sources: Sources::default(),
             frames: HashSet::new(),
+            codrive: CoDrive::default(),
         }
     }
 
@@ -215,6 +218,7 @@ impl Tab {
             can_forward: self.can_forward,
             dialog: self.dialog.clone(),
             file_chooser: self.file_chooser.clone(),
+            driving: self.codrive.view(),
         }
     }
 }
@@ -248,6 +252,13 @@ impl Registry {
 
     fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    /// Whether a viewer's input at `now` reaches tab `id` as a co-driver's: the agent controls it
+    /// and a run drives it, which the input holds back.
+    fn co_drive_input(&mut self, id: &str, now: Instant) -> bool {
+        self.tab_mut(id)
+            .is_some_and(|tab| tab.owner == Owner::Agent && tab.codrive.user_input(now))
     }
 
     /// The context a page of `info` is a tab in, `None` when it is no tab: hidden, or in a context
@@ -680,10 +691,87 @@ impl Browser {
         self.set_owner(id, Owner::Unclaimed);
     }
 
-    /// Lets a viewer's input reach `id`: an unclaimed tab becomes the user's, and a tab the agent
-    /// drives refuses it until the user takes control.
+    /// Lets a viewer's input reach `id`: an unclaimed tab becomes the user's, a tab a run drives
+    /// takes it and holds the run back for a while, and any other tab the agent controls refuses
+    /// it until the user takes control.
     pub fn claim_for_user(&self, id: &str) -> Result<(), BrowserError> {
+        if locked(&self.registry).co_drive_input(id, Instant::now()) {
+            return Ok(());
+        }
         self.claim(id, Owner::User, BrowserError::AgentControls)
+    }
+
+    /// Changes tab `id`'s co-drive state, and tells the tabs when the list shows it otherwise.
+    pub(crate) fn co_drive<R>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut CoDrive) -> R,
+    ) -> Result<R, BrowserError> {
+        let (result, changed) = self
+            .with_tab(id, |tab| {
+                let before = tab.codrive.view();
+                let result = change(&mut tab.codrive);
+                (result, tab.codrive.view() != before)
+            })
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        if changed {
+            self.publish_tabs();
+        }
+        Ok(result)
+    }
+
+    /// What the run driving tab `id` tells its viewers.
+    pub(crate) fn on_run(&self, id: &str, event: RunEvent) -> Result<(), BrowserError> {
+        match event {
+            RunEvent::Start { run, goal, session } => {
+                self.co_drive(id, |codrive| codrive.start(run, &goal, session))
+            }
+            RunEvent::End { waiting } => {
+                self.co_drive(id, |codrive| codrive.end(waiting.as_deref()))
+            }
+            RunEvent::Step { step } => {
+                let run = self
+                    .co_drive(id, |codrive| codrive.run().map(str::to_owned))?
+                    .ok_or_else(|| BrowserError::Refused(NOT_DRIVEN.to_owned()))?;
+                let RunStep {
+                    op,
+                    target,
+                    top,
+                    status,
+                } = codrive::bounded(step);
+                self.publish(ServerMessage::RunStep {
+                    tab: id.to_owned(),
+                    run,
+                    op,
+                    target,
+                    top,
+                    status,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// What the run driving tab `id` reads before a step, `None` when no run drives it.
+    pub(crate) fn run_control(&self, id: &str) -> Option<RunControl> {
+        self.with_tab(id, |tab| tab.codrive.control(Instant::now()))
+            .flatten()
+    }
+
+    /// Whether the agent may act on tab `id` now, which a run's co-driving user may hold back.
+    pub(crate) fn admit_action(&self, id: &str) -> Result<(), BrowserError> {
+        self.with_tab(id, |tab| tab.codrive.admit(Instant::now()))
+            .unwrap_or(Ok(()))
+            .map_err(|refusal| BrowserError::Refused(refusal.to_owned()))
+    }
+
+    /// The tabs that wait for the user, as runs that stopped for them left them.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        locked(&self.registry)
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.codrive.waiting(&tab.project, &tab.id))
+            .collect()
     }
 
     pub(crate) fn claim_for_agent(&self, id: &str) -> Result<(), BrowserError> {
@@ -1991,7 +2079,10 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
+    use std::time::Instant;
+
     use super::{Owner, Registry, Reopen, Tab, TabContext, normalize_url, upload_name};
+    use crate::codrive::{USER_ACTIVE, USER_IDLE};
 
     const PROJECT: &str = "p1";
     const PAGE: &str = "https://example.com/";
@@ -2100,6 +2191,29 @@ mod tests {
         let claim = registry.opener_claim(opener);
 
         assert_eq!(claim.map(|claim| claim.project).as_deref(), expected);
+    }
+
+    #[test_case(Owner::Agent, true, true ; "a_tab_a_run_drives")]
+    #[test_case(Owner::Agent, false, false ; "an_agent_tab_no_run_drives")]
+    #[test_case(Owner::User, true, false ; "a_tab_the_user_took_over")]
+    fn user_input_co_drives_only_a_tab_a_run_drives(owner: Owner, run: bool, co_drives: bool) {
+        let mut driven = tab("t1", PROJECT, TabContext::Default);
+        driven.owner = owner;
+        if run {
+            driven.codrive.start("brn_1".to_owned(), "goal", None);
+        }
+        let mut registry = Registry {
+            tabs: vec![driven],
+            ..Registry::default()
+        };
+        let now = Instant::now();
+
+        let taken = registry.co_drive_input("t1", now);
+
+        assert_eq!(taken, co_drives);
+        let held = registry.tab("t1").unwrap().codrive.admit(now);
+        assert_eq!(held, if co_drives { Err(USER_ACTIVE) } else { Ok(()) });
+        assert_eq!(registry.tab("t1").unwrap().codrive.admit(now + USER_IDLE), Ok(()));
     }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]

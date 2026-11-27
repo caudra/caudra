@@ -11,8 +11,11 @@ mod table;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentRequest};
+use caudra_browser::codrive::RunEvent;
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
 use caudra_storage::id::BrowserRunId;
@@ -313,6 +316,21 @@ fn take(id: &str, session: Option<&str>) -> Result<(BrowserRunId, Run), &'static
     }
 }
 
+/// How a run waits while the user holds it back, which a test makes instant.
+#[async_trait]
+pub(crate) trait Clock: Send + Sync {
+    async fn sleep(&self, duration: Duration);
+}
+
+pub(crate) struct Sleep;
+
+#[async_trait]
+impl Clock for Sleep {
+    async fn sleep(&self, duration: Duration) {
+        smol::Timer::after(duration).await;
+    }
+}
+
 /// What a run reaches the world through.
 pub(crate) struct Driver {
     pub reach: Arc<dyn BrowserReach>,
@@ -324,6 +342,7 @@ pub(crate) struct Driver {
     pub progress: Box<dyn Fn(String) + Send + Sync>,
     pub configured: BrowserDriver,
     pub session: Option<String>,
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Driver {
@@ -355,7 +374,14 @@ impl Driver {
         let first = run.steps.len();
         let ending = match mode {
             Mode::Agent => self.hand_back(&mut run, None).await,
-            Mode::Engine(decisions) => drive::Drive::new(self, &decisions, &mut run, once).go().await,
+            Mode::Engine(decisions) => match self.start(&id, &mut run).await {
+                Ok(()) => {
+                    let ending = drive::Drive::new(self, &decisions, &mut run, once).go().await;
+                    self.end(&run, &ending).await;
+                    ending
+                }
+                Err(error) => Ending::blocked(error),
+            },
         };
         let value = result(&id, &run, first, &ending);
         if ending.status != Status::Done {
@@ -371,6 +397,41 @@ impl Driver {
             request,
         };
         self.reach.call(call).await.into()
+    }
+
+    /// Marks the run's tab driven by run `id`, which the agent controls from then on.
+    async fn start(&self, id: &BrowserRunId, run: &mut Run) -> Result<(), String> {
+        let started = self
+            .ask(AgentRequest::Drive {
+                tab: run.tab.clone(),
+                event: RunEvent::Start {
+                    run: id.to_string(),
+                    goal: run.goal.clone(),
+                    session: self.session.clone(),
+                },
+            })
+            .await?;
+        if let Some(tab) = started["tab"].as_str() {
+            run.tab = Some(tab.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Leaves the run's tab waiting for the user when the run stopped for them, else undriven.
+    async fn end(&self, run: &Run, ending: &Ending) {
+        let waiting = ending
+            .reason
+            .clone()
+            .filter(|_| ending.need == Some(Need::User));
+        let ended = self
+            .ask(AgentRequest::Drive {
+                tab: run.tab.clone(),
+                event: RunEvent::End { waiting },
+            })
+            .await;
+        if let Err(error) = ended {
+            tracing::warn!(%error, "a run's tab was not told the run ended");
+        }
     }
 
     /// Opens `url` in the run's tab when the call named one, else in a new tab, and answers with
@@ -497,6 +558,7 @@ pub(crate) mod tests {
             dialog: None,
             marks: None,
             crops: Vec::new(),
+            run: None,
             untrusted: true,
         }
     }

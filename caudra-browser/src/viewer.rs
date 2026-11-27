@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::codrive::CoDrive;
 use crate::origin;
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
@@ -385,7 +386,8 @@ pub(crate) fn concerns(project: &str, shown: Option<&str>, event: &ServerMessage
         | ServerMessage::Picker { tab, .. }
         | ServerMessage::Selection { tab, .. }
         | ServerMessage::OwnerBlocked { tab }
-        | ServerMessage::AgentCursor { tab, .. } => shown == Some(tab.as_str()),
+        | ServerMessage::AgentCursor { tab, .. }
+        | ServerMessage::RunStep { tab, .. } => shown == Some(tab.as_str()),
         _ => true,
     }
 }
@@ -458,6 +460,10 @@ pub(crate) async fn control(
                 browser.release(session.tab());
             }
         }
+        ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,
+        ClientMessage::Pause => steer(browser, session, CoDrive::pause)?,
+        ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
+        ClientMessage::Step => steer(browser, session, CoDrive::step)?,
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
             if claimed().is_some()
                 && let Some(session) = session
@@ -503,6 +509,20 @@ pub(crate) async fn control(
         message => return Ok(Some(message)),
     }
     Ok(None)
+}
+
+/// Changes how the run that drives `session`'s tab goes on, as the user asked.
+fn steer(
+    browser: &Browser,
+    session: Option<&ViewerSession>,
+    change: impl FnOnce(&mut CoDrive) -> Result<(), &'static str>,
+) -> Result<(), BrowserError> {
+    let Some(session) = session else {
+        return Ok(());
+    };
+    browser
+        .co_drive(session.tab(), change)?
+        .map_err(|refusal| BrowserError::Refused(refusal.to_owned()))
 }
 
 /// `text` cut to the most a viewer may insert at once.
@@ -1036,6 +1056,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{LADDER, concerns};
+    use crate::codrive::StepStatus;
     use crate::wire::{Download, DownloadState, ServerMessage};
 
     const PROJECT: &str = "p1";
@@ -1065,7 +1086,20 @@ mod tests {
         }
     }
 
+    fn run_step(tab: &str) -> ServerMessage {
+        ServerMessage::RunStep {
+            tab: tab.to_owned(),
+            run: "brn_1".to_owned(),
+            op: None,
+            target: None,
+            top: Vec::new(),
+            status: StepStatus::Acting,
+        }
+    }
+
     #[test_case(download(PROJECT), true ; "its_own_projects_download")]
+    #[test_case(run_step(SHOWN), true ; "a_run_step_on_the_shown_tab")]
+    #[test_case(run_step(OTHER_TAB), false ; "a_run_step_on_another_tab")]
     #[test_case(download(OTHER_PROJECT), false ; "another_projects_download")]
     #[test_case(cursor(SHOWN), true ; "the_agent_cursor_on_the_shown_tab")]
     #[test_case(cursor(OTHER_TAB), false ; "the_agent_cursor_on_another_tab")]

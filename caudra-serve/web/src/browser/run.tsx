@@ -1,0 +1,116 @@
+import { useState, type FormEvent } from "react"
+import { PauseIcon, PlayIcon, StepForwardIcon } from "lucide-react"
+import { Notice } from "#web/components/surfaces/notice"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
+import type { ClientMessage, Driving } from "@/browser/schema"
+import { Control } from "./control"
+import { usePageSize, useRunStep, type PageFeed } from "./use-browser"
+
+export const DRIVING = "Agent is driving. Your input pauses it."
+export const STEER = "Steer the agent"
+/** `MAX_STEER_CHARS` in `caudra-browser/src/codrive.rs`. */
+const MAX_STEER_CHARS = 500
+const PERCENT = 100
+
+/** What the user does with the run that drives the tab: pause it, let one step through, resume
+ * it, or tell it what to do next. */
+export function RunBar({
+  driving,
+  send,
+  unavailable
+}: {
+  driving: Driving
+  send: (message: ClientMessage) => void
+  unavailable: string | null
+}) {
+  const [text, setText] = useState("")
+  const steer = (event: FormEvent) => {
+    event.preventDefault()
+    const trimmed = text.trim()
+    if (!trimmed || unavailable) return
+    send({ type: "steer", text: trimmed })
+    setText("")
+  }
+  const resume = (
+    <Control unavailable={unavailable} onClick={() => send({ type: "resume" })}>
+      <PlayIcon />
+      <span className="browser-label">Resume</span>
+    </Control>
+  )
+  return (
+    <div className="browser-run" data-testid="browser-run">
+      {driving.waiting && (
+        <Notice tone="warning" role="status" action={resume}>
+          {driving.waiting}
+        </Notice>
+      )}
+      <div className="browser-run-bar">
+        <span className="browser-run-chip" title={driving.goal}>
+          {DRIVING}
+        </span>
+        {driving.paused ? (
+          !driving.waiting && resume
+        ) : (
+          <Control unavailable={unavailable} onClick={() => send({ type: "pause" })}>
+            <PauseIcon />
+            <span className="browser-label">Pause</span>
+          </Control>
+        )}
+        <Control unavailable={unavailable} onClick={() => send({ type: "step" })}>
+          <StepForwardIcon />
+          <span className="browser-label">Step</span>
+        </Control>
+        <form className="browser-run-steer" onSubmit={steer}>
+          <Input
+            aria-label={STEER}
+            placeholder={STEER}
+            value={text}
+            maxLength={MAX_STEER_CHARS}
+            onChange={(event) => setText(event.target.value)}
+            autoComplete="off"
+          />
+          <Button type="submit" size="sm" variant="outline" disabled={!text.trim() || !!unavailable}>
+            Send
+          </Button>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+const percent = (part: number, whole: number) => `${(part / whole) * PERCENT}%`
+
+/** The element the run is about to act on, and the likeliest actions it weighed, over the page. */
+export function RunStepOverlay({ feed, tab, run }: { feed: PageFeed; tab: string; run: string }) {
+  const step = useRunStep(feed, tab, run)
+  const size = usePageSize(feed)
+  if (!step) return null
+  const target = step.status === "acting" ? step.target : null
+  return (
+    <div className="browser-run-overlay" data-testid="browser-run-step" data-status={step.status}>
+      {target && size && (
+        <div
+          className="browser-run-target"
+          data-testid="browser-run-target"
+          style={{
+            left: percent(target[0], size.width),
+            top: percent(target[1], size.height),
+            width: percent(target[2], size.width),
+            height: percent(target[3], size.height)
+          }}
+        />
+      )}
+      {!!step.top.length && (
+        <ol className="browser-run-likely" aria-label="Likeliest actions">
+          {step.top.map((item) => (
+            <li key={item.label}>
+              <span className="truncate">{item.label}</span>
+              <span>{Math.round(item.probability * PERCENT)}%</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  )
+}

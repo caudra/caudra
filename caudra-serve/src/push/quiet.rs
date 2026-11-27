@@ -50,7 +50,7 @@ pub(super) fn verdict(
     }
     if matches!(
         alert,
-        Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret
+        Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Browser
     ) {
         return Verdict::Send { quiet: false };
     }

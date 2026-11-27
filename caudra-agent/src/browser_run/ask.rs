@@ -358,11 +358,7 @@ impl Asked {
             }
         }
         let operation = picked(response, &self.questions, OPERATION)?;
-        let target_answers = self
-            .targets
-            .iter()
-            .map(|(op, _)| Ok((*op, picked(response, &self.questions, &target_question(*op))?)))
-            .collect::<Result<Vec<_>, &'static str>>()?;
+        let target_answers = self.target_answers(response)?;
         match operation.choice.as_str() {
             DONE if operation.p >= DISAMBIGUATE_CONFIDENCE => return Ok(Plan::Done(operation.p)),
             BLOCKED if operation.p >= ACT_CONFIDENCE => return Ok(Plan::Blocked(operation.p)),
@@ -378,6 +374,48 @@ impl Asked {
             DONE | BLOCKED | NEEDS_TEXT => return Ok(Plan::Guess(operation.p)),
             _ => {}
         }
+        let mut actions = self.actions(response, &operation, &target_answers)?;
+        let Some(best) = actions.first() else {
+            return Ok(Plan::Guess(0.0));
+        };
+        if best.p >= ACT_CONFIDENCE {
+            return Ok(Plan::Act(best.clone()));
+        }
+        let best = best.p;
+        actions.retain(|action| action.p >= CANDIDATE_FLOOR);
+        actions.truncate(MAX_CANDIDATES);
+        match actions.iter().map(|action| action.p).sum::<f64>() >= DISAMBIGUATE_CONFIDENCE {
+            true => Ok(Plan::Unsure(actions)),
+            false => Ok(Plan::Guess(best)),
+        }
+    }
+
+    /// The actions the answers weigh, likeliest first, for the user watching the run.
+    pub(super) fn ranked(&self, response: &DecisionResponse) -> Vec<Action> {
+        let weighed = picked(response, &self.questions, OPERATION).and_then(|operation| {
+            self.actions(response, &operation, &self.target_answers(response)?)
+        });
+        weighed.unwrap_or_default()
+    }
+
+    fn target_answers(
+        &self,
+        response: &DecisionResponse,
+    ) -> Result<Vec<(Op, Picked)>, &'static str> {
+        self.targets
+            .iter()
+            .map(|(op, _)| Ok((*op, picked(response, &self.questions, &target_question(*op))?)))
+            .collect()
+    }
+
+    /// Every action an operation and its target make, at their joint probability, likeliest
+    /// first.
+    fn actions(
+        &self,
+        response: &DecisionResponse,
+        operation: &Picked,
+        target_answers: &[(Op, Picked)],
+    ) -> Result<Vec<Action>, &'static str> {
         let values = VALUED
             .iter()
             .map(|op| Ok((*op, self.value(response, *op)?)))
@@ -408,19 +446,7 @@ impl Asked {
             }))
             .collect();
         actions.sort_by(|left, right| right.p.total_cmp(&left.p));
-        let Some(best) = actions.first() else {
-            return Ok(Plan::Guess(0.0));
-        };
-        if best.p >= ACT_CONFIDENCE {
-            return Ok(Plan::Act(best.clone()));
-        }
-        let best = best.p;
-        actions.retain(|action| action.p >= CANDIDATE_FLOOR);
-        actions.truncate(MAX_CANDIDATES);
-        match actions.iter().map(|action| action.p).sum::<f64>() >= DISAMBIGUATE_CONFIDENCE {
-            true => Ok(Plan::Unsure(actions)),
-            false => Ok(Plan::Guess(best)),
-        }
+        Ok(actions)
     }
 
     /// Where `op`'s text comes from.

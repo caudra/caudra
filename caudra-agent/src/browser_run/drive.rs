@@ -2,7 +2,13 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use std::time::Duration;
+
+use caudra_browser::USER_CONTROLS;
 use caudra_browser::agent::AgentRequest;
+use caudra_browser::codrive::{
+    Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus, USER_ACTIVE,
+};
 use caudra_browser::marks::{Image, JPEG};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_decision::{
@@ -26,6 +32,14 @@ const BAD_REQUEST: u16 = 400;
 const MAX_STALE_RETRIES: usize = 3;
 /// Actions in a row the browser may refuse otherwise.
 const MAX_FAILED_ACTIONS: usize = 3;
+/// Actions in a row the user's input may hold back once the run saw them idle.
+const MAX_HELD_ACTIONS: usize = 10;
+/// How long a run waits for the user to resume it or stop using the tab before it stops for them.
+/// It fits well within the `code` call that runs it.
+pub(super) const HOLD_WAIT: Duration = Duration::from_secs(30);
+/// How often a held run looks again.
+pub(super) const HOLD_POLL: Duration = Duration::from_millis(250);
+const QUOTE_CHARS: usize = 200;
 const STEP_LABEL_CHARS: usize = 60;
 const FIELD_CHARS: usize = 200;
 const ERROR_CHARS: usize = 200;
@@ -38,6 +52,12 @@ pub(super) const ENGINE_BLOCKED: &str =
 pub(super) const CHALLENGE_HANDOFF: &str =
     "the page shows a human check a person has to solve; resume the run once it is solved";
 const CHALLENGE_STOP: &str = "the page shows a human check the engine would not get past";
+pub(super) const PAUSED: &str =
+    "the user paused the run; resume it once they let it go on, or ask them to";
+pub(super) const USER_BUSY: &str =
+    "the user kept using the tab; resume the run once they are done";
+pub(super) const TAKEN_OVER: &str =
+    "the user took the tab over; resume the run once they hand it back";
 const DIALOG_OPEN: &str =
     "a JavaScript dialog is open; answer it with `browser.dialog`, then resume the run";
 pub(super) const OUTSIDE_ORIGINS: &str = "the page left the run's allowed origins";
@@ -71,6 +91,8 @@ enum Took {
     Step,
     Stale,
     Failed,
+    /// The user's input held the action back.
+    Held,
 }
 
 pub(super) struct Drive<'a> {
@@ -82,6 +104,8 @@ pub(super) struct Drive<'a> {
     acted: usize,
     /// Decisions this call asked for.
     made: usize,
+    /// What the user steered the run with last, until an action follows it.
+    steered: Option<String>,
     context: DecisionContext,
 }
 
@@ -99,6 +123,7 @@ impl<'a> Drive<'a> {
             once,
             acted: 0,
             made: 0,
+            steered: None,
             context: DecisionContext {
                 project: Some(driver.directory.to_string_lossy().into_owned()),
                 ..DecisionContext::default()
@@ -109,6 +134,7 @@ impl<'a> Drive<'a> {
     pub(super) async fn go(mut self) -> Ending {
         let mut stale = 0;
         let mut failed = 0;
+        let mut held = 0;
         loop {
             if self.acted >= self.run.max_steps {
                 return Ending::limit(STEP_LIMIT);
@@ -117,6 +143,14 @@ impl<'a> Drive<'a> {
                 Ok(Took::Step) => {
                     stale = 0;
                     failed = 0;
+                    held = 0;
+                }
+                Ok(Took::Held) => {
+                    held += 1;
+                    if held > MAX_HELD_ACTIONS {
+                        return Ending::needs(Need::User, USER_BUSY);
+                    }
+                    continue;
                 }
                 Ok(Took::Stale) => {
                     stale += 1;
@@ -142,12 +176,20 @@ impl<'a> Drive<'a> {
 
     async fn step(&mut self) -> Result<Took, Halt> {
         let screen = self.screen();
-        let observation = self.observe(screen, Vec::new()).await?;
+        let observation = self.ready(screen).await?;
         self.check(&observation)?;
-        let action = match self.plan(&observation, screen).await? {
+        let (plan, top) = self.plan(&observation, screen).await?;
+        if let Some(status) = shown(&plan) {
+            let acting = match &plan {
+                Plan::Act(action) => Some(action),
+                _ => None,
+            };
+            self.show(&observation, acting, &top, status).await;
+        }
+        let action = match plan {
             Plan::Act(action) => action,
             Plan::Done(_) => return self.confirm().await,
-            Plan::Blocked(_) => return Err(Ending::blocked(ENGINE_BLOCKED).into()),
+            Plan::Blocked(_) => return Err(Ending::needs(Need::User, ENGINE_BLOCKED).into()),
             Plan::NeedsText(field) => {
                 let ending = match field.as_deref().and_then(|id| find(&observation, id)) {
                     Some(element) => self.needs_text(element, NO_TEXT),
@@ -157,10 +199,85 @@ impl<'a> Drive<'a> {
             }
             Plan::Handoff(_) => return Err(Ending::needs(Need::User, CHALLENGE_HANDOFF).into()),
             Plan::Stop(_) => return Err(Ending::blocked(CHALLENGE_STOP).into()),
-            Plan::Guess(p) => return Err(Ending::needs(Need::Guidance, guessed(p)).into()),
-            Plan::Unsure(candidates) => self.disambiguate(&observation, candidates).await?,
+            Plan::Guess(p) => return Err(self.lost(guessed(p)).into()),
+            Plan::Unsure(candidates) => {
+                let chosen = self.disambiguate(&observation, candidates).await;
+                let status = match chosen {
+                    Ok(_) => StepStatus::Acting,
+                    Err(_) => StepStatus::Stopped,
+                };
+                self.show(&observation, chosen.as_ref().ok(), &top, status)
+                    .await;
+                chosen?
+            }
         };
-        self.act(&observation, action).await
+        let took = self.act(&observation, action).await?;
+        if let Took::Step = took {
+            self.steered = None;
+        }
+        Ok(took)
+    }
+
+    /// The page once the user lets the run act: after their input stops and out of their pause,
+    /// waiting up to [`HOLD_WAIT`] for both.
+    async fn ready(&mut self, screen: bool) -> Result<Observation, Halt> {
+        let mut observation = self.observe(screen, Vec::new()).await?;
+        let mut waited = Duration::ZERO;
+        while let Some(reason) = held(&observation) {
+            if waited >= HOLD_WAIT {
+                return Err(Ending::needs(Need::User, reason).into());
+            }
+            self.driver.clock.sleep(HOLD_POLL).await;
+            waited += HOLD_POLL;
+            observation = self.observe(false, Vec::new()).await?;
+        }
+        if screen && !waited.is_zero() {
+            observation = self.observe(true, Vec::new()).await?;
+        }
+        Ok(observation)
+    }
+
+    /// Tells the tab's viewers what the run decided: the action it takes, if any, and the
+    /// likeliest it weighed.
+    async fn show(
+        &self,
+        observation: &Observation,
+        action: Option<&Action>,
+        top: &[Action],
+        status: StepStatus,
+    ) {
+        let step = RunStep {
+            op: action.map(|action| op_name(action.op).to_owned()),
+            target: action
+                .and_then(|action| action.target.element())
+                .and_then(|id| find(observation, id))
+                .map(|element| element.bbox.map(|side| side as f64)),
+            top: top
+                .iter()
+                .take(MAX_LIKELY)
+                .map(|action| Likely {
+                    label: likely_label(observation, action),
+                    probability: action.p,
+                })
+                .collect(),
+            status,
+        };
+        let request = AgentRequest::Drive {
+            tab: self.run.tab.clone(),
+            event: RunEvent::Step { step },
+        };
+        if let Err(error) = self.driver.ask(request).await {
+            tracing::debug!(%error, "a run step was not shown");
+        }
+    }
+
+    /// Stops for guidance: quoting what the user steered the run with when the engine could not
+    /// act on it.
+    fn lost(&self, why: String) -> Ending {
+        match &self.steered {
+            Some(steer) => Ending::needs(Need::Guidance, unheeded(steer)),
+            None => Ending::needs(Need::Guidance, why),
+        }
     }
 
     /// Whether this step's decision sees the page.
@@ -177,9 +294,15 @@ impl<'a> Drive<'a> {
             crops,
         };
         let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
-        let observation: Observation = serde_json::from_value(observed)
+        let mut observation: Observation = serde_json::from_value(observed)
             .map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.tab = Some(observation.tab.clone());
+        if let Some(control) = &mut observation.run {
+            for steer in control.steer.drain(..) {
+                self.run.guidance.push(steer.clone());
+                self.steered = Some(steer);
+            }
+        }
         Ok(observation)
     }
 
@@ -195,7 +318,11 @@ impl<'a> Drive<'a> {
         }
     }
 
-    async fn plan(&mut self, observation: &Observation, screen: bool) -> Result<Plan, Halt> {
+    async fn plan(
+        &mut self,
+        observation: &Observation,
+        screen: bool,
+    ) -> Result<(Plan, Vec<Action>), Halt> {
         let keys: Vec<String> = self.run.inputs.keys().cloned().collect();
         let keys: Vec<&String> = keys.iter().collect();
         let table = table::render(self.run, observation, screen, None);
@@ -205,9 +332,10 @@ impl<'a> Drive<'a> {
         let response = self
             .decide(table.text, images, &asked.questions, observation)
             .await?;
-        asked
+        let plan = asked
             .plan(&response)
-            .map_err(|why| Ending::needs(Need::Guidance, why).into())
+            .map_err(|why| Ending::needs(Need::Guidance, why))?;
+        Ok((plan, asked.ranked(&response)))
     }
 
     /// Asks the engine, counting the decision. An endpoint that refuses the images gets text
@@ -280,10 +408,11 @@ impl<'a> Drive<'a> {
             p: Some(met),
             outcome: if confirmed { CONFIRMED } else { NOT_CONFIRMED }.to_owned(),
         });
-        match confirmed {
-            true => Err(Ending::done().into()),
-            false => Ok(Took::Step),
+        if confirmed {
+            self.show(&observation, None, &[], StepStatus::Done).await;
+            return Err(Ending::done().into());
         }
+        Ok(Took::Step)
     }
 
     /// Compares the likeliest actions in one request, each element shown in an image of its own
@@ -328,7 +457,7 @@ impl<'a> Drive<'a> {
             .await?;
         match ask::chosen(&response, &candidates) {
             Ok(Some(action)) => Ok(action),
-            Ok(None) => Err(Ending::needs(Need::Guidance, unsure(&candidates)).into()),
+            Ok(None) => Err(self.lost(unsure(&candidates)).into()),
             Err(why) => Err(Ending::needs(Need::Guidance, why).into()),
         }
     }
@@ -359,6 +488,12 @@ impl<'a> Drive<'a> {
         let (outcome, took) = match self.driver.ask(request).await {
             Ok(reply) => (outcome(&reply), Took::Step),
             Err(message) if message.contains(STALE_ELEMENT) => return Ok(Took::Stale),
+            Err(message) if message.contains(USER_ACTIVE) || message.contains(RUN_PAUSED) => {
+                return Ok(Took::Held);
+            }
+            Err(message) if message.contains(USER_CONTROLS) => {
+                return Err(Ending::needs(Need::User, TAKEN_OVER).into());
+            }
             Err(message) => (
                 format!("failed: {}", clip(&message, ERROR_CHARS)),
                 Took::Failed,
@@ -568,6 +703,48 @@ fn outcome(reply: &Value) -> String {
         true => "ok".to_owned(),
         false => said.join(", "),
     }
+}
+
+/// Why the user holds the run back, `None` when it may act.
+fn held(observation: &Observation) -> Option<&'static str> {
+    let control = observation.run.as_ref()?;
+    if control.user_active {
+        Some(USER_BUSY)
+    } else if control.paused && !control.step {
+        Some(PAUSED)
+    } else {
+        None
+    }
+}
+
+/// The step status viewers see for `plan`, `None` while it is still being decided.
+fn shown(plan: &Plan) -> Option<StepStatus> {
+    match plan {
+        Plan::Act(_) => Some(StepStatus::Acting),
+        Plan::Blocked(_) | Plan::Handoff(_) => Some(StepStatus::Waiting),
+        Plan::NeedsText(_) | Plan::Stop(_) | Plan::Guess(_) => Some(StepStatus::Stopped),
+        Plan::Done(_) | Plan::Unsure(_) => None,
+    }
+}
+
+/// An action as the user watching reads it: the op and the element's label.
+fn likely_label(observation: &Observation, action: &Action) -> String {
+    let on = action
+        .target
+        .element()
+        .and_then(|id| find(observation, id))
+        .map_or_else(
+            || PAGE_TARGET.to_owned(),
+            |element| format!("\"{}\"", clip(&element.label, STEP_LABEL_CHARS)),
+        );
+    format!("{} {on}", op_name(action.op))
+}
+
+fn unheeded(steer: &str) -> String {
+    format!(
+        "the engine could not act on the user's guidance \"{}\"; resume with `guidance`",
+        clip(steer, QUOTE_CHARS)
+    )
 }
 
 fn guessed(p: f64) -> String {

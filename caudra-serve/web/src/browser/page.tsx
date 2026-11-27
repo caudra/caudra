@@ -44,6 +44,7 @@ import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserHome } from "./home"
@@ -189,7 +190,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const phone = usePhoneLayout()
   const live = connection === "live" && visible
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
-  const controlled = current?.owner === "agent"
+  const driving = current?.driving ?? null
+  const controlled = current?.owner === "agent" && !driving
   const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
@@ -305,7 +307,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {current && (
             <StatusPill
               size="sm"
-              tone={controlled ? "busy" : "muted"}
+              tone={current.owner === "agent" ? "busy" : "muted"}
               label={OWNERS[current.owner].chip}
               data-owner={current.owner}
               data-testid="browser-owner"
@@ -380,6 +382,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           </BrowserMenu>
         </div>
       </div>
+      {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
       {fallback && (
         <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
@@ -412,6 +415,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
               </div>
             )}
+            {current && live && driving && <RunStepOverlay feed={feed} tab={current.id} run={driving.run} />}
             {picking && (
               <p className="browser-stage-hint" role="status">
                 {grabbing ? GRABBING : SELECTING}
@@ -653,7 +657,7 @@ function AddressBar({
 function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
   const dialog = tab.dialog!
   const [text, setText] = useState(dialog.defaultPrompt)
-  const controlled = tab.owner === "agent"
+  const controlled = tab.owner === "agent" && !tab.driving
   return (
     <Dialog
       open

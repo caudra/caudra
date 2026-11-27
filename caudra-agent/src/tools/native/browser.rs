@@ -25,7 +25,7 @@ use workcell_mcp_web::{
     extract_html_for_prompt, normalize_pdf_text, truncate_model_output,
 };
 
-use crate::browser_run::{Driver, RunSpec, SideComposer};
+use crate::browser_run::{Driver, RunSpec, SideComposer, Sleep};
 use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
@@ -468,6 +468,7 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, St
         }),
         configured: ctx.config.browser.driver,
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        clock: Arc::new(Sleep),
     };
     let answer = driver.call(spec, once).await;
     (driver.progress)(String::new());

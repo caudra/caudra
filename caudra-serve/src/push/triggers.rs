@@ -5,11 +5,13 @@
 //! inbox lists, and pushes to subscribed browsers and apps without an open
 //! ACP socket.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future;
 use std::ops::Not;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_browser::codrive::Waiting;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -27,6 +29,7 @@ use super::reviews::{self, REVIEW_ID, Reviews};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
 use crate::auth::Principal;
+use crate::browser::Browsers;
 use crate::device_sessions::DeviceSessions;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
@@ -68,6 +71,7 @@ const SECRET_BODY: &str = "Asks for a secret";
 pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
+pub(super) const BROWSER_BODY: &str = "Waits for you in the browser";
 /// One per device, so a newer digest replaces the one in the shade.
 pub(super) const DIGEST_ID: &str = "digest";
 pub(super) const DIGEST_URL: &str = "/";
@@ -89,6 +93,8 @@ pub(crate) enum Alert {
     Failed,
     /// Something waits in the hub's inbox for the owner's review.
     Review,
+    /// A run in the built-in browser stopped for the user, as for a human check.
+    Browser,
 }
 
 impl Alert {
@@ -124,6 +130,7 @@ impl Alert {
             Self::Finished => FINISHED_BODY,
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
+            Self::Browser => BROWSER_BODY,
         }
     }
 }
@@ -194,9 +201,12 @@ enum Budget {
 impl Budget {
     fn of(alert: Alert) -> Self {
         match alert {
-            Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Review => {
-                Self::Ask
-            }
+            Alert::Permission
+            | Alert::Question
+            | Alert::Plan
+            | Alert::Secret
+            | Alert::Review
+            | Alert::Browser => Self::Ask,
             Alert::Finished | Alert::Failed => Self::Routine,
         }
     }
@@ -263,6 +273,21 @@ fn backoff(attempt: u32) -> Duration {
     FIRST_BACKOFF * 2u32.pow(attempt)
 }
 
+/// The sessions whose runs left a browser tab waiting since `told` was last updated, each once
+/// until the tab stops waiting. `told` keeps the waits seen, by run and tab.
+fn newly_waiting(told: &mut HashSet<(String, String)>, waiting: Vec<Waiting>) -> Vec<SessionId> {
+    let keys: HashSet<(String, String)> = waiting
+        .iter()
+        .map(|wait| (wait.run.clone(), wait.tab.clone()))
+        .collect();
+    told.retain(|key| keys.contains(key));
+    waiting
+        .into_iter()
+        .filter(|wait| told.insert((wait.run.clone(), wait.tab.clone())))
+        .filter_map(|wait| wait.session?.parse().ok())
+        .collect()
+}
+
 /// Pushes to the apps as sessions change, until the server stops.
 pub(crate) struct Notifier {
     pub host: Arc<dyn crate::AcpConnector>,
@@ -273,6 +298,7 @@ pub(crate) struct Notifier {
     pub sockets: Arc<Sockets>,
     pub feed: StatusFeed,
     pub links: Option<Arc<LinkHub>>,
+    pub browsers: Arc<Browsers>,
 }
 
 /// What a linked node's session does.
@@ -492,6 +518,8 @@ impl Notifier {
         let mut reviews = Reviews::new(Instant::now());
         let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
         let mut outbox = Outbox::default();
+        let mut tabs = self.browsers.tabs_changes();
+        let mut told = HashSet::new();
         loop {
             let wake = [
                 deferred.wakes(),
@@ -507,6 +535,11 @@ impl Notifier {
                 () = inbox_changed(&mut inbox) => reviews.changed(Instant::now()),
                 () = wake_at(wake) => {}
                 () = self.device_sessions.notifications_changed() => {}
+                () = tabs_changed(&mut tabs) => {
+                    for session in newly_waiting(&mut told, self.browsers.waiting()) {
+                        self.alert(session, SELF_NODE, Alert::Browser, &mut outbox, &stop);
+                    }
+                }
                 () = stop.cancelled() => break,
             }
             if reviews.due().is_some_and(|due| Instant::now() >= due) {
@@ -1047,6 +1080,13 @@ pub(super) async fn deliver<'a>(
 }
 
 /// Wakes as the hub's inbox may have changed; never without links.
+/// Returns once a browser's tabs changed, and never once the browsers are gone.
+async fn tabs_changed(tabs: &mut watch::Receiver<u64>) {
+    if tabs.changed().await.is_err() {
+        future::pending::<()>().await;
+    }
+}
+
 async fn inbox_changed(inbox: &mut Option<watch::Receiver<u64>>) {
     if let Some(changes) = inbox
         && changes.changed().await.is_ok()
@@ -1171,8 +1211,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use std::collections::HashSet;
+
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use caudra_browser::codrive::Waiting;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::SessionName;
     use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -1189,7 +1232,8 @@ mod tests {
         DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE, FINISHED_BODY, FIRST_BACKOFF,
         MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery,
         PendingKey, Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT,
-        Subject, TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload, payload,
+        Subject, TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload,
+        newly_waiting, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
@@ -1857,5 +1901,33 @@ mod tests {
             read[TITLE_FIELD].as_str().unwrap().chars().count(),
             MAX_TITLE_CHARS
         );
+    }
+
+    fn waiting(run: &str, session: Option<SessionId>) -> Waiting {
+        Waiting {
+            project: "p1".to_owned(),
+            tab: "t1".to_owned(),
+            run: run.to_owned(),
+            session: session.map(|session| session.to_string()),
+            reason: "the page shows a human check".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_waiting_browser_tab_alerts_its_session_once_per_wait() {
+        let session = SessionId::generate();
+        let mut told = HashSet::new();
+
+        let first = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
+        let again = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
+        let resumed = newly_waiting(&mut told, Vec::new());
+        let waits_again = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
+        let sessionless = newly_waiting(&mut told, vec![waiting("brn_2", None)]);
+
+        assert_eq!(first, [session]);
+        assert!(again.is_empty());
+        assert!(resumed.is_empty());
+        assert_eq!(waits_again, [session]);
+        assert!(sessionless.is_empty());
     }
 }

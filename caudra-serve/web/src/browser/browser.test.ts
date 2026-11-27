@@ -6,7 +6,7 @@ import {
   createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  regionHeaderSchema, serverMessageSchema, statusSchema,
+  regionHeaderSchema, runStepStatusSchema, serverMessageSchema, statusSchema,
 } from "@/browser/schema"
 
 const PROJECT = "p 1"
@@ -26,6 +26,7 @@ const fixtureSchema = z.strictObject({
   region: z.array(z.number().int().min(0).max(255)),
   domInputErrors: z.array(domInputErrorSchema),
   domFallbackReasons: z.array(domFallbackReasonSchema),
+  runStepStatuses: z.array(runStepStatusSchema),
   domFrameTicketRequest: domFrameTicketRequestSchema,
   domFrameTicketReply: domFrameTicketReplySchema,
   devtoolsTicketRequest: devtoolsTicketRequestSchema,

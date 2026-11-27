@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::codrive::{RunControl, RunEvent, RunStep};
 use caudra_browser::marks::{Image, PNG};
-use caudra_browser::observe::{Crop, Op};
+use caudra_browser::observe::{Challenge, Crop, Op};
 use caudra_config::browser::BrowserDriver;
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
@@ -22,7 +23,7 @@ use test_case::test_case;
 
 use super::super::tests::{GOAL, TAB, element, observation};
 use super::super::{
-    Compose, Composed, Driver, GIVEN, Mode, NO_ENGINE, NOT_WAITING_FOR_TEXT, RunSpec,
+    Clock, Compose, Composed, Driver, GIVEN, Mode, NO_ENGINE, NOT_WAITING_FOR_TEXT, RunSpec,
     UNKNOWN_RUN, resolve,
 };
 use super::*;
@@ -38,6 +39,7 @@ const SURE: f64 = 0.95;
 const ENDPOINT: &str = "http://127.0.0.1:9/v1";
 const MARKS_DATA: &str = "iVBORw0K";
 const FIRST_CANDIDATE: &str = "c1";
+const STEER: &str = "use the work address";
 
 /// A signup form: an email field and a button, and a thank-you page once it is sent.
 #[derive(Default)]
@@ -48,6 +50,35 @@ struct Form {
     /// Performs to refuse as stale before taking any.
     stale: usize,
     performs: Vec<(Op, Option<String>)>,
+    /// The page shows a human check.
+    challenge: bool,
+    /// Observations that show the run paused before the user resumes it; `usize::MAX` for
+    /// a pause that never ends.
+    paused: usize,
+    /// Steps the user let through the pause.
+    steps: usize,
+    /// Observations that show the user active.
+    active: usize,
+    /// Performs the user's input holds back, though the observation before showed them idle.
+    hold: usize,
+    /// What the user steered the run with, which the next observation carries.
+    steer: Vec<String>,
+    /// What the driver told the tab of its run.
+    events: Vec<RunEvent>,
+}
+
+impl Form {
+    fn control(&mut self) -> RunControl {
+        let control = RunControl {
+            paused: self.paused > 0,
+            step: self.steps > 0,
+            user_active: self.active > 0,
+            steer: std::mem::take(&mut self.steer),
+        };
+        self.paused = self.paused.saturating_sub(usize::from(self.paused != usize::MAX));
+        self.active = self.active.saturating_sub(1);
+        control
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +94,8 @@ impl Page {
         match call.request {
             AgentRequest::Observe { marks, crops, .. } => {
                 let mut page = observation();
+                page.run = Some(form.control());
+                page.challenge = form.challenge.then_some(Challenge::Captcha);
                 match form.sent {
                     true => page.text = THANKS.to_owned(),
                     false => {
@@ -99,12 +132,26 @@ impl Page {
                     form.stale -= 1;
                     return Err(STALE_ELEMENT.to_owned());
                 }
+                if form.hold > 0 {
+                    form.hold -= 1;
+                    return Err(USER_ACTIVE.to_owned());
+                }
+                if form.paused > 0 {
+                    if form.steps == 0 {
+                        return Err(RUN_PAUSED.to_owned());
+                    }
+                    form.steps -= 1;
+                }
                 form.performs.push((op, value.clone()));
                 match (op, element.as_deref()) {
                     (Op::Type, Some("e1")) => form.email = value,
                     (Op::Click, Some("e2")) => form.sent = true,
                     _ => {}
                 }
+                Ok(json!({ "tab": TAB }))
+            }
+            AgentRequest::Drive { event, .. } => {
+                form.events.push(event);
                 Ok(json!({ "tab": TAB }))
             }
             other => Err(format!("unexpected {other:?}")),
@@ -145,6 +192,17 @@ impl DecisionEngine for Scripted {
     ) -> Result<DecisionResponse, DecisionError> {
         self.requests.lock().unwrap().push(request.clone());
         (self.answers)(request)
+    }
+}
+
+/// Waits no time, and counts how long it was asked to.
+#[derive(Default)]
+struct Instantly(Mutex<Duration>);
+
+#[async_trait]
+impl Clock for Instantly {
+    async fn sleep(&self, duration: Duration) {
+        *self.0.lock().unwrap() += duration;
     }
 }
 
@@ -240,6 +298,7 @@ fn filling(value: &'static str, p: f64) -> Box<Answers> {
 struct Harness {
     page: Arc<Page>,
     writer: Arc<Writer>,
+    clock: Arc<Instantly>,
     requests: Arc<Mutex<Vec<DecisionRequest>>>,
     driver: Driver,
     _root: tempfile::TempDir,
@@ -253,6 +312,7 @@ fn harness(form: Form, sees: bool, answers: Box<Answers>, written: Option<&str>)
         text: written.map(str::to_owned),
         ..Writer::default()
     });
+    let clock = Arc::new(Instantly::default());
     let driver = Driver {
         reach: Arc::clone(&page) as Arc<dyn BrowserReach>,
         directory: root.path().to_path_buf(),
@@ -268,10 +328,12 @@ fn harness(form: Form, sees: bool, answers: Box<Answers>, written: Option<&str>)
         progress: Box::new(|_| {}),
         configured: BrowserDriver::Auto,
         session: None,
+        clock: Arc::clone(&clock) as Arc<dyn Clock>,
     };
     Harness {
         page,
         writer,
+        clock,
         requests,
         driver,
         _root: root,
@@ -612,4 +674,188 @@ fn a_finished_run_cannot_be_resumed() {
     ));
 
     assert_eq!(refused, Err(UNKNOWN_RUN.to_owned()));
+}
+
+fn events(harness: &Harness) -> Vec<RunEvent> {
+    harness.page.0.lock().unwrap().events.clone()
+}
+
+fn slept(harness: &Harness) -> Duration {
+    *harness.clock.0.lock().unwrap()
+}
+
+fn shown_steps(harness: &Harness) -> Vec<RunStep> {
+    events(harness)
+        .into_iter()
+        .filter_map(|event| match event {
+            RunEvent::Step { step } => Some(step),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_paused_run_waits_then_stops_for_the_user() {
+    let form = Form {
+        paused: usize::MAX,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "needs", "{result}");
+    assert_eq!(result["needs"], "user");
+    assert_eq!(result["reason"], PAUSED);
+    assert_eq!(slept(&harness), HOLD_WAIT);
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert!(harness.page.0.lock().unwrap().performs.is_empty());
+    assert_eq!(
+        events(&harness).last(),
+        Some(&RunEvent::End {
+            waiting: Some(PAUSED.to_owned())
+        })
+    );
+}
+
+#[test]
+fn a_run_goes_on_once_the_user_resumes_it() {
+    let form = Form {
+        paused: 2,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(slept(&harness), HOLD_POLL * 2);
+    assert_eq!(
+        events(&harness).last(),
+        Some(&RunEvent::End { waiting: None })
+    );
+}
+
+#[test]
+fn a_step_the_user_lets_through_takes_one_action_and_pauses_again() {
+    let form = Form {
+        paused: usize::MAX,
+        steps: 1,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["reason"], PAUSED, "{result}");
+    assert_eq!(ops(&result), ["type"]);
+    assert_eq!(harness.page.0.lock().unwrap().performs.len(), 1);
+}
+
+#[test]
+fn a_run_waits_while_the_user_is_active() {
+    let form = Form {
+        active: 2,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(slept(&harness), HOLD_POLL * 2);
+}
+
+#[test]
+fn an_action_the_users_input_held_back_is_decided_again() {
+    let form = Form {
+        hold: 1,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(ops(&result), ["type", "click", "done"]);
+    assert_eq!(harness.page.0.lock().unwrap().performs.len(), 2);
+}
+
+#[test]
+fn what_the_user_steers_with_joins_the_goal() {
+    let form = Form {
+        steer: vec![STEER.to_owned()],
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    let requests = harness.requests.lock().unwrap();
+    assert!(state(&requests[0]).contains(&format!("Guidance: {STEER}")));
+    assert!(requests.iter().all(|request| state(request).contains(STEER)));
+}
+
+#[test]
+fn guidance_the_engine_cannot_act_on_stops_quoting_it() {
+    let answers: Box<Answers> = Box::new(|request| {
+        Ok(reply(
+            request,
+            &[(ask::OPERATION, "click", 0.5), ("click_target", "e2", 0.9)],
+            0.0,
+        ))
+    });
+    let form = Form {
+        email: Some(EMAIL.to_owned()),
+        steer: vec![STEER.to_owned()],
+        ..Form::default()
+    };
+    let harness = harness(form, false, answers, None);
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["needs"], "guidance", "{result}");
+    assert_eq!(result["reason"], unheeded(STEER));
+}
+
+#[test]
+fn a_human_check_hands_the_tab_to_the_user_and_leaves_it_waiting() {
+    let answers: Box<Answers> = Box::new(|request| {
+        Ok(reply(request, &[(ask::CHALLENGE, ask::HANDOFF, SURE)], 0.0))
+    });
+    let form = Form {
+        challenge: true,
+        ..Form::default()
+    };
+    let harness = harness(form, false, answers, None);
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["needs"], "user", "{result}");
+    assert_eq!(result["reason"], CHALLENGE_HANDOFF);
+    let statuses: Vec<StepStatus> = shown_steps(&harness).iter().map(|step| step.status).collect();
+    assert_eq!(statuses, [StepStatus::Waiting]);
+    assert_eq!(
+        events(&harness).last(),
+        Some(&RunEvent::End {
+            waiting: Some(CHALLENGE_HANDOFF.to_owned())
+        })
+    );
+}
+
+#[test]
+fn each_decision_shows_its_target_and_the_likeliest_actions() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+
+    run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    let shown = shown_steps(&harness);
+    let statuses: Vec<StepStatus> = shown.iter().map(|step| step.status).collect();
+    assert_eq!(statuses, [StepStatus::Acting, StepStatus::Acting, StepStatus::Done]);
+    assert_eq!(shown[0].op.as_deref(), Some("type"));
+    assert_eq!(shown[0].target, Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(shown[0].top[0].label, "type \"Email\"");
+    assert!(shown[0].top.len() <= MAX_LIKELY);
+    assert!(matches!(events(&harness)[0], RunEvent::Start { .. }));
 }

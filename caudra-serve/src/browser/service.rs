@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentRequest};
+use caudra_browser::codrive::Waiting;
 use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
@@ -420,6 +421,19 @@ impl Browsers {
                 }
             }
         });
+    }
+
+    /// Moves whenever any browser's tabs change.
+    pub(crate) fn tabs_changes(&self) -> watch::Receiver<u64> {
+        self.tabs_changed.subscribe()
+    }
+
+    /// The tabs of every running browser that wait for the user.
+    pub(crate) fn waiting(&self) -> Vec<Waiting> {
+        self.running_browsers()
+            .iter()
+            .flat_map(|browser| browser.waiting())
+            .collect()
     }
 
     /// The projects whose browser the event stream tells of.

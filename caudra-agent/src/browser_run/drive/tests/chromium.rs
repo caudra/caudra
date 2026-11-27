@@ -18,6 +18,7 @@ use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
 
 use super::*;
+use crate::browser_run::Sleep;
 
 const PROJECT: &str = "p1";
 const PROFILE: &str = "run";
@@ -159,6 +160,7 @@ fn driver(lab: Lab, decisions: Decisions, directory: &Path) -> Driver {
         progress: Box::new(|line| eprintln!("{line}")),
         configured: BrowserDriver::Auto,
         session: None,
+        clock: Arc::new(Sleep),
     }
 }
 

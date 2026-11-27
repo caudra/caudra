@@ -32,6 +32,7 @@ import { installing, ownership, startable } from "./model"
 import type {
   BrowserStatus,
   ClientMessage,
+  RunStepMessage,
   ScreenshotMessage,
   ServerMessage,
   ShotArea,
@@ -42,6 +43,7 @@ import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
 type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
+export type PageSize = { width: number; height: number }
 const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
@@ -54,11 +56,21 @@ interface Feed {
   console: ConsoleLog
   cursor: AgentCursor | null
   selection: string
+  /** The newest decision of a run that drives a tab, and the page size it is in. */
+  step: RunStepMessage | null
+  viewport: PageSize | null
 }
 export type PageFeed = StoreApi<Feed>
 
 export const pageFeed = (): PageFeed =>
-  createStore<Feed>(() => ({ tabs: [], console: EMPTY_CONSOLE, cursor: null, selection: "" }))
+  createStore<Feed>(() => ({
+    tabs: [],
+    console: EMPTY_CONSOLE,
+    cursor: null,
+    selection: "",
+    step: null,
+    viewport: null
+  }))
 
 export const useConsoleLines = (feed: PageFeed, tab: string) =>
   useStore(feed, (state) => state.console.tabs[tab] ?? NO_LINES)
@@ -67,6 +79,12 @@ export const useAgentCursor = (feed: PageFeed, tab: string) =>
   useStore(feed, (state) => (state.cursor?.tab === tab ? state.cursor : null))
 
 export const usePageSelection = (feed: PageFeed) => useStore(feed, (state) => state.selection)
+
+/** The newest decision of run `run` on tab `tab`. */
+export const useRunStep = (feed: PageFeed, tab: string, run: string | null) =>
+  useStore(feed, (state) => (state.step?.tab === tab && state.step.run === run ? state.step : null))
+
+export const usePageSize = (feed: PageFeed) => useStore(feed, (state) => state.viewport)
 
 /** One page of `project`'s browser, or, while `page` is null, the page it
  * opens once the browser can start, in a private context when `incognito`,
@@ -146,7 +164,7 @@ export function useBrowserPage(
   const send = useCallback(
     (message: ClientMessage) => {
       const tab = currentRef.current
-      if (tab && ownership(tab.owner, message) === "takeControl") {
+      if (tab && ownership(tab, message) === "takeControl") {
         setError(OWNER_BLOCKED)
         return
       }
@@ -242,6 +260,12 @@ export function useBrowserPage(
           case "agentCursor":
             feed.setState({ cursor: message })
             break
+          case "runStep":
+            feed.setState({ step: message })
+            break
+          case "viewport":
+            feed.setState({ viewport: { width: message.width, height: message.height } })
+            break
           case "picker":
             setPicker(message)
             break
@@ -304,13 +328,14 @@ export function useBrowserPage(
       send({ type: "newTab", incognito })
     }
     setPicker(null)
-    feed.setState({ cursor: null, selection: "" })
+    feed.setState({ cursor: null, selection: "", step: null })
     setGrabbing(false)
     setSelecting(false)
     setShooting(false)
     keepGrabbing.current = false
   }, [page, incognito, connection, rawSend, send, visible, feed])
-  const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
+  const screencastGrabbing =
+    grabbing && kind === "screencast" && current?.owner === "agent" && !current.driving
   useEffect(() => {
     if (!screencastGrabbing) return
     rawSend({ type: "grab", on: false })

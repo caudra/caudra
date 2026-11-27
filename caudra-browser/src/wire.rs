@@ -7,10 +7,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 3;
+pub const STREAM_PROTOCOL_VERSION: u32 = 4;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -40,6 +41,8 @@ pub struct TabSummary {
     pub can_forward: bool,
     pub dialog: Option<Dialog>,
     pub file_chooser: Option<FileChooser>,
+    /// The run that drives the tab, whose actions the user's input holds back.
+    pub driving: Option<Driving>,
 }
 
 /// A JavaScript dialog the page opened, which pauses it until answered.
@@ -383,6 +386,16 @@ pub enum ServerMessage {
         y: f64,
         action: String,
     },
+    /// One decision of the run that drives the tab: the op it takes, the element it acts on in
+    /// page CSS pixels, and the likeliest actions it weighed.
+    RunStep {
+        tab: String,
+        run: String,
+        op: Option<String>,
+        target: Option<[f64; 4]>,
+        top: Vec<Likely>,
+        status: StepStatus,
+    },
     /// The tab this viewer showed is gone; show `id`, the active one, instead.
     NeedSwitch {
         id: Option<String>,
@@ -624,6 +637,16 @@ pub enum ClientMessage {
     },
     TakeControl,
     Release,
+    /// Text the run that drives the tab reads as guidance before its next step.
+    Steer {
+        text: String,
+    },
+    /// Holds the run that drives the tab before its next action.
+    Pause,
+    /// Lets the run go on, out of a pause or past what it waited for the user for.
+    Resume,
+    /// Lets one step of the run through, then pauses it.
+    Step,
     Ping {
         t: f64,
     },
@@ -870,6 +893,7 @@ mod tests {
     #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]
     #[test_case(json!({"type": "mouse", "event": "mousePressed", "x": 1.0, "y": 2.0, "button": "left", "clickCount": 1}), ClientMessage::Mouse { event: MouseEvent::Pressed, x: 1.0, y: 2.0, button: MouseButton::Left, buttons: 0, click_count: 1, modifiers: 0 } ; "mouse")]
     #[test_case(json!({"type": "takeControl"}), ClientMessage::TakeControl ; "unit")]
+    #[test_case(json!({"type": "steer", "text": "use the work address"}), ClientMessage::Steer { text: "use the work address".to_owned() } ; "steer")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "full"}}), ClientMessage::Screenshot { area: ShotArea::Full } ; "screenshot_full_page")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "region", "x": 1.0, "y": 2.0, "width": 30.0, "height": 40.0}}), ClientMessage::Screenshot { area: ShotArea::Region { x: 1.0, y: 2.0, width: 30.0, height: 40.0 } } ; "screenshot_region")]
     fn client_messages_parse(value: Value, expected: ClientMessage) {

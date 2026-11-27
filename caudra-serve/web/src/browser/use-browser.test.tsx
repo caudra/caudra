@@ -123,3 +123,37 @@ test("console messages, the agent's cursor and the page's selection reach their 
   expect(page.lines).toBe(1)
   expect(page.renders).toBe(before)
 })
+
+const NAVIGATE: ClientMessage = { type: "navigate", url: "https://example.org/" }
+const DRIVING = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
+
+test.each([
+  ["sends input to an agent tab a run drives", DRIVING, [NAVIGATE]],
+  ["holds input back from an agent tab no run drives", null, []],
+])("%s", async (_name, driving, expected) => {
+  const page = await mountPage()
+  await act(async () => {
+    tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false })
+    tell({ type: "tabs", tabs: [{ ...TAB, owner: "agent", driving }], active: TAB.id })
+  })
+  sent.length = 0
+
+  act(() => page.shown!.send(NAVIGATE))
+
+  expect(sent).toEqual(expected)
+})
+
+test("a run's steps and the page size reach the feed without drawing the page", async () => {
+  const page = await mountPage()
+  for (let told = 0; told < SETTLING_TELLS; told++) await tellTabs()
+  const before = page.renders
+  const step: ServerMessage = { type: "runStep", tab: TAB.id, run: "brn_1", op: "click", target: [1, 2, 3, 4], top: [], status: "acting" }
+
+  await act(async () => {
+    tell(step)
+    tell({ type: "viewport", width: 800, height: 600, dpr: 1, mobile: false })
+  })
+
+  expect(page.shown!.feed.getState()).toMatchObject({ step, viewport: { width: 800, height: 600 } })
+  expect(page.renders).toBe(before)
+})

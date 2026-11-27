@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 3
+export const STREAM_PROTOCOL_VERSION = 4
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -27,7 +27,14 @@ export const tabSchema = z.strictObject({
   canForward: z.boolean(),
   dialog: z.strictObject({ kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
   fileChooser: z.strictObject({ mode: z.string() }).nullable(),
+  /** The run that drives the tab: `Driving` in `caudra-browser/src/codrive.rs`. */
+  driving: z.strictObject({
+    run: z.string(), goal: z.string(), paused: z.boolean(), waiting: z.string().nullable(),
+  }).nullable(),
 })
+
+export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
+const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
 
 const consoleEntrySchema = z.strictObject({ level: z.string(), text: z.string(), url: z.string().nullable(), ts: z.number() })
 const pickerSchema = z.strictObject({
@@ -106,6 +113,10 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("download"), download: downloadSchema }),
   z.strictObject({ type: z.literal("ownerBlocked"), tab: z.string() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
+  z.strictObject({
+    type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
+    top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
+  }),
   z.strictObject({ type: z.literal("needSwitch"), id: z.string().nullable() }),
   z.strictObject({
     type: z.literal("stats"), produced: natural, sent: natural, acked: natural, bytes: natural,
@@ -156,6 +167,10 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
   z.strictObject({ type: z.literal("release") }),
+  z.strictObject({ type: z.literal("steer"), text: z.string().min(1) }),
+  z.strictObject({ type: z.literal("pause") }),
+  z.strictObject({ type: z.literal("resume") }),
+  z.strictObject({ type: z.literal("step") }),
   z.strictObject({ type: z.literal("ping"), t: z.number() }),
   z.strictObject({ type: z.literal("domInput"), seq: natural, input: domInputSchema }),
   z.strictObject({ type: z.literal("domRegions"), nodes: z.array(natural).max(MAX_DOM_REGIONS) }),
@@ -240,3 +255,5 @@ export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
 export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
+export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
+export type Driving = NonNullable<Tab["driving"]>

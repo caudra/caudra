@@ -754,6 +754,7 @@ impl Server {
                     sockets: Arc::clone(&sockets),
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
+                    browsers: projects.browsers(),
                 }
                 .start(stop.clone());
                 LiveNotifier::new(

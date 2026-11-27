@@ -15,6 +15,7 @@ use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
+use caudra_browser::codrive::{Driving, Likely, StepStatus};
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
@@ -1913,6 +1914,25 @@ fn tab_summary() -> TabSummary {
             mode: "selectMultiple".to_owned(),
             backend_node_id: 0,
         }),
+        driving: None,
+    }
+}
+
+/// A tab a run drives, which waits for the user.
+fn driven_tab_summary() -> TabSummary {
+    TabSummary {
+        id: "8A20".to_owned(),
+        owner: Owner::Agent,
+        active: false,
+        dialog: None,
+        file_chooser: None,
+        driving: Some(Driving {
+            run: "brn_1".to_owned(),
+            goal: "Sign up for the newsletter".to_owned(),
+            paused: true,
+            waiting: Some("the page shows a human check".to_owned()),
+        }),
+        ..tab_summary()
     }
 }
 
@@ -1926,7 +1946,7 @@ fn server_messages() -> Vec<ServerMessage> {
             devtools: true,
         },
         ServerMessage::Tabs {
-            tabs: vec![tab_summary()],
+            tabs: vec![tab_summary(), driven_tab_summary()],
             active: Some(tab()),
         },
         ServerMessage::Viewport {
@@ -1983,6 +2003,31 @@ fn server_messages() -> Vec<ServerMessage> {
             x: 120.5,
             y: 64.0,
             action: "click".to_owned(),
+        },
+        ServerMessage::RunStep {
+            tab: tab(),
+            run: "brn_1".to_owned(),
+            op: Some("click".to_owned()),
+            target: Some([12.0, 40.0, 96.0, 32.0]),
+            top: vec![
+                Likely {
+                    label: "click \"Subscribe\"".to_owned(),
+                    probability: 0.82,
+                },
+                Likely {
+                    label: "scroll_down page".to_owned(),
+                    probability: 0.08,
+                },
+            ],
+            status: StepStatus::Acting,
+        },
+        ServerMessage::RunStep {
+            tab: tab(),
+            run: "brn_1".to_owned(),
+            op: None,
+            target: None,
+            top: Vec::new(),
+            status: StepStatus::Waiting,
         },
         ServerMessage::NeedSwitch { id: Some(tab()) },
         ServerMessage::Stats {
@@ -2231,6 +2276,12 @@ fn client_messages() -> Vec<ClientMessage> {
         },
         ClientMessage::TakeControl,
         ClientMessage::Release,
+        ClientMessage::Steer {
+            text: "use the work address".to_owned(),
+        },
+        ClientMessage::Pause,
+        ClientMessage::Resume,
+        ClientMessage::Step,
         ClientMessage::Ping { t: 12.5 },
     ]
     .into_iter()
@@ -2296,6 +2347,12 @@ fn golden_wire_fixtures_match() {
             DomInputError::NotFormControl,
             DomInputError::Blocked,
             DomInputError::Failed,
+        ],
+        "runStepStatuses": [
+            StepStatus::Acting,
+            StepStatus::Waiting,
+            StepStatus::Stopped,
+            StepStatus::Done,
         ],
         "domFallbackReasons": [
             DomFallbackReason::TooLarge,

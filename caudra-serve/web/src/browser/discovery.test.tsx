@@ -43,6 +43,7 @@ const page = (id: string): Tab => ({
   canForward: false,
   dialog: null,
   fileChooser: null,
+  driving: null,
 })
 
 const news = (pages: string[]): BrowserNews => ({

@@ -44,9 +44,15 @@ export function selectedProject(
   )
 }
 
-export function ownership(owner: Tab["owner"], message: ClientMessage): "allow" | "takeControl" {
+/** Whether the user's `message` reaches tab `tab`, or needs it taken over first. A run that drives
+ * an agent tab lets input through and holds its own actions back. */
+export function ownership(
+  tab: Pick<Tab, "owner" | "driving">,
+  message: ClientMessage
+): "allow" | "takeControl" {
   if (
-    owner !== "agent" ||
+    tab.owner !== "agent" ||
+    !!tab.driving ||
     PASSIVE_MESSAGES.has(message.type) ||
     (message.type === "mouse" && message.event === "mouseMoved")
   )

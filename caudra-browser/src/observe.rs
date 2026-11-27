@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task;
 
+use crate::codrive::RunControl;
 use crate::marks::{self, Image};
 use crate::tabs::Browser;
 use crate::wire::Dialog;
@@ -152,6 +153,9 @@ pub struct Observation {
     pub marks: Option<Image>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crops: Vec<Crop>,
+    /// What the run that drives the tab reads before a step: `None` when no run drives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunControl>,
     pub untrusted: bool,
 }
 
@@ -274,6 +278,7 @@ pub(crate) async fn observe(
         dialog: None,
         marks: None,
         crops: Vec::new(),
+        run: None,
         untrusted: true,
     };
     if marks {
@@ -334,6 +339,7 @@ fn paused(browser: &Browser, tab: &str) -> Result<Observation, BrowserError> {
             dialog: state.dialog.clone(),
             marks: None,
             crops: Vec::new(),
+            run: None,
             untrusted: true,
         })
         .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))
