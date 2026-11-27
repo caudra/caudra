@@ -789,7 +789,7 @@ async fn prepare_example(
                 .map_err(|error| error.to_string())?;
             Ok(PreparedInvocation {
                 intent: web_intent(PermissionResourceKind::Url, prepared.permission_url.clone()),
-                execution: PreparedExecution::Webfetch(prepared),
+                execution: PreparedExecution::Webfetch(Box::new(prepared)),
                 mutation_targets: Vec::new(),
                 read_targets: Vec::new(),
             })

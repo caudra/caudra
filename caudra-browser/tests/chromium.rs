@@ -9,10 +9,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
@@ -25,6 +26,7 @@ use caudra_browser::marks::PNG;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
+use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
@@ -44,6 +46,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use workcell_mcp_web::{
+    PageRenderer, PrivateAllowlist, PrivateHost, RenderError, RenderRequest, RenderedPage,
+    SharedAllowlist, UrlPolicy, WebToolDependencies, WebToolGroup, WebfetchFormat, WebfetchInput,
+    WebfetchPdfMode, WebsearchExecutionConfiguration,
+};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
@@ -314,6 +321,25 @@ const OVERHEAD_RUNS: usize = 9;
 const OVERHEAD_DECISIONS: u32 = 10_000;
 /// The load time of the page in its own clock, in milliseconds.
 const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
+const SCRIPTED: &str = "/scripted";
+/// A story only the page's script writes, long enough to read as the page's content.
+const SCRIPTED_PAGE: &str = r#"<!doctype html><title>Scripted</title><main id="main"></main>
+<script>main.innerHTML = '<article><h1>Scripted story</h1><p>' + 'The script wrote every word of this story, which the server never sent. '.repeat(6) + '</p></article>'</script>"#;
+const SCRIPTED_TEXT: &str = "The script wrote every word of this story";
+const REDIRECT: &str = "/redirect";
+const REACHING: &str = "/reaching";
+const OTHER_SITE: &str = "{other}";
+/// Reaches for [`OTHER_SITE`] every way a page can: a frame, an image, a fetch and a WebSocket.
+const REACHING_PAGE: &str = r#"<!doctype html><title>Reaching</title><iframe src="{other}/frame"></iframe><img src="{other}/image">
+<script>
+try { new WebSocket('{other}/socket'.replace('http', 'ws')) } catch {}
+fetch('{other}/fetch', { mode: 'no-cors' }).then(() => document.title = 'reached', () => document.title = 'blocked')
+</script>"#;
+const REACHED: &str = "reached";
+const FETCH_PATH: &str = "/fetch";
+const SOCKET_PATH: &str = "/socket";
+const COOKIE_HEADER: &str = "cookie:";
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -2722,4 +2748,267 @@ async fn filtering_overhead_on_a_heavy_page() {
     eprintln!(
         "{HEAVY_ASSETS} subresources, median of {OVERHEAD_RUNS} loads: {unfiltered:.1} ms not intercepted, {paused:.1} ms paused and let go on, {filtered:.1} ms filtered"
     );
+}
+
+/// A loopback site that keeps the head of every request it gets, and answers each path `routes`
+/// names with its raw response and any other with a 404.
+struct Recorder {
+    site: String,
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Recorder {
+    fn new(routes: Vec<(&'static str, String)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let (kept, routes) = (Arc::clone(&heads), Arc::new(routes));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (kept, routes) = (Arc::clone(&kept), Arc::clone(&routes));
+                thread::spawn(move || {
+                    let mut head = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    while reader.read_line(&mut head).is_ok_and(|read| read > 2) {}
+                    let Some(path) = head.split_whitespace().nth(1) else {
+                        return;
+                    };
+                    let answer = routes
+                        .iter()
+                        .find(|(route, _)| *route == path)
+                        .map_or(NOT_FOUND, |(_, answer)| answer.as_str())
+                        .to_owned();
+                    kept.lock().unwrap().push(head);
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        Self { site, heads }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let heads = self.heads.lock().unwrap();
+        heads
+            .iter()
+            .filter_map(|head| head.split_whitespace().nth(1).map(str::to_owned))
+            .collect()
+    }
+
+    /// The heads of the requests for `path`.
+    fn heads_for(&self, path: &str) -> Vec<String> {
+        let heads = self.heads.lock().unwrap();
+        heads
+            .iter()
+            .filter(|head| head.split_whitespace().nth(1) == Some(path))
+            .cloned()
+            .collect()
+    }
+
+    /// The rule a `[web]` entry for this site's host and port makes.
+    fn listed(&self) -> PrivateHost {
+        let url = Url::parse(&self.site).unwrap();
+        PrivateHost::new(url.host().unwrap().to_owned(), url.port().unwrap())
+    }
+}
+
+fn html(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {HTML}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn moved(to: &str) -> String {
+    format!(
+        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// The public internet and the `sites` a `[web]` table lists.
+fn admitting(sites: &[&Recorder]) -> NetworkRules {
+    NetworkRules {
+        policy: UrlPolicy::PublicInternet,
+        allowlist: PrivateAllowlist::new(
+            sites.iter().map(|site| site.listed()).collect(),
+            Vec::new(),
+        ),
+    }
+}
+
+fn prerender_call(url: String, rules: NetworkRules) -> AgentRequest {
+    AgentRequest::Prerender {
+        url,
+        rules,
+        timeout_ms: u64::try_from(MAX_PRERENDER.as_millis()).unwrap(),
+    }
+}
+
+async fn prerender(lab: &Lab, url: String, rules: NetworkRules) -> Result<PageHtml, BrowserError> {
+    let page = run(lab, prerender_call(url, rules)).await?;
+    Ok(serde_json::from_value(page).unwrap())
+}
+
+/// Renders `webfetch`'s pages in the lab's browser, as the server renders them for a session.
+struct LabRenderer(Arc<Supervisor>);
+
+#[async_trait]
+impl PageRenderer for LabRenderer {
+    async fn render(&self, request: RenderRequest) -> Result<RenderedPage, RenderError> {
+        let rules = NetworkRules {
+            policy: request.policy,
+            allowlist: PrivateAllowlist::clone(&request.allowlist),
+        };
+        let page = agent::run(
+            &self.0,
+            PROJECT,
+            prerender_call(request.url.to_string(), rules),
+        )
+        .await
+        .map_err(|error| RenderError(error.to_string()))?;
+        let page: PageHtml = serde_json::from_value(page).unwrap();
+        Ok(RenderedPage {
+            url: Url::parse(&page.url).unwrap(),
+            html: page.html,
+            truncated: page.truncated,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webfetch_reads_what_a_pages_script_writes_in_a_context_nobody_sees() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(SCRIPTED, html(SCRIPTED_PAGE))]);
+    let allowlist = SharedAllowlist::default();
+    allowlist.replace(admitting(&[&site]).allowlist);
+    let group = WebToolGroup::with_dependencies(
+        WebsearchExecutionConfiguration::unconfigured(),
+        WebToolDependencies::production().with_private_allowlist(allowlist),
+    );
+    let prepared = group
+        .prepare_webfetch(WebfetchInput {
+            url: format!("{}{SCRIPTED}", site.site),
+            format: WebfetchFormat::Markdown,
+            pdf_mode: WebfetchPdfMode::Extract,
+            timeout: None,
+        })
+        .unwrap()
+        .with_page_renderer(Arc::new(LabRenderer(Arc::clone(&lab.supervisor))));
+
+    let fetched = group
+        .execute_webfetch(prepared, CancellationToken::new())
+        .await
+        .unwrap()
+        .output;
+
+    let browser = lab.supervisor.current().unwrap();
+    assert_eq!(fetched.rendered, Some(true));
+    assert!(fetched.output.contains(SCRIPTED_TEXT), "{}", fetched.output);
+    assert!(browser.summaries(PROJECT).is_empty());
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+#[test_case(true ; "to_a_listed_port")]
+#[test_case(false ; "to_an_unlisted_port")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerender_follows_a_redirect_only_where_the_rules_let_it(listed: bool) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(vec![(SECOND, html(SECOND_PAGE))]);
+    let site = Recorder::new(vec![(REDIRECT, moved(&format!("{}{SECOND}", other.site)))]);
+    let rules = match listed {
+        true => admitting(&[&site, &other]),
+        false => admitting(&[&site]),
+    };
+
+    let page = prerender(&lab, format!("{}{REDIRECT}", site.site), rules).await;
+
+    let reached = other.paths();
+    assert_eq!(page.is_ok(), listed, "{page:?}");
+    assert_eq!(
+        reached.iter().any(|path| path == SECOND),
+        listed,
+        "{reached:?}"
+    );
+    assert_eq!(reached.is_empty(), !listed, "{reached:?}");
+}
+
+#[test_case(true, REACHED ; "a_listed_port")]
+#[test_case(false, FETCH_BLOCKED ; "an_unlisted_port")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_page_reaches_another_port_only_where_the_rules_let_it(
+    listed: bool,
+    title: &str,
+) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let page = REACHING_PAGE.replace(OTHER_SITE, &other.site);
+    let site = Recorder::new(vec![(REACHING, html(&page))]);
+    let rules = match listed {
+        true => admitting(&[&site, &other]),
+        false => admitting(&[&site]),
+    };
+
+    let page = prerender(&lab, format!("{}{REACHING}", site.site), rules)
+        .await
+        .unwrap();
+
+    let reached = other.paths();
+    assert_eq!(page.title, title);
+    assert_eq!(
+        reached.iter().any(|path| path == FETCH_PATH),
+        listed,
+        "{reached:?}"
+    );
+    assert_eq!(reached.is_empty(), !listed, "{reached:?}");
+    assert!(
+        !reached.iter().any(|path| path == SOCKET_PATH),
+        "{reached:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerender_sends_none_of_the_profiles_cookies() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SCRIPTED, html(SCRIPTED_PAGE))]);
+    let open_lab = || {
+        run(
+            &lab,
+            AgentRequest::Open {
+                url: format!("{}{LAB}", site.site),
+                profile: None,
+                incognito: false,
+            },
+        )
+    };
+    let tab = open_lab().await.unwrap()["tab"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    evaluate(&lab, &tab, SET_COOKIE).await;
+    open_lab().await.unwrap();
+
+    prerender(
+        &lab,
+        format!("{}{SCRIPTED}", site.site),
+        admitting(&[&site]),
+    )
+    .await
+    .unwrap();
+
+    let with_cookie = |head: &String| {
+        head.to_ascii_lowercase()
+            .lines()
+            .any(|line| line.starts_with(COOKIE_HEADER) && line.contains(COOKIE))
+    };
+    let (profile, prerendered) = (site.heads_for(LAB), site.heads_for(SCRIPTED));
+    assert!(profile.iter().any(with_cookie), "{profile:?}");
+    assert!(!prerendered.is_empty());
+    assert!(!prerendered.iter().any(with_cookie), "{prerendered:?}");
 }

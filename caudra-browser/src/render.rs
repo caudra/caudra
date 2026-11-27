@@ -151,11 +151,61 @@ impl Frame {
     }
 }
 
-/// A throwaway browser context and what listens to its tab, gone however the capture ends.
-struct Throwaway<'a> {
+/// A throwaway browser context the tab list never shows, and what listens to its one page, gone
+/// however the work in it ends.
+pub(crate) struct Throwaway<'a> {
     browser: &'a Browser,
     context: String,
     session: Option<String>,
+}
+
+impl<'a> Throwaway<'a> {
+    /// A blank page in a new hidden context of `browser`, whose session's events go to `events`.
+    /// Answers with the page's target id.
+    pub(crate) async fn open(
+        browser: &'a Browser,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Result<(Self, String), BrowserError> {
+        let cdp = &browser.cdp;
+        let created = cdp
+            .call("Target.createBrowserContext", json!({}), None)
+            .await?;
+        let mut throwaway = Self {
+            browser,
+            context: created["browserContextId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            session: None,
+        };
+        browser.hide_context(&throwaway.context);
+        let target = cdp
+            .call(
+                "Target.createTarget",
+                json!({ "url": BLANK, "browserContextId": throwaway.context, "newWindow": true }),
+                None,
+            )
+            .await?;
+        let target = target["targetId"].as_str().unwrap_or_default().to_owned();
+        let attached = cdp
+            .call(
+                "Target.attachToTarget",
+                json!({ "targetId": target, "flatten": true }),
+                None,
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        cdp.subscribe_with(&session, events);
+        throwaway.session = Some(session);
+        Ok((throwaway, target))
+    }
+
+    pub(crate) fn session(&self) -> &str {
+        self.session.as_deref().unwrap_or_default()
+    }
 }
 
 impl Drop for Throwaway<'_> {
@@ -181,38 +231,9 @@ pub async fn screenshot(
 ) -> Result<Value, BrowserError> {
     let frame = frame.checked().map_err(BrowserError::Refused)?;
     let cdp = &browser.cdp;
-    let created = cdp
-        .call("Target.createBrowserContext", json!({}), None)
-        .await?;
-    let mut throwaway = Throwaway {
-        browser,
-        context: created["browserContextId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        session: None,
-    };
-    browser.hide_context(&throwaway.context);
-    let target = cdp
-        .call(
-            "Target.createTarget",
-            json!({ "url": BLANK, "browserContextId": throwaway.context, "newWindow": true }),
-            None,
-        )
-        .await?;
-    let attached = cdp
-        .call(
-            "Target.attachToTarget",
-            json!({ "targetId": target["targetId"], "flatten": true }),
-            None,
-        )
-        .await?;
-    let session = attached["sessionId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let events = cdp.subscribe(&session);
-    throwaway.session = Some(session.clone());
+    let (sender, events) = mpsc::unbounded_channel();
+    let (throwaway, _) = Throwaway::open(browser, sender).await?;
+    let session = throwaway.session().to_owned();
     let (loaded, load) = oneshot::channel();
     tokio::spawn(serve_page(
         Arc::clone(cdp),

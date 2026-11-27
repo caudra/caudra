@@ -5,10 +5,11 @@
 use std::borrow::Cow;
 use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
@@ -16,12 +17,15 @@ use caudra_browser::agent::{
     PageHtml,
 };
 use caudra_browser::marks::JPEG;
+use caudra_browser::prerender::NetworkRules;
 use caudra_config::Feature;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use url::Url;
 use workcell_mcp_web::{
-    MAX_EXTRACTED_TEXT_BYTES, MAX_PDF_RESPONSE_BYTES, NativePdfExtractor, PdfExtractor,
+    MAX_EXTRACTED_TEXT_BYTES, MAX_PDF_RESPONSE_BYTES, NativePdfExtractor, PageRenderer,
+    PdfExtractor, PrivateAllowlist, RenderError, RenderRequest, RenderedPage,
     extract_html_for_prompt, normalize_pdf_text, truncate_model_output,
 };
 
@@ -441,6 +445,54 @@ pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Valu
     reach.call(call).await.into()
 }
 
+/// The browser `webfetch` renders a low-signal page in when `ctx`'s session can reach one.
+pub fn page_renderer(ctx: &ToolContext) -> Option<Arc<dyn PageRenderer>> {
+    unavailable(ctx).is_none().then(|| {
+        Arc::new(Prerenderer {
+            directory: ctx.permissions.project_cwd(),
+        }) as Arc<dyn PageRenderer>
+    })
+}
+
+/// Renders pages in a throwaway context of the browser of the project at `directory`.
+struct Prerenderer {
+    directory: PathBuf,
+}
+
+#[async_trait]
+impl PageRenderer for Prerenderer {
+    async fn render(&self, request: RenderRequest) -> Result<RenderedPage, RenderError> {
+        let reach = reach().ok_or_else(|| RenderError(UNAVAILABLE.to_owned()))?;
+        let call = AgentCall {
+            version: AGENT_PROTOCOL_VERSION,
+            directory: self.directory.clone(),
+            request: AgentRequest::Prerender {
+                url: request.url.to_string(),
+                rules: NetworkRules {
+                    policy: request.policy,
+                    allowlist: PrivateAllowlist::clone(&request.allowlist),
+                },
+                timeout_ms: u64::try_from(request.timeout.as_millis()).unwrap_or(u64::MAX),
+            },
+        };
+        let answer: Result<Value, String> = reach.call(call).await.into();
+        let page = answer.and_then(|page| {
+            serde_json::from_value::<PageHtml>(page).map_err(|error| error.to_string())
+        });
+        match page {
+            Ok(page) => Ok(RenderedPage {
+                url: Url::parse(&page.url).unwrap_or(request.url),
+                html: page.html,
+                truncated: page.truncated,
+            }),
+            Err(error) => {
+                tracing::debug!(url = %request.url, %error, "webfetch kept the fetched page, the browser did not render it");
+                Err(RenderError(error))
+            }
+        }
+    }
+}
+
 /// Runs or resumes a decision-driven run, telling the card of the call that started it each step.
 async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
@@ -648,11 +700,13 @@ fn header(request: &Request) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};
+    use std::time::Duration;
 
     use caudra_config::FeatureFlags;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_mcp_web::UrlPolicy;
 
     use super::*;
     use crate::AgentMode;
@@ -677,6 +731,7 @@ mod tests {
     const PDF_WORDS: &str = "Quarterly figures";
     const PNG_BYTES: &[u8] = b"\x89PNG marks";
     const JPEG_BYTES: &[u8] = b"\xFF\xD8 crop";
+    const RENDER_MILLIS: u64 = 3_000;
 
     /// Every test installs its own reach in the one process-wide slot, so they take turns.
     static SLOT: Mutex<()> = Mutex::new(());
@@ -745,6 +800,7 @@ mod tests {
     #[test_case(json!({"action": "html"}) ; "raw_html")]
     #[test_case(json!({"action": "download", "guid": GUID}) ; "download_path")]
     #[test_case(json!({"action": "read", "op": "click"}) ; "read_with_a_perform_field")]
+    #[test_case(json!({"action": "prerender", "url": URL}) ; "prerender")]
     fn the_agent_cannot_ask_for_a_download(input: Value) {
         assert!(BrowserTool.parse(&input).is_err());
     }
@@ -976,5 +1032,71 @@ mod tests {
 
         assert!(result.is_error);
         assert_eq!(result.output.unwrap_err(), NO_SERVER);
+    }
+
+    #[test_case(false, None, false ; "serve_off")]
+    #[test_case(true, Some(NO_SERVER), false ; "no_server_reachable")]
+    #[test_case(true, None, true ; "server_reachable_with_a_browser")]
+    fn webfetch_gets_a_renderer_only_where_a_browser_answers(
+        serve: bool,
+        reach_says: Option<&'static str>,
+        renders: bool,
+    ) {
+        let (_fake, _turn) = installed(reach_says, AgentReply::Ok(json!({})));
+
+        assert_eq!(page_renderer(&served_ctx(serve)).is_some(), renders);
+    }
+
+    fn render_request() -> RenderRequest {
+        RenderRequest {
+            url: Url::parse(URL).unwrap(),
+            policy: UrlPolicy::PublicInternet,
+            allowlist: Arc::new(PrivateAllowlist::default()),
+            timeout: Duration::from_millis(RENDER_MILLIS),
+            cancellation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_render_asks_the_server_to_prerender_under_the_fetchs_rules() {
+        let page = PageHtml {
+            tab: TAB.to_owned(),
+            url: URL.to_owned(),
+            title: PAGE_TITLE.to_owned(),
+            html: RENDERED_ARTICLE.to_owned(),
+            truncated: true,
+            untrusted: true,
+        };
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!(page)));
+        let renderer = page_renderer(&served_ctx(true)).unwrap();
+
+        let rendered = smol::block_on(renderer.render(render_request())).unwrap();
+
+        assert_eq!(
+            (rendered.url.as_str(), rendered.html.as_str(), rendered.truncated),
+            (URL, RENDERED_ARTICLE, true)
+        );
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(|call| &call.request).collect::<Vec<_>>(),
+            [&AgentRequest::Prerender {
+                url: URL.to_owned(),
+                rules: NetworkRules {
+                    policy: UrlPolicy::PublicInternet,
+                    allowlist: PrivateAllowlist::default(),
+                },
+                timeout_ms: RENDER_MILLIS,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_render_the_server_refuses_fails_in_its_words() {
+        let (_fake, _turn) = installed(None, AgentReply::Error(NO_SERVER.to_owned()));
+        let renderer = page_renderer(&served_ctx(true)).unwrap();
+
+        let failed = smol::block_on(renderer.render(render_request())).unwrap_err();
+
+        assert_eq!(failed.0, NO_SERVER);
     }
 }

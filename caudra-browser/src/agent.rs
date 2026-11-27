@@ -13,6 +13,7 @@ use url::Url;
 use crate::codrive::{CoDrive, RunEvent};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
+use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Settled, normalize_url};
@@ -26,7 +27,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 5;
+pub const AGENT_PROTOCOL_VERSION: u32 = 6;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -168,6 +169,13 @@ pub enum AgentRequest {
         page: String,
         frame: Frame,
     },
+    /// Loads `url` for webfetch in a throwaway context nobody sees, every request it makes held
+    /// to `rules`, and answers with [`PageHtml`]'s shape. Never the agent's to ask.
+    Prerender {
+        url: String,
+        rules: NetworkRules,
+        timeout_ms: u64,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -219,6 +227,7 @@ impl AgentRequest {
                 | Self::Network { .. }
                 | Self::WaitFor { .. }
                 | Self::Render { .. }
+                | Self::Prerender { .. }
         )
     }
 
@@ -236,7 +245,11 @@ impl AgentRequest {
             | Self::Network { tab }
             | Self::WaitFor { tab, .. }
             | Self::Dialog { tab, .. } => tab.as_deref(),
-            Self::Status | Self::Open { .. } | Self::Render { .. } | Self::Download { .. } => None,
+            Self::Status
+            | Self::Open { .. }
+            | Self::Render { .. }
+            | Self::Prerender { .. }
+            | Self::Download { .. } => None,
         }
     }
 }
@@ -361,6 +374,16 @@ pub async fn run(
             Ok(json!({ "tab": tab, "ok": true }))
         }
         AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
+        AgentRequest::Prerender {
+            url,
+            rules,
+            timeout_ms,
+        } => {
+            let within = Duration::from_millis(timeout_ms);
+            Ok(json!(
+                prerender::prerender(&browser, &url, rules, within).await?
+            ))
+        }
     }
 }
 

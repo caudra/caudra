@@ -1209,6 +1209,7 @@ name = "caudra-browser"
 version = "0.2.0-preview.17"
 dependencies = [
  "adblock",
+ "async-trait",
  "base64 0.23.1",
  "caudra-config",
  "futures-util",
@@ -1228,6 +1229,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "workcell-mcp-web",
+ "workcell-net",
  "workspace-hack",
  "zip",
 ]

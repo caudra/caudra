@@ -783,7 +783,7 @@ impl Browsers {
                 self.serving(profile, project)
                     .map_err(|error| error.to_string())?
             }
-            AgentRequest::Status | AgentRequest::Render { .. } => {
+            AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
                 self.supervisor(project).await.map_err(failed)?
             }
             request => match request.tab() {

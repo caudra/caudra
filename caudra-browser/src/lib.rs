@@ -19,6 +19,7 @@ mod origin;
 pub mod perform;
 pub mod policy;
 pub mod ports;
+pub mod prerender;
 pub mod profile;
 pub mod render;
 pub mod sandbox;

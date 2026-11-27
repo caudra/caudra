@@ -68,6 +68,7 @@ use caudra_agent::permissions::{
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
+use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
@@ -1158,7 +1159,7 @@ enum PreparedExecution {
     Index(FileToolGroup, FileResource),
     FilePatch(FileToolGroup, PreparedFilePatch),
     Websearch(PreparedWebsearch),
-    Webfetch(PreparedWebfetch),
+    Webfetch(Box<PreparedWebfetch>),
     Shell(ShellToolGroup, Box<PreparedShell>),
     SourceCodeGraph(Arc<SourceCodeGraphToolGroup>),
     Environment(Arc<ExecutionEnvironment>),
@@ -1418,13 +1419,17 @@ impl WorkcellInvocation {
                     .prepare_webfetch(input.clone())
                     .map_err(webfetch_error)?
                     .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget());
+                let prepared = match browser::page_renderer(ctx) {
+                    Some(renderer) => prepared.with_page_renderer(renderer),
+                    None => prepared,
+                };
                 let intent = editor_adapter::web_intent(
                     PermissionResourceKind::Url,
                     prepared.permission_url.clone(),
                 );
                 PreparedInvocation {
                     intent,
-                    execution: PreparedExecution::Webfetch(prepared),
+                    execution: PreparedExecution::Webfetch(Box::new(prepared)),
                     mutation_targets: Vec::new(),
                     read_targets: Vec::new(),
                 }
@@ -3312,7 +3317,7 @@ impl WorkcellInvocation {
                     .run(ctx, {
                         let web = self.host.web.clone();
                         move |token| async move {
-                            web.execute_webfetch(prepared, token)
+                            web.execute_webfetch(*prepared, token)
                                 .await
                                 .map_err(webfetch_error)
                         }
