@@ -317,6 +317,7 @@ test.each([
   ["roundness", BOX, "round"],
   ["boundElements", BOX, "text"],
   ["boundElements", BOX, [{ id: 1, type: "text" }]],
+  ["boundElements", BOX, [{ id: "a", type: "rectangle" }]],
   ["boundElementIds", BOX, [{}]],
   ["font", LABEL, null],
   ["fontFamily", LABEL, "Virgil"],
@@ -327,13 +328,16 @@ test.each([
   ["elbowed", ARROW, "yes"],
   ["startBinding", ARROW, { elementId: 7 }],
   ["endBinding", ARROW, { elementId: "box", mode: "orbit", fixedPoint: [0.5] }],
+  ["startBinding", ARROW, { elementId: "box", mode: "outside" }],
   ["pressures", STROKE, [0.5, 2]],
   ["strokeOptions", STROKE, { streamline: -1 }],
   ["index", BOX, 5],
   ["opacity", BOX, []],
   ["opacity", BOX, 101],
+  ["opacity", BOX, -1],
   ["seed", BOX, 2 ** 31],
   ["seed", BOX, 0.5],
+  ["seed", BOX, -1],
   ["textAlign", LABEL, "justify"],
   ["verticalAlign", LABEL, "baseline"],
   ["autoResize", LABEL, "no"],
@@ -342,11 +346,43 @@ test.each([
   ["endArrowhead", LINE, "star"],
   ["polygon", LINE, "yes"],
   ["fixedSegments", ARROW, [{ index: 1, start: [0, 0] }]],
+  ["fixedSegments", ARROW, [{ index: 2, start: [0, 0], end: [1, 1] }]],
+  ["fixedSegments", ARROW, [{ index: 0, start: [0, 0], end: [1, 1] }]],
+  ["fixedSegments", { ...ARROW, points: [[0, 0], [1, 0], [1, 1]] }, [{ index: 1.5, start: [0, 0], end: [1, 1] }]],
   ["startIsSpecial", ARROW, "yes"],
   ["endIsSpecial", ARROW, 1],
-  ["simulatePressure", STROKE, "yes"]
+  ["simulatePressure", STROKE, "yes"],
+  ["version", BOX, "2"],
+  ["version", BOX, -1],
+  ["version", BOX, 1.5],
+  ["version", BOX, 2 ** 53],
+  ["versionNonce", BOX, "1"],
+  ["versionNonce", BOX, 0.5],
+  ["updated", BOX, -1],
+  ["updated", BOX, "2026-11-27"],
+  ["locked", BOX, "yes"],
+  ["status", PICTURE, "loaded"]
 ])("an element whose %s holds a value of another type keeps the drawing from opening", (key, element, value) => {
   expect(opened(drawing([{ ...element, [key]: value }]))).toEqual({ refused: `element "${element.id}" has its ${key} ${UNACCEPTED}` })
+})
+
+test.each([
+  ["version", BOX, 2 ** 53 - 1],
+  ["version", BOX, 0],
+  ["versionNonce", BOX, -(2 ** 53 - 1)],
+  ["versionNonce", BOX, null],
+  ["updated", BOX, 0],
+  ["updated", BOX, null],
+  ["locked", BOX, true],
+  ["status", PICTURE, "error"],
+  ["status", PICTURE, ""],
+  ["boundElements", BOX, [{ id: "a", type: "arrow" }, { id: "t", type: "text" }]],
+  ["startBinding", ARROW, { elementId: "box", mode: "skip" }],
+  ["startBinding", ARROW, { elementId: "box", mode: "" }],
+  ["fixedSegments", ARROW, [{ index: 1, start: [0, 0], end: [1, 1] }]],
+  ["fixedSegments", { ...ARROW, points: [[0, 0], [1, 0], [1, 1], [2, 1]] }, [{ index: 3, start: [1, 1], end: [2, 1] }]],
+])("an element whose %s holds a value at the edge of its type opens", (key, element, value) => {
+  expect(opened(drawing([BOX, { ...element, id: "edge", [key]: value }]))).not.toHaveProperty("refused")
 })
 
 test("an index over the limit keeps the drawing from opening, even one too long for restore to make keys beside, and one at the limit opens", () => {

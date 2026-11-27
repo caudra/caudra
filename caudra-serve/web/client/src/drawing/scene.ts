@@ -62,6 +62,12 @@ const ARROWHEADS: ReadonlySet<unknown> = new Set([
 /** The largest seed the pinned version makes. rough.js and the sticky note outline read larger ones
  * modulo 2^32. */
 const MAX_SEED = 2 ** 31 - 1
+/** The modes of an arrow's binding the pinned version reads. Restore works one out for a binding of no mode. */
+const BIND_MODES: ReadonlySet<unknown> = new Set(["inside", "orbit", "skip"])
+/** The kinds of element an entry of `boundElements` names. */
+const BOUND_TYPES: ReadonlySet<unknown> = new Set(["arrow", "text"])
+/** The states of an image file the pinned version reads, which pick the placeholder it draws while the file loads. */
+const IMAGE_STATUSES: ReadonlySet<unknown> = new Set(["pending", "saved", "error"])
 const MAX_OPACITY = 100
 const GEOMETRY = ["x", "y", "width", "height", "angle", "fontSize", "baseHeight", "maxHeight"]
 const CROP_FIELDS = ["x", "y", "width", "height"]
@@ -194,7 +200,7 @@ export type LeftOut = keyof typeof LEFT_OUT
  * note names them. */
 export type LeftOutCounts = ReadonlyMap<LeftOut, number>
 type ImageGap = Extract<LeftOut, "elsewhere" | "unread" | "large" | "past">
-type Check = (value: unknown) => boolean
+type Check = (value: unknown, element: Fields) => boolean
 
 /** An image as the pinned version reads it from a drawing's files: these fields alone. */
 export interface ImageFile {
@@ -229,7 +235,7 @@ export interface DrawingScene {
 export type OpenedDrawing = { scene: DrawingScene; readOnly: string[]; leftOut: LeftOutCounts } | { refused: string }
 
 /** The type each field restore or the renderer reads must hold, for every element or for the types
- * named. A missing field always passes. */
+ * named, given the element that holds it. A missing field always passes. */
 const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
   ["isDeleted", flag],
   ["strokeColor", (value) => !value || typeof value === "string"],
@@ -237,7 +243,7 @@ const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
   ["groupIds", (value) => value === null || strings(value)],
   ["frameId", (value) => value === null || typeof value === "string"],
   ["roundness", (value) => !value || (isFields(value) && ROUNDNESS_TYPES.has(value.type) && (value.value == null || inRange(value.value, 0, DRAWING_LIMITS.coordinate)))],
-  ["boundElements", (value) => value === null || (Array.isArray(value) && value.every((entry) => isFields(entry) && typeof entry.id === "string" && typeof entry.type === "string"))],
+  ["boundElements", (value) => value === null || (Array.isArray(value) && value.every((entry) => isFields(entry) && typeof entry.id === "string" && BOUND_TYPES.has(entry.type)))],
   ["boundElementIds", (value) => !value || strings(value)],
   ["font", (value) => typeof value === "string", new Set([TEXT])],
   ["fontFamily", (value) => value === null || typeof value === "number", new Set([TEXT])],
@@ -259,10 +265,15 @@ const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
   ["startArrowhead", (value) => value === null || ARROWHEADS.has(value), LINEAR],
   ["endArrowhead", (value) => value === null || ARROWHEADS.has(value), LINEAR],
   ["polygon", flag, LINES],
-  ["fixedSegments", (value) => value === null || (Array.isArray(value) && value.every(fixedSegment)), new Set([ARROW])],
+  ["fixedSegments", (value, element) => value === null || (Array.isArray(value) && value.every((segment) => fixedSegment(segment, pointsOf(element).length))), new Set([ARROW])],
   ["startIsSpecial", flag, new Set([ARROW])],
   ["endIsSpecial", flag, new Set([ARROW])],
   ["simulatePressure", flag, new Set([FREEDRAW])],
+  ["version", (value) => !value || (Number.isSafeInteger(value) && (value as number) > 0)],
+  ["versionNonce", (value) => value === null || Number.isSafeInteger(value)],
+  ["updated", (value) => value === null || (Number.isSafeInteger(value) && (value as number) >= 0)],
+  ["locked", flag],
+  ["status", (value) => !value || IMAGE_STATUSES.has(value), new Set([IMAGE])],
 ]
 
 /** The drawing the file `text` of `size` bytes holds, within `DRAWING_LIMITS`. */
@@ -376,7 +387,7 @@ function firstProblem(elements: readonly Fields[]): string | null {
 /** Why `element` keeps the drawing from opening, or null. */
 function elementProblem(element: Fields): string | null {
   const type = kindOf(element)
-  const untyped = TYPED.find(([key, check, types]) => (types === undefined || types.has(type)) && element[key] !== undefined && !check(element[key]))
+  const untyped = TYPED.find(([key, check, types]) => (types === undefined || types.has(type)) && element[key] !== undefined && !check(element[key], element))
   if (untyped) return `has its ${untyped[0]} ${UNACCEPTED}`
   if (BINDING_LISTS.some((key) => Array.isArray(element[key]) && (element[key] as unknown[]).length > DRAWING_LIMITS.bindings)) return CROWDED
   if (GEOMETRY.some((key) => !withinBounds(element[key])) || (PATHS.has(type) && !validPoints(element.points))) return OUT_OF_BOUNDS
@@ -579,14 +590,15 @@ function cropWithin(crop: unknown, { width, height }: { width: number; height: n
 function binding(value: unknown): boolean {
   return (
     value === null ||
-    (isFields(value) && (value.elementId == null || typeof value.elementId === "string") && (value.mode == null || typeof value.mode === "string") && (value.fixedPoint == null || pair(value.fixedPoint)))
+    (isFields(value) && (value.elementId == null || typeof value.elementId === "string") && (!value.mode || BIND_MODES.has(value.mode)) && (value.fixedPoint == null || pair(value.fixedPoint)))
   )
 }
 
-/** Whether `value` is a segment an elbow arrow keeps in place: its number among the arrow's segments,
- * and the points it starts and ends at. */
-function fixedSegment(value: unknown): boolean {
-  return isFields(value) && typeof value.index === "number" && pair(value.start) && pair(value.end)
+/** Whether `value` is a segment an elbow arrow of `points` points keeps in place: its number among
+ * the arrow's segments, from 1 for the one that ends at its second point, and the points it starts and
+ * ends at. */
+function fixedSegment(value: unknown, points: number): boolean {
+  return isFields(value) && Number.isInteger(value.index) && (value.index as number) >= 1 && (value.index as number) < points && pair(value.start) && pair(value.end)
 }
 
 function pair(value: unknown): boolean {

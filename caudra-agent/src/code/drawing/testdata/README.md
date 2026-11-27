@@ -51,7 +51,7 @@ A file with several problems gets the first refusal below. Keys named like a fie
 5. `elements`: over 20,000 elements.
 6. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
 7. The first element in file order with a problem, deleted elements included. For that element, the first of:
-   1. `fieldType`: a field of another type, checked in the order of `TYPED` in `scene.ts`.
+   1. `fieldType`: a field of another type, checked in the order of `TYPED` in `scene.ts`. A missing field passes. Integers compare by value, so `2.0` and `2e0` are 2, and a safe integer is within ±(2^53 − 1). `fixedSegments` reads the arrow's own points: each segment's `index` is an integer from 1 to the number of points less 1, and 0 points count when `points` is not a list.
    2. `bindings`: a `boundElements` or `boundElementIds` list over 1,000 entries.
    3. `coordinate`: `x`, `y`, `width`, `height`, `angle`, `fontSize`, `baseHeight`, or `maxHeight` is not a number within ±100,000, or a path's `points` holds anything but pairs of such numbers.
    4. `noPoints`: a `line`, `arrow`, or `freedraw` without a `points` list.
