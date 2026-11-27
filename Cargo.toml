@@ -219,16 +219,16 @@ caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
 caudra-workspace = { path = "caudra-workspace" }
 workcell = { path = "workcell/crates/workcell", default-features = false }
-workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
+workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
 workcell-code-intel = { path = "workcell/crates/code-intel" }
-workcell-environment = { path = "workcell/crates/environment", default-features = false }
+workcell-environment = { path = "workcell/crates/environment" }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }
-workcell-mcp-code = { path = "workcell/crates/mcp-code", default-features = false }
-workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph", default-features = false }
-workcell-mcp-files = { path = "workcell/crates/mcp-files", default-features = false }
-workcell-mcp-shell = { path = "workcell/crates/mcp-shell", default-features = false }
-workcell-mcp-web = { path = "workcell/crates/mcp-web", default-features = false }
+workcell-mcp-code = { path = "workcell/crates/mcp-code" }
+workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph" }
+workcell-mcp-files = { path = "workcell/crates/mcp-files" }
+workcell-mcp-shell = { path = "workcell/crates/mcp-shell" }
+workcell-mcp-web = { path = "workcell/crates/mcp-web" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }

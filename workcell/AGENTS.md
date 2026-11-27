@@ -133,7 +133,8 @@ container APIs, tenant identity, or host authentication.
 - `ai.workcell/*` extension metadata is Workcell-owned. Do not introduce product-specific namespaces.
 - Update conformance fixtures and tests whenever a public contract intentionally changes.
 - MCP is a projection of `ToolSpec`, not a second source of truth. Derive catalogs from the neutral
-  spec and keep the `mcp` feature optional so native hosts never link a transport.
+  spec. Keep the `mcp` feature on by default, so every build compiles each tool crate the same way,
+  and keep the crate compiling with `--no-default-features`.
 
 ## Coding Rules
 

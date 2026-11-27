@@ -9,7 +9,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = []
+default = ["git"]
 # Repository history signals. Optional because the graph is complete without them: a caller with no
 # repository, or one that does not want to pay for a history walk, gets the same symbol graph.
 git = ["dep:gix"]

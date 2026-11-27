@@ -9,7 +9,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = []
+default = ["index", "mcp"]
 index = [
   "dep:tree-sitter",
   "dep:workcell-source-languages",

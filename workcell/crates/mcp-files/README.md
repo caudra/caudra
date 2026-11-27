@@ -38,10 +38,9 @@ intentionally non-cloneable.
 | `file_apply_patch` | Validated add, update, move, and delete sections with bounded results.     |
 | `index`            | Feature-gated source skeletons and deterministic typed directory listings. |
 
-`index` is not part of the base `files` build. Enable the crate's `index` feature, or the facade's
-`files-index` feature, to compile its parser bundle and expose the tool. Native execution uses
-`index` with secure defaults or `index_with_configuration` with host-only `IndexLimits`; limits are
-not accepted in model input. `inspect_index` resolves exactly one existing file (`Read`) or directory
+`index` and its parser bundle sit behind the crate's `index` feature, which is on by default.
+Native execution uses `index` with secure defaults or `index_with_configuration` with host-only
+`IndexLimits`; limits are not accepted in model input. `inspect_index` resolves exactly one existing file (`Read`) or directory
 (`Traverse`) without opening source content.
 
 Language extraction, import merging, section ordering, formatting, and range metadata are native Rust
