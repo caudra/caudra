@@ -1,4 +1,5 @@
 import { fontFamilyOf, HELVETICA, visitCodePoints } from "./fonts"
+import { freedrawOutline } from "./freedraw"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
@@ -129,8 +130,10 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
   add("elements", ELEMENT_COSTS.get(type) ?? 0)
   if (LINEAR.has(type)) add("points", points.length * (DRAWING_COSTS.linearPoint + length * scale * DRAWING_COSTS.linearCrossing))
   if (type === FREEDRAW) {
-    add("points", points.length * (DRAWING_COSTS.freedrawPoint + length * scale * DRAWING_COSTS.freedrawCrossing))
-    add("outlines", 2 * length * scale * DRAWING_COSTS.freedrawPixel)
+    const outline = freedrawOutline(element)
+    const outlinePixels = 2 * length * scale
+    add("points", points.length * DRAWING_COSTS.freedrawPoint + outline.measures * DRAWING_COSTS.tailMeasure)
+    add("outlines", outline.points * DRAWING_COSTS.outlinePoint + outline.points * outline.points * DRAWING_COSTS.outlineSquared + outline.points * outlinePixels * DRAWING_COSTS.outlineCrossing + outlinePixels * DRAWING_COSTS.freedrawPixel)
     add("overlapping fills", length * scale * Math.max(1, FREEDRAW_WIDTH * strokeWidth * scale) * DRAWING_COSTS.coverPixel)
   } else if (length > 0) {
     const drawn = STROKE_PASSES * length * scale

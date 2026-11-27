@@ -78,13 +78,20 @@ export const DRAWING_COSTS = {
   } as Readonly<Record<string, number>>,
   /** One point of a line or arrow, drawn as two rough curves. */
   linearPoint: 25,
-  /** One point of a freehand stroke. */
-  freedrawPoint: 6,
+  /** One point of a freehand stroke, which restore copies and perfect-freehand moves. */
+  freedrawPoint: 0.6,
   /** One point of a line or arrow times one pixel of its length: a row of pixels that many of one
    * path's segments cross draws in time that grows with how many do. */
   linearCrossing: 0.0009,
-  /** One point of a freehand stroke times one pixel of its length, as for a line. */
-  freedrawCrossing: 0.00015,
+  /** One point of the outline the renderer fills for a freehand stroke, as `freedrawOutline` bounds
+   * them: a corner of perfect-freehand's adds 28. */
+  outlinePoint: 2.6,
+  /** The square of an outline's points, and its points times the pixels of its outline: the rows of
+   * pixels the outline's edges cross hold more edges the more it has, even when it is too small to see. */
+  outlineSquared: 0.000024,
+  outlineCrossing: 0.000003,
+  /** One segment the laser pointer measures as it adds a point of a stroke of constant width. */
+  tailMeasure: 0.017,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
   /** An element a picture does not draw: a deleted one, one too small to see, or an empty text. The
@@ -126,8 +133,8 @@ export const DRAWING_COSTS = {
   dash: 0.42,
   /** One pixel of an outline's or fill line's length. */
   strokePixel: 0.05,
-  /** One pixel of a freehand stroke's outline, which fills with many crossing edges. */
-  freedrawPixel: 0.37,
+  /** One pixel of a freehand stroke's outline, along either side. */
+  freedrawPixel: 0.037,
   /** One pixel a fill or stroke covers. */
   coverPixel: 0.0005,
   /** Each embedded image file a picture draws, each byte of it, and each pixel it decodes to, by its type. */

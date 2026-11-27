@@ -161,14 +161,15 @@ function scene(text: string) {
 
 /** `value` with each `{ repeat, times }` in it replaced by `times` copies of `repeat` joined: a text
  * repeated, or the items of a list repeated in order, spliced into the list that holds them. Each
- * `{ nest }` becomes that many lists, each holding the next. */
+ * copy is a value of its own, as parsing the file gives it, since the estimate prices each element
+ * object it draws. Each `{ nest }` becomes that many lists, each holding the next. */
 function expanded(value: unknown): unknown {
   if (Array.isArray(value)) return value.flatMap((item) => (repeat(item) && Array.isArray(item.repeat) ? (expanded(item) as unknown[]) : [expanded(item)]))
   if (typeof value !== "object" || value === null) return value
   if ("nest" in value && typeof value.nest === "number") return Array.from({ length: value.nest - 1 }).reduce<unknown[]>((inner) => [inner], [])
   if (repeat(value)) {
-    const repeated = expanded(value.repeat)
-    return typeof repeated === "string" ? repeated.repeat(value.times) : Array.from({ length: value.times }, () => repeated).flat()
+    if (typeof value.repeat === "string") return value.repeat.repeat(value.times)
+    return Array.from({ length: value.times }, () => expanded(value.repeat)).flat()
   }
   return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, expanded(field)]))
 }

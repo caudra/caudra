@@ -133,6 +133,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
   - A code point is served when `drawing-fonts.json` lists it for the family. A family the file does not list, such as 2, serves none. The estimate skips CR and LF.
   - Each draw of a code point adds `servedCharacter` or `unservedCharacter` at `px`, by whether it is served.
   - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
+- **Freehand strokes:** each drawn `freedraw` adds to `points` its points times `freedrawPoint`, plus its `measures` times `tailMeasure`. It adds to `outlines` its outline's `P` points times `outlinePoint`, plus `P * P * outlineSquared`, plus `P * px * outlineCrossing`, plus `px * freedrawPixel`, in that order, where `px` is `2 * length * scale` and `length` sums `|dx| + |dy|` over the stroke's segments. [Freehand outlines](#freehand-outlines) gives `P` and `measures`.
 - **Undrawn paths:** after the `text` part, `points` adds `restorePoint` times the points of every `line`, `draw`, `arrow`, and `freedraw` that is not drawn, counted as the file lists them.
 - **Restore work:** the estimate prices bindings over all elements, then twice over live ones, and elbow routes over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn, then the count of all elements, deleted ones included, times the length of the longest `index`, times `indexCharacter`.
 - **File size:** `file size`, added last, is `fileByte` times the file's tokens, plus `whitespaceByte` times its whitespace, in that order. Its whitespace is the count of the four characters that JSON reads as whitespace between tokens, space, tab, line feed, and carriage return, outside strings. `JSON.parse` and `serde_json` skip exactly these four. Its tokens are the file's bytes, less the length of each `dataURL` that is a string in an object among the values of `files`, less its whitespace. A space inside a string is part of a token, and a string cannot hold a raw tab, line feed, or carriage return. A long string parses at little cost, while the costliest JSON, such as millions of empty objects, costs about `fileByte` a byte. Whitespace costs at most `whitespaceByte` a byte, however it runs.
@@ -143,6 +144,76 @@ The checks and the estimate read each element as the pinned restore leaves it:
 - **Loops:** a line or freehand stroke with a background and 3 points or more is closed and filled when `dx * dx + dy * dy <= 64.000000000001`, where `dx` and `dy` are its first point less its last. The pin compares `Math.hypot(dx, dy)` with 8, which engines need not round correctly. Every engine and Rust round the squares alike, and the slack over 64 covers any error in `Math.hypot`, so the gate prices a fill wherever the pin may draw one.
 - **Largest part:** a refusal names the costliest part. A tie goes to the part `work.ts` added to first.
 - **`total` values:** printed as JavaScript prints a double. Parsed as `f64`, they give the same double, so compare them with `==`.
+
+## Freehand outlines
+
+The pinned renderer fills an outline around each freehand stroke, made by perfect-freehand, or by its laser pointer when the stroke's width is constant. `freedrawOutline` in `freedraw.ts` bounds two counts from the stroke alone: `P`, the most points that outline holds, and `measures`, the most segments the laser pointer measures as it takes the stroke's points. The `drawing` module must reach both integers exactly. Follow the steps below in binary64, in the order given. Use only `+`, `-`, `*`, `/`, `sqrt`, `abs`, `min`, and `max`, which every engine and Rust compute alike. Never use `hypot`, `pow`, `sin`, `cos`, or `atan2`.
+
+`len(x, y)` is 0 when `x` and `y` are both 0. Otherwise, with `s = max(|x|, |y|)`, `a = x / s` and `b = y / s`, it is `s * sqrt(a * a + b * b)`. Scaling first keeps a square from underflowing or overflowing. A dot product `u · v` is `u.x * v.x + u.y * v.y`.
+
+### The stroke
+
+- **Points:** the stroke's `points`, two or more, since a stroke with fewer is not drawn.
+- **Width:** the stroke width restore gives.
+- **Options:** `strokeOptions` when it is an object that is not a list. Its `streamline` when that is a number, else 0.5. The stroke is constant when its `variability` is `"constant"`.
+- **Pressures:** a point at index `i` has the pressure `pressures[i]` when `pressures` is a list, `simulatePressure` is not `true`, and the entry is a number. Otherwise it has none.
+- **Simulated:** `simulatePressure` is `true` or missing. A `null` or `false` is not simulated.
+
+### Perfect-freehand
+
+A stroke that is not constant has `size = width * 4.25`.
+
+1. **Input.** A stroke of two points reads as five: the first point with its pressure, then `first + (end - first) * (k / 4)` for `k` from 1 to 4, for `x` and `y` alike, without pressures. Any other stroke reads as its points, with their pressures. Call the count `n`.
+2. **Kept points.** Let `t = 0.15 + (1 - streamline) * 0.85`. Keep input 0, with its pressure when that is at least 0, else 0.25, distance 0, and run 0. Set `run = 0` and `started = false`. Then for each input `i` from 1 to `n - 1`:
+   1. Let `prev` be the last point kept. The position is input `i` itself when `i = n - 1`, else `prev + (input - prev) * t`.
+   2. Let `back = prev - position`. When both parts are 0, skip the input.
+   3. Let `s = max(|back.x|, |back.y|)`. When `s < 1e-300`, stop: `P = 28 * n + 42`.
+   4. Let `u = back / s`, `l = sqrt(u.x * u.x + u.y * u.y)`, and `d = s * l`. Add `d` to `run`.
+   5. When `i < n - 1` and not `started`: if `|run - size| <= 1e-9 * size`, stop with `P = 28 * n + 42`. If `run < size`, skip the input. Otherwise set `started`.
+   6. Keep the position, with the input's pressure when that is at least 0, else 0.5, the distance `d`, the run, and the direction `u / l`.
+
+   After the loop, the first kept point takes the second's direction. With one point kept, `P = 13`.
+3. **Outline.** With `k` kept points, let `total` be the last one's run and `moved(p, d) = min(1, p + (min(1, 1 - v) - p) * (v * 0.275))`, where `v = min(1, d / size)`.
+   1. Start `avg` at kept point 0's pressure. For each of the first `min(10, k)` kept points, let `own` be `moved(avg, d)` when simulated, else the point's pressure, and set `avg = (avg + own) / 2`.
+   2. Let `least = 0.309 * size`, `most = max(0.01, 0.952 * size)`, and `threshold = 0.5 * size * (1 - 1e-9) - 1e-9`. Set `low = high = avg`, `toward` to kept point 0's direction, `unsure = false`, `inRun = false`, `normal = (0, 0)`, `left = right = 0`, and `corners = sides = 0`.
+   3. For each kept point `j` from 0 to `k - 1`, with direction `dir`, distance `d`, and position `pos`:
+      - At the last point, add 1 to `corners` when `unsure`, or when `dir · toward >= 1e-12` does not hold. Otherwise add 2 to `sides`. Then end the loop.
+      - Let `remaining = total - run`. If `|remaining - 3| <= 1e-9 * (total + 3)`, stop with `P = 28 * n + 42`. If `remaining < 3`, go to the next point.
+      - Let `next` be point `j + 1`'s direction and `along = dir · next`. When `along >= 1e-12` does not hold, add 1 to `corners` and clear `inRun`. Then, if `along < -1e-12`, go to the next point. Otherwise set `unsure`. When simulated, also set `low = min(low, moved(low, d))` and `high = max(high, moved(high, d))`. Then go to the next point.
+      - Let `x = next.x + (dir.x - next.x) * along` and `y = next.y + (dir.y - next.y) * along`.
+      - When `inRun` and `j > 1`: let `step = pos - pos of point j - 1` and `turn = (y - normal.y, normal.x - x)`. Let `change` be `max(|moved(low, d) - low|, |moved(high, d) - high|)` when simulated, else the absolute difference of the pressures of points `j` and `j - 1`, and `grown = 0.9425 * size * change`. Add `max(len(step - least * turn), len(step - most * turn)) + grown` to `left`, and `max(len(step + least * turn), len(step + most * turn)) + grown` to `right`, where `step - least * turn` means `step.x - least * turn.x` and `step.y - least * turn.y`. When `left <= threshold` does not hold, add 1 to `sides` and set `left = 0`. Then do the same for `right`.
+      - Otherwise, add 2 to `sides` and set `left = right = 0`.
+      - Set `inRun`, `normal = (x, y)`, and `toward = dir`, and clear `unsure`. When simulated, set `low = moved(low, d)` and `high = moved(high, d)`.
+   4. `P = 28 * corners + sides + 42`.
+
+### Laser pointer
+
+A constant stroke has `size = width * 1.4`, and `measures` adds up as it goes.
+
+1. **Points.** Skip a point whose `x` and `y` equal those of the last point not skipped. The first point stays as it is, with run 0. Each later one becomes `prev + (point - prev) * (1 - streamline)` when `streamline > 0`, else stays as it is, where `prev` is the point before it as it became. Its run is the previous run plus `len` of the step between them. Call the count `c`.
+2. **Measures.** Set `start = 1`. For each `j` from 1 to `c - 1`, let `before` be point `j - 1`'s run and `reach = before - 50 - 1e-9 * (before + 50)`. While `start < j` and point `start`'s run is under `reach`, add 1 to `start`. When `j - start + 1` is at least 2, add it to `measures`.
+3. **Outline.** With `c < 3`, `P` is 0 when `size < 0.5`, else 33 for one point and 35 for two. Otherwise, count the corners among points 1 to `c - 2`. Let `b` be the point before less the point, and `a` the point after less the point. With `sb = max(|b.x|, |b.y|)`, `sa = max(|a.x|, |a.y|)`, `b' = b / sb`, and `a' = a / sa`, the point is not a corner only when `sb > 0`, `sa > 0`, and `b' · a' <= 0.25 * sqrt(b' · b') * sqrt(a' · a')`. Then `P = 14 * corners + 2 * (c - 2 - corners) + 48 + 1`, plus 17 when `size > 0.1`, else 1.
+
+### Why the counts bound the pin's
+
+- **Positions match bit for bit.** The simulation moves each point with the same operations in the same order as the pin, so every position is the pin's. Only lengths and directions differ. The pin takes them from `Math.hypot` or from `Math.sqrt` of `**` squares, which engines need not round alike. They differ from the simulation's by a few units in the last place, and a run summed over 10,000 points by under `3e-12` of its total.
+- **Each comparison a rounding could flip fails closed.** A run within `1e-9` of the start skip, or a remaining length within `1e-9` of the end skip, gives every point a corner. A dot product under `1e-12` counts a corner. A side's point counts once its movement comes within `1e-9` of the threshold. A laser tail starts `1e-9` of its run early. Each tolerance is over 300 times the rounding it covers. A laser point is a corner unless the segments back and ahead of it meet at 75.5° or more, where the dot product of their directions is at most 0.25. The pin turns a corner only under 75°, or under 37.5° above speed 35, and `atan2` errs by far less than the half degree between.
+- **Corners before the last point.** The pin makes a corner where the dot product of a point's direction and the next one's is negative, `ne`. It also makes one where the dot product of the point's direction and `X`, the direction of the last point that was not a corner, is negative, `be`, unless the point before was an `ne` corner, which sets `J`. The end skip drops only points just before the last, so a point before the last follows the point before it. When that point was not a corner, `X` is its direction, and `be` is that point's `ne` test with its factors swapped, the same number in binary64, which failed. When it was an `ne` corner, `J` suppresses `be`. And the first point's `be` dots its direction with itself, since `X` starts there. So before the last point only `ne` makes a corner, and the simulation tests `ne` alone there.
+- **The last point.** There the pin tests `be` alone. The simulation counts a corner unless the dot product with its own `X` is at least the tolerance and no unsure point came after `X`, since the pin may or may not have taken that direction as `X`. It ignores `J`, which can only turn a corner into 2 points.
+- **Sides.** Between corners, the pin keeps a side's point when it lies over `0.5 * size` from the last it kept, and always at the first two points. From one point to the next, a side's point moves at most the centre's step, plus the turn of the normal times the radius, plus the radius's change. The radius is `size * sin((0.2 + 0.6 * pressure) * π / 2)`, between `0.309 * size` and `0.952 * size` and never under 0.01, and it changes at most `0.9425 * size` per unit of pressure. So between two points the pin keeps on one side, the movement passes the threshold, and the simulation counts one. It counts both sides at the first point of each run. A simulated pressure moves in the same direction as the pressure it starts from, so `low` and `high` hold every pressure the pin may have after an unsure point, and the change is largest at one of them.
+- **Fixed counts.** A corner adds 14 a side, the start cap 13, the end cap 29, and a stroke of one kept point 13. A laser corner adds at most 14 and any other point 2. The laser caps add 17 or 1 at the start, 48 at the end, and 1 to close. A laser stroke of one point draws 33 and one of two at most 35. Each count comes from a loop that adds a constant, so every engine runs it the same number of times. The two-point laser stroke is the exception, since `atan2` sets where its loops start.
+
+### What the simulation costs
+
+The gate runs the simulation on every point of every drawn freehand stroke before it draws anything. It takes time in proportion to the points, and it allocates nothing per point. Its own time in a fresh page of headless Chromium and Firefox, on the files the gate admits with the most points, as the median of three runs:
+
+| File the gate admits | Points | Chromium | Firefox |
+| --- | --- | --- | --- |
+| 719 straight strokes of 1,000 points, 20 wide, 5.95 MB | 719,000 | 56 ms | 70 ms |
+| 392 straight strokes of 1,000 points, 1 wide | 392,000 | 31 ms | 42 ms |
+| 1,801 smooth strokes of 200 points, 40 wide | 360,200 | 40 ms | 41 ms |
+| 34 smooth strokes of 10,000 points | 340,000 | 72 ms | 48 ms |
+| 28 constant strokes of 2,000 points within 40 units, 56 million measures | 56,000 | 16 ms | 9 ms |
 
 ## JSON and JavaScript values
 
