@@ -337,7 +337,7 @@ fn revision_kind(full: &BStr) -> RevisionKind {
 }
 
 /// The commit `revision` names, through any tag.
-fn commit_id(repo: &Repository, revision: &str) -> Result<ObjectId, ScmError> {
+pub(super) fn commit_id(repo: &Repository, revision: &str) -> Result<ObjectId, ScmError> {
     let unknown = || ScmError::UnknownCommit(revision.to_owned());
     Ok(repo
         .rev_parse_single(revision)

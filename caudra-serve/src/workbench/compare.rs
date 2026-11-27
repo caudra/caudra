@@ -2,17 +2,29 @@
 //! revision and the working tree, whole or at a folder in each.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use caudra_diff::ENGINE_REVISION;
 use caudra_files::fs::confined;
 use caudra_files::scm::ops;
-use caudra_files::scm::repo::{Commit, CommitRange, Resolved, Side, SideAt};
+use caudra_files::scm::repo::{Commit, CommitRange, ConflictLabels, Resolved, Side, SideAt};
+use http::header::ETAG;
+use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use super::conflict::{ConflictReply, PATH_REQUIRED};
+use super::files::{WEAK_PREFIX, not_modified};
 use super::git::{CommitFile, commit_files, repository};
+use super::merges::MergeKey;
 use super::{Access, ApiError, run};
 use crate::node::NodeState;
+
+/// How long a mergeability request waits for the merge before it answers
+/// that the merge is still being checked.
+const MERGEABILITY_WAIT: Duration = Duration::from_secs(10);
 
 /// `base` and `head` are revision specs, each absent for the working tree.
 /// `base_path` and `head_path` pick a folder on each side, the whole tree
@@ -114,6 +126,119 @@ pub(super) async fn compare(
             files: commit_files(listed.files),
             truncated: listed.truncated,
             total: listed.total,
+        }))
+    })
+    .await
+}
+
+/// Two commits by id, `head` merged into `base`.
+#[derive(Deserialize)]
+pub(super) struct MergeQuery {
+    base: String,
+    head: String,
+}
+
+/// One file of merging `head` into `base`: each side read at `path`, or at
+/// `from` on a side without `path`. The labels name `base` and `head` in the
+/// reply.
+#[derive(Deserialize)]
+pub(super) struct MergePreviewQuery {
+    base: String,
+    head: String,
+    path: String,
+    from: Option<String>,
+    base_label: Option<String>,
+    head_label: Option<String>,
+}
+
+/// What a mergeability request answers while the merge is still being
+/// worked out.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum Pending {
+    Checking,
+}
+
+/// How merging `head` into `base` goes. A merge still being worked out after
+/// [`MERGEABILITY_WAIT`] answers `checking`, without an ETag, and finishes
+/// into the cache for the next request.
+pub(super) async fn mergeability(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<MergeQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    ops::checked_id(&query.base)?;
+    ops::checked_id(&query.head)?;
+    let merges = Arc::clone(&state.merges);
+    let (repo, key) = run(state, id, Access::Read, move |root, _| {
+        let repo = repository(root)?;
+        let key = MergeKey {
+            repository: repo.common_dir()?,
+            base: repo.resolve_revision(&query.base)?.id,
+            head: repo.resolve_revision(&query.head)?.id,
+        };
+        Ok((repo, key))
+    })
+    .await?;
+    let etag = mergeability_etag(&key);
+    if not_modified(&headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag)]).into_response());
+    }
+    let (base, head) = (key.base.clone(), key.head.clone());
+    let known = merges
+        .mergeability(key, MERGEABILITY_WAIT, move || {
+            Ok(repo.mergeability(&base, &head)?)
+        })
+        .await?;
+    Ok(match known {
+        Some(known) => ([(ETAG, etag)], Json(known)).into_response(),
+        None => Json(Pending::Checking).into_response(),
+    })
+}
+
+/// Names the merge of two commits, which only another merge engine can
+/// answer differently. Weak, as the gzipped and the plain reply share it.
+fn mergeability_etag(key: &MergeKey) -> String {
+    format!(
+        "{WEAK_PREFIX}\"{ENGINE_REVISION}-{}-{}\"",
+        key.base, key.head
+    )
+}
+
+/// One file as merging `head` into `base` would leave it, in the shape the
+/// merge editor reads a conflict in. Its result is what the merge reaches on
+/// its own, and nothing on disk or in the index stands behind it.
+pub(super) async fn conflict_preview(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<MergePreviewQuery>,
+) -> Result<Json<ConflictReply>, ApiError> {
+    if query.path.is_empty() {
+        return Err(ApiError::bad(PATH_REQUIRED));
+    }
+    ops::checked_id(&query.base)?;
+    ops::checked_id(&query.head)?;
+    confined::validate(&query.path)?;
+    if let Some(from) = &query.from {
+        confined::validate(from)?;
+    }
+    run(state, id, Access::Read, move |root, _| {
+        let sides = repository(root)?.merge_preview(
+            &query.base,
+            &query.head,
+            &query.path,
+            query.from.as_deref(),
+            ConflictLabels {
+                current: query.base_label,
+                incoming: query.head_label,
+                base: None,
+            },
+        )?;
+        let reply = ConflictReply::new(sides);
+        Ok(Json(ConflictReply {
+            result: reply.auto_result.clone(),
+            ..reply
         }))
     })
     .await

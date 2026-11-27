@@ -7,6 +7,7 @@ mod download;
 mod files;
 mod git;
 pub(crate) mod intel;
+mod merges;
 mod overview;
 mod replace;
 mod streams;
@@ -45,6 +46,7 @@ pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
 pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
+pub(crate) use merges::Merges;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
 
@@ -66,7 +68,7 @@ const BUSY: &str = "This worktree is busy or being removed; retry after the oper
 const STOPPING: &str = "The server is stopping";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -325,6 +327,14 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
         .route("/worktrees/{id}/git/compare", get(compare::compare))
+        .route(
+            "/worktrees/{id}/git/compare/conflict",
+            get(compare::conflict_preview),
+        )
+        .route(
+            "/worktrees/{id}/git/mergeability",
+            get(compare::mergeability),
+        )
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))

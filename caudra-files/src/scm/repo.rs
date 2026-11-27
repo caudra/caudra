@@ -52,6 +52,7 @@ use crate::scm::remote::{NamedWebRemote, WebRemote};
 mod compare;
 mod conflict;
 mod hunk;
+mod merge;
 mod templates;
 
 pub use compare::{
@@ -65,6 +66,7 @@ pub use conflict::{
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
+pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
 pub const SEPARATE_REPOSITORY: &str =
