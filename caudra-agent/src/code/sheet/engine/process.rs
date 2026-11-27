@@ -41,7 +41,7 @@ const MAX_ENGINES: usize = 2;
 /// The stack a job runs on. IronCalc recurses through a formula's tree, and the deepest trees
 /// Excel's limits allow needed up to 16 MiB in debug and release builds, so a job gets four times
 /// that. It counts toward the memory cap.
-const STACK_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// How long past its time limit an engine whose asking process is gone ends itself.
 const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 /// The CPU seconds past the time limit after which the kernel kills an engine: a backstop for an

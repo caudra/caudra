@@ -3,6 +3,7 @@
 
 use std::io::{Cursor, Read, Write};
 use std::time::Duration;
+use std::{panic, thread};
 
 use ironcalc::base::Model;
 use ironcalc::base::cf_types::{CfRule, ConditionalFormatting};
@@ -12,7 +13,7 @@ use serde_json::{Map, Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use super::process::MEBIBYTE;
+use super::process::{MEBIBYTE, STACK_BYTES};
 use super::{Act, CallJob, LIMITS, Limits};
 use crate::code::sheet::depth::BROWSER_FORMULA_DEPTH;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, at_the_limit};
@@ -76,6 +77,19 @@ pub const SPILLED: i32 = 2;
 /// What a notice of the formulas [`past_the_viewer`] holds names.
 pub const PAST_THE_VIEWER: &str =
     "the defined name Deep, Q1!A1, Q1!B1, Q1!A3, the conditional format on Q1!A1:A4";
+/// Runs `work` on a stack as large as the one an engine's job runs on, for a test that drives
+/// IronCalc in the test's own process: a debug build's test thread is too small for the trees
+/// formulas at the limits build.
+pub fn on_job_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, work)
+            .expect("a thread for the job")
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload))
+    })
+}
 
 /// A new workbook of one empty sheet, [`SHEET`].
 pub fn created() -> Vec<u8> {

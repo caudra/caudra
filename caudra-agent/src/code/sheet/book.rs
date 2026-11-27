@@ -929,7 +929,7 @@ pub(super) mod tests {
     };
     use crate::code::sheet::depth::BROWSER_FORMULA_DEPTH;
     use crate::code::sheet::engine::testing::{
-        DEEP_CALLS, PAST_THE_VIEWER, SHALLOW, SHALLOW_RULE, SPILLED, past_the_viewer,
+        DEEP_CALLS, PAST_THE_VIEWER, SHALLOW, SHALLOW_RULE, SPILLED, on_job_stack, past_the_viewer,
     };
     use crate::code::sheet::formula::at_the_limit;
 
@@ -1164,20 +1164,22 @@ pub(super) mod tests {
         written: &str,
         at: &str,
     ) {
-        let held = at_the_limit(term);
-        let book = Book::load(&holding(held.trim_start_matches(FORMULA_START))).unwrap();
-        let grown = held.matches(term).count() * (written.len() - term.len());
-        assert_eq!(
-            book.savable(),
-            Err(SheetError::FormulaWrittenTooLong {
-                at: at.to_owned(),
-                chars: formula::MAX_FORMULA_CHARS + grown,
-            })
-        );
-        assert_eq!(
-            Book::from_bytes(&book.to_bytes()).err(),
-            book.savable_by_viewer().err()
-        );
+        on_job_stack(|| {
+            let held = at_the_limit(term);
+            let book = Book::load(&holding(held.trim_start_matches(FORMULA_START))).unwrap();
+            let grown = held.matches(term).count() * (written.len() - term.len());
+            assert_eq!(
+                book.savable(),
+                Err(SheetError::FormulaWrittenTooLong {
+                    at: at.to_owned(),
+                    chars: formula::MAX_FORMULA_CHARS + grown,
+                })
+            );
+            assert_eq!(
+                Book::from_bytes(&book.to_bytes()).err(),
+                book.savable_by_viewer().err()
+            );
+        });
     }
 
     /// IronCalc empties a cell a merge covers but keeps its shared formula, here one the file
@@ -1199,19 +1201,21 @@ pub(super) mod tests {
     #[test_case(CellInput::Clear ; "cleared")]
     #[test_case(CellInput::Typed("=1".to_owned()) ; "edited")]
     fn a_formula_too_long_to_save_never_refuses_a_save_once_its_cell_changes(input: CellInput) {
-        let held = at_the_limit(TABLE_COLUMN);
-        let mut book = Book::load(&with_table(held.trim_start_matches(FORMULA_START))).unwrap();
-        assert!(book.savable().is_err());
-        book.set(FORMULA_SHEET_INDEX, 1, 1, &input).unwrap();
-        let viewed = book.to_bytes();
-        assert_eq!(
-            unnamed_formulas(&bitcode::decode(&viewed).unwrap()).count(),
-            0
-        );
-        let edited = bitcode::encode(&book.model.workbook);
-        for bytes in [viewed, edited] {
-            Book::from_bytes(&bytes).unwrap().save().unwrap();
-        }
+        on_job_stack(|| {
+            let held = at_the_limit(TABLE_COLUMN);
+            let mut book = Book::load(&with_table(held.trim_start_matches(FORMULA_START))).unwrap();
+            assert!(book.savable().is_err());
+            book.set(FORMULA_SHEET_INDEX, 1, 1, &input).unwrap();
+            let viewed = book.to_bytes();
+            assert_eq!(
+                unnamed_formulas(&bitcode::decode(&viewed).unwrap()).count(),
+                0
+            );
+            let edited = bitcode::encode(&book.model.workbook);
+            for bytes in [viewed, edited] {
+                Book::from_bytes(&bytes).unwrap().save().unwrap();
+            }
+        });
     }
 
     /// The same formulas one character past the limit as the file holds them are refused on
