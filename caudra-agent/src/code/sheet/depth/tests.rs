@@ -33,7 +33,10 @@ struct Vector {
 /// A workbook with the sheets of [`SHEETS`] and `names`, as a file holds them, which IronCalc
 /// would refuse to add when they are no LAMBDA or reference, and `text` typed in `Data!D1`,
 /// uncomputed.
-fn typed(text: &str, names: &BTreeMap<String, String>) -> Model<'static> {
+fn typed<'a>(
+    text: &str,
+    names: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Model<'static> {
     let mut model = Model::new_empty("depth", "en", "UTC", "en").unwrap();
     model.rename_sheet_by_index(0, SHEETS[0]).unwrap();
     for sheet in &SHEETS[1..] {
@@ -84,6 +87,11 @@ fn nested(levels: usize, open: &str, close: &str) -> String {
 #[test_case("=LET(f,LAMBDA(x,MAP(x,f)),f(1))", Depth::Unbounded ; "a_let_variable_in_a_lambda_slot_of_its_own_value")]
 #[test_case("=MAP(A1:A3,IF(1,LAMBDA(x,x)))", Depth::Unbounded ; "a_lambda_slot_holding_what_returns_a_lambda")]
 #[test_case("=Q(1)", Depth::Bounded(9) ; "a_call_of_no_name_the_workbook_has")]
+#[test_case("=LET(_xlop.f,LAMBDA(x,x+1),_xlop.f(1))", Depth::Bounded(20) ; "a_let_variable_keeps_the_prefix_it_is_declared_with")]
+#[test_case("=LET(_xlop.f,LAMBDA(n,IF(n=0,0,1+_xlop.f(n-1))),_xlop.f(200))", Depth::Unbounded ; "a_prefixed_let_variable_called_in_its_own_value")]
+#[test_case("=LET(_xlop.f,LAMBDA(x,MAP(x,_xlop.f)),_xlop.f(1))", Depth::Unbounded ; "a_prefixed_let_variable_in_a_lambda_slot_of_its_own_value")]
+#[test_case("=LET(_xlpm._xlop.f,LAMBDA(n,IF(n=0,0,1+_xlpm._xlop.f(n-1))),_xlop.f(200))", Depth::Unbounded ; "a_let_variable_whose_xlpm_prefix_the_parser_drops")]
+#[test_case("=LET(f,LAMBDA(x,x+1),_xlop.f(1))", Depth::Bounded(17) ; "a_prefixed_call_misses_a_let_variable_declared_without_it")]
 fn a_formula_weighs_what_its_evaluation_costs(text: &str, expected: Depth) {
     assert_eq!(depth_of(text, &BTreeMap::new()), expected);
 }
@@ -122,6 +130,59 @@ fn a_call_of_a_defined_name_adds_the_depth_of_its_lambda(
     expected: Depth,
 ) {
     assert_eq!(depth_of(text, names), expected);
+}
+
+#[test_case(MAX_LAMBDA_NAME_CHAIN, Depth::Bounded(705) ; "at_the_limit")]
+#[test_case(MAX_LAMBDA_NAME_CHAIN + 1, Depth::Unbounded ; "past_the_limit")]
+fn a_chain_of_names_measured_from_its_end_keeps_its_length(count: usize, expected: Depth) {
+    let model = typed("=L_1(1)", &chain(count));
+    let (_, mut depths) = measuring(&model);
+    for at in (1..=count).rev() {
+        let name = format!("L_{at}");
+        let index = model
+            .workbook
+            .defined_names
+            .iter()
+            .position(|defined| defined.name == name)
+            .unwrap();
+        depths.definition(index);
+    }
+    let formula = model.workbook.worksheets[DATA as usize]
+        .cell(ROW, COLUMN)
+        .and_then(|cell| cell.get_formula())
+        .unwrap();
+    assert_eq!(
+        depths.of(&model.parsed_formulas[DATA as usize][formula as usize].0),
+        expected
+    );
+}
+
+#[test]
+fn a_name_local_to_one_sheet_is_refused_apart_from_its_namesake_on_another() {
+    let mut workbook = typed("=1", &BTreeMap::new()).workbook;
+    let sheet_ids: Vec<u32> = workbook
+        .worksheets
+        .iter()
+        .map(|sheet| sheet.sheet_id)
+        .collect();
+    for (sheet_id, formula) in [
+        (sheet_ids[0], "LAMBDA(n,IF(n=0,0,1+Deep(n-1)))"),
+        (sheet_ids[DATA as usize], "LAMBDA(n,n+1)"),
+    ] {
+        workbook.defined_names.push(DefinedName {
+            name: "Deep".to_owned(),
+            formula: formula.to_owned(),
+            sheet_id: Some(sheet_id),
+        });
+    }
+    let model = Model::from_workbook(workbook, "en").unwrap();
+    assert_eq!(
+        refused(&model),
+        vec![Refused::Name {
+            name: "Deep".to_owned(),
+            sheet_id: Some(sheet_ids[0]),
+        }]
+    );
 }
 
 #[test]

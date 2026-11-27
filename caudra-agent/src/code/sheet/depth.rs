@@ -40,7 +40,8 @@ const LET: &str = "LET";
 const LAMBDA: &str = "LAMBDA";
 /// The functions whose last argument is a LAMBDA they call.
 const LAMBDA_SLOTS: [&str; 6] = ["MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY"];
-/// What a LAMBDA parameter's name may start with in a file: `_xlop.` for an optional one.
+/// What the parameter of a LAMBDA a file wrote as a function may start with: `_xlop.` for an
+/// optional one.
 const PARAMETER_PREFIXES: [&str; 2] = ["_xlop.", "_xlpm."];
 const OPTIONAL_PARAMETER: [char; 2] = ['[', ']'];
 const ARGUMENT_SEPARATOR: char = ',';
@@ -90,8 +91,8 @@ pub fn refused(model: &Model) -> Vec<Refused> {
     let workbook = &model.workbook;
     let (mut parser, mut depths) = measuring(model);
     let mut refused = Vec::new();
-    for defined in &workbook.defined_names {
-        if depths.name(&defined.name).is_some_and(Depth::refused) {
+    for (index, defined) in workbook.defined_names.iter().enumerate() {
+        if depths.definition(index).refused() {
             refused.push(Refused::Name {
                 name: defined.name.clone(),
                 sheet_id: defined.sheet_id,
@@ -240,66 +241,178 @@ struct Frame<'n> {
     deepest: u32,
 }
 
-/// The depths of formulas in a workbook whose defined names it was made with.
+/// Why a walk stopped before the end of its formula.
+enum Stop {
+    /// The formula can recurse without bound.
+    Unbounded,
+    /// It reaches the defined name at this index of the workbook's, not measured yet.
+    Needs(usize),
+}
+
+/// A formula measured: its depth, and the longest chain of defined names it calls, itself
+/// counted when it is a defined name's.
+#[derive(Clone, Copy)]
+struct Measured {
+    depth: Depth,
+    chain: usize,
+}
+
+impl Measured {
+    const NONE: Self = Self {
+        depth: Depth::Bounded(0),
+        chain: 0,
+    };
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            depth: self.depth.max(other.depth),
+            chain: self.chain.max(other.chain),
+        }
+    }
+
+    /// The depth, unbounded past a chain of [`MAX_LAMBDA_NAME_CHAIN`] names.
+    fn capped(self) -> Depth {
+        match self.chain > MAX_LAMBDA_NAME_CHAIN {
+            true => Depth::Unbounded,
+            false => self.depth,
+        }
+    }
+}
+
+/// How far the measure of one definition of a defined name has come.
+#[derive(Clone, Copy)]
+enum State {
+    Unmeasured,
+    /// On the chain of names being measured, each reached from the one before: reaching it again
+    /// is a cycle.
+    Measuring,
+    Measured(Measured),
+}
+
+/// The depths of formulas in a workbook whose defined names it was made with. A definition is
+/// measured once, every name it reaches measured before it, so its depth and the chain of names
+/// it starts hold whichever formula reaches it first.
 struct Depths {
     language: &'static Language,
-    /// Each name's parsed formulas, every definition of it, by the name in lowercase.
-    names: HashMap<String, Rc<Vec<Node>>>,
-    measured: HashMap<String, Depth>,
-    /// The names being measured, each called by the one before.
-    chain: Vec<String>,
+    /// Each definition's parsed formula, in the workbook's order.
+    formulas: Rc<Vec<Node>>,
+    /// The indices in `formulas` of each name's definitions, by the name in lowercase. IronCalc
+    /// binds a call to the one local to the calling cell's sheet, else the workbook's, so a call
+    /// takes the deepest of them.
+    definitions: HashMap<String, Vec<usize>>,
+    states: Vec<State>,
 }
 
 impl Depths {
     fn new(names: Vec<(&str, Node)>) -> Self {
-        let mut parsed: HashMap<String, Vec<Node>> = HashMap::new();
-        for (name, node) in names {
-            parsed.entry(name.to_lowercase()).or_default().push(node);
+        let mut definitions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut formulas = Vec::with_capacity(names.len());
+        for (index, (name, node)) in names.into_iter().enumerate() {
+            definitions
+                .entry(name.to_lowercase())
+                .or_default()
+                .push(index);
+            formulas.push(node);
         }
         Self {
             language: get_default_language(),
-            names: parsed
-                .into_iter()
-                .map(|(name, nodes)| (name, Rc::new(nodes)))
-                .collect(),
-            measured: HashMap::new(),
-            chain: Vec::new(),
+            states: vec![State::Unmeasured; formulas.len()],
+            formulas: Rc::new(formulas),
+            definitions,
         }
     }
 
-    /// The depth of the defined name `name`, the deepest of its definitions, or none for a name
-    /// the workbook lacks.
-    fn name(&mut self, name: &str) -> Option<Depth> {
-        let key = name.to_lowercase();
-        if let Some(depth) = self.measured.get(&key) {
-            return Some(*depth);
+    /// The depth of the definition at `index` of the workbook's defined names.
+    fn definition(&mut self, index: usize) -> Depth {
+        self.measure(index);
+        match self.states[index] {
+            State::Measured(measured) => measured.depth,
+            State::Unmeasured | State::Measuring => Depth::Unbounded,
         }
-        let nodes = Rc::clone(self.names.get(&key)?);
-        if self.chain.contains(&key) || self.chain.len() >= MAX_LAMBDA_NAME_CHAIN {
-            return Some(Depth::Unbounded);
-        }
-        self.chain.push(key.clone());
-        let depth = nodes.iter().fold(Depth::Bounded(0), |deepest, node| {
-            deepest.max(self.of(node))
-        });
-        self.chain.pop();
-        self.measured.insert(key, depth);
-        Some(depth)
     }
 
-    /// The depth of the formula `root`, walked without recursion.
+    /// The depth of the formula `root`, each defined name it reaches measured first.
     fn of(&mut self, root: &Node) -> Depth {
-        let mut lambdas: HashMap<*const Node, u32> = HashMap::new();
-        let Some(frame) = self.enter(root, None, &lambdas) else {
-            return Depth::Unbounded;
+        loop {
+            match self.walk(root) {
+                Ok(measured) => return measured.capped(),
+                Err(Stop::Unbounded) => return Depth::Unbounded,
+                Err(Stop::Needs(index)) => self.measure(index),
+            }
+        }
+    }
+
+    /// Measures the definition at `index`, and before it each definition it reaches, without
+    /// recursion: a walk that reaches one not measured yet stops, and runs again once it is.
+    fn measure(&mut self, index: usize) {
+        let formulas = Rc::clone(&self.formulas);
+        let mut pending = vec![index];
+        while let Some(&at) = pending.last() {
+            if let State::Measured(_) = self.states[at] {
+                pending.pop();
+                continue;
+            }
+            self.states[at] = State::Measuring;
+            let measured = match self.walk(&formulas[at]) {
+                Ok(measured) => measured,
+                Err(Stop::Unbounded) => Measured {
+                    depth: Depth::Unbounded,
+                    chain: 0,
+                },
+                Err(Stop::Needs(needed)) => {
+                    pending.push(needed);
+                    continue;
+                }
+            };
+            let chain = measured.chain.saturating_add(1);
+            let depth = Measured { chain, ..measured }.capped();
+            self.states[at] = State::Measured(Measured { depth, chain });
+            pending.pop();
+        }
+    }
+
+    /// The defined name `name`, the deepest and longest of its definitions, none for a name the
+    /// workbook lacks. A definition on the chain being measured is a cycle.
+    fn name(&self, name: &str) -> Result<Option<Measured>, Stop> {
+        let Some(indices) = self.definitions.get(&name.to_lowercase()) else {
+            return Ok(None);
         };
-        let mut stack = vec![frame];
+        let mut found = Measured::NONE;
+        for &index in indices {
+            found = found.max(match self.states[index] {
+                State::Measured(measured) => measured,
+                State::Measuring => Measured {
+                    depth: Depth::Unbounded,
+                    chain: 0,
+                },
+                State::Unmeasured => return Err(Stop::Needs(index)),
+            });
+        }
+        Ok(Some(found))
+    }
+
+    /// The depth the defined name `name` adds where a formula reaches it, none for a name the
+    /// workbook lacks, its chain of names taken into `chain`.
+    fn reach(&self, name: &str, chain: &mut usize) -> Result<Option<u32>, Stop> {
+        let Some(measured) = self.name(name)? else {
+            return Ok(None);
+        };
+        *chain = (*chain).max(measured.chain);
+        match measured.depth {
+            Depth::Bounded(depth) => Ok(Some(depth)),
+            Depth::Unbounded => Err(Stop::Unbounded),
+        }
+    }
+
+    /// The formula `root` measured, walked without recursion.
+    fn walk(&self, root: &Node) -> Result<Measured, Stop> {
+        let mut lambdas: HashMap<*const Node, u32> = HashMap::new();
+        let mut chain = 0;
+        let mut stack = vec![self.enter(root, None, &lambdas, &mut chain)?];
         while let Some(frame) = stack.last_mut() {
             if let Some((child, scope)) = frame.children.get(frame.next).cloned() {
                 frame.next += 1;
-                let Some(child) = self.enter(child, scope, &lambdas) else {
-                    return Depth::Unbounded;
-                };
+                let child = self.enter(child, scope, &lambdas, &mut chain)?;
                 stack.push(child);
                 continue;
             }
@@ -310,20 +423,26 @@ impl Depths {
             }
             match stack.last_mut() {
                 Some(parent) => parent.deepest = parent.deepest.max(depth),
-                None => return Depth::Bounded(depth),
+                None => {
+                    return Ok(Measured {
+                        depth: Depth::Bounded(depth),
+                        chain,
+                    });
+                }
             }
         }
-        Depth::Bounded(0)
+        Ok(Measured::NONE)
     }
 
-    /// The frame of `node`, in `scope`, or none when it can recurse without bound. `lambdas`
-    /// holds the depth of each literal LAMBDA walked so far.
+    /// The frame of `node`, in `scope`. `lambdas` holds the depth of each literal LAMBDA walked
+    /// so far, and `chain` the longest chain of names reached.
     fn enter<'n>(
-        &mut self,
+        &self,
         node: &'n Node,
         scope: Scope<'n>,
         lambdas: &HashMap<*const Node, u32>,
-    ) -> Option<Frame<'n>> {
+        chain: &mut usize,
+    ) -> Result<Frame<'n>, Stop> {
         let around = |children: &mut dyn Iterator<Item = &'n Node>| -> Vec<(&'n Node, Scope<'n>)> {
             children.map(|child| (child, scope.clone())).collect()
         };
@@ -335,7 +454,7 @@ impl Depths {
                     LAMBDA => (CALL_WEIGHT, imported_lambda_children(args, &scope)),
                     slot if LAMBDA_SLOTS.contains(&slot) => {
                         let invoked = match args.last() {
-                            Some(last) => self.invoked(last, &scope, lambdas)?,
+                            Some(last) => self.invoked(last, &scope, lambdas, chain)?,
                             None => 0,
                         };
                         (
@@ -355,7 +474,7 @@ impl Depths {
             }
             Node::LambdaCallKind { lambda, args } => {
                 if !literal_lambda(lambda) {
-                    return None;
+                    return Err(Stop::Unbounded);
                 }
                 (
                     CALL_WEIGHT,
@@ -363,14 +482,13 @@ impl Depths {
                 )
             }
             Node::NamedFunctionKind { name, args, .. } => {
-                let called = self.called(name, &scope, lambdas)?;
+                let called = self.called(name, &scope, lambdas, chain)?;
                 (CALL_WEIGHT.saturating_add(called), around(&mut args.iter()))
             }
-            Node::DefinedNameKind((name, _, _)) => match self.name(name) {
-                Some(Depth::Unbounded) => return None,
-                Some(Depth::Bounded(depth)) => (NODE_WEIGHT.saturating_add(depth), Vec::new()),
-                None => (NODE_WEIGHT, Vec::new()),
-            },
+            Node::DefinedNameKind((name, _, _)) => {
+                let depth = self.reach(name, chain)?.unwrap_or_default();
+                (NODE_WEIGHT.saturating_add(depth), Vec::new())
+            }
             Node::OpRangeKind { left, right }
             | Node::OpConcatenateKind { left, right }
             | Node::OpSumKind { left, right, .. }
@@ -386,7 +504,7 @@ impl Depths {
             }
             _ => (NODE_WEIGHT, Vec::new()),
         };
-        Some(Frame {
+        Ok(Frame {
             node,
             children,
             next: 0,
@@ -396,47 +514,47 @@ impl Depths {
     }
 
     /// The depth a call of `name` adds: that of the LAMBDA a LET variable is bound to, or of the
-    /// defined name, none for a name the workbook lacks, which IronCalc refuses. None when the
-    /// target can be any LAMBDA.
+    /// defined name, none for a name the workbook lacks, which IronCalc refuses. Unbounded when
+    /// the target can be any LAMBDA.
     fn called(
-        &mut self,
+        &self,
         name: &str,
         scope: &Scope,
         lambdas: &HashMap<*const Node, u32>,
-    ) -> Option<u32> {
+        chain: &mut usize,
+    ) -> Result<u32, Stop> {
         match lookup(scope, name) {
-            Some(Binding::Lambda(lambda)) => lambdas.get(&ptr::from_ref(lambda)).copied(),
-            Some(Binding::Parameter | Binding::Pending | Binding::Value) => None,
-            None => match self.name(name) {
-                Some(Depth::Bounded(depth)) => Some(depth),
-                Some(Depth::Unbounded) => None,
-                None => Some(0),
-            },
+            Some(Binding::Lambda(lambda)) => lambdas
+                .get(&ptr::from_ref(lambda))
+                .copied()
+                .ok_or(Stop::Unbounded),
+            Some(Binding::Parameter | Binding::Pending | Binding::Value) => Err(Stop::Unbounded),
+            None => Ok(self.reach(name, chain)?.unwrap_or_default()),
         }
     }
 
     /// The depth the LAMBDA in a lambda slot adds beyond the slot's own node: none for a literal
-    /// one, which is walked as a child, else that of the variable or name holding it. None for
-    /// anything else, which can be any LAMBDA.
+    /// one, which is walked as a child, else that of the variable or name holding it. Unbounded
+    /// for anything else, which can be any LAMBDA.
     fn invoked(
-        &mut self,
+        &self,
         slot: &Node,
         scope: &Scope,
         lambdas: &HashMap<*const Node, u32>,
-    ) -> Option<u32> {
+        chain: &mut usize,
+    ) -> Result<u32, Stop> {
         match slot {
-            _ if literal_lambda(slot) => Some(0),
+            _ if literal_lambda(slot) => Ok(0),
             Node::NamedVariableKind { name, .. } => match lookup(scope, name) {
-                Some(Binding::Lambda(lambda)) => lambdas.get(&ptr::from_ref(lambda)).copied(),
-                Some(_) => None,
-                None => Some(0),
+                Some(Binding::Lambda(lambda)) => lambdas
+                    .get(&ptr::from_ref(lambda))
+                    .copied()
+                    .ok_or(Stop::Unbounded),
+                Some(_) => Err(Stop::Unbounded),
+                None => Ok(0),
             },
-            Node::DefinedNameKind((name, _, _)) => match self.name(name) {
-                Some(Depth::Bounded(depth)) => Some(depth),
-                Some(Depth::Unbounded) => None,
-                None => Some(0),
-            },
-            _ => None,
+            Node::DefinedNameKind((name, _, _)) => Ok(self.reach(name, chain)?.unwrap_or_default()),
+            _ => Err(Stop::Unbounded),
         }
     }
 }
@@ -451,7 +569,10 @@ fn literal_lambda(node: &Node) -> bool {
 }
 
 /// The values and body of a LET with `args`, each in the scope IronCalc evaluates it in: a value
-/// with the variables before it bound, its own too, and the body with all of them.
+/// with the variables before it bound, its own too, and the body with all of them. A variable is
+/// bound by the exact name it is declared with (`fn_let` and `assign_variable_ids` in
+/// ironcalc_base 0.9.1 `functions/logical/let.rs:15-19,109-110,136-139`), the parser having
+/// taken `_xlpm.` off it as off every use (`expressions/parser/mod.rs:1016`).
 fn let_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope<'n>)> {
     let Some((body, pairs)) = args.split_last() else {
         return Vec::new();
@@ -460,7 +581,7 @@ fn let_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope
     let mut children = Vec::new();
     for pair in pairs.chunks(2) {
         let (name, value) = match pair {
-            [declared, value] => (variable_name(declared), value),
+            [declared, value] => (declared_name(declared), value),
             [value] => (None, value),
             _ => continue,
         };
@@ -475,29 +596,36 @@ fn let_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope
     children
 }
 
-/// The body of a LAMBDA a file wrote as a function, with its parameters bound.
+/// The body of a LAMBDA a file wrote as a function, with its parameters bound by their names
+/// less one `_xlop.` or `_xlpm.`, as `fn_lambda` takes them (ironcalc_base 0.9.1
+/// `functions/logical/lambda.rs:131-142`).
 fn imported_lambda_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope<'n>)> {
     let Some((body, parameters)) = args.split_last() else {
         return Vec::new();
     };
     let mut inner = scope.clone();
     for parameter in parameters {
-        inner = bind(&inner, variable_name(parameter), Binding::Parameter);
+        inner = bind(&inner, imported_parameter(parameter), Binding::Parameter);
     }
     vec![(body, inner)]
 }
 
-fn variable_name(node: &Node) -> Option<String> {
+fn declared_name(node: &Node) -> Option<String> {
     match node {
-        Node::NamedVariableKind { name, .. } => Some(
-            PARAMETER_PREFIXES
-                .iter()
-                .find_map(|prefix| name.strip_prefix(prefix))
-                .unwrap_or(name)
-                .to_owned(),
-        ),
+        Node::NamedVariableKind { name, .. } => Some(name.clone()),
         _ => None,
     }
+}
+
+fn imported_parameter(node: &Node) -> Option<String> {
+    let name = declared_name(node)?;
+    Some(
+        PARAMETER_PREFIXES
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(&name)
+            .to_owned(),
+    )
 }
 
 /// The names of a LAMBDA's `parameters`, which IronCalc shows only in the LAMBDA it prints.
