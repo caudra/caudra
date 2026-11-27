@@ -263,11 +263,11 @@ export default function SheetViewer({
           setLoaded({ key, held: hash })
           return
         }
-        saver.poll()
+        const taken = saver.taken()
         note(book, hash)
         await nextTask()
         if (controller.signal.aborted) return renote()
-        if (previous !== null && saver.poll()) return renote()
+        if (previous !== null && saver.taken() !== taken) return renote()
         opening.current = { file: book, hash, saving: false }
         const next = gated(started.open(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())

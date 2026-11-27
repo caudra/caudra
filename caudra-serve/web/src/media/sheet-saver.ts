@@ -46,6 +46,8 @@ export class SheetSaver {
   /** The file versions the view's saves wrote that it has not taken as its base yet. */
   private readonly landing = new Set<string>()
   private edited = false
+  /** How many times it took edits from an engine. */
+  private takes = 0
   private halted = false
   private failure: unknown = null
   /** The save on its way, which answers the hash of the file version it wrote. */
@@ -124,17 +126,24 @@ export class SheetSaver {
     return !this.edited && this.flight === null && this.queued === null
   }
 
+  /** How many times it took edits from an engine, once it took those made since it was last asked,
+   * so that a view can tell whether one came between two reads, whichever poll took it. */
+  taken(): number {
+    this.poll()
+    return this.takes
+  }
+
   /** Takes the edits the engine made since it was last asked, and puts their save off until a
-   * second after the last. Answers whether it took any. */
-  poll(): boolean {
-    if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return false
+   * second after the last. */
+  private poll() {
+    if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return
     this.edited = true
+    this.takes++
     if (!saveConflict(this.failure)) {
       clearTimeout(this.delay)
       this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
     }
     this.publish()
-    return true
   }
 
   /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and

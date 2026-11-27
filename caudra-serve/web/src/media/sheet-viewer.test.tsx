@@ -668,42 +668,52 @@ async function confirm(action: string) {
 }
 
 /** Makes the edit `value` in the shown engine once the view notes the version `hash`, a task
- * before it hands that version to a new engine. */
-function editAsNoted(hash: string, value: number) {
+ * before it hands that version to a new engine, and runs the saver's own poll then when `polled`. */
+function editAsNoted(hash: string, value: number, polled: boolean) {
   const note = stops.hold
   const noted = spyOn(stops, "hold").mockImplementation((view, file, version, ...rest) => {
     const written = note(view, file, version, ...rest)
     if (version === hash) {
       noted.mockRestore()
       shownModel()!.edit(value)
+      if (polled) jest.advanceTimersByTime(EDIT_POLL_MS)
     }
     return written
   })
   spies.push(noted)
 }
 
-test.each<[string, (disk: Disk) => Promise<unknown>, number[]]>([
-  [
-    "a reload at a change on disk",
-    async (disk) => {
-      const show = await opened(disk)
-      editAsNoted(disk.write(BOOK, OUTSIDE_EDIT), 8)
-      show(disk.hash())
-      await elapse(RELOAD_DELAY_MS)
-    },
-    [...LOADED, 8],
-  ],
-  [
-    "Reload",
-    async (disk) => {
-      await conflicted(disk)
-      editAsNoted(disk.hash(), 8)
-      await act(async () => button(RELOAD, conflict()!).click())
-      await confirm(RELOAD)
-    },
-    [...LOADED, 7, 8],
-  ],
-])("an edit made as %s notes the version it opens keeps the engine that holds it, which never says Saved", async (_name, reload, held) => {
+const POLLS: [string, boolean][] = [
+  ["", false],
+  [", which the saver's own poll takes,", true],
+]
+
+test.each<[string, string, (disk: Disk) => Promise<unknown>, number[]]>(
+  POLLS.flatMap(([taken, polled]) => [
+    [
+      "a reload at a change on disk",
+      taken,
+      async (disk) => {
+        const show = await opened(disk)
+        editAsNoted(disk.write(BOOK, OUTSIDE_EDIT), 8, polled)
+        show(disk.hash())
+        await elapse(RELOAD_DELAY_MS)
+      },
+      [...LOADED, 8],
+    ],
+    [
+      "Reload",
+      taken,
+      async (disk) => {
+        await conflicted(disk)
+        editAsNoted(disk.hash(), 8, polled)
+        await act(async () => button(RELOAD, conflict()!).click())
+        await confirm(RELOAD)
+      },
+      [...LOADED, 7, 8],
+    ],
+  ]),
+)("an edit made as %s notes the version it opens%s keeps the engine that holds it, which never says Saved", async (_name, _taken, reload, held) => {
   const disk = new Disk()
   await reload(disk)
 
