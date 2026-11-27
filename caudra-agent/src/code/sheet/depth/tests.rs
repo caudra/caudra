@@ -18,16 +18,96 @@ const VECTORS_PATH: &str = "testdata/formula-depth.json";
 /// Set to write the depths found here into [`VECTORS`] in place of checking them.
 const BLESS_ENV: &str = "CAUDRA_SHEET_DEPTH_BLESS";
 const UNBOUNDED: &str = "unbounded";
+/// The depth of a vector IronCalc fails to parse, which it never evaluates.
+const UNPARSED: &str = "unparsed";
 const SHEETS: [&str; 3] = ["Q1", "My Sheet", "Data"];
 const DATA: u32 = 2;
 const ROW: i32 = 1;
 const COLUMN: i32 = 4;
 
+/// Formulas made from [`GENERATED_SEED`], each with the depth found here, which the web viewer's
+/// estimate is checked against as well.
+const GENERATED: &str = include_str!("../../../../testdata/formula-depth-generated.json");
+const GENERATED_PATH: &str = "testdata/formula-depth-generated.json";
+const GENERATED_SEED: u64 = 0x005E_ED0F_DE97;
+const GENERATED_COUNT: usize = 300;
+const LONGEST_GENERATED_SUM: u64 = 220;
+const LETS: [&str; 5] = ["LET", "let", "_xlfn.LET", "_xlfn._xlws.LET", "_XLFN.Let"];
+const LAMBDAS: [&str; 5] = [
+    "LAMBDA",
+    "Lambda",
+    "_xlfn.LAMBDA",
+    "_xlfn._xlws.LAMBDA",
+    "_xlfn.lambda",
+];
+const VARIABLES: [&str; 7] = [
+    "f",
+    "F",
+    "_xlpm.f",
+    "_xlop.f",
+    "_xlpm._xlop.f",
+    "_xlop._xlpm.f",
+    "_xlpm._xlpm.f",
+];
+/// Parameters named `k`, as no function IronCalc knows is, so that a call of one calls it.
+const PARAMETERS: [&str; 7] = [
+    "k",
+    "K",
+    "[k]",
+    "_xlpm.k",
+    "_xlop.k",
+    "[_xlpm.k]",
+    "_xlpm._xlop.k",
+];
+const PARAMETER_USES: [&str; 4] = ["k", "K", "_xlpm.k", "_xlop.k"];
+const SPACES: [&str; 3] = ["", " ", "\n"];
+/// Bodies of the generated LAMBDA, where `{n}` uses its parameter, `{f}` the LET variable, and
+/// `{sum}` adds ones.
+const BODIES: [&str; 9] = [
+    "IF({n}=0,0,1+{f}({n}-1))",
+    "{n}{sum}",
+    "MAP({n},{f})",
+    "REDUCE(0,{n},{f})",
+    "[{n}{sum}]",
+    "IF({n},{n}{sum},[{n}])",
+    "LET(g,LAMBDA(x,x{sum}),g(g({n})))",
+    "{n}({n})",
+    "Q[{n}]{sum}",
+];
+const CALLS: [&str; 4] = ["{f}(1)", "{f}({f}(1))", "{f} (2)", "MAP(A1:A3,{f})"];
+const PARAMETER_MARK: &str = "{n}";
+const VARIABLE_MARK: &str = "{f}";
+const SUM_MARK: &str = "{sum}";
+const ONE_MORE: &str = "+1";
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_MIXES: [(u32, u64); 2] = [(30, 0xBF58_476D_1CE4_E5B9), (27, 0x94D0_49BB_1331_11EB)];
+const SPLITMIX_LAST_SHIFT: u32 = 31;
+
 #[derive(Deserialize, Serialize)]
 struct Vector {
     text: String,
     names: BTreeMap<String, String>,
+    /// Names defined for the sheet the formula is in alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local: BTreeMap<String, String>,
     depth: Value,
+}
+
+/// SplitMix64, so the generated formulas are the same on every run.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
+        let [first, second] = SPLITMIX_MIXES;
+        let mixed = (self.0 ^ (self.0 >> first.0)).wrapping_mul(first.1);
+        let mixed = (mixed ^ (mixed >> second.0)).wrapping_mul(second.1);
+        mixed ^ (mixed >> SPLITMIX_LAST_SHIFT)
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[(self.next() % items.len() as u64) as usize]
+    }
 }
 
 /// A workbook with the sheets of [`SHEETS`] and `names`, as a file holds them, which IronCalc
@@ -59,6 +139,91 @@ fn typed<'a>(
 
 fn depth_of(text: &str, names: &BTreeMap<String, String>) -> Depth {
     of_cell(&typed(text, names), DATA, ROW, COLUMN)
+}
+
+/// The depth of `vector`, its local names defined for the sheet it is typed in.
+fn vector_depth(vector: &Vector) -> Value {
+    let mut workbook = typed(&vector.text, &vector.names).workbook;
+    let sheet_id = workbook.worksheets[DATA as usize].sheet_id;
+    workbook
+        .defined_names
+        .extend(vector.local.iter().map(|(name, formula)| DefinedName {
+            name: name.clone(),
+            formula: formula.trim_start_matches(FORMULA_START).to_owned(),
+            sheet_id: Some(sheet_id),
+        }));
+    let model = Model::from_workbook(workbook, "en").unwrap();
+    let formula = model.workbook.worksheets[DATA as usize]
+        .cell(ROW, COLUMN)
+        .and_then(|cell| cell.get_formula())
+        .unwrap();
+    if let Node::ParseErrorKind { .. } = *model.parsed_formulas[DATA as usize][formula as usize].0 {
+        return Value::from(UNPARSED);
+    }
+    match of_cell(&model, DATA, ROW, COLUMN) {
+        Depth::Bounded(depth) => Value::from(depth),
+        Depth::Unbounded => Value::from(UNBOUNDED),
+    }
+}
+
+/// `vectors` with the depths found here, written to `path` under [`BLESS_ENV`] and checked
+/// against `stored` otherwise.
+fn check_vectors(mut vectors: Vec<Vector>, stored: &str, path: &str) {
+    for vector in &mut vectors {
+        vector.depth = vector_depth(vector);
+    }
+    let lines: Vec<String> = vectors
+        .iter()
+        .map(|vector| serde_json::to_string(vector).unwrap())
+        .collect();
+    let written = format!("[\n{}\n]\n", lines.join(",\n"));
+    if env::var_os(BLESS_ENV).is_some() {
+        fs::write(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path),
+            written,
+        )
+        .unwrap();
+        return;
+    }
+    assert_eq!(
+        written, stored,
+        "run with {BLESS_ENV}=1 to write the depths found"
+    );
+}
+
+/// A LET binding a LAMBDA and calling it, spelled each time with other prefixes, case, spaces,
+/// brackets and bodies, from [`GENERATED_SEED`].
+fn generated() -> Vec<Vector> {
+    let mut seeded = Seeded(GENERATED_SEED);
+    (0..GENERATED_COUNT)
+        .map(|_| {
+            let terms = (seeded.next() % LONGEST_GENERATED_SUM) as usize;
+            let variable = seeded.pick(&VARIABLES);
+            let used = seeded.pick(&VARIABLES);
+            let parameter_use = seeded.pick(&PARAMETER_USES);
+            let body = seeded
+                .pick(&BODIES)
+                .replace(PARAMETER_MARK, parameter_use)
+                .replace(VARIABLE_MARK, used)
+                .replace(SUM_MARK, &ONE_MORE.repeat(terms));
+            let call = seeded
+                .pick(&CALLS)
+                .replace(VARIABLE_MARK, seeded.pick(&VARIABLES));
+            let [a, b, c, d] = [(); 4].map(|()| seeded.pick(&SPACES));
+            let text = format!(
+                "={}({a}{variable}{b},{c}{}({a}{}{b},{c}{body}{d}){d},{a}{call}{b})",
+                seeded.pick(&LETS),
+                seeded.pick(&LAMBDAS),
+                seeded.pick(&PARAMETERS),
+            );
+            Vector {
+                text,
+                names: BTreeMap::new(),
+                local: BTreeMap::new(),
+                depth: Value::Null,
+            }
+        })
+        .collect()
 }
 
 fn sum(terms: usize) -> String {
@@ -187,27 +352,16 @@ fn a_name_local_to_one_sheet_is_refused_apart_from_its_namesake_on_another() {
 
 #[test]
 fn the_shared_vectors_hold_the_depths_found_here() {
-    let mut vectors: Vec<Vector> = serde_json::from_str(VECTORS).unwrap();
-    for vector in &mut vectors {
-        vector.depth = match depth_of(&vector.text, &vector.names) {
-            Depth::Bounded(depth) => Value::from(depth),
-            Depth::Unbounded => Value::from(UNBOUNDED),
-        };
-    }
-    let lines: Vec<String> = vectors
-        .iter()
-        .map(|vector| serde_json::to_string(vector).unwrap())
-        .collect();
-    let written = format!("[\n{}\n]\n", lines.join(",\n"));
-    if env::var_os(BLESS_ENV).is_some() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(VECTORS_PATH);
-        fs::write(path, written).unwrap();
-        return;
-    }
-    assert_eq!(
-        written, VECTORS,
-        "run with {BLESS_ENV}=1 to write the depths found"
+    check_vectors(
+        serde_json::from_str(VECTORS).unwrap(),
+        VECTORS,
+        VECTORS_PATH,
     );
+}
+
+#[test]
+fn the_generated_vectors_hold_the_depths_found_here() {
+    check_vectors(generated(), GENERATED, GENERATED_PATH);
 }
 
 #[test]

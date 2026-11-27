@@ -1,12 +1,21 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { BROWSER_FORMULA_DEPTH, estimate, MAX_NAME_CHAIN, MAX_NESTING, tooDeep } from "./depth"
+import { BROWSER_FORMULA_DEPTH, estimate, MAX_NAME_CHAIN, MAX_NESTING, NESTED_PAST, OWN_VALUE, tooDeep } from "./depth"
 
-/** Formulas with the depth `caudra-agent/src/code/sheet/depth.rs` finds on IronCalc's own parse. */
-const SHARED_VECTORS = new URL("../../../../../caudra-agent/testdata/formula-depth.json", import.meta.url)
+/** Formulas with the depth `caudra-agent/src/code/sheet/depth.rs` finds on IronCalc's own parse:
+ * written by hand, and generated there from a fixed seed. */
+const SHARED_VECTORS = ["formula-depth.json", "formula-depth-generated.json"].map((file) => new URL(`../../../../../caudra-agent/testdata/${file}`, import.meta.url))
 const UNBOUNDED = "unbounded"
-const VECTORS: { text: string; names: Record<string, string>; depth: number | typeof UNBOUNDED }[] = JSON.parse(readFileSync(SHARED_VECTORS, "utf8"))
+/** A vector IronCalc fails to parse, which it never evaluates. */
+const UNPARSED = "unparsed"
+interface Vector {
+  text: string
+  names: Record<string, string>
+  local?: Record<string, string>
+  depth: number | typeof UNBOUNDED | typeof UNPARSED
+}
+const VECTORS: Vector[] = SHARED_VECTORS.flatMap((path) => JSON.parse(readFileSync(path, "utf8")))
 const RECURSING = "=LAMBDA(n,IF(n=0,0,1+X(n-1)))"
 
 const sum = (terms: number) => `=${Array.from({ length: terms }, (_, index) => `A${index + 1}`).join("+")}`
@@ -14,12 +23,22 @@ const chain = (count: number): [string, string][] =>
   Array.from({ length: count }, (_, index) => [`L_${index + 1}`, `=LAMBDA(x,${index + 1 === count ? "x+1" : `L_${index + 2}(x)+1`})`])
 
 describe("estimate", () => {
-  test("never comes under the depth IronCalc's parse gives a shared vector, and finds every recursion it finds", () => {
-    const under = VECTORS.filter(({ text, names, depth }) => {
-      const found = estimate(text, Object.entries(names)).depth
-      return depth === UNBOUNDED ? found !== Infinity : found < depth
+  test("never comes under the depth IronCalc's parse gives a shared vector, and finds a recursion where it finds one", () => {
+    const apart = VECTORS.filter(({ text, names, local, depth }) => {
+      if (depth === UNPARSED) return false
+      const { depth: found, unbounded } = estimate(text, [...Object.entries(names), ...Object.entries(local ?? {})])
+      if (depth === UNBOUNDED) return found !== Infinity
+      return found < depth || (found === Infinity && !(unbounded === NESTED_PAST && depth > BROWSER_FORMULA_DEPTH))
     })
-    expect(under.map(({ text, names }) => ({ text: text.slice(0, 80), names: Object.keys(names) }))).toEqual([])
+    expect(apart.map(({ text, names }) => ({ text: text.slice(0, 120), names: Object.keys(names) }))).toEqual([])
+  })
+
+  test("reads a structured reference as one leaf, as IronCalc's lexer does, so a parenthesis in a column's name closes nothing", () => {
+    expect(estimate("=IF(1,Table1[a)],IF(1,IF(1,1)))").depth).toBe(estimate("=IF(1,1,IF(1,IF(1,1)))").depth)
+  })
+
+  test("tells a LET variable used bare in its own value apart from the call it reaches", () => {
+    expect(estimate("=LET(f,LAMBDA(n,LET(g,f,g(n-1))),f(5))").unbounded).toBe(OWN_VALUE)
   })
 
   test.each([

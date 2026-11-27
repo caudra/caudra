@@ -1,20 +1,29 @@
 /** A bound, from a formula's text alone, on the depth IronCalc's evaluation of it reaches in the
  * browser, in units of one `+` node, as `caudra-agent/src/code/sheet/depth.rs` measures it on
  * IronCalc's own parse. It may overestimate and never underestimates, which the shared vectors in
- * `caudra-agent/testdata/formula-depth.json` check. Past [`BROWSER_FORMULA_DEPTH`], or when the
- * formula can recurse, the browser's engine may run out of stack, which ends it for every workbook
- * it holds.
+ * `caudra-agent/testdata/formula-depth.json` and `formula-depth-generated.json` check. Past
+ * [`BROWSER_FORMULA_DEPTH`], or when the formula can recurse, the browser's engine may run out of
+ * stack, which ends it for every workbook it holds.
+ *
+ * The text is split as IronCalc 0.9.1's lexer splits it (`expressions/lexer/mod.rs`): strings,
+ * quoted sheet names and structured references are leaves, and every other bracket is read
+ * through, as a LAMBDA's optional parameter `[h]` or its body `[…]` is. Names are told apart as its
+ * parser tells them (`expressions/parser/mod.rs:862-1017`, `parser/lambda.rs`): `_xlfn.` and
+ * `_xlfn._xlws.` come off a function's name, `_xlpm.` off a variable's, and `_xlop.` off a LAMBDA
+ * parameter's; a LET variable and a parameter match their uses exactly, case and all, and a call
+ * also in lowercase, as IronCalc writes it back; a defined name matches in any case.
  *
  * - Each operator character counts one level, so a run never counts less than its tree.
  * - A group counts its weight, a function's or a call's or plain parentheses', plus the largest of
  *   its arguments: the operators in one plus its largest group, at least a leaf.
- * - A formula that holds LAMBDA, or names a defined name, takes the sum of every weight in it plus
- *   each name's own bound instead: without recursion no text is evaluated twice on one path.
- * - Unbounded: nesting past Excel's limit, a call through a LAMBDA parameter or on anything but a
- *   literal LAMBDA, a lambda slot of MAP, REDUCE, SCAN, BYROW, BYCOL or MAKEARRAY holding anything
- *   but a literal LAMBDA, a LET variable bound to one or a defined name, a LET variable whose
- *   LAMBDA uses it in its own value, and names that reach themselves or chain past
- *   [`MAX_NAME_CHAIN`]. */
+ * - A formula that holds LAMBDA, or calls a defined name or a LET variable's LAMBDA, takes the sum
+ *   of every weight in it plus each call's own bound instead: without recursion no text is
+ *   evaluated twice on one path more often than it is called.
+ * - Unbounded: nesting past Excel's limit, a call through a LAMBDA parameter or a LET variable that
+ *   holds no LAMBDA, a call on anything but a LAMBDA written in place, a lambda slot of MAP,
+ *   REDUCE, SCAN, BYROW, BYCOL or MAKEARRAY holding anything but a written LAMBDA, a variable or a
+ *   defined name, a LET variable used in its own value, and names that reach themselves or chain
+ *   past [`MAX_NAME_CHAIN`]. */
 
 /** The deepest formula the browser's engine takes: `BROWSER_FORMULA_DEPTH` in depth.rs. */
 export const BROWSER_FORMULA_DEPTH = 400
@@ -29,30 +38,57 @@ const PARENTHESES_WEIGHT = 2
 const CALL_WEIGHT = 8
 const FORMULA_START = "="
 const OPERATORS = new Set("+-*/^&=<>%@#:")
-const IDENTIFIER = /[A-Za-z0-9_.$\\]/
-const SHEET_MARK = "!"
+/** How IronCalc's lexer starts and goes on with a name (lexer/mod.rs:326-339,628-641), and the
+ * `$` and `!` of the reference it may turn out to be (lexer/mod.rs:345-352). */
+const IDENTIFIER_START = /[\p{Alphabetic}_$]/u
+const IDENTIFIER = /[\p{Alphabetic}\p{N}_.$!]/u
+const WHITESPACE = /\p{White_Space}/u
 const STRING_QUOTE = '"'
 const SHEET_QUOTE = "'"
-const STRUCTURED_OPEN = "["
-const STRUCTURED_CLOSE = "]"
+const BRACKET_OPEN = "["
+const BRACKET_CLOSE = "]"
 const ARRAY_OPEN = "{"
 const SEPARATORS = new Set([",", ";"])
 const OPENS = new Set(["(", ARRAY_OPEN])
 const CLOSES = new Set([")", "}"])
+const COLUMN_RANGE = ":"
+const COLUMN_ESCAPE = "'"
+/** Where IronCalc's lexer ends a column name written without brackets (structured_references.rs:54-59). */
+const UNBRACKETED_COLUMN_END = ")"
+const SPECIFIER_START = "#"
+/** What IronCalc's lexer reads as the table's name alone, which may be a defined name
+ * (structured_references.rs:120-124). */
+const WHOLE_TABLE = "[]"
+/** What IronCalc's lexer takes after `Table[` or `Table[[` as a specifier (lexer/structured_references.rs:20-50). */
+const TABLE_SPECIFIERS = ["#This Row]", "#All]", "#Data]", "#Headers]", "#Totals]"]
+/** A name IronCalc's lexer can read a table's name from: no reference, no boolean (utils/mod.rs:211-247). */
+const TABLE_NAME = /^[A-Za-z_\\][\p{Alphabetic}\p{N}_.]*$/u
+const A1_REFERENCE = /^([A-Z]{1,3})(\d+)$/
+const COLUMN_LETTERS = 26
+const COLUMN_BASE = "A".charCodeAt(0) - 1
+const LAST_COLUMN = 16_384
+const LAST_ROW = 1_048_576
+const BOOLEANS = new Set(["TRUE", "FALSE"])
+/** The prefixes IronCalc's parser takes off a function's name before it looks it up, each tried alone. */
+const FUNCTION_PREFIXES = ["_xlfn._xlws.", "_xlfn."]
+const VARIABLE_PREFIX = "_xlpm."
+const OPTIONAL_PREFIX = "_xlop."
+/** The one name IronCalc's parser reads as a LAMBDA it parses itself, with its parameters and body. */
+const LAMBDA_FILE_NAME = "_xlfn.LAMBDA"
 const LAMBDA = "LAMBDA"
 const LET = "LET"
-const LAMBDA_TEXT = /LAMBDA\s*\(/i
 /** The functions whose last argument is a LAMBDA they call. */
 const LAMBDA_SLOT = new Set(["MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY"])
 /** What a group opened right after `)` calls: what that parenthesis closed. */
 const CALL_ON_GROUP = ")"
 const PARENTHESES = ""
 
-const NESTED_PAST = `it nests parentheses and braces more than ${MAX_NESTING} levels deep`
+export const NESTED_PAST = `it nests parentheses and braces more than ${MAX_NESTING} levels deep`
 const CALLS_A_PARAMETER = "it calls a LAMBDA parameter, which can make it call itself"
+const CALLS_A_VALUE = "it calls a LET variable that holds no LAMBDA written in place"
 const CALLS_A_RESULT = "it calls the result of something other than a LAMBDA written in place"
 const OPEN_SLOT = "a function in it takes something other than a written or named LAMBDA to call"
-const OWN_VALUE = "it uses a LET variable in that variable's own value"
+export const OWN_VALUE = "it uses a LET variable in that variable's own value"
 const NAME_CYCLE = `its defined names call one another in a cycle, or in a chain of more than ${MAX_NAME_CHAIN}`
 
 type Token = { kind: "op" | "close" | "sep" | "leaf" } | { kind: "ident"; name: string } | { kind: "open"; fn: string }
@@ -62,11 +98,18 @@ interface Group {
   args: Item[][]
   root?: boolean
 }
-interface Scope {
-  params: Set<string>
-  lambdas: Set<string>
-  pending: Set<string>
-}
+/** What a name in scope is bound to, by the exact name IronCalc binds. */
+type Binding = { kind: "parameter" | "pending" | "value" } | { kind: "lambda"; bound: number }
+type Scope = ReadonlyMap<string, Binding>
+/** What a group calls, as IronCalc's parser reads its name. */
+type Kind = "lambda" | "file-lambda" | "let" | "slot" | "call" | "parentheses" | "call-on-group"
+/** A defined name's bound by its name in any case, null for no defined name and `Infinity` for one
+ * that reaches itself or chains too far, and the chain it starts noted for the formula that called it. */
+type Named = (name: string) => number | null
+
+const PARAMETER: Binding = { kind: "parameter" }
+const PENDING: Binding = { kind: "pending" }
+const VALUE: Binding = { kind: "value" }
 
 /** A formula's bound, `Infinity` with why when it can recurse or nests past Excel's limit. */
 export interface Estimate {
@@ -75,6 +118,127 @@ export interface Estimate {
 }
 
 class Unbounded extends Error {}
+
+const trimAll = (text: string, prefix: string) => {
+  let trimmed = text
+  while (trimmed.startsWith(prefix)) trimmed = trimmed.slice(prefix.length)
+  return trimmed
+}
+
+/** The name IronCalc's parser gives a variable spelled `raw`, as a LET declares or a formula uses it. */
+const variableName = (raw: string) => trimAll(raw, VARIABLE_PREFIX)
+
+/** The names a call spelled `raw` is read by: as IronCalc's parser reads it, and as it reads it
+ * again once IronCalc wrote the formula back, in lowercase (parser/stringify.rs:918-919,
+ * parser/mod.rs:986), which is what the browser's engine reads after a save. */
+const callNames = (raw: string) => [variableName(raw), variableName(variableName(raw).toLowerCase())]
+
+/** The function `raw` names, as IronCalc's parser looks it up, or null for none this cares about.
+ * A name its prefixes take off only in lowercase, as `_XLFN.LET`, names it once IronCalc wrote
+ * the call back in lowercase (parser/stringify.rs:918-919). */
+function builtin(raw: string): string | null {
+  for (const spelled of [raw, raw.toLowerCase()])
+    for (const prefix of FUNCTION_PREFIXES) {
+      const name = trimAll(spelled, prefix).toUpperCase()
+      if (name === LAMBDA || name === LET || LAMBDA_SLOT.has(name)) return name
+    }
+  return null
+}
+
+function kindOf(group: Group): Kind {
+  const { fn } = group
+  if (group.root || fn === PARENTHESES) return "parentheses"
+  if (fn === CALL_ON_GROUP) return "call-on-group"
+  if (fn === LAMBDA_FILE_NAME || fn.toUpperCase() === LAMBDA) return "lambda"
+  switch (builtin(fn)) {
+    case LAMBDA:
+      return "file-lambda"
+    case LET:
+      return "let"
+    case null:
+      return "call"
+    default:
+      return "slot"
+  }
+}
+
+/** The name a LAMBDA parameter spelled `raw` binds: `_xlop.` comes off it once, and for a LAMBDA a
+ * file wrote as a function, `_xlpm.` instead (parser/lambda.rs:60-75, functions/logical/lambda.rs:131-142). */
+function parameterName(raw: string, kind: Kind): string {
+  const name = variableName(raw)
+  if (name.startsWith(OPTIONAL_PREFIX)) return name.slice(OPTIONAL_PREFIX.length)
+  if (kind === "file-lambda" && name.startsWith(VARIABLE_PREFIX)) return name.slice(VARIABLE_PREFIX.length)
+  return name
+}
+
+/** Where the column reference IronCalc's lexer reads from `at` ends, or null where it fails
+ * (lexer/structured_references.rs:52-91). */
+function columnEnd(text: string, at: number): number | null {
+  let position = at
+  while (position < text.length && WHITESPACE.test(text[position])) position++
+  const bracketed = text[position] === BRACKET_OPEN
+  if (bracketed) position++
+  const end = bracketed ? BRACKET_CLOSE : UNBRACKETED_COLUMN_END
+  while (position < text.length && text[position] !== end) {
+    position++
+    if (text[position - 1] === COLUMN_ESCAPE) {
+      if (position === text.length) return null
+      position++
+    }
+  }
+  return bracketed ? position + 1 : position
+}
+
+/** Where `token`, skipping whitespace from `at` as IronCalc's lexer does, ends, or null where the
+ * text holds no such token there. */
+function tokenEnd(text: string, at: number, token: string): number | null {
+  let position = at
+  while (position < text.length && WHITESPACE.test(text[position])) position++
+  return text.startsWith(token, position) ? position + token.length : null
+}
+
+/** Where the structured reference opened by the `[` at `at`, right after a table's name, ends as
+ * IronCalc's lexer reads it (lexer/structured_references.rs:117-187), or null where it reads none. */
+function structuredEnd(text: string, at: number): number | null {
+  const specifier = (position: number) => TABLE_SPECIFIERS.find((name) => text.startsWith(name, position))
+  const next = text[at + 1]
+  if (text.startsWith(WHOLE_TABLE, at)) return at + WHOLE_TABLE.length
+  if (next === SPECIFIER_START) {
+    const found = specifier(at + 1)
+    return found === undefined ? null : at + 1 + found.length
+  }
+  if (next !== BRACKET_OPEN) return columnEnd(text, at)
+  let position = at + 2
+  if (text[position] === SPECIFIER_START) {
+    const found = specifier(position)
+    if (found === undefined) return null
+    position += found.length
+    const comma = tokenEnd(text, position, SEPARATORS.values().next().value!)
+    if (comma !== null) {
+      const opened = tokenEnd(text, comma, BRACKET_OPEN)
+      if (opened === null) return null
+      position = opened
+    } else if (tokenEnd(text, position, BRACKET_CLOSE) !== null) return position
+  }
+  let end = columnEnd(text, position - 1)
+  if (end === null) return null
+  if (text[end] === COLUMN_RANGE) end = columnEnd(text, end + 1)
+  return end === null ? null : tokenEnd(text, end, BRACKET_CLOSE)
+}
+
+/** Whether `upper`, a name in capitals, is a cell IronCalc's lexer reads as a reference
+ * (utils/mod.rs:50-73,154-205). */
+function cellReference(upper: string): boolean {
+  const found = A1_REFERENCE.exec(upper)
+  if (found === null) return false
+  const [, column, row] = found
+  const number = [...column].reduce((sum, letter) => sum * COLUMN_LETTERS + letter.charCodeAt(0) - COLUMN_BASE, 0)
+  return number <= LAST_COLUMN && Number(row) >= 1 && Number(row) <= LAST_ROW
+}
+
+/** Whether IronCalc's lexer reads a `[` right after `name` as a structured reference to a table
+ * (lexer/mod.rs:353-415): what it reads as a boolean or a cell is no table. */
+const tableName = (name: string) => TABLE_NAME.test(name) && !BOOLEANS.has(name.toUpperCase()) && !cellReference(name.toUpperCase())
 
 function tokenize(text: string): Token[] {
   const tokens: Token[] = []
@@ -89,19 +253,11 @@ function tokenize(text: string): Token[] {
     if (char === STRING_QUOTE || char === SHEET_QUOTE) {
       skipQuoted(char)
       tokens.push({ kind: "leaf" })
-    } else if (char === STRUCTURED_OPEN) {
-      let open = 0
-      do {
-        if (text[at] === STRUCTURED_OPEN) open++
-        else if (text[at] === STRUCTURED_CLOSE) open--
-        at++
-      } while (open > 0 && at < text.length)
-      tokens.push({ kind: "leaf" })
     } else if (OPENS.has(char)) {
       const previous = tokens.at(-1)
       const called = char !== ARRAY_OPEN && previous?.kind === "ident"
       if (called) tokens.pop()
-      const fn = called ? previous.name.toUpperCase() : char !== ARRAY_OPEN && previous?.kind === "close" ? CALL_ON_GROUP : PARENTHESES
+      const fn = called ? previous.name : char !== ARRAY_OPEN && previous?.kind === "close" ? CALL_ON_GROUP : PARENTHESES
       tokens.push({ kind: "open", fn })
       at++
     } else if (CLOSES.has(char)) {
@@ -113,16 +269,24 @@ function tokenize(text: string): Token[] {
     } else if (OPERATORS.has(char)) {
       tokens.push({ kind: "op" })
       at++
-    } else if (IDENTIFIER.test(char)) {
+    } else if (IDENTIFIER_START.test(char)) {
       const start = at
-      while (at < text.length && (IDENTIFIER.test(text[at]) || text[at] === SHEET_MARK)) at++
-      tokens.push({ kind: "ident", name: text.slice(start, at) })
+      while (at < text.length && IDENTIFIER.test(text[at])) at++
+      const name = text.slice(start, at)
+      const table = text[at] === BRACKET_OPEN && tableName(name) ? structuredEnd(text, at) : null
+      if (table === null) tokens.push({ kind: "ident", name })
+      else {
+        tokens.push(table === at + WHOLE_TABLE.length ? { kind: "ident", name } : { kind: "leaf" })
+        at = table
+      }
     } else at++
   }
   return tokens
 }
 
-/** The groups of `tokens`, and how deep they nest, without recursion. */
+/** The groups of `tokens`, and how deep they nest, without recursion. IronCalc's parser ends a
+ * formula with its first whole expression and drops the rest (parser/mod.rs:340-347), so a call
+ * on anything but a LAMBDA written in place ends it there. */
 function parse(tokens: Token[]): { root: Group; nesting: number } {
   const root: Group = { fn: PARENTHESES, args: [[]], root: true }
   const stack = [root]
@@ -130,6 +294,7 @@ function parse(tokens: Token[]): { root: Group; nesting: number } {
   for (const token of tokens) {
     const group = stack[stack.length - 1]
     if (token.kind === "open") {
+      if (token.fn === CALL_ON_GROUP && stack.length === 1 && !isLambdaGroup(group.args[0].at(-1) ?? null)) break
       const child: Group = { fn: token.fn, args: [[]] }
       group.args[group.args.length - 1].push(child)
       stack.push(child)
@@ -146,10 +311,11 @@ const isGroup = (item: Item): item is Group => "args" in item
 const weight = (group: Group) => (group.fn === PARENTHESES ? PARENTHESES_WEIGHT : CALL_WEIGHT)
 const loneName = (arg: Item[]) => {
   const [only] = arg
-  return arg.length === 1 && !isGroup(only) && only.kind === "ident" ? only.name.toUpperCase() : null
+  return arg.length === 1 && !isGroup(only) && only.kind === "ident" ? only.name : null
 }
-const isLambda = (arg: Item[]) => arg.length === 1 && isGroup(arg[0]) && arg[0].fn === LAMBDA
-const holdsLambda = (arg: Item[]): boolean => arg.some((item) => isGroup(item) && (item.fn === LAMBDA || item.args.some(holdsLambda)))
+const isLambdaGroup = (item: Item | null): item is Group => item !== null && isGroup(item) && ["lambda", "file-lambda"].includes(kindOf(item))
+const isLambda = (arg: Item[]) => arg.length === 1 && isLambdaGroup(arg[0])
+const holdsLambda = (group: Group): boolean => group.args.some((arg) => arg.some((item) => isLambdaGroup(item) || (isGroup(item) && holdsLambda(item))))
 
 /** The deepest path through `group`, an argument at a time. */
 function deepest(group: Group): number {
@@ -181,105 +347,121 @@ function total(group: Group): number {
   return sum
 }
 
-/** Walks `group` with the LAMBDA parameters and LET variables in `scope`, throws [`Unbounded`] on
- * a way to recur, and answers the bounds of the defined names it names, summed. `named` answers a
- * name's bound, null for no defined name and `Infinity` for one that reaches itself. */
-function walk(group: Group, scope: Scope, named: (name: string) => number | null): number {
-  let names = 0
-  const { params, lambdas, pending } = scope
-  const resolvable = (arg: Item[]) => {
-    if (isLambda(arg)) return true
-    const name = loneName(arg)
-    if (name === null || params.has(name) || pending.has(name)) return false
-    return lambdas.has(name) || named(name) !== null
-  }
-  const addName = (name: string) => {
+/** Walks `group` in `scope`, throws [`Unbounded`] on a way to recur, and answers what its calls add
+ * beyond its text: each defined name's bound, and each call's of a LET variable's LAMBDA. */
+function walk(group: Group, scope: Scope, named: Named): number {
+  let added = 0
+  const reach = (name: string) => {
     const bound = named(name)
     if (bound === Infinity) throw new Unbounded(NAME_CYCLE)
-    if (bound !== null) names += bound
+    return bound ?? 0
   }
   const visit = (arg: Item[], inner: Scope) => {
     let previous: Item | null = null
     for (const item of arg) {
       if (isGroup(item)) {
-        if (item.fn === CALL_ON_GROUP && !(previous !== null && isGroup(previous) && previous.fn === LAMBDA)) throw new Unbounded(CALLS_A_RESULT)
-        names += walk(item, inner, named)
+        if (item.fn === CALL_ON_GROUP && !isLambdaGroup(previous)) throw new Unbounded(CALLS_A_RESULT)
+        added += walk(item, inner, named)
       } else if (item.kind === "ident") {
-        const name = item.name.toUpperCase()
-        if (inner.pending.has(name)) throw new Unbounded(OWN_VALUE)
-        if (!inner.params.has(name) && !inner.lambdas.has(name)) addName(name)
+        if (inner.get(variableName(item.name))?.kind === "pending") throw new Unbounded(OWN_VALUE)
+        added += reach(item.name)
       }
       previous = item
     }
   }
-  const fn = group.fn
-  if (fn !== PARENTHESES && fn !== CALL_ON_GROUP && !group.root) {
-    if (params.has(fn)) throw new Unbounded(CALLS_A_PARAMETER)
-    if (pending.has(fn)) throw new Unbounded(OWN_VALUE)
-    if (!lambdas.has(fn)) addName(fn)
-    if (LAMBDA_SLOT.has(fn) && !resolvable(group.args[group.args.length - 1])) throw new Unbounded(OPEN_SLOT)
+  /** What calling the LAMBDA bound to `name` in `inner` adds, null for no name in scope, or why
+   * it can be any LAMBDA. */
+  const call = (name: string, inner: Scope, why: string): number | null => {
+    const bound = inner.get(name)
+    if (bound?.kind === "lambda") return bound.bound
+    if (bound?.kind === "parameter") throw new Unbounded(why === OPEN_SLOT ? OPEN_SLOT : CALLS_A_PARAMETER)
+    if (bound?.kind === "pending") throw new Unbounded(why === OPEN_SLOT ? OPEN_SLOT : OWN_VALUE)
+    if (bound?.kind === "value") throw new Unbounded(why)
+    return null
   }
-  if (fn === LAMBDA) {
-    const inner: Scope = { params: new Set(params), lambdas: new Set(lambdas), pending: new Set(pending) }
-    for (const arg of group.args.slice(0, -1)) {
+  const kind = kindOf(group)
+  const last = group.args.length - 1
+  if (kind === "lambda" || kind === "file-lambda") {
+    const inner = new Map(scope)
+    for (const arg of group.args.slice(0, last)) {
       const name = loneName(arg)
-      if (name === null) continue
-      inner.params.add(name)
-      inner.lambdas.delete(name)
-      inner.pending.delete(name)
+      if (name !== null) inner.set(parameterName(name, kind), PARAMETER)
     }
     for (const arg of group.args) visit(arg, inner)
-  } else if (fn === LET) {
-    const inner: Scope = { params: new Set(params), lambdas: new Set(lambdas), pending: new Set(pending) }
-    const last = group.args.length - 1
+  } else if (kind === "let") {
+    const inner = new Map(scope)
     for (let index = 0; index < last; index += 2) {
-      const name = loneName(group.args[index])
+      const declared = loneName(group.args[index])
+      const name = declared === null ? null : variableName(declared)
       const value = group.args[index + 1] ?? []
-      const own = name !== null && holdsLambda(value) ? new Set([...inner.pending, name]) : inner.pending
-      visit(value, { ...inner, pending: own })
+      const before = added
+      visit(value, name === null ? inner : new Map(inner).set(name, PENDING))
       if (name === null) continue
-      if (isLambda(value)) inner.lambdas.add(name)
-      else inner.lambdas.delete(name)
-      inner.params.delete(name)
-      inner.pending.delete(name)
+      const [lambda] = value
+      inner.set(name, isLambda(value) && isGroup(lambda) ? { kind: "lambda", bound: weight(lambda) + total(lambda) + added - before } : VALUE)
     }
     visit(group.args[last] ?? [], inner)
-  } else for (const arg of group.args) visit(arg, scope)
-  return names
+  } else {
+    if (kind === "call") added += Math.max(...callNames(group.fn).map((name) => call(name, scope, CALLS_A_VALUE) ?? reach(name)))
+    if (kind === "slot") {
+      const slot = group.args[last]
+      const name = loneName(slot)
+      if (name !== null) added += call(variableName(name), scope, OPEN_SLOT) ?? 0
+      else if (!isLambda(slot)) throw new Unbounded(OPEN_SLOT)
+    }
+    for (const arg of group.args) visit(arg, scope)
+  }
+  return added
 }
 
 /** The bound of `text`, a formula with or without its `=`, in a workbook whose defined names are
- * `names`, each a name, in any case, and its formula. */
+ * `names`, each a name, in any case, and its formula. A name defined in more than one scope takes
+ * the deepest of its formulas. */
 export function estimate(text: string, names: Iterable<readonly [string, string]> = []): Estimate {
   const formulas = new Map<string, string[]>()
   for (const [name, formula] of names) formulas.set(name.toUpperCase(), [...(formulas.get(name.toUpperCase()) ?? []), formula])
-  const bounds = new Map<string, number>()
+  const measured = new Map<string, { bound: number; chain: number }>()
   const visiting = new Set<string>()
+  /** The longest chain of names each formula being measured reached, innermost last. */
+  const chains: number[] = []
   const named = (name: string): number | null => {
-    const held = formulas.get(name)
+    const key = name.toUpperCase()
+    const held = formulas.get(key)
     if (held === undefined) return null
-    const known = bounds.get(name)
-    if (known !== undefined) return known
-    if (visiting.has(name) || visiting.size >= MAX_NAME_CHAIN) return Infinity
-    visiting.add(name)
-    const bound = Math.max(...held.map((formula) => run(formula).depth))
-    visiting.delete(name)
-    bounds.set(name, bound)
-    return bound
+    if (visiting.has(key) || visiting.size > MAX_NAME_CHAIN) return Infinity
+    let known = measured.get(key)
+    if (known === undefined) {
+      visiting.add(key)
+      const runs = held.map(run)
+      visiting.delete(key)
+      const chain = 1 + Math.max(...runs.map((one) => one.chain))
+      known = { bound: chain > MAX_NAME_CHAIN ? Infinity : Math.max(...runs.map((one) => one.depth)), chain }
+      measured.set(key, known)
+    }
+    chains[chains.length - 1] = Math.max(chains[chains.length - 1], known.chain)
+    return known.bound
   }
-  const run = (formula: string): Estimate => {
+  const run = (formula: string): Estimate & { chain: number } => {
+    chains.push(0)
+    const found = measure(formula)
+    const chain = chains.pop()!
+    if (found.unbounded === null && chain > MAX_NAME_CHAIN) return { depth: Infinity, unbounded: NAME_CYCLE, chain }
+    return { ...found, chain }
+  }
+  const measure = (formula: string): Estimate => {
     const { root, nesting } = parse(tokenize(formula))
     if (nesting > MAX_NESTING) return { depth: Infinity, unbounded: NESTED_PAST }
     try {
-      const called = walk(root, { params: new Set(), lambdas: new Set(), pending: new Set() }, named)
-      const summed = LAMBDA_TEXT.test(formula) || called > 0
-      return { depth: summed ? Math.max(deepest(root), total(root) + called) : deepest(root), unbounded: null }
+      const added = walk(root, new Map(), named)
+      const summed = holdsLambda(root) || added > 0
+      return { depth: summed ? Math.max(deepest(root), total(root) + added) : deepest(root), unbounded: null }
     } catch (error) {
       if (!(error instanceof Unbounded)) throw error
       return { depth: Infinity, unbounded: error.message }
     }
   }
-  return run(text)
+  const { depth, unbounded } = run(text)
+  return { depth, unbounded }
 }
 
 /** Why the browser's engine must not take `text` in a workbook whose defined names are `names`, as
