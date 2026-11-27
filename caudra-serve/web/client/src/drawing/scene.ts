@@ -30,6 +30,9 @@ const STROKE_STYLES: ReadonlySet<string> = new Set(["solid", "dashed", "dotted"]
 const ROUNDNESS_TYPES: ReadonlySet<unknown> = new Set([1, 2, 3])
 /** The only scales the pinned version gives an image's sides: as is, or flipped. */
 const FLIPS: ReadonlySet<unknown> = new Set([1, -1])
+/** The editor draws any other element at the scale it holds, and a picture draws it as is, so the two
+ * agree only when each side's scale is 1. */
+const UNSCALED: ReadonlySet<unknown> = new Set([1])
 const TEXT_ALIGNS: ReadonlySet<unknown> = new Set(["left", "center", "right"])
 const VERTICAL_ALIGNS: ReadonlySet<unknown> = new Set(["top", "middle", "bottom"])
 /** The arrowheads the pinned version draws, and the older names its restore renames to them. It
@@ -133,6 +136,7 @@ export const FONT_SIZE = `has a font size of 0 or less, or over ${counted(DRAWIN
 export const LINE_HEIGHT = `has a line height outside ${DRAWING_LIMITS.leastLineHeight} to ${DRAWING_LIMITS.lineHeight}`
 export const NO_SIZE = "is a text of no size, which this Excalidraw version leaves out"
 export const IMAGE_SCALE = "scales its image other than flipping it, which this build does not draw"
+export const NON_IMAGE_SCALE = "is not an image but has a scale other than [1, 1], which the editor applies and a picture does not"
 export const CROP = "crops its image to an area outside it"
 export const TWO_LABELS = "has more than one text as its label, and a picture draws only the first"
 export const UNDRAWN_LABEL = "is a label its container does not draw"
@@ -361,9 +365,14 @@ function elementProblem(element: Fields): string | null {
     return LONG_TEXT
   if (FRAMES.has(type) && element.name != null && !(typeof element.name === "string" && element.name.length <= DRAWING_LIMITS.frameName)) return LONG_NAME
   if (typeof element.index === "string" && element.index.length > DRAWING_LIMITS.index) return LONG_INDEX
-  if (type === IMAGE && element.scale && !(Array.isArray(element.scale) && element.scale.length === 2 && element.scale.every((side) => FLIPS.has(side))))
-    return IMAGE_SCALE
+  if (type === IMAGE && element.scale && !scaledBy(element.scale, FLIPS)) return IMAGE_SCALE
+  if (type !== IMAGE && element.scale !== undefined && !scaledBy(element.scale, UNSCALED)) return NON_IMAGE_SCALE
   return type === TEXT ? textProblem(element) : null
+}
+
+/** Whether `scale` holds two entries, each one of `sides`. */
+function scaledBy(scale: unknown, sides: ReadonlySet<unknown>): boolean {
+  return Array.isArray(scale) && scale.length === 2 && scale.every((side) => sides.has(side))
 }
 
 /** Why a text keeps the drawing from opening once restore reads its font, or null. */

@@ -19,6 +19,7 @@ import {
   LONG_TEXT,
   NO_POINTS,
   NO_SIZE,
+  NON_IMAGE_SCALE,
   NOT_DRAWING,
   NUMBER_RANGE,
   omissions,
@@ -82,6 +83,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   noSize: NO_SIZE,
   twoLabels: TWO_LABELS,
   imageScale: IMAGE_SCALE,
+  nonImageScale: NON_IMAGE_SCALE,
   fieldType: UNACCEPTED,
   noPoints: NO_POINTS,
   fontSize: FONT_SIZE,
@@ -237,6 +239,7 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
     "noSize",
     "twoLabels",
     "imageScale",
+    "nonImageScale",
     "fieldType",
     "noPoints",
     "fontSize",
@@ -418,6 +421,17 @@ test.each([
   ["a crop past its pixels", { crop: { x: 1, y: 0, width: 2, height: 1 } }, CROP]
 ])("an image with %s keeps the drawing from opening", (_, fields, reason) => {
   expect(opened(drawing([{ ...PICTURE, ...fields }], { files: { photo: HELD_IMAGE } }))).toEqual({ refused: `element "picture" ${reason}` })
+})
+
+test.each([
+  ["a box scaled just past 1", BOX, [1, 1 + Number.EPSILON]],
+  ["a line flipped", LINE, [-1, 1]],
+  ["a text with an empty scale", { ...LABEL, containerId: null }, []],
+  ["a frame whose scale is null", { ...BOX, type: "frame" }, null],
+  ["a stroke whose scale is an object the editor reads as a pair", STROKE, { 0: 2, 1: 2 }],
+  ["a deleted box scaled", { ...BOX, isDeleted: true }, [2, 2]]
+])("%s keeps the drawing from opening, as the editor draws any element but an image at its scale and a picture does not", (_, element, scale) => {
+  expect(opened(drawing([{ ...element, scale }]))).toEqual({ refused: `element "${element.id}" ${NON_IMAGE_SCALE}` })
 })
 
 test("an image flipped and cropped within its pixels draws", () => {

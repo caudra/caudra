@@ -20,7 +20,7 @@ This file lists what a second implementation must match to reach the same verdic
 | `name` | The case's name. |
 | `elements` | The drawing's `elements` list. |
 | `files` | The drawing's `files` object. Absent means `{}`. |
-| `text` | The whole file, for a file `serde_json` refuses or reads another way, which this file cannot hold as JSON. It replaces `elements`, `files`, and `prefix`. |
+| `text` | The whole file, for a file `serde_json` refuses or reads another way, which this file cannot hold as JSON, or one whose numbers are spelled a way that matters, such as `1.0`. It replaces `elements`, `files`, and `prefix`. |
 | `prefix` | Text before the JSON. Only the byte order mark case has one. |
 | `indent` | For a case without `text`, the string the JSON is indented by, such as two spaces as the editor saves a file. Absent means the JSON is written compact. |
 | `bytes` | The file's size: pad the JSON with spaces to this many bytes. Every case with a `total` has one, since the estimate prices the file's size. Each case's JSON, written compact or with its `indent`, fits within it. |
@@ -64,7 +64,8 @@ A file with several problems gets the first refusal below. Keys named like a fie
    11. `frameName`: a frame's `name` that is not null and is not a string of at most 800 characters.
    12. `index`: an `index` over 300 characters.
    13. `imageScale`: an image whose truthy `scale` is not two entries of 1 or -1.
-   14. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
+   14. `nonImageScale`: any other element that has a `scale` key whose value is not two entries of 1. A `scale` of `null` counts, since restore keeps it and the editor's canvas reads it. The numbers compare by value, so `1.0` and `1e0` are 1.
+   15. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
 8. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
 9. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
 10. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
