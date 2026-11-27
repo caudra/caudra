@@ -91,6 +91,7 @@ exclude = [
   "vendor/crossterm",
   "workcell/crates/js-guest",
   "workcell/crates/output-filter/evals",
+  "workcell/crates/syntax-guest",
 ]
 default-members = ["."]
 members = [
