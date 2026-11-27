@@ -4,6 +4,9 @@ const STOPPED = "The spreadsheet engine stopped"
 /** The glue's exports that free what it gave the wasm, `__wbindgen_free`, and each object's own,
  * which its finalizers call too. */
 const FREE_EXPORT = /_free$/
+/** How many times a call to the shared engine runs again on a new instance after one faulted: a
+ * fault its text makes again is its own. */
+const FREE_RETRIES = 1
 
 /** A call to an engine that stopped, which never reaches its wasm. */
 export class EngineStopped extends Error {
@@ -58,8 +61,9 @@ export interface SharedGlue {
 }
 
 /** The engine IronCalc's workbook calls its free functions on, which every view of the page shares.
- * They only read text, so a call that faults leaves its instance for a new one and no view stops.
- * Only when no new one starts does the engine stop for every view: each later call then throws
+ * They only read text, so a call that faults leaves its instance for a new one, which answers it,
+ * and no view stops. A call that faults the new one too throws, to the view that made it. Only when
+ * no new one starts does the engine stop for every view: each later call then throws
  * `EngineStopped` without reaching the wasm. */
 export class SharedEngine {
   private halted = false
@@ -101,15 +105,19 @@ export class SharedEngine {
   /** `call` on this engine, which `restart` answers whether it replaced after a fault. */
   guarded<Args extends unknown[], Result>(call: (...args: Args) => Result, restart: () => boolean = () => false): (...args: Args) => Result {
     return (...args) => {
-      if (this.halted) throw new EngineStopped()
-      try {
-        return call(...args)
-      } catch (error) {
-        if (fault(error) && !restarted(restart)) {
-          this.halted = true
-          for (const listener of this.listeners) listener()
+      for (let retries = 0; ; retries++) {
+        if (this.halted) throw new EngineStopped()
+        try {
+          return call(...args)
+        } catch (error) {
+          if (!fault(error)) throw error
+          if (!restarted(restart)) {
+            this.halted = true
+            for (const listener of this.listeners) listener()
+            throw error
+          }
+          if (retries === FREE_RETRIES) throw error
         }
-        throw error
       }
     }
   }

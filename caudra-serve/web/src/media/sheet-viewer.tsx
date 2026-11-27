@@ -189,8 +189,9 @@ export default function SheetViewer({
   const [stopped, setStopped] = useState(false)
   const sharedStopped = useSyncExternalStore(sharedEngine.subscribe, sharedEngine.stopped)
   const engine = useRef<Promise<ViewEngine> | null>(null)
-  /** The workbook the view last handed its engine, by file and version. */
-  const opening = useRef<{ file: string; hash: string } | null>(null)
+  /** The workbook the view last handed its engine, by file and version, and whether its saver took
+   * it from the engine. */
+  const opening = useRef<{ file: string; hash: string; saving: boolean } | null>(null)
   const last = useRef<Shown | null>(null)
   const forced = useRef(false)
   const delay = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -210,8 +211,9 @@ export default function SheetViewer({
   /** The workbook the view shows, as the page remembers the ones that stopped an engine. */
   const bookFile = () => (live ? pageKey(live) : (item.path ?? item.title))
 
-  /** The version of the workbook the view's engine holds: the one it last saved, or else opened. */
-  const heldVersion = useCallback(() => (live && saver.version) || opening.current?.hash, [live, saver])
+  /** The version of the workbook the view's engine holds: the one it last saved, or else opened,
+   * as it is while the engine opens it. */
+  const heldVersion = useCallback(() => (opening.current?.saving && saver.version) || opening.current?.hash, [saver])
 
   /** Stops the view on its engine's fault. The fault can come while IronCalc draws, when React takes
    * no update to another component, and no save or poll runs before the next microtask. */
@@ -255,17 +257,22 @@ export default function SheetViewer({
           setLoaded({ key, held: hash })
           return
         }
+        saver.poll()
         hold(noteKey, book, hash)
         await nextTask()
         if (controller.signal.aborted) return renote()
-        opening.current = { file: book, hash }
+        if (previous !== null && saver.poll()) return renote()
+        opening.current = { file: book, hash, saving: false }
         const next = gated(started.open(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
-        if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
+        if (live) {
+          saver.adopt(next, hash, liveWrite(live, where, saver))
+          opening.current.saving = true
+        }
         setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
       })
       .catch((error: unknown) => {
-        renote()
+        if (!stopping(error)) renote()
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
       })
     return () => controller.abort()

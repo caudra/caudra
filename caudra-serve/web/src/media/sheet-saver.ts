@@ -125,15 +125,16 @@ export class SheetSaver {
   }
 
   /** Takes the edits the engine made since it was last asked, and puts their save off until a
-   * second after the last. */
-  poll() {
-    if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return
+   * second after the last. Answers whether it took any. */
+  poll(): boolean {
+    if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return false
     this.edited = true
     if (!saveConflict(this.failure)) {
       clearTimeout(this.delay)
       this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
     }
     this.publish()
+    return true
   }
 
   /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and

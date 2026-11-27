@@ -32,6 +32,7 @@ import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
 import { settingRefused } from "./sheet-gate"
 import { ENGINE_NOTE_KEY, ENGINE_STOPS_KEY, NOTE_ANSWER_MS } from "./sheet-stops"
+import * as stops from "./sheet-stops"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
@@ -653,6 +654,7 @@ async function conflicted(disk: Disk) {
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(SAVE_DELAY_MS)
   await settled(() => conflict() !== null)
+  return show
 }
 
 async function confirm(action: string) {
@@ -661,15 +663,61 @@ async function confirm(action: string) {
   await settle()
 }
 
+/** Makes the edit `value` in the shown engine once the view notes the version `hash`, a task
+ * before it hands that version to a new engine. */
+function editAsNoted(hash: string, value: number) {
+  const note = stops.hold
+  const noted = spyOn(stops, "hold").mockImplementation((view, file, version, ...rest) => {
+    note(view, file, version, ...rest)
+    if (version !== hash) return
+    noted.mockRestore()
+    shownModel()!.edit(value)
+  })
+  spies.push(noted)
+}
+
+test.each<[string, (disk: Disk) => Promise<unknown>, number[]]>([
+  [
+    "a reload at a change on disk",
+    async (disk) => {
+      const show = await opened(disk)
+      editAsNoted(disk.write(BOOK, OUTSIDE_EDIT), 8)
+      show(disk.hash())
+      await elapse(RELOAD_DELAY_MS)
+    },
+    [...LOADED, 8],
+  ],
+  [
+    "Reload",
+    async (disk) => {
+      await conflicted(disk)
+      editAsNoted(disk.hash(), 8)
+      await act(async () => button(RELOAD, conflict()!).click())
+      await confirm(RELOAD)
+    },
+    [...LOADED, 7, 8],
+  ],
+])("an edit made as %s notes the version it opens keeps the engine that holds it, which never says Saved", async (_name, reload, held) => {
+  const disk = new Disk()
+  await reload(disk)
+
+  expect([...shownModel()!.toBytes()]).toEqual(held)
+  expect(shownEngine.freed).toBe(0)
+  await elapse(SAVE_DELAY_MS)
+  expect(conflict()?.querySelector("p")?.textContent).toBe(CHANGED_ON_DISK)
+  expect(status()).toBe(NOT_SAVED)
+})
+
 test("Reload asks first, then drops the edits for the file on disk", async () => {
   const disk = new Disk()
   await conflicted(disk)
+  shownModel()!.edit(8)
 
   await act(async () => button(RELOAD, conflict()!).click())
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(RELOAD_TITLE)
   await confirm(RELOAD)
 
-  expect([...shownModel()!.bytes]).toEqual(OUTSIDE_EDIT)
+  expect([...shownModel()!.toBytes()]).toEqual(OUTSIDE_EDIT)
   expect(conflict()).toBeNull()
   expect(status()).toBe(SAVED)
   await edit(9)
@@ -919,6 +967,26 @@ test("an engine that stops after a save holds back the version the save wrote", 
   mountLive(disk.hash())
   await settled(() => heldNotice() !== null)
   expect(status()).toBe(NOT_OPENED)
+})
+
+test("an engine that stops as it opens a version the file changed to holds back that version, and the view's note names no other", async () => {
+  const disk = new Disk()
+  const show = await opened(disk)
+  const noted = spyOn(stops, "hold")
+  const push = shownEngine.models.push.bind(shownEngine.models)
+  spies.push(
+    noted,
+    spyOn(shownEngine.models, "push").mockImplementation((...models) => {
+      if (String(models[0]!.bytes) === String(OUTSIDE_EDIT)) throw new WebAssembly.RuntimeError()
+      return push(...models)
+    })
+  )
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => stoppedPanel() !== null)
+  expect(JSON.parse(localStorage.getItem(ENGINE_STOPS_KEY)!).map(({ hash }: { hash: string }) => hash)).toEqual([disk.hash()])
+  expect(noted.mock.calls.map(([, , hash]) => hash)).toEqual([disk.hash()])
 })
 
 test("a view notes a version before its engine opens it, keeps the note on the version it last saved, and takes it away as it goes", async () => {

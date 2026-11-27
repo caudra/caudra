@@ -8,7 +8,7 @@ const MODULE = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x
 const MEMORY = new WebAssembly.Memory({ initial: 1 })
 
 /** A stand-in for one engine's glue: its free function `tokens` answers which engine it is, or
- * traps when asked to. */
+ * traps on the engines started before the one `trapping` numbers. */
 class Glue {
   module: unknown = null
   readonly id: number
@@ -21,8 +21,8 @@ class Glue {
   initSync({ module }: { module: WebAssembly.Module }) {
     this.module = module
   }
-  tokens(trap: boolean): number {
-    if (trap) throw new WebAssembly.RuntimeError("unreachable")
+  tokens(trapping: number): number {
+    if (this.id < trapping) throw new WebAssembly.RuntimeError("unreachable")
     return this.id
   }
 }
@@ -39,7 +39,7 @@ function served() {
     started.push(next)
     return next
   })
-  return { shared, heard, started, glue, tokens: glue.free("tokens") as (trap: boolean) => number }
+  return { shared, heard, started, glue, tokens: glue.free("tokens") as (trapping: number) => number }
 }
 
 function named(name: string): Error {
@@ -115,21 +115,30 @@ test("once a call faults an instance, its exports never reach it again, and the 
   expect([reached, exports.memory]).toEqual([["run", "free", "run"], MEMORY])
 })
 
-test("a fault in a free function starts a new instance on the same wasm, and no view hears a stop", async () => {
+test("a fault in a free function starts a new instance on the same wasm, which answers the call, and no view hears a stop", async () => {
   const { shared, heard, started, glue, tokens } = served()
   await glue.init({ module_or_path: MODULE })
 
-  expect(tokens(false)).toBe(0)
-  expect(() => tokens(true)).toThrow(WebAssembly.RuntimeError)
-  expect(tokens(false)).toBe(1)
+  expect(tokens(0)).toBe(0)
+  expect(tokens(1)).toBe(1)
+  expect(tokens(0)).toBe(1)
   expect([heard, shared.stopped(), started.map(({ module }) => module)]).toEqual([[0, 0], false, [MODULE, MODULE]])
+})
+
+test("a call that faults the new instance too throws, and leaves another new one for every later call", async () => {
+  const { shared, heard, started, glue, tokens } = served()
+  await glue.init({ module_or_path: MODULE })
+
+  expect(() => tokens(Infinity)).toThrow(WebAssembly.RuntimeError)
+  expect(tokens(0)).toBe(2)
+  expect([heard, shared.stopped(), started.length]).toEqual([[0, 0], false, 3])
 })
 
 test("with no compiled wasm to start another on, a fault in a free function stops the engine for every view", async () => {
   const { shared, heard, glue, tokens } = served()
   await glue.init()
 
-  expect(() => tokens(true)).toThrow(WebAssembly.RuntimeError)
-  expect(() => tokens(false)).toThrow(EngineStopped)
+  expect(() => tokens(1)).toThrow(WebAssembly.RuntimeError)
+  expect(() => tokens(0)).toThrow(EngineStopped)
   expect([heard, shared.stopped()]).toEqual([[1, 1], true])
 })
