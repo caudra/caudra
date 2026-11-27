@@ -57,6 +57,7 @@ const FREEDRAW = "freedraw"
 const BYTE_ORDER_MARK = 0xfeff
 const QUOTE = 0x22
 const BACKSLASH = 0x5c
+const DOLLAR = 0x24
 const OPEN_LIST = 0x5b
 const CLOSE_LIST = 0x5d
 const OPEN_OBJECT = 0x7b
@@ -75,11 +76,17 @@ const OPENS = 2
 const CLOSES = 3
 const SEPARATES = 4
 const EXPONENT = 5
+const ENDS_KEY = 6
 const ROLES = characterRoles()
 /** An escape of either half of a UTF-16 surrogate pair, trying a high half followed at once by a low
  * half first. */
 const SURROGATE_ESCAPES = /\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g
 const ESCAPE_LENGTH = 6
+/** The key `serde_json` reads, with its `raw_value` feature on, as raw JSON in place of the object
+ * whose first key it is. The workspace turns that feature on. */
+const RAW_VALUE_KEY = "$serde_json::private::RawValue"
+/** The longest JSON string that spells `RAW_VALUE_KEY`: each character a `\u` escape. */
+const LONGEST_RAW_VALUE_SPELLING = RAW_VALUE_KEY.length * ESCAPE_LENGTH
 /** A number of at most this many characters and no exponent is below 10^308, within binary64. */
 const LONGEST_FINITE = 308
 /** The unknown element types a reason names before it counts the rest. */
@@ -99,6 +106,7 @@ export const BYTE_ORDER = "it starts with a byte order mark, which the drawing m
 export const TOO_DEEP = `it nests lists and objects over ${DRAWING_LIMITS.depth} levels deep, which the drawing module does not read`
 export const LONE_SURROGATE = "it escapes one half of a surrogate pair without the other, which the drawing module does not read"
 export const NUMBER_RANGE = "it holds a number too large for a 64-bit float, which the drawing module does not read"
+export const RAW_VALUE = `it has a key named "${RAW_VALUE_KEY}", which the drawing module does not read`
 export const NOT_DRAWING = "it is not an Excalidraw drawing"
 export const TOO_MANY_ELEMENTS = `it holds over ${counted(DRAWING_LIMITS.elements)} elements`
 export const UNKNOWN_TYPES = "it holds element types this build does not know"
@@ -533,14 +541,16 @@ function versionText(version: unknown): string {
 }
 
 /** Why the `drawing` module's JSON parser refuses the JSON `text`, which a browser reads, or null:
- * lists and objects nested deeper than the limit, an escape of half a surrogate pair, or a number
- * past the binary64 range. The first the text holds counts, as the parser meets them. It reads the
- * text before it is parsed, since parsing millions of nested lists takes over a second. */
+ * lists and objects nested deeper than the limit, an escape of half a surrogate pair, a number past
+ * the binary64 range, or a key `serde_json` reads as raw JSON. The first the text holds counts, as
+ * the parser meets them. It reads the text before it is parsed, since parsing millions of nested
+ * lists takes over a second. */
 function parserRefusal(text: string): string | null {
   const lone = loneSurrogate(text)
   let depth = 0
   let scalar = 0
   let exponent = false
+  let string = 0
   for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index)
     const role = code < ASCII ? ROLES[code] : SCALAR
@@ -551,9 +561,12 @@ function parserRefusal(text: string): string | null {
     }
     if (pastBinary64(text, scalar, index, exponent)) return NUMBER_RANGE
     exponent = false
-    if (role === STRING) index = closingQuote(text, index)
-    else if (role === OPENS) depth++
+    if (role === STRING) {
+      string = index
+      index = closingQuote(text, index)
+    } else if (role === OPENS) depth++
     else if (role === CLOSES) depth--
+    else if (role === ENDS_KEY && spellsRawValueKey(text, string, scalar - 1)) return RAW_VALUE
     if (depth > DRAWING_LIMITS.depth) return TOO_DEEP
     if (index >= lone) return LONE_SURROGATE
     scalar = index + 1
@@ -562,15 +575,31 @@ function parserRefusal(text: string): string | null {
 }
 
 /** The role of each ASCII character outside strings: a quote opens a string, punctuation ends a
- * scalar, and an exponent's letter may make a number past binary64. */
+ * scalar, a colon ends a key as well, and an exponent's letter may make a number past binary64. */
 function characterRoles(): Uint8Array {
   const roles = new Uint8Array(ASCII)
   roles[QUOTE] = STRING
   roles[OPEN_LIST] = roles[OPEN_OBJECT] = OPENS
   roles[CLOSE_LIST] = roles[CLOSE_OBJECT] = CLOSES
-  roles[COMMA] = roles[COLON] = SEPARATES
+  roles[COMMA] = SEPARATES
+  roles[COLON] = ENDS_KEY
   roles[LOWER_E] = roles[UPPER_E] = EXPONENT
   return roles
+}
+
+/** Whether a string from the quote at `open` closes at `close` of the JSON `text` and reads as
+ * `RAW_VALUE_KEY` once its escapes are read, as `serde_json` reads a key before it compares it. */
+function spellsRawValueKey(text: string, open: number, close: number): boolean {
+  const length = close - open - 1
+  if (text.charCodeAt(close) !== QUOTE || length < RAW_VALUE_KEY.length || length > LONGEST_RAW_VALUE_SPELLING) return false
+  if (length === RAW_VALUE_KEY.length) return text.startsWith(RAW_VALUE_KEY, open + 1)
+  const first = text.charCodeAt(open + 1)
+  if (first !== DOLLAR && first !== BACKSLASH) return false
+  try {
+    return JSON.parse(text.slice(open, close + 1)) === RAW_VALUE_KEY
+  } catch {
+    return false
+  }
 }
 
 /** Where the first escape of half a surrogate pair in the JSON `text` starts, or the text's length:

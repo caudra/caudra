@@ -20,7 +20,7 @@ This file lists what a second implementation must match to reach the same verdic
 | `name` | The case's name. |
 | `elements` | The drawing's `elements` list. |
 | `files` | The drawing's `files` object. Absent means `{}`. |
-| `text` | The whole file, for a file `serde_json` refuses, which this file cannot hold as JSON. It replaces `elements`, `files`, and `prefix`. |
+| `text` | The whole file, for a file `serde_json` refuses or reads another way, which this file cannot hold as JSON. It replaces `elements`, `files`, and `prefix`. |
 | `prefix` | Text before the JSON. Only the byte order mark case has one. |
 | `bytes` | The file's size: pad the JSON with spaces to this many bytes. Every case with a `total` has one, since the estimate prices the file's size. Each case's JSON, written compact, fits within it. |
 | `expect` | `opens`, or the key of the refusal (below). |
@@ -39,10 +39,11 @@ A file with several problems gets the first refusal below. Keys named like a fie
 
 1. `bytes`: the file is over 8 MiB.
 2. `byteOrderMark`: its bytes start with EF BB BF.
-3. What `serde_json` refuses by default, anywhere in the file, in the order the text holds it:
+3. What `serde_json` refuses or reads another way, anywhere in the file, in the order the text holds it:
    - `depth`: lists and objects nest over 127 levels deep, counting the file's own object.
    - `loneSurrogate`: an escape of one half of a surrogate pair without the other, in a key or a value. An escape from `\ud800` to `\udbff` must be followed at once by one from `\udc00` to `\udfff`, and one from `\udc00` to `\udfff` must follow one from `\ud800` to `\udbff` at once.
    - `numberRange`: a number a browser reads as Infinity or -Infinity, such as `1e309` or a 309-digit integer. A number whose magnitude is at least `2^1024 - 2^970` rounds to Infinity. A number that underflows, such as `1e-400`, reads as 0 and passes.
+   - `rawValueKey`: an object key that reads as `$serde_json::private::RawValue` once its escapes are read, such as `"\u0024serde_json::private::RawValue"`, whether or not it is the first key of its object. With the `raw_value` feature, `serde_json::Value` reads an object whose first key is this one as the JSON its value's string holds, and fails when the value is not a string or more keys follow. The `drawing` module must refuse the key wherever it stands, with a map visitor of its own.
 
    The gate reads these from the text before it parses it. So a text that is also not JSON can get one of them where `serde_json` reports a syntax error first.
 4. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
@@ -146,14 +147,16 @@ The checks and the estimate read each element as the pinned restore leaves it:
 
 - **Parsing:** parse the file into `serde_json::Value`, never into a struct that derives `Deserialize`. A struct refuses a duplicate field.
 - **Duplicate keys:** the last value wins, in `JSON.parse` and in `serde_json::Value` alike.
+- **Features:** `workspace-hack` turns on `float_roundtrip`, `preserve_order`, and `raw_value`, so the `drawing` module parses with all three. The vectors agree with `serde_json` 1.0.154 built with exactly these.
 - **`float_roundtrip`:** turn this `serde_json` feature on in `caudra-agent/Cargo.toml`, the crate that holds the `drawing` module. Without it, `serde_json` can read a decimal as the double next to the one `JSON.parse` reads, and a total then differs. `workspace-hack` turns it on now only because `jsonschema` asks for it.
 - **Key order:** no verdict depends on the order of an object's keys, so `preserve_order` changes nothing.
 - **Not an object:** a `files` that is not an object counts as `{}`, so each image in the drawing is `elsewhere`. An `appState` that is not an object counts as `{}`. Past what `serde_json` refuses, no verdict reads `appState`.
 - **Truthiness:** checks that follow restore's `||` treat `false`, `0`, `""`, `null`, and a missing field alike. So `fillStyle: ""` passes, and `lineHeight: 0` falls back to the height.
 - **Numbers:** compare by value, whether `serde_json` holds a number as an integer or a float. `1.0` is the roundness type 1 and the flip 1, and `2.0` is format version 2.
-- **What `serde_json` refuses:** a browser parses two kinds of text that `serde_json` refuses, and the gate refuses both (`loneSurrogate` and `numberRange` above):
+- **What `serde_json` refuses or reads another way:** a browser parses three kinds of text that `serde_json` refuses or reads as another value, and the gate refuses all three (`loneSurrogate`, `numberRange`, and `rawValueKey` above):
   - an escape of one half of a surrogate pair without the other, such as `\ud800` alone
   - a number past the binary64 range, such as `1e309`
+  - the key `$serde_json::private::RawValue`, however it is spelled
 
 ## Read-only
 
