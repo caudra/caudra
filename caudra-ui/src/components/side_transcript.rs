@@ -70,6 +70,7 @@ const INITIAL_SEND_HINT: &str = " Send";
 const COMPACT_SEND_HINT: &str = " Follow-up";
 const COMPACT_QUEUE_HINT: &str = " Queue";
 const CLEAR_HINT: &str = " Clear";
+const STOP_HINT: &str = " Stop";
 const FOOTER_GAP: &str = "   ";
 const COMPACT_FOOTER_GAP: &str = " ";
 const WAITING_PLACEHOLDER: &str = "waiting for the answer…";
@@ -97,8 +98,11 @@ const TIP_KEEP: &str = "Close this side thread. It is kept until you clear it or
 session changes, and F2 or /btw reopens it";
 const TIP_BACK: &str = "Return to the question form, unchanged";
 const TIP_CLEAR: &str = "Forget this side thread and start an empty one. Nothing in it is kept";
+const TIP_STOP: &str = "Stop this answer. The thread and the window stay";
 
 const CLOSE_CONTROL: Control = Control::command(ESC_LABEL, CLOSE_HINT, TIP_CLOSE, Command::Close);
+/// Leads the footer while an answer streams, so a narrow one keeps it.
+const STOP_CONTROL: Control = Control::command(key::QUIT.label, STOP_HINT, TIP_STOP, Command::Stop);
 const CTRL_COPY_CONTROL: Control =
     Control::command(CTRL_COPY_LABEL, COPY_HINT, TIP_COPY, Command::Copy);
 const OBSERVE_FOOTER: [Control; 3] = [
@@ -152,6 +156,10 @@ impl SideFooter {
         matches!(self, Self::FollowUp | Self::Clarify | Self::Ask)
     }
 
+    fn stops(self) -> bool {
+        matches!(self, Self::FollowUp | Self::Clarify)
+    }
+
     fn controls(self) -> &'static [Control] {
         match self {
             Self::Observe => &OBSERVE_FOOTER,
@@ -169,6 +177,7 @@ enum Command {
     Send,
     Close,
     Clear,
+    Stop,
 }
 
 /// One footer control: the key it names, the words that gloss it, what its
@@ -760,11 +769,15 @@ impl SideTranscript {
         }
     }
 
+    /// The controls the footer draws, in the order a narrow one keeps them.
+    fn controls(&self) -> impl Iterator<Item = &'static Control> + Clone {
+        let stop = (self.footer.stops() && self.is_running()).then_some(&STOP_CONTROL);
+        stop.into_iter().chain(self.footer.controls())
+    }
+
     /// The pressable control at `index` among the ones the footer drew.
     fn pressable(&self, index: usize) -> Option<(&'static Control, Command)> {
-        self.footer
-            .controls()
-            .iter()
+        self.controls()
             .filter_map(|control| control.command.map(|command| (control, command)))
             .nth(index)
     }
@@ -778,7 +791,8 @@ impl SideTranscript {
             },
             Some(Command::Close) => self.dismiss(),
             Some(Command::Clear) => SideAction::Clear,
-            None => SideAction::Consumed,
+            Some(Command::Stop) if self.is_running() => SideAction::Interrupt,
+            Some(Command::Stop) | None => SideAction::Consumed,
         }
     }
 
@@ -788,9 +802,9 @@ impl SideTranscript {
     /// the controls that stay are drawn whole.
     fn footer_line(&self, width: u16) -> FooterLine {
         let theme = theme::current();
-        let controls = self.footer.controls();
+        let controls = self.controls();
         let roomy: usize = controls
-            .iter()
+            .clone()
             .enumerate()
             .map(|(index, control)| {
                 control.label.width()
@@ -805,7 +819,7 @@ impl SideTranscript {
         };
         let mut footer = FooterLine::default();
         let mut used = 0;
-        for (index, control) in controls.iter().enumerate() {
+        for (index, control) in controls.enumerate() {
             let hint = self.control_hint(control, compact, width);
             used += control.label.width() + hint.width() + usize::from(index > 0) * gap.width();
             if compact && used > usize::from(width) {
@@ -1206,6 +1220,35 @@ mod tests {
         }
         let screen = buffer_text(&draw(&mut side, WIDE));
         assert!(screen.contains(hint), "{NOT_DRAWN}: {hint}");
+    }
+
+    #[test_case(SideFooter::FollowUp, true, true ; "follow_up_running")]
+    #[test_case(SideFooter::FollowUp, false, false ; "follow_up_idle")]
+    #[test_case(SideFooter::Clarify, true, true ; "clarify_running")]
+    #[test_case(SideFooter::Copy, true, false ; "copy_keeps_its_own_keys")]
+    fn stop_shows_while_an_answer_streams(footer: SideFooter, running: bool, shown: bool) {
+        let mut side = answered(footer);
+        if running {
+            side.begin_run();
+        }
+        let screen = buffer_text(&draw(&mut side, WIDE));
+        assert_eq!(screen.contains(STOP_HINT.trim()), shown, "{screen}");
+    }
+
+    #[test_case(WIDE ; "wide")]
+    #[test_case(NARROW ; "narrow")]
+    fn the_stop_control_interrupts_and_a_narrow_footer_keeps_it(width: u16) {
+        let mut side = answered(SideFooter::FollowUp);
+        side.begin_run();
+        let screen = buffer_text(&draw(&mut side, width));
+        assert!(screen.contains(STOP_HINT.trim()), "{NOT_DRAWN}: {screen}");
+        let stop = side.footer_hit(0).as_position();
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), stop);
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), stop),
+            SideAction::Interrupt
+        );
+        assert!(side.is_open());
     }
 
     #[test_case(SideFooter::Observe, KeyCode::Char('k') ; "observe_k")]
