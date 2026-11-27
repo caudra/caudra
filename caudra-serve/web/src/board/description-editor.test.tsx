@@ -1,10 +1,11 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { syntaxTree } from "@codemirror/language"
-import { EditorView } from "@codemirror/view"
+import { EditorSelection } from "@codemirror/state"
+import { EditorView, runScopeHandlers } from "@codemirror/view"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { DESCRIPTION_LABEL, DescriptionEditor } from "./description-editor"
+import { collapseCursors, DESCRIPTION_LABEL, DescriptionEditor } from "./description-editor"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -45,6 +46,21 @@ test("a_new_value_replaces_the_text", () => {
   const { show, view } = render(PLAIN)
   show(BOLD, false)
   expect(view().state.sliceDoc()).toBe(BOLD)
+})
+
+test("mod_d_adds_a_cursor_at_the_next_occurrence", () => {
+  const { view } = render(`${PLAIN} ${PLAIN}`)
+  act(() => view().dispatch({ selection: EditorSelection.range(0, PLAIN.length) }))
+  act(() => { runScopeHandlers(view(), new KeyboardEvent("keydown", { key: "d", ctrlKey: true }), "editor") })
+  expect(view().state.selection.ranges.map(range => view().state.sliceDoc(range.from, range.to))).toEqual([PLAIN, PLAIN])
+})
+
+test("escape_leaves_one_cursor_before_it_closes_anything", () => {
+  const { view } = render(PLAIN)
+  act(() => view().dispatch({ selection: EditorSelection.create([EditorSelection.cursor(0), EditorSelection.cursor(PLAIN.length)]) }))
+  expect(collapseCursors(view().contentDOM)).toBe(true)
+  expect(view().state.selection.ranges).toHaveLength(1)
+  expect(collapseCursors(view().contentDOM)).toBe(false)
 })
 
 test.each([true, false])("disabled_makes_it_read_only (%p)", disabled => {

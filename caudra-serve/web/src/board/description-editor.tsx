@@ -1,13 +1,14 @@
 import { useEffect, useRef } from "react"
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
+import { history, historyKeymap, simplifySelection } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
 import { languages } from "@codemirror/language-data"
 import { Compartment, EditorState } from "@codemirror/state"
-import { EditorView, drawSelection, keymap, placeholder } from "@codemirror/view"
+import { EditorView, drawSelection, keymap, lineNumbers, placeholder } from "@codemirror/view"
 import { getNonce } from "get-nonce"
 
 import { editorTheme } from "#web/workbench/editor-theme"
 import { followTheme, highlighting } from "#web/workbench/highlighting"
+import { editorKeymap, multiCursor } from "#web/workbench/multi-cursor"
 
 export const DESCRIPTION_LABEL = "Description"
 export const DESCRIPTION_PLACEHOLDER = "Describe the work in Markdown"
@@ -15,13 +16,24 @@ export const DESCRIPTION_PLACEHOLDER = "Describe the work in Markdown"
 const descriptionTheme = EditorView.theme({
   "&": { height: "auto" },
   ".cm-scroller": { minHeight: "10rem" },
+  ".cm-gutters": { backgroundColor: "transparent" },
 })
 
 function editable(disabled: boolean) {
   return [EditorState.readOnly.of(disabled), EditorView.editable.of(!disabled)]
 }
 
-/** A card's description as Markdown, highlighted, holding `value` and
+/** Leaves one cursor when an Escape pressed in the editor at `target` finds
+ * several; true when it did, so the key goes no further. A dialog sees Escape
+ * before the editor does, so it asks this first. */
+export function collapseCursors(target: EventTarget | null): boolean {
+  const editor = target instanceof Element ? target.closest<HTMLElement>(".cm-editor") : null
+  const view = editor && EditorView.findFromDOM(editor)
+  return !!view && view.state.selection.ranges.length > 1 && simplifySelection(view)
+}
+
+/** A card's description as Markdown, highlighted, with line numbers and
+ * the workbench editor's multi-cursor keys, holding `value` and
  * reporting every edit to `onChange`. Read-only while `disabled`. */
 export function DescriptionEditor({ value, onChange, disabled }: { value: string; onChange: (value: string) => void; disabled: boolean }) {
   const host = useRef<HTMLDivElement>(null)
@@ -41,10 +53,12 @@ export function DescriptionEditor({ value, onChange, disabled }: { value: string
         extensions: [
           EditorView.cspNonce.of(getNonce() ?? ""),
           editing.current.of(editable(initial.current.disabled)),
+          lineNumbers(),
           history(),
+          multiCursor,
           drawSelection(),
           EditorView.lineWrapping,
-          keymap.of([...defaultKeymap, ...historyKeymap]),
+          keymap.of([...editorKeymap, ...historyKeymap]),
           editorTheme,
           descriptionTheme,
           highlight.of(highlighting()),

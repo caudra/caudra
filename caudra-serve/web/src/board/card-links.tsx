@@ -36,13 +36,13 @@ type CardLinksProps = {
   apply: (board: Board) => void
   /** Starts a session from the card. */
   start: () => void
-  /** Closes the card, as anything opened from it shows elsewhere. */
-  close: () => void
+  /** Closes the card, then runs `go`, as anything opened from it shows elsewhere. */
+  leave: (go: () => void) => void
 }
 
 /** What a card is linked to: sessions, the commits they made and those
  * pinned, and branches and change requests. Changes apply at once. */
-export function CardLinks({ card, commits, api, client, tree, apply, start, close }: CardLinksProps) {
+export function CardLinks({ card, commits, api, client, tree, apply, start, leave }: CardLinksProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const open = useApp(state => state.open)
@@ -54,7 +54,6 @@ export function CardLinks({ card, commits, api, client, tree, apply, start, clos
     setError(null)
     run().then(apply, (failure: unknown) => setError(errorMessage(failure))).finally(() => setBusy(false))
   }
-  const leave = (go: () => void) => { close(); go() }
   const openSession = (made: { session: string; title: string; cwd: string }) => leave(() => open(originTarget(made, client), "tab"))
   const openCommit = (commit: string) => leave(() => openInTab.commit(worktreeRefOf(tree), commit))
   const pinned = card.refs.filter(ref => ref.kind === "commit")
