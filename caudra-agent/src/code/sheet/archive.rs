@@ -851,6 +851,10 @@ pub(super) mod tests {
     /// reference to the column covers, as a save writes them.
     const TABLE: &str = "<table id=\"1\" name=\"T\" ref=\"F1:F4\"><tableColumns count=\"1\"><tableColumn id=\"1\" name=\"C\"/></tableColumns></table>";
     pub const TABLE_COLUMN_CELLS: &str = "$F$2:$F$4";
+    const TABLE_HEADER: &str = "C";
+    const TABLE_HEADER_COLUMN: i32 = 6;
+    /// The table parts of the sheet holding the table `T`, by its relationship.
+    const TABLE_PARTS: &str = "<tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts>";
     const TABLE_PART: &str = "xl/tables/table1.xml";
     const TABLE_TARGET: &str = "../tables/table1.xml";
     const MOVED_TIMELINE_PART: &str = "xl/other/timeline1.xml";
@@ -996,14 +1000,29 @@ pub(super) mod tests {
         holding(Held::Book, markup, "")
     }
 
-    /// A workbook IronCalc wrote with the sheets [`TABLE_SHEET`], holding the table `T`, and
-    /// [`FORMULA_SHEET`], holding `formula` in A1 as another program saved it.
+    /// A workbook IronCalc wrote with the sheets [`TABLE_SHEET`], holding the table `T` with its
+    /// header, and [`FORMULA_SHEET`], holding `formula` in A1 as another program saved it.
     pub fn with_table(formula: &str) -> Vec<u8> {
-        let book = Book::create(&[TABLE_SHEET.to_owned(), FORMULA_SHEET.to_owned()]).unwrap();
+        with_table_holding(&format!("<c r=\"A1\"><f>{formula}</f></c>"), "")
+    }
+
+    /// [`with_table`] with [`FORMULA_SHEET`] holding `cells` in its first row, and `markup`
+    /// after its cells.
+    pub fn with_table_holding(cells: &str, markup: &str) -> Vec<u8> {
+        let mut book = Book::create(&[TABLE_SHEET.to_owned(), FORMULA_SHEET.to_owned()]).unwrap();
+        book.set(
+            0,
+            1,
+            TABLE_HEADER_COLUMN,
+            &CellInput::Typed(TABLE_HEADER.to_owned()),
+        )
+        .unwrap();
         let held = [
             (
                 FORMULA_SHEET_PART,
-                worksheet(&format!("<c r=\"A1\"><f>{formula}</f></c>")),
+                format!(
+                    "<worksheet><sheetData><row r=\"1\">{cells}</row></sheetData>{markup}</worksheet>"
+                ),
             ),
             (
                 SHEET_RELATIONSHIPS,
@@ -1013,6 +1032,13 @@ pub(super) mod tests {
         ];
         let mut files = files(&book.save().unwrap());
         files.retain(|(name, _)| held.iter().all(|(part, _)| name != part));
+        for (name, contents) in &mut files {
+            if name == SHEET_PART {
+                let sheet = String::from_utf8_lossy(contents)
+                    .replace(SHEET_END, &format!("{TABLE_PARTS}{SHEET_END}"));
+                *contents = sheet.into_bytes();
+            }
+        }
         files.extend(held.map(|(part, markup)| (part.to_owned(), markup.into_bytes())));
         packed(&files)
     }

@@ -26,13 +26,17 @@ const BOOK_NAME: &str = "workbook";
 const FORBIDDEN_IN_SHEET_NAMES: [char; 7] = ['\\', '/', '*', '?', ':', '[', ']'];
 /// The character Excel refuses at either end of a sheet name.
 const SHEET_NAME_QUOTE: char = '\'';
-pub(super) const ENGINE_BYTES: &str = "the workbook's engine encoding";
+const ENGINE_BYTES: &str = "the workbook's engine encoding";
 const UNDECODABLE: &str = "not a workbook in the engine's encoding";
 const LOCALE: &str = "en";
 const TIMEZONE: &str = "UTC";
 const LANGUAGE: &str = "en";
 const HEX_DIGITS: usize = 6;
 const COLOR_PREFIX: char = '#';
+/// What a sheet's shared formula that no cell names becomes. IronCalc keeps one once its cell
+/// changes or a merge covers it, and parses and saves every one, so a long one would refuse a
+/// save no cell asks for. Replacing it keeps the indices cells name.
+const UNNAMED_FORMULA: &str = "0";
 
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,11 +191,12 @@ impl Book {
 
     /// The workbook in `bytes`, recalculated, once its archive passed the bounds and its formulas
     /// Excel's limits as the file holds them, and Excel's nesting limit as IronCalc keeps them,
-    /// which can run longer and nest deeper.
+    /// which can run longer and nest deeper, each shared formula no cell names replaced first.
     pub fn load(bytes: &[u8]) -> Result<Self, SheetError> {
         let dropped = archive::inspect(bytes)?;
-        let workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
+        let mut workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
             .map_err(|error| SheetError::Archive(error.to_string()))?;
+        replace_unnamed_formulas(&mut workbook);
         check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, dropped);
@@ -201,20 +206,14 @@ impl Book {
 
     /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
     /// recalculated once it passed the bounds, the cell bound before IronCalc models it, and its
-    /// formulas Excel's limits as IronCalc keeps them, since no file bounds how long they run.
-    /// Pairs with [`Book::to_bytes`].
+    /// formulas Excel's limits as IronCalc keeps them, since no file bounds how long they run,
+    /// each shared formula no cell names replaced first. Pairs with [`Book::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if size > MAX_ENGINE_BYTES {
-            return Err(SheetError::TooLarge {
-                what: ENGINE_BYTES.into(),
-                size,
-                limit: MAX_ENGINE_BYTES,
-            });
-        }
-        let workbook: Workbook =
+        within_engine_bytes(bytes.len())?;
+        let mut workbook: Workbook =
             bitcode::decode(bytes).map_err(|error| engine(format!("{UNDECODABLE}: {error}")))?;
         within_cell_bound(&workbook)?;
+        replace_unnamed_formulas(&mut workbook);
         check_formulas(&workbook, formula::check)?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, Vec::new());
@@ -223,9 +222,16 @@ impl Book {
     }
 
     /// The workbook in IronCalc's own encoding, which the web viewer's engine of the same
-    /// version loads.
+    /// version loads, holding no shared formula that no cell names. The model keeps those, as
+    /// IronCalc's lookup of its shared formulas follows their list.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.model.to_bytes()
+        let workbook = &self.model.workbook;
+        if unnamed_formulas(workbook).next().is_none() {
+            return bitcode::encode(workbook);
+        }
+        let mut replaced = workbook.clone();
+        replace_unnamed_formulas(&mut replaced);
+        bitcode::encode(&replaced)
     }
 
     fn of(model: Model<'static>, dropped: Vec<&'static str>) -> Self {
@@ -250,6 +256,15 @@ impl Book {
     /// naming where that formula is. A workbook that holds one still opens, reads and edits.
     pub fn savable(&self) -> Result<(), SheetError> {
         written::check(&self.model)
+    }
+
+    /// Refuses the workbook while [`Book::from_bytes`] would refuse what [`Book::to_bytes`]
+    /// gives, so the web viewer could not save it, naming where the formula it refuses is. Checks
+    /// the workbook as it is, which a load left without a shared formula no cell names, so
+    /// nothing decodes or evaluates it again. The caller bounds the bytes' size.
+    pub fn savable_by_viewer(&self) -> Result<(), SheetError> {
+        within_cell_bound(&self.model.workbook)?;
+        check_formulas(&self.model.workbook, formula::check)
     }
 
     /// Recalculates every formula, once the workbook is within the cell bound, and refuses it
@@ -478,6 +493,57 @@ fn style_key(style: &Style) -> String {
     format!("{:x}", hasher.finish())
 }
 
+/// Refuses IronCalc's encoding of a workbook `size` bytes long past [`MAX_ENGINE_BYTES`].
+pub(super) fn within_engine_bytes(size: usize) -> Result<(), SheetError> {
+    let size = u64::try_from(size).unwrap_or(u64::MAX);
+    match size > MAX_ENGINE_BYTES {
+        true => Err(SheetError::TooLarge {
+            what: ENGINE_BYTES.into(),
+            size,
+            limit: MAX_ENGINE_BYTES,
+        }),
+        false => Ok(()),
+    }
+}
+
+/// Whether a cell of `sheet` names each of its shared formulas, by index.
+fn named_formulas(sheet: &Worksheet) -> Vec<bool> {
+    let mut named = vec![false; sheet.shared_formulas.len()];
+    for (_, _, cell) in sheet.sheet_data.cells() {
+        let index = cell
+            .get_formula()
+            .and_then(|index| usize::try_from(index).ok());
+        if let Some(named) = index.and_then(|index| named.get_mut(index)) {
+            *named = true;
+        }
+    }
+    named
+}
+
+/// The shared formulas of `workbook` that no cell names, but those [`UNNAMED_FORMULA`] replaced.
+fn unnamed_formulas(workbook: &Workbook) -> impl Iterator<Item = &str> {
+    workbook.worksheets.iter().flat_map(|sheet| {
+        sheet
+            .shared_formulas
+            .iter()
+            .zip(named_formulas(sheet))
+            .filter(|(formula, named)| !named && *formula != UNNAMED_FORMULA)
+            .map(|(formula, _)| formula.as_str())
+    })
+}
+
+/// Replaces each shared formula of `workbook` that no cell names with [`UNNAMED_FORMULA`].
+fn replace_unnamed_formulas(workbook: &mut Workbook) {
+    for sheet in &mut workbook.worksheets {
+        let named = named_formulas(sheet);
+        for (formula, named) in sheet.shared_formulas.iter_mut().zip(named) {
+            if !named {
+                UNNAMED_FORMULA.clone_into(formula);
+            }
+        }
+    }
+}
+
 /// Refuses `workbook` when it holds more than [`MAX_CELLS`] cells, counting none past the first
 /// one over.
 fn within_cell_bound(workbook: &Workbook) -> Result<(), SheetError> {
@@ -599,7 +665,7 @@ pub(super) mod tests {
     use super::*;
     use crate::code::sheet::archive::tests::{
         FORMULA_SHEET, FORMULA_SHEET_PART, TABLE_COLUMN_CELLS, TABLE_SHEET, with_book_markup,
-        with_table,
+        with_table, with_table_holding,
     };
     use crate::code::sheet::formula::at_the_limit;
 
@@ -618,6 +684,9 @@ pub(super) mod tests {
     const SUMS: usize = 10;
     const EXPRESSION_START: &str = "LEN(\"";
     const EXPRESSION_END: &str = "\")>0";
+    /// [`FORMULA_SHEET`]'s index, and a merge whose first cell covers the second.
+    const FORMULA_SHEET_INDEX: u32 = 1;
+    const MERGED: &str = "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>";
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
         let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
@@ -838,6 +907,44 @@ pub(super) mod tests {
                 chars: formula::MAX_FORMULA_CHARS + grown,
             })
         );
+        assert_eq!(
+            Book::from_bytes(&book.to_bytes()).err(),
+            book.savable_by_viewer().err()
+        );
+    }
+
+    /// IronCalc empties a cell a merge covers but keeps its shared formula, here one the file
+    /// holds at the limit and IronCalc keeps longer, which no cell names then.
+    #[test]
+    fn the_formula_of_a_covered_merged_cell_never_refuses_a_save() {
+        let held = at_the_limit(TABLE_COLUMN);
+        let cell = format!(
+            "<c r=\"B1\"><f>{}</f></c>",
+            held.trim_start_matches(FORMULA_START)
+        );
+        let book = Book::load(&with_table_holding(&cell, MERGED)).unwrap();
+        assert_eq!((book.savable(), book.savable_by_viewer()), (Ok(()), Ok(())));
+        Book::from_bytes(&book.to_bytes()).unwrap().save().unwrap();
+    }
+
+    /// IronCalc keeps the shared formula a cell held once the cell changes, as does the web
+    /// viewer's engine, which hands the formula back with its edit.
+    #[test_case(CellInput::Clear ; "cleared")]
+    #[test_case(CellInput::Typed("=1".to_owned()) ; "edited")]
+    fn a_formula_too_long_to_save_never_refuses_a_save_once_its_cell_changes(input: CellInput) {
+        let held = at_the_limit(TABLE_COLUMN);
+        let mut book = Book::load(&with_table(held.trim_start_matches(FORMULA_START))).unwrap();
+        assert!(book.savable().is_err());
+        book.set(FORMULA_SHEET_INDEX, 1, 1, &input).unwrap();
+        let viewed = book.to_bytes();
+        assert_eq!(
+            unnamed_formulas(&bitcode::decode(&viewed).unwrap()).count(),
+            0
+        );
+        let edited = bitcode::encode(&book.model.workbook);
+        for bytes in [viewed, edited] {
+            Book::from_bytes(&bytes).unwrap().save().unwrap();
+        }
     }
 
     /// The same formulas one character past the limit as the file holds them are refused on

@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 pub use call::{Act, CallJob, Called, Edited, MAX_NOTED_CELLS, OTHER_SIDE, Outcome, UNCOMPARED};
 pub use process::{ENGINE_COMMAND, LIMITS, Limits, run_if_asked};
 
-use super::book::{Book, ENGINE_BYTES};
+use super::book::{Book, within_engine_bytes};
 use super::diff::diff;
-use super::{MAX_ENGINE_BYTES, SheetError, archive, within_bound};
+use super::{SheetError, archive, within_bound};
 
 const MISMATCHED: &str = "the spreadsheet engine answered another job than the one asked";
 
@@ -246,16 +246,9 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
         (Job::Open, [xlsx]) => {
             let book = Book::load(xlsx)?;
             let encoded = book.to_bytes();
-            let size = encoded.len() as u64;
-            if size > MAX_ENGINE_BYTES {
-                return Err(SheetError::TooLarge {
-                    what: ENGINE_BYTES.into(),
-                    size,
-                    limit: MAX_ENGINE_BYTES,
-                });
-            }
+            within_engine_bytes(encoded.len())?;
             let dropped = book.dropped().iter().map(ToString::to_string).collect();
-            let save_refused = book.savable().err();
+            let save_refused = book.savable().and_then(|()| book.savable_by_viewer()).err();
             Ok((
                 Answer::Opened {
                     dropped,
