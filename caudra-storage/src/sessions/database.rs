@@ -5787,6 +5787,7 @@ where
         base_write_version: AtomicI64::new(root.write_version),
         write_version,
         forked_outputs: None,
+        unreadable_tool_outputs: unreadable_tool_ids.clone(),
     };
     let mut cursor = SessionCursor::new(
         &session,
@@ -18492,6 +18493,7 @@ CREATE TABLE subagents (
             outputs,
             [(READABLE_ID, &KnownOutput::Known(READABLE_VALUE))]
         );
+        assert_eq!(loaded.unreadable_tool_outputs(), [RETIRED_ID]);
 
         loaded.insert_tool_output(ADDED_ID.into(), KnownOutput::Known(READABLE_VALUE));
         database.save(&loaded, Some(&cursor)).unwrap();

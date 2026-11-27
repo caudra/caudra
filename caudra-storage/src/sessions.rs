@@ -913,6 +913,11 @@ pub struct Session<M, U, T> {
     /// stores the fork copies them in its own transaction.
     #[serde(skip)]
     forked_outputs: Option<Arc<ForkedOutputs>>,
+    /// The ids of the tool outputs the record holds that this build cannot
+    /// read, which the load left out and the next full save drops. A call must
+    /// never go by one of them meanwhile.
+    #[serde(skip)]
+    unreadable_tool_outputs: Vec<String>,
 }
 
 /// Removing a tool output or stream stamps it too: one re-added under the same
@@ -964,6 +969,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             base_write_version: AtomicI64::new(write_version),
             write_version: Arc::clone(&self.write_version),
             forked_outputs: self.forked_outputs.clone(),
+            unreadable_tool_outputs: self.unreadable_tool_outputs.clone(),
         }
     }
 }
@@ -1615,6 +1621,7 @@ where
             base_write_version: AtomicI64::new(-1),
             write_version: new_write_version(),
             forked_outputs: None,
+            unreadable_tool_outputs: Vec::new(),
         }
     }
 
@@ -1628,6 +1635,17 @@ where
 
     pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
         &self.tool_outputs
+    }
+
+    pub fn unreadable_tool_outputs(&self) -> &[String] {
+        &self.unreadable_tool_outputs
+    }
+
+    /// Has the session hold `ids` as tool outputs this build cannot read, as
+    /// a load of them leaves them.
+    #[cfg(debug_assertions)]
+    pub fn set_unreadable_tool_outputs(&mut self, ids: Vec<String>) {
+        self.unreadable_tool_outputs = ids;
     }
 
     pub fn tool_records(&self) -> &HashMap<String, ToolCallRecord> {

@@ -18,10 +18,11 @@ use crate::stored_session::StoredSession;
 pub struct SessionCallIds(Mutex<HashSet<String>>);
 
 impl SessionCallIds {
-    /// The ids `session`'s record went by: every stored output's, every call
-    /// and result its conversations hold, every subagent history's, the
-    /// calls each subagent ran under, and every call that ran without a
-    /// change record.
+    /// The ids `session`'s record went by: every stored output's, those this
+    /// build cannot read among them, every call and result its conversations
+    /// hold, every subagent history's, the calls each subagent ran under, the
+    /// subagents whose unsent messages it keeps, and every call that ran
+    /// without a change record.
     pub(crate) fn stored(session: &StoredSession) -> Arc<Self> {
         let histories = session.subagent_messages();
         let calls = session
@@ -42,6 +43,8 @@ impl SessionCallIds {
         let ids = session
             .tool_outputs()
             .keys()
+            .chain(session.unreadable_tool_outputs())
+            .chain(session.meta.unsent_subagent_messages.keys())
             .chain(histories.keys())
             .chain(subagents)
             .chain(unrecorded)
@@ -57,7 +60,12 @@ impl SessionCallIds {
     }
 
     fn take<'a>(&self, taken: impl IntoIterator<Item = &'a str>) {
-        self.ids().extend(taken.into_iter().map(str::to_owned));
+        let mut ids = self.ids();
+        for id in taken {
+            if !ids.contains(id) {
+                ids.insert(id.to_owned());
+            }
+        }
     }
 
     /// `raw` unless it is empty or the session went by it already, else a
@@ -196,7 +204,9 @@ impl CallIds {
 mod tests {
     use caudra_providers::{InvalidToolInput, Message, Role};
     use caudra_storage::id::ItemId;
-    use caudra_storage::sessions::{StoredSubagent, StoredSubagentOutcome, UnrecordedCall};
+    use caudra_storage::sessions::{
+        StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome, UnrecordedCall,
+    };
     use serde_json::json;
     use test_case::test_case;
 
@@ -288,6 +298,8 @@ mod tests {
         SubagentHistory,
         SubagentTask(TaskId),
         Unrecorded,
+        UnsentSubagentMessage,
+        UnreadableOutput,
     }
 
     /// Which id of a subagent's task the record keeps.
@@ -349,6 +361,16 @@ mod tests {
                 call_id: EARLIER.into(),
                 reason: OUTPUT.into(),
             }),
+            Record::UnsentSubagentMessage => {
+                session.meta.unsent_subagent_messages.insert(
+                    EARLIER.into(),
+                    vec![StoredQueuedDraft {
+                        text: OUTPUT.into(),
+                        paste_ranges: Vec::new(),
+                    }],
+                );
+            }
+            Record::UnreadableOutput => session.set_unreadable_tool_outputs(vec![EARLIER.into()]),
         }
         session
     }
@@ -399,6 +421,8 @@ mod tests {
     #[test_case(Record::SubagentTask(TaskId::Parent) ; "the_call_a_subagent_ran_under")]
     #[test_case(Record::SubagentTask(TaskId::Root) ; "the_root_call_of_a_subagent")]
     #[test_case(Record::Unrecorded ; "a_call_without_a_change_record")]
+    #[test_case(Record::UnsentSubagentMessage ; "a_subagent_with_an_unsent_message")]
+    #[test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read")]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
         let session = SessionCallIds::stored(&recorded(record));
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
