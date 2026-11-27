@@ -11,6 +11,10 @@ const VIEW = "view"
 /** The key of a note another page wrote, as one whose renderer ended while its view held a workbook. */
 const LEFT = `${ENGINE_NOTE_KEY}other-page:view`
 const NOTE = JSON.stringify({ file: FILE, hash: HASH, at: NOW })
+const FULL = "full"
+const QUOTA_EXCEEDED = "QuotaExceededError"
+const BLOCKED = "blocked"
+const SECURITY_ERROR = "SecurityError"
 
 /** Other pages that claim the notes of `keys`, and the keys each question asked for. */
 function pages(...keys: string[]) {
@@ -23,21 +27,52 @@ function pages(...keys: string[]) {
 }
 
 /** A page's storage, which `full` makes refuse every write as a full one does. */
-function storage(full = false): Storage {
+function storage(full = false): Storage & { full: boolean } {
   const items = new Map<string, string>()
-  return {
+  const page = {
+    full,
     get length() {
       return items.size
     },
     key: (index: number) => [...items.keys()][index] ?? null,
     getItem: (key: string) => items.get(key) ?? null,
     setItem: (key: string, value: string) => {
-      if (full) throw new DOMException("full", "QuotaExceededError")
+      if (page.full) throw new DOMException(FULL, QUOTA_EXCEEDED)
       items.set(key, value)
     },
     removeItem: (key: string) => items.delete(key),
-  } as unknown as Storage
+  }
+  return page as unknown as Storage & { full: boolean }
 }
+
+/** Has the page's storage throw as a browser that blocks it does, until the function this answers
+ * runs. */
+function blockStorage(): () => void {
+  const own = Object.getOwnPropertyDescriptor(window, "localStorage")!
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    get: () => {
+      throw new DOMException(BLOCKED, SECURITY_ERROR)
+    },
+  })
+  return () => Object.defineProperty(window, "localStorage", own)
+}
+
+/** This page's notes in the page's storage. */
+const kept = () => Object.keys(localStorage).filter((key) => key.startsWith(ENGINE_NOTE_KEY))
+
+test("a page without BroadcastChannel still takes its notes out of storage as it goes", () => {
+  const channel = globalThis.BroadcastChannel
+  Reflect.deleteProperty(globalThis, "BroadcastChannel")
+  try {
+    hold(VIEW, FILE, HASH)
+    window.dispatchEvent(new Event("pagehide"))
+    expect(kept()).toEqual([])
+  } finally {
+    globalThis.BroadcastChannel = channel
+    release(VIEW)
+  }
+})
 
 test("a version that stopped an engine is remembered until a person opens it anyway, and another version of the file is not", () => {
   const page = storage()
@@ -64,6 +99,14 @@ test("the page keeps the latest stops up to the most it remembers", () => {
   expect(JSON.parse(page.getItem(ENGINE_STOPS_KEY)!)).toHaveLength(MAX_ENGINE_STOPS)
 })
 
+test("a stop of a time before every stop the page keeps, as a settled note's, is the one it lets go", () => {
+  const page = storage()
+  for (let index = 0; index < MAX_ENGINE_STOPS; index++) rememberStop(`${index}.xlsx`, HASH, page, NOW + index)
+  rememberStop(FILE, HASH, page, NOW + MAX_ENGINE_STOPS, NOW - 1)
+
+  expect([stoppedBefore(FILE, HASH, page, NOW + MAX_ENGINE_STOPS), stoppedBefore("0.xlsx", HASH, page, NOW + MAX_ENGINE_STOPS)]).toEqual([false, true])
+})
+
 test.each([
   ["text the page did not write", "{not json"],
   ["entries of another shape", JSON.stringify([{ file: FILE, hash: HASH }, "x"])],
@@ -76,11 +119,36 @@ test.each([
   expect(stoppedBefore(FILE, HASH, page, NOW)).toBe(true)
 })
 
-test("storage that takes no writes leaves the page opening the workbook", () => {
+test("storage that takes no writes leaves the page opening the workbook, and refuses its notes", () => {
   const page = storage(true)
 
   expect(() => rememberStop(FILE, HASH, page, NOW)).not.toThrow()
-  expect(stoppedBefore(FILE, HASH, page, NOW)).toBe(false)
+  expect([stoppedBefore(FILE, HASH, page, NOW), hold(VIEW, FILE, HASH, page, NOW), hold(VIEW, FILE, HASH, storage(), NOW)]).toEqual([false, false, true])
+  release(VIEW, page)
+})
+
+test("a version opened anyway opens on this page though storage takes no write that forgets its stop, until it stops an engine again", () => {
+  const page = storage()
+  rememberStop(FILE, CHANGED, page, NOW)
+  page.full = true
+
+  forgetStop(FILE, CHANGED, page, NOW)
+  expect([stoppedBefore(FILE, CHANGED, page, NOW), JSON.parse(page.getItem(ENGINE_STOPS_KEY)!)]).toEqual([false, [{ file: FILE, hash: CHANGED, at: NOW }]])
+  rememberStop(FILE, CHANGED, page, NOW)
+  expect(stoppedBefore(FILE, CHANGED, page, NOW)).toBe(true)
+})
+
+test("a page whose browser blocks page storage opens every workbook and notes none, and nothing it calls throws", async () => {
+  const unblock = blockStorage()
+  try {
+    rememberStop(FILE, HASH)
+    forgetStop(FILE, HASH)
+    await settle(undefined, NOW, pages().ask)
+    expect([stoppedBefore(FILE, HASH), hold(VIEW, FILE, HASH)]).toEqual([false, false])
+    release(VIEW)
+  } finally {
+    unblock()
+  }
 })
 
 test("a note no other page claims stops its version alone until a person opens it anyway", async () => {
@@ -92,6 +160,23 @@ test("a note no other page claims stops its version alone until a person opens i
   expect([stoppedBefore(FILE, HASH, page, NOW), stoppedBefore(FILE, CHANGED, page, NOW), page.getItem(LEFT), asked]).toEqual([true, false, null, [[LEFT]]])
   forgetStop(FILE, HASH, page, NOW)
   expect(stoppedBefore(FILE, HASH, page, NOW)).toBe(false)
+})
+
+test("a version a note no other page claims stops is forgotten as long after the note as any stop", async () => {
+  const page = storage()
+  const at = NOW - ENGINE_STOP_MS + 1
+  page.setItem(LEFT, JSON.stringify({ file: FILE, hash: HASH, at }))
+
+  await settle(page, NOW, pages().ask)
+  expect([stoppedBefore(FILE, HASH, page, NOW), stoppedBefore(FILE, HASH, page, NOW + 1)]).toEqual([true, false])
+})
+
+test("a note older than the time the page keeps stops is taken away and stops nothing", async () => {
+  const page = storage()
+  page.setItem(LEFT, JSON.stringify({ file: FILE, hash: HASH, at: NOW - ENGINE_STOP_MS }))
+
+  await settle(page, NOW, pages().ask)
+  expect([page.getItem(LEFT), page.getItem(ENGINE_STOPS_KEY)]).toEqual([null, null])
 })
 
 test("a note another page claims stays and stops nothing", async () => {
@@ -124,7 +209,6 @@ test("a note the page did not write is taken away and asked for of no page", asy
 
 test("the page takes its notes out of storage as it goes, and writes them back when it comes back", () => {
   hold(VIEW, FILE, HASH)
-  const kept = () => Object.keys(localStorage).filter((key) => key.startsWith(ENGINE_NOTE_KEY))
   const [key] = kept()
 
   window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }))
@@ -133,4 +217,14 @@ test("the page takes its notes out of storage as it goes, and writes them back w
   expect(kept()).toEqual([key])
   release(VIEW)
   expect(kept()).toEqual([])
+})
+
+test("a page the browser froze writes back the notes another page took meanwhile once it runs again", () => {
+  hold(VIEW, FILE, HASH)
+  const [key] = kept()
+  localStorage.removeItem(key!)
+
+  document.dispatchEvent(new Event("resume"))
+  expect(kept()).toEqual([key])
+  release(VIEW)
 })

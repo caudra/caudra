@@ -84,6 +84,7 @@ import {
   STOPPED_PAGE,
   STOPPED_RELOAD,
   STORED_VERSION,
+  UNNOTED,
   UNSAVED,
   WOULD_LOSE,
   cellsName,
@@ -187,6 +188,7 @@ export default function SheetViewer({
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   const [stopped, setStopped] = useState(false)
+  const [unnoted, setUnnoted] = useState(false)
   const sharedStopped = useSyncExternalStore(sharedEngine.subscribe, sharedEngine.stopped)
   const engine = useRef<Promise<ViewEngine> | null>(null)
   /** The workbook the view last handed its engine, by file and version, and whether its saver took
@@ -226,8 +228,12 @@ export default function SheetViewer({
     })
   }, [saver, heldVersion])
 
+  /** Notes that the view's engine holds the version `hash` of the workbook `file`, and says so once
+   * page storage refuses the note. */
+  const note = (file: string, hash: string) => setUnnoted(!hold(noteKey, file, hash))
+
   /** Writes the view's note as `noteNames` names it, or takes it away. */
-  const renote = () => (noteNames.current ? hold(noteKey, noteNames.current.file, noteNames.current.hash) : release(noteKey))
+  const renote = () => (noteNames.current ? note(noteNames.current.file, noteNames.current.hash) : release(noteKey))
 
   /** Starts the view's engine, unless it has one. A start that failed is tried again by the next load. */
   const startEngine = () => {
@@ -258,7 +264,7 @@ export default function SheetViewer({
           return
         }
         saver.poll()
-        hold(noteKey, book, hash)
+        note(book, hash)
         await nextTask()
         if (controller.signal.aborted) return renote()
         if (previous !== null && saver.poll()) return renote()
@@ -562,6 +568,11 @@ export default function SheetViewer({
           </button>
         )}
       </div>
+      {unnoted && model !== null && (
+        <p role="note" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground" data-testid="sheet-unnoted">
+          {UNNOTED}
+        </p>
+      )}
       {workbook?.readOnly && (
         <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-read-only">
           {workbook.readOnly}

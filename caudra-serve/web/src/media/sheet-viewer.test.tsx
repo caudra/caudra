@@ -78,6 +78,7 @@ import {
   STOPPED_PAGE,
   STOPPED_RELOAD,
   STORED_VERSION,
+  UNNOTED,
   UNSAVED,
   WOULD_LOSE,
   cellsName,
@@ -129,6 +130,8 @@ const NOTES_PATH = sidecarPath(BOOK)
 const NOTE_TEXT = "Check the rent against the lease"
 const NOTE_CREATED = "2026-11-24T10:00:00.000Z"
 const MISSING = 404
+const STORAGE_FULL = "full"
+const QUOTA_EXCEEDED = "QuotaExceededError"
 const RAISED_RENT = cellChange("B2", "content", "1300", 1300, { input: "1200", shown: "1,200" })
 const FOOD = cellChange("A3", "content", "Food", "Food")
 const TOTAL = cellChange("B4", "value", "=SUM(B2:B3)", 1600, { input: "=SUM(B2:B3)", shown: "1,500" })
@@ -321,6 +324,7 @@ const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-on
 const statuses = () => [...document.querySelectorAll('[data-testid="sheet-viewer"] [role="status"]')].map((shown) => shown.textContent)
 const stoppedPanel = () => document.querySelector<HTMLElement>('[data-testid="sheet-stopped"]')
 const heldNotice = () => document.querySelector('[data-testid="sheet-held"]')
+const unnoted = () => document.querySelector('[data-testid="sheet-unnoted"]')?.textContent
 const stoppedText = () => stoppedPanel()?.querySelector("p")?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
@@ -668,10 +672,12 @@ async function confirm(action: string) {
 function editAsNoted(hash: string, value: number) {
   const note = stops.hold
   const noted = spyOn(stops, "hold").mockImplementation((view, file, version, ...rest) => {
-    note(view, file, version, ...rest)
-    if (version !== hash) return
-    noted.mockRestore()
-    shownModel()!.edit(value)
+    const written = note(view, file, version, ...rest)
+    if (version === hash) {
+      noted.mockRestore()
+      shownModel()!.edit(value)
+    }
+    return written
   })
   spies.push(noted)
 }
@@ -931,6 +937,40 @@ test("a version of the workbook that stopped its engine opens next time to a not
   await act(async () => button(OPEN_ANYWAY).click())
   await settled(() => engine() !== null)
   expect([status(), heldNotice(), shownEngine.started]).toEqual([SAVED, null, starts + 1])
+})
+
+test("on a page whose storage takes no writes, Open anyway opens the version that stopped its engine, and the view says it goes without its note until storage takes one", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const own = Object.getOwnPropertyDescriptor(window, "localStorage")!
+  const full = new Proxy(localStorage, {
+    get: (target, property) => {
+      if (property === "setItem")
+        return () => {
+          throw new DOMException(STORAGE_FULL, QUOTA_EXCEEDED)
+        }
+      const value: unknown = Reflect.get(target, property)
+      return typeof value === "function" ? value.bind(target) : value
+    },
+  })
+  Object.defineProperty(window, "localStorage", { configurable: true, get: () => full })
+  spies.push({ mockRestore: () => Object.defineProperty(window, "localStorage", own) })
+
+  const show = mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), unnoted()]).toEqual([SAVED, null, UNNOTED])
+
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect([disk.saves.length, status()]).toEqual([1, SAVED])
+
+  Object.defineProperty(window, "localStorage", own)
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => shownModel()?.bytes.join() === OUTSIDE_EDIT.join())
+  expect([status(), unnoted()]).toEqual([SAVED, undefined])
 })
 
 test("a workbook that stopped its engine opens as usual once the file changes", async () => {

@@ -15,6 +15,8 @@ export const NOTE_ANSWER_MS = 500
 const NOTES_CHANNEL = "caudra-sheet-engine-notes"
 /** The start of the keys of this page's own notes. */
 const OWN = `${ENGINE_NOTE_KEY}${randomId()}:`
+/** The event a page the browser froze gets once it runs again (Page Lifecycle API). */
+const RESUME_EVENT = "resume"
 
 type Stop = { file: string; hash: string; at: number }
 
@@ -26,85 +28,114 @@ function isStop(value: unknown): value is Stop {
 
 /** The stops `storage` remembers from before `now` and within `ENGINE_STOP_MS` of it. Storage the
  * page cannot read, or text it did not write, remembers none. */
-function remembered(storage: Storage, now: number): Stop[] {
-  try {
-    const stops: unknown = JSON.parse(storage.getItem(ENGINE_STOPS_KEY) ?? "[]")
-    return Array.isArray(stops) ? stops.filter(isStop).filter(({ at }) => at <= now && now - at < ENGINE_STOP_MS) : []
-  } catch {
-    return []
-  }
+function remembered(storage: Storage | undefined, now: number): Stop[] {
+  return stored(
+    storage,
+    (page) => {
+      const stops: unknown = JSON.parse(page.getItem(ENGINE_STOPS_KEY) ?? "[]")
+      return Array.isArray(stops) ? stops.filter(isStop).filter(({ at }) => at <= now && now - at < ENGINE_STOP_MS) : []
+    },
+    []
+  )
 }
 
 /** Keeps `stops` in `storage` as far as it takes them: a page that cannot write only forgets. */
-function keep(storage: Storage, stops: Stop[]) {
-  write(storage, ENGINE_STOPS_KEY, JSON.stringify(stops.slice(-MAX_ENGINE_STOPS)))
+function keep(storage: Storage | undefined, stops: Stop[]) {
+  write(storage, ENGINE_STOPS_KEY, JSON.stringify(stops.toSorted((first, second) => first.at - second.at).slice(-MAX_ENGINE_STOPS)))
 }
 
+const stopKey = (file: string, hash: string) => JSON.stringify([file, hash])
 const other = (file: string, hash: string) => (stop: Stop) => stop.file !== file || stop.hash !== hash
 
-/** Remembers that the version `hash` of the workbook `file` stopped an engine, so the page does
- * not open it again unasked, as when it restores the tab after a reload. */
-export function rememberStop(file: string, hash: string, storage: Storage = localStorage, now = Date.now()) {
-  keep(storage, [...remembered(storage, now).filter(other(file, hash)), { file, hash, at: now }])
+/** The versions a person opened anyway on this page, which it opens though storage did not let it
+ * forget their stops. */
+const openedAnyway = new Set<string>()
+
+/** Remembers that the version `hash` of the workbook `file` stopped an engine at `at`, so the page
+ * does not open it again unasked, as when it restores the tab after a reload. */
+export function rememberStop(file: string, hash: string, storage?: Storage, now = Date.now(), at = now) {
+  openedAnyway.delete(stopKey(file, hash))
+  keep(storage, [...remembered(storage, now).filter(other(file, hash)), { file, hash, at }])
 }
 
 /** Whether the version `hash` of the workbook `file` stopped an engine lately. */
-export function stoppedBefore(file: string, hash: string, storage: Storage = localStorage, now = Date.now()): boolean {
-  return remembered(storage, now).some((stop) => !other(file, hash)(stop))
+export function stoppedBefore(file: string, hash: string, storage?: Storage, now = Date.now()): boolean {
+  return !openedAnyway.has(stopKey(file, hash)) && remembered(storage, now).some((stop) => !other(file, hash)(stop))
 }
 
 /** Forgets that the version `hash` of the workbook `file` stopped an engine, once a person opens it
  * anyway. */
-export function forgetStop(file: string, hash: string, storage: Storage = localStorage, now = Date.now()) {
+export function forgetStop(file: string, hash: string, storage?: Storage, now = Date.now()) {
+  openedAnyway.add(stopKey(file, hash))
   keep(storage, remembered(storage, now).filter(other(file, hash)))
 }
 
 /** The notes this page's views hold, by key. The page takes them out of storage as it goes, and
- * writes them back when it comes back from the back-forward cache. */
+ * writes them back when it comes back from the back-forward cache or from being frozen. */
 const held = new Map<string, Stop>()
 let answering: BroadcastChannel | null = null
+let listening = false
 
 /** Notes that the view `view` holds the version `hash` of the workbook `file` in its engine, until
- * `release`. Chromium loses a page storage write made in the task its renderer ends in, so the view
- * notes a version a task before it hands it to the engine, and keeps the note while the engine
- * holds it. */
-export function hold(view: string, file: string, hash: string, storage: Storage = localStorage, now = Date.now()) {
+ * `release`, and answers whether storage took the note. Chromium loses a page storage write made in
+ * the task its renderer ends in, so the view notes a version a task before it hands it to the
+ * engine, and keeps the note while the engine holds it. */
+export function hold(view: string, file: string, hash: string, storage?: Storage, now = Date.now()): boolean {
+  listen()
   answer()
   const key = `${OWN}${view}`
   const note = { file, hash, at: now }
   held.set(key, note)
-  write(storage, key, JSON.stringify(note))
+  return write(storage, key, JSON.stringify(note))
 }
 
 /** Takes away the note of the view `view`. */
-export function release(view: string, storage: Storage = localStorage) {
+export function release(view: string, storage?: Storage) {
   const key = `${OWN}${view}`
   held.delete(key)
   forget(storage, key)
 }
 
-/** Takes each note in `storage` that no other page claims when `ask` asks for it as a stop of its
- * version: the page that wrote it ended without taking it away, as when its renderer ended while
- * a view held the workbook. Text the page did not write is taken away. */
-export async function settle(storage: Storage = localStorage, now = Date.now(), ask: (keys: string[]) => Promise<Set<string>> = askPages) {
+/** Takes each note in `storage` that no other page claims when `ask` asks for it: the page that
+ * wrote it ended without taking it away, as when its renderer ended while a view held the
+ * workbook. Its version stops as of the note's time, unless the page would already have forgotten
+ * that stop. Text the page did not write is taken away. A page the browser froze answers nothing,
+ * so its notes go too, and it writes them back once it runs again. */
+export async function settle(storage?: Storage, now = Date.now(), ask: (keys: string[]) => Promise<Set<string>> = askPages) {
   const found = new Map<string, Stop>()
   for (const key of noteKeys(storage)) {
     if (key.startsWith(OWN)) continue
-    const note = parsed(storage.getItem(key))
+    const note = stored(storage, (page) => JSON.parse(page.getItem(key) ?? "null") as unknown, null)
     if (isStop(note)) found.set(key, note)
     else forget(storage, key)
   }
   if (found.size === 0) return
   const claimed = await ask([...found.keys()])
-  for (const [key, { file, hash }] of found) {
+  for (const [key, { file, hash, at }] of found) {
     if (claimed.has(key)) continue
-    rememberStop(file, hash, storage, now)
+    if (at <= now && now - at < ENGINE_STOP_MS) rememberStop(file, hash, storage, now, at)
     forget(storage, key)
   }
 }
 
-/** Answers other pages that ask for this page's notes, and takes the notes out of page storage
- * while the page is away. */
+/** Takes this page's notes out of page storage while the page is away, and writes them back once
+ * it runs again. */
+function listen() {
+  if (listening) return
+  listening = true
+  const rewrite = () => {
+    for (const [key, note] of held) write(undefined, key, JSON.stringify(note))
+  }
+  window.addEventListener("pagehide", () => {
+    for (const key of held.keys()) forget(undefined, key)
+  })
+  window.addEventListener("pageshow", ({ persisted }) => {
+    if (persisted) rewrite()
+  })
+  document.addEventListener(RESUME_EVENT, rewrite)
+}
+
+/** Answers other pages that ask for this page's notes. */
 function answer() {
   if (answering !== null || typeof BroadcastChannel === "undefined") return
   answering = new BroadcastChannel(NOTES_CHANNEL)
@@ -112,12 +143,6 @@ function answer() {
     const asked = keysIn(data, "asking")
     if (asked.length > 0) answering?.postMessage({ claimed: asked.filter((key) => held.has(key)) })
   }
-  window.addEventListener("pagehide", () => {
-    for (const key of held.keys()) forget(localStorage, key)
-  })
-  window.addEventListener("pageshow", ({ persisted }) => {
-    if (persisted) for (const [key, note] of held) write(localStorage, key, JSON.stringify(note))
-  })
 }
 
 /** The notes of `keys` that other pages claim within `NOTE_ANSWER_MS`. A page without the channel
@@ -148,34 +173,32 @@ function keysIn(data: unknown, field: "asking" | "claimed"): string[] {
 }
 
 /** The keys of the notes `storage` holds, none when the page cannot read it. */
-function noteKeys(storage: Storage): string[] {
-  try {
-    return Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter((key): key is string => key?.startsWith(ENGINE_NOTE_KEY) ?? false)
-  } catch {
-    return []
-  }
+function noteKeys(storage: Storage | undefined): string[] {
+  return stored(storage, (page) => Array.from({ length: page.length }, (_, index) => page.key(index)).filter((key): key is string => key?.startsWith(ENGINE_NOTE_KEY) ?? false), [])
 }
 
-function parsed(text: string | null): unknown {
-  try {
-    return JSON.parse(text ?? "null")
-  } catch {
-    return null
-  }
+/** Whether `storage` took `value` under `key`. */
+function write(storage: Storage | undefined, key: string, value: string): boolean {
+  return stored(
+    storage,
+    (page) => {
+      page.setItem(key, value)
+      return true
+    },
+    false
+  )
 }
 
-function write(storage: Storage, key: string, value: string) {
-  try {
-    storage.setItem(key, value)
-  } catch {
-    return
-  }
+function forget(storage: Storage | undefined, key: string) {
+  stored(storage, (page) => page.removeItem(key), undefined)
 }
 
-function forget(storage: Storage, key: string) {
+/** What `use` answers of `storage`, or else of the page's own, or `fallback` when the page can't
+ * reach that storage or `use` throws, as a browser that blocks page storage or a full one does. */
+function stored<Result>(storage: Storage | undefined, use: (page: Storage) => Result, fallback: Result): Result {
   try {
-    storage.removeItem(key)
+    return use(storage ?? window.localStorage)
   } catch {
-    return
+    return fallback
   }
 }
