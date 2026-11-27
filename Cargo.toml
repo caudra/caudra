@@ -469,10 +469,13 @@ strip = "none"
 # files instead of copying them into every multi-hundred-MiB test binary at link time.
 # Incremental compilation only applies to workspace crates, so dependencies still go through
 # sccache; `scripts/sweep-incremental.py` bounds its cache on disk.
+#
+# `lto` stays at its default. With `lto = "off"`, Cargo hashes a crate that build scripts share
+# with runtime code differently depending on which packages a command selects, so switching
+# between `-p` and `--workspace` builds rebuilt the whole workspace into new directories.
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
-lto = "off"
 
 # The 600+ dependencies need no debug info at all. They rarely change and sccache serves them,
 # so optimizing them costs little and speeds up tests and debug runs.
