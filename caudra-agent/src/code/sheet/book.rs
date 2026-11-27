@@ -8,12 +8,16 @@ use std::io::Cursor;
 use ironcalc::base::Model;
 use ironcalc::base::cell::CellValue;
 use ironcalc::base::cf_types::{CfRule, Cfvo};
-use ironcalc::base::types::{CellType, Color, HorizontalAlignment, Style, Workbook, Worksheet};
+use ironcalc::base::types::{
+    Cell, CellType, Color, FormulaValue, HorizontalAlignment, SpillValue, Style, Workbook,
+    Worksheet,
+};
 use ironcalc::export::save_xlsx_to_writer;
 use ironcalc::import::load_from_xlsx_bytes;
 use serde::{Deserialize, Serialize};
 
 use super::address::{Rect, qualified, same_sheet, shown_sheet};
+use super::depth::{self, Refused};
 use super::diff::{CellState, Computed, SheetSnapshot, Snapshot};
 use super::formula::{self, Excess, FORMULA_START, Form, in_conditional_format, in_defined_name};
 use super::{
@@ -37,6 +41,17 @@ const COLOR_PREFIX: char = '#';
 /// changes or a merge covers it, and parses and saves every one, so a long one would refuse a
 /// save no cell asks for. Replacing it keeps the indices cells name.
 const UNNAMED_FORMULA: &str = "0";
+/// The most formulas a notice of what the web viewer's copy left out names, before it counts the
+/// rest.
+const MAX_NOTED_REFUSED: usize = 5;
+const NOTED_SEPARATOR: &str = ", ";
+const NOTED_NAME: &str = "the defined name";
+const NOTED_FORMAT: &str = "the conditional format on";
+const NOTED_MORE: &str = "and";
+const NOTED_MORE_END: &str = "more";
+const COPY_NOTICE: &str =
+    "These formulas nest or recurse too deeply for the browser's spreadsheet engine:";
+const COPY_KEPT: &str = "Their cells show the values Caudra computed, and this copy leaves out the defined names and conditional formats among them. The file on disk is unchanged.";
 
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,8 +160,145 @@ pub struct Book {
     default_style: String,
 }
 
+/// A workbook as the web viewer's engine can load it, and why the viewer shows it read-only.
+pub struct BrowserCopy {
+    /// The copy in the engine's encoding.
+    pub encoded: Vec<u8>,
+    /// What the copy leaves out, as the viewer shows it.
+    pub notice: String,
+}
+
 fn engine(error: impl ToString) -> SheetError {
     SheetError::Engine(error.to_string())
+}
+
+/// The `.xlsx` workbook in `bytes` in IronCalc, parsed but not computed, once its formulas passed
+/// Excel's nesting limit, each shared formula no cell names replaced first.
+fn parsed(bytes: &[u8]) -> Result<Model<'static>, SheetError> {
+    let mut workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
+        .map_err(|error| SheetError::Archive(error.to_string()))?;
+    replace_unnamed_formulas(&mut workbook);
+    check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
+    Model::from_workbook(workbook, LANGUAGE).map_err(engine)
+}
+
+/// The formulas of `refused`, in `workbook`, as prose names them: the first
+/// [`MAX_NOTED_REFUSED`], then how many more.
+fn noted(refused: &[Refused], workbook: &Workbook) -> String {
+    let sheet_name = |sheet: u32| {
+        workbook
+            .worksheets
+            .get(sheet as usize)
+            .map(|sheet| sheet.name.as_str())
+            .unwrap_or_default()
+    };
+    let mut named: Vec<String> = refused
+        .iter()
+        .take(MAX_NOTED_REFUSED)
+        .map(|refusal| match refusal {
+            Refused::Cell { sheet, row, column } => {
+                super::named(&qualified(sheet_name(*sheet), &Rect::cell(*row, *column)))
+            }
+            Refused::Name { name, .. } => format!("{NOTED_NAME} {}", super::named(name)),
+            Refused::Format { sheet, index } => {
+                let range = workbook.worksheets[*sheet as usize].conditional_formatting[*index]
+                    .range
+                    .as_str();
+                format!(
+                    "{NOTED_FORMAT} {}",
+                    super::named(&format!("{}!{range}", shown_sheet(sheet_name(*sheet))))
+                )
+            }
+        })
+        .collect();
+    let more = refused.len().saturating_sub(MAX_NOTED_REFUSED);
+    if more > 0 {
+        named.push(format!("{NOTED_MORE} {more} {NOTED_MORE_END}"));
+    }
+    named.join(NOTED_SEPARATOR)
+}
+
+/// Has the cell at `row` and `column` of the sheet `sheet` of `workbook`, and the cells its array
+/// formula fills, hold the values they computed, in place of the formula.
+fn keep_value(
+    workbook: &mut Workbook,
+    sheet: usize,
+    row: i32,
+    column: i32,
+) -> Result<(), SheetError> {
+    let Workbook {
+        worksheets,
+        shared_strings,
+        ..
+    } = workbook;
+    let Some(worksheet) = worksheets.get_mut(sheet) else {
+        return Ok(());
+    };
+    let mut kept: Vec<(i32, i32, Kept, i32)> = Vec::new();
+    for (at_row, at_column, cell) in worksheet.sheet_data.cells() {
+        match &*cell {
+            Cell::CellFormula { v, s, .. } | Cell::ArrayFormula { v, s, .. }
+                if (at_row, at_column) == (row, column) =>
+            {
+                kept.push((row, column, Kept::of_formula(v), *s));
+            }
+            Cell::SpillCell { a, v, s } if *a == (row, column) => {
+                kept.push((at_row, at_column, Kept::of_spill(v), *s));
+            }
+            _ => {}
+        }
+    }
+    for (row, column, value, style) in kept {
+        match value {
+            Kept::Number(number) => worksheet.set_cell_with_number(row, column, number, style),
+            Kept::Bool(value) => worksheet.set_cell_with_boolean(row, column, value, style),
+            Kept::Text(text) => {
+                let index = match shared_strings.iter().position(|shared| *shared == text) {
+                    Some(index) => index,
+                    None => {
+                        shared_strings.push(text);
+                        shared_strings.len() - 1
+                    }
+                };
+                let index = i32::try_from(index).map_err(engine)?;
+                worksheet.set_cell_with_string(row, column, index, style)
+            }
+            Kept::Error(error) => worksheet.set_cell_with_error(row, column, error, style),
+            Kept::Empty => worksheet.cell_clear_contents_with_style(row, column, style),
+        }
+        .map_err(engine)?;
+    }
+    Ok(())
+}
+
+/// The value a formula computed, as a cell holds one without a formula.
+enum Kept {
+    Number(f64),
+    Bool(bool),
+    Text(String),
+    Error(ironcalc::base::expressions::token::Error),
+    Empty,
+}
+
+impl Kept {
+    fn of_formula(value: &FormulaValue) -> Self {
+        match value {
+            FormulaValue::Number(number) => Self::Number(*number),
+            FormulaValue::Boolean(value) => Self::Bool(*value),
+            FormulaValue::Text(text) => Self::Text(text.clone()),
+            FormulaValue::Error { ei, .. } => Self::Error(ei.clone()),
+            FormulaValue::Unevaluated => Self::Empty,
+        }
+    }
+
+    fn of_spill(value: &SpillValue) -> Self {
+        match value {
+            SpillValue::Number(number) => Self::Number(*number),
+            SpillValue::Boolean(value) => Self::Bool(*value),
+            SpillValue::Text(text) => Self::Text(text.clone()),
+            SpillValue::Error(error) => Self::Error(error.clone()),
+        }
+    }
 }
 
 impl Book {
@@ -194,14 +346,21 @@ impl Book {
     /// which can run longer and nest deeper, each shared formula no cell names replaced first.
     pub fn load(bytes: &[u8]) -> Result<Self, SheetError> {
         let dropped = archive::inspect(bytes)?;
-        let mut workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
-            .map_err(|error| SheetError::Archive(error.to_string()))?;
-        replace_unnamed_formulas(&mut workbook);
-        check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
-        let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
-        let mut book = Self::of(model, dropped);
+        let mut book = Self::of(parsed(bytes)?, dropped);
         book.evaluate()?;
         Ok(book)
+    }
+
+    /// Refuses a save from the web viewer over the `.xlsx` workbook in `bytes`, whose archive
+    /// passed the bounds, while it holds a formula past what the viewer's engine takes, as the
+    /// viewer showed it a read-only copy. Its formulas are parsed but not computed.
+    pub fn check_replaceable_by_viewer(bytes: &[u8]) -> Result<(), SheetError> {
+        let model = parsed(bytes)?;
+        let refused = depth::refused(&model);
+        match refused.is_empty() {
+            true => Ok(()),
+            false => Err(SheetError::ViewerReadOnly(noted(&refused, &model.workbook))),
+        }
     }
 
     /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
@@ -265,6 +424,44 @@ impl Book {
     pub fn savable_by_viewer(&self) -> Result<(), SheetError> {
         within_cell_bound(&self.model.workbook)?;
         check_formulas(&self.model.workbook, formula::check)
+    }
+
+    /// The workbook as the web viewer's engine can load it, once computed, when it holds formulas
+    /// past what that engine takes: a copy in the engine's encoding where each such cell holds the
+    /// value it computed, without such defined names and conditional formats, and a notice that
+    /// names them. None when it holds none.
+    pub fn browser_copy(&self) -> Result<Option<BrowserCopy>, SheetError> {
+        let refused = depth::refused(&self.model);
+        if refused.is_empty() {
+            return Ok(None);
+        }
+        let mut workbook = self.model.workbook.clone();
+        for refusal in &refused {
+            match refusal {
+                Refused::Cell { sheet, row, column } => {
+                    keep_value(&mut workbook, *sheet as usize, *row, *column)?;
+                }
+                Refused::Name { name, sheet_id } => workbook
+                    .defined_names
+                    .retain(|defined| defined.name != *name || defined.sheet_id != *sheet_id),
+                Refused::Format { .. } => {}
+            }
+        }
+        for refusal in refused.iter().rev() {
+            if let Refused::Format { sheet, index } = refusal {
+                workbook.worksheets[*sheet as usize]
+                    .conditional_formatting
+                    .remove(*index);
+            }
+        }
+        replace_unnamed_formulas(&mut workbook);
+        Ok(Some(BrowserCopy {
+            encoded: bitcode::encode(&workbook),
+            notice: format!(
+                "{COPY_NOTICE} {}. {COPY_KEPT}",
+                noted(&refused, &self.model.workbook)
+            ),
+        }))
     }
 
     /// Recalculates every formula, once the workbook is within the cell bound, and refuses it
@@ -667,6 +864,10 @@ pub(super) mod tests {
         FORMULA_SHEET, FORMULA_SHEET_PART, TABLE_COLUMN_CELLS, TABLE_SHEET, with_book_markup,
         with_table, with_table_holding,
     };
+    use crate::code::sheet::depth::BROWSER_FORMULA_DEPTH;
+    use crate::code::sheet::engine::testing::{
+        DEEP_CALLS, PAST_THE_VIEWER, SHALLOW, SHALLOW_RULE, SPILLED, past_the_viewer,
+    };
     use crate::code::sheet::formula::at_the_limit;
 
     const SHEET: &str = "Q1";
@@ -1010,6 +1211,74 @@ pub(super) mod tests {
         assert_eq!(
             reopened.state(0, 1000, 100).unwrap().input,
             format!("={formula}")
+        );
+    }
+
+    /// The web viewer's copy of [`past_the_viewer`] holds the values of the cells whose formulas
+    /// its engine refuses, the cells an array formula fills included, keeps every other formula,
+    /// defined name and conditional format, and names what it left out.
+    #[test]
+    fn the_web_viewers_copy_holds_values_in_place_of_what_its_engine_refuses() {
+        let book = Book::load(&past_the_viewer()).unwrap();
+        let copy = book.browser_copy().unwrap().unwrap();
+        assert_eq!(
+            copy.notice,
+            format!("{COPY_NOTICE} {PAST_THE_VIEWER}. {COPY_KEPT}")
+        );
+        let copied = Book::from_bytes(&copy.encoded).unwrap();
+        assert_eq!(depth::refused(&copied.model), []);
+        let deep = BROWSER_FORMULA_DEPTH + 1;
+        let cells = [
+            (1, 1, deep.to_string(), false),
+            (2, 1, BROWSER_FORMULA_DEPTH.to_string(), true),
+            (3, 1, DEEP_CALLS.to_string(), false),
+            (4, 1, (DEEP_CALLS + 1).to_string(), true),
+            (1, 2, (deep + 1).to_string(), false),
+            (SPILLED, 2, (deep + 2).to_string(), false),
+        ];
+        let workbook = &copied.model.workbook;
+        for (row, column, value, formula) in cells {
+            let kept = copied.model.get_cell_formula(0, row, column).unwrap();
+            let spilled = workbook.worksheets[0]
+                .cell(row, column)
+                .is_some_and(|cell| matches!(*cell, Cell::SpillCell { .. }));
+            assert_eq!(
+                (copied.shown(0, row, column), kept.is_some(), spilled),
+                (value, formula, false),
+                "{row}:{column}"
+            );
+        }
+        let names: Vec<&str> = workbook
+            .defined_names
+            .iter()
+            .map(|defined| defined.name.as_str())
+            .collect();
+        assert_eq!(names, [SHALLOW]);
+        let rules: Vec<Vec<&str>> = workbook.worksheets[0]
+            .conditional_formatting
+            .iter()
+            .map(|format| rule_formulas(&format.cf_rule))
+            .collect();
+        assert_eq!(rules, [[SHALLOW_RULE]]);
+    }
+
+    #[test]
+    fn a_workbook_the_web_viewers_engine_takes_needs_no_copy() {
+        assert!(book(&[(1, 1, "=SUM(1)")]).browser_copy().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_notice_counts_the_formulas_past_the_first_it_names() {
+        let refused: Vec<Refused> = (1..=MAX_NOTED_REFUSED + 2)
+            .map(|row| Refused::Cell {
+                sheet: 0,
+                row: row as i32,
+                column: 1,
+            })
+            .collect();
+        assert_eq!(
+            noted(&refused, &book(&[]).model.workbook),
+            "Q1!A1, Q1!A2, Q1!A3, Q1!A4, Q1!A5, and 2 more"
         );
     }
 

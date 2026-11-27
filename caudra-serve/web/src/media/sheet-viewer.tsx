@@ -51,6 +51,7 @@ import {
   ON_A_PHONE,
   OPEN,
   READ_ONLY,
+  READ_ONLY_COPY,
   RELOAD,
   RELOAD_DESCRIPTION,
   RELOAD_TITLE,
@@ -83,7 +84,7 @@ const NO_PATHS: ReadonlySet<string> = new Set()
  * state, which closes the cell a person is typing in and drops what they typed. */
 const Engine = memo(IronCalc)
 
-type Shown = { key: string; serial: number; model: Model; hash: string; dropped: string; saveRefused: string }
+type Shown = { key: string; serial: number; model: Model; hash: string; dropped: string; saveRefused: string; readOnly: string }
 type Loaded = Shown | { key: string; error: string }
 
 let engine: Promise<unknown> | null = null
@@ -166,7 +167,7 @@ export default function SheetViewer({
   const current = loaded?.key === key ? loaded : null
   const workbook = current !== null && "model" in current ? current : null
   const model = workbook?.model ?? null
-  const editing = workbook !== null && live !== null && !phone && !workbook.dropped
+  const editing = workbook !== null && live !== null && !phone && !workbook.dropped && !workbook.readOnly
   const locked = editor !== null
   const editable = editing && !locked
   const disk = model === null ? null : (live?.hash ?? null)
@@ -177,14 +178,14 @@ export default function SheetViewer({
     const previous = last.current?.key === key ? last.current : null
     const where = target()
     Promise.all([startEngine(), loadWorkbook(opened, where, mediaRequest, controller.signal)])
-      .then(([, { bytes, hash, dropped, saveRefused }]) => {
+      .then(([, { bytes, hash, dropped, saveRefused, readOnly }]) => {
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
         const next = Model.fromBytes(bytes, LANGUAGE)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
         if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
-        setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused })
+        setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
@@ -395,7 +396,9 @@ export default function SheetViewer({
       ? LOADING_WORKBOOK
       : "error" in current
         ? current.error
-        : current.dropped
+        : current.readOnly
+          ? READ_ONLY_COPY
+          : current.dropped
           ? `${SHOWN_WITHOUT} ${current.dropped}${live !== null && !phone ? `. ${WOULD_LOSE}` : ""}`
           : live === null
             ? item.source.type === "media"
@@ -407,7 +410,7 @@ export default function SheetViewer({
                 ? AGENT_EDITING
                 : savedText(save)
   const revert = writes === null || live === null || model === null ? null : revertCheck(writes.outputs, { phone, agent: locked, unsaved: holding, disk: saver.version || null })
-  const saveRefused = workbook !== null && (live === null || saver.version === workbook.hash) ? workbook.saveRefused : ""
+  const saveRefused = workbook !== null && !workbook.readOnly && (live === null || saver.version === workbook.hash) ? workbook.saveRefused : ""
   const noted = notes !== undefined && live !== null
   return (
     <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
@@ -437,6 +440,11 @@ export default function SheetViewer({
           </button>
         )}
       </div>
+      {workbook?.readOnly && (
+        <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-read-only">
+          {workbook.readOnly}
+        </p>
+      )}
       {saveRefused && (
         <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-save-refused">
           {`${SAVE_REFUSED} ${saveRefused}.`}

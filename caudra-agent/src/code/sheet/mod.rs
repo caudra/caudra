@@ -150,6 +150,10 @@ pub enum SheetError {
         "computing the workbook needed more memory than the engine could get within its {0} MiB limit. Nothing was changed"
     )]
     MemoryLimit(u64),
+    #[error(
+        "a formula recursed too deep for the spreadsheet engine, which ran out of stack. Nothing was changed"
+    )]
+    StackOverflow,
     #[error("the spreadsheet engine stopped without an answer: {0}")]
     EngineFailed(String),
     #[error(
@@ -198,6 +202,11 @@ pub enum SheetError {
         "the file changed since the version this call started from, and that version is no longer stored. Nothing was written; open the file again with sheet.open and retry"
     )]
     UnknownBase,
+    /// The formulas, as prose names them.
+    #[error(
+        "the web viewer shows this workbook read-only and cannot save over it, as its engine cannot compute the formulas of {0}. Edit it with the sheet module or another program"
+    )]
+    ViewerReadOnly(String),
     #[error("{0}")]
     Invalid(String),
     /// What the system said, which may name a path.

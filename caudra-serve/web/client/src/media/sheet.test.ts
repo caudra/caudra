@@ -20,6 +20,7 @@ import {
   saveWorkbook,
   SHEET_DROPPED_HEADER,
   SHEET_HASH_HEADER,
+  SHEET_READ_ONLY_HEADER,
   SHEET_SAVE_REFUSED_HEADER,
   sheetUrl,
   writeFileBytes,
@@ -43,6 +44,9 @@ const DROPPED = "charts, pivot tables"
 /** Why a save of the workbook would be refused, and the same text form-encoded as the server sends it. */
 const SAVE_REFUSAL = "the formula in 'Q+1'!A1 is 9359 characters as a save writes it"
 const SAVE_REFUSAL_FORM = "the+formula+in+%27Q%2B1%27%21A1+is+9359+characters+as+a+save+writes+it"
+/** Why a workbook is a read-only copy, and the same text form-encoded as the server sends it. */
+const READ_ONLY = "formulas too deep: Q1!A1, the defined name Deep"
+const READ_ONLY_FORM = "formulas+too+deep%3A+Q1%21A1%2C+the+defined+name+Deep"
 const NOT_FOUND = "No such media"
 const DENIED = "Not this session's media"
 const PREVIEW = { sheet: "Q1", range: "A1:B2", rows: [["Item", "Cost"], ["Rent\nmonthly", "1200"]] }
@@ -101,6 +105,13 @@ describe("loadWorkbook", () => {
     const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
 
     expect(loaded.saveRefused).toBe(SAVE_REFUSAL)
+  })
+
+  test("a read-only copy loads with why, decoded from the form the server sends", async () => {
+    const { send } = server(new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_READ_ONLY_HEADER]: READ_ONLY_FORM } }))
+    const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
+
+    expect([loaded.readOnly, loaded.saveRefused]).toEqual([READ_ONLY, ""])
   })
 
   test("a version no saved session names yet loads from its file while the file holds it", async () => {

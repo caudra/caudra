@@ -76,6 +76,9 @@ enum Job {
     Open,
     /// Names the features of an `.xlsx` workbook a save would drop. Takes the workbook.
     Inspect,
+    /// Names the features of an `.xlsx` workbook a save from the web viewer over it would drop,
+    /// and refuses one the viewer was shown a read-only copy of. Takes the workbook.
+    Replace,
     /// Saves a web viewer's workbook in the engine's encoding as `.xlsx`. Takes the encoding.
     Save,
     /// Runs an agent's `sheet` call. Takes the workbook, then the version the call started from
@@ -88,11 +91,12 @@ enum Job {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Answer {
-    /// The features the encoding leaves out, and why a save of the workbook would be refused.
-    /// Gives the encoding.
+    /// The features the encoding leaves out, why a save of the workbook would be refused, and why
+    /// the encoding is a read-only copy. Gives the encoding.
     Opened {
         dropped: Vec<String>,
         save_refused: Option<SheetError>,
+        read_only: Option<String>,
     },
     /// The features a save would drop.
     Inspected(Vec<String>),
@@ -115,6 +119,9 @@ pub struct Opened {
     /// Why a save of the workbook as it is would be refused: a formula a save would write past
     /// Excel's limits.
     pub save_refused: Option<SheetError>,
+    /// What the encoding leaves out, as the viewer shows it, when it is a read-only copy with
+    /// values in place of formulas past what the viewer's engine takes.
+    pub read_only: Option<String>,
 }
 
 impl Engine {
@@ -134,13 +141,24 @@ impl Engine {
                 Answer::Opened {
                     dropped,
                     save_refused,
+                    read_only,
                 },
                 Some(encoded),
             ) => Ok(Opened {
                 encoded,
                 dropped,
                 save_refused,
+                read_only,
             }),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The features of `xlsx` a save from the web viewer over it would drop, once its archive
+    /// passed the bounds, refused while it holds formulas past what the viewer's engine takes.
+    pub fn replace(&self, xlsx: &[u8]) -> Result<Vec<String>, SheetError> {
+        match self.run(Job::Replace, &[xlsx], &never)? {
+            (Answer::Inspected(dropped), None) => Ok(dropped),
             _ => Err(mismatched()),
         }
     }
@@ -245,7 +263,10 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
     match (job, workbooks) {
         (Job::Open, [xlsx]) => {
             let book = Book::load(xlsx)?;
-            let encoded = book.to_bytes();
+            let (encoded, read_only) = match book.browser_copy()? {
+                Some(copy) => (copy.encoded, Some(copy.notice)),
+                None => (book.to_bytes(), None),
+            };
             within_engine_bytes(encoded.len())?;
             let dropped = book.dropped().iter().map(ToString::to_string).collect();
             let save_refused = book.savable().and_then(|()| book.savable_by_viewer()).err();
@@ -253,15 +274,15 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
                 Answer::Opened {
                     dropped,
                     save_refused,
+                    read_only,
                 },
                 Some(encoded),
             ))
         }
-        (Job::Inspect, [xlsx]) => {
-            let dropped = archive::inspect(xlsx)?
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+        (Job::Inspect, [xlsx]) => Ok((Answer::Inspected(inspected(xlsx)?), None)),
+        (Job::Replace, [xlsx]) => {
+            let dropped = inspected(xlsx)?;
+            Book::check_replaceable_by_viewer(xlsx)?;
             Ok((Answer::Inspected(dropped), None))
         }
         (Job::Save, [encoded]) => {
@@ -282,6 +303,14 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
         }
         _ => Err(mismatched()),
     }
+}
+
+/// The features of `xlsx` a save would drop, once its archive passed the bounds.
+fn inspected(xlsx: &[u8]) -> Result<Vec<String>, SheetError> {
+    Ok(archive::inspect(xlsx)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// `book` as an `.xlsx` file the bounds let open again, refused first, naming the formula, while a

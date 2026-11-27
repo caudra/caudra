@@ -4,12 +4,17 @@
 use std::io::{Cursor, Read, Write};
 use std::time::Duration;
 
+use ironcalc::base::Model;
+use ironcalc::base::cf_types::{CfRule, ConditionalFormatting};
+use ironcalc::base::types::{DefinedName, Dxf};
+use ironcalc::export::save_xlsx_to_writer;
 use serde_json::{Map, Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use super::process::MEBIBYTE;
 use super::{Act, CallJob, LIMITS, Limits};
+use crate::code::sheet::depth::BROWSER_FORMULA_DEPTH;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, at_the_limit};
 use crate::code::sheet::{Book, SheetError, edit};
 
@@ -51,6 +56,26 @@ pub const WRITTEN_TERM_CHARS: usize = 8;
 /// [`QUOTES`] characters more.
 const QUOTED_TERM: &str = "Q1!B3";
 const QUOTES: usize = 2;
+/// The most arguments Excel takes in one function call.
+const MAX_ARGUMENTS: usize = 255;
+/// Sums of [`MAX_ARGUMENTS`] terms in [`summed_in_groups`]: as many as fit within the limit.
+const SUM_GROUPS: usize = 5;
+const LOCALE: &str = "en";
+const TIMEZONE: &str = "UTC";
+const DEEP: &str = "Deep";
+/// A LAMBDA that calls itself until its argument comes down to 0, as a file holds it.
+const DEEP_FORMULA: &str = "LAMBDA(n,IF(n=0,0,1+Deep(n-1)))";
+pub const SHALLOW: &str = "Shallow";
+const SHALLOW_FORMULA: &str = "LAMBDA(n,n+1)";
+pub const SHALLOW_RULE: &str = "A1>1";
+const FORMATTED: &str = "A1:A4";
+/// The argument [`past_the_viewer`] calls `Deep` and `Shallow` with.
+pub const DEEP_CALLS: u32 = 3;
+/// The rows of the array formula [`past_the_viewer`] holds in B1.
+pub const SPILLED: i32 = 2;
+/// What a notice of the formulas [`past_the_viewer`] holds names.
+pub const PAST_THE_VIEWER: &str =
+    "the defined name Deep, Q1!A1, Q1!B1, Q1!A3, the conditional format on Q1!A1:A4";
 
 /// A new workbook of one empty sheet, [`SHEET`].
 pub fn created() -> Vec<u8> {
@@ -107,6 +132,80 @@ pub fn crowded(xlsx: &[u8]) -> Vec<u8> {
     with_rows(xlsx, &rows)
 }
 
+/// `1+1+…`, `terms` of them, which weighs `terms`.
+fn ones(terms: u32) -> String {
+    vec!["1"; terms as usize].join("+")
+}
+
+/// A workbook of [`SHEET`] with `names`, each formula as a file holds it, and `formats`, each a
+/// range and the formula of a rule over it, and `cells`, as IronCalc saves it.
+fn modeled(
+    cells: &[(i32, i32, String)],
+    names: &[(&str, &str)],
+    formats: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut model = Model::new_empty(PATH, LOCALE, TIMEZONE, LOCALE).unwrap();
+    model.rename_sheet_by_index(0, SHEET).unwrap();
+    let mut workbook = model.workbook.clone();
+    workbook
+        .defined_names
+        .extend(names.iter().map(|(name, formula)| DefinedName {
+            name: (*name).to_owned(),
+            formula: (*formula).to_owned(),
+            sheet_id: None,
+        }));
+    workbook.styles.dxfs.push(Dxf::default());
+    workbook.worksheets[0]
+        .conditional_formatting
+        .extend(formats.iter().zip(1..).map(|((range, formula), priority)| {
+            ConditionalFormatting {
+                range: (*range).to_owned(),
+                cf_rule: CfRule::Formula {
+                    formula: (*formula).to_owned(),
+                    dxf_id: 0,
+                    stop_if_true: false,
+                },
+                priority,
+            }
+        }));
+    let mut model = Model::from_workbook(workbook, LOCALE).unwrap();
+    for (row, column, input) in cells {
+        model
+            .set_user_input(0, *row, *column, input.clone())
+            .unwrap();
+    }
+    model.evaluate();
+    save_xlsx_to_writer(&model, Cursor::new(Vec::new()))
+        .unwrap()
+        .into_inner()
+}
+
+/// Formulas past what the web viewer's engine takes, each beside one within it, on [`SHEET`]: a
+/// sum one term past [`BROWSER_FORMULA_DEPTH`] in A1 and one at it in A2, a call of the defined
+/// name `Deep`, which calls itself, in A3 and of `Shallow` in A4, an array formula past the bound
+/// that fills B1:B2, and a conditional format over A1:A4 past it before one within it.
+pub fn past_the_viewer() -> Vec<u8> {
+    let past = ones(BROWSER_FORMULA_DEPTH + 1);
+    modeled(
+        &[
+            (1, 1, format!("={past}")),
+            (2, 1, format!("={}", ones(BROWSER_FORMULA_DEPTH))),
+            (3, 1, format!("={DEEP}({DEEP_CALLS})")),
+            (4, 1, format!("={SHALLOW}({DEEP_CALLS})")),
+            (1, 2, format!("=SEQUENCE({SPILLED})+{past}")),
+        ],
+        &[(DEEP, DEEP_FORMULA), (SHALLOW, SHALLOW_FORMULA)],
+        &[(FORMATTED, &format!("{past}>0")), (FORMATTED, SHALLOW_RULE)],
+    )
+}
+
+/// A workbook whose A1 calls the defined name `Deep`, which calls itself `calls` deep, as another
+/// program saved it without computing it.
+pub fn recursing(calls: u32) -> Vec<u8> {
+    let named = modeled(&[], &[(DEEP, DEEP_FORMULA)], &[]);
+    with_sheet(&named, &format!("<c r=\"A1\"><f>{DEEP}({calls})</f></c>"))
+}
+
 /// `=Q1!B3+Q1!B3…`, `terms` of them.
 pub fn summed(terms: usize) -> String {
     format!("={}", vec![QUOTED_TERM; terms].join("+"))
@@ -130,6 +229,17 @@ pub fn written_past_the_limit() -> SheetError {
         at: format!("{SHEET}!A1"),
         chars: MAX_FORMULA_CHARS + terms * QUOTES,
     }
+}
+
+/// `=SUM(Q1!B3,…)+SUM(…)…`, [`SUM_GROUPS`] sums of [`MAX_ARGUMENTS`] terms each, and why a save
+/// is refused while A1 holds it: within the limit as typed and within what the web viewer's engine
+/// takes, past the limit as a save writes it.
+pub fn summed_in_groups() -> (String, SheetError) {
+    let group = format!("SUM({})", vec![QUOTED_TERM; MAX_ARGUMENTS].join(","));
+    let formula = format!("={}", vec![group; SUM_GROUPS].join("+"));
+    let chars = formula.len() - 1 + SUM_GROUPS * MAX_ARGUMENTS * QUOTES;
+    let at = format!("{SHEET}!A1");
+    (formula, SheetError::FormulaWrittenTooLong { at, chars })
 }
 
 /// `xlsx` with its first sheet's part replaced by one holding `cells`, a row of `<c>` elements.

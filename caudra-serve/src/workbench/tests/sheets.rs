@@ -5,7 +5,7 @@ use std::os::unix::fs::symlink;
 
 use caudra_agent::code::sheet::book::{Book, CellInput};
 use caudra_agent::code::sheet::engine::testing::{
-    holding, quoted_at_the_limit, written_past_the_limit,
+    PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
 use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
@@ -23,7 +23,8 @@ use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
 use crate::test_server::Reply;
 use crate::workbench::sheets::{
-    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN,
+    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER,
+    SHEET_SAVE_REFUSED_HEADER, TAKEN,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -269,15 +270,17 @@ fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
     assert_eq!(fs::read(&file).unwrap(), xlsx);
 }
 
-/// A workbook holding a formula a save writes past Excel's limits reaches the engine with why a
-/// save is refused, and a save that still holds the formula is refused for that reason.
+/// A workbook holding a formula a save writes past Excel's limits, and the viewer's engine takes,
+/// reaches the engine with why a save is refused, and a save that still holds the formula is
+/// refused for that reason.
 #[test]
 fn a_workbook_a_save_would_refuse_reaches_the_engine_with_why() {
     let fixture = Fixture::new();
     let file = fixture.root.path().join(BOOK);
-    let xlsx = holding(&quoted_at_the_limit());
+    let (formula, refusal) = summed_in_groups();
+    let xlsx = holding(&formula);
     fs::write(&file, &xlsx).unwrap();
-    let refusal = written_past_the_limit().to_string();
+    let refusal = refusal.to_string();
 
     let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
 
@@ -293,6 +296,37 @@ fn a_workbook_a_save_would_refuse_reaches_the_engine_with_why() {
     );
     assert!(reply.body.contains(&refusal), "{}", reply.body);
     assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+/// A workbook with formulas past what the viewer's engine takes reaches it as a read-only copy
+/// with a notice naming them, and a save of that copy over the file is refused, naming them too.
+#[test]
+fn a_workbook_past_the_viewers_engine_reaches_it_read_only_and_no_save_replaces_it() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = past_the_viewer();
+    fs::write(&file, &xlsx).unwrap();
+
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+
+    assert_eq!(opened.status, StatusCode::OK);
+    let notice: String = form_urlencoded::parse(opened.headers[SHEET_READ_ONLY_HEADER].as_bytes())
+        .map(|(text, _)| text.into_owned())
+        .collect();
+    assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
+    let reply = save(&fixture, BOOK, &hash(&xlsx), opened.body);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    let refusal = SheetError::ViewerReadOnly(PAST_THE_VIEWER.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+#[test]
+fn a_workbook_the_viewers_engine_takes_reaches_it_without_a_notice() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(BOOK), workbook()).unwrap();
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+    assert_eq!(opened.headers[SHEET_READ_ONLY_HEADER], "");
 }
 
 /// A save checks the file before the engine reads the body, so a body it cannot read never hides

@@ -74,6 +74,8 @@ const UNCAPPED: &str = "it could not cap its memory through a job of its own";
 /// What Rust's allocator writes to standard error before it aborts on a failed allocation, as
 /// one past the memory cap fails.
 const ALLOCATION_FAILED: &[u8] = b"memory allocation of ";
+/// What Rust writes to standard error before it ends a process whose thread ran out of stack.
+const STACK_OVERFLOWED: &[u8] = b"has overflowed its stack";
 /// The status a Windows process ends with when Rust's abort ends it, as every fail-fast exit
 /// does: `STATUS_STACK_BUFFER_OVERRUN`.
 #[cfg(windows)]
@@ -395,6 +397,9 @@ fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits
     if out_of_memory(status, stderr) {
         return SheetError::MemoryLimit(limits.memory / MEBIBYTE);
     }
+    if overflowed(status, stderr) {
+        return SheetError::StackOverflow;
+    }
     match error {
         FrameError::Stamp(_) => SheetError::Restart,
         error => SheetError::EngineFailed(format!("{error}, and it exited with {status}")),
@@ -407,6 +412,15 @@ fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
         && stderr
             .windows(ALLOCATION_FAILED.len())
             .any(|window| window == ALLOCATION_FAILED)
+}
+
+/// Whether an engine ended on running out of stack, as a formula IronCalc recurses on too deep
+/// ends it. Rust reports it on standard error first.
+fn overflowed(status: ExitStatus, stderr: &[u8]) -> bool {
+    !status.success()
+        && stderr
+            .windows(STACK_OVERFLOWED.len())
+            .any(|window| window == STACK_OVERFLOWED)
 }
 
 /// Whether Rust's abort ended an engine, which it does with `SIGABRT` on Linux and macOS.
@@ -642,6 +656,18 @@ mod tests {
                 out_of_memory(ExitStatus::from_raw(status), stderr),
                 expected
             );
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test_case(Signal::ABORT.as_raw(), STACK_OVERFLOWED, true ; "an_abort_on_a_stack_overflow")]
+        #[test_case(Signal::ABORT.as_raw(), ALLOCATION_FAILED, false ; "an_abort_on_a_failed_allocation")]
+        #[test_case(0, STACK_OVERFLOWED, false ; "a_success_that_printed_it")]
+        fn only_an_engine_that_ended_on_a_stack_overflow_overflowed(
+            status: i32,
+            stderr: &[u8],
+            expected: bool,
+        ) {
+            assert_eq!(overflowed(ExitStatus::from_raw(status), stderr), expected);
         }
     }
 

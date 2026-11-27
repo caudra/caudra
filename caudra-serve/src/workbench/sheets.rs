@@ -34,6 +34,10 @@ pub(crate) const SHEET_DROPPED_HEADER: HeaderName =
 /// a save would write past Excel's limits.
 pub(crate) const SHEET_SAVE_REFUSED_HEADER: HeaderName =
     HeaderName::from_static("x-caudra-sheet-save-refused");
+/// Why the encoding is a read-only copy, form-encoded, empty when it is not: what the copy holds
+/// as values in place of formulas past what the viewer's engine takes.
+pub(crate) const SHEET_READ_ONLY_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-read-only");
 const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
@@ -47,6 +51,7 @@ pub(crate) struct Converted {
     hash: String,
     dropped: String,
     save_refused: String,
+    read_only: String,
 }
 
 impl IntoResponse for Converted {
@@ -58,6 +63,7 @@ impl IntoResponse for Converted {
                 (SHEET_HASH_HEADER, self.hash),
                 (SHEET_DROPPED_HEADER, self.dropped),
                 (SHEET_SAVE_REFUSED_HEADER, self.save_refused),
+                (SHEET_READ_ONLY_HEADER, self.read_only),
             ],
             self.bytes,
         )
@@ -84,11 +90,19 @@ pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
         dropped: opened.dropped.join(DROPPED_SEPARATOR),
         save_refused: opened
             .save_refused
-            .map(|refusal| {
-                form_urlencoded::byte_serialize(refusal.to_string().as_bytes()).collect()
-            })
+            .map(|refusal| form_encoded(&refusal.to_string()))
+            .unwrap_or_default(),
+        read_only: opened
+            .read_only
+            .as_deref()
+            .map(form_encoded)
             .unwrap_or_default(),
     })
+}
+
+/// `text` as a header carries it.
+fn form_encoded(text: &str) -> String {
+    form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
 /// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
@@ -104,7 +118,9 @@ pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
         | SheetError::FormulaWrittenTooLong { .. }
         | SheetError::FormulaTooDeep(_)
         | SheetError::TimeLimit(_)
-        | SheetError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        | SheetError::MemoryLimit(_)
+        | SheetError::StackOverflow => StatusCode::PAYLOAD_TOO_LARGE,
+        SheetError::ViewerReadOnly(_) => StatusCode::CONFLICT,
         SheetError::Io(_) | SheetError::EngineFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         SheetError::Busy | SheetError::Restart => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
@@ -134,11 +150,12 @@ pub(super) async fn sheet(
 }
 
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
-/// over the file whose hash is `expected_hash`, unless the file has features the engine drops,
-/// or, without one, as a new file and the folders above it, never replacing an entry there.
-/// It checks the file first, runs the engine's jobs with no claim on the worktree, and writes
-/// only while the file still holds the bytes it read. A worktree still busy after the wait
-/// answers 503, which the viewer retries, where other routes answer 409.
+/// over the file whose hash is `expected_hash`, unless the file has features the engine drops or
+/// formulas past what the viewer's engine takes, or, without one, as a new file and the folders
+/// above it, never replacing an entry there. It checks the file first, runs the engine's jobs
+/// with no claim on the worktree, and writes only while the file still holds the bytes it read.
+/// A worktree still busy after the wait answers 503, which the viewer retries, where other routes
+/// answer 409.
 pub(super) async fn save(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -161,7 +178,7 @@ pub(super) async fn save(
     let (xlsx, original) = spawn_blocking(move || {
         let engine = Engine::current();
         if let Some(original) = &original {
-            let dropped = engine.inspect(original, &|| false).map_err(refused)?;
+            let dropped = engine.replace(original).map_err(refused)?;
             if !dropped.is_empty() {
                 let features = dropped.join(DROPPED_SEPARATOR);
                 return Err(ApiError::new(

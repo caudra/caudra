@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::testing::{
-    PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, quoted_at_the_limit, set, slow,
-    summed, with_rows, with_sheet, written_past_the_limit,
+    PAST_THE_VIEWER, PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, past_the_viewer,
+    quoted_at_the_limit, recursing, set, slow, summed, with_rows, with_sheet,
+    written_past_the_limit,
 };
 #[cfg(any(target_os = "linux", windows))]
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
@@ -34,6 +35,9 @@ const OTHER_BUILD: &str = "caudra/0.0.1 (linux; x86_64; 0000000)";
 /// What IronCalc prints for a cell of a type it does not read.
 const PRINTED: &[u8] = b"Invalid type (d) in Q1!A1";
 const DATED_CELL: &str = "<c r=\"A1\" t=\"d\"><v>2024-01-31T00:00:00</v></c>";
+/// Calls of a LAMBDA that calls itself far past what the engine's stack holds: a release build's
+/// overflowed at 17,032.
+const PAST_THE_STACK: u32 = 100_000;
 /// More than a pipe holds unless its reader enlarged it.
 #[cfg(target_os = "linux")]
 const PAST_A_PIPE: usize = 4 * 1024 * 1024;
@@ -344,6 +348,38 @@ fn an_engine_that_ends_without_an_answer_fails_the_job() {
     assert!(
         message.starts_with(&frame::FrameError::Missing.to_string()),
         "{message}"
+    );
+}
+
+/// A workbook with formulas past what the web viewer's engine takes opens for it as a read-only
+/// copy that names them, and a save from the viewer over it is refused naming them too.
+#[test]
+fn a_workbook_past_the_web_viewers_engine_opens_read_only_and_refuses_its_saves() {
+    let engine = Engine::Entry(LIMITS);
+    let xlsx = past_the_viewer();
+    let notice = engine.open(&xlsx).unwrap().read_only.unwrap();
+    assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
+    assert_eq!(
+        engine.replace(&xlsx).unwrap_err(),
+        SheetError::ViewerReadOnly(PAST_THE_VIEWER.to_owned())
+    );
+}
+
+#[test]
+fn a_workbook_the_web_viewers_engine_takes_opens_and_saves_as_it_is() {
+    let engine = Engine::Entry(LIMITS);
+    let created = created();
+    assert_eq!(engine.open(&created).unwrap().read_only, None);
+    assert_eq!(engine.replace(&created).unwrap(), Vec::<String>::new());
+}
+
+/// A formula IronCalc recurses on past the engine's stack ends the engine without an answer, and
+/// the refusal names the cause.
+#[test]
+fn a_formula_recursing_past_the_engines_stack_is_refused_naming_it() {
+    assert_eq!(
+        Engine::Entry(LIMITS).open(&recursing(PAST_THE_STACK)).err(),
+        Some(SheetError::StackOverflow)
     );
 }
 

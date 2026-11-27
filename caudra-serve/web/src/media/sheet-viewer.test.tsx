@@ -21,7 +21,7 @@ import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
-import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
+import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
 import { DATA_NOTE } from "@/sheet/ask"
 import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -48,6 +48,7 @@ import {
   ON_A_PHONE,
   OPEN,
   READ_ONLY,
+  READ_ONLY_COPY,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
@@ -78,6 +79,7 @@ const EXISTS = "A file is already there."
 /** Why the server refuses to save the workbook while it holds a formula too long to save. */
 const SAVE_REFUSAL = "the formula in Q1!A1 is 9359 characters as a save writes it, longer than 8192, Excel's limit for one formula"
 const PAYLOAD_TOO_LARGE = 413
+const READ_ONLY_NOTICE = "These formulas nest or recurse too deeply for the browser's spreadsheet engine: Q1!A1."
 const SETTLE_ROUNDS = 50
 const SESSION = "s"
 const PROMPT = "p"
@@ -201,6 +203,7 @@ class Disk {
   readonly hashes = new Map<string, string>()
   dropped = ""
   saveRefused = ""
+  readOnly = ""
   private versions = 1
   private held: Promise<void> | null = null
 
@@ -250,7 +253,12 @@ class Disk {
       this.reads.push(`${url.pathname}${url.search}`)
       return file
         ? new Response(new Uint8Array(file.bytes), {
-            headers: { [SHEET_HASH_HEADER]: file.hash, [SHEET_DROPPED_HEADER]: this.dropped, [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(this.saveRefused) },
+            headers: {
+              [SHEET_HASH_HEADER]: file.hash,
+              [SHEET_DROPPED_HEADER]: this.dropped,
+              [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(this.saveRefused),
+              [SHEET_READ_ONLY_HEADER]: encodeURIComponent(this.readOnly),
+            },
           })
         : new Response(SERVER_ERROR, { status: 404 })
     }
@@ -291,6 +299,7 @@ const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
 const kept = () => document.querySelector('[data-testid="sheet-kept"]')
 const refusedSave = () => document.querySelector('[data-testid="sheet-save-refused"]')?.textContent
+const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-only"]')?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
 
@@ -744,6 +753,18 @@ test("a workbook the server would refuse to save says why and stays editable, a 
   await settle()
   expect([refusedSave(), status()]).toEqual([undefined, SAVED])
   expect(disk.files.get(BOOK)?.bytes).toEqual([...LOADED, 7])
+})
+
+test("a read-only copy of a workbook past the browser's engine says why in place of why a save is refused, and never saves", async () => {
+  const disk = new Disk()
+  disk.readOnly = READ_ONLY_NOTICE
+  disk.saveRefused = SAVE_REFUSAL
+  await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+
+  expect([status(), readOnlyNotice(), refusedSave(), canEdit()]).toEqual([READ_ONLY_COPY, READ_ONLY_NOTICE, undefined, false])
+  expect(disk.saves).toEqual([])
 })
 
 test.each<[string, (disk: Disk) => void, string]>([

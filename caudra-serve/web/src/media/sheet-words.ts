@@ -2,6 +2,7 @@
  * loading IronCalc. */
 export const LOADING_WORKBOOK = "Loading workbook…"
 export const READ_ONLY = "Read-only"
+export const READ_ONLY_COPY = "Read-only copy"
 export const STORED_VERSION = "Read-only: a stored version"
 export const ON_A_PHONE = "Read-only on a phone"
 export const SHOWN_WITHOUT = "Shown without"
