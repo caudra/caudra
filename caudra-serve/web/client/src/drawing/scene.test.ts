@@ -221,8 +221,9 @@ test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))(
   const result = opened(padded)
   if (limitCase.total !== undefined) {
     const images = drawnImages(elements, files)
-    const file = fileBytesOf(sizeOf(padded), whitespaceOutsideStrings(padded), files)
-    expect(drawingWork(elements, "images" in images ? images.images : new Map(), file, DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
+    const drawn = "images" in images ? images : { images: new Map(), unshown: new Set<string>() }
+    const file = fileBytesOf(sizeOf(padded), whitespaceOutsideStrings(padded), files, drawn.unshown)
+    expect(drawingWork(elements, drawn.images, file, DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
   }
   if (limitCase.expect !== OPENS) {
     if (!("refused" in result)) throw new Error("the file opened")
@@ -562,6 +563,22 @@ test.each([
   expect(Object.keys(result.scene.files)).toEqual([])
   expect(omissions(result.leftOut)).toEqual([leftOutText(kind, 2)])
   expect(readOnlyReasons(result)).toEqual([leftOutText(kind, 2)])
+})
+
+test("the file's size prices the data URL of each image the gate reads but does not draw, and leaves out the URLs it draws, never reads, or no element names", () => {
+  const unread = "data:image/png;base64,AAAAAAAAAAAAAAAA"
+  const large = `data:image/png;base64,${APNG_FRAME_PAST_CANVAS.toString("base64")}`
+  const address = "https://example.com/photo.png"
+  const files = {
+    photo: { ...HELD_IMAGE, dataURL: unread },
+    large: { ...HELD_IMAGE, id: "large", dataURL: large },
+    far: { ...HELD_IMAGE, id: "far", dataURL: address },
+    shown: { ...HELD_IMAGE, id: "shown" },
+    unnamed: { ...HELD_IMAGE, id: "unnamed", dataURL: unread },
+  }
+  const elements = [PICTURE, ...["large", "far", "shown"].map((id) => ({ ...PICTURE, id, fileId: id }))]
+  const text = drawing(elements, { files })
+  expect(scene(text).scene.file).toEqual({ tokens: sizeOf(text) - whitespaceOutsideStrings(text) - address.length - PNG_URL.length - unread.length, whitespace: whitespaceOutsideStrings(text) })
 })
 
 test("a deleted image needs no file", () => {

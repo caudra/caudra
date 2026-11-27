@@ -296,7 +296,7 @@ function opened(text: string, size: number): OpenedDrawing {
   const records = isFields(files) ? files : {}
   const images = drawnImages(elements, records)
   if ("refused" in images) return images
-  const file = fileBytesOf(size, scan, records)
+  const file = fileBytesOf(size, scan, records, images.unshown)
   const work = drawingWork(elements, images.images, file, DRAWING_LIMITS.pixels)
   if (!withinWork(work.total)) return { refused: `${TOO_COMPLEX} ${work.largest}` }
   const shown = elements.filter((element) => !element.isDeleted)
@@ -326,9 +326,10 @@ export function overBudget({ elements, images, file }: DrawingScene, pixels: num
 
 /** The bytes of a file of `size` bytes that cost time to parse, `whitespace` of them whitespace
  * outside strings, which parses at a price of its own. A data URL among its `files`' records parses at
- * little cost, so its length, in UTF-16 units, is left out. */
-export function fileBytesOf(size: number, whitespace: number, files: Fields): FileBytes {
-  const outsideURLs = Object.values(files).reduce<number>((bytes, record) => bytes - (isFields(record) && typeof record.dataURL === "string" ? record.dataURL.length : 0), size)
+ * little cost, so its length, in UTF-16 units, is left out, unless its record is one of `unshown`,
+ * which the gate decodes and reads without drawing, at a cost its bytes bound. */
+export function fileBytesOf(size: number, whitespace: number, files: Fields, unshown: ReadonlySet<string>): FileBytes {
+  const outsideURLs = Object.entries(files).reduce<number>((bytes, [id, record]) => bytes - (isFields(record) && typeof record.dataURL === "string" && !unshown.has(id) ? record.dataURL.length : 0), size)
   return { tokens: outsideURLs - whitespace, whitespace }
 }
 
@@ -517,13 +518,15 @@ function reroutedArrow(elements: readonly Fields[]): string | null {
 }
 
 /** The images the drawn image elements name that a picture draws, each a `data:` URL typed as its
- * bytes are, its size and the elements that show it, and how many elements show as empty boxes for
- * each reason; or why a crop keeps the drawing from opening. Each file is read once, in the order
- * elements first name them, which is the order they take the drawing's pixels in. */
-export function drawnImages(elements: readonly Fields[], files: Fields): { files: Record<string, ImageFile>; images: Map<string, DrawnImage>; gaps: Map<ImageGap, number> } | { refused: string } {
+ * bytes are, its size and the elements that show it, the ids of the `data:` URLs read that it does
+ * not draw, and how many elements show as empty boxes for each reason; or why a crop keeps the
+ * drawing from opening. Each file is read once, in the order elements first name them, which is the
+ * order they take the drawing's pixels in. */
+export function drawnImages(elements: readonly Fields[], files: Fields): { files: Record<string, ImageFile>; images: Map<string, DrawnImage>; unshown: Set<string>; gaps: Map<ImageGap, number> } | { refused: string } {
   const read = new Map<string, { gap: ImageGap } | { file: ImageFile; size: ImageSize }>()
   const dictionary: Record<string, ImageFile> = Object.create(null)
   const images = new Map<string, DrawnImage>()
+  const unshown = new Set<string>()
   const gaps = new Map<ImageGap, number>()
   let pixels = 0
   for (const element of elements) {
@@ -537,7 +540,7 @@ export function drawnImages(elements: readonly Fields[], files: Fields): { files
         pixels += image.size.width * image.size.height
         dictionary[id] = image.file
         images.set(id, { size: image.size, elements: 0 })
-      }
+      } else if (image.gap !== "elsewhere") unshown.add(id)
     }
     if ("gap" in image) {
       gaps.set(image.gap, (gaps.get(image.gap) ?? 0) + 1)
@@ -547,7 +550,7 @@ export function drawnImages(elements: readonly Fields[], files: Fields): { files
     const shown = images.get(id)
     if (shown) shown.elements++
   }
-  return { files: dictionary, images, gaps }
+  return { files: dictionary, images, unshown, gaps }
 }
 
 /** The image the file holds under `id`, once `pixels` are taken by images before it, or why it
