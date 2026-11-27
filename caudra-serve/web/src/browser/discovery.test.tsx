@@ -44,6 +44,7 @@ const page = (id: string): Tab => ({
   dialog: null,
   fileChooser: null,
   driving: null,
+  blocked: 0,
 })
 
 const news = (pages: string[]): BrowserNews => ({

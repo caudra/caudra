@@ -22,10 +22,11 @@ workspace = true
 aho-corasick = { version = "1" }
 anstream = { version = "1" }
 anyhow = { version = "1" }
+arrayvec = { version = "0.7" }
 bit-set-a6292c17cd707f01 = { package = "bit-set", version = "0.11" }
 bit-set-c38e5c1d305a1b54 = { package = "bit-set", version = "0.8" }
 bit-vec = { version = "0.10" }
-bitflags = { version = "2", default-features = false, features = ["std"] }
+bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
@@ -61,6 +62,7 @@ hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
+idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 itertools = { version = "0.14" }
@@ -124,10 +126,11 @@ zlib-rs = { version = "0.6" }
 aho-corasick = { version = "1" }
 anstream = { version = "1" }
 anyhow = { version = "1" }
+arrayvec = { version = "0.7" }
 bit-set-a6292c17cd707f01 = { package = "bit-set", version = "0.11" }
 bit-set-c38e5c1d305a1b54 = { package = "bit-set", version = "0.8" }
 bit-vec = { version = "0.10" }
-bitflags = { version = "2", default-features = false, features = ["std"] }
+bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
@@ -166,6 +169,7 @@ hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
+idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 itertools = { version = "0.14" }

@@ -642,6 +642,7 @@ test("browser download asks for consent and shows progress without downloading",
         running: false,
         devtools: false,
         profile: null,
+        filterLists: [],
         tabs: [],
         install: installed
           ? { state: "downloading", version: "test", received: 10485760, total: 104857600 }

@@ -4,11 +4,12 @@ use std::env;
 use std::io::Write;
 
 use caudra_serve::{
-    browser_profiles, create_browser_profile, delete_browser_profile, use_browser_profile,
+    browser_profiles, create_browser_profile, delete_browser_profile,
+    set_browser_profile_filter_lists, use_browser_profile,
 };
 use caudra_storage::StateDir;
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, eyre};
 
 use super::message::local_time;
 use crate::cli::{BrowserAction, BrowserProfileAction};
@@ -19,6 +20,8 @@ const DELETED: &str = "Deleted browser profile";
 const USES: &str = "The project now uses browser profile";
 const USES_OWN: &str = "The project now uses its own browser profile";
 const RUNNING: &str = "running";
+const NO_SUCH_PROFILE: &str = "No named browser profile";
+const NO_FILTER_LISTS: &str = "The profile has no filter lists";
 const SEPARATOR: &str = ", ";
 
 pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
@@ -66,6 +69,24 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
             match name {
                 Some(name) => writeln!(out, "{USES} {name}")?,
                 None => writeln!(out, "{USES_OWN}")?,
+            }
+        }
+        BrowserProfileAction::Filters { name, add, remove } => {
+            let mut lists = browser_profiles(&state)?
+                .into_iter()
+                .find(|profile| profile.name == name)
+                .map(|profile| profile.filter_lists)
+                .ok_or_else(|| eyre!("{NO_SUCH_PROFILE} {name}"))?;
+            if !add.is_empty() || !remove.is_empty() {
+                lists.retain(|list| !remove.contains(list));
+                lists.extend(add);
+                lists = set_browser_profile_filter_lists(&state, &name, lists)?.filter_lists;
+            }
+            if lists.is_empty() {
+                writeln!(out, "{NO_FILTER_LISTS}")?;
+            }
+            for list in lists {
+                writeln!(out, "{list}")?;
             }
         }
     }

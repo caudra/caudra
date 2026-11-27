@@ -63,6 +63,7 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
         running: false,
         devtools: false,
         profile: null,
+        filterLists: [],
         tabs: [],
         install: { state: "idle" },
       },

@@ -1,5 +1,5 @@
 //! The tabs of one running Chromium: what each shows, which project it belongs to, whether it is
-//! incognito, who controls it, its console and network rings, and which windows render. A viewer of any kind attaches to a tab through
+//! incognito, who controls it, its console and network rings, what its policies blocked, and which windows render. A viewer of any kind attaches to a tab through
 //! [`Browser::attach`], and its input passes [`Browser::claim_for_user`] first.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -7,7 +7,7 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,8 +22,10 @@ use crate::BrowserError;
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, NOT_DRIVEN, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
+use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
+use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
 use crate::wire::{
     ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
@@ -46,6 +48,9 @@ const MAX_UPLOAD_NAME: usize = 200;
 const WINDOW_NORMAL: &str = "normal";
 const WINDOW_MINIMIZED: &str = "minimized";
 const CAPTURE: &str = "Page.captureScreenshot";
+/// How long the tab list waits after a blocked request before it tells of the new count, so a
+/// page that loads many blocked requests tells once.
+const BLOCKED_TELL_AFTER: Duration = Duration::from_millis(250);
 const HTTP_OK: u16 = 200;
 /// How long a capture may take. Chromium never answers one that a main-frame navigation overtakes,
 /// and a navigation that started just before it can hide that from the tab's events.
@@ -154,6 +159,10 @@ pub(crate) struct Tab {
     /// The frames of the page below its main one, which a download names.
     frames: HashSet<String>,
     pub(crate) codrive: CoDrive,
+    /// Requests its policies blocked since the main frame last navigated.
+    blocked: u64,
+    /// Whether its requests pause for its policies.
+    intercepting: bool,
 }
 
 pub(crate) struct Request {
@@ -201,6 +210,8 @@ impl Tab {
             sources: Sources::default(),
             frames: HashSet::new(),
             codrive: CoDrive::default(),
+            blocked: 0,
+            intercepting: false,
         }
     }
 
@@ -219,6 +230,7 @@ impl Tab {
             dialog: self.dialog.clone(),
             file_chooser: self.file_chooser.clone(),
             driving: self.codrive.view(),
+            blocked: self.blocked,
         }
     }
 }
@@ -243,6 +255,8 @@ struct Registry {
     claims: HashMap<String, Claim>,
     /// Pages [`Browser::open`] asked for that Chromium has not named yet.
     creating: usize,
+    /// The policy of each browser context that has one of its own, besides the profile's filters.
+    policies: HashMap<String, Arc<dyn RequestPolicy>>,
 }
 
 impl Registry {
@@ -306,6 +320,21 @@ impl Registry {
         }
         self.contexts.insert(context.clone(), ContextUse::Disposed);
         Some(context)
+    }
+
+    /// The id of the browser context tab `tab` is in.
+    fn context_id<'a>(&'a self, tab: &'a Tab) -> Option<&'a str> {
+        match &tab.context {
+            TabContext::Default => self.default_context.as_deref(),
+            TabContext::Incognito(context) => Some(context),
+        }
+    }
+
+    /// The policy of tab `tab`'s browser context.
+    fn context_policy(&self, tab: &Tab) -> Option<&dyn RequestPolicy> {
+        self.context_id(tab)
+            .and_then(|context| self.policies.get(context))
+            .map(|policy| policy.as_ref())
     }
 
     /// Makes `id` project `project`'s active tab; whether it was another before.
@@ -425,6 +454,10 @@ pub struct Browser {
     files: Files,
     flavor: Flavor,
     process: Mutex<Option<Process>>,
+    /// The profile's filter engine, which its supervisor may change while the browser runs.
+    filters: watch::Receiver<Option<Arc<FilterEngine>>>,
+    /// Set while a tab list that tells of blocked requests waits to go out.
+    blocked_due: AtomicBool,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -440,6 +473,7 @@ impl Browser {
         events: broadcast::Sender<Arc<ServerMessage>>,
         files: Files,
         flavor: Flavor,
+        filters: watch::Receiver<Option<Arc<FilterEngine>>>,
     ) -> Result<Arc<Self>, BrowserError> {
         let Launched { child, cdp } = launched;
         let browser = Arc::new(Self {
@@ -450,6 +484,8 @@ impl Browser {
             files,
             flavor,
             process: Mutex::new(Some(Process { child, _lock: lock })),
+            filters,
+            blocked_due: AtomicBool::new(false),
         });
         if let Err(error) = browser.prepare().await {
             browser.reap().await;
@@ -472,6 +508,7 @@ impl Browser {
                 watcher.on_browser_event(&event);
             }
         });
+        tokio::spawn(Arc::clone(self).intercept_as_filters_change());
         let targets = cdp.call("Target.getTargets", json!({}), None).await?;
         let first_pages: Vec<&Value> = targets["targetInfos"]
             .as_array()
@@ -949,9 +986,11 @@ impl Browser {
 
     /// Remembers that the caller disposed browser context `id`, so none of its pages becomes a tab.
     pub(crate) fn retire_context(&self, id: &str) {
-        locked(&self.registry)
+        let mut registry = locked(&self.registry);
+        registry
             .contexts
             .insert(id.to_owned(), ContextUse::Disposed);
+        registry.policies.remove(id);
     }
 
     /// A new incognito context, whose pages are tabs and download into a directory of its own.
@@ -1000,6 +1039,7 @@ impl Browser {
             registry
                 .contexts
                 .insert(id.to_owned(), ContextUse::Disposed);
+            registry.policies.remove(id);
             let incognito = TabContext::Incognito(id.to_owned());
             registry
                 .downloads
@@ -1166,9 +1206,18 @@ impl Browser {
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": PAGE_SCRIPT, "worldName": PAGE_WORLD, "runImmediately": true }),
             ),
+            (
+                "Runtime.addBinding",
+                json!({ "name": COSMETIC_BINDING, "executionContextName": COSMETIC_WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": COSMETIC_SCRIPT, "worldName": COSMETIC_WORLD, "runImmediately": true }),
+            ),
         ] {
             self.cdp.call(method, params, session).await?;
         }
+        self.sync_interception(&id).await;
         let url = info["url"].as_str().unwrap_or_default();
         if let Some(on) = self
             .with_tab(&id, |tab| tab.sources.stacks_at(url))
@@ -1189,6 +1238,11 @@ impl Browser {
     fn on_tab_event(self: &Arc<Self>, id: &str, event: &Value) {
         let params = &event["params"];
         let method = event["method"].as_str().unwrap_or_default();
+        if method == "Fetch.requestPaused" {
+            self.on_paused(id, params);
+            return;
+        }
+        let mut cosmetic = None;
         let mut tabs_changed = false;
         let mut fetch_favicon = None;
         let mut message = None;
@@ -1224,6 +1278,11 @@ impl Browser {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
+                    if let Some(url) = params["frame"]["url"].as_str() {
+                        url.clone_into(&mut tab.url);
+                    }
+                    tabs_changed = tab.blocked > 0;
+                    tab.blocked = 0;
                 }
                 "Runtime.consoleAPICalled" => {
                     let text: Vec<String> = params["args"]
@@ -1347,6 +1406,15 @@ impl Browser {
                     tabs_changed = tab.title != title;
                     tab.title = title.to_owned();
                 }
+                "Runtime.bindingCalled" if params["name"] == COSMETIC_BINDING => {
+                    cosmetic = params["payload"].as_str().map(|payload| {
+                        (
+                            tab.session.clone(),
+                            params["executionContextId"].clone(),
+                            payload.to_owned(),
+                        )
+                    });
+                }
                 "Runtime.bindingCalled" if params["name"] == SELECTION_BINDING => {
                     message = Some(ServerMessage::Selection {
                         tab: id.to_owned(),
@@ -1361,6 +1429,9 @@ impl Browser {
         }
         if let Some(message) = message {
             self.publish(message);
+        }
+        if let Some((session, context, payload)) = cosmetic {
+            self.answer_cosmetic(&session, &context, &payload);
         }
         if let Some(navigation) = fetch_favicon {
             let browser = Arc::clone(self);
@@ -1381,6 +1452,156 @@ impl Browser {
                 });
             }
         }
+    }
+
+    /// Lets request `params` that tab `id` paused go on, or fails it when a policy blocks it:
+    /// its browser context's own, then the profile's filters. A tab gone meanwhile went with
+    /// its session, and its requests with it.
+    fn on_paused(self: &Arc<Self>, id: &str, params: &Value) {
+        let mut registry = locked(&self.registry);
+        let blocked = {
+            let Some(tab) = registry.tab(id) else {
+                return;
+            };
+            let filters = self.filters.borrow();
+            let policies = registry.context_policy(tab).into_iter().chain(
+                filters
+                    .as_deref()
+                    .map(|engine| engine as &dyn RequestPolicy),
+            );
+            let request = Paused::of(params, id, &tab.url);
+            let request_id = json!({ "requestId": params["requestId"] });
+            match policy::decide(policies, &request) {
+                Verdict::Allow => {
+                    self.cdp
+                        .notify("Fetch.continueRequest", request_id, Some(&tab.session));
+                    false
+                }
+                Verdict::Block(reason) => {
+                    tracing::debug!(tab = id, url = request.url, %reason, "blocked a request");
+                    let mut failed = request_id;
+                    failed["errorReason"] = json!(BLOCKED_BY_CLIENT);
+                    self.cdp
+                        .notify("Fetch.failRequest", failed, Some(&tab.session));
+                    true
+                }
+            }
+        };
+        if blocked && let Some(tab) = registry.tab_mut(id) {
+            tab.blocked += 1;
+            drop(registry);
+            self.tell_blocked_soon();
+        }
+    }
+
+    /// Publishes the tabs [`BLOCKED_TELL_AFTER`] from now, unless that is under way.
+    fn tell_blocked_soon(self: &Arc<Self>) {
+        if self.blocked_due.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let browser = Arc::clone(self);
+        tokio::spawn(async move {
+            time::sleep(BLOCKED_TELL_AFTER).await;
+            browser.blocked_due.store(false, Ordering::Release);
+            browser.publish_tabs();
+        });
+    }
+
+    /// Answers the cosmetic script's report `payload` in execution context `context` of the
+    /// tab's session `session`.
+    fn answer_cosmetic(&self, session: &str, context: &Value, payload: &str) {
+        let engine = self.filters.borrow().clone();
+        if let Some(expression) = cosmetic_answer(engine.as_deref(), payload) {
+            self.cdp.notify(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "contextId": context }),
+                Some(session),
+            );
+        }
+    }
+
+    /// Pauses tab `id`'s requests while a policy holds them, the profile's filters or its
+    /// context's own, and lets them through untouched otherwise.
+    async fn sync_interception(&self, id: &str) {
+        let filtering = self.filters.borrow().is_some();
+        let change = {
+            let mut registry = locked(&self.registry);
+            let wanted = filtering
+                || registry
+                    .tab(id)
+                    .is_some_and(|tab| registry.context_policy(tab).is_some());
+            registry
+                .tab_mut(id)
+                .filter(|tab| tab.intercepting != wanted)
+                .map(|tab| {
+                    tab.intercepting = wanted;
+                    (tab.session.clone(), wanted)
+                })
+        };
+        let Some((session, wanted)) = change else {
+            return;
+        };
+        let (method, params) = match wanted {
+            true => (
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": PATTERN, "requestStage": REQUEST_STAGE }] }),
+            ),
+            false => ("Fetch.disable", json!({})),
+        };
+        if let Err(error) = self.cdp.call(method, params, Some(&session)).await {
+            tracing::debug!(%error, tab = id, method, "could not change what a tab intercepts");
+        }
+    }
+
+    /// Follows the profile's filters to every tab as they change, until the browser closes.
+    async fn intercept_as_filters_change(self: Arc<Self>) {
+        let mut filters = self.filters.clone();
+        loop {
+            tokio::select! {
+                changed = filters.changed() => if changed.is_err() { break },
+                () = self.cdp.closed().cancelled() => break,
+            }
+            let tabs: Vec<String> = locked(&self.registry)
+                .tabs
+                .iter()
+                .map(|tab| tab.id.clone())
+                .collect();
+            for tab in tabs {
+                self.sync_interception(&tab).await;
+            }
+        }
+    }
+
+    /// Holds the requests of browser context `context`'s tabs to `policy` too, before the
+    /// profile's filters, or to the filters alone with `None`. The context's tabs follow at once.
+    pub async fn set_context_policy(&self, context: &str, policy: Option<Arc<dyn RequestPolicy>>) {
+        let tabs: Vec<String> = {
+            let mut registry = locked(&self.registry);
+            match policy {
+                Some(policy) => registry.policies.insert(context.to_owned(), policy),
+                None => registry.policies.remove(context),
+            };
+            registry
+                .tabs
+                .iter()
+                .filter(|tab| registry.context_id(tab) == Some(context))
+                .map(|tab| tab.id.clone())
+                .collect()
+        };
+        for tab in tabs {
+            self.sync_interception(&tab).await;
+        }
+    }
+
+    /// The id of the browser context tab `id` is in.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn context_of_tab(&self, id: &str) -> Option<String> {
+        let registry = locked(&self.registry);
+        registry
+            .tab(id)
+            .and_then(|tab| registry.context_id(tab))
+            .map(str::to_owned)
     }
 
     async fn refresh_history(&self, id: &str) {

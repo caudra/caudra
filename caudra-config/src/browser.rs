@@ -1,15 +1,101 @@
 //! The built-in browser of `caudra serve`. `[browser] executable` names the Chrome or Chromium it
 //! runs instead of the one discovery finds, `allow_unsandboxed` lets it run where Chromium's
-//! sandbox cannot, and `driver` picks who drives `browser.run`.
+//! sandbox cannot, `driver` picks who drives `browser.run`, and `filter_lists` are the lists a new
+//! profile blocks requests with.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::{ConfigError, ConfigField, ConfigValue};
 
 pub const BROWSER_TABLE: &str = "browser";
+pub const EASYLIST: &str = "easylist";
+pub const EASYPRIVACY: &str = "easyprivacy";
+const EASYLIST_URL: &str = "https://easylist.to/easylist/easylist.txt";
+const EASYPRIVACY_URL: &str = "https://easylist.to/easylist/easyprivacy.txt";
+const HTTP: &str = "http";
+const HTTPS: &str = "https";
+pub const FILTER_LIST_INVALID: &str =
+    "is no filter list: name easylist or easyprivacy, an http(s) URL, or an absolute file path";
+
+/// A filter list the built-in browser blocks requests and hides elements with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum FilterList {
+    EasyList,
+    EasyPrivacy,
+    /// Downloaded and refreshed like a preset.
+    Url(Url),
+    /// Read from this machine on each build, never downloaded.
+    File(PathBuf),
+}
+
+impl FilterList {
+    /// Where the list downloads from, `None` for a local file.
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Self::EasyList => Some(EASYLIST_URL),
+            Self::EasyPrivacy => Some(EASYPRIVACY_URL),
+            Self::Url(url) => Some(url.as_str()),
+            Self::File(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` {FILTER_LIST_INVALID}")]
+pub struct FilterListError(pub String);
+
+impl FromStr for FilterList {
+    type Err = FilterListError;
+
+    fn from_str(list: &str) -> Result<Self, Self::Err> {
+        let invalid = || FilterListError(list.to_owned());
+        match list {
+            EASYLIST => return Ok(Self::EasyList),
+            EASYPRIVACY => return Ok(Self::EasyPrivacy),
+            _ => {}
+        }
+        if Path::new(list).is_absolute() {
+            return Ok(Self::File(PathBuf::from(list)));
+        }
+        let url = Url::parse(list).map_err(|_| invalid())?;
+        match url.scheme() {
+            HTTP | HTTPS if url.host().is_some() => Ok(Self::Url(url)),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl TryFrom<String> for FilterList {
+    type Error = FilterListError;
+
+    fn try_from(list: String) -> Result<Self, Self::Error> {
+        list.parse()
+    }
+}
+
+impl From<FilterList> for String {
+    fn from(list: FilterList) -> Self {
+        list.to_string()
+    }
+}
+
+impl fmt::Display for FilterList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EasyList => f.write_str(EASYLIST),
+            Self::EasyPrivacy => f.write_str(EASYPRIVACY),
+            Self::Url(url) => f.write_str(url.as_str()),
+            Self::File(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
 
 /// Who picks each step of `browser.run` and `browser.step`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +128,13 @@ pub struct BrowserConfig {
         choices = ["auto", "decisions", "agent"]
     )]
     pub driver: BrowserDriver,
+    #[config(
+        default = Vec::new(),
+        ty = "string[]",
+        default_doc = "[]",
+        desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
+    )]
+    pub filter_lists: Vec<FilterList>,
 }
 
 impl BrowserConfig {
@@ -53,5 +146,66 @@ impl BrowserConfig {
         if overlay.driver != BrowserDriver::default() {
             self.driver = overlay.driver;
         }
+        if !overlay.filter_lists.is_empty() {
+            self.filter_lists = overlay.filter_lists;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use test_case::test_case;
+    use url::Url;
+
+    use super::{BrowserConfig, FILTER_LIST_INVALID, FilterList, FilterListError};
+
+    const LIST_URL: &str = "https://lists.example/ads.txt";
+    #[cfg(unix)]
+    const LIST_FILE: &str = "/etc/caudra/ads.txt";
+    #[cfg(windows)]
+    const LIST_FILE: &str = r"C:\caudra\ads.txt";
+
+    #[test_case("easylist", Ok(FilterList::EasyList) ; "easylist")]
+    #[test_case("easyprivacy", Ok(FilterList::EasyPrivacy) ; "easyprivacy")]
+    #[test_case(LIST_URL, Ok(FilterList::Url(Url::parse(LIST_URL).unwrap())) ; "url")]
+    #[test_case(LIST_FILE, Ok(FilterList::File(PathBuf::from(LIST_FILE))) ; "absolute_file")]
+    #[test_case("ads.txt", Err(()) ; "relative_file")]
+    #[test_case("ftp://lists.example/ads.txt", Err(()) ; "other_scheme")]
+    #[test_case("EasyList", Err(()) ; "preset_case")]
+    fn a_filter_list_is_a_preset_an_http_url_or_an_absolute_file(
+        list: &str,
+        expected: Result<FilterList, ()>,
+    ) {
+        let parsed = list.parse::<FilterList>();
+        assert_eq!(
+            parsed,
+            expected.map_err(|()| FilterListError(list.to_owned()))
+        );
+        if let Ok(parsed) = parsed {
+            assert_eq!(parsed.to_string(), list);
+        }
+    }
+
+    #[test]
+    fn a_config_naming_no_filter_list_is_refused() {
+        let refused = toml::from_str::<BrowserConfig>("filter_lists = [\"ads.txt\"]").unwrap_err();
+
+        assert!(refused.message().contains(FILTER_LIST_INVALID), "{refused}");
+    }
+
+    #[test]
+    fn a_config_reads_its_filter_lists_in_order() {
+        let config: BrowserConfig =
+            toml::from_str(&format!("filter_lists = [\"easyprivacy\", \"{LIST_URL}\"]")).unwrap();
+
+        assert_eq!(
+            config.filter_lists,
+            [
+                FilterList::EasyPrivacy,
+                FilterList::Url(Url::parse(LIST_URL).unwrap())
+            ]
+        );
     }
 }

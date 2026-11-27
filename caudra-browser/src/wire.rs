@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use caudra_config::browser::FilterList;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -11,7 +12,7 @@ use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 4;
+pub const STREAM_PROTOCOL_VERSION: u32 = 5;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -43,6 +44,8 @@ pub struct TabSummary {
     pub file_chooser: Option<FileChooser>,
     /// The run that drives the tab, whose actions the user's input holds back.
     pub driving: Option<Driving>,
+    /// Requests the tab's filter lists and policies blocked since its page loaded.
+    pub blocked: u64,
 }
 
 /// A JavaScript dialog the page opened, which pauses it until answered.
@@ -718,6 +721,9 @@ pub struct BrowserStatus {
     pub devtools: bool,
     /// The named profile the project uses, `None` while it uses its own.
     pub profile: Option<String>,
+    /// The filter lists of the profile the project uses: its own follows `[browser]
+    /// filter_lists`.
+    pub filter_lists: Vec<FilterList>,
     pub tabs: Vec<TabSummary>,
     pub install: InstallProgress,
 }
@@ -731,6 +737,15 @@ pub struct ProfileView {
     pub running: bool,
     /// The projects that use it.
     pub projects: Vec<String>,
+    pub filter_lists: Vec<FilterList>,
+}
+
+/// The body of `PUT /api/n/<node>/browser/profiles/{name}/filters`: the named profile's lists, in
+/// the order they apply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetFilterLists {
+    pub filter_lists: Vec<FilterList>,
 }
 
 /// The body of `POST /api/n/<node>/browser/profiles`.

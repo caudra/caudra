@@ -1641,6 +1641,16 @@ version = 8
 # Type: string.
 # driver = "auto"
 
+# Filter lists that block ads and trackers in each project's own browser
+# profile and in each new named profile. Each entry is `easylist`,
+# `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the
+# absolute path of one on this machine. Downloaded lists refresh every 24
+# hours. Filters never block the page a tab navigates to, only what the page
+# loads. A named profile keeps the lists it was made with until
+# `caudra browser profile filters` changes them.
+# Type: string[].
+# filter_lists = []
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where

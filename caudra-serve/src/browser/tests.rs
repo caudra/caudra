@@ -30,10 +30,12 @@ use caudra_browser::wire::{
     DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
     FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
     KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
-    STREAM_PROTOCOL_VERSION, ServerMessage, Shot, ShotArea, TabSummary, TouchEvent, TouchPoint,
+    STREAM_PROTOCOL_VERSION, ServerMessage, SetFilterLists, Shot, ShotArea, TabSummary, TouchEvent,
+    TouchPoint,
     UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
+use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
@@ -47,15 +49,17 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use url::Url;
 
 use super::dom::{
     CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, REPLAYER_SCRIPT, RESOURCE_CSP, frame_policy,
     resources,
 };
-use super::profiles::{PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
+use super::profiles::{PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
 use super::reach::{NOT_SERVING, OverSocket};
 use super::service::{
-    DELETED_SUFFIX, NO_SUCH_PROFILE, PROFILE_ASSIGNED, PROFILE_EXISTS, PROFILE_OPEN,
+    DELETED_SUFFIX, NO_SUCH_PROFILE, OWN_FILTER_LISTS, PROFILE_ASSIGNED, PROFILE_EXISTS,
+    PROFILE_OPEN,
 };
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
@@ -74,6 +78,7 @@ const NO_BROWSER: &str = "no-chrome";
 const FOREIGN_ORIGIN: &str = "http://evil.example";
 const NULL_ORIGIN: &str = "null";
 const BOGUS_TICKET: &str = "not-a-ticket";
+const LIST_URL: &str = "https://lists.example/ads.txt";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
 const GRAB_PAGE: &str =
@@ -288,6 +293,14 @@ impl Fixture {
             Some(json!(AssignProfile {
                 profile: profile.map(str::to_owned)
             })),
+        )
+    }
+
+    fn set_filter_lists(&self, name: &str, filter_lists: Vec<FilterList>) -> Reply {
+        self.device(
+            Method::PUT,
+            &self_path(&PROFILE_FILTERS_PATH.replace(PROFILE_NAME_FIELD, name)),
+            Some(json!(SetFilterLists { filter_lists })),
         )
     }
 
@@ -584,6 +597,29 @@ async fn status_says_how_the_sandbox_stands(
 }
 
 #[tokio::test]
+async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_named_ones() {
+    let state = TempDir::new().unwrap();
+    let configured = vec![
+        FilterList::EasyPrivacy,
+        FilterList::Url(Url::parse(LIST_URL).unwrap()),
+    ];
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .filtering(configured.clone());
+
+    let own = browsers.status(PROJECT_ID).await.unwrap();
+    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
+        .unwrap();
+    browsers.assign(PROJECT_ID, Some(WORK_PROFILE)).await.unwrap();
+    let named = browsers.status(PROJECT_ID).await.unwrap();
+
+    assert_eq!(own.filter_lists, configured);
+    assert_eq!(created.filter_lists, configured);
+    assert_eq!(named.filter_lists, [FilterList::EasyList]);
+}
+
+#[tokio::test]
 async fn a_project_asked_about_is_told_from_then_on() {
     let state = TempDir::new().unwrap();
     let changes = NodeChanges::default();
@@ -833,6 +869,66 @@ fn a_profile_name_is_a_safe_name_of_its_own(name: &str, why: &str) {
         (created.status, error_of(&created)),
         (StatusCode::BAD_REQUEST, why.to_owned())
     );
+}
+
+#[test]
+fn a_named_profile_keeps_the_filter_lists_it_is_given_each_once() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let custom = FilterList::Url(Url::parse(LIST_URL).unwrap());
+
+    let set = fixture.set_filter_lists(
+        WORK_PROFILE,
+        vec![FilterList::EasyList, custom.clone(), FilterList::EasyList],
+    );
+    let listed = fixture.profiles();
+    let cleared = fixture.set_filter_lists(WORK_PROFILE, Vec::new());
+
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let expected = vec![FilterList::EasyList, custom];
+    assert_eq!(
+        serde_json::from_str::<ProfileView>(&set.body)
+            .unwrap()
+            .filter_lists,
+        expected
+    );
+    assert_eq!(listed[0].filter_lists, expected);
+    assert_eq!(
+        serde_json::from_str::<ProfileView>(&cleared.body)
+            .unwrap()
+            .filter_lists,
+        Vec::<FilterList>::new()
+    );
+}
+
+#[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
+#[test_case("project-p1", StatusCode::CONFLICT, OWN_FILTER_LISTS ; "a_projects_own_profile")]
+#[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
+fn filter_lists_go_only_to_a_named_profile_that_exists(
+    name: &str,
+    status: StatusCode,
+    why: &str,
+) {
+    let fixture = Fixture::without_browser();
+
+    let set = fixture.set_filter_lists(name, vec![FilterList::EasyPrivacy]);
+
+    assert_eq!((set.status, error_of(&set)), (status, why.to_owned()));
+}
+
+#[test]
+fn a_filter_list_that_is_neither_a_preset_a_url_nor_a_path_is_refused() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+
+    let set = fixture.device(
+        Method::PUT,
+        &self_path(&PROFILE_FILTERS_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+        Some(json!({ "filterLists": ["ftp://lists.example/ads.txt"] })),
+    );
+
+    assert_eq!(set.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", set.body);
+    assert!(fixture.profiles()[0].filter_lists.is_empty());
 }
 
 #[test]
@@ -1443,6 +1539,7 @@ fn an_assignment_must_name_its_profile() {
 #[test_case(Method::POST, PROFILES_PATH ; "create_a_profile")]
 #[test_case(Method::DELETE, PROFILE_PATH ; "delete_a_profile")]
 #[test_case(Method::PUT, PROJECT_PROFILE_PATH ; "assign_a_profile")]
+#[test_case(Method::PUT, PROFILE_FILTERS_PATH ; "set_a_profiles_filter_lists")]
 #[test_case(Method::GET, DOWNLOAD_PATH ; "fetch_a_download")]
 fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str) {
     let fixture = Fixture::without_browser();
@@ -1915,6 +2012,7 @@ fn tab_summary() -> TabSummary {
             backend_node_id: 0,
         }),
         driving: None,
+        blocked: 3,
     }
 }
 
@@ -2377,6 +2475,7 @@ fn golden_wire_fixtures_match() {
             running: true,
             devtools: true,
             profile: Some(WORK_PROFILE.to_owned()),
+            filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())],
             tabs: vec![tab_summary()],
             install: InstallProgress::Idle,
         },
@@ -2385,8 +2484,10 @@ fn golden_wire_fixtures_match() {
             created_ms: 1_795_188_198_000,
             running: true,
             projects: vec!["p1".to_owned()],
+            filter_lists: vec![FilterList::EasyPrivacy],
         }],
         "createProfile": CreateProfile { name: WORK_PROFILE.to_owned() },
+        "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
         "assignProfile": [
             AssignProfile { profile: Some(WORK_PROFILE.to_owned()) },
             AssignProfile { profile: None },

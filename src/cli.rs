@@ -19,6 +19,7 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_automation::args::ArgsError;
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_automation::request::ProfileArming;
+use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
@@ -903,6 +904,16 @@ pub enum BrowserProfileAction {
         /// A directory in the project; the current directory when left out
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+    },
+    /// Show the filter lists a named profile blocks ads and trackers with, or change them
+    Filters {
+        name: String,
+        /// Add a list: easylist, easyprivacy, an http(s) URL, or an absolute file path
+        #[arg(long, value_name = "LIST")]
+        add: Vec<FilterList>,
+        /// Remove a list
+        #[arg(long, value_name = "LIST")]
+        remove: Vec<FilterList>,
     },
 }
 

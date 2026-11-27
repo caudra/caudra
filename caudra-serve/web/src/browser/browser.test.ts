@@ -6,7 +6,7 @@ import {
   createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  regionHeaderSchema, runStepStatusSchema, serverMessageSchema, statusSchema,
+  regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setFilterListsSchema, statusSchema,
 } from "@/browser/schema"
 
 const PROJECT = "p 1"
@@ -34,6 +34,7 @@ const fixtureSchema = z.strictObject({
   status: statusSchema,
   profiles: profilesSchema,
   createProfile: createProfileSchema,
+  setFilterLists: setFilterListsSchema,
   assignProfile: z.array(assignProfileSchema),
   installRequest: installRequestSchema,
   install: z.array(installProgressSchema),
@@ -101,18 +102,21 @@ describe("browser client", () => {
     const client = browserClient(PROJECT, async (path, init) => {
       const method = init?.method ?? "GET"
       sent.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null })
+      if (path.endsWith("/filters")) return Response.json(profile)
       if (method === "PUT") return Response.json(golden.status)
       return Response.json(method === "POST" ? profile : golden.profiles)
     }, { protocol: "https:", host: HOST })
 
     expect(await client.profiles()).toEqual(golden.profiles)
     expect(await client.createProfile(golden.createProfile.name)).toEqual(profile!)
+    expect(await client.setFilterLists(golden.createProfile.name, golden.setFilterLists.filterLists)).toEqual(profile!)
     expect(await client.useProfile(golden.createProfile.name)).toEqual(golden.status)
     await client.useProfile(null)
 
     expect(sent).toEqual([
       { path: "/api/n/self/browser/profiles", method: "GET", body: null },
       { path: "/api/n/self/browser/profiles", method: "POST", body: golden.createProfile },
+      { path: "/api/n/self/browser/profiles/work/filters", method: "PUT", body: golden.setFilterLists },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[0] },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[1] },
     ])

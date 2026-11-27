@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use caudra_browser::BrowserError;
 use caudra_browser::profile;
-use caudra_browser::wire::{AssignProfile, BrowserStatus, CreateProfile, ProfileView};
+use caudra_browser::wire::{
+    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetFilterLists,
+};
+use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use http::Method;
 use serde::Serialize;
@@ -14,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::PROJECT_PARAMETER;
-use super::profiles::{PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
+use super::profiles::{PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
 use crate::ServeError;
 use crate::client::Client;
 use crate::link::local_hub;
@@ -77,6 +80,21 @@ pub fn delete_browser_profile(state_dir: &StateDir, name: &str) -> Result<(), Br
         PROFILE_PATH.replace(NAME_PARAMETER, name)
     );
     Ok(Client::new()?.send_empty(&record, Method::DELETE, &path, PROFILE_COMMAND_TIMEOUT)?)
+}
+
+/// Makes named profile `name` filter with `filter_lists`, in that order.
+pub fn set_browser_profile_filter_lists(
+    state_dir: &StateDir,
+    name: &str,
+    filter_lists: Vec<FilterList>,
+) -> Result<ProfileView, BrowserProfileError> {
+    profile::check_name(name)?;
+    ask(
+        state_dir,
+        Method::PUT,
+        &PROFILE_FILTERS_PATH.replace(NAME_PARAMETER, name),
+        Some(&SetFilterLists { filter_lists }),
+    )
 }
 
 /// Makes the project `directory` is in use named profile `profile`, or its own with `None`.

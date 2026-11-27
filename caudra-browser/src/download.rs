@@ -131,7 +131,7 @@ pub fn install(
     Ok(executable)
 }
 
-fn client() -> Result<HttpClient, DownloadError> {
+pub(crate) fn client() -> Result<HttpClient, DownloadError> {
     Ok(HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .low_speed_timeout(STALL_BYTES_PER_SECOND, STALL_TIMEOUT)
@@ -140,7 +140,7 @@ fn client() -> Result<HttpClient, DownloadError> {
 }
 
 /// A GET of `url` through the proxy Caudra picks for it.
-fn get(url: &str) -> Result<isahc::http::request::Builder, DownloadError> {
+pub(crate) fn get(url: &str) -> Result<isahc::http::request::Builder, DownloadError> {
     let parsed = Url::parse(url).map_err(|error| DownloadError::Index(error.to_string()))?;
     Ok(caudra_config::proxy_route(&parsed).apply(Request::get(url)))
 }

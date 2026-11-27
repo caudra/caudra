@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task;
 
 use crate::BrowserError;
 use crate::discover::Found;
 use crate::dom::Capabilities;
+use crate::filters::FilterEngine;
 use crate::launch::launch;
 use crate::profile::Profile;
 use crate::sandbox::Sandbox;
@@ -60,6 +61,8 @@ pub struct Supervisor {
     capabilities: Capabilities,
     /// Set once the profile is deleted: the browser never starts again.
     retired: AtomicBool,
+    /// The profile's filter engine, which every browser it starts filters with from then on.
+    filters: watch::Sender<Option<Arc<FilterEngine>>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,7 +101,27 @@ impl Supervisor {
             crashes: Mutex::default(),
             capabilities: Capabilities::default(),
             retired: AtomicBool::new(false),
+            filters: watch::Sender::new(None),
         })
+    }
+
+    /// Filters the profile's requests with `engine` from now on, `None` for none, in the running
+    /// browser too.
+    pub fn set_filters(&self, engine: Option<Arc<FilterEngine>>) {
+        self.filters.send_if_modified(|current| {
+            let changed = match (current.as_ref(), engine.as_ref()) {
+                (Some(current), Some(engine)) => !Arc::ptr_eq(current, engine),
+                (None, None) => false,
+                _ => true,
+            };
+            *current = engine;
+            changed
+        });
+    }
+
+    /// The engine the profile filters with.
+    pub fn filters(&self) -> Option<Arc<FilterEngine>> {
+        self.filters.borrow().clone()
     }
 
     /// The DOM viewers' live resource capabilities, across restarts.
@@ -234,6 +257,7 @@ impl Supervisor {
             self.events.clone(),
             setup.files.clone(),
             setup.executable.flavor,
+            self.filters.subscribe(),
         )
         .await?;
         *locked(&self.browser) = Some(Arc::clone(&browser));

@@ -82,6 +82,10 @@ export function browserClient(
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
     profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
     createProfile: async (name: string) => profileSchema.parse(await (await post(profiles, { name })).json()),
+    /** Makes named profile `name` filter with `filterLists`, from its browser's next request on. */
+    setFilterLists: async (name: string, filterLists: string[]) => profileSchema.parse(await (await json("PUT")(
+      `${profiles}/${encodeURIComponent(name)}/filters`, { filterLists },
+    )).json()),
     /** Makes the project use profile `name`, or its own for `null`. Its tabs in the one it used
      * close, and its viewers' sockets close so they connect again to the new one. */
     useProfile: async (name: string | null) =>

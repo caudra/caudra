@@ -1,5 +1,6 @@
 //! One browser per profile, started on first use and stopped once idle, which profile each
-//! project uses, and the Chrome for Testing download the user consented to. A project's tabs
+//! project uses and the filter lists each profile blocks with, and the Chrome for Testing download
+//! the user consented to. A project's tabs
 //! live in its profile's browser and in any other profile the agent opened one in, and every
 //! listing of them spans those browsers.
 
@@ -16,6 +17,7 @@ use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
 use caudra_browser::download::{self, CFT_INDEX};
+use caudra_browser::filters::FilterLists;
 use caudra_browser::profile;
 use caudra_browser::supervisor::ProfileCheck;
 use caudra_browser::tabs::Files;
@@ -24,6 +26,7 @@ use caudra_browser::wire::{
     BrowserStatus, Download, InstallProgress, ProfileView, ServerMessage, TabSummary,
 };
 use caudra_browser::{Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
+use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -55,6 +58,7 @@ const DOWNLOADS_DIRECTORY: &str = "downloads";
 const UPLOADS_DIRECTORY: &str = "uploads";
 const INCOGNITO_DIRECTORY: &str = "incognito";
 const LOG_FILE: &str = "caudra-browser.log";
+const FILTERS_DIRECTORY: &str = "filters";
 const PROFILES_FIELD: &str = "profiles";
 const RUNNING_FIELD: &str = "running";
 const TABS_FIELD: &str = "tabs";
@@ -68,6 +72,7 @@ pub(crate) const NO_SUCH_PROFILE: &str = "No browser profile by that name";
 pub(crate) const PROFILE_OPEN: &str = "The profile's browser still shows tabs. Close them first";
 pub(crate) const PROFILE_ASSIGNED: &str =
     "A project uses this profile. Switch the project to another profile first";
+pub(crate) const OWN_FILTER_LISTS: &str = "A project's own profile filters with [browser] filter_lists. Make a named profile to pick its own lists";
 
 /// Why the session database was not read or written.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +96,8 @@ pub(crate) enum ProfileError {
     Open,
     #[error("{PROFILE_ASSIGNED}")]
     Assigned,
+    #[error("{OWN_FILTER_LISTS}")]
+    OwnFilterLists,
     /// Another process runs the profile's browser.
     #[error(transparent)]
     Busy(BrowserError),
@@ -158,6 +165,11 @@ pub(crate) struct Browsers {
     /// Moves whenever any browser's tabs change, so each viewer lists its project's tabs in
     /// every browser again.
     tabs_changed: watch::Sender<u64>,
+    filters: Arc<FilterLists>,
+    /// `[browser] filter_lists`: a project's own profile's, and a new named profile's.
+    filter_lists: Vec<FilterList>,
+    /// The lists each profile's browser filters with, by profile name.
+    filtering: Arc<Mutex<HashMap<String, Vec<FilterList>>>>,
 }
 
 /// One known project's browser, as the event stream tells it.
@@ -182,6 +194,7 @@ impl Browsers {
         let root = storage.persistent_path().join(BROWSER_DIRECTORY);
         Self {
             cache: root.join(CACHE_DIRECTORY),
+            filters: Arc::new(FilterLists::new(&root.join(FILTERS_DIRECTORY))),
             root,
             storage: storage.clone(),
             configured: None,
@@ -196,6 +209,8 @@ impl Browsers {
             assets: Assets::default(),
             changes: NodeChanges::default(),
             tabs_changed: watch::Sender::default(),
+            filter_lists: Vec::new(),
+            filtering: Arc::default(),
         }
     }
 
@@ -214,6 +229,12 @@ impl Browsers {
         self.configured = executable;
         self.cache = cache.join(BROWSER_DIRECTORY);
         self.sandbox = Sandbox::of_this_machine(allow_unsandboxed);
+        self
+    }
+
+    /// Filters each project's own profile, and each new named one, with `lists`.
+    pub(crate) fn filtering(mut self, lists: Vec<FilterList>) -> Self {
+        self.filter_lists = lists;
         self
     }
 
@@ -374,12 +395,73 @@ impl Browsers {
         }
         let name = profile.name.clone();
         let supervisor = Supervisor::new(self.launch(profile, found));
-        supervisors.insert(name, Arc::clone(&supervisor));
+        supervisors.insert(name.clone(), Arc::clone(&supervisor));
         drop(supervisors);
         locked(&self.known).insert(project.to_owned());
         self.tell_tabs(&supervisor);
+        self.filter(&name, &supervisor);
         self.changes.browsers();
         Ok(supervisor)
+    }
+
+    /// Makes `supervisor`, profile `name`'s, filter with the lists the profile names now, once
+    /// they are read and built off the async runtime. Does nothing off a runtime, as in a test
+    /// that never starts a browser.
+    fn filter(&self, name: &str, supervisor: &Arc<Supervisor>) {
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        let (storage, filters) = (self.storage.clone(), Arc::clone(&self.filters));
+        let (own, filtering) = (self.filter_lists.clone(), Arc::clone(&self.filtering));
+        let (name, supervisor) = (name.to_owned(), Arc::clone(supervisor));
+        runtime.spawn_blocking(move || {
+            let lists = match name.starts_with(profile::AUTO_PREFIX) {
+                true => own,
+                false => match SessionDatabase::open_state(&storage)
+                    .and_then(|database| stored_lists(&database, &name))
+                {
+                    Ok(lists) => lists,
+                    Err(error) => {
+                        tracing::warn!(%error, profile = name, "could not read a browser profile's filter lists");
+                        return;
+                    }
+                },
+            };
+            locked(&filtering).insert(name, lists.clone());
+            supervisor.set_filters(filters.engine(&lists));
+        });
+    }
+
+    /// Builds each running profile's filter engine again whose lists are due, off the async
+    /// runtime.
+    async fn refresh_filters(&self) {
+        let due: Vec<(Arc<Supervisor>, Vec<FilterList>)> = {
+            let filtering = locked(&self.filtering);
+            let supervisors = locked(&self.supervisors);
+            filtering
+                .iter()
+                .filter_map(|(name, lists)| {
+                    let supervisor = supervisors.get(name)?;
+                    let engine = supervisor.filters();
+                    self.filters
+                        .due(lists, engine.as_deref())
+                        .then(|| (Arc::clone(supervisor), lists.clone()))
+                })
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let filters = Arc::clone(&self.filters);
+        let built = task::spawn_blocking(move || {
+            for (supervisor, lists) in due {
+                supervisor.set_filters(filters.engine(&lists));
+            }
+        })
+        .await;
+        if let Err(error) = built {
+            tracing::warn!(%error, "could not refresh the browsers' filter lists");
+        }
     }
 
     /// Tells of project `id`'s browser from now on.
@@ -604,6 +686,14 @@ impl Browsers {
         let found = self.find();
         let (running, tabs, _) = self.project_state(project, &own);
         let sandbox = self.sandbox.unsandboxed();
+        let filter_lists = match &profile {
+            Some(name) => {
+                let name = name.clone();
+                self.stored(move |database| stored_lists(database, &name))
+                    .await?
+            }
+            None => self.filter_lists.clone(),
+        };
         Ok(BrowserStatus {
             devtools: found
                 .as_ref()
@@ -617,6 +707,7 @@ impl Browsers {
             executable: found.ok(),
             running,
             profile,
+            filter_lists,
             tabs,
             install: self.install.borrow().clone(),
         })
@@ -760,25 +851,63 @@ impl Browsers {
         projects.sort();
         ProfileView {
             running: self.running_profile(&profile.name).is_some(),
+            filter_lists: parsed(&profile.filter_lists),
             name: profile.name,
             created_ms: profile.created_ms,
             projects,
         }
     }
 
+    /// Makes profile `name`, which filters with `[browser] filter_lists`.
     pub(crate) fn create_profile(&self, name: &str) -> Result<ProfileView, ProfileError> {
         profile::check_name(name)?;
         let created = BrowserProfile {
             name: name.to_owned(),
             created_ms: now_ms(),
+            filter_lists: self.filter_lists.iter().map(ToString::to_string).collect(),
         };
-        if !self
-            .database()?
-            .create_browser_profile(&created.name, created.created_ms)?
-        {
+        if !self.database()?.create_browser_profile(
+            &created.name,
+            created.created_ms,
+            &created.filter_lists,
+        )? {
             return Err(ProfileError::Exists);
         }
         Ok(self.view_of(created, &HashMap::new()))
+    }
+
+    /// Makes named profile `name` filter with `lists`, each once in the order given, from its
+    /// browser's next request on.
+    pub(crate) fn set_filter_lists(
+        &self,
+        name: &str,
+        lists: Vec<FilterList>,
+    ) -> Result<ProfileView, ProfileError> {
+        if name.starts_with(profile::AUTO_PREFIX) {
+            return Err(ProfileError::OwnFilterLists);
+        }
+        profile::check_name(name)?;
+        let mut stored: Vec<String> = Vec::with_capacity(lists.len());
+        for list in lists.iter().map(ToString::to_string) {
+            if !stored.contains(&list) {
+                stored.push(list);
+            }
+        }
+        let database = self.database()?;
+        if !database.set_browser_profile_filter_lists(name, &stored)? {
+            return Err(ProfileError::Missing);
+        }
+        let supervisor = locked(&self.supervisors).get(name).cloned();
+        if let Some(supervisor) = supervisor {
+            self.filter(name, &supervisor);
+        }
+        let assigned = database.browser_project_profiles()?;
+        let profile = database
+            .browser_profiles()?
+            .into_iter()
+            .find(|profile| profile.name == name)
+            .ok_or(ProfileError::Missing)?;
+        Ok(self.view_of(profile, &assigned))
     }
 
     /// Removes profile `name` and its files, unless a project uses it, its browser here still
@@ -804,6 +933,7 @@ impl Browsers {
                 return Err(ProfileError::Assigned);
             }
             let retired = locked(&self.supervisors).remove(name);
+            locked(&self.filtering).remove(name);
             if let Some(retired) = retired {
                 retired.retire().await;
                 self.changes.browsers();
@@ -915,6 +1045,7 @@ impl Browsers {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = sweeps.tick() => {
+                    self.refresh_filters().await;
                     let supervisors: Vec<_> = locked(&self.supervisors).values().cloned().collect();
                     for supervisor in supervisors {
                         if supervisor.stop_if_idle(IDLE_STOP).await {
@@ -973,6 +1104,28 @@ impl Browsers {
         join_all(supervisors.iter().map(|supervisor| supervisor.stop())).await;
         self.changes.browsers();
     }
+}
+
+/// The filter lists named profile `name` keeps, none when there is no such profile.
+fn stored_lists(database: &SessionDatabase, name: &str) -> Result<Vec<FilterList>, SessionError> {
+    Ok(database
+        .browser_profiles()?
+        .into_iter()
+        .find(|profile| profile.name == name)
+        .map(|profile| parsed(&profile.filter_lists))
+        .unwrap_or_default())
+}
+
+/// The filter lists `stored` names, without any this build cannot read.
+fn parsed(stored: &[String]) -> Vec<FilterList> {
+    stored
+        .iter()
+        .filter_map(|list| {
+            list.parse()
+                .inspect_err(|error| tracing::warn!(%error, "skipped a stored filter list"))
+                .ok()
+        })
+        .collect()
 }
 
 /// Renames `directory` aside, so nothing that starts again at its path finds any of it: where it

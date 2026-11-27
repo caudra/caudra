@@ -4,11 +4,16 @@ import { createRoot, type Root } from "react-dom/client"
 
 import type { BrowserProfile, BrowserStatus } from "@/browser/schema"
 import { Refused } from "@/lib/api"
-import { NEW_PROFILE, PROFILE_NAME, PROJECT_PROFILE, ProfilePicker } from "./profile-picker"
+import {
+  FILTER_LIST_SOURCE, FILTER_LISTS, NEW_PROFILE, NO_FILTER_LISTS, PROFILE_NAME, PROJECT_PROFILE, ProfilePicker,
+} from "./profile-picker"
 
-const WORK: BrowserProfile = { name: "work", createdMs: 1, running: false, projects: [] }
+const WORK: BrowserProfile = { name: "work", createdMs: 1, running: false, projects: [], filterLists: [] }
 const CREATED = "testing"
 const INVALID = "A profile name uses only lowercase letters, digits, - and _"
+const LIST_URL = "https://lists.example/ads.txt"
+const FTP_LIST = "ftp://lists.example/ads.txt"
+const LIST_INVALID = "A filter list is easylist, easyprivacy, an http(s) URL, or an absolute path"
 const STATUS = {} as BrowserStatus
 
 declare global {
@@ -23,11 +28,16 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-async function mount(profile: string | null, createProfile = async (name: string) => ({ ...WORK, name })) {
+async function mount(
+  profile: string | null,
+  createProfile = async (name: string) => ({ ...WORK, name }),
+  { filterLists = [] as string[], setFilterLists = async (name: string, lists: string[]) => ({ ...WORK, name, filterLists: lists }) } = {},
+) {
   const client = {
     profiles: mock(async () => [WORK]),
     createProfile: mock(createProfile),
     useProfile: mock(async (_name: string | null) => STATUS),
+    setFilterLists: mock(setFilterLists),
   }
   const chosen = mock(() => undefined)
   const setError = mock((_error: string | null) => undefined)
@@ -35,7 +45,9 @@ async function mount(profile: string | null, createProfile = async (name: string
   document.body.append(host)
   const root = createRoot(host)
   mounted.push(root)
-  await act(async () => root.render(<ProfilePicker profile={profile} client={client} chosen={chosen} setError={setError} />))
+  await act(async () =>
+    root.render(<ProfilePicker profile={profile} filterLists={filterLists} client={client} chosen={chosen} setError={setError} />)
+  )
   await act(async () =>
     document.querySelector('[data-testid="browser-profile"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
   )
@@ -58,6 +70,70 @@ async function createNamed(name: string) {
   })
   await act(async () => document.querySelector<HTMLFormElement>('[data-testid="browser-new-profile"]')!.requestSubmit())
 }
+
+function button(name: string) {
+  return [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+    (node) => node.textContent === name || node.getAttribute("aria-label") === name
+  )
+}
+
+const press = (name: string) => act(async () => button(name)!.click())
+
+const openFilterLists = () => select(menuItem(`${FILTER_LISTS}…`))
+
+async function addSource(source: string) {
+  const field = document.querySelector<HTMLInputElement>(`[aria-label="${FILTER_LIST_SOURCE}"]`)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, source)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => document.querySelector<HTMLFormElement>('[data-testid="browser-filter-lists"]')!.requestSubmit())
+}
+
+const shownLists = () =>
+  [...document.querySelectorAll(`[aria-label="${FILTER_LISTS}"] li`)].map((item) => item.textContent)
+
+test("a named profile adds a preset and a URL, then removes the preset", async () => {
+  const { client } = await mount(WORK.name)
+  await openFilterLists()
+
+  expect(document.querySelector('[data-testid="browser-filter-lists"]')?.textContent).toContain(NO_FILTER_LISTS)
+  await press("EasyList")
+  await addSource(LIST_URL)
+  await press("Remove EasyList")
+
+  expect(client.setFilterLists.mock.calls).toEqual([
+    [WORK.name, ["easylist"]],
+    [WORK.name, ["easylist", LIST_URL]],
+    [WORK.name, [LIST_URL]],
+  ])
+  expect(shownLists()).toEqual([LIST_URL])
+  expect(button("EasyList")).toBeDefined()
+})
+
+test("a list the server refuses stays in the field with its reason", async () => {
+  await mount(WORK.name, undefined, {
+    setFilterLists: async () => {
+      throw new Refused(LIST_INVALID, 422)
+    },
+  })
+  await openFilterLists()
+
+  await addSource(FTP_LIST)
+
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(LIST_INVALID)
+  expect(document.querySelector<HTMLInputElement>(`[aria-label="${FILTER_LIST_SOURCE}"]`)?.value).toBe(FTP_LIST)
+})
+
+test("the project's own profile shows the configured lists without changing them", async () => {
+  const { client } = await mount(null, undefined, { filterLists: ["easyprivacy", LIST_URL] })
+  await openFilterLists()
+
+  expect(shownLists()).toEqual(["EasyPrivacy", LIST_URL])
+  expect(document.querySelector(`[aria-label="${FILTER_LIST_SOURCE}"]`)).toBeNull()
+  expect(button("Remove EasyPrivacy")).toBeUndefined()
+  expect(client.setFilterLists).not.toHaveBeenCalled()
+})
 
 test("the menu lists the named profiles and checks the one the project uses", async () => {
   await mount(WORK.name)

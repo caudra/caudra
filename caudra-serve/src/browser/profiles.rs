@@ -1,12 +1,14 @@
-//! The named browser profiles' routes: list, make and remove them, and pick the one a project
-//! uses.
+//! The named browser profiles' routes: list, make and remove them, set their filter lists, and
+//! pick the one a project uses.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, put};
 use axum::{Json, Router};
-use caudra_browser::wire::{AssignProfile, BrowserStatus, CreateProfile, ProfileView};
+use caudra_browser::wire::{
+    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetFilterLists,
+};
 use http::StatusCode;
 
 use super::service::ProfileError;
@@ -16,12 +18,14 @@ use crate::node::NodeState;
 
 pub(crate) const PROFILES_PATH: &str = "/browser/profiles";
 pub(crate) const PROFILE_PATH: &str = "/browser/profiles/{name}";
+pub(crate) const PROFILE_FILTERS_PATH: &str = "/browser/profiles/{name}/filters";
 pub(crate) const PROJECT_PROFILE_PATH: &str = "/browser/{project}/profile";
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(PROFILES_PATH, get(list).post(create))
         .route(PROFILE_PATH, delete(remove))
+        .route(PROFILE_FILTERS_PATH, put(set_filter_lists))
         .route(PROJECT_PROFILE_PATH, put(assign))
 }
 
@@ -32,6 +36,7 @@ impl From<ProfileError> for ApiError {
             ProfileError::Exists
             | ProfileError::Open
             | ProfileError::Assigned
+            | ProfileError::OwnFilterLists
             | ProfileError::Busy(_) => StatusCode::CONFLICT,
             ProfileError::Missing => StatusCode::NOT_FOUND,
             ProfileError::Store(_) | ProfileError::Files(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -69,6 +74,18 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     state.projects.browsers().delete_profile(&name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Makes named profile `name` filter with the lists the body names.
+async fn set_filter_lists(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+    Json(request): Json<SetFilterLists>,
+) -> Result<Json<ProfileView>, ApiError> {
+    let browsers = state.projects.browsers();
+    blocking(move || browsers.set_filter_lists(&name, request.filter_lists))
+        .await
+        .map(Json)
 }
 
 /// Makes project `project` use the profile the body names, or its own.

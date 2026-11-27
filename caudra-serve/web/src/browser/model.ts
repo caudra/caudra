@@ -3,6 +3,7 @@ import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "@/brows
 import { within } from "@/lib/paths"
 
 export const INCOGNITO = "Incognito"
+const BLOCKED_COUNT_CAP = 999
 
 const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
 
@@ -58,6 +59,11 @@ export function ownership(
   )
     return "allow"
   return "takeControl"
+}
+
+/** The toolbar's short count of the requests the filter lists blocked on the shown page. */
+export function blockedLabel(blocked: number) {
+  return `${blocked > BLOCKED_COUNT_CAP ? `${BLOCKED_COUNT_CAP}+` : blocked} blocked`
 }
 
 export function installing(progress: InstallProgress) {

@@ -12,6 +12,7 @@ import {
   NetworkIcon,
   RotateCwIcon,
   ScanIcon,
+  ShieldIcon,
   SquareIcon,
   SquareTerminalIcon,
   Undo2Icon,
@@ -39,7 +40,7 @@ import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
-import { INCOGNITO, installing } from "./model"
+import { INCOGNITO, blockedLabel, installing } from "./model"
 import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
@@ -91,6 +92,7 @@ const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 export const NO_PAGE = "Open a page first."
 export const NEW_INCOGNITO_TAB = "New incognito tab"
 const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
+const BLOCKED_TITLE = "Requests the profile's filter lists blocked on this page"
 const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
@@ -317,8 +319,19 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {current?.incognito && (
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
           )}
+          {!!current?.blocked && (
+            <StatusPill
+              size="sm"
+              tone="muted"
+              icon={ShieldIcon}
+              label={blockedLabel(current.blocked)}
+              data-testid="browser-blocked"
+              title={BLOCKED_TITLE}
+            />
+          )}
           <ProfilePicker
             profile={status?.profile ?? null}
+            filterLists={status?.filterLists ?? []}
             client={client}
             chosen={() => bindOrOpenTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
             setError={setError}

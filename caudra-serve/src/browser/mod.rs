@@ -50,7 +50,7 @@ use crate::websocket;
 
 pub use command::{
     BrowserProfileError, PROFILES_NEED_SERVE, browser_profiles, create_browser_profile,
-    delete_browser_profile, use_browser_profile,
+    delete_browser_profile, set_browser_profile_filter_lists, use_browser_profile,
 };
 pub use reach::over_socket_reach;
 use service::ServingError;

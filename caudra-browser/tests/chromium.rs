@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -19,10 +19,12 @@ use caudra_browser::agent::{
     self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
 };
 use caudra_browser::discover::{Found, Places, discover};
+use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::marks::PNG;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
+use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
@@ -33,6 +35,7 @@ use caudra_browser::wire::{
     TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
+use caudra_config::browser::FilterList;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -40,6 +43,7 @@ use test_case::test_case;
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
@@ -111,6 +115,7 @@ const FILES: &str = "files";
 const LOCKS: &str = "locks";
 const DOWNLOADS: &str = "downloads";
 const INCOGNITO: &str = "incognito";
+const FILTERS: &str = "filters";
 const STALE_CONTEXT: &str = "stale";
 const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
 const COOKIES: &str = "document.cookie";
@@ -204,6 +209,17 @@ const INLINE_LEAD: &str = "<b>Inline:</b>";
 /// A page whose script and stylesheet have maps, whose next script evaluates a module the way
 /// webpack's `eval` builds do (named by `sourceURL`, with its map inline), and whose last script
 /// sits inline, mid-line, with a map of its own.
+/// [`HEAVY_ASSETS`] images and as many scripts, which ask for nothing a filter list blocks.
+static HEAVY_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let mut page = String::from("<!doctype html><title>Heavy</title>");
+    for asset in 0..HEAVY_ASSETS / 2 {
+        page.push_str(&format!(
+            r#"<img src="{HEAVY_ASSET_PREFIX}{asset}.svg" width="4" height="4"><script src="{HEAVY_ASSET_PREFIX}{asset}.js"></script>"#
+        ));
+    }
+    page
+});
+
 static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
     let inline_map = |source: &str, content: &str| {
         let map = json!({ "version": 3, "sources": [source], "sourcesContent": [content], "mappings": "AAAA" });
@@ -267,6 +283,37 @@ const ARTICLE: &str = "/article";
 const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
 <script>main.innerHTML = '<article><h1>Rendered story</h1><p>The script wrote this story.</p></article>'</script>"#;
 const ARTICLE_HEADING: &str = "<h1>Rendered story</h1>";
+const FILTER_LIST_PATH: &str = "/filters.txt";
+/// Blocks the ad page's script and pixel and hides its ad box, on any site.
+const FILTER_LIST: &str = "! Title: Lab filters\n/ads/banner.js\n/ads/pixel.svg\n##.ad-box\n";
+const ADS: &str = "/ads";
+const BANNER_PATH: &str = "/ads/banner.js";
+const PIXEL_PATH: &str = "/ads/pixel.svg";
+const BANNER_SCRIPT: &str = "window.bannerRan = true;";
+const ADS_PAGE: &str = r#"<!doctype html><title>Ads</title>
+<div class="ad-box" id="ad">Buy now</div><p id="story">The story</p>
+<script src="/ads/banner.js"></script><img src="/ads/pixel.svg">"#;
+const BANNER_RAN: &str = "typeof window.bannerRan";
+const NOT_RAN: &str = "undefined";
+const AD_DISPLAY: &str = "getComputedStyle(document.getElementById('ad')).display";
+const STORY_DISPLAY: &str = "getComputedStyle(document.getElementById('story')).display";
+const HIDDEN_DISPLAY: &str = "none";
+const SHOWN_DISPLAY: &str = "block";
+const BLOCKED_ADS: u64 = 2;
+const SHOWS_BANNER_SOURCE: &str = "document.body.innerText.includes('bannerRan')";
+/// Fetches the second page from the tab's own origin, as a page's script would.
+const FETCH_SECOND: &str =
+    "fetch('/second').then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
+const FETCHED: &str = "loaded";
+const FETCH_BLOCKED: &str = "blocked";
+const CONTEXT_POLICY: &str = "the context's own policy";
+const HEAVY: &str = "/heavy";
+const HEAVY_ASSET_PREFIX: &str = "/heavy/";
+const HEAVY_ASSETS: usize = 200;
+const OVERHEAD_RUNS: usize = 9;
+const OVERHEAD_DECISIONS: u32 = 10_000;
+/// The load time of the page in its own clock, in milliseconds.
+const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -391,6 +438,15 @@ fn page(request: &str) -> (&'static str, &'static str) {
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
         ARTICLE => (HTML, ARTICLE_PAGE),
+        FILTER_LIST_PATH => (CSS, FILTER_LIST),
+        ADS => (HTML, ADS_PAGE),
+        BANNER_PATH => (JAVASCRIPT, BANNER_SCRIPT),
+        PIXEL_PATH => (SVG, DOT_SVG),
+        HEAVY => (HTML, HEAVY_PAGE.as_str()),
+        asset if asset.starts_with(HEAVY_ASSET_PREFIX) && asset.ends_with(".js") => {
+            (JAVASCRIPT, BANNER_SCRIPT)
+        }
+        asset if asset.starts_with(HEAVY_ASSET_PREFIX) => (SVG, DOT_SVG),
         ORIGIN_SCRIPT_PATH => (JAVASCRIPT, ORIGIN_SCRIPT),
         ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
@@ -2492,4 +2548,178 @@ async fn a_full_page_render_stops_at_its_height_limit() {
     let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame).await;
 
     assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
+}
+
+/// The engine of the lab site's own filter list, downloaded as a profile's would be.
+async fn lab_filters(lab: &Lab) -> Arc<FilterEngine> {
+    let lists = vec![FilterList::Url(
+        Url::parse(&format!("{}{FILTER_LIST_PATH}", lab.site)).unwrap(),
+    )];
+    let root = lab.state.path().join(FILTERS);
+    tokio::task::spawn_blocking(move || FilterLists::new(&root).engine(&lists))
+        .await
+        .unwrap()
+        .expect("the lab's filter list never loaded")
+}
+
+/// Waits until `expression` evaluates to `expected` in tab `tab`.
+async fn evaluates_to<T: Copy>(lab: &Lab, tab: &str, expression: &str, expected: T)
+where
+    Value: PartialEq<T>,
+{
+    eventually(|| async { (evaluate(lab, tab, expression).await == expected).then_some(()) }).await;
+}
+
+/// How many requests tab `tab` had blocked, once that is `expected`.
+async fn blocked_reaches(lab: &Lab, tab: &str, expected: u64) {
+    let browser = lab.supervisor.current().unwrap();
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .iter()
+            .any(|summary| summary.id == tab && summary.blocked == expected)
+            .then_some(())
+    })
+    .await;
+}
+
+#[test_case(false ; "default_tab")]
+#[test_case(true ; "incognito_tab")]
+#[tokio::test(flavor = "multi_thread")]
+async fn filter_lists_block_ads_and_hide_them_but_never_the_page_itself(incognito: bool) {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+
+    let tab = match incognito {
+        true => open_incognito(&lab, ADS).await,
+        false => open(&lab, ADS).await,
+    };
+
+    assert_eq!(evaluate(&lab, &tab, BANNER_RAN).await, NOT_RAN);
+    evaluates_to(&lab, &tab, AD_DISPLAY, HIDDEN_DISPLAY).await;
+    assert_eq!(evaluate(&lab, &tab, STORY_DISPLAY).await, SHOWN_DISPLAY);
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
+
+    let browser = lab.supervisor.current().unwrap();
+    browser
+        .navigate(&tab, &format!("{}{BANNER_PATH}", lab.site))
+        .await
+        .unwrap();
+    evaluates_to(&lab, &tab, SHOWS_BANNER_SOURCE, true).await;
+    blocked_reaches(&lab, &tab, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_set_while_the_browser_runs_apply_to_the_next_page_and_go_as_they_are_dropped() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    eventually(|| async {
+        browser
+            .navigate(&tab, &format!("{}{ADS}", lab.site))
+            .await
+            .unwrap();
+        (evaluate(&lab, &tab, BANNER_RAN).await == NOT_RAN).then_some(())
+    })
+    .await;
+
+    lab.supervisor.set_filters(None);
+    eventually(|| async {
+        browser
+            .navigate(&tab, &format!("{}{ADS}", lab.site))
+            .await
+            .unwrap();
+        (evaluate(&lab, &tab, BANNER_RAN).await != NOT_RAN).then_some(())
+    })
+    .await;
+    assert_eq!(evaluate(&lab, &tab, AD_DISPLAY).await, SHOWN_DISPLAY);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_policy_holds_only_its_own_contexts_tabs() {
+    let Some(lab) = lab() else { return };
+    let incognito = open_incognito(&lab, LAB).await;
+    let default = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&incognito).unwrap();
+    let policy: Arc<dyn RequestPolicy> = Arc::new(|request: &Paused<'_>| {
+        match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        }
+    });
+
+    browser.set_context_policy(&context, Some(policy)).await;
+
+    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCH_BLOCKED);
+    assert_eq!(evaluate(&lab, &default, FETCH_SECOND).await, FETCHED);
+    blocked_reaches(&lab, &incognito, 1).await;
+    browser.set_context_policy(&context, None).await;
+    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCHED);
+}
+
+/// The page's own load time with nothing intercepted, with every request paused for a policy
+/// that lets it go on, and with EasyList and EasyPrivacy, which it downloads, and what one
+/// decision of theirs takes. Run it by hand: `cargo nextest run -p caudra-browser --run-ignored
+/// only -E 'test(filtering_overhead)' --no-capture`.
+#[ignore = "downloads EasyList and EasyPrivacy, and only prints what it measures"]
+#[tokio::test(flavor = "multi_thread")]
+async fn filtering_overhead_on_a_heavy_page() {
+    let Some(lab) = lab() else { return };
+    let root = lab.state.path().join(FILTERS);
+    let started = Instant::now();
+    let engine = tokio::task::spawn_blocking(move || {
+        FilterLists::new(&root).engine(&[FilterList::EasyList, FilterList::EasyPrivacy])
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    eprintln!("EasyList and EasyPrivacy downloaded and compiled in {:?}", started.elapsed());
+    let page = format!("{}{HEAVY}", lab.site);
+    let asset = format!("{}{HEAVY_ASSET_PREFIX}1.js", lab.site);
+    let request = Paused {
+        url: &asset,
+        method: "GET",
+        resource: "Script",
+        page: &page,
+        navigation: false,
+    };
+    let started = Instant::now();
+    for _ in 0..OVERHEAD_DECISIONS {
+        assert_eq!(engine.decide(&request), Verdict::Allow);
+    }
+    eprintln!("one decision: {:?}", started.elapsed() / OVERHEAD_DECISIONS);
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let allow_all: Arc<dyn RequestPolicy> = Arc::new(|_: &Paused<'_>| Verdict::Allow);
+    let mut millis: [Vec<f64>; 3] = Default::default();
+    for _ in 0..OVERHEAD_RUNS {
+        for (setup, took) in millis.iter_mut().enumerate() {
+            let (policy, filters) = match setup {
+                0 => (None, None),
+                1 => (Some(Arc::clone(&allow_all)), None),
+                _ => (None, Some(Arc::clone(&engine))),
+            };
+            browser.set_context_policy(&context, policy).await;
+            lab.supervisor.set_filters(filters);
+            time::sleep(SLACK).await;
+            browser.navigate(&tab, &page).await.unwrap();
+            took.push(
+                eventually(|| async {
+                    evaluate(&lab, &tab, LOAD_MILLIS).await.as_f64().filter(|took| *took > 0.0)
+                })
+                .await,
+            );
+        }
+    }
+    let [unfiltered, paused, filtered] = millis.map(|mut took| {
+        took.sort_by(f64::total_cmp);
+        took[OVERHEAD_RUNS / 2]
+    });
+    eprintln!(
+        "{HEAVY_ASSETS} subresources, median of {OVERHEAD_RUNS} loads: {unfiltered:.1} ms not intercepted, {paused:.1} ms paused and let go on, {filtered:.1} ms filtered"
+    );
 }

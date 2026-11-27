@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 4
+export const STREAM_PROTOCOL_VERSION = 5
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -31,6 +31,8 @@ export const tabSchema = z.strictObject({
   driving: z.strictObject({
     run: z.string(), goal: z.string(), paused: z.boolean(), waiting: z.string().nullable(),
   }).nullable(),
+  /** Requests the profile's filter lists stopped since the tab's page loaded. */
+  blocked: natural,
 })
 
 export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
@@ -211,6 +213,7 @@ export const statusSchema = z.strictObject({
   devtools: z.boolean(),
   /** The named profile the project uses, `null` while it uses its own. */
   profile: z.string().nullable(),
+  filterLists: z.array(z.string()),
   tabs: z.array(tabSchema),
   install: installProgressSchema,
 })
@@ -218,9 +221,12 @@ export const statusSchema = z.strictObject({
 /** A named profile: `ProfileView` in `caudra-browser/src/wire.rs`. */
 export const profileSchema = z.strictObject({
   name: z.string(), createdMs: natural, running: z.boolean(), projects: z.array(z.string()),
+  filterLists: z.array(z.string()),
 })
 export const profilesSchema = z.array(profileSchema)
 export const createProfileSchema = z.strictObject({ name: z.string().min(1) })
+/** Each list is `easylist`, `easyprivacy`, an http(s) URL, or an absolute path on the server. */
+export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.string().min(1)) })
 export const assignProfileSchema = z.strictObject({ profile: z.string().nullable() })
 
 export const portSchema = z.strictObject({

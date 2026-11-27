@@ -1,10 +1,10 @@
 {
-  "protocol": 4,
+  "protocol": 5,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 4,
+      "protocol": 5,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -31,7 +31,8 @@
           "fileChooser": {
             "mode": "selectMultiple"
           },
-          "driving": null
+          "driving": null,
+          "blocked": 3
         },
         {
           "id": "8A20",
@@ -51,7 +52,8 @@
             "goal": "Sign up for the newsletter",
             "paused": true,
             "waiting": "the page shows a human check"
-          }
+          },
+          "blocked": 3
         }
       ],
       "active": "8A1F"
@@ -237,7 +239,7 @@
     },
     {
       "type": "hello",
-      "protocol": 4,
+      "protocol": 5,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -953,6 +955,10 @@
     "running": true,
     "devtools": true,
     "profile": "work",
+    "filterLists": [
+      "easylist",
+      "https://lists.example/ads.txt"
+    ],
     "tabs": [
       {
         "id": "8A1F",
@@ -973,7 +979,8 @@
         "fileChooser": {
           "mode": "selectMultiple"
         },
-        "driving": null
+        "driving": null,
+        "blocked": 3
       }
     ],
     "install": {
@@ -987,11 +994,20 @@
       "running": true,
       "projects": [
         "p1"
+      ],
+      "filterLists": [
+        "easyprivacy"
       ]
     }
   ],
   "createProfile": {
     "name": "work"
+  },
+  "setFilterLists": {
+    "filterLists": [
+      "easylist",
+      "https://lists.example/ads.txt"
+    ]
   },
   "assignProfile": [
     {
