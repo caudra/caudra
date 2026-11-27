@@ -17,8 +17,14 @@ const FORMULA_ERROR = "Formula: "
 const FIELD_SEPARATOR = "\t"
 const QUOTE = '"'
 const RECORD_ENDS = new Set(["\r", "\n"])
-/** The columns a sheet can hold, each looked through for formulas when a defined name changes. */
-const LAST_COLUMN = 16_384
+/** What the csv crate drops from the start of the text it reads (csv-core 0.1.13 reader.rs:607-619). */
+const BYTE_ORDER_MARK = "\uFEFF"
+/** The columns and rows a sheet can hold. */
+export const LAST_COLUMN = 16_384
+export const LAST_ROW = 1_048_576
+/** The rows a scan for formulas reads to time a row read: as many as the columns, so timing costs
+ * a 64th of reading every row. */
+const SAMPLED_ROWS = LAST_COLUMN
 /** The longest part of another formula a refused name edit names. */
 const SHOWN_CALLER = 60
 const ELLIPSIS = "…"
@@ -53,10 +59,12 @@ function formulas(cells: Iterable<string>): string[] {
   return [...cells].filter(isFormula)
 }
 
-/** The fields of `csv` as the csv crate reads them for IronCalc: a field opening with `"` runs to
- * the next lone `"`, holding tabs and line ends, with `""` read as `"`; records end at `\r`, `\n`
- * or both. Records whose field count differs from the first, which IronCalc skips, are read too. */
-export function csvFields(csv: string): string[] {
+/** The fields of `read` as the csv crate reads them for IronCalc: after a leading byte order mark,
+ * a field opening with `"` runs to the next lone `"`, holding tabs and line ends, with `""` read as
+ * `"`; records end at `\r`, `\n` or both. Records whose field count differs from the first, which
+ * IronCalc skips, are read too. */
+export function csvFields(read: string): string[] {
+  const csv = read.startsWith(BYTE_ORDER_MARK) ? read.slice(BYTE_ORDER_MARK.length) : read
   const fields: string[] = []
   let field = ""
   let quoted = false
@@ -95,32 +103,65 @@ function texts(value: unknown): string[] {
   return []
 }
 
-/** Every formula `model` holds in a cell or a conditional format, on every sheet. */
-function workbookFormulas(model: Model): string[] {
-  const found: string[] = []
-  model.getWorksheetsProperties().forEach((_sheet, index) => {
-    for (let column = 1; column <= LAST_COLUMN; column++)
-      for (const row of model.getRowsWithData(index, column)) {
-        const content = model.getCellContent(index, row, column)
-        if (isFormula(content)) found.push(content)
-      }
-    found.push(...texts(model.getConditionalFormattingList(index)))
-  })
-  return found
+/** The cells of the sheet `sheet` that hold anything, by row and column. IronCalc's wasm model
+ * answers no used range (worksheet.rs:683 `dimension` stays inside), so the sheet is read a column at a
+ * time, each read walking every row the sheet holds, until that takes as long as reading every
+ * row once, timed on `SAMPLED_ROWS` of them; then every row is read instead. */
+export function filledCells(model: Model, sheet: number): [number, number][] {
+  const sampled = performance.now()
+  for (let row = 1; row <= SAMPLED_ROWS; row++) model.getFirstNonEmptyInRowAfterColumn(sheet, row, 0)
+  const rowScanMs = ((performance.now() - sampled) * LAST_ROW) / SAMPLED_ROWS
+  const cells: [number, number][] = []
+  const started = performance.now()
+  for (let column = 1; column <= LAST_COLUMN; column++) {
+    for (const row of model.getRowsWithData(sheet, column)) cells.push([row, column])
+    if (performance.now() - started > rowScanMs) return filledRows(model, sheet)
+  }
+  return cells
+}
+
+/** The cells of the sheet `sheet` that hold anything, read a row at a time. A row whose cells hold
+ * only a style holds no formula (user_model/common.rs:2004-2021). */
+function filledRows(model: Model, sheet: number): [number, number][] {
+  const cells: [number, number][] = []
+  for (let row = 1; row <= LAST_ROW; row++)
+    if (model.getFirstNonEmptyInRowAfterColumn(sheet, row, 0) !== undefined)
+      for (const column of model.getColumnsWithData(sheet, row)) cells.push([row, column])
+  return cells
+}
+
+/** Every formula `model` holds in a cell, on every sheet. */
+function cellFormulas(model: Model): string[] {
+  return model.getWorksheetsProperties().flatMap((_sheet, index) =>
+    filledCells(model, index)
+      .map(([row, column]) => model.getCellContent(index, row, column))
+      .filter(isFormula),
+  )
+}
+
+/** Every formula `model` holds in a conditional format, on every sheet. */
+function formatFormulas(model: Model): string[] {
+  return model.getWorksheetsProperties().flatMap((_sheet, index) => texts(model.getConditionalFormattingList(index)))
+}
+
+/** Whether `text` spells `name` anywhere, in any case. IronCalc finds a name by its lower case
+ * (model.rs:777-785); upper case is read too, so a letter whose cases map unevenly never hides it. */
+function mentions(text: string, name: string): boolean {
+  return text.toLowerCase().includes(name.toLowerCase()) || text.toUpperCase().includes(name.toUpperCase())
 }
 
 /** The names among `definitions` whose formulas reach `edited`, itself among them, by a spelling
  * in any case anywhere in their text, so a formula that names none of them is no different after
  * the edit. */
 function reaching(edited: string, definitions: readonly Definition[]): string[] {
-  const reached = new Set([edited.toUpperCase()])
+  const reached = new Set([edited.toLowerCase()])
   let grown = true
   while (grown) {
     grown = false
     for (const [name, formula] of definitions) {
-      const upper = name.toUpperCase()
-      if (reached.has(upper) || ![...reached].some((target) => formula.toUpperCase().includes(target))) continue
-      reached.add(upper)
+      const key = name.toLowerCase()
+      if (reached.has(key) || ![...reached].some((target) => mentions(formula, target))) continue
+      reached.add(key)
       grown = true
     }
   }
@@ -141,8 +182,9 @@ export const settingRefused = (setting: string) => `The viewer kept its regional
  * and why. A defined name's dialog shows why under its formula instead, and a completion only
  * fails. A change to a defined name is checked against every formula that can reach it, in cells,
  * names and conditional formats. A switch to regional settings the check can't read is refused
- * too. Every other call goes to `model` unchanged. Renaming a sheet and autofill hand it no new
- * formula, so they keep each formula's depth. */
+ * too. Every other call goes to `model` unchanged. Adding or renaming a sheet and editing a name
+ * have IronCalc parse every formula again as it wrote it back, which `tooDeep` measured too
+ * (new_empty.rs:176-185), and autofill hands it no new formula. */
 export function gated(model: Model, refused: (refusal: Refusal) => void): Model {
   /** Whether IronCalc reads formulas under the workbook's regional settings as `tooDeep` does. Its
    * cells and defined names show their formulas in them too. */
@@ -167,19 +209,25 @@ export function gated(model: Model, refused: (refusal: Refusal) => void): Model 
     }
   }
   /** Throws when the name at `slot`, defined as `added` in its place or left out, or a formula
-   * that reaches either name, is past what the engine takes with the change. */
+   * that reaches either name, is past what the engine takes with the change. A rename writes the
+   * new name where a cell formula names the old one alone, as in a lambda slot, though neither in
+   * a call of it nor in names and conditional formats (model.rs:3759-3778, stringify.rs:1306-1409),
+   * so a cell is measured with the new definition under either name. */
   const checkName = (slot: Slot, added?: Definition) => {
     if (!readable()) throw new Error(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
     const within = names(slot, added)
     if (added !== undefined) check([added[1]], within, true)
-    const targets = [...new Set([...reaching(slot[0], within), ...(added ? reaching(added[0], within) : [])])]
-    const callers = [...workbookFormulas(model), ...within.map(([, formula]) => formula)].filter((text) =>
-      targets.some((target) => text.toUpperCase().includes(target)),
-    )
-    for (const caller of callers) {
-      const reason = tooDeep(caller, within)
-      if (reason !== null) throw new Error(`${FORMULA_ERROR}${callerRefused(caller, reason)}`)
+    const inCells: Definition[] = added ? [...within, [slot[0], added[1]]] : within
+    const targets = [...reaching(slot[0], within), ...(added ? reaching(added[0], within) : [])]
+    const measure = (callers: string[], definitions: readonly Definition[]) => {
+      for (const caller of callers) {
+        if (!targets.some((target) => mentions(caller, target))) continue
+        const reason = tooDeep(caller, definitions)
+        if (reason !== null) throw new Error(`${FORMULA_ERROR}${callerRefused(caller, reason)}`)
+      }
     }
+    measure(cellFormulas(model), inCells)
+    measure([...formatFormulas(model), ...within.map(([, formula]) => formula)], within)
   }
   /** Throws for a regional `setting` outside `read`, which the view hears of. */
   const keepSettings = (read: ReadonlySet<string>, setting: string) => {

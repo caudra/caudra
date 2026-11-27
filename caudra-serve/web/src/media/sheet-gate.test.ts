@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import type { CfRuleInput, ClipboardCell, DefinedName, Link, Model } from "@ironcalc/wasm"
 
 import { BROWSER_FORMULA_DEPTH, tooDeep } from "@/sheet/depth"
-import { callerRefused, csvFields, gated, READ_LANGUAGES, READ_LOCALES, settingRefused, UNREAD_SETTINGS, type Refusal } from "./sheet-gate"
+import { callerRefused, csvFields, filledCells, gated, LAST_COLUMN, LAST_ROW, READ_LANGUAGES, READ_LOCALES, settingRefused, UNREAD_SETTINGS, type Refusal } from "./sheet-gate"
 
 const DEEP = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, index) => `A${index + 1}`).join("+")}`
 const SHALLOW = "=A1+A2"
@@ -19,6 +19,20 @@ const READ_LOCALE = "en"
 const READ_LANGUAGE = "en"
 const DECIMAL_COMMA_LOCALE = "de"
 const OTHER_LANGUAGE = "es"
+const BYTE_ORDER_MARK = "\uFEFF"
+const RENAMED = "Y"
+const LOWER_K = "k"
+/** The Kelvin sign, whose lower case is `k` and whose upper case is itself. */
+const KELVIN = "\u212A"
+const DEEP_CALLER = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}`
+/** How long the stand-in engine takes to read a row. */
+const ROW_READ = 1
+/** Cells at the sheet's corners, one row apart. */
+const FAR_CELLS: Cell[] = [
+  [1, 1, SHALLOW],
+  [2, LAST_COLUMN, SHALLOW],
+  [1_048_576, 2, SHALLOW],
+]
 
 /** A cell of the engine's first sheet: its row, its column and what it holds. */
 type Cell = [number, number, string]
@@ -27,13 +41,16 @@ type Cell = [number, number, string]
  * `cells`. */
 class Engine {
   readonly calls: string[] = []
+  readonly reads = { columns: 0, rows: 0 }
   locale = READ_LOCALE
   language = READ_LANGUAGE
   private readonly names: DefinedName[]
   private readonly cells: Cell[]
-  constructor(names: DefinedName[] = [], cells: Cell[] = []) {
+  private readonly formats: string[]
+  constructor(names: DefinedName[] = [], cells: Cell[] = [], formats: string[] = []) {
     this.names = names
     this.cells = cells
+    this.formats = formats
   }
   getDefinedNameList() {
     return this.names
@@ -56,13 +73,21 @@ class Engine {
     return [{}]
   }
   getRowsWithData(_sheet: number, column: number) {
+    this.reads.columns++
     return Int32Array.from(this.cells.filter((cell) => cell[1] === column).map(([row]) => row))
+  }
+  getColumnsWithData(_sheet: number, row: number) {
+    return Int32Array.from(this.cells.filter((cell) => cell[0] === row).map(([, column]) => column))
+  }
+  getFirstNonEmptyInRowAfterColumn(_sheet: number, row: number, column: number) {
+    this.reads.rows++
+    return this.cells.find((cell) => cell[0] === row && cell[1] > column)?.[1]
   }
   getCellContent(_sheet: number, row: number, column: number) {
     return this.cells.find((cell) => cell[0] === row && cell[1] === column)?.[2] ?? ""
   }
   getConditionalFormattingList() {
-    return []
+    return this.formats.map((formula) => ({ range: "A1", rule: { type: "Formula", formula } }))
   }
   setCellLink() {
     this.calls.push("setCellLink")
@@ -121,8 +146,8 @@ const ENTRIES: [string, (model: Model, text: string) => unknown, boolean][] = [
   ["updateConditionalFormatting", (model, text) => model.updateConditionalFormatting(0, 0, "A1:A2", rule(text)), true],
 ]
 
-function open(names: DefinedName[] = [], cells: Cell[] = []) {
-  const engine = new Engine(names, cells)
+function open(names: DefinedName[] = [], cells: Cell[] = [], formats: string[] = []) {
+  const engine = new Engine(names, cells, formats)
   const refusals: Refusal[] = []
   return { engine, refusals, model: gated(engine as unknown as Model, (refusal) => refusals.push(refusal)) }
 }
@@ -206,6 +231,43 @@ test.each([
   const { engine, model } = open()
   expect(() => model.pasteCsvText(AREA, `1\t${field}`)).toThrow()
   expect(engine.calls).toEqual([])
+})
+
+test("a CSV text that opens with a byte order mark is read past it, as the csv crate reads it", () => {
+  expect(csvFields(`${BYTE_ORDER_MARK}${SHALLOW}\t1`)).toEqual([SHALLOW, "1"])
+  const { engine, model } = open()
+  expect(() => model.pasteCsvText(AREA, `${BYTE_ORDER_MARK}${DEEP}`)).toThrow()
+  expect(engine.calls).toEqual([])
+})
+
+test("a rename that has a cell hand the new definition to a lambda slot by the old name is kept from the engine", () => {
+  const edited = `=LAMBDA(n,n${"+1".repeat(BROWSER_FORMULA_DEPTH / 2)})`
+  const caller = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}+SUM(MAP(A1:A2,${NAME}))`
+  const { engine, model } = open([{ name: NAME, formula: SHALLOW_LAMBDA }], [[1, 1, caller]])
+  expect(() => model.updateDefinedName(NAME, null, RENAMED, null, edited)).toThrow(`${FORMULA_ERROR}${callerRefused(caller, tooDeep(caller, [[NAME, edited]])!)}`)
+  expect(engine.calls).toEqual([])
+})
+
+test.each([
+  ["a cell that spells it with a letter whose cases map unevenly", `${DEEP_CALLER}+${KELVIN}(1)`],
+  ["a conditional format", `${DEEP_CALLER.slice(1)}+${LOWER_K}(1)>0`],
+])("a name edit is checked against %s that reaches it", (_caller, caller) => {
+  const edited = `=LAMBDA(n,n${"+1".repeat(BROWSER_FORMULA_DEPTH / 2)})`
+  const inFormat = !caller.startsWith("=")
+  const { engine, model } = open([{ name: LOWER_K, formula: SHALLOW_LAMBDA }], inFormat ? [] : [[1, 1, caller]], inFormat ? [caller] : [])
+  expect(() => model.updateDefinedName(LOWER_K, null, LOWER_K, null, edited)).toThrow(`${FORMULA_ERROR}${callerRefused(caller, tooDeep(caller, [[LOWER_K, edited]])!)}`)
+  expect(engine.calls).toEqual([])
+})
+
+test.each([
+  ["a column at a time while that is quicker than every row", ROW_READ, LAST_COLUMN, LAST_COLUMN],
+  ["every row once reading the columns would take twice as long", (2 * LAST_ROW * ROW_READ) / LAST_COLUMN, LAST_COLUMN / 2 + 1, LAST_COLUMN + LAST_ROW],
+])("a scan for formulas reads a sheet %s, finding every filled cell", (_way, columnRead, columnReads, rowReads) => {
+  const engine = new Engine([], FAR_CELLS)
+  spyOn(performance, "now").mockImplementation(() => engine.reads.rows * ROW_READ + engine.reads.columns * columnRead)
+  expect(filledCells(engine as unknown as Model, 0).toSorted(([a, b], [c, d]) => a - c || b - d)).toEqual(FAR_CELLS.map(([row, column]) => [row, column]))
+  expect(engine.reads).toEqual({ columns: columnReads, rows: rowReads })
+  mock.restore()
 })
 
 test("a defined name edited to call itself is kept from the engine when a cell calls it", () => {
