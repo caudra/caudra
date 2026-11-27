@@ -648,7 +648,8 @@ fn each_element(
 
 /// The markup of an XML part, read one event at a time. quick-xml's reader answers
 /// [`Event::Eof`] where markup ends inside an element as where it ends whole, so this one counts
-/// the elements still open and refuses a part cut short.
+/// the elements still open and refuses a part cut short, or one with an end tag that closes none,
+/// which quick-xml's default settings refuse before it.
 struct Markup<R> {
     reader: Reader<R>,
     buffer: Vec<u8>,
@@ -677,7 +678,11 @@ impl<R: BufRead> Markup<R> {
                 }
                 self.open += 1;
             }
-            Event::End(_) => self.open -= 1,
+            Event::End(element) => {
+                self.open = self.open.checked_sub(1).ok_or_else(|| {
+                    IllFormedError::UnmatchedEndTag(element.name().as_ref().to_owned())
+                })?;
+            }
             Event::Eof if self.open > 0 => {
                 return Err(IllFormedError::MissingEndTag(mem::take(&mut self.outermost)).into());
             }
