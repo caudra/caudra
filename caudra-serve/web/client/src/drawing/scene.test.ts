@@ -7,6 +7,7 @@ import {
   CROP,
   CROWDED,
   drawnImages,
+  fileBytesOf,
   FONT_SIZE,
   IMAGE_SCALE,
   LEGACY_FONT,
@@ -26,7 +27,6 @@ import {
   OTHER_FILL,
   OTHER_STROKE,
   OUT_OF_BOUNDS,
-  parsedBytesOf,
   RAW_VALUE,
   readOnlyReasons,
   ROUGHNESS,
@@ -46,7 +46,7 @@ import {
   type LeftOut,
   type OpenedDrawing
 } from "./scene"
-import { drawingWork } from "./work"
+import { drawingWork, type FileBytes } from "./work"
 
 /** A file excalidraw.com saved on 2026-11-25, which the `drawing` module's tests read too. */
 const EXCALIDRAW_COM = readFileSync(new URL("../../../../../caudra-agent/src/code/drawing/testdata/excalidraw-com.excalidraw", import.meta.url), "utf8")
@@ -90,6 +90,9 @@ const REFUSALS: Readonly<Record<string, string>> = {
   work: TOO_COMPLEX
 }
 const OPENS = "opens"
+const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
+/** The characters JSON reads as whitespace between its tokens. */
+const JSON_WHITESPACE = new Set([" ", "\t", "\n", "\r"])
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
 const LABEL = { id: "label", type: "text", x: 10, y: 10, width: 80, height: 25, text: "hi", containerId: "box" }
 const PICTURE = { ...BOX, id: "picture", type: "image", fileId: "photo" }
@@ -119,13 +122,29 @@ interface LimitCase {
   files?: object
   prefix?: string
   bytes?: number
+  indent?: string
   expect: string
   omitted?: Partial<Record<LeftOut, number>>
   total?: number
 }
 
-function drawing(elements: unknown[], fields: Record<string, unknown> = {}): string {
-  return JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements, appState: {}, files: {}, ...fields })
+function drawing(elements: unknown[], fields: Record<string, unknown> = {}, indent?: string): string {
+  return JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements, appState: {}, files: {}, ...fields }, null, indent)
+}
+
+/** How many characters of the JSON `text` outside strings are whitespace. */
+function whitespaceOutsideStrings(text: string): number {
+  let count = 0
+  let inString = false
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index]
+    if (inString) {
+      if (character === "\\") index++
+      else if (character === '"') inString = false
+    } else if (character === '"') inString = true
+    else if (JSON_WHITESPACE.has(character)) count++
+  }
+  return count
 }
 
 const sizeOf = (text: string) => new TextEncoder().encode(text).length
@@ -182,13 +201,13 @@ test("a drawing excalidraw.com saves opens whole and writable, sticky note and b
 test.each(LIMIT_CASES.map((limitCase) => [limitCase.name, limitCase] as const))("%s gives what the drawing module expects", (_, limitCase) => {
   const elements = expanded(limitCase.elements ?? []) as Record<string, unknown>[]
   const files = expanded(limitCase.files ?? {}) as Record<string, unknown>
-  const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files })}`
+  const text = limitCase.text ?? `${limitCase.prefix ?? ""}${drawing(elements, { files }, limitCase.indent)}`
   const padded = limitCase.bytes === undefined ? text : text + " ".repeat(limitCase.bytes - sizeOf(text))
   const result = opened(padded)
   if (limitCase.total !== undefined) {
     const images = drawnImages(elements, files)
-    const parsedBytes = parsedBytesOf(sizeOf(padded), files)
-    expect(drawingWork(elements, "images" in images ? images.images : new Map(), parsedBytes, DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
+    const file = fileBytesOf(sizeOf(padded), whitespaceOutsideStrings(padded), files)
+    expect(drawingWork(elements, "images" in images ? images.images : new Map(), file, DRAWING_LIMITS.pixels).total).toBe(limitCase.total)
   }
   if (limitCase.expect !== OPENS) {
     if (!("refused" in result)) throw new Error("the file opened")
@@ -331,7 +350,7 @@ test.each([
 
 test("a text's legacy font sets the size it draws at and the family it draws in", () => {
   const big = { ...LABEL, containerId: null, text: "Ж".repeat(50) }
-  const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), 0, DRAWING_LIMITS.pixels).total
+  const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
   expect(work({ font: "300px Virgil", fontSize: 1, fontFamily: 2 })).toBe(work({ fontSize: 300, fontFamily: 1 }))
   expect(work({ font: "300px Lilita One", fontFamily: 7 })).toBe(work({ fontSize: 300, fontFamily: 5 }))
   expect(work({ fontSize: 300 })).toBeGreaterThan(work({ fontSize: 1 }))

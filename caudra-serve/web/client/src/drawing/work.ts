@@ -63,6 +63,13 @@ export interface Work {
   area: Frame
 }
 
+/** The bytes of a drawing's file that parsing it costs: those of its tokens outside its images' data
+ * URLs, and its whitespace outside strings. */
+export interface FileBytes {
+  tokens: number
+  whitespace: number
+}
+
 /** An area of the scene a picture frames. */
 export interface Frame {
   x: number
@@ -75,11 +82,11 @@ type Add = (part: WorkPart, cost: number) => void
 
 /** What drawing `elements` costs at the scale a picture of at most `pixels` draws them at, framed on
  * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to and
- * `parsedBytes` the bytes of the file that parsing it costs. A picture draws the elements restore
+ * `file` the bytes of the file that parsing it costs. A picture draws the elements restore
  * keeps, each as often as the renderer draws it. Restore still reads each element a picture does not
  * draw, and an editor restores the deleted ones too, copying the points of each path. The elements
  * must have passed `openDrawing`'s checks. */
-export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, parsedBytes: number, pixels: number, frame?: Frame): Work {
+export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, file: FileBytes, pixels: number, frame?: Frame): Work {
   const { counts, order, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
   const scale = pictureScale(area.width, area.height, pixels)
@@ -106,7 +113,7 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
   parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
   const longestIndex = elements.reduce((longest, element) => Math.max(longest, typeof element.index === "string" ? element.index.length : 0), 0)
   parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn + elements.length * longestIndex * DRAWING_COSTS.indexCharacter)
-  parts.set("file size", parsedBytes * DRAWING_COSTS.fileByte)
+  parts.set("file size", file.tokens * DRAWING_COSTS.fileByte + file.whitespace * DRAWING_COSTS.whitespaceByte)
   const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
   const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
   return { total, largest, area }

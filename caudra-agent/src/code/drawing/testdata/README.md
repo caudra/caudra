@@ -22,7 +22,8 @@ This file lists what a second implementation must match to reach the same verdic
 | `files` | The drawing's `files` object. Absent means `{}`. |
 | `text` | The whole file, for a file `serde_json` refuses or reads another way, which this file cannot hold as JSON. It replaces `elements`, `files`, and `prefix`. |
 | `prefix` | Text before the JSON. Only the byte order mark case has one. |
-| `bytes` | The file's size: pad the JSON with spaces to this many bytes. Every case with a `total` has one, since the estimate prices the file's size. Each case's JSON, written compact, fits within it. |
+| `indent` | For a case without `text`, the string the JSON is indented by, such as two spaces as the editor saves a file. Absent means the JSON is written compact. |
+| `bytes` | The file's size: pad the JSON with spaces to this many bytes. Every case with a `total` has one, since the estimate prices the file's size. Each case's JSON, written compact or with its `indent`, fits within it. |
 | `expect` | `opens`, or the key of the refusal (below). |
 | `omitted` | For a drawing that opens, how many elements a picture draws as empty boxes or plain frames, by kind, in the order the note names them. Absent means the picture is whole. |
 | `total` | The work estimate in microseconds, bit for bit. Only the work bound's neighbours have one: pairs of drawings a step of one cost apart, one at most the bound and one past it. In `work_exactly_at_limit`, the total is the bound itself, and its pair's width is the next double. |
@@ -31,7 +32,7 @@ Anywhere in `elements` or `files`, `{"repeat": x, "times": n}` stands for `n` co
 
 `{"nest": n}` stands for `n` lists, each holding the next, and the innermost one empty. A deep case cannot hold its lists as they are, because this file nests them one level deeper than the drawing does, past what `serde_json` reads.
 
-Without `text`, the file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it.
+Without `text`, the file is `{"type":"excalidraw","version":2,"source":"test","elements":…,"appState":{},"files":…}` with no whitespace, as `JSON.stringify` writes it. With `indent`, it is what `JSON.stringify(drawing, null, indent)` writes: each entry of an object and each item of a list that is not empty on a line of its own, after a line feed and `indent` once for each level it nests, a space after each key's colon, and each closing bracket or brace on a line of its own at its parent's level. `serde_json`'s `PrettyFormatter::with_indent` writes the same bytes.
 
 ## Refusal keys and their order
 
@@ -134,7 +135,7 @@ The checks and the estimate read each element as the pinned restore leaves it:
   - The first draw of each code point in each font adds `servedGlyph` or `unservedGlyph` at `px`, by whether it is served.
 - **Undrawn paths:** after the `text` part, `points` adds `restorePoint` times the points of every `line`, `draw`, `arrow`, and `freedraw` that is not drawn, counted as the file lists them.
 - **Restore work:** the estimate prices bindings over all elements, then twice over live ones, and elbow routes over all elements. `elements` adds the routes, then `undrawn` times the elements that are not drawn, then the count of all elements, deleted ones included, times the length of the longest `index`, times `indexCharacter`.
-- **File size:** `file size`, added last, is `fileByte` times the file's bytes, less the length of each `dataURL` that is a string in an object among the values of `files`. A long string parses at little cost, while the costliest JSON, such as millions of empty objects, costs about `fileByte` a byte.
+- **File size:** `file size`, added last, is `fileByte` times the file's tokens, plus `whitespaceByte` times its whitespace, in that order. Its whitespace is the count of the four characters that JSON reads as whitespace between tokens, space, tab, line feed, and carriage return, outside strings. `JSON.parse` and `serde_json` skip exactly these four. Its tokens are the file's bytes, less the length of each `dataURL` that is a string in an object among the values of `files`, less its whitespace. A space inside a string is part of a token, and a string cannot hold a raw tab, line feed, or carriage return. A long string parses at little cost, while the costliest JSON, such as millions of empty objects, costs about `fileByte` a byte. Whitespace costs at most `whitespaceByte` a byte, however it runs.
 - **Total:** start from `picture` (100,000), then add the parts in the order `work.ts` first adds to each, even a cost of 0. `elements` comes first and `file size` last.
 - **Area:** the bounds of the drawn elements, leaving out each element that is not a frame and whose `frameId` names a drawn frame. An upright element adds its box, and a rotated one only its centre. Pad by 10 on every side, then take the scale from `pictureScale`.
 - **Squares:** compute `x ** 2` as `x * x`.

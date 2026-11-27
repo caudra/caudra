@@ -1,7 +1,7 @@
 import { imageSize, type ImageSize, type ImageType } from "./image-size"
 import { DRAWING_LIMITS } from "./limits"
 import { drawCounts, drawn, fontSizeOf, isFields, kindOf, labelIds, legacyFontSize, lineHeightOf, pointsOf, textOf, type Fields } from "./restore"
-import { drawingWork, type Frame } from "./work"
+import { drawingWork, type FileBytes, type Frame } from "./work"
 
 /** The file format version the pinned Excalidraw reads and writes. */
 const FORMAT_VERSION = 2
@@ -64,6 +64,10 @@ const OPEN_OBJECT = 0x7b
 const CLOSE_OBJECT = 0x7d
 const COMMA = 0x2c
 const COLON = 0x3a
+const SPACE = 0x20
+const TAB = 0x09
+const LINE_FEED = 0x0a
+const CARRIAGE_RETURN = 0x0d
 const LOWER_E = 0x65
 const UPPER_E = 0x45
 const ZERO = 0x30
@@ -77,6 +81,7 @@ const CLOSES = 3
 const SEPARATES = 4
 const EXPONENT = 5
 const ENDS_KEY = 6
+const WHITESPACE = 7
 const ROLES = characterRoles()
 /** An escape of either half of a UTF-16 surrogate pair, trying a high half followed at once by a low
  * half first. */
@@ -185,7 +190,7 @@ export interface DrawingScene {
   files: Readonly<Record<string, ImageFile>>
   images: ReadonlyMap<string, DrawnImage>
   area: Frame
-  parsedBytes: number
+  file: FileBytes
 }
 
 /** A drawing file once opened: its scene, why this build must not write it back, and what a picture
@@ -242,8 +247,8 @@ export function openDrawing(text: string, size: number): OpenedDrawing {
 function opened(text: string, size: number): OpenedDrawing {
   if (size > DRAWING_LIMITS.bytes) return { refused: TOO_LARGE }
   if (text.charCodeAt(0) === BYTE_ORDER_MARK) return { refused: BYTE_ORDER }
-  const unparsed = parserRefusal(text)
-  if (unparsed) return { refused: unparsed }
+  const scan = scanned(text)
+  if (typeof scan === "string") return { refused: scan }
   let document: unknown
   try {
     document = JSON.parse(text)
@@ -261,8 +266,8 @@ function opened(text: string, size: number): OpenedDrawing {
   const records = isFields(files) ? files : {}
   const images = drawnImages(elements, records)
   if ("refused" in images) return images
-  const parsedBytes = parsedBytesOf(size, records)
-  const work = drawingWork(elements, images.images, parsedBytes, DRAWING_LIMITS.pixels)
+  const file = fileBytesOf(size, scan, records)
+  const work = drawingWork(elements, images.images, file, DRAWING_LIMITS.pixels)
   if (!withinWork(work.total)) return { refused: `${TOO_COMPLEX} ${work.largest}` }
   const shown = elements.filter((element) => !element.isDeleted)
   const scene = {
@@ -271,7 +276,7 @@ function opened(text: string, size: number): OpenedDrawing {
     files: images.files,
     images: images.images,
     area: work.area,
-    parsedBytes,
+    file,
   }
   const leftOut = new Map<LeftOut, number>()
   const pages = shown.filter((element) => PAGES.has(kindOf(element)) && drawn(element)).length
@@ -284,15 +289,17 @@ function opened(text: string, size: number): OpenedDrawing {
 
 /** Why a picture of `scene` in at most `pixels`, framed on `frame` or else whole, would take too long
  * to draw, or null. */
-export function overBudget({ elements, images, parsedBytes }: DrawingScene, pixels: number, frame?: Frame): string | null {
-  const work = drawingWork(elements, images, parsedBytes, pixels, frame)
+export function overBudget({ elements, images, file }: DrawingScene, pixels: number, frame?: Frame): string | null {
+  const work = drawingWork(elements, images, file, pixels, frame)
   return withinWork(work.total) ? null : `${TOO_COMPLEX} ${work.largest}`
 }
 
-/** The bytes of a file of `size` bytes that cost time to parse. A data URL among its `files`' records
- * parses at little cost, so its length, in UTF-16 units, is left out. */
-export function parsedBytesOf(size: number, files: Fields): number {
-  return Object.values(files).reduce<number>((bytes, record) => bytes - (isFields(record) && typeof record.dataURL === "string" ? record.dataURL.length : 0), size)
+/** The bytes of a file of `size` bytes that cost time to parse, `whitespace` of them whitespace
+ * outside strings, which parses at a price of its own. A data URL among its `files`' records parses at
+ * little cost, so its length, in UTF-16 units, is left out. */
+export function fileBytesOf(size: number, whitespace: number, files: Fields): FileBytes {
+  const outsideURLs = Object.values(files).reduce<number>((bytes, record) => bytes - (isFields(record) && typeof record.dataURL === "string" ? record.dataURL.length : 0), size)
+  return { tokens: outsideURLs - whitespace, whitespace }
 }
 
 function withinWork(total: number): boolean {
@@ -540,21 +547,27 @@ function versionText(version: unknown): string {
   return typeof version === "string" ? JSON.stringify(capped(version)) : String(version)
 }
 
-/** Why the `drawing` module's JSON parser refuses the JSON `text`, which a browser reads, or null:
- * lists and objects nested deeper than the limit, an escape of half a surrogate pair, a number past
- * the binary64 range, or a key `serde_json` reads as raw JSON. The first the text holds counts, as
- * the parser meets them. It reads the text before it is parsed, since parsing millions of nested
- * lists takes over a second. */
-function parserRefusal(text: string): string | null {
+/** Why the `drawing` module's JSON parser refuses the JSON `text`, which a browser reads, or else
+ * how many characters of whitespace the text holds outside strings. The parser refuses lists and
+ * objects nested deeper than the limit, an escape of half a surrogate pair, a number past the
+ * binary64 range, and a key `serde_json` reads as raw JSON. The first the text holds counts, as the
+ * parser meets them. It reads the text before it is parsed, since parsing millions of nested lists
+ * takes over a second. */
+function scanned(text: string): string | number {
   const lone = loneSurrogate(text)
   let depth = 0
   let scalar = 0
   let exponent = false
   let string = 0
+  let whitespace = 0
   for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index)
     const role = code < ASCII ? ROLES[code] : SCALAR
     if (role === SCALAR) continue
+    if (role === WHITESPACE) {
+      whitespace++
+      continue
+    }
     if (role === EXPONENT) {
       exponent ||= digit(text.charCodeAt(index - 1))
       continue
@@ -571,11 +584,12 @@ function parserRefusal(text: string): string | null {
     if (index >= lone) return LONE_SURROGATE
     scalar = index + 1
   }
-  return pastBinary64(text, scalar, text.length, exponent) ? NUMBER_RANGE : null
+  return pastBinary64(text, scalar, text.length, exponent) ? NUMBER_RANGE : whitespace
 }
 
 /** The role of each ASCII character outside strings: a quote opens a string, punctuation ends a
- * scalar, a colon ends a key as well, and an exponent's letter may make a number past binary64. */
+ * scalar, a colon ends a key as well, an exponent's letter may make a number past binary64, and the
+ * four characters JSON reads as whitespace are counted. */
 function characterRoles(): Uint8Array {
   const roles = new Uint8Array(ASCII)
   roles[QUOTE] = STRING
@@ -584,6 +598,7 @@ function characterRoles(): Uint8Array {
   roles[COMMA] = SEPARATES
   roles[COLON] = ENDS_KEY
   roles[LOWER_E] = roles[UPPER_E] = EXPONENT
+  roles[SPACE] = roles[TAB] = roles[LINE_FEED] = roles[CARRIAGE_RETURN] = WHITESPACE
   return roles
 }
 

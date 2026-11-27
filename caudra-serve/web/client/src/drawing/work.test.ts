@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { openDrawing, overBudget, TOO_COMPLEX } from "./scene"
-import { drawingWork, pictureScale } from "./work"
+import { drawingWork, pictureScale, type FileBytes } from "./work"
 
 const VIEW = { pixels: DRAWING_LIMITS.pixels, side: DRAWING_LIMITS.pictureSide, enlarge: DRAWING_LIMITS.pictureScale }
 const CARD = { ...VIEW, pixels: 500_000 }
@@ -42,9 +42,13 @@ const SQUARE = { id: "square", type: "rectangle", x: 0, y: 0, width: 1000, heigh
 const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 1000, height: 1000 }
 const ZIGZAG = Array.from({ length: 9_999 }, (_, index) => [index * 5, (index % 2) * 50])
 const LEGACY_BINDING = { elementId: "line", focus: 0, gap: 1 }
+const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
 
 function refusal(elements: unknown[], fields: object = {}): string | null {
-  const text = JSON.stringify({ type: "excalidraw", version: 2, elements, ...fields })
+  return textRefusal(JSON.stringify({ type: "excalidraw", version: 2, elements, ...fields }))
+}
+
+function textRefusal(text: string): string | null {
   const opened = openDrawing(text, text.length)
   return "refused" in opened ? opened.refused : null
 }
@@ -57,7 +61,7 @@ test("text is priced at the size it draws at, whatever its box", () => {
 /** A text of one served code point in a font so small that each glyph cost is at its least. */
 const LETTER = { type: "text", x: 0, y: 0, width: 10, height: 25, text: "a", fontSize: 1, fontFamily: 5 }
 const letters = (fields: object[]) => fields.map((field, index) => ({ ...LETTER, id: `${index}`, ...field }))
-const lettersWork = (fields: object[]) => drawingWork(letters(fields), new Map(), 0, DRAWING_LIMITS.pixels).total
+const lettersWork = (fields: object[]) => drawingWork(letters(fields), new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
 const { newFont, servedGlyph, unservedGlyph, servedCharacter, unservedCharacter } = DRAWING_COSTS
 const UNSERVED_FIRST = unservedGlyph.least - servedGlyph.least
 const UNSERVED_DRAW = unservedCharacter.least - servedCharacter.least
@@ -96,7 +100,7 @@ test("a text without a family draws in the font of a text whose family is null",
 })
 
 test("a frame's name draws in a family the web UI serves no fonts for", () => {
-  const named = (name: string) => drawingWork([{ ...FRAME, name }], new Map(), 0, DRAWING_LIMITS.pixels).total
+  const named = (name: string) => drawingWork([{ ...FRAME, name }], new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
   expect(named("a")).toBe(named("中"))
 })
 
@@ -110,14 +114,14 @@ test("a glyph costs at most its most, however large its font", () => {
 test("a picture is priced on the area the export frames, which leaves out what a drawn frame clips", () => {
   const children = Array.from({ length: 160 }, (_, index) => ({ ...SQUARE, id: `${index}`, frameId: "frame" }))
   const far = { ...SQUARE, id: "far", x: 99_000, y: 99_000, width: 10, height: 10, fillStyle: "solid", frameId: "frame" }
-  expect(drawingWork([FRAME, ...children, far], new Map(), 0, DRAWING_LIMITS.pixels).area).toEqual({ x: -10, y: -10, width: 1020, height: 1020 })
+  expect(drawingWork([FRAME, ...children, far], new Map(), NO_FILE, DRAWING_LIMITS.pixels).area).toEqual({ x: -10, y: -10, width: 1020, height: 1020 })
   expect(refusal([FRAME, ...children, far])).toBe(`${TOO_COMPLEX} fill patterns`)
 })
 
 test("a text another element lists as its label is priced each time a picture draws it", () => {
   const label = { id: "label", type: "text", x: 0, y: 0, width: 100, height: 25, text: "W".repeat(100), fontSize: 20 }
   const box = { ...SQUARE, fillStyle: "solid" }
-  const work = (elements: unknown[]) => drawingWork(elements as Record<string, unknown>[], new Map(), 0, DRAWING_LIMITS.pixels).total
+  const work = (elements: unknown[]) => drawingWork(elements as Record<string, unknown>[], new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
   expect(work([{ ...box, boundElements: [{ type: "text", id: "label" }] }, label])).toBe(work([box, label, { ...label, id: "copy" }]))
 })
 
@@ -127,7 +131,7 @@ test.each([
   ["is priced with no fill when its ends are further apart", 8.000001, false]
 ])("a line with a background %s", (_, end, fills) => {
   const line = (backgroundColor: string) => ({ id: "line", type: "line", x: 0, y: 0, width: 50, height: 100, points: [[0, 0], [50, 100], [end, 0]], fillStyle: "solid", backgroundColor })
-  const work = (backgroundColor: string) => drawingWork([line(backgroundColor)], new Map(), 0, DRAWING_LIMITS.pixels).total
+  const work = (backgroundColor: string) => drawingWork([line(backgroundColor)], new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
   expect(work("#a5d8ff") > work("transparent")).toBe(fills)
 })
 
@@ -145,7 +149,7 @@ const SIXTEEN_MEGAPIXELS = { width: 4000, height: 4000 }
 function imagesWithin(size: Partial<ImageSize>, count = 1): boolean {
   const elements = Array.from({ length: count }, (_, index) => ({ id: `${index}`, type: "image", x: index * 10, y: 0, width: 10, height: 10, fileId: `${index}` }))
   const images = new Map(elements.map(({ fileId }) => [fileId, { size: { ...STILL_PNG, ...size } }]))
-  return drawingWork(elements, images, 0, DRAWING_LIMITS.pixels).total <= DRAWING_LIMITS.work
+  return drawingWork(elements, images, NO_FILE, DRAWING_LIMITS.pixels).total <= DRAWING_LIMITS.work
 }
 
 test.each([
@@ -158,11 +162,11 @@ test.each([
   expect(imagesWithin({ ...size, ...costlier }, count)).toBe(false)
 })
 
-const sceneWork = (elements: Record<string, unknown>[]) => drawingWork(elements, new Map(), 0, DRAWING_LIMITS.pixels).total
+const sceneWork = (elements: Record<string, unknown>[]) => drawingWork(elements, new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
 
 /** `count` images `side` wide on an outlined square, which sets the picture's area and scale. */
 const covering = (side: number, count = 1) => [{ ...SQUARE, backgroundColor: "transparent" }, ...Array.from({ length: count }, (_, index) => ({ id: `${index}`, type: "image", x: 0, y: 0, width: side, height: side, fileId: "photo" }))]
-const COVERED_AREA = drawingWork(covering(SQUARE.width), new Map(), 0, DRAWING_LIMITS.pixels).area
+const COVERED_AREA = drawingWork(covering(SQUARE.width), new Map(), NO_FILE, DRAWING_LIMITS.pixels).area
 const COVERED_SCALE = pictureScale(COVERED_AREA.width, COVERED_AREA.height, DRAWING_LIMITS.pixels)
 const coveredPixels = (side: number) => side * side * COVERED_SCALE * COVERED_SCALE
 
@@ -176,18 +180,31 @@ test("images that cover the picture many times over are priced for its pixels on
   expect(sceneWork(covering(SQUARE.width, 4)) - sceneWork(covering(SQUARE.width, 2))).toBeCloseTo(2 * drawn, 6)
 })
 
-/** Plain boxes that cost about half the work limit, and 8 MB of text. */
+/** Plain boxes that cost about half the work limit, and 8 MB of text and of spaces. */
 const BOXES = Array.from({ length: 3_000 }, (_, index) => ({ id: `${index}`, type: "rectangle", x: index * 20, y: 0, width: 10, height: 10 }))
 const FILLER = `data:image/png;base64,${"A".repeat(8_000_000)}`
+const SPACES = " ".repeat(8_000_000)
+const BOXES_FILE = JSON.stringify({ type: "excalidraw", version: 2, elements: BOXES })
+/** The spaces that follow each comma and colon of the boxes' file to make it 8 MB longer. */
+const INDENT = " ".repeat(Math.ceil(SPACES.length / BOXES_FILE.split(/[,:]/).length))
 /** Text that keeps the boxes within the work limit, but not a picture framed on a few of them, which
  * draws each larger. */
 const FRAMED_FILLER = "x".repeat(6_400_000)
 
 test.each([
   ["opens when an image's data URL holds it, which parses at little cost", { files: { unused: { id: "unused", mimeType: "image/png", dataURL: FILLER } } }, null],
-  ["is too complex when a field the gate ignores holds it", { unused: FILLER }, `${TOO_COMPLEX} file size`]
+  ["is too complex when a field the gate ignores holds it", { unused: FILLER }, `${TOO_COMPLEX} file size`],
+  ["is too complex when spaces inside a string hold it", { unused: SPACES }, `${TOO_COMPLEX} file size`]
 ])("a drawing 8 MB longer %s", (_, fields, refused) => {
   expect(refusal(BOXES, fields)).toBe(refused)
+})
+
+test.each([
+  ["between its tokens", BOXES_FILE.replace(/[,:]/g, (mark) => `${mark}${INDENT}`)],
+  ["in one run after it", `${BOXES_FILE}${SPACES}`]
+])("a drawing 8 MB longer opens when whitespace %s holds it, which parses at a price of its own", (_, text) => {
+  expect(text.length - BOXES_FILE.length).toBeGreaterThanOrEqual(SPACES.length)
+  expect(textRefusal(text)).toBeNull()
 })
 
 test("a picture framed on part of a drawing is still priced for reading the whole file", () => {
