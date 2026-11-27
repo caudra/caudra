@@ -40,6 +40,7 @@ const INVALID_CREDENTIAL_MESSAGE: &str =
     "credential must be nonempty and contain no control characters";
 const STORED_KEY_FIELD: &str = "api_key";
 const API_KEY_ENV_FIELD: &str = "api_key_env";
+const IMAGES_FIELD: &str = "images";
 
 /// A ready-made endpoint the login flows offer by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +97,7 @@ impl DecisionPreset {
             model: Some(self.model.into()),
             api_key_env: Some(self.api_key_env.into()),
             allow_http: None,
+            images: None,
         }
     }
 }
@@ -746,6 +748,7 @@ impl RawDecisionsConfig {
             ),
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
+            images: None,
         };
         Some(DecisionsConfigError::LegacyEndpointKeys {
             keys: keys.join(", "),
@@ -918,6 +921,8 @@ pub struct DecisionEndpointDef {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
 }
 
 impl DecisionEndpointDef {
@@ -938,6 +943,7 @@ impl DecisionEndpointDef {
             api_key_env: self.api_key_env.clone(),
             protocol: self.protocol.clone(),
             allow_http,
+            images: self.images,
         };
         endpoint.validate()?;
         Ok(endpoint)
@@ -970,6 +976,8 @@ pub struct DecisionEndpoint {
     pub model: String,
     pub api_key_env: Option<String>,
     pub allow_http: bool,
+    /// `None` sends images when the protocol takes them.
+    pub images: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,6 +1075,16 @@ impl DecisionEndpoint {
             choices: &[],
             description: "Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel.",
         },
+        ConfigField {
+            name: "images",
+            ty: "boolean",
+            default: ConfigValue::Varies("`true` for openai and google, `false` for typesafe"),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe takes text only and refuses `true`.",
+        },
     ];
 
     /// An endpoint with the protocol's default model and no credential source.
@@ -1078,6 +1096,7 @@ impl DecisionEndpoint {
             base_url,
             api_key_env: None,
             allow_http: false,
+            images: None,
         }
     }
 
@@ -1119,6 +1138,9 @@ impl DecisionEndpoint {
                 "model",
                 "must be nonempty and contain no control characters",
             ));
+        }
+        if self.images == Some(true) && self.protocol == DecisionProtocol::TypeSafe {
+            return Err(invalid(IMAGES_FIELD, "typesafe takes text only"));
         }
         Ok(())
     }
@@ -1198,7 +1220,7 @@ mod tests {
         AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS,
         DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset,
         DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
-        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, INVALID_BASE_URL_MESSAGE,
+        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, IMAGES_FIELD, INVALID_BASE_URL_MESSAGE,
         INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
         RawDecisionsConfig,
     };
@@ -1232,6 +1254,7 @@ mod tests {
             model: None,
             api_key_env: None,
             allow_http: allow_http.then_some(true),
+            images: None,
         }
     }
 
@@ -1336,6 +1359,27 @@ mod tests {
         let resolved = parsed.resolve(NAME).unwrap();
         assert_eq!(resolved.model, CUSTOM_MODEL);
         assert_eq!(resolved.api_key_env.as_deref(), Some(CUSTOM_API_KEY_ENV));
+    }
+
+    #[test_case("openai", "", Ok(None); "openai_default")]
+    #[test_case("openai", "images = false", Ok(Some(false)); "openai_text_only")]
+    #[test_case("google", "images = true", Ok(Some(true)); "google_images")]
+    #[test_case("typesafe", "images = false", Ok(Some(false)); "typesafe_text_only")]
+    #[test_case("typesafe", "images = true", Err(IMAGES_FIELD); "typesafe_refuses_images")]
+    fn endpoint_images_switch(
+        protocol: &str,
+        images: &str,
+        expected: Result<Option<bool>, &'static str>,
+    ) {
+        let parsed: DecisionEndpointDef = toml::from_str(&format!(
+            "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\n{images}"
+        ))
+        .unwrap();
+        let resolved = parsed.resolve(NAME).map(|endpoint| endpoint.images);
+        assert_eq!(
+            resolved.map_err(|error| invalid_field(error).unwrap()),
+            expected
+        );
     }
 
     #[test_case("protocol = 'unknown'"; "unknown")]

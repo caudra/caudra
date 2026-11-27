@@ -2339,6 +2339,11 @@ version = 1
 # Type: boolean.
 # allow_http = false
 
+# Whether features such as `browser` may send screenshots to this endpoint.
+# `false` keeps it to text. TypeSafe takes text only and refuses `true`.
+# Type: boolean. Default: `true` for openai and google, `false` for typesafe.
+# images = <boolean>
+
 # [images.my-images]
 # One image endpoint, named my-images here. Its models show on the Images page
 # of `/model` as `my-images/MODEL`.

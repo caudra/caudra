@@ -34,6 +34,7 @@ use caudra_config::decisions::{
     DecisionProtocol, DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
+use caudra_decision::wire::TEXT_ONLY;
 use caudra_decision::{
     Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError,
     DecisionImage, DecisionRequest, DecisionResponse, HttpDecisionClient, QuestionSet, Usage,
@@ -79,7 +80,7 @@ pub use source_code_context::{
 };
 use spend::{DECISION_LINGER, MeteredCall};
 pub use spend::{DecisionSpend, Spent};
-use state::{BROWSER_BUDGET, DEFAULT_BUDGET, StateBudget};
+use state::{BROWSER_BUDGET, DEFAULT_BUDGET, StateBudget, redacted_questions};
 pub use state::{DecisionState, DecisionStateError};
 pub(crate) use state::{push_fitting, redact_decision_text, redacted_excerpt, redacted_leaves};
 
@@ -89,6 +90,7 @@ const DEADLINE_REJECTED: &str = "timeout exceeds the supported clock range";
 const UNKNOWN_USAGE_PROVIDER: &str = "decision";
 const EFFECT_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_META: &str = "protocol";
+const IMAGES_META: &str = "images";
 const ENDPOINT_META: &str = "endpoint";
 pub(crate) const ENGINE_UNREACHABLE: &str = "engine unreachable";
 const ENGINE_TIMED_OUT: &str = "engine timed out after";
@@ -320,9 +322,6 @@ impl DecisionFeature {
             .saturating_mul(rerank_budget_units(candidates))
     }
 
-    /// The relevance probability a reranked candidate needs before the
-    /// feature acts on it: the floor for enforcing surfaces, the routing
-    /// confidence for advice.
     fn state_budget(&self) -> &'static StateBudget {
         if matches!(self, Self::Browser) {
             &BROWSER_BUDGET
@@ -331,6 +330,9 @@ impl DecisionFeature {
         }
     }
 
+    /// The relevance probability a reranked candidate needs before the
+    /// feature acts on it: the floor for enforcing surfaces, the routing
+    /// confidence for advice.
     pub fn rerank_threshold(&self, thresholds: &DecisionThresholds) -> Option<f64> {
         match self {
             Self::MemorySearch
@@ -466,21 +468,6 @@ pub struct DecisionContext {
 
 /// Why a session screens and approves as one that read untrusted
 /// instructions.
-/// What one request judges: the state, and the images beside it.
-struct Input<'a> {
-    state: &'a Value,
-    images: Vec<DecisionImage>,
-}
-
-impl<'a> Input<'a> {
-    fn text(state: &'a Value) -> Self {
-        Self {
-            state,
-            images: Vec::new(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Taint {
     /// Content screening found instructions to an agent.
@@ -569,7 +556,8 @@ impl Decisions {
                     DecisionProtocol::Google => {
                         HttpDecisionClient::gemini(url.as_str(), key, &proxy)
                     }
-                }?;
+                }?
+                .with_images(endpoint.images.unwrap_or(true));
                 (
                     Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
                         as Arc<dyn DecisionEngine>),
@@ -791,10 +779,12 @@ impl Decisions {
             .await
     }
 
-    /// [`Self::evaluate`] with images beside the state. The state is redacted
-    /// and the images go as they are; see [`DecisionRequest::images`] for
-    /// where each one lands. An endpoint whose [`Self::capabilities`] lack
-    /// them rejects the request.
+    /// [`Self::evaluate`] with images after the state, each captioned
+    /// `Image <id>:`, so questions and choice descriptions refer to an image
+    /// by its id. The state is redacted, and for the browser feature so is
+    /// the question text, but never choice labels or the images, which go
+    /// as they are. An endpoint whose [`Self::capabilities`] lack images
+    /// refuses the request before sending it.
     pub async fn evaluate_with_images(
         &self,
         feature: DecisionFeature,
@@ -804,8 +794,7 @@ impl Decisions {
         context: &DecisionContext,
     ) -> Option<DecisionOutcome> {
         let timeout_ms = feature.timeout_ms(self.config());
-        let input = Input { state, images };
-        self.evaluate_admitted(feature, input, questions, context, timeout_ms, None)
+        self.evaluate_admitted(feature, state, images, questions, context, timeout_ms, None)
             .await
             .map(|(outcome, _)| outcome)
     }
@@ -820,7 +809,8 @@ impl Decisions {
     ) -> Option<DecisionOutcome> {
         self.evaluate_admitted(
             feature,
-            Input::text(state),
+            state,
+            Vec::new(),
             questions,
             context,
             timeout_ms,
@@ -832,10 +822,12 @@ impl Decisions {
 
     /// Asks the engine through `admission`, which the request holds until it
     /// is over, and says when that is: `None` when no request was sent.
+    #[expect(clippy::too_many_arguments, reason = "one request's parts")]
     async fn evaluate_admitted(
         &self,
         feature: DecisionFeature,
-        input: Input<'_>,
+        state: &Value,
+        images: Vec<DecisionImage>,
         questions: &QuestionSet,
         context: &DecisionContext,
         timeout_ms: u64,
@@ -845,18 +837,21 @@ impl Decisions {
             return None;
         }
         let started = Instant::now();
-        let Ok(bounded) = DecisionState::within(input.state, feature.state_budget()) else {
+        let Ok(bounded) = DecisionState::within(state, feature.state_budget()) else {
             let latency_ms = elapsed_ms(started);
             let outcome = self
-                .refuse(feature, questions, input.state, latency_ms, context)
+                .refuse(feature, questions, state, latency_ms, context)
                 .await;
             return Some((outcome, None));
         };
         let request = DecisionRequest {
             model: self.model().to_owned(),
             state: bounded.value().clone(),
-            questions: questions.questions().clone(),
-            images: input.images,
+            questions: match feature {
+                DecisionFeature::Browser => redacted_questions(questions.questions()),
+                _ => questions.questions().clone(),
+            },
+            images,
         };
         Some(
             self.run(feature, questions, request, context, timeout_ms, admission)
@@ -1027,6 +1022,9 @@ impl Decisions {
             return Err(DecisionError::Timeout);
         }
         let engine = self.0.engine.clone().ok_or(DecisionError::Unreachable)?;
+        if !request.images.is_empty() && !engine.capabilities().images {
+            return Err(DecisionError::Rejected(TEXT_ONLY));
+        }
         Ok((deadline, engine))
     }
 
@@ -1073,7 +1071,7 @@ impl Decisions {
             latency_ms,
             mode: mode_name(self.mode(feature)).into(),
             effect: DecisionEffect::None,
-            meta: record_meta(&context.meta, self.endpoint()),
+            meta: record_meta(&context.meta, self.endpoint(), &request.images),
         };
         let writer = log.clone();
         let state_dir = self.0.state_dir.clone();
@@ -1274,19 +1272,39 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn record_meta(context: &Value, endpoint: Option<&DecisionEndpoint>) -> Value {
+/// The endpoint, each image's id, type, size and digest but never its bytes,
+/// and as much of the caller's redacted `context` as fits the state bound.
+fn record_meta(
+    context: &Value,
+    endpoint: Option<&DecisionEndpoint>,
+    images: &[DecisionImage],
+) -> Value {
     let mut meta = Map::from_iter(endpoint.into_iter().flat_map(|endpoint| {
         [
             (PROTOCOL_META.into(), json!(endpoint.protocol.as_str())),
             (ENDPOINT_META.into(), json!(endpoint.name)),
         ]
     }));
+    if !images.is_empty() {
+        let images = images
+            .iter()
+            .map(|image| {
+                json!({
+                    "id": image.id,
+                    "media_type": image.media_type.mime(),
+                    "bytes": image.bytes.len(),
+                    "sha256": image.sha256(),
+                })
+            })
+            .collect();
+        meta.insert(IMAGES_META.into(), Value::Array(images));
+    }
     let Ok(context) = DecisionState::new(context) else {
         return Value::Object(meta);
     };
     if let Some(fields) = context.value().as_object() {
         for (key, value) in fields {
-            if key == PROTOCOL_META || key == ENDPOINT_META {
+            if [PROTOCOL_META, ENDPOINT_META, IMAGES_META].contains(&key.as_str()) {
                 continue;
             }
             meta.insert(key.clone(), value.clone());
@@ -1351,7 +1369,7 @@ fn failure_phrase(error: &DecisionError, latency_ms: u64) -> String {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, Instant};
@@ -1363,10 +1381,10 @@ mod tests {
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionThresholds, DecisionsConfig,
         FeatureMode, RawDecisionsConfig,
     };
-    use caudra_decision::wire::MAX_REQUEST_BYTES;
+    use caudra_decision::wire::{MAX_REQUEST_BYTES, TEXT_ONLY};
     use caudra_decision::{
-        Answer, Billed, Deadlines, DecisionEngine, DecisionError, DecisionImage, DecisionRequest,
-        DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet, Usage,
+        Answer, Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, DecisionImage,
+        DecisionRequest, DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet, Usage,
     };
     use caudra_providers::TokenUsage;
     use caudra_storage::decision_log::{
@@ -1385,13 +1403,13 @@ mod tests {
     use super::admission::{self, MAX_SCREENING_CALLS};
     use super::content::{MAX_THROTTLED_ATTEMPTS, SCREENING_BUDGET};
     use super::spend::{DECISION_LINGER, MAX_LINGERING_CALLS, MeteredCall};
-    use super::state::MAX_STATE_BYTES;
+    use super::state::{BROWSER_BUDGET, MAX_STATE_BYTES};
     use super::{
-        DecisionContext, DecisionFeature, Decisions, DecisionsError, ENDPOINT_META, ENGINE_HTTP,
-        ENGINE_INVALID, ENGINE_REFUSED, ENGINE_TIMED_OUT, ENGINE_UNREACHABLE, PROTOCOL_META,
-        PendingPhase, PermissionAction, PermissionPurpose, REQUEST_REJECTED, STATE_REJECTED,
-        Screening, ScreeningVerdict, Spent, UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd,
-        questions, record_meta, stats_thresholds,
+        DecisionContext, DecisionFeature, DecisionState, Decisions, DecisionsError, ENDPOINT_META,
+        ENGINE_HTTP, ENGINE_INVALID, ENGINE_REFUSED, ENGINE_TIMED_OUT, ENGINE_UNREACHABLE,
+        IMAGES_META, PROTOCOL_META, PendingPhase, PermissionAction, PermissionPurpose,
+        REQUEST_REJECTED, STATE_REJECTED, Screening, ScreeningVerdict, Spent,
+        UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd, questions, record_meta, stats_thresholds,
     };
 
     const SECRET: &str = "never-store-this-credential";
@@ -1439,6 +1457,11 @@ mod tests {
     const PAGE_TEXT: &str = "Sign in ";
     const SCREENSHOT_ID: &str = "screenshot";
     const SCREENSHOT_BYTES: &[u8] = b"png";
+    const SCREENSHOT_BASE64: &str = "cG5n";
+    const SCREENSHOT_SHA256: &str =
+        "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c";
+    const BAD_REQUEST: u16 = 400;
+    const IMAGES_REFUSED: &str = r#"{"error":{"message":"image input is not supported"}}"#;
     static CHOICE_SET: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
         Some(QuestionSet::new("routing", serde_json::from_value(json!({
             "tool": {"type": "choice", "instructions": {"question": "Which tool fits?"}, "criteria": {"candidate_0": "Reads files", "none": "No match"}},
@@ -1519,6 +1542,24 @@ mod tests {
         }
     }
 
+    /// An engine that takes images.
+    struct Seeing(FakeEngine);
+
+    #[async_trait]
+    impl DecisionEngine for Seeing {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { images: true }
+        }
+
+        async fn decide(
+            &self,
+            request: &DecisionRequest,
+            deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            self.0.decide(request, deadline).await
+        }
+    }
+
     fn config(log: bool) -> DecisionsConfig {
         let mut config = DecisionsConfig {
             endpoint: Some(DecisionEndpoint::new(
@@ -1548,13 +1589,13 @@ mod tests {
             "api_key": SECRET,
             "feature_field": true,
         });
-        let meta = record_meta(&context, Some(&endpoint));
+        let meta = record_meta(&context, Some(&endpoint), &[]);
         assert_eq!(meta[PROTOCOL_META], protocol.as_str());
         assert_eq!(meta[ENDPOINT_META], ENDPOINT_NAME);
         assert_eq!(meta["feature_field"], true);
         assert!(!meta.to_string().contains(SECRET));
         let context = json!({"large": "x".repeat(MAX_STATE_BYTES - 12)});
-        let meta = record_meta(&context, Some(&endpoint));
+        let meta = record_meta(&context, Some(&endpoint), &[]);
         assert_eq!(meta[PROTOCOL_META], protocol.as_str());
         assert_eq!(meta[ENDPOINT_META], ENDPOINT_NAME);
         assert!(meta.to_string().len() <= MAX_STATE_BYTES);
@@ -2442,6 +2483,21 @@ mod tests {
         });
     }
 
+    fn screenshot() -> DecisionImage {
+        DecisionImage {
+            id: SCREENSHOT_ID.into(),
+            media_type: ImageType::Png,
+            bytes: SCREENSHOT_BYTES.into(),
+            detail: ImageDetail::Low,
+        }
+    }
+
+    fn browser_service(root: &Path, engine: impl DecisionEngine + 'static) -> Decisions {
+        let mut config = config(true);
+        config.features.browser = FeatureMode::Enforce;
+        Decisions::with_engine(config, &StateDir::from_path(root.into()), engine).unwrap()
+    }
+
     #[test_case(DecisionFeature::Browser, true; "browser_sends_a_page")]
     #[test_case(DecisionFeature::PermissionAdvice, false; "other_features_keep_the_small_budget")]
     fn only_the_browser_sends_a_page_sized_state_with_its_images(
@@ -2451,29 +2507,20 @@ mod tests {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
-            let mut config = config(false);
-            config.features.browser = FeatureMode::Enforce;
-            let service = Decisions::with_engine(
-                config,
-                &StateDir::from_path(root.path().into()),
-                FakeEngine {
+            let service = browser_service(
+                root.path(),
+                Seeing(FakeEngine {
                     requests: requests.clone(),
                     behavior: Behavior::Answer(0.0),
-                },
-            )
-            .unwrap();
+                }),
+            );
+            assert!(service.capabilities().images);
             let state = json!({"page": PAGE_TEXT.repeat(PAGE_TEXT_REPEATS)});
-            let screenshot = DecisionImage {
-                id: SCREENSHOT_ID.into(),
-                media_type: ImageType::Png,
-                bytes: SCREENSHOT_BYTES.into(),
-                detail: ImageDetail::Low,
-            };
             let outcome = service
                 .evaluate_with_images(
                     feature,
                     &state,
-                    vec![screenshot.clone()],
+                    vec![screenshot()],
                     &Decisions::permission_questions().unwrap(),
                     &DecisionContext::default(),
                 )
@@ -2485,11 +2532,151 @@ mod tests {
                 true => {
                     assert_eq!(requests.len(), 1);
                     assert_eq!(requests[0].state, state);
-                    assert_eq!(requests[0].images, vec![screenshot]);
+                    assert_eq!(requests[0].images, vec![screenshot()]);
                 }
                 false => assert!(requests.is_empty()),
             }
         });
+    }
+
+    #[test]
+    fn a_text_only_endpoint_never_receives_images() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = browser_service(
+                root.path(),
+                FakeEngine {
+                    requests: requests.clone(),
+                    behavior: Behavior::Answer(0.0),
+                },
+            );
+            assert!(!service.capabilities().images);
+            let outcome = service
+                .evaluate_with_images(
+                    DecisionFeature::Browser,
+                    &json!({"page": PAGE_TEXT}),
+                    vec![screenshot()],
+                    &Decisions::permission_questions().unwrap(),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.result, Err(DecisionError::Rejected(TEXT_ONLY)));
+            assert!(requests.lock().unwrap().is_empty());
+        });
+    }
+
+    /// Reads one request and answers it `400 Bad Request`, as an endpoint
+    /// that takes no images does.
+    async fn refuse_one(listener: Async<TcpListener>) -> String {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        let reply = format!(
+            "HTTP/1.1 {BAD_REQUEST} Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{IMAGES_REFUSED}",
+            IMAGES_REFUSED.len()
+        );
+        reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    /// The most rows of a fixed width the browser budget takes.
+    fn largest_element_table() -> Value {
+        let row = |index: usize| json!({"id": format!("e{index:04}"), "role": "button", "label": "Sign in", "bbox": [10, 20, 80, 24]});
+        let mut rows = vec![row(0)];
+        while DecisionState::within(&Value::Array(rows.clone()), &BROWSER_BUDGET).is_ok() {
+            rows.push(row(rows.len()));
+        }
+        rows.pop();
+        Value::Array(rows)
+    }
+
+    #[test_case(DecisionProtocol::OpenAI; "openai")]
+    #[test_case(DecisionProtocol::Google; "google")]
+    fn a_browser_request_reaches_the_wire_whole_and_redacted(protocol: DecisionProtocol) {
+        smol::block_on(future::race(
+            async {
+                let listener = Async::new(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+                let root = tempfile::tempdir().unwrap();
+                let state_dir = StateDir::from_path(root.path().into());
+                let mut config = config(true);
+                config.endpoint = Some(DecisionEndpoint::new(
+                    ENDPOINT_NAME,
+                    protocol,
+                    format!("http://{}/v1", listener.get_ref().local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                ));
+                config.features.browser = FeatureMode::Enforce;
+                let service = Decisions::new(config, &state_dir).unwrap();
+                assert!(service.capabilities().images);
+                let secret = format!("TOKEN={SECRET}");
+                let questions = QuestionSet::new(
+                    "browser",
+                    serde_json::from_value(json!({
+                        "target": {
+                            "type": "choice",
+                            "instructions": format!("Which element signs in? See image {SCREENSHOT_ID}. {secret}"),
+                            "criteria": {"e0001": format!("Sign in, {secret}"), "none": null}
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let (body, outcome) = future::zip(
+                    refuse_one(listener),
+                    service.evaluate_with_images(
+                        DecisionFeature::Browser,
+                        &largest_element_table(),
+                        vec![screenshot()],
+                        &questions,
+                        &DecisionContext::default(),
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    outcome.unwrap().result,
+                    Err(DecisionError::Http {
+                        status: BAD_REQUEST,
+                        retry_after: None
+                    })
+                );
+                assert!(!body.contains(SECRET));
+                assert!(body.contains(&format!("Image {SCREENSHOT_ID}:")));
+                assert!(body.contains(SCREENSHOT_BASE64));
+                let log = DecisionLog::open_read_only(&state_dir).unwrap().unwrap();
+                let record = &log.recent(&DecisionFilter::default(), 1).unwrap()[0].record;
+                assert!(!record.questions.to_string().contains(SECRET));
+                assert_eq!(
+                    record.meta[IMAGES_META],
+                    json!([{
+                        "id": SCREENSHOT_ID,
+                        "media_type": "image/png",
+                        "bytes": SCREENSHOT_BYTES.len(),
+                        "sha256": SCREENSHOT_SHA256,
+                    }])
+                );
+            },
+            async {
+                Timer::after(HTTP_TEST_TIMEOUT).await;
+                panic!("{HTTP_TEST_TIMEOUT_MESSAGE}");
+            },
+        ));
     }
 
     #[test]

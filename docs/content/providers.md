@@ -706,6 +706,7 @@ api_key_env = "GEMINI_API_KEY"
 | `model` | string | `jev-latest` for typesafe, `gpt-6-luna` for openai, `gemini-decision-1` for google | Decision model identifier, nonblank and without control characters. |
 | `api_key_env` | string | unset | Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. |
 | `allow_http` | boolean | `false` | Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel. |
+| `images` | boolean | `true` for openai and google, `false` for typesafe | Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe takes text only and refuses `true`. |
 
 `protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. `protocol = "google"` also appends `/decisions`, to a versioned base URL such as `https://generativelanguage.googleapis.com/v1beta` for the Gemini Decisions API, and sends the key in the `x-goog-api-key` header. Leave the appended path out of `base_url`, because a full endpoint is rejected.
 

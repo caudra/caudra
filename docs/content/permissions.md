@@ -885,7 +885,9 @@ The decision engine sends its requests to the active decision endpoint, a `[deci
 
 Decision features need an active endpoint. Configure them in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
 
-Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists. Workcell transport rules remain unchanged. Every protocol sends text only.
+Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists. Workcell transport rules remain unchanged.
+
+A TypeSafe endpoint receives text only. An OpenAI or Google endpoint also receives the screenshots that the `browser` feature takes. Caudra sends them unchanged, since it cannot redact what an image shows. To send no screenshots, set `browser = "off"` under `[decisions.features]` in `caudra.toml`, or set `images = false` on the endpoint in `providers.toml`.
 
 Decision requests do not follow HTTP redirects. A request to a numeric loopback endpoint always connects directly. Other endpoints use the [network proxy](/docs/cli/#network-proxies), which a project `.env` cannot set.
 

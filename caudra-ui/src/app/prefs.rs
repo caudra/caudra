@@ -344,6 +344,7 @@ mod tests {
                 model: Some(DECISION_MODEL.into()),
                 api_key_env: None,
                 allow_http: None,
+                images: None,
             },
         );
         providers

@@ -89,12 +89,10 @@ pub enum DecisionError {
 }
 
 /// What an engine reads beside text.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Capabilities {
-    /// Images in a request, after the state.
+    /// Images after the state.
     pub images: bool,
-    /// Images in a question's instructions as well.
-    pub instruction_images: bool,
 }
 
 #[async_trait]
@@ -357,10 +355,7 @@ mod tests {
     #[async_trait]
     impl DecisionEngine for Seeing {
         fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                images: true,
-                instruction_images: false,
-            }
+            Capabilities { images: true }
         }
 
         async fn decide(

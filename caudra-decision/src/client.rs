@@ -16,8 +16,11 @@ use crate::engine::{
     Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter, Unmetered,
     check_deadline,
 };
-use crate::wire::{DecisionRequest, DecisionResponse, MAX_RESPONSE_BYTES, Usage};
-use crate::{gemini, openai, wire};
+use crate::question_set::bounded_json;
+use crate::wire::{
+    DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, TEXT_ONLY, Usage,
+};
+use crate::{gemini, openai};
 
 const MAX_RETRIES: u32 = 2;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(500);
@@ -34,6 +37,7 @@ pub struct HttpDecisionClient {
     endpoint: Uri,
     credential: Option<(HeaderName, HeaderValue)>,
     protocol: Protocol,
+    images: bool,
 }
 
 enum Protocol {
@@ -43,19 +47,8 @@ enum Protocol {
 }
 
 impl Protocol {
-    /// Google reads images in the input only; its instructions are text.
-    fn capabilities(&self) -> Capabilities {
-        match self {
-            Self::TypeSafe => Capabilities::default(),
-            Self::OpenAi => Capabilities {
-                images: true,
-                instruction_images: true,
-            },
-            Self::Gemini => Capabilities {
-                images: true,
-                instruction_images: false,
-            },
-        }
+    const fn takes_images(&self) -> bool {
+        matches!(self, Self::OpenAi | Self::Gemini)
     }
 
     /// Google takes its key in `x-goog-api-key`; the others take a bearer token.
@@ -133,8 +126,16 @@ impl HttpDecisionClient {
             client,
             endpoint,
             credential,
+            images: protocol.takes_images(),
             protocol,
         })
+    }
+
+    /// Sends images only when `images` allows it and the protocol takes them.
+    #[must_use]
+    pub fn with_images(mut self, images: bool) -> Self {
+        self.images = images && self.protocol.takes_images();
+        self
     }
 
     /// Reads a reply until `deadlines.linger` and meters it before checking
@@ -148,7 +149,7 @@ impl HttpDecisionClient {
     ) -> Result<DecisionResponse, DecisionError> {
         let deadline = deadlines.answer;
         let body = match self.protocol {
-            Protocol::TypeSafe => wire::encode(request)?,
+            Protocol::TypeSafe => bounded_json(request, MAX_REQUEST_BYTES)?,
             Protocol::OpenAi => openai::encode(request)?,
             Protocol::Gemini => gemini::encode(request)?,
         };
@@ -331,7 +332,9 @@ fn backoff(retries: u32, jitter: f64) -> Duration {
 #[async_trait]
 impl DecisionEngine for HttpDecisionClient {
     fn capabilities(&self) -> Capabilities {
-        self.protocol.capabilities()
+        Capabilities {
+            images: self.images,
+        }
     }
 
     async fn decide(
@@ -351,6 +354,9 @@ impl DecisionEngine for HttpDecisionClient {
     ) -> Result<DecisionResponse, DecisionError> {
         check_deadline(deadlines.answer)?;
         request.validate()?;
+        if !self.images && !request.images.is_empty() {
+            return Err(DecisionError::Rejected(TEXT_ONLY));
+        }
         future::race(self.send(request, &deadlines, meter), async {
             Timer::at(deadlines.linger).await;
             Err(DecisionError::Timeout)
@@ -386,8 +392,10 @@ mod tests {
     use crate::openai::{INVALID_NAMES, tests as openai_fixture};
     use crate::wire::{
         DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, TEXT_ONLY,
-        tests::{PAGE, image, request, response},
+        tests::{IMAGE_BASE64, PAGE, image, request, response},
     };
+
+    type Build = fn(&str, Option<&str>, &ProxyRoute) -> Result<HttpDecisionClient, DecisionError>;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const LOCAL_ENDPOINT: &str = "http://127.0.0.1:9/v1/decisions";
@@ -804,36 +812,62 @@ mod tests {
         );
     }
 
-    #[test_case(HttpDecisionClient::new, false, false; "typesafe")]
+    #[test_case(HttpDecisionClient::new, true, false; "typesafe")]
     #[test_case(HttpDecisionClient::openai, true, true; "openai")]
-    #[test_case(HttpDecisionClient::gemini, true, false; "gemini")]
-    fn capabilities_follow_the_protocol(
-        build: fn(&str, Option<&str>, &ProxyRoute) -> Result<HttpDecisionClient, DecisionError>,
-        images: bool,
-        instruction_images: bool,
-    ) {
-        let client = build(LOCAL_ENDPOINT, None, &ProxyRoute::direct()).unwrap();
-        assert_eq!(
-            client.capabilities(),
-            Capabilities {
-                images,
-                instruction_images,
-            }
-        );
+    #[test_case(HttpDecisionClient::openai, false, false; "openai_switched_off")]
+    #[test_case(HttpDecisionClient::gemini, true, true; "gemini")]
+    #[test_case(HttpDecisionClient::gemini, false, false; "gemini_switched_off")]
+    fn capabilities_follow_the_protocol_and_the_switch(build: Build, switch: bool, images: bool) {
+        let client = build(LOCAL_ENDPOINT, None, &ProxyRoute::direct())
+            .unwrap()
+            .with_images(switch);
+        assert_eq!(client.capabilities(), Capabilities { images });
     }
 
-    #[test]
-    fn typesafe_refuses_images_before_connecting() {
+    #[test_case(HttpDecisionClient::new, true; "typesafe")]
+    #[test_case(HttpDecisionClient::openai, false; "openai_switched_off")]
+    fn a_text_only_client_refuses_images_before_connecting(build: Build, switch: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let endpoint = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let endpoint = format!("http://{}/v1/decisions", listener.local_addr().unwrap());
+        let client = build(&endpoint, Some(TEST_TOKEN), &ProxyRoute::direct())
+            .unwrap()
+            .with_images(switch);
         let mut request = request();
         request.images = vec![image(PAGE)];
-        let result =
-            future::block_on(client(&endpoint).decide(&request, Instant::now() + TEST_TIMEOUT));
+        let result = future::block_on(client.decide(&request, Instant::now() + TEST_TIMEOUT));
         assert_eq!(result, Err(DecisionError::Rejected(TEXT_ONLY)));
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test_case(true; "openai")]
+    #[test_case(false; "gemini")]
+    fn an_endpoint_refusing_images_answers_bad_request(openai: bool) {
+        let server = server(vec![http_response(
+            STATUS_BAD_REQUEST,
+            r#"{"error":{"message":"images are not supported"}}"#,
+            "",
+        )]);
+        let (client, mut request) = if openai {
+            (
+                client_for(&server.endpoint, true),
+                openai_fixture::request(),
+            )
+        } else {
+            (gemini_client(&server.endpoint), gemini_fixture::request())
+        };
+        request.images = vec![image(PAGE)];
+        let result = future::block_on(client.decide(&request, Instant::now() + TEST_TIMEOUT));
+        server.task.join().unwrap();
+        assert!(server.requests.lock().unwrap()[0].contains(IMAGE_BASE64));
+        assert_eq!(
+            result,
+            Err(DecisionError::Http {
+                status: STATUS_BAD_REQUEST,
+                retry_after: None,
+            })
         );
     }
 

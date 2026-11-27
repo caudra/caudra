@@ -803,6 +803,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
         allow_http: Some(true),
         base_url: url.into(),
         protocol,
+        images: None,
     }
     .resolve(EVAL_ENDPOINT)
     .expect(SERVICE_INVALID);

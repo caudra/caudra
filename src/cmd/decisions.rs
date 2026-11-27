@@ -293,6 +293,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
                 model: Some(TUNNEL_MODEL.into()),
                 api_key_env: None,
                 allow_http: Some(true),
+                images: None,
             },
         );
         providers

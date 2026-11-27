@@ -17,7 +17,7 @@ const CAPTION_BREAK: &str = "\n\n";
 const CAPTION_END: &str = "\n";
 const LOW_RESOLUTION: &str = "low";
 const HIGH_RESOLUTION: &str = "high";
-const TEXT_INSTRUCTIONS: &str = "Gemini question instructions take text only";
+const EMPTY_INPUT: &str = "input must not be empty";
 const MAX_OPTION_CHARS: usize = 128;
 const MAX_OPTION_BYTES: usize = 512;
 const QUESTION_KEY_PREFIX: char = 'q';
@@ -159,18 +159,22 @@ fn score_levels(question: &AskedQuestion) -> Result<Vec<String>, DecisionError> 
     question.score_levels()?.iter().map(score_level).collect()
 }
 
-/// The state as text, followed by a caption and an image block for each
-/// image. Google joins adjacent text blocks with no separator, so each
-/// caption brings its own line breaks.
+/// The state as text, unless it is empty, followed by a caption and an
+/// image block for each image. Google joins adjacent text blocks with no
+/// separator, so a caption after another block brings its own line breaks.
 fn input(request: &DecisionRequest, state: String) -> (Input, usize) {
     if request.images.is_empty() {
         return (Input::Text(state), 0);
     }
-    let mut blocks = vec![Block::Text { text: state }];
+    let mut blocks = Vec::new();
+    if !state.is_empty() {
+        blocks.push(Block::Text { text: state });
+    }
     let mut image_bytes = 0;
     for image in &request.images {
+        let gap = if blocks.is_empty() { "" } else { CAPTION_BREAK };
         blocks.push(Block::Text {
-            text: format!("{CAPTION_BREAK}{}{CAPTION_END}", image.caption()),
+            text: format!("{gap}{}{CAPTION_END}", image.caption()),
         });
         let block = Block::image(image);
         if let Block::Image { data, .. } = &block {
@@ -182,22 +186,14 @@ fn input(request: &DecisionRequest, state: String) -> (Input, usize) {
 }
 
 /// Text stays within [`MAX_REQUEST_BYTES`], and each image adds its base64.
-/// Google reads images in the input only, so instructions naming one are refused.
 pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError> {
     bounded_json(request, MAX_REQUEST_BYTES)?;
     let state = rendered_text(&request.state)?;
-    if state.is_empty() {
-        return Err(DecisionError::Rejected("input must not be empty"));
+    if state.is_empty() && request.images.is_empty() {
+        return Err(DecisionError::Rejected(EMPTY_INPUT));
     }
     if state.chars().count() > MAX_STATE_CHARS {
         return Err(DecisionError::Rejected("input exceeds the character limit"));
-    }
-    if request
-        .questions
-        .values()
-        .any(|question| question.image_references().next().is_some())
-    {
-        return Err(DecisionError::Rejected(TEXT_INSTRUCTIONS));
     }
     let (input, image_bytes) = input(request, state);
     let mut questions = BTreeMap::new();
@@ -416,11 +412,9 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{
-        INVALID_KEYS, INVALID_LEGEND, TEXT_INSTRUCTIONS, billed, decode, encode, is_refusal,
-    };
+    use super::{EMPTY_INPUT, INVALID_KEYS, INVALID_LEGEND, billed, decode, encode, is_refusal};
     use crate::engine::{Billed, DecisionError};
-    use crate::wire::tests::{IMAGE_BASE64, PAGE, image, with_images};
+    use crate::wire::tests::{IMAGE_BASE64, PAGE, image};
     use crate::wire::{DecisionRequest, DecisionResponse, ImageDetail, MAX_STATE_CHARS};
 
     const MODEL: &str = "gemini-decision-1";
@@ -559,13 +553,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn instructions_naming_an_image_are_refused() {
-        let request = with_images(request(), "damaged");
+    fn an_image_alone_is_input_enough() {
+        let mut request = request();
+        request.state = json!("");
+        request.images = vec![image(PAGE)];
         request.validate().unwrap();
+        let encoded: Value = serde_json::from_slice(&encode(&request).unwrap()).unwrap();
         assert_eq!(
-            encode(&request),
-            Err(DecisionError::Rejected(TEXT_INSTRUCTIONS))
+            encoded["input"],
+            json!([
+                {"type": "text", "text": "Image page:\n"},
+                {"type": "image", "data": IMAGE_BASE64, "mime_type": "image/png", "resolution": "low"}
+            ])
         );
+        request.images.clear();
+        assert_eq!(encode(&request), Err(DecisionError::Rejected(EMPTY_INPUT)));
     }
 
     #[test_case(json!({}), None; "empty")]

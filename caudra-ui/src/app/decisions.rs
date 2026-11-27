@@ -692,6 +692,7 @@ mod tests {
             model: Some(MODEL.into()),
             api_key_env: None,
             allow_http: None,
+            images: None,
         }
     }
 

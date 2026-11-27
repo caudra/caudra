@@ -936,8 +936,8 @@ fn write_decisions_section(out: &mut String) {
     write_table(out, DecisionsConfig::FIELDS);
     write!(
         out,
-        "\nTypeSafe sends text only. OpenAI and Google also take the browser feature's screenshots, \
-         and OpenAI can name one in a question's instructions. OpenAI maps native boolean questions to predicates, \
+        "\nTypeSafe sends text only. OpenAI and Google endpoints also take the browser feature's \
+         screenshots, unless the endpoint sets `images = false`. OpenAI maps native boolean questions to predicates, \
          retaining the true and false criteria in the instruction text. Google sorts choice \
          options by name before it scores them, and its yes/no probabilities stay between 0.01 \
          and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed \

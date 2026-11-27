@@ -8,9 +8,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::engine::DecisionError;
-use crate::question_set::bounded_json;
+use crate::question_set::{bounded_json, hex, rendered_text};
 
 pub const MAX_QUESTIONS: usize = 64;
 pub const MAX_CHOICE_OPTIONS: usize = 255;
@@ -21,15 +22,12 @@ pub const MAX_STATE_CHARS: usize = 50_000;
 /// The text of a request. Images come on top, each as its base64 encoding.
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Image parts in one request: an image counts once for each question that
-/// names it, or once when none does and it follows the state.
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_ID_CHARS: usize = 64;
-const IMAGE_KEY: &str = "image";
 const IMAGE_CAPTION: &str = "Image ";
-pub(crate) const TEXT_ONLY: &str = "this decision protocol takes text only";
-pub(crate) const UNKNOWN_IMAGE: &str = "instructions name an image the request does not carry";
+/// Why a request with images to an endpoint that takes text only never leaves.
+pub const TEXT_ONLY: &str = "this decision endpoint takes text only";
 const NOUL_CRITERIA_KEYS: [&str; 2] = ["false", "true"];
 const ROUNDING_ERROR: f64 = 0.000_05;
 const FLOAT_TOLERANCE: f64 = 0.000_001;
@@ -127,25 +125,6 @@ impl Question {
             QuestionType::Score => self.score_levels().map_or(0, <[Value]>::len),
         }
     }
-
-    /// The images the instructions name, in order. Only the parts of an
-    /// instructions array can name one.
-    pub(crate) fn image_references(&self) -> impl Iterator<Item = &str> {
-        self.instructions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(image_reference)
-    }
-}
-
-/// The image an instructions part names when the part is exactly `{"image": id}`.
-pub(crate) fn image_reference(part: &Value) -> Option<&str> {
-    let fields = part.as_object()?;
-    match fields.get(IMAGE_KEY) {
-        Some(Value::String(id)) if fields.len() == 1 => Some(id),
-        _ => None,
-    }
 }
 
 fn is_content(value: &Value) -> bool {
@@ -171,17 +150,17 @@ impl ImageType {
 }
 
 /// How much of an image the engine looks at. `Auto` leaves it to the engine.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageDetail {
     Low,
     High,
-    #[default]
     Auto,
 }
 
-/// A picture a request judges. `id` names it to the model in the caption
-/// before it, and to a question whose instructions hold an `{"image": id}` part.
+/// A picture a request judges. Every image follows the state, after the
+/// caption `Image <id>:`, so a question, a choice label or a description
+/// refers to it by `id`.
 #[derive(Clone, PartialEq)]
 pub struct DecisionImage {
     pub id: String,
@@ -193,6 +172,11 @@ pub struct DecisionImage {
 impl DecisionImage {
     pub(crate) fn base64(&self) -> String {
         BASE64.encode(&self.bytes)
+    }
+
+    /// The hex SHA-256 of the bytes, which names the image without them.
+    pub fn sha256(&self) -> String {
+        hex(&Sha256::digest(&self.bytes))
     }
 
     /// The text that introduces the image to the model.
@@ -249,29 +233,18 @@ pub struct DecisionRequest {
     pub state: Value,
     #[serde(deserialize_with = "unique_map")]
     pub questions: Questions,
-    /// Pictures beside the state, never part of the TypeSafe wire. An image
-    /// that instructions name goes with each question naming it. Every other
-    /// image follows the state, after its caption.
+    /// Pictures after the state, never part of the TypeSafe wire.
     #[serde(skip)]
     pub images: Vec<DecisionImage>,
 }
 
 impl DecisionRequest {
-    /// The images that follow the state: those no question names.
-    pub(crate) fn input_images(&self) -> impl Iterator<Item = &DecisionImage> {
-        self.images.iter().filter(|image| {
-            !self
-                .questions
-                .values()
-                .any(|question| question.image_references().any(|id| id == image.id))
-        })
-    }
-
-    pub(crate) fn image(&self, id: &str) -> Option<&DecisionImage> {
-        self.images.iter().find(|image| image.id == id)
-    }
-
     fn validate_images(&self) -> Result<(), DecisionError> {
+        if self.images.len() > MAX_IMAGES {
+            return Err(DecisionError::Rejected(
+                "the request carries more images than the supported limit",
+            ));
+        }
         let mut ids = BTreeSet::new();
         for image in &self.images {
             if !is_image_id(&image.id) {
@@ -287,18 +260,6 @@ impl DecisionRequest {
                     "an image is empty or exceeds the byte limit",
                 ));
             }
-        }
-        let mut placed = 0;
-        for id in self.questions.values().flat_map(Question::image_references) {
-            if !ids.contains(id) {
-                return Err(DecisionError::Rejected(UNKNOWN_IMAGE));
-            }
-            placed += 1;
-        }
-        if placed + self.input_images().count() > MAX_IMAGES {
-            return Err(DecisionError::Rejected(
-                "the request places more images than the supported limit",
-            ));
         }
         Ok(())
     }
@@ -330,12 +291,11 @@ impl DecisionRequest {
     }
 }
 
-/// The TypeSafe body, which carries text only.
-pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError> {
-    if !request.images.is_empty() {
-        return Err(DecisionError::Rejected(TEXT_ONLY));
-    }
-    bounded_json(request, MAX_REQUEST_BYTES)
+/// How many characters `state` takes in the input of the OpenAI and Google
+/// protocols, which render a structured state indented. That is the widest
+/// form any protocol holds to [`MAX_STATE_CHARS`].
+pub fn state_chars(state: &Value) -> Result<usize, DecisionError> {
+    Ok(rendered_text(state)?.chars().count())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -551,10 +511,9 @@ pub(crate) mod tests {
     use super::{
         Answer, DecisionImage, DecisionRequest, DecisionResponse, FLOAT_TOLERANCE, ImageDetail,
         ImageType, MAX_CHOICE_OPTIONS, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_QUESTIONS,
-        MAX_SCORE_LEVELS, MAX_STATE_CHARS, Question, QuestionType, ScoreAnswer, TEXT_ONLY,
-        UNKNOWN_IMAGE, encode,
+        MAX_SCORE_LEVELS, MAX_STATE_CHARS, Question, QuestionType, ScoreAnswer, state_chars,
     };
-    use crate::DecisionError;
+    use crate::{DecisionError, gemini, openai};
 
     const REQUEST_MODEL: &str = "jev-latest";
     const RESPONSE_MODEL: &str = "jev-1.13.0";
@@ -573,10 +532,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `request` with `page` after the state and `e12` named by its question.
-    pub(crate) fn with_images(mut request: DecisionRequest, question: &str) -> DecisionRequest {
-        request.questions.get_mut(question).unwrap().instructions =
-            json!(["Is this the submit button?", {"image": BUTTON}]);
+    pub(crate) fn with_images(mut request: DecisionRequest) -> DecisionRequest {
         request.images = vec![image(PAGE), image(BUTTON)];
         request
     }
@@ -806,14 +762,6 @@ pub(crate) mod tests {
         assert!(serde_json::from_str::<DecisionResponse>(fixture).is_err());
     }
 
-    #[test]
-    fn named_images_go_with_their_questions_and_the_rest_follow_the_state() {
-        let request = with_images(request(), QUESTION_ID);
-        request.validate().unwrap();
-        let input: Vec<_> = request.input_images().map(|image| &image.id).collect();
-        assert_eq!(input, [PAGE]);
-    }
-
     #[test_case(|request| request.images[1].id = "e 12".into(); "id_with_a_space")]
     #[test_case(|request| request.images[1].id = "x".repeat(65); "overlong_id")]
     #[test_case(|request| request.images[1].id = PAGE.into(); "duplicate_id")]
@@ -821,7 +769,8 @@ pub(crate) mod tests {
     #[test_case(|request| request.images[0].bytes = vec![0; MAX_IMAGE_BYTES + 1].into(); "oversized_image")]
     #[test_case(|request| request.images.extend((0..MAX_IMAGES).map(|index| image(&format!("extra{index}")))); "too_many_images")]
     fn rejects_invalid_images(change: fn(&mut DecisionRequest)) {
-        let mut request = with_images(request(), QUESTION_ID);
+        let mut request = with_images(request());
+        request.validate().unwrap();
         change(&mut request);
         assert!(matches!(
             request.validate(),
@@ -830,41 +779,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_reference_without_images_is_rejected() {
-        let mut request = with_images(request(), QUESTION_ID);
-        request.images.clear();
-        assert_eq!(
-            request.validate(),
-            Err(DecisionError::Rejected(UNKNOWN_IMAGE))
-        );
+    fn an_image_part_in_instructions_is_ordinary_content() {
+        let mut request = request();
+        request.questions.get_mut(QUESTION_ID).unwrap().instructions =
+            json!(["Is this the submit button?", {"image": BUTTON}]);
+        assert_eq!(request.validate(), Ok(()));
     }
 
-    #[test]
-    fn each_naming_question_counts_toward_the_image_limit() {
-        let mut request = with_images(request(), QUESTION_ID);
-        let question = request.questions[QUESTION_ID].clone();
-        for index in 1..MAX_IMAGES {
-            request
-                .questions
-                .insert(format!("q{index}"), question.clone());
+    /// Rows like the browser's element table, then a label padded until the
+    /// rendered state holds exactly `chars` characters.
+    fn element_table(chars: usize) -> Value {
+        let row = |index: usize| json!({"id": format!("e{index}"), "role": "button", "label": "Sign in", "bbox": [10, 20, 80, 24]});
+        let mut rows = Vec::new();
+        loop {
+            rows.push(row(rows.len()));
+            if state_chars(&Value::Array(rows.clone())).unwrap() > chars {
+                rows.pop();
+                break;
+            }
         }
-        request.images.retain(|image| image.id == BUTTON);
-        request.validate().unwrap();
-        request.questions.insert("over".into(), question);
-        assert!(request.validate().is_err());
+        let padding = chars - state_chars(&Value::Array(rows.clone())).unwrap();
+        let label = &mut rows.last_mut().unwrap()["label"];
+        *label = json!(format!(
+            "{}{}",
+            label.as_str().unwrap(),
+            "x".repeat(padding)
+        ));
+        let table = Value::Array(rows);
+        assert_eq!(state_chars(&table).unwrap(), chars);
+        table
     }
 
-    #[test]
-    fn typesafe_takes_text_only() {
-        let request = with_images(request(), QUESTION_ID);
-        request.validate().unwrap();
-        assert_eq!(encode(&request), Err(DecisionError::Rejected(TEXT_ONLY)));
+    #[test_case(MAX_STATE_CHARS, true; "at_the_limit")]
+    #[test_case(MAX_STATE_CHARS + 1, false; "past_the_limit")]
+    fn state_chars_is_the_limit_every_wire_holds(chars: usize, accepted: bool) {
+        let mut request = with_images(request());
+        request.state = element_table(chars);
+        let typesafe = request.validate();
+        let openai = openai::encode(&request).map(drop);
+        let gemini = gemini::encode(&request).map(drop);
+        if accepted {
+            assert_eq!((typesafe, openai, gemini), (Ok(()), Ok(()), Ok(())));
+        } else {
+            assert!(openai.is_err() && gemini.is_err());
+        }
     }
 
     #[test]
     fn images_stay_off_the_typesafe_wire() {
         let mut request = request();
-        let text = encode(&request).unwrap();
+        let text = serde_json::to_vec(&request).unwrap();
         request.images = vec![image(PAGE)];
         assert_eq!(serde_json::to_vec(&request).unwrap(), text);
     }

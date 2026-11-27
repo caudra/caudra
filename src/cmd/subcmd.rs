@@ -818,6 +818,7 @@ fn prompt_custom_decision() -> Result<(String, DecisionEndpointDef)> {
         api_key_env: None,
         allow_http: None,
         protocol,
+        images: None,
     };
     println!(
         "  The base URL is the API base, not the full endpoint: Caudra appends {}.",
@@ -2297,6 +2298,7 @@ mod auth_tests {
                 model: Some(TUNNEL_MODEL.into()),
                 api_key_env: None,
                 allow_http: Some(true),
+                images: None,
             },
         );
 

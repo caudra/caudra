@@ -7,8 +7,7 @@ use crate::engine::{Billed, DecisionError};
 use crate::question_set::{bounded_json, rendered_text};
 use crate::wire::{
     Answer, ChoiceAnswer, DecisionImage, DecisionRequest, DecisionResponse, ImageDetail,
-    MAX_REQUEST_BYTES, MAX_STATE_CHARS, NoulAnswer, Question as AskedQuestion, QuestionType,
-    ScoreAnswer, UNKNOWN_IMAGE, Usage, image_reference,
+    MAX_REQUEST_BYTES, MAX_STATE_CHARS, NoulAnswer, QuestionType, ScoreAnswer, Usage,
 };
 
 const MIN_CHOICES: usize = 2;
@@ -41,14 +40,6 @@ enum Input {
 struct Message {
     role: &'static str,
     content: Vec<Part>,
-}
-
-/// Plain text, or parts once the instructions name an image.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Instructions {
-    Text(String),
-    Parts(Vec<Part>),
 }
 
 #[derive(Serialize)]
@@ -85,7 +76,7 @@ impl Part {
 #[derive(Serialize)]
 struct Question<'a> {
     name: &'a str,
-    instructions: Instructions,
+    instructions: String,
     #[serde(flatten)]
     kind: QuestionKind<'a>,
 }
@@ -136,15 +127,17 @@ impl Level {
     }
 }
 
-/// The state as text, followed by a captioned part for each image no
-/// question names.
+/// The state as text, unless it is empty, followed by a captioned part for
+/// each image.
 fn input(request: &DecisionRequest, state: String) -> Input {
-    let mut images = request.input_images().peekable();
-    if images.peek().is_none() {
+    if request.images.is_empty() {
         return Input::Text(state);
     }
-    let mut content = vec![Part::InputText { text: state }];
-    for image in images {
+    let mut content = Vec::new();
+    if !state.is_empty() {
+        content.push(Part::InputText { text: state });
+    }
+    for image in &request.images {
         content.push(Part::InputText {
             text: image.caption(),
         });
@@ -156,42 +149,6 @@ fn input(request: &DecisionRequest, state: String) -> Input {
     }])
 }
 
-/// Instructions that name an image become parts, each part its own text and
-/// each named image its own part. A predicate's criteria close them.
-fn instructions(
-    request: &DecisionRequest,
-    question: &AskedQuestion,
-) -> Result<Instructions, DecisionError> {
-    let criteria = match (&question.kind, &question.criteria) {
-        (QuestionType::Noul, Some(criteria)) => {
-            Some(format!("{PREDICATE_CRITERIA}{}", rendered_text(criteria)?))
-        }
-        _ => None,
-    };
-    if question.image_references().next().is_none() {
-        let mut text = rendered_text(&question.instructions)?;
-        text.extend(criteria);
-        return Ok(Instructions::Text(text));
-    }
-    let mut parts = question
-        .instructions
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|part| match image_reference(part) {
-            Some(id) => request
-                .image(id)
-                .map(Part::image)
-                .ok_or(DecisionError::Rejected(UNKNOWN_IMAGE)),
-            None => Ok(Part::InputText {
-                text: rendered_text(part)?,
-            }),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    parts.extend(criteria.map(|text| Part::InputText { text }));
-    Ok(Instructions::Parts(parts))
-}
-
 /// Text stays within [`MAX_REQUEST_BYTES`], and each image adds its data URL.
 pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError> {
     bounded_json(request, MAX_REQUEST_BYTES)?;
@@ -200,18 +157,21 @@ pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError
         return Err(DecisionError::Rejected("input exceeds the character limit"));
     }
     let input = input(request, state);
-    let mut image_bytes = match &input {
+    let image_bytes = match &input {
         Input::Messages([message]) => Part::image_bytes(&message.content),
         Input::Text(_) => 0,
     };
     let mut questions = Vec::with_capacity(request.questions.len());
     for (name, question) in &request.questions {
-        let instructions = instructions(request, question)?;
-        if let Instructions::Parts(parts) = &instructions {
-            image_bytes += Part::image_bytes(parts);
-        }
+        let mut instructions = rendered_text(&question.instructions)?;
         let kind = match question.kind {
-            QuestionType::Noul => QuestionKind::Predicate,
+            QuestionType::Noul => {
+                if let Some(criteria) = &question.criteria {
+                    instructions.push_str(PREDICATE_CRITERIA);
+                    instructions.push_str(&rendered_text(criteria)?);
+                }
+                QuestionKind::Predicate
+            }
             QuestionType::Choice => {
                 let options = question.choice_options()?;
                 if options.len() < MIN_CHOICES {
@@ -464,7 +424,7 @@ pub(crate) mod tests {
     use super::{INVALID_NAMES, PREDICATE_CRITERIA, decode, encode};
     use crate::engine::DecisionError;
     use crate::question_set::{bounded_json, rendered_text};
-    use crate::wire::tests::{IMAGE_BASE64, with_images};
+    use crate::wire::tests::{BUTTON, IMAGE_BASE64, PAGE, image, with_images};
     use crate::wire::{
         DecisionRequest, DecisionResponse, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REQUEST_BYTES,
         MAX_STATE_CHARS,
@@ -587,8 +547,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn encodes_images_after_the_state_and_in_naming_instructions() {
-        let request = with_images(request(), "damaged");
+    fn encodes_images_after_the_state() {
+        let request = with_images(request());
         request.validate().unwrap();
         let image = json!({
             "type": "input_image",
@@ -600,34 +560,26 @@ pub(crate) mod tests {
             "role": "user",
             "content": [
                 {"type": "input_text", "text": expected["input"]},
-                {"type": "input_text", "text": "Image page:"},
+                {"type": "input_text", "text": format!("Image {PAGE}:")},
+                image,
+                {"type": "input_text", "text": format!("Image {BUTTON}:")},
                 image
             ]
         }]);
-        expected["questions"][0]["instructions"] = json!([
-            {"type": "input_text", "text": "Is this the submit button?"},
-            image,
-            {"type": "input_text", "text": concat!(
-                "\n\nCriteria (false and true outcomes):\n",
-                "{\n  \"true\": [\n    \"Physical damage\"\n  ],\n  \"false\": {\n    \"reason\": \"No damage\"\n  }\n}"
-            )}
-        ]);
         let encoded: Value = serde_json::from_slice(&encode(&request).unwrap()).unwrap();
         assert_eq!(encoded, expected);
     }
 
     #[test]
     fn image_bytes_ride_on_top_of_the_text_limit() {
-        let mut request = with_images(request(), "damaged");
-        for image in &mut request.images {
-            image.bytes = vec![0; MAX_IMAGE_BYTES].into();
-        }
-        let question = request.questions["damaged"].clone();
-        for index in 1..MAX_IMAGES - 1 {
-            request
-                .questions
-                .insert(format!("again{index}"), question.clone());
-        }
+        let mut request = request();
+        request.images = (0..MAX_IMAGES)
+            .map(|index| {
+                let mut image = image(&format!("shot{index}"));
+                image.bytes = vec![0; MAX_IMAGE_BYTES].into();
+                image
+            })
+            .collect();
         request.validate().unwrap();
         assert!(encode(&request).unwrap().len() > MAX_REQUEST_BYTES);
     }
