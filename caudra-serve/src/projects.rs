@@ -839,7 +839,7 @@ pub(crate) async fn remove(
 }
 
 /// `DELETE /api/n/<node>/projects/{id}`: removes the project from the
-/// listing, as [`Projects::remove_project`] does, then stops its browser.
+/// listing, as [`Projects::remove_project`] does, then forgets its browser.
 pub(crate) async fn remove_project(
     State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
@@ -849,11 +849,7 @@ pub(crate) async fn remove_project(
     let browsers = state.projects.browsers();
     let removed = id.clone();
     change(state, move |projects| projects.remove_project(&removed)).await?;
-    browsers.stop(&id).await;
-    let forgotten = spawn_blocking(move || browsers.assign(&id, None)).await;
-    if let Ok(Err(error)) = forgotten {
-        tracing::warn!(%error, "a removed project kept its browser profile");
-    }
+    browsers.remove(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

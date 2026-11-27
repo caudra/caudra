@@ -2,10 +2,12 @@
 //! incognito, who controls it, its console and network rings, and which windows render. A viewer of any kind attaches to a tab through
 //! [`Browser::attach`], and its input passes [`Browser::claim_for_user`] first.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +32,7 @@ use crate::wire::{
 /// Console entries and requests kept per tab.
 const RING: usize = 500;
 const READY_WAIT: Duration = Duration::from_secs(10);
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const BLANK: &str = "about:blank";
 const DEVTOOLS_SCHEME: &str = "devtools://";
 const PAGE_TYPE: &str = "page";
@@ -69,12 +72,14 @@ const FAVICON_SCRIPT: &str = r#"(async () => {
     return await new Promise(done => { const reader = new FileReader(); reader.onload = () => done(reader.result); reader.readAsDataURL(blob); });
   } catch { return null; }
 })()"#;
+const NO_CONTEXT: &str = "Chromium made a browser context without naming it";
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
 /// The browser context a tab's cookies and storage live in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum TabContext {
     /// The profile's own, kept on disk.
+    #[default]
     Default,
     /// A throwaway context of the tab's own and its popups', disposed with the last of them.
     Incognito(String),
@@ -85,7 +90,27 @@ pub(crate) enum TabContext {
 enum ContextUse {
     /// Its pages are no tab, such as a render's.
     Hidden,
-    Incognito,
+    /// Its pages are tabs. `pages` counts them from creation to destruction, adopted yet or not,
+    /// so a popup still attaching keeps the context alive.
+    Incognito { pages: usize },
+    /// Disposed: a page that still shows up in it is never adopted.
+    Disposed,
+}
+
+/// Orders activations across every browser, so a project with tabs in several knows its newest.
+static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Who a tab [`Browser::open`] is creating belongs to, until the registry adopts it.
+struct Claim {
+    project: String,
+    owner: Owner,
+}
+
+/// A download, and the tab's project and context it started in.
+struct Started {
+    download: Download,
+    project: String,
+    context: TabContext,
 }
 
 /// A tab to open again after a restart.
@@ -124,6 +149,8 @@ pub(crate) struct Tab {
     /// moment, so two in flight spoil each other.
     captures: Arc<AsyncMutex<()>>,
     pub sources: Sources,
+    /// The frames of the page below its main one, which a download names.
+    frames: HashSet<String>,
 }
 
 pub(crate) struct Request {
@@ -140,6 +167,40 @@ pub(crate) struct Loaded {
 }
 
 impl Tab {
+    fn new(
+        id: &str,
+        session: String,
+        project: String,
+        context: TabContext,
+        owner: Owner,
+        info: &Value,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            session,
+            project,
+            context,
+            url: info["url"].as_str().unwrap_or_default().to_owned(),
+            title: info["title"].as_str().unwrap_or_default().to_owned(),
+            loading: false,
+            favicon: None,
+            owner,
+            console: VecDeque::new(),
+            network: VecDeque::new(),
+            loader: String::new(),
+            refs: Refs::default(),
+            dialog: None,
+            file_chooser: None,
+            ready: false,
+            can_back: false,
+            can_forward: false,
+            navigations: 0,
+            captures: Arc::default(),
+            sources: Sources::default(),
+            frames: HashSet::new(),
+        }
+    }
+
     fn summary(&self, active: bool) -> TabSummary {
         TabSummary {
             id: self.id.clone(),
@@ -161,15 +222,26 @@ impl Tab {
 #[derive(Default)]
 struct Registry {
     tabs: Vec<Tab>,
-    /// Each project's active tab.
-    active: HashMap<String, String>,
+    /// Each project's active tab, and when it became active in [`ACTIVATIONS`].
+    active: HashMap<String, (String, u64)>,
     /// Targets that are no tab of the user's, such as the page DevTools assets are read through.
     hidden: HashSet<String>,
+    /// The profile's own browser context, which the first page Chromium opened is in.
+    default_context: Option<String>,
     /// Browser contexts other than the profile's own, by id.
     contexts: HashMap<String, ContextUse>,
+    /// The incognito context of each page in one, from its creation on.
+    members: HashMap<String, String>,
     /// Viewers of every kind per tab: a window renders while any of its tabs has one.
     watchers: HashMap<String, usize>,
-    downloads: HashMap<String, Download>,
+    downloads: HashMap<String, Started>,
+    /// Pages [`Browser::open`] created that the registry has not adopted yet.
+    claims: HashMap<String, Claim>,
+    /// Pages [`Browser::open`] asked for that Chromium has not named yet.
+    creating: usize,
+    /// The project that last opened a tab or showed one in a viewer, which a window nothing
+    /// opened joins.
+    focused: Option<String>,
 }
 
 impl Registry {
@@ -181,41 +253,149 @@ impl Registry {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
-    fn hides(&self, info: &Value) -> bool {
-        self.hidden.contains(target_id(info))
-            || self.context_use(info) == Some(ContextUse::Hidden)
+    /// The context a page of `info` is a tab in, `None` when it is no tab: hidden, or in a context
+    /// that is neither the profile's own nor a live incognito one.
+    fn context_of(&self, info: &Value) -> Option<TabContext> {
+        if self.hidden.contains(target_id(info)) {
+            return None;
+        }
+        let Some(context) = info["browserContextId"].as_str() else {
+            return Some(TabContext::Default);
+        };
+        match self.contexts.get(context) {
+            Some(ContextUse::Incognito { .. }) => Some(TabContext::Incognito(context.to_owned())),
+            Some(_) => None,
+            None => self
+                .default_context
+                .as_deref()
+                .is_none_or(|default| default == context)
+                .then_some(TabContext::Default),
+        }
     }
 
-    fn context_use(&self, info: &Value) -> Option<ContextUse> {
-        self.contexts
-            .get(info["browserContextId"].as_str()?)
-            .copied()
+    /// Counts page `info` in its incognito context, as Chromium creates it.
+    fn join_context(&mut self, info: &Value) {
+        let Some(context) = info["browserContextId"].as_str() else {
+            return;
+        };
+        if let Some(ContextUse::Incognito { pages }) = self.contexts.get_mut(context)
+            && self
+                .members
+                .insert(target_id(info).to_owned(), context.to_owned())
+                .is_none()
+        {
+            *pages += 1;
+        }
+    }
+
+    /// Takes page `id` out of its incognito context: the context, once no page is left in it,
+    /// which goes with it.
+    fn leave_context(&mut self, id: &str) -> Option<String> {
+        let context = self.members.remove(id)?;
+        let Some(ContextUse::Incognito { pages }) = self.contexts.get_mut(&context) else {
+            return None;
+        };
+        *pages = pages.saturating_sub(1);
+        if *pages > 0 {
+            return None;
+        }
+        self.contexts.insert(context.clone(), ContextUse::Disposed);
+        Some(context)
+    }
+
+    /// Makes `id` project `project`'s active tab; whether it was another before.
+    fn activate(&mut self, project: &str, id: &str) -> bool {
+        let activation = ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+        self.active
+            .insert(project.to_owned(), (id.to_owned(), activation))
+            .is_none_or(|(before, _)| before != id)
+    }
+
+    /// Gives tab `id`, which `open` created, to `project` and `owner`, now when the registry holds
+    /// it, else once it adopts it.
+    fn claim(&mut self, id: &str, project: &str, owner: Owner) {
+        self.focused = Some(project.to_owned());
+        match self.tab_mut(id) {
+            Some(tab) => {
+                tab.project = project.to_owned();
+                tab.owner = owner;
+            }
+            None => {
+                self.claims.insert(
+                    id.to_owned(),
+                    Claim {
+                        project: project.to_owned(),
+                        owner,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Settles the tabs no project holds once no `open` is under way: each joins the project
+    /// focused last, or, with none, is answered for closing.
+    fn settle_orphans(&mut self) -> Vec<String> {
+        if self.creating > 0 {
+            return Vec::new();
+        }
+        let Some(focused) = self.focused.clone() else {
+            return self
+                .tabs
+                .iter()
+                .filter(|tab| tab.project.is_empty())
+                .map(|tab| tab.id.clone())
+                .collect();
+        };
+        let mut joined = Vec::new();
+        for tab in self.tabs.iter_mut().filter(|tab| tab.project.is_empty()) {
+            tab.project = focused.clone();
+            joined.push(tab.id.clone());
+        }
+        if let Some(last) = joined.last()
+            && !self.active.contains_key(&focused)
+        {
+            self.activate(&focused, last);
+        }
+        Vec::new()
+    }
+
+    /// The tabs to open again after a restart: incognito ones kept nothing worth reopening, and
+    /// one no project holds has nowhere to go.
+    fn reopen_list(&self) -> Vec<Reopen> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.context == TabContext::Default && !tab.project.is_empty())
+            .map(|tab| Reopen {
+                url: tab.url.clone(),
+                owner: tab.owner,
+                project: tab.project.clone(),
+            })
+            .collect()
     }
 
     fn project_tabs<'a>(&'a self, project: &'a str) -> impl Iterator<Item = &'a Tab> {
         self.tabs.iter().filter(move |tab| tab.project == project)
     }
 
-    /// Removes tab `id`, and its project's active tab becomes its last one left.
+    /// Removes tab `id`, and its project's active tab becomes its last one left, as recent as
+    /// the one that went.
     fn remove(&mut self, id: &str) -> Option<Tab> {
         let index = self.tabs.iter().position(|tab| tab.id == id)?;
         let tab = self.tabs.remove(index);
-        if self.active.get(&tab.project).map(String::as_str) == Some(id) {
-            match self.project_tabs(&tab.project).last().map(|last| last.id.clone()) {
-                Some(last) => self.active.insert(tab.project.clone(), last),
+        if let Some((active, activation)) = self.active.get(&tab.project)
+            && active == id
+        {
+            let activation = *activation;
+            match self
+                .project_tabs(&tab.project)
+                .last()
+                .map(|last| last.id.clone())
+            {
+                Some(last) => self.active.insert(tab.project.clone(), (last, activation)),
                 None => self.active.remove(&tab.project),
             };
         }
         Some(tab)
-    }
-
-    /// The incognito context `tab` leaves with no tab, which goes with it.
-    fn emptied_context(&mut self, tab: &Tab) -> Option<String> {
-        let TabContext::Incognito(context) = &tab.context else {
-            return None;
-        };
-        let emptied = !self.tabs.iter().any(|other| other.context == tab.context);
-        (emptied && self.contexts.remove(context).is_some()).then(|| context.clone())
     }
 }
 
@@ -270,16 +450,23 @@ impl Browser {
             }
         });
         let targets = cdp.call("Target.getTargets", json!({}), None).await?;
-        let first_pages: Vec<&str> = targets["targetInfos"]
+        let first_pages: Vec<&Value> = targets["targetInfos"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|info| is_page(info))
-            .map(target_id)
             .collect();
-        locked(&browser.registry)
-            .hidden
-            .extend(first_pages.iter().map(|id| (*id).to_owned()));
+        {
+            let mut registry = locked(&browser.registry);
+            registry.default_context = first_pages
+                .iter()
+                .find_map(|info| info["browserContextId"].as_str())
+                .map(str::to_owned);
+            registry
+                .hidden
+                .extend(first_pages.iter().map(|info| target_id(info).to_owned()));
+        }
+        let first_pages: Vec<&str> = first_pages.into_iter().map(target_id).collect();
         cdp.call(
             "Target.setDiscoverTargets",
             json!({ "discover": true }),
@@ -313,10 +500,26 @@ impl Browser {
         }
     }
 
+    /// Asks Chromium to quit, so it writes its cookies and the rest of the profile to disk, and
+    /// kills it once it has not exited within [`CLOSE_WAIT`].
+    pub(crate) async fn close(&self) {
+        let Some(mut child) = locked(&self.child).take() else {
+            return;
+        };
+        let _ = self
+            .cdp
+            .call_within("Browser.close", json!({}), None, CLOSE_WAIT)
+            .await;
+        if time::timeout(CLOSE_WAIT, child.wait()).await.is_err() {
+            tracing::warn!("a browser did not quit in time and was killed");
+            let _ = child.start_kill();
+        }
+    }
+
     /// Project `project`'s tabs and its active one.
     pub fn tabs_message(&self, project: &str) -> ServerMessage {
         let registry = locked(&self.registry);
-        let active = registry.active.get(project);
+        let active = registry.active.get(project).map(|(tab, _)| tab);
         ServerMessage::Tabs {
             tabs: registry
                 .project_tabs(project)
@@ -324,6 +527,15 @@ impl Browser {
                 .collect(),
             active: active.cloned(),
         }
+    }
+
+    /// The projects that have tabs here.
+    pub fn tab_projects(&self) -> BTreeSet<String> {
+        locked(&self.registry)
+            .tabs
+            .iter()
+            .map(|tab| tab.project.clone())
+            .collect()
     }
 
     pub fn summaries(&self, project: &str) -> Vec<TabSummary> {
@@ -348,18 +560,8 @@ impl Browser {
         self.publish(ServerMessage::Tabs { tabs, active: None });
     }
 
-    /// The tabs to open again after a restart: incognito ones kept nothing worth reopening.
     pub(crate) fn reopen_list(&self) -> Vec<Reopen> {
-        locked(&self.registry)
-            .tabs
-            .iter()
-            .filter(|tab| tab.context == TabContext::Default && !tab.project.is_empty())
-            .map(|tab| Reopen {
-                url: tab.url.clone(),
-                owner: tab.owner,
-                project: tab.project.clone(),
-            })
-            .collect()
+        locked(&self.registry).reopen_list()
     }
 
     pub(crate) fn with_tab<R>(&self, id: &str, read: impl FnOnce(&mut Tab) -> R) -> Option<R> {
@@ -379,6 +581,12 @@ impl Browser {
 
     /// Project `project`'s active tab.
     pub fn active(&self, project: &str) -> Option<String> {
+        self.activation(project).map(|(tab, _)| tab)
+    }
+
+    /// Project `project`'s active tab and when it became active, which orders it against the
+    /// project's tabs in other browsers.
+    pub fn activation(&self, project: &str) -> Option<(String, u64)> {
         locked(&self.registry).active.get(project).cloned()
     }
 
@@ -447,20 +655,30 @@ impl Browser {
         match event["method"].as_str().unwrap_or_default() {
             "Target.targetCreated" => {
                 let info = &params["targetInfo"];
-                let id = target_id(info);
-                if !is_page(info) || self.has_tab(id) || locked(&self.registry).hides(info) {
+                if !is_page(info) {
                     return;
                 }
-                let (owner, project) = info["openerId"]
-                    .as_str()
-                    .and_then(|opener| {
-                        self.with_tab(opener, |opener| (opener.owner, opener.project.clone()))
-                    })
-                    .unwrap_or((Owner::Unclaimed, String::new()));
+                let opener = {
+                    let mut registry = locked(&self.registry);
+                    registry.join_context(info);
+                    if registry.tab(target_id(info)).is_some()
+                        || registry.context_of(info).is_none()
+                    {
+                        return;
+                    }
+                    info["openerId"]
+                        .as_str()
+                        .and_then(|opener| registry.tab(opener))
+                        .filter(|opener| !opener.project.is_empty())
+                        .map(|opener| Claim {
+                            project: opener.project.clone(),
+                            owner: opener.owner,
+                        })
+                };
                 let browser = Arc::clone(self);
                 let info = info.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = browser.adopt(&info, owner, project).await {
+                    if let Err(error) = browser.adopt(&info, opener).await {
                         tracing::warn!(%error, target = target_id(&info), "could not adopt a tab");
                     }
                 });
@@ -470,7 +688,7 @@ impl Browser {
                 let id = target_id(info);
                 let url = info["url"].as_str().unwrap_or_default();
                 if url.starts_with(DEVTOOLS_SCHEME) {
-                    self.hide(id);
+                    self.forget(id, true);
                     return;
                 }
                 let known = self
@@ -487,18 +705,9 @@ impl Browser {
                 }
             }
             "Target.targetDestroyed" => {
-                let emptied = {
-                    let mut registry = locked(&self.registry);
-                    registry
-                        .remove(params["targetId"].as_str().unwrap_or_default())
-                        .map(|tab| registry.emptied_context(&tab))
-                };
-                if let Some(emptied) = emptied {
-                    if let Some(context) = emptied {
-                        self.dispose_context(&context);
-                    }
-                    self.publish_tabs();
-                }
+                let id = params["targetId"].as_str().unwrap_or_default();
+                locked(&self.registry).claims.remove(id);
+                self.forget(id, false);
             }
             "Browser.downloadWillBegin" => {
                 let download = Download {
@@ -511,10 +720,26 @@ impl Browser {
                     state: DownloadState::InProgress,
                     bytes: None,
                 };
-                locked(&self.registry)
-                    .downloads
-                    .insert(download.guid.clone(), download.clone());
-                self.publish(ServerMessage::Download { download });
+                let frame = params["frameId"].as_str().unwrap_or_default();
+                let project = {
+                    let mut registry = locked(&self.registry);
+                    let (project, context) = registry
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == frame || tab.frames.contains(frame))
+                        .map(|tab| (tab.project.clone(), tab.context.clone()))
+                        .unwrap_or_default();
+                    registry.downloads.insert(
+                        download.guid.clone(),
+                        Started {
+                            download: download.clone(),
+                            project: project.clone(),
+                            context,
+                        },
+                    );
+                    project
+                };
+                self.publish(ServerMessage::Download { download, project });
             }
             "Browser.downloadProgress" => {
                 let state = match params["state"].as_str() {
@@ -526,32 +751,44 @@ impl Browser {
                 let download = locked(&self.registry)
                     .downloads
                     .get_mut(guid)
-                    .map(|download| {
-                        download.state = state;
-                        download.bytes = params["receivedBytes"].as_u64();
-                        download.clone()
+                    .map(|started| {
+                        started.download.state = state;
+                        started.download.bytes = params["receivedBytes"].as_u64();
+                        (started.download.clone(), started.project.clone())
                     });
-                if let Some(download) = download {
-                    self.publish(ServerMessage::Download { download });
+                if let Some((download, project)) = download {
+                    self.publish(ServerMessage::Download { download, project });
                 }
             }
             _ => {}
         }
     }
 
-    /// The file a finished download wrote, named by its guid.
-    pub fn download(&self, guid: &str) -> Option<(Download, PathBuf)> {
-        let download = locked(&self.registry).downloads.get(guid).cloned()?;
+    /// The file a finished download of project `project` wrote, named by its guid.
+    pub fn download(&self, guid: &str, project: &str) -> Option<(Download, PathBuf)> {
+        let download = locked(&self.registry)
+            .downloads
+            .get(guid)
+            .filter(|started| started.project == project)
+            .map(|started| started.download.clone())?;
         (download.state == DownloadState::Completed)
             .then(|| (download, self.files.downloads.join(guid)))
     }
 
-    fn hide(&self, id: &str) {
-        let removed = {
+    /// Takes page `id` out of the tab list, and out of the list for good when `hide`. Its
+    /// incognito context goes once no page is left in it.
+    fn forget(&self, id: &str, hide: bool) {
+        let (removed, emptied) = {
             let mut registry = locked(&self.registry);
-            registry.hidden.insert(id.to_owned());
-            registry.remove(id).is_some()
+            if hide {
+                registry.hidden.insert(id.to_owned());
+            }
+            let removed = registry.remove(id).is_some();
+            (removed, registry.leave_context(id))
         };
+        if let Some(context) = emptied {
+            self.dispose_context(&context);
+        }
         if removed {
             self.publish_tabs();
         }
@@ -564,8 +801,11 @@ impl Browser {
             .insert(id.to_owned(), ContextUse::Hidden);
     }
 
-    pub(crate) fn show_context(&self, id: &str) {
-        locked(&self.registry).contexts.remove(id);
+    /// Remembers that the caller disposed browser context `id`, so none of its pages becomes a tab.
+    pub(crate) fn retire_context(&self, id: &str) {
+        locked(&self.registry)
+            .contexts
+            .insert(id.to_owned(), ContextUse::Disposed);
     }
 
     /// A new incognito context, whose pages are tabs.
@@ -580,22 +820,47 @@ impl Browser {
             .await?;
         let context = created["browserContextId"]
             .as_str()
-            .unwrap_or_default()
+            .ok_or_else(|| CdpError::Protocol(NO_CONTEXT.to_owned()))?
             .to_owned();
         locked(&self.registry)
             .contexts
-            .insert(context.clone(), ContextUse::Incognito);
+            .insert(context.clone(), ContextUse::Incognito { pages: 0 });
         Ok(context)
     }
 
-    /// Disposes incognito context `id`, which closes its pages and forgets their cookies.
+    /// Disposes incognito context `id`, which closes its pages, forgets their cookies, and deletes
+    /// what they downloaded.
     fn dispose_context(&self, id: &str) {
-        locked(&self.registry).contexts.remove(id);
+        let downloaded: Vec<String> = {
+            let mut registry = locked(&self.registry);
+            registry
+                .contexts
+                .insert(id.to_owned(), ContextUse::Disposed);
+            let incognito = TabContext::Incognito(id.to_owned());
+            let downloaded: Vec<String> = registry
+                .downloads
+                .iter()
+                .filter(|(_, started)| started.context == incognito)
+                .map(|(guid, _)| guid.clone())
+                .collect();
+            for guid in &downloaded {
+                registry.downloads.remove(guid);
+            }
+            downloaded
+        };
         self.cdp.notify(
             "Target.disposeBrowserContext",
             json!({ "browserContextId": id }),
             None,
         );
+        for guid in downloaded {
+            match fs::remove_file(self.files.downloads.join(&guid)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    tracing::warn!(%error, guid, "could not delete an incognito download");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The ids of the browser contexts Chromium holds besides the profile's own.
@@ -615,11 +880,12 @@ impl Browser {
             .collect())
     }
 
+    /// Makes page `info` a tab: of the project `open` claimed it for, else of its `opener`'s,
+    /// else of the project focused last. With none, it is closed.
     async fn adopt(
         self: &Arc<Self>,
         info: &Value,
-        owner: Owner,
-        project: String,
+        opener: Option<Claim>,
     ) -> Result<(), BrowserError> {
         let id = target_id(info).to_owned();
         let attached = self
@@ -635,53 +901,54 @@ impl Browser {
             .unwrap_or_default()
             .to_owned();
         let mut events = self.cdp.subscribe(&session);
-        {
+        let adopted = {
             let mut registry = locked(&self.registry);
-            if registry.hides(info) || registry.tab(&id).is_some() {
-                drop(registry);
-                self.cdp.unsubscribe(&session);
-                self.cdp.notify(
-                    "Target.detachFromTarget",
-                    json!({ "sessionId": session }),
-                    None,
-                );
-                return Ok(());
-            }
-            let context = match (registry.context_use(info), info["browserContextId"].as_str()) {
-                (Some(ContextUse::Incognito), Some(context)) => {
-                    TabContext::Incognito(context.to_owned())
+            let context = registry
+                .context_of(info)
+                .filter(|_| registry.tab(&id).is_none());
+            let claim = registry.claims.remove(&id).or(opener);
+            let unowned = claim.is_none() && registry.creating == 0 && registry.focused.is_none();
+            let known = context.is_some();
+            match context.filter(|_| !unowned) {
+                Some(context) => {
+                    let Claim { project, owner } = claim.unwrap_or_else(|| Claim {
+                        project: match registry.creating {
+                            0 => registry.focused.clone().unwrap_or_default(),
+                            _ => String::new(),
+                        },
+                        owner: Owner::Unclaimed,
+                    });
+                    if !project.is_empty() && !registry.active.contains_key(&project) {
+                        registry.activate(&project, &id);
+                    }
+                    registry.tabs.push(Tab::new(
+                        &id,
+                        session.clone(),
+                        project,
+                        context,
+                        owner,
+                        info,
+                    ));
+                    true
                 }
-                _ => TabContext::Default,
-            };
-            if !project.is_empty() {
-                registry
-                    .active
-                    .entry(project.clone())
-                    .or_insert_with(|| id.clone());
+                None => {
+                    if unowned && known {
+                        tracing::info!(target = id, "closed a window no project opened");
+                        self.cdp
+                            .notify("Target.closeTarget", json!({ "targetId": id }), None);
+                    }
+                    false
+                }
             }
-            registry.tabs.push(Tab {
-                id: id.clone(),
-                session: session.clone(),
-                project,
-                context,
-                url: info["url"].as_str().unwrap_or_default().to_owned(),
-                title: info["title"].as_str().unwrap_or_default().to_owned(),
-                loading: false,
-                favicon: None,
-                owner,
-                console: VecDeque::new(),
-                network: VecDeque::new(),
-                loader: String::new(),
-                refs: Refs::default(),
-                dialog: None,
-                file_chooser: None,
-                ready: false,
-                can_back: false,
-                can_forward: false,
-                navigations: 0,
-                captures: Arc::default(),
-                sources: Sources::default(),
-            });
+        };
+        if !adopted {
+            self.cdp.unsubscribe(&session);
+            self.cdp.notify(
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                None,
+            );
+            return Ok(());
         }
         let watcher = Arc::clone(self);
         let tab = id.clone();
@@ -757,6 +1024,16 @@ impl Browser {
                     tab.navigations += u64::from(tab.loading);
                     fetch_favicon = (!tab.loading).then_some(tab.navigations);
                     tabs_changed = true;
+                }
+                "Page.frameAttached" => {
+                    if let Some(frame) = params["frameId"].as_str() {
+                        tab.frames.insert(frame.to_owned());
+                    }
+                }
+                "Page.frameDetached" => {
+                    if let Some(frame) = params["frameId"].as_str() {
+                        tab.frames.remove(frame);
+                    }
                 }
                 "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
                     tab.refs = Refs::default();
@@ -998,18 +1275,12 @@ impl Browser {
             true => Some(self.incognito_context().await?),
             false => None,
         };
-        let opened = self.new_tab(context.as_deref()).await;
+        let opened = self.new_tab(context.as_deref(), project, owner).await;
         if let (Err(_), Some(context)) = (&opened, &context) {
             self.dispose_context(context);
         }
         let id = opened?;
-        self.with_tab(&id, |tab| {
-            tab.owner = owner;
-            tab.project = project.to_owned();
-        });
-        locked(&self.registry)
-            .active
-            .insert(project.to_owned(), id.clone());
+        locked(&self.registry).activate(project, &id);
         self.publish_tabs();
         self.sync_window(&id).await;
         if url != BLANK {
@@ -1018,19 +1289,35 @@ impl Browser {
         Ok(id)
     }
 
-    /// A blank tab in a new window, in browser context `context` or the profile's own, once the
-    /// registry holds it.
-    async fn new_tab(&self, context: Option<&str>) -> Result<String, BrowserError> {
+    /// A blank tab of project `project` owned by `owner` in a new window, in browser context
+    /// `context` or the profile's own, once the registry holds it.
+    async fn new_tab(
+        &self,
+        context: Option<&str>,
+        project: &str,
+        owner: Owner,
+    ) -> Result<String, BrowserError> {
         let mut adopted = self.adopted.subscribe();
         let mut params = json!({ "url": BLANK, "newWindow": true });
         if let Some(context) = context {
             params["browserContextId"] = json!(context);
         }
-        let created = self
-            .cdp
-            .call("Target.createTarget", params, None)
-            .await?;
-        let id = target_id(&created).to_owned();
+        locked(&self.registry).creating += 1;
+        let created = self.cdp.call("Target.createTarget", params, None).await;
+        let orphans = {
+            let mut registry = locked(&self.registry);
+            if let Ok(created) = &created {
+                registry.claim(target_id(created), project, owner);
+            }
+            registry.creating -= 1;
+            registry.settle_orphans()
+        };
+        for orphan in orphans {
+            tracing::info!(target = orphan, "closed a window no project opened");
+            self.cdp
+                .notify("Target.closeTarget", json!({ "targetId": orphan }), None);
+        }
+        let id = target_id(&created?).to_owned();
         let ready = async {
             while !self.with_tab(&id, |tab| tab.ready).unwrap_or(false) {
                 if adopted.changed().await.is_err() {
@@ -1120,7 +1407,8 @@ impl Browser {
             let mut registry = locked(&self.registry);
             match registry.tab(id).map(|tab| tab.project.clone()) {
                 Some(project) => {
-                    registry.active.insert(project, id.to_owned()).as_deref() != Some(id)
+                    registry.focused = Some(project.clone());
+                    registry.activate(&project, id)
                 }
                 None => false,
             }
@@ -1559,9 +1847,58 @@ pub(crate) fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use test_case::test_case;
 
-    use super::*;
+    use super::{Owner, Registry, Reopen, Tab, TabContext, normalize_url, upload_name};
+
+    const PROJECT: &str = "p1";
+    const PAGE: &str = "https://example.com/";
+    const INCOGNITO_CONTEXT: &str = "c1";
+
+    fn tab(id: &str, project: &str, context: TabContext) -> Tab {
+        Tab::new(
+            id,
+            String::new(),
+            project.to_owned(),
+            context,
+            Owner::Agent,
+            &json!({ "url": PAGE }),
+        )
+    }
+
+    #[test]
+    fn only_a_projects_own_profile_tabs_open_again_after_a_crash() {
+        let registry = Registry {
+            tabs: vec![
+                tab("kept", PROJECT, TabContext::Default),
+                tab(
+                    "incognito",
+                    PROJECT,
+                    TabContext::Incognito(INCOGNITO_CONTEXT.to_owned()),
+                ),
+                tab("orphan", "", TabContext::Default),
+            ],
+            ..Registry::default()
+        };
+
+        let reopened: Vec<(String, String, Owner)> = registry
+            .reopen_list()
+            .into_iter()
+            .map(
+                |Reopen {
+                     url,
+                     owner,
+                     project,
+                 }| (project, url, owner),
+            )
+            .collect();
+
+        assert_eq!(
+            reopened,
+            [(PROJECT.to_owned(), PAGE.to_owned(), Owner::Agent)]
+        );
+    }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]
     #[test_case("example.com/a", "http://example.com/a" ; "bare_domain")]

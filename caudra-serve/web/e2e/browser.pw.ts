@@ -548,7 +548,7 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     if (message.type() === "error" && /Content Security Policy|violates.*directive|CSP violation/i.test(message.text())) errors.push(message.text())
   })
   page.on("websocket", (socket) => {
-    if (!socket.url().endsWith("/viewer/dom/connect")) return
+    if (!new URL(socket.url()).pathname.endsWith("/viewer/dom/connect")) return
     socket.on("framesent", (frame) => {
       if (typeof frame.payload !== "string") return
       const message = JSON.parse(frame.payload)

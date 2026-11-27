@@ -29,11 +29,13 @@ impl From<ProfileError> for ApiError {
     fn from(error: ProfileError) -> Self {
         let status = match &error {
             ProfileError::Name(_) => StatusCode::BAD_REQUEST,
-            ProfileError::Exists | ProfileError::Running | ProfileError::Assigned => {
+            ProfileError::Exists | ProfileError::Open | ProfileError::Assigned => {
                 StatusCode::CONFLICT
             }
             ProfileError::Missing => StatusCode::NOT_FOUND,
-            ProfileError::Storage(_) | ProfileError::Files(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ProfileError::Storage(_) | ProfileError::Files(_) | ProfileError::Task(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         Self::new(status, error)
     }
@@ -66,13 +68,11 @@ async fn remove(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let browsers = state.projects.browsers();
-    blocking(move || browsers.delete_profile(&name)).await?;
+    state.projects.browsers().delete_profile(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Makes project `project` use the profile the body names, or its own, and closes its tabs in
-/// the browser it used before.
+/// Makes project `project` use the profile the body names, or its own.
 async fn assign(
     State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
@@ -80,11 +80,8 @@ async fn assign(
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
     let browsers = state.projects.browsers();
-    let assigning = Arc::clone(&browsers);
-    let id = project.clone();
-    let before = blocking(move || assigning.assign(&id, request.profile.as_deref())).await?;
-    if let Some(browser) = before.and_then(|before| before.current()) {
-        browser.close_project_tabs(&project).await;
-    }
-    Ok(Json(browsers.status(&project)))
+    browsers
+        .assign(&project, request.profile.as_deref())
+        .await?;
+    Ok(Json(browsers.status(&project)?))
 }

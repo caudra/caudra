@@ -169,7 +169,7 @@ impl Drop for Throwaway<'_> {
             json!({ "browserContextId": self.context }),
             None,
         );
-        self.browser.show_context(&self.context);
+        self.browser.retire_context(&self.context);
     }
 }
 

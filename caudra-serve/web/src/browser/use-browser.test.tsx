@@ -17,9 +17,11 @@ const SETTLING_TELLS = 2
 
 let tell = (_message: ServerMessage) => undefined as void
 const sent: ClientMessage[] = []
+const connectedTo: (string | undefined)[] = []
 const client = {
   status: async () => STATUS,
-  connect: async (_kind: string, events: ViewerEvents) => {
+  connect: async (_kind: string, events: ViewerEvents, tab?: string) => {
+    connectedTo.push(tab)
     tell = events.message
     return { send: (message: ClientMessage) => void sent.push(message), close: NOTHING }
   },
@@ -38,6 +40,7 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   sent.length = 0
+  connectedTo.length = 0
 })
 
 /** Mounts a page of the browser, or the one it opens while `page` is null, and counts how often it draws. */
@@ -73,6 +76,12 @@ test.each([false, true])("a new page asks for a tab, incognito %p", async (incog
   await act(async () => tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false }))
 
   expect(sent).toContainEqual({ type: "newTab", incognito })
+})
+
+test.each([[TAB.id, TAB.id], [null, undefined]])("a page connects to the browser that holds it, page %p", async (page, tab) => {
+  await mountPage(page)
+
+  expect(connectedTo).toEqual([tab])
 })
 
 const tellTabs = () => act(async () => tell({ type: "tabs", tabs: [structuredClone(TAB)], active: TAB.id }))

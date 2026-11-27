@@ -117,8 +117,12 @@ export function useBrowserPage(
   const fallback = useApp((state) => (tabKey ? state.browserFallbacks[tabKey] : undefined))
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
+  /** The page a connection opens on: its browser serves the viewer, which matters for a tab the
+   * agent opened in another profile. */
+  const pageRef = useRef(page)
   useLayoutEffect(() => {
     currentRef.current = current
+    pageRef.current = page
   })
 
   const rawSend = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
@@ -191,7 +195,7 @@ export function useBrowserPage(
      * request, so none of its tabs is a new one asked for on this connection, even one the user
      * owns. */
     let listed = false
-    const socket = connectViewer((events) => client.connect(kind, events), {
+    const socket = connectViewer((events) => client.connect(kind, events, pageRef.current ?? undefined), {
       state: (state, reason) => {
         setConnection(state)
         setError(reason ?? null)

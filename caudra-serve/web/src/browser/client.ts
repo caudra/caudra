@@ -82,7 +82,8 @@ export function browserClient(
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
     profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
     createProfile: async (name: string) => profileSchema.parse(await (await post(profiles, { name })).json()),
-    /** Makes the project use profile `name`, or its own for `null`, and closes its tabs in the one it used. */
+    /** Makes the project use profile `name`, or its own for `null`. Its tabs in the one it used
+     * close, and its viewers' sockets close so they connect again to the new one. */
     useProfile: async (name: string | null) =>
       statusSchema.parse(await (await json("PUT")(`${prefix}profile`, { profile: name })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
@@ -97,10 +98,12 @@ export function browserClient(
     async domFrame(capability: string) {
       return domFrameTicketReplySchema.parse(await (await post(`${prefix}dom/frame-ticket`, { capability })).json()).url
     },
-    async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
+    /** Connects a viewer to the browser that holds `tab`, else to the project's own. */
+    async connect(kind: ViewerKind, events: ViewerEvents, tab?: string): Promise<Viewer> {
       const viewer = `${prefix}viewer/${kind}`
       const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
-      const url = `${socketScheme(location)}://${location.host}${viewer}/connect`
+      const query = tab ? `?tab=${encodeURIComponent(tab)}` : ""
+      const url = `${socketScheme(location)}://${location.host}${viewer}/connect${query}`
       const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {

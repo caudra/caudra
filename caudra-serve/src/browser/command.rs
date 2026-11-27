@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use caudra_browser::BrowserError;
+use caudra_browser::profile;
 use caudra_browser::wire::{AssignProfile, BrowserStatus, CreateProfile, ProfileView};
 use caudra_storage::StateDir;
 use http::Method;
@@ -22,8 +24,7 @@ use crate::projects::project_id;
 const PROFILE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const NAME_PARAMETER: &str = "{name}";
 const ERROR_FIELD: &str = "error";
-pub const PROFILES_NEED_SERVE: &str =
-    "No Caudra server is running for this state directory, and it keeps the browser profiles. Start one with caudra serve";
+pub const PROFILES_NEED_SERVE: &str = "No Caudra server is running for this state directory, and it keeps the browser profiles. Start one with caudra serve";
 
 /// Why a profile command did nothing.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +33,8 @@ pub enum BrowserProfileError {
     NotServing,
     #[error("{} is in no project", .0.display())]
     NotAProject(PathBuf),
+    #[error(transparent)]
+    Name(#[from] BrowserError),
     /// The server refused, for the reason it gave.
     #[error("{0}")]
     Refused(String),
@@ -67,6 +70,7 @@ pub fn create_browser_profile(
 }
 
 pub fn delete_browser_profile(state_dir: &StateDir, name: &str) -> Result<(), BrowserProfileError> {
+    profile::check_name(name)?;
     let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
     let path = format!(
         "{SELF_PREFIX}{}",

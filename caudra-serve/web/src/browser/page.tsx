@@ -314,7 +314,12 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {current?.incognito && (
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
           )}
-          <ProfilePicker profile={status?.profile ?? null} client={client} chosen={() => openPage(false)} setError={setError} />
+          <ProfilePicker
+            profile={status?.profile ?? null}
+            client={client}
+            chosen={() => bindTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
+            setError={setError}
+          />
           {controlled && (
             <Control unavailable={offline} onClick={() => claim("takeControl")}>
               Take over

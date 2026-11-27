@@ -45,7 +45,7 @@ pub fn check_name(name: &str) -> Result<(), BrowserError> {
 mod tests {
     use test_case::test_case;
 
-    use super::*;
+    use super::{BrowserError, NAME_INVALID, NAME_RESERVED, check_name};
 
     #[test_case("work", None ; "plain")]
     #[test_case("qa_2-eu", None ; "digits_and_separators")]

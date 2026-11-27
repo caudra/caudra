@@ -1,29 +1,37 @@
 //! One browser per profile, started on first use and stopped once idle, which profile each
-//! project uses, and the Chrome for Testing download the user consented to.
+//! project uses, and the Chrome for Testing download the user consented to. A project's tabs
+//! live in its profile's browser and in any other profile the agent opened one in, and every
+//! listing of them spans those browsers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentRequest};
 use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
+use caudra_browser::dom::Capability;
 use caudra_browser::download::{self, CFT_INDEX};
 use caudra_browser::profile;
 use caudra_browser::tabs::Files;
-use caudra_browser::wire::{BrowserStatus, InstallProgress, ProfileView, ServerMessage, TabSummary};
-use caudra_browser::{BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
+use caudra_browser::viewer::ProjectView;
+use caudra_browser::wire::{
+    BrowserStatus, Download, InstallProgress, ProfileView, ServerMessage, TabSummary,
+};
+use caudra_browser::{Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
 use caudra_storage::StateDir;
-use caudra_storage::browser_profiles::BrowserProfile;
+use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
-use tokio::{task, time};
+use tokio::sync::{RwLock, watch};
+use tokio::task::{self, JoinError};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::link::now_ms;
@@ -42,10 +50,14 @@ const DOWNLOADS_DIRECTORY: &str = "downloads";
 const UPLOADS_DIRECTORY: &str = "uploads";
 const LOG_FILE: &str = "caudra-browser.log";
 const PROFILES_FIELD: &str = "profiles";
+const TABS_FIELD: &str = "tabs";
+const ACTIVE_FIELD: &str = "active";
+/// Marks a deleted profile's directory, moved aside until it is removed. A profile name holds no
+/// dot, so no profile ever takes this name.
+pub(crate) const DELETED_SUFFIX: &str = ".deleted-";
 pub(crate) const PROFILE_EXISTS: &str = "A browser profile by that name exists";
 pub(crate) const NO_SUCH_PROFILE: &str = "No browser profile by that name";
-pub(crate) const PROFILE_RUNNING: &str =
-    "The profile's browser is running. Try again once it stops";
+pub(crate) const PROFILE_OPEN: &str = "The profile's browser still shows tabs. Close them first";
 pub(crate) const PROFILE_ASSIGNED: &str =
     "A project uses this profile. Switch the project to another profile first";
 
@@ -58,14 +70,25 @@ pub(crate) enum ProfileError {
     Exists,
     #[error("{NO_SUCH_PROFILE}")]
     Missing,
-    #[error("{PROFILE_RUNNING}")]
-    Running,
+    #[error("{PROFILE_OPEN}")]
+    Open,
     #[error("{PROFILE_ASSIGNED}")]
     Assigned,
     #[error(transparent)]
     Storage(#[from] SessionError),
     #[error("could not remove the profile's files: {0}")]
     Files(#[from] io::Error),
+    #[error(transparent)]
+    Task(#[from] JoinError),
+}
+
+/// Why no browser serves a project.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ServingError {
+    #[error(transparent)]
+    Browser(#[from] BrowserError),
+    #[error("could not read which browser profile the project uses: {0}")]
+    Storage(#[from] SessionError),
 }
 
 pub(crate) struct Browsers {
@@ -79,9 +102,15 @@ pub(crate) struct Browsers {
     sandbox: Sandbox,
     index: String,
     /// One browser per profile, by profile name.
-    supervisors: Mutex<HashMap<String, Arc<Supervisor>>>,
-    /// Each project's named profile, read from the database once.
+    supervisors: Mutex<BTreeMap<String, Arc<Supervisor>>>,
+    /// Each project's named profile, read from the database once. Only this server writes it,
+    /// and the command line goes through the server.
     assigned: Mutex<Option<HashMap<String, String>>>,
+    /// Held to read while the agent opens a tab, and to write while a profile is deleted or a
+    /// project switches profile, so neither lands a tab in a profile that just went.
+    changing: RwLock<()>,
+    /// Each project's viewers end when its token is cancelled, as the project switches profile.
+    views: Mutex<HashMap<String, CancellationToken>>,
     /// The projects whose browser a page asked about or one started for, which the event
     /// stream tells of.
     known: Mutex<BTreeSet<String>>,
@@ -121,6 +150,8 @@ impl Browsers {
             index: CFT_INDEX.to_owned(),
             supervisors: Mutex::default(),
             assigned: Mutex::default(),
+            changing: RwLock::default(),
+            views: Mutex::default(),
             known: Mutex::default(),
             install: watch::Sender::default(),
             assets: Assets::default(),
@@ -184,11 +215,11 @@ impl Browsers {
     }
 
     /// The profile project `project` uses: its named one, else its own.
-    pub(crate) fn profile_for(&self, project: &str) -> Profile {
-        self.profile(
-            self.named(project)
+    pub(crate) fn profile_for(&self, project: &str) -> Result<Profile, SessionError> {
+        Ok(self.profile(
+            self.named(project)?
                 .unwrap_or_else(|| profile::auto_name(project)),
-        )
+        ))
     }
 
     fn profile(&self, name: String) -> Profile {
@@ -199,25 +230,23 @@ impl Browsers {
     }
 
     /// Project `project`'s named profile, `None` while it uses its own.
-    fn named(&self, project: &str) -> Option<String> {
-        self.assignments().as_ref()?.get(project).cloned()
+    fn named(&self, project: &str) -> Result<Option<String>, SessionError> {
+        self.with_assignments(|assigned| assigned.get(project).cloned())
     }
 
-    /// Each project's named profile, read from the database the first time.
-    fn assignments(&self) -> MutexGuard<'_, Option<HashMap<String, String>>> {
+    /// Runs `read` on each project's named profile, read from the database the first time.
+    fn with_assignments<R>(
+        &self,
+        read: impl FnOnce(&mut HashMap<String, String>) -> R,
+    ) -> Result<R, SessionError> {
         let mut assigned = locked(&self.assigned);
         if assigned.is_none() {
-            match self
-                .database()
-                .and_then(|database| database.browser_project_profiles())
-            {
-                Ok(read) => *assigned = Some(read),
-                Err(error) => {
-                    tracing::warn!(%error, "could not read which browser profile each project uses");
-                }
-            }
+            *assigned = Some(self.database()?.browser_project_profiles()?);
         }
-        assigned
+        Ok(assigned
+            .as_mut()
+            .map(read)
+            .unwrap_or_else(|| unreachable!()))
     }
 
     fn database(&self) -> Result<SessionDatabase, SessionError> {
@@ -225,8 +254,47 @@ impl Browsers {
     }
 
     /// Project `project`'s browser, not started yet when nothing used it.
-    pub(crate) fn supervisor(&self, project: &str) -> Result<Arc<Supervisor>, BrowserError> {
-        self.serving(self.profile_for(project), project)
+    pub(crate) fn supervisor(&self, project: &str) -> Result<Arc<Supervisor>, ServingError> {
+        Ok(self.serving(self.profile_for(project)?, project)?)
+    }
+
+    /// The browser a viewer of project `project` shows: the one holding its tab `tab`, else the
+    /// project's own.
+    pub(crate) fn viewed(
+        &self,
+        project: &str,
+        tab: Option<&str>,
+    ) -> Result<Arc<Supervisor>, ServingError> {
+        match tab.and_then(|tab| self.holding(project, tab)) {
+            Some(holding) => Ok(holding),
+            None => self.supervisor(project),
+        }
+    }
+
+    /// What project `project`'s viewers see of it, until it switches profile.
+    pub(crate) fn view(self: &Arc<Self>, project: &str) -> ProjectView {
+        let (listing, holding) = (Arc::clone(self), Arc::clone(self));
+        let (listed, held) = (project.to_owned(), project.to_owned());
+        ProjectView {
+            project: project.to_owned(),
+            retired: locked(&self.views)
+                .entry(project.to_owned())
+                .or_default()
+                .clone(),
+            tabs: Arc::new(move || listing.tabs_message(&listed)),
+            holding: Arc::new(move |tab| {
+                holding
+                    .holding(&held, tab)
+                    .and_then(|supervisor| supervisor.current())
+            }),
+        }
+    }
+
+    /// Ends project `project`'s viewers: they reconnect to the profile it uses now.
+    fn retire_views(&self, project: &str) {
+        if let Some(retired) = locked(&self.views).remove(project) {
+            retired.cancel();
+        }
     }
 
     /// The browser of `profile`, which project `project` uses and the event stream tells of
@@ -299,15 +367,15 @@ impl Browsers {
         known
             .into_iter()
             .map(|project| {
-                let browser = self
-                    .running(&project)
-                    .and_then(|supervisor| supervisor.current());
+                let profile = self.named(&project).unwrap_or_else(|error| {
+                    tracing::warn!(%error, project, "could not read which browser profile a project uses");
+                    None
+                });
+                let (tabs, _) = self.tabs(&project);
                 BrowserState {
-                    running: browser.is_some(),
-                    profile: self.named(&project),
-                    tabs: browser
-                        .map(|browser| browser.summaries(&project))
-                        .unwrap_or_default(),
+                    running: self.own_running(&project) || !tabs.is_empty(),
+                    profile,
+                    tabs,
                     install: install.clone(),
                     project,
                 }
@@ -315,9 +383,10 @@ impl Browsers {
             .collect()
     }
 
-    /// Project `project`'s browser while it runs.
-    pub(crate) fn running(&self, project: &str) -> Option<Arc<Supervisor>> {
-        self.running_profile(&self.profile_for(project).name)
+    /// Whether project `project`'s own profile's browser runs.
+    fn own_running(&self, project: &str) -> bool {
+        self.profile_for(project)
+            .is_ok_and(|profile| self.running_profile(&profile.name).is_some())
     }
 
     fn running_profile(&self, name: &str) -> Option<Arc<Supervisor>> {
@@ -325,6 +394,90 @@ impl Browsers {
             .get(name)
             .filter(|supervisor| supervisor.current().is_some())
             .cloned()
+    }
+
+    /// Every running browser, by profile name.
+    fn running_browsers(&self) -> Vec<Arc<Browser>> {
+        locked(&self.supervisors)
+            .values()
+            .filter_map(|supervisor| supervisor.current())
+            .collect()
+    }
+
+    /// Project `project`'s tabs in every browser, and its active one: the one it made active
+    /// last in any of them.
+    fn tabs(&self, project: &str) -> (Vec<TabSummary>, Option<String>) {
+        let browsers = self.running_browsers();
+        let active = browsers
+            .iter()
+            .filter_map(|browser| browser.activation(project))
+            .max_by_key(|(_, activation)| *activation)
+            .map(|(tab, _)| tab);
+        let tabs = browsers
+            .iter()
+            .flat_map(|browser| browser.summaries(project))
+            .map(|tab| TabSummary {
+                active: active.as_ref() == Some(&tab.id),
+                ..tab
+            })
+            .collect();
+        (tabs, active)
+    }
+
+    /// Project `project`'s tabs in every browser, as a viewer sends them.
+    pub(crate) fn tabs_message(&self, project: &str) -> ServerMessage {
+        let (tabs, active) = self.tabs(project);
+        ServerMessage::Tabs { tabs, active }
+    }
+
+    /// A running browser that serves project `project`: its own profile's, else the one holding
+    /// its active tab.
+    pub(crate) fn running(&self, project: &str) -> Option<Arc<Browser>> {
+        self.profile_for(project)
+            .ok()
+            .and_then(|profile| self.running_profile(&profile.name))
+            .or_else(|| self.active_holder(project))
+            .and_then(|supervisor| supervisor.current())
+    }
+
+    /// The browser that holds project `project`'s active tab.
+    fn active_holder(&self, project: &str) -> Option<Arc<Supervisor>> {
+        locked(&self.supervisors)
+            .values()
+            .filter_map(|supervisor| {
+                let (_, activation) = supervisor.current()?.activation(project)?;
+                Some((activation, supervisor))
+            })
+            .max_by_key(|(activation, _)| *activation)
+            .map(|(_, supervisor)| Arc::clone(supervisor))
+    }
+
+    /// The running browser that holds project `project`'s tab `tab`.
+    pub(crate) fn holding(&self, project: &str, tab: &str) -> Option<Arc<Supervisor>> {
+        locked(&self.supervisors)
+            .values()
+            .find(|supervisor| {
+                supervisor
+                    .current()
+                    .is_some_and(|browser| browser.belongs(tab, project))
+            })
+            .cloned()
+    }
+
+    /// The finished download `guid` of project `project`, and the file it wrote.
+    pub(crate) fn download(&self, project: &str, guid: &str) -> Option<(Download, PathBuf)> {
+        self.running_browsers()
+            .iter()
+            .find_map(|browser| browser.download(guid, project))
+    }
+
+    /// The DOM view capability `id` of one of project `project`'s tabs, in whichever browser
+    /// holds it.
+    pub(crate) fn capability(&self, project: &str, id: &str) -> Option<Arc<Capability>> {
+        locked(&self.supervisors)
+            .values()
+            .find_map(|supervisor| supervisor.capabilities().get(id))
+            .filter(|capability| capability.serves(project))
     }
 
     fn files(&self, profile: &str) -> PathBuf {
@@ -346,14 +499,13 @@ impl Browsers {
     }
 
     /// Project `project`'s browser, which the event stream tells of from now on.
-    pub(crate) fn status(&self, project: &str) -> BrowserStatus {
+    pub(crate) fn status(&self, project: &str) -> Result<BrowserStatus, ServingError> {
         self.know(project);
+        let profile = self.named(project)?;
         let found = self.find();
-        let browser = self
-            .running(project)
-            .and_then(|supervisor| supervisor.current());
+        let (tabs, _) = self.tabs(project);
         let sandbox = self.sandbox.unsandboxed();
-        BrowserStatus {
+        Ok(BrowserStatus {
             devtools: found
                 .as_ref()
                 .is_ok_and(|found| found.flavor == Flavor::Full),
@@ -364,13 +516,11 @@ impl Browsers {
                 .flatten()
                 .map(|blocker| blocker.cause().to_owned()),
             executable: found.ok(),
-            running: browser.is_some(),
-            profile: self.named(project),
-            tabs: browser
-                .map(|browser| browser.summaries(project))
-                .unwrap_or_default(),
+            running: self.own_running(project) || !tabs.is_empty(),
+            profile,
+            tabs,
             install: self.install.borrow().clone(),
-        }
+        })
     }
 
     /// Downloads `flavor` in the background, unless a download is under way.
@@ -403,20 +553,36 @@ impl Browsers {
         started
     }
 
-    /// Runs one agent call for project `project`: in the profile an `open` names, on the browser
-    /// that holds the tab the call names, else on the project's own. A `status` also lists the
-    /// named profiles.
-    pub(crate) async fn agent(&self, project: &str, request: AgentRequest) -> Result<Value, String> {
+    /// Runs one agent call for project `project`: an `open` in the profile it names, else in the
+    /// project's own; a call that names a tab on the browser holding it; any other on the browser
+    /// holding the project's active tab, else the project's own. A `status` lists the project's
+    /// tabs in every browser and the named profiles.
+    pub(crate) async fn agent(
+        &self,
+        project: &str,
+        request: AgentRequest,
+    ) -> Result<Value, String> {
+        let _opening = match request {
+            AgentRequest::Open { .. } => Some(self.changing.read().await),
+            _ => None,
+        };
+        let serving = |result: Result<Arc<Supervisor>, ServingError>| {
+            result.map_err(|error| error.to_string())
+        };
         let supervisor = match &request {
             AgentRequest::Open {
                 profile: Some(name),
                 ..
             } => self.chosen(project, name).await?,
-            request => match request.tab().and_then(|tab| self.holding(project, tab)) {
-                Some(holding) => holding,
-                None => self
-                    .supervisor(project)
-                    .map_err(|error| error.to_string())?,
+            AgentRequest::Open { .. } | AgentRequest::Status | AgentRequest::Render { .. } => {
+                serving(self.supervisor(project))?
+            }
+            request => match request.tab() {
+                Some(tab) => serving(self.viewed(project, Some(tab)))?,
+                None => match self.active_holder(project) {
+                    Some(holding) => holding,
+                    None => serving(self.supervisor(project))?,
+                },
             },
         };
         let listing = matches!(request, AgentRequest::Status);
@@ -424,15 +590,20 @@ impl Browsers {
             .await
             .map_err(|error| error.to_string())?;
         if listing {
+            let (tabs, active) = self.tabs(project);
+            answer[TABS_FIELD] = json!(tabs);
+            answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
         }
         Ok(answer)
     }
 
     /// The browser of profile `name` for project `project`'s `open`: the project's own profile,
-    /// or a named one.
+    /// or a named one. The caller holds `changing`, so the profile stays.
     async fn chosen(&self, project: &str, name: &str) -> Result<Arc<Supervisor>, String> {
-        if name != profile::auto_name(project) && !self.names().await?.iter().any(|named| named == name) {
+        if name != profile::auto_name(project)
+            && !self.names().await?.iter().any(|named| named == name)
+        {
             return Err(NO_SUCH_PROFILE.to_owned());
         }
         self.serving(self.profile(name.to_owned()), project)
@@ -450,18 +621,6 @@ impl Browsers {
         Ok(profiles.into_iter().map(|profile| profile.name).collect())
     }
 
-    /// The running browser that holds project `project`'s tab `tab`.
-    fn holding(&self, project: &str, tab: &str) -> Option<Arc<Supervisor>> {
-        locked(&self.supervisors)
-            .values()
-            .find(|supervisor| {
-                supervisor
-                    .current()
-                    .is_some_and(|browser| browser.belongs(tab, project))
-            })
-            .cloned()
-    }
-
     /// The named profiles, each with the projects that use it.
     pub(crate) fn profiles(&self) -> Result<Vec<ProfileView>, ProfileError> {
         let database = self.database()?;
@@ -469,11 +628,11 @@ impl Browsers {
         Ok(database
             .browser_profiles()?
             .into_iter()
-            .map(|profile| self.view(profile, &assigned))
+            .map(|profile| self.view_of(profile, &assigned))
             .collect())
     }
 
-    fn view(&self, profile: BrowserProfile, assigned: &HashMap<String, String>) -> ProfileView {
+    fn view_of(&self, profile: BrowserProfile, assigned: &HashMap<String, String>) -> ProfileView {
         let mut projects: Vec<String> = assigned
             .iter()
             .filter(|(_, named)| **named == profile.name)
@@ -500,71 +659,99 @@ impl Browsers {
         {
             return Err(ProfileError::Exists);
         }
-        Ok(self.view(created, &HashMap::new()))
+        Ok(self.view_of(created, &HashMap::new()))
     }
 
-    /// Removes profile `name` and its files, unless its browser runs or a project uses it.
-    pub(crate) fn delete_profile(&self, name: &str) -> Result<(), ProfileError> {
+    /// Removes profile `name` and its files, unless a project uses it or its browser still
+    /// shows a tab or a viewer. Its browser stops for good, even one starting or restarting, and
+    /// its directories move aside before they go, so a profile made again by the same name at
+    /// once starts empty.
+    pub(crate) async fn delete_profile(&self, name: &str) -> Result<(), ProfileError> {
         profile::check_name(name)?;
-        let database = self.database()?;
-        if database
-            .browser_project_profiles()?
-            .values()
-            .any(|named| named == name)
-        {
-            return Err(ProfileError::Assigned);
-        }
-        let mut supervisors = locked(&self.supervisors);
-        if supervisors
+        let _changing = self.changing.write().await;
+        let open = locked(&self.supervisors)
             .get(name)
-            .is_some_and(|supervisor| supervisor.current().is_some())
-        {
-            return Err(ProfileError::Running);
+            .is_some_and(|supervisor| {
+                supervisor.held()
+                    || supervisor
+                        .current()
+                        .is_some_and(|browser| !browser.tab_projects().is_empty())
+            });
+        if open {
+            return Err(ProfileError::Open);
         }
-        if !database.delete_browser_profile(name)? {
-            return Err(ProfileError::Missing);
+        let storage = self.storage.clone();
+        let deleted = name.to_owned();
+        let removal = task::spawn_blocking(move || {
+            SessionDatabase::open_state(&storage)?.delete_browser_profile(&deleted)
+        })
+        .await??;
+        match removal {
+            ProfileRemoval::Removed => {}
+            ProfileRemoval::Missing => return Err(ProfileError::Missing),
+            ProfileRemoval::InUse => return Err(ProfileError::Assigned),
         }
-        supervisors.remove(name);
-        drop(supervisors);
-        for directory in [self.profile(name.to_owned()).dir, self.files(name)] {
-            match std::fs::remove_dir_all(&directory) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
+        let retired = locked(&self.supervisors).remove(name);
+        if let Some(retired) = retired {
+            retired.retire().await;
+            self.changes.browsers();
         }
+        let directories = [self.profile(name.to_owned()).dir, self.files(name)];
+        task::spawn_blocking(move || {
+            directories
+                .iter()
+                .try_for_each(|directory| remove_aside(directory))
+        })
+        .await??;
         Ok(())
     }
 
-    /// Makes project `project` use named profile `profile`, or its own with `None`. Answers the
-    /// browser the project used before when that is another one and runs, whose tabs of the
-    /// project the caller closes.
-    pub(crate) fn assign(
+    /// Makes project `project` use named profile `profile`, or its own with `None`. When that is
+    /// another profile, the project's viewers end so they reconnect to it, its tabs in the one it
+    /// used close, and that browser stops when no other project uses it.
+    pub(crate) async fn assign(
         &self,
         project: &str,
         profile: Option<&str>,
-    ) -> Result<Option<Arc<Supervisor>>, ProfileError> {
-        let before = self.running(project);
-        let database = self.database()?;
-        if let Some(name) = profile
-            && !database
-                .browser_profiles()?
-                .iter()
-                .any(|named| named.name == name)
-        {
+    ) -> Result<(), ProfileError> {
+        if let Some(name) = profile {
+            profile::check_name(name)?;
+        }
+        let _changing = self.changing.write().await;
+        let before = self.profile_for(project)?.name;
+        let storage = self.storage.clone();
+        let (id, named) = (project.to_owned(), profile.map(str::to_owned));
+        let assigned = task::spawn_blocking(move || {
+            SessionDatabase::open_state(&storage)?.assign_browser_profile(&id, named.as_deref())
+        })
+        .await??;
+        if !assigned {
             return Err(ProfileError::Missing);
         }
-        let mut assigned = self.assignments();
-        database.assign_browser_profile(project, profile)?;
-        if let Some(assigned) = assigned.as_mut() {
+        let shared = self.with_assignments(|assigned| {
             match profile {
                 Some(name) => assigned.insert(project.to_owned(), name.to_owned()),
                 None => assigned.remove(project),
             };
-        }
-        drop(assigned);
+            assigned.values().any(|named| *named == before)
+        })?;
         self.changes.browsers();
-        let now = self.profile_for(project).name;
-        Ok(before.filter(|before| before.profile().name != now))
+        if self.profile_for(project)?.name == before {
+            return Ok(());
+        }
+        self.retire_views(project);
+        let Some(old) = self.running_profile(&before) else {
+            return Ok(());
+        };
+        if let Some(browser) = old.current() {
+            browser.close_project_tabs(project).await;
+            let others = browser.tab_projects().iter().any(|other| other != project);
+            if !shared && !others {
+                old.stop().await;
+                self.changes.browsers();
+            }
+        }
+        Ok(())
     }
 
     /// Stops each browser nothing used for [`IDLE_STOP`], until `stop`.
@@ -586,31 +773,49 @@ impl Browsers {
         }
     }
 
-    /// Closes project `project`'s tabs, stops the browser of its own profile, and tells of it no
-    /// more, as once the project is removed. A named profile's browser runs on for other projects.
-    pub(crate) async fn stop(&self, project: &str) {
-        if let Some(browser) = self
-            .running(project)
-            .and_then(|supervisor| supervisor.current())
-        {
+    /// Forgets project `project`, as once it is removed: its viewers end, its tabs close in every
+    /// browser, its own profile's browser stops, it no longer uses a named profile, and the event
+    /// stream tells of it no more. A named profile's browser runs on for other projects.
+    pub(crate) async fn remove(&self, project: &str) {
+        self.retire_views(project);
+        for browser in self.running_browsers() {
             browser.close_project_tabs(project).await;
         }
         let own = locked(&self.supervisors).remove(&profile::auto_name(project));
-        let known = locked(&self.known).remove(project);
         if let Some(own) = &own {
             own.stop().await;
         }
-        if known || own.is_some() {
-            self.changes.browsers();
+        if let Err(error) = self.assign(project, None).await {
+            tracing::warn!(%error, project, "a removed project kept its browser profile");
         }
+        locked(&self.known).remove(project);
+        self.changes.browsers();
     }
 
     pub(crate) async fn stop_all(&self) {
-        let supervisors: Vec<_> = locked(&self.supervisors).drain().map(|(_, s)| s).collect();
+        let supervisors: Vec<_> = std::mem::take(&mut *locked(&self.supervisors))
+            .into_values()
+            .collect();
         for supervisor in supervisors {
             supervisor.stop().await;
         }
         self.changes.browsers();
+    }
+}
+
+/// Renames `directory` aside, then removes it, so nothing that starts again at its path finds
+/// any of it. Nothing there is nothing to do.
+fn remove_aside(directory: &Path) -> io::Result<()> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut aside = directory.as_os_str().to_owned();
+    aside.push(format!("{DELETED_SUFFIX}{stamp}"));
+    match fs::rename(directory, &aside) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => fs::remove_dir_all(aside),
     }
 }
 

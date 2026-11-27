@@ -19,12 +19,13 @@ use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_R
 use caudra_browser::discover::{Found, Places, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
+use caudra_browser::supervisor::RETIRED;
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
-use caudra_browser::viewer::{self, Outgoing};
+use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, FrameHeader, MouseButton,
-    MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind,
-    decode_frame,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DownloadState,
+    FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
+    TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
 use image::{Rgba, RgbaImage};
@@ -33,6 +34,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::mpsc;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
@@ -92,6 +94,11 @@ paint.fillRect(0, 0, 200, 100);
 const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
 const PROJECT: &str = "p1";
+const OTHER_PROJECT: &str = "p2";
+const DOWNLOAD: &str = "/download";
+const DOWNLOAD_BODY: &str = "downloaded";
+const OCTET_STREAM: &str = "application/octet-stream";
+const BLANK: &str = "about:blank";
 const PROFILE: &str = "lab";
 const OTHER_PROFILE: &str = "other";
 const PROFILES: &str = "profiles";
@@ -224,6 +231,33 @@ impl Lab {
             OTHER_PROFILE,
         )
     }
+
+    /// Project [`PROJECT`] as its viewers see it, in the lab's browser only.
+    fn view(&self) -> ProjectView {
+        project_view(&self.supervisor, PROJECT)
+    }
+}
+
+/// Project `project` as its viewers see it, in `supervisor`'s browser only.
+fn project_view(supervisor: &Arc<Supervisor>, project: &str) -> ProjectView {
+    let (listing, holding) = (Arc::clone(supervisor), Arc::clone(supervisor));
+    let (listed, held) = (project.to_owned(), project.to_owned());
+    ProjectView {
+        project: project.to_owned(),
+        retired: CancellationToken::new(),
+        tabs: Arc::new(move || match listing.current() {
+            Some(browser) => browser.tabs_message(&listed),
+            None => ServerMessage::Tabs {
+                tabs: Vec::new(),
+                active: None,
+            },
+        }),
+        holding: Arc::new(move |tab| {
+            holding
+                .current()
+                .filter(|browser| browser.belongs(tab, &held))
+        }),
+    }
 }
 
 fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
@@ -289,6 +323,7 @@ fn serve_site() -> String {
 fn page(request: &str) -> (&'static str, &'static str) {
     match request.split_whitespace().nth(1).unwrap_or_default() {
         SECOND => (HTML, SECOND_PAGE),
+        DOWNLOAD => (OCTET_STREAM, DOWNLOAD_BODY),
         DOM => (HTML, DOM_PAGE),
         DOM_STYLES_PATH => (CSS, DOM_STYLES),
         DOT => (SVG, DOT_SVG),
@@ -506,7 +541,12 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     browser.release(&tab);
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -625,7 +665,12 @@ impl Screencast {
         let tab = open(lab, SELECT).await;
         let (input, incoming) = mpsc::channel(INPUT_QUEUE);
         let (out, output) = mpsc::unbounded_channel();
-        tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
+        tokio::spawn(viewer::run(
+            Arc::clone(&lab.supervisor),
+            lab.view(),
+            incoming,
+            out,
+        ));
         let mut viewer = Self {
             input,
             output,
@@ -764,14 +809,26 @@ async fn only_watched_windows_render() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crashed_browser_starts_again_with_its_tabs() {
+async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
     let Some(lab) = lab() else { return };
     open(&lab, LAB).await;
-    let url = format!("{}{SECOND}", lab.site);
     open(&lab, SECOND).await;
     open_incognito(&lab, LAB).await;
-    let mut events = lab.supervisor.subscribe();
     let crashed = lab.supervisor.current().unwrap();
+    let theirs = format!("{}{DOM}", lab.site);
+    crashed
+        .open(&theirs, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    eventually(|| async {
+        crashed
+            .summaries(OTHER_PROJECT)
+            .iter()
+            .any(|tab| tab.url == theirs)
+            .then_some(())
+    })
+    .await;
+    let mut events = lab.supervisor.subscribe();
 
     kill_browser(&lab.profile);
     time::timeout(DEADLINE, async {
@@ -784,21 +841,215 @@ async fn a_crashed_browser_starts_again_with_its_tabs() {
     .expect("the browser never restarted");
 
     let restarted = lab.supervisor.current().unwrap();
+    let expected = [
+        (
+            PROJECT.to_owned(),
+            format!("{}{LAB}", lab.site),
+            Owner::Agent,
+            false,
+        ),
+        (
+            PROJECT.to_owned(),
+            format!("{}{SECOND}", lab.site),
+            Owner::Agent,
+            false,
+        ),
+        (OTHER_PROJECT.to_owned(), theirs, Owner::User, false),
+    ];
     assert!(crashed.is_closed());
     eventually(|| async {
-        restarted
+        let mut restored: Vec<_> = [PROJECT, OTHER_PROJECT]
+            .into_iter()
+            .flat_map(|project| {
+                restarted
+                    .summaries(project)
+                    .into_iter()
+                    .map(move |tab| (project.to_owned(), tab.url, tab.owner, tab.incognito))
+            })
+            .collect();
+        restored.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        (restored == expected).then_some(())
+    })
+    .await;
+}
+
+#[test_case(false ; "while_it_starts")]
+#[test_case(true ; "while_it_restarts_after_a_crash")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_profile_never_starts_again(crash: bool) {
+    let Some(lab) = lab() else { return };
+    if crash {
+        open(&lab, LAB).await;
+        kill_browser(&lab.profile);
+    }
+    let supervisor = Arc::clone(&lab.supervisor);
+    let starting = tokio::spawn(async move { supervisor.browser().await });
+    if !crash {
+        eventually(|| async { browser_process(&lab.profile).map(drop) }).await;
+    }
+
+    lab.supervisor.retire().await;
+    let _ = starting.await.unwrap();
+
+    assert!(lab.supervisor.current().is_none());
+    assert!(
+        matches!(lab.supervisor.browser().await, Err(BrowserError::Refused(reason)) if reason == RETIRED)
+    );
+    eventually(|| async { browser_process(&lab.profile).is_none().then_some(()) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_popup_stays_incognito_and_outlives_its_opener() {
+    let Some(lab) = lab() else { return };
+    let opener = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let popup_url = format!("{}{SECOND}", lab.site);
+
+    evaluate(&lab, &opener, &format!("window.open('{popup_url}'), true")).await;
+    let popup = eventually(|| async {
+        browser
             .summaries(PROJECT)
-            .iter()
-            .any(|tab| tab.url == url && tab.owner == Owner::Agent)
+            .into_iter()
+            .find(|tab| tab.id != opener && tab.url == popup_url)
+    })
+    .await;
+    browser.close_tab(&opener).await.unwrap();
+    eventually(|| async { (!browser.belongs(&opener, PROJECT)).then_some(()) }).await;
+
+    assert!(popup.incognito);
+    assert_eq!(evaluate(&lab, &popup.id, COOKIES).await, NO_COOKIES);
+    assert_eq!(browser.browser_contexts().await.unwrap().len(), 1);
+    browser.close_tab(&popup.id).await.unwrap();
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
             .then_some(())
     })
     .await;
-    assert!(
-        restarted
-            .summaries(PROJECT)
-            .iter()
-            .all(|tab| !tab.incognito)
-    );
+}
+
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (mut own, _own_input) = spawn_viewer(&lab, kind, lab.view());
+    let (mut other, _other_input) =
+        spawn_viewer(&lab, kind, project_view(&lab.supervisor, OTHER_PROJECT));
+    next_text(&mut other, |message| {
+        matches!(message, ServerMessage::Tabs { .. })
+    })
+    .await;
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let ServerMessage::Download { download, .. } = next_text(&mut own, |message| {
+        matches!(message, ServerMessage::Download { download, .. } if download.state == DownloadState::Completed)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let marker = browser
+        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    let heard = next_text(&mut other, |message| {
+        matches!(message, ServerMessage::Download { .. })
+            || matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|tab| tab.id == marker))
+    })
+    .await;
+
+    assert!(matches!(heard, ServerMessage::Tabs { .. }), "{heard:?}");
+    assert!(browser.download(&download.guid, PROJECT).is_some());
+    assert!(browser.download(&download.guid, OTHER_PROJECT).is_none());
+}
+
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_neither_closes_nor_shows_another_projects_tab(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let theirs = browser
+        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    let (mut outgoing, input) = spawn_viewer(&lab, kind, lab.view());
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Tabs { .. })
+    })
+    .await;
+
+    for message in [
+        ClientMessage::CloseTab { id: theirs.clone() },
+        ClientMessage::SwitchTab { id: theirs.clone() },
+    ] {
+        input.send(message).await.unwrap();
+        let refused = next_text(&mut outgoing, |message| {
+            matches!(message, ServerMessage::Error { .. })
+        })
+        .await;
+        assert_eq!(
+            refused,
+            ServerMessage::Error {
+                message: BrowserError::NoTab(theirs.clone()).to_string()
+            }
+        );
+    }
+    assert!(browser.belongs(&theirs, OTHER_PROJECT));
+}
+
+/// A viewer of `kind` on `view`, its output, and its input.
+fn spawn_viewer(
+    lab: &Lab,
+    kind: ViewerKind,
+    view: ProjectView,
+) -> (
+    mpsc::UnboundedReceiver<Outgoing>,
+    mpsc::Sender<ClientMessage>,
+) {
+    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, outgoing) = mpsc::unbounded_channel();
+    let supervisor = Arc::clone(&lab.supervisor);
+    match kind {
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, view, incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(
+            supervisor,
+            view,
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        )),
+    };
+    (outgoing, input)
+}
+
+/// The next text message from a viewer that `wanted` picks.
+async fn next_text(
+    outgoing: &mut mpsc::UnboundedReceiver<Outgoing>,
+    wanted: impl Fn(&ServerMessage) -> bool,
+) -> ServerMessage {
+    time::timeout(DEADLINE, async {
+        loop {
+            if let Outgoing::Text(text) = outgoing.recv().await.expect(VIEWER_ENDED)
+                && let Ok(message) = serde_json::from_str::<ServerMessage>(&text)
+                && wanted(&message)
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect(NO_MESSAGE)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -833,6 +1084,18 @@ async fn two_profiles_keep_their_cookies_apart() {
     assert_eq!(seen["value"], NO_COOKIES);
     assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
     other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_browser_keeps_the_cookies_it_just_got() {
+    let Some(lab) = lab() else { return };
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    lab.supervisor.stop().await;
+    let again = open(&lab, LAB).await;
+
+    assert_eq!(evaluate(&lab, &again, COOKIES).await, COOKIE);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -907,7 +1170,12 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
     let browser = lab.supervisor.current().unwrap();
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -968,9 +1236,21 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
 
 /// Kills the browser process started on `profile`, the way a crash would.
 fn kill_browser(profile: &Path) {
+    let pid = browser_process(profile).expect("no browser process on this profile");
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// The id of the browser process this test started on `profile`.
+fn browser_process(profile: &Path) -> Option<String> {
     let flag = format!("--user-data-dir={}", profile.display());
     let ours = std::process::id().to_string();
-    let pid = fs::read_dir("/proc")
+    fs::read_dir("/proc")
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -986,14 +1266,6 @@ fn kill_browser(profile: &Path) {
                     .any(|argument| argument == flag.as_bytes())
         })
         .and_then(|process| process.file_name()?.to_str().map(str::to_owned))
-        .expect("no browser process on this profile");
-    assert!(
-        Command::new("kill")
-            .args(["-KILL", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
 }
 
 /// A full snapshot one DOM viewer received.
@@ -1063,7 +1335,7 @@ impl DomViewer {
         let (out, output) = mpsc::unbounded_channel();
         tokio::spawn(dom::run(
             Arc::clone(&lab.supervisor),
-            PROJECT.to_owned(),
+            lab.view(),
             incoming,
             out,
             RESOURCES.to_owned(),
@@ -1455,8 +1727,14 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
     let (out, mut outgoing) = mpsc::unbounded_channel();
     let supervisor = Arc::clone(&lab.supervisor);
     match kind {
-        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, PROJECT.to_owned(), incoming, out)),
-        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, PROJECT.to_owned(), incoming, out, RESOURCES.to_owned())),
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, lab.view(), incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(
+            supervisor,
+            lab.view(),
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        )),
     };
     let mut next = async || match outgoing.recv().await.expect(VIEWER_ENDED) {
         Outgoing::Text(text) => Some(serde_json::from_str::<ServerMessage>(&text).unwrap()),
@@ -1667,7 +1945,13 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, SECOND).await;
     let browser = lab.supervisor.current().unwrap();
-    let tab_ids = || -> Vec<String> { browser.summaries(PROJECT).into_iter().map(|tab| tab.id).collect() };
+    let tab_ids = || -> Vec<String> {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .map(|tab| tab.id)
+            .collect()
+    };
     let tabs = tab_ids();
     let frame = Frame::new(
         Some(RENDER_SIDES.0),

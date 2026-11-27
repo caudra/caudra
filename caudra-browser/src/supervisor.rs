@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,10 @@ const EVENT_BUFFER: usize = 1024;
 /// Crashes within [`RESTART_WINDOW`] after which the browser stays down until used again.
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
-pub const RESTARTED: &str =
-    "The browser stopped unexpectedly and started again. Its tabs were reopened by URL, but not its incognito tabs.";
+pub const RESTARTED: &str = "The browser stopped unexpectedly and started again. Its tabs were reopened by URL, but not its incognito tabs.";
 pub const GAVE_UP: &str =
     "The browser keeps stopping, so it was not started again. Open a tab to try once more.";
+pub const RETIRED: &str = "This browser profile was deleted";
 
 /// What starting one profile's browser needs.
 pub struct Launch {
@@ -50,6 +50,8 @@ pub struct Supervisor {
     last_used: Mutex<Instant>,
     crashes: Mutex<VecDeque<Instant>>,
     capabilities: Capabilities,
+    /// Set once the profile is deleted: the browser never starts again.
+    retired: AtomicBool,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +79,7 @@ impl Supervisor {
             last_used: Mutex::new(Instant::now()),
             crashes: Mutex::default(),
             capabilities: Capabilities::default(),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -118,6 +121,11 @@ impl Supervisor {
         }
     }
 
+    /// Whether a viewer holds the browser.
+    pub fn held(&self) -> bool {
+        self.holds.load(Ordering::Relaxed) > 0
+    }
+
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.holds.fetch_add(1, Ordering::Relaxed);
         self.touch();
@@ -141,12 +149,24 @@ impl Supervisor {
 
     pub async fn stop(&self) {
         let _starting = self.starting.lock().await;
-        if let Some(browser) = locked(&self.browser).take() {
-            browser.kill();
+        let browser = locked(&self.browser).take();
+        if let Some(browser) = browser {
+            browser.close().await;
         }
     }
 
+    /// Stops the browser, after a start or a restart under way, for good: once the profile is
+    /// deleted, nothing may write to its directory again.
+    pub async fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+        self.stop().await;
+    }
+
+    /// Starts the browser, unless the profile is retired. The caller holds `starting`.
     async fn start(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
+        if self.retired.load(Ordering::Relaxed) {
+            return Err(BrowserError::Refused(RETIRED.to_owned()));
+        }
         let setup = &self.launch;
         let launched = launch(
             &setup.executable,
@@ -194,7 +214,10 @@ impl Supervisor {
         if !crashed {
             return;
         }
-        tracing::warn!(profile = self.launch.profile.name, "browser stopped unexpectedly");
+        tracing::warn!(
+            profile = self.launch.profile.name,
+            "browser stopped unexpectedly"
+        );
         if !self.may_restart() {
             self.publish(ServerMessage::Error {
                 message: GAVE_UP.to_owned(),

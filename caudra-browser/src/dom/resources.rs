@@ -211,6 +211,11 @@ impl Capability {
         &self.id
     }
 
+    /// Whether the tab it copies is one of project `project`'s.
+    pub fn serves(&self, project: &str) -> bool {
+        self.browser.belongs(&self.tab, project)
+    }
+
     pub(crate) fn set_context(&self, context: Option<i64>) {
         *locked(&self.context) = context;
     }

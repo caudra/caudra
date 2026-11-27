@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::discover::{Flavor, Found};
@@ -368,6 +368,9 @@ pub enum ServerMessage {
     },
     Download {
         download: Download,
+        /// The project whose tab started it, which only that project's viewers hear of.
+        #[serde(skip)]
+        project: String,
     },
     /// The agent drives this tab; input was dropped until the user takes control.
     OwnerBlocked {
@@ -714,12 +717,18 @@ pub struct CreateProfile {
     pub name: String,
 }
 
-/// The body of `PUT /api/n/<node>/browser/{project}/profile`: a named profile, or `None` for the
-/// project's own.
+/// The body of `PUT /api/n/<node>/browser/{project}/profile`: a named profile, or `null` for the
+/// project's own. The field is required, so a body that leaves it out changes nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AssignProfile {
+    #[serde(deserialize_with = "required")]
     pub profile: Option<String>,
+}
+
+/// Reads an `Option` field that must be present, as a value or `null`.
+fn required<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// The body of `POST /api/n/<node>/browser/install`: the user's own go-ahead to download Chrome for Testing.
@@ -790,6 +799,17 @@ mod tests {
     use super::*;
 
     const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xD9];
+
+    #[test_case(json!({"profile": "work"}), Some(Some("work")) ; "named")]
+    #[test_case(json!({"profile": null}), Some(None) ; "own")]
+    #[test_case(json!({}), None ; "missing")]
+    fn an_assignment_names_its_profile_or_null(body: Value, expected: Option<Option<&str>>) {
+        let parsed = serde_json::from_value::<AssignProfile>(body).ok();
+        assert_eq!(
+            parsed.map(|assigned| assigned.profile),
+            expected.map(|profile| profile.map(str::to_owned))
+        );
+    }
 
     #[test]
     fn a_frame_reads_back_as_written() {

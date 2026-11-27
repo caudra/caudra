@@ -53,6 +53,7 @@ pub use command::{
     delete_browser_profile, use_browser_profile,
 };
 pub use reach::over_socket_reach;
+use service::ServingError;
 pub(crate) use service::{BrowserState, Browsers};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess};
@@ -109,6 +110,16 @@ impl ApiError {
             status,
             message: message.to_string(),
         }
+    }
+}
+
+impl From<ServingError> for ApiError {
+    fn from(error: ServingError) -> Self {
+        let status = match &error {
+            ServingError::Browser(_) => StatusCode::CONFLICT,
+            ServingError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error)
     }
 }
 
@@ -186,7 +197,7 @@ async fn status(
     Path(project): Path<String>,
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
-    Ok(Json(state.projects.browsers().status(&project)))
+    Ok(Json(state.projects.browsers().status(&project)?))
 }
 
 /// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds
@@ -216,11 +227,7 @@ async fn ticket(
     Path((project, _)): Path<(String, ViewerKind)>,
 ) -> Result<StatusCode, ApiError> {
     known(&state, &project).await?;
-    state
-        .projects
-        .browsers()
-        .supervisor(&project)
-        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+    state.projects.browsers().supervisor(&project)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -237,14 +244,11 @@ async fn devtools_ticket(
     let browser = state
         .projects
         .browsers()
-        .running(&project)
+        .holding(&project, &request.tab)
         .and_then(|supervisor| supervisor.current())
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, NOT_RUNNING))?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB))?;
     if !browser.devtools() {
         return Err(ApiError::new(StatusCode::CONFLICT, NO_FRONTEND));
-    }
-    if !browser.belongs(&request.tab, &project) {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB));
     }
     let ticket = state
         .auth
@@ -279,7 +283,6 @@ async fn devtools_asset(
     let browsers = state.projects.browsers();
     let browser = browsers
         .running(&project)
-        .and_then(|supervisor| supervisor.current())
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_RUNNING))?;
     let asset = browsers
         .assets()
@@ -313,9 +316,7 @@ async fn download(
     let (download, path) = state
         .projects
         .browsers()
-        .running(&project)
-        .and_then(|supervisor| supervisor.current())
-        .and_then(|browser| browser.download(&guid))
+        .download(&project, &guid)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
     let file = tokio::fs::File::open(&path)
         .await
